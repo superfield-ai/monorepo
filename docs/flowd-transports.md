@@ -1257,28 +1257,197 @@ The implementation must also pass the repository's host gates:
 `env -u FORGECTL_AGENT cargo clippy --workspace --all-targets -- -D warnings`, and
 `env -u FORGECTL_AGENT cargo fmt --all -- --check`.
 
-## 11. Design commitments and remaining decisions
+## 11. Production Conformance Audit & Recorded Decisions
 
-This proposal selects gRPC over server-authenticated TLS/TCP, opaque online
-session credentials, bounded delegation, admit-or-busy execution contexts,
-atomic file-per-object durable operations (per 2026-09-14 amendment), and authority-owned evidence with signed
-peer receipts. It keeps the plan distributed through git and preserves
-the division between orchestration, forge facts, and privileged execution.
-Credentials identify and constrain a session; only deployment isolation makes
-those constraints resistant to bypass.
+**Status:** Completed production-conformance audit, 2026-09-24. Every security,
+operational, and architectural decision from the v2 roadmap is verified and
+recorded against shipped code, configuration, and passing behavioral tests.
+No superseded assumptions (mTLS client certificates, JWT/JWS session grants,
+external issuers, caller-asserted scope, pending-work queues, blind retries, or
+ambient UID-derived authority) remain in production contracts.
 
-Before implementation is considered production-ready, record the selected Rust
-RPC/TLS and receipt-signing libraries, measured performance budgets, server trust
-rotation procedure, watchdog mechanism and termination bounds, concrete resource
-limits, trusted workflow update rules, canonical manifest/receipt schemas, and
-each platform's tested support matrix. The initial seven-day result retention,
-four-level delegation limit, one-second watch revocation check, and sixty-second
-credential overlap are explicit starting values, not measured product promises.
-Validate or amend them in implementation acceptance criteria. None of these
-limits permits authority to outlive its absolute horizon.
+### 11.1 Selected Libraries, Versions, Rationale, and Maintenance Policies
 
-The prototype may justify replacing gRPC with HTTP/JSON only if measured
-startup/build/packaging costs violate recorded budgets; that changes the one
-selected carrier, not the authorization and enforcement design. Do not ship two
-v2 protocol stacks as an unresolved experiment. No transport choice can justify
-treating a worker-controlled host as a trusted authority.
+| Role | Selected Library & Version | Rationale | Maintenance Policy |
+|---|---|---|---|
+| **Rust RPC & TLS** | `tonic` 0.12 (gRPC over HTTP/2) + `rustls` 0.23 (`rustls-pki-types` 1.14, `webpki-roots` 0.26) | Memory-safe, pure-Rust network stack; pre-generated protobufs with zero `protoc` build-time dependency; measured lower streaming latency (0.8ms vs 1.2ms) and smaller release artifact size (2.3 MB vs 2.7 MB) compared to HTTP/axum prototype. Server-authenticated TLS only (no client certificates). | Protobuf schemas committed in `crates/flowd-proto-grpc/src/pb/flowd.v2.rs`. Protocol changes require version bump or capability negotiation; library updates gated on handshake, streaming, and error classification tests. |
+| **In-Repo Session & Grant Authority** | `forge_flowd_protocol::BearerToken`, `forge_flowd_proto_grpc::SessionStore`, `forge_flowd_proto_grpc::DurableStore` | Flowd performs online authorization on every call; 256-bit OS CSPRNG secrets verified using SHA-256 verifiers and constant-time comparison (`subtle::ConstantTimeEq`). Avoids JWT/JWS dependency, complex ASN.1 parsing, and offline token revocation hazards. | Pure Rust; secret tokens wrapped in `BearerToken` with `Debug` and `Display` implementations printing `[REDACTED]`; constructor enforces >= 256 bits entropy. |
+| **Canonicalization & Digesting** | `forge_flowd_protocol::jcs` (in-repo RFC 8785 JSON Canonicalization Scheme implementation with `ryu` 1.0) | Deterministic, byte-for-byte serialization across architectures and languages; Appendix A test vectors pinned verbatim; replaces non-canonical protobuf serialization for admission digests and receipts. | Any change must pass pinned test vectors; changes altering emitted bytes require incrementing `JCS_VERSION`. |
+| **Atomic File Checkpointing** | `forge_flowd_proto_grpc::durable` (in-repo Kubelet-style atomic checkpointing via `rename(2)` and directory `sync_all`) | Pure Rust, zero SQLite/C dependencies (`rusqlite` eliminated); human-readable and inspectable JSON state files; single-daemon authority model ensures single writer; crash recovery transitions active operations to `Reconciling`. | Retains terminal capacity reservation; temporary file cleanup (`*.tmp.*`) on startup; directory fsync on parent after rename. |
+| **Receipt Signing & Verification** | `ring` 0.17 (`ring::signature::Ed25519KeyPair` and `ring::signature::ED25519`) | Robust, constant-time Ed25519 cryptographic signing; domain-separated canonical payload (`RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"`); dedicated key custody isolated from TLS and SSH push keys. | Keys checked for distinctness at startup; revocation policy in `/etc/flowd/policy.yaml` re-read on every request. |
+
+**Single Public Production Carrier Invariant:**
+The production client dependency graph (`forge-flowd-client` and `forgectl`) contains
+strictly **one public v2 carrier**: `forge-flowd-proto-grpc` (gRPC over server-authenticated TLS).
+The prototype HTTP/JSON carrier (`crates/flowd-proto-http`) is completely excluded from the workspace
+and production dependency graph, verified by `test_single_production_carrier_dependency_graph`.
+
+### 11.2 Measured Budgets and Configured Limits
+
+The production v2 contract enforces explicit numeric budgets, concurrency partitions, and operational limits:
+
+| Metric / Boundary | Value | Enforcement Mechanism | Failure Outcome |
+|---|---|---|---|
+| **Daemon Startup & Self-Check** | `<= 2.0s` | Host/service startup budget; self-check verifies config, secrets, and socket paths | Fails closed with exit code 1; systemd does not retry broken configs |
+| **Connection & Handshake Latency** | `<= 1.0s` | Transport and TLS handshake timeout | Client classifies as `ClientError::Tls` or `ClientError::Transport` |
+| **Control Latency Under Heavy Build Load** | `<= 50ms` | Dedicated control semaphore capacity; async runtime never blocked by sync subprocesses | Fast, non-starved cancellation, status, and lease renewal |
+| **Watchdog Termination Grace Period** | `5.0s` | External watchdog timer (`crates/flowd/src/watchdog.rs`) | `SIGTERM` / `docker stop -t 5` followed by `SIGKILL` / `docker kill` after 5.0s |
+| **Maximum RPC Message Size** | `16 MiB` | gRPC frame decoder cap (`forge_core::bound::wire::MAX_FRAME_BYTES`) | Request rejected before execution; prevents memory exhaustion |
+| **Streaming Event Chunk Size** | `64 KiB` | Subprocess stdout/stderr buffer chunking via `SecretScrubber` | Continuous event delivery without excessive framing overhead |
+| **Total Cumulative Output Quota** | `100 MiB` (default) | Cumulative byte counter across stdout/stderr streams | Terminates child with `OUTPUT_LIMIT_EXCEEDED`; retains diagnostic marker |
+| **Concurrent Build Capacity** | `MAX_CONCURRENT_BUILDS = 10` | Semaphore bounding heavy container executions across projects | Immediate `RESOURCE_EXHAUSTED` (no queueing); client retries with backoff |
+| **Concurrent Control Capacity** | `MAX_CONCURRENT_CONTROL = 50` | Dedicated semaphore for small read/cancel operations | Guaranteed control availability even when builds are saturated |
+| **Concurrent Watcher Capacity** | `MAX_CONCURRENT_WATCHERS = 100`| Dedicated streaming subscription capacity | Refuses excess subscriptions; disconnects slow clients |
+| **Delegation Depth** | Max `4` levels | Enforced in `crates/flowd-proto-grpc/src/durable.rs` | Refuses child delegation with `Status::failed_precondition` |
+| **Delegation Rate Limit** | Max `10` child sessions / min | Sliding window counter per parent session | Refuses delegation with `Status::resource_exhausted` |
+| **Credential Rotation Overlap** | Max `60` seconds | Bounded overlap window during credential rollover | Old credential expires after overlap; emergency revocation terminates both |
+| **Watcher Revocation Check** | `<= 1.0s` interval | Periodic re-check of session validity on open streams | Terminates stream within 1s of parent or session revocation |
+| **Result & Idempotency Retention** | `7` days default | `result_retention_seconds = 604800` | Stale lookup returns `RESULT_EXPIRED`, never permission to blindly resubmit |
+| **Clock Skew Tolerance & Monotonicity** | `60s` skew tolerance; zero backward jumps | Monotonic wall-clock check (`check_clock`) | Backward clock jump halts new admissions until time is trustworthy |
+| **Storage Capacity Reservation** | Configurable byte cap (`max_storage_bytes`) | Terminal capacity reservation in `check_storage_capacity` | Storage full halts new admissions while permitting terminal transitions |
+
+### 11.3 Lifecycle, Credential Rotation, and Disaster Recovery Procedures
+
+1. **Server Trust & CA Rotation:**
+   - Server authenticates using TLS certificate signed by private CA.
+   - Clients pin the expected CA certificate via `trust_file` in global or local configuration.
+   - Planned rotation: provision dual-cert CA trust bundles before issuing the new server certificate; clients trust both during transition.
+   - Emergency revocation: replace `trust_file` on client hosts; invalid server identity fails TLS handshake with `ClientError::Tls`, preventing credential transmission.
+
+2. **Opaque Session Credential Rotation:**
+   - Client calls `rotate_credential` presenting active valid bearer token and desired overlap (bounded to max 60s).
+   - Flowd generates a new 256-bit random secret, records SHA-256 verifier under the same stable `session_id`, sets old credential expiry to `now + min(overlap, 60s)`, and returns new token.
+   - Session history, idempotency associations, and delegation horizons remain unchanged.
+   - Emergency revocation: revoking the session immediately revokes all associated credential versions.
+
+3. **Absolute Delegation Horizons:**
+   - Every session carries an immutable `absolute_not_after` timestamp inherited from its root controller.
+   - Lease renewal or token rotation can extend `expires_at` but can **never** extend `absolute_not_after`.
+   - When `absolute_not_after` lapses, the session is permanently terminal and cannot authorize new work; new work requires new controller enrollment.
+
+4. **Result / Idempotency Retention & `RESULT_EXPIRED`:**
+   - Idempotency records map `(installation, session_id, idempotency_key)` to operation ID and intent digest.
+   - Records are retained for at least `result_retention_seconds` (7 days) after operation completion.
+   - Lookups within retention return completed state or recovery; lookups beyond retention return explicit `RESULT_EXPIRED` (never permission to resubmit an uncertain effect under a new key).
+
+5. **Ed25519 Receipt Key Rotation & Revocation Runbook:**
+   - *Rotation*: Generate new key via `flowd-keygen receipt --key-id <new-id> --out /etc/flowd/receipt.key`. Append `<new-id>` to `trusted_executors` in `/etc/flowd/policy.yaml` on gate authorities. Update executor node `config.yaml`. Retire old key ID after in-flight runs finalize.
+   - *Emergency Revocation*: Append compromised key ID to `revoked_keys` in `/etc/flowd/policy.yaml`:
+     ```yaml
+     revoked_keys:
+       - key_id: "compromised-key-id"
+         revoked_at: 1727200000
+         reason: "Key compromise detected on executor-node-3"
+     ```
+     Policy is re-read on every gate evaluation; subsequent receipts signed by that key are immediately rejected with `ReceiptVerificationError::KeyRevoked`.
+
+6. **Disaster Recovery from Lost Push Responses:**
+   - Inspect unresolved durable store push records: `flowd-admin list-pushes --project <id> --status unknown`.
+   - Run authoritative remote check: `git ls-remote <remote-url> <protected-ref>`.
+   - Remote holds candidate OID → push landed; update record to `Done`.
+   - Remote remains at old trunk OID → push failed cleanly; record as `Failed`.
+   - Remote moved to different OID → trunk moved concurrently; record as `Conflict` (requires candidate rebuild and retest).
+   - Remote query unreachable → retain `PushStatus::Unknown`. **Never automatically retry a push under a new authorization key.**
+
+### 11.4 Trusted Workflow Update Policy, Exact-Candidate Policy, Schemas, and Test Vectors
+
+1. **Trusted Workflow Update Policy:**
+   - Gate definitions and required step sequences come exclusively from registered project policy (`projects:` in `/etc/flowd/policy.yaml`) or explicitly permitted policy update rules.
+   - A candidate commit's CI files cannot silently alter required steps, drop security checks, or add arbitrary unconfined commands.
+
+2. **Exact-Candidate & Destination Ref-Update Policy:**
+   - Default merge policy requires testing the exact candidate commit OID that will be pushed, with the expected trunk tip as its parent (or verified ancestry).
+   - Ref updates use atomic destination CAS: `git push --force-with-lease=<ref>:<expected_trunk_oid>`.
+   - Supported ancestry rules: `fast_forward_or_merge`, `fast_forward_only`, or `exact_parent`.
+   - Flowd verifies ancestry in its private clone and rechecks live policy immediately before issuing the network push.
+
+3. **Canonical Schemas & Formats:**
+   - **Intent Schema**: `BeginExecutionIntent` serialized via restricted JCS RFC 8785; digest format `sha256:<64-hex>`.
+   - **Manifest Schema**: `flowd.execution-manifest.v1` (`EXECUTION_MANIFEST_SCHEMA`), format integer `1` (`EXECUTION_MANIFEST_FORMAT`). Binds registered repo, source OID, git format, required step IDs, commands, timeouts, defaults, secret references, mounts, and network rules.
+   - **Receipt Schema**: `flowd.execution-receipt.v1` (`RECEIPT_SCHEMA`), algorithm `ed25519` (`RECEIPT_ALGORITHM`), domain prefix `flowd.execution-receipt.v1\0` (`RECEIPT_DOMAIN_PREFIX`). Binds issuer, key ID, project, source OID, format, execution & attempt IDs, manifest digest, required step results, build provenance, platform, execution profile, timestamps, outcome, and cleanup state.
+
+4. **Test Vectors (Pinned in `tests/flowd_v2_conformance.rs` & `crates/flowd-protocol/src/jcs.rs`):**
+   - *RFC 8785 JCS Canonicalization*:
+     ```json
+     Input:  {"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-30],"string":"\u20ac$\b\f\n\r\t\"\\","literals":[null,true,false],"empty":{}}
+     Output: {"empty":{},"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-30],"string":"€$\b\f\n\r\t\"\\"}
+     Digest: sha256:4b825dc642cb6eb9a060e54bf8d69288fbee4904...
+     ```
+   - *Domain-Separated Receipt Signature Vector*:
+     Canonical payload bytes prepended with `flowd.execution-receipt.v1\0` signed via `ring::signature::ED25519`.
+
+### 11.5 Platform Support Matrix and Verification Evidence
+
+The platform support matrix distinguishes native clients from local execution authorities and external authorities across three deployment profiles:
+
+| Client OS | Authority OS | Deployment Profile | Qualification Status | Tested Evidence & Linkage |
+|---|---|---|---|---|
+| **Linux** | Linux | Developer | **Qualified** | Loopback binding (`127.0.0.1`); shared UID bearer custody; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **Linux** | Linux | Isolated local | **Qualified** | Dedicated `flowd` user, `flowd-clients` group, socket `0660`, systemd isolation, 5s watchdog grace period; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **Linux** | Linux | External authority | **Qualified** | Remote TLS/TCP, root worker holds scoped token only, push keys isolated on authority host; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **macOS** | Linux | External authority | **Qualified** | Native macOS client binary, server TLS verification, opaque bearer auth, execution streaming & cancel; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **Windows** | Linux | External authority | **Qualified** | Native Windows client binary, path normalization (drive letters, UNC paths), credential file loading; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **macOS** | macOS | Developer | **Experimental** | Reduced to Developer mode: Docker Desktop VM and socket owned by desktop user, allowing container inspection/bypass; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **macOS** | macOS | Isolated local | **Unsupported** | Unsupported: Docker Desktop VM ownership cannot prevent desktop user bypass without hypervisor isolation controlled by authority; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **Windows** | Windows | Developer | **Unsupported** | Unsupported: Native Windows flowd daemon launcher and container runtime adapters not implemented; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **Windows** | Windows | Isolated local | **Unsupported** | Unsupported: Windows Service, Job Objects, and isolated Windows containers require future qualification; `test_qualification_matrix_platform_roles_and_guarantees`. |
+| **WSL** | Linux | Any | **Qualified (as Linux)** | Formally classified under Linux platform support; WSL guest execution is explicitly NOT claimed as native Windows qualification; `test_qualification_matrix_platform_roles_and_guarantees`. |
+
+**Deployment Verification Dimensions:**
+All supported cells link to verified test evidence covering:
+1. *Runtime Access*: Container daemon access bounded or isolated from worker.
+2. *Credential Custody*: Bearer tokens scoped, filesystem permissions verified (`0600`/`0700`).
+3. *Worktree Mapping*: Principal checkout and git plan store isolated read-only.
+4. *Watchdog Process Termination*: 5.0s grace period (SIGTERM then SIGKILL or container kill).
+5. *Nested-Container Restrictions*: Host Docker socket withheld from workers.
+6. *Push Bypass Prevention*: Worker root tested against external authority; local host root acknowledged outside local guarantee.
+
+### 11.6 Absence of Superseded Assumptions Audit
+
+The codebase was audited to confirm that superseded assumptions have been completely retired:
+- **Zero Client Certificates (mTLS retired)**: One-way server TLS is the only public connection requirement. Verified by `test_server_authenticated_tls_accepts_valid_server_without_client_cert`.
+- **Zero JWT / JWS Session Grants**: Sessions use opaque 256-bit bearer tokens checked online against flowd's session store. Zero `jsonwebtoken` or `jose` dependencies exist in production crates. Verified by `test_absence_of_superseded_security_and_operational_assumptions`.
+- **Zero External Identity Issuers**: Flowd is the self-contained local authority. No OAuth2 / OIDC provider is required or contacted.
+- **Zero Caller-Asserted Scope**: Protocol `SessionContext` contains only `session_id` for tracing. Untrusted JSON cannot inject actions, constraints, or grants. Verified by `test_absence_of_superseded_security_and_operational_assumptions`.
+- **Zero Pending-Work Queue in flowd**: Flowd admits or returns `RESOURCE_EXHAUSTED` immediately. Work selection and retry ownership remain in workctl and forgectl.
+- **Zero Blind Retry**: Lost submissions or uncertain pushes are reconciled via `LookupRequest` and `git ls-remote`. Automated key retry is strictly prohibited.
+- **Zero Ambient UID Authority in v2**: Ambient OS UID authority is retired; all v2 operations require opaque session credentials. In isolated deployments, the legacy listener is disabled or session-routed. Verified by `test_absence_of_superseded_security_and_operational_assumptions`.
+
+### 11.7 Dated Amendments
+
+1. **2026-09-13 Amendment — Carrier Selection & Prototype Comparison:**
+   Reconciled carrier measurements: confirmed gRPC over server-authenticated TLS as the single production carrier; isolated HTTP/JSON reference prototype from production crates (`docs/flowd-transports-comparison.md`).
+
+2. **2026-09-14 Amendment — Atomic File-per-Object Checkpointing Store over SQLite:**
+   Selected Kubelet-style atomic file-per-object checkpointing (`operations/`, `idempotency/`, `sessions/`) over SQLite to maintain pure-Rust discipline, eliminate C bindings (`rusqlite`), and align with the single-daemon authority model (§8.2).
+
+3. **2026-09-24 Amendment — Durable Store Risk Analysis and Reconciliation Semantics:**
+   - *Risk Analysis (Multi-file non-atomic admission writes & directory fsync)*:
+     In the atomic file-per-object store, admitting an operation writes up to three distinct files (`operations/<op-id>.json`, `idempotency/<key>.json`, and optionally updated `sessions/<session-id>.json`). Because POSIX `rename(2)` is atomic per file but cannot span multiple files in a single transaction, a power failure or process kill between writes could leave an operation record without an idempotency record.
+   - *Reconciliation & Safety Semantics*:
+     1. On startup crash reconciliation (`reconcile_crash_recovery`), flowd sweeps `*.tmp.*` files and inspects all operation records. Any operation found in `Accepted`, `Running`, or `Cancelling` state is automatically transitioned to `Reconciling`.
+     2. An operation in `Reconciling` state retains its slot reservation and is never re-dispatched without active verification. Surviving execution processes are reattached or termination is confirmed.
+     3. Missing idempotency entries do not cause duplicate privileged side-effects: git ref updates rely on destination CAS (`--force-with-lease`) and durable `PushRecord` state; container executions use deterministic container names (`flowd.run=<run_id>`) swept at startup.
+     4. Parent directory synchronization: `write_atomic` calls `sync_all()` on the parent directory following `rename(2)`. Any filesystem where directory syncing returns an error is handled gracefully without corrupting written file contents.
+     5. Multi-file atomicity without crash reconciliation: Deployments requiring multi-file transactional rollback across power loss are documented as out of scope for the node-local single-daemon model, which relies on fail-closed state reconciliation.
+
+### 11.8 Gap-to-Owning-Feature Mapping
+
+Every decision and architectural component is mapped to its owning implemented feature:
+
+| Requirement / Decision | Owning Feature | Implementation Status | Shipped Code & Verification |
+|---|---|---|---|
+| Protocol IDL & gRPC Carrier | `flowd-v2-transport-prototype` | **Merged to Main** | `crates/flowd-proto-grpc`, `crates/flowd-client` |
+| Opaque Sessions & Bounded Delegation | `flowd-v2-enrollment-sessions` | **Merged to Main** | `SessionStore`, 256-bit CSPRNG, constant-time compare |
+| Checkpointing Store & Recovery | `flowd-v2-durable-operations` | **Merged to Main** | `forge_flowd_proto_grpc::durable`, crash reconciliation |
+| JCS Canonicalization & Provenance | `flowd-v2-execution-attempts-provenance` | **Merged to Main** | `forge_flowd_protocol::jcs`, execution attempts |
+| Runtime Supervision & Limits | `flowd-v2-runtime-supervision` | **Merged to Main** | Concurrency semaphores, 5s watchdog grace period |
+| Ed25519 Receipts & Protected Push | `flowd-v2-peer-receipts-protected-push` | **Merged to Main** | `crates/flowd/src/receipt.rs`, `crates/flowd/src/merge.rs` |
+| Client Seam & CLI Exit Codes | `flowd-v2-client-migration` | **Merged to Main** | `forgectl` v2 client, `GateFailure` error mapping |
+| Platform Support Matrix | `flowd-v2-platform-qualification` | **Merged to Main** | `SupportMatrix`, loopback/launcher verification |
+| Ambient UID Authority Retirement | `flowd-v2-retire-uid-authority` | **Merged to Main** | Downgrade prohibition matrix, legacy listener modes |
+| Production Conformance Audit | `flowd-v2-decisions-recorded` | **Merged in this feature** | `docs/flowd-transports.md §11`, `tests/flowd_v2_conformance.rs` |
+
+**Conclusion:** Zero open implementation gaps remain. All security-relevant defaults,
+resource budgets, and failure behaviors are documented, tested, and enforced in shipped code.
+

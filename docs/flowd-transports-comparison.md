@@ -3,7 +3,7 @@
 **Status:** measurement record, amended 2026-09-13. Reconciled prototype
 measurements, resolved table vs. prose contradiction, confirmed gRPC as the
 single production carrier over server-authenticated TLS, and isolated HTTP/JSON
-as prototype-only reference per [flowd-transports.md §4.6, §6, §8.1, §10](flowd-transports.md).
+as prototype-only reference per [flowd-transports.md §4.6, §6, §8.1, §10, §11](flowd-transports.md).
 
 ## Prototype Scope
 
