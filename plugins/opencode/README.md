@@ -76,17 +76,9 @@ or select the coordinator agent explicitly:
 opencode run --agent forgectl-demo-loop --command forgectl-demo-loop
 ```
 
-Each invocation runs one bounded turn. Use an OS scheduler to re-invoke it:
+One invocation keeps a capped worker pool running until canceled or a user limit is reached. Include the desired concurrent-job cap in the request; otherwise the shared skill uses available host worker slots, or two workers when the host exposes no limit. The coordinator refills free slots as individual features finish. Plan dependencies and touchpoints may keep the active count below the cap.
 
-```sh
-# tmux session
-tmux new-session -d -s forgectl-demo-loop 'while true; do opencode run --command forgectl-demo-loop; sleep 300; done'
-
-# systemd timer (see the claude README's systemd unit for the shape)
-
-# cron, every 5 minutes
-*/5 * * * * cd /path/to/repo && opencode run --command forgectl-demo-loop >> /tmp/forgectl-demo-loop.log 2>&1
-```
+An OS scheduler is optional recovery for a lost host session, not the mechanism for advancing to the next feature. Avoid overlapping coordinator invocations against the same worker pool.
 
 The shared skill defines restart, claim, wave, and merge behavior. The
 `session.idle` adapter only applies the shared trunk-clean hook when OpenCode

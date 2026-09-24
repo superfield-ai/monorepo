@@ -1,5 +1,5 @@
 ---
-description: Demo the plugin stopgap forgectl loop — one bounded turn per invocation, read state, claim the wave, dispatch workers, record checkpoints, merge only with gate. A demonstration of driving forgectl standalone, not the production loop (that is workctl run). Interim stopgap (plugin-loop-stopgap); retained alongside workctl run, retired once workctl-resumable-workers also lands and both are dogfooded here.
+description: Run the forgectl demo loop continuously with a capped pool of feature workers, refilling free slots until canceled or a user limit is reached. The host session owns workers; workctl run is the durable production supervisor.
 mode: primary
 ---
 
