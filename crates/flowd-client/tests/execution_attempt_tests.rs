@@ -421,7 +421,7 @@ async fn second_begin_for_the_same_project_is_resource_exhausted() {
     )
     .await;
 
-    let (_info, _cred, user_token) = harness
+    let (info, _cred, user_token) = harness
         .session_store
         .create_child_session(
             harness.admin_token.as_str(),
@@ -462,6 +462,18 @@ async fn second_begin_for_the_same_project_is_resource_exhausted() {
         "{:?}",
         err
     );
+    for key in ["begin-2", "begin-2:prep"] {
+        let operation = harness
+            .session_store
+            .durable()
+            .lookup_request(&info.session_id, key)
+            .expect("a refused admission has a terminal record");
+        assert_eq!(
+            operation.status,
+            forge_flowd_protocol::OperationStatus::Refused,
+            "{key} must not leave pending work or reserved session capacity"
+        );
+    }
 
     // After the attempt completes, the slot is free again.
     client

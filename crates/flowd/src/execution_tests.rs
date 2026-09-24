@@ -16,6 +16,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 
 // --- test helpers ----------------------------------------------------------
 
@@ -656,6 +657,95 @@ fn cancellation_invalidates_the_attempt_and_releases_the_slot() {
 }
 
 #[test]
+fn cancellation_waits_for_a_running_step_before_releasing_its_workspace_and_slot() {
+    struct BlockingRunner {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl StepRunner for BlockingRunner {
+        fn run(
+            &self,
+            _command: &str,
+            _workspace: &Path,
+            _sandbox: &SandboxConfig,
+            _env: &[(String, String)],
+            _label: &str,
+        ) -> Result<StepRun, String> {
+            self.started.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(StepRun {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                failed_command: None,
+            })
+        }
+    }
+
+    let root = scratch_root("cancel-running");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "ctl".to_string(),
+        project(
+            "ctl",
+            repo.to_str().unwrap(),
+            vec![manifest_step("a", "true"), manifest_step("b", "true")],
+        ),
+    );
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let engine = Arc::new(h.engine.with_step_runner(Arc::new(BlockingRunner {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+    })));
+    let first = engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap();
+
+    let run_engine = Arc::clone(&engine);
+    let run_id = first.execution_id;
+    let run = std::thread::spawn(move || {
+        run_engine.submit_step(&SubmitStepIntent {
+            execution_id: run_id,
+            step_id: "a".to_string(),
+            session_id: "session-1".to_string(),
+            now: 1001,
+            operation_id: None,
+        })
+    });
+    started_rx.recv().unwrap();
+
+    let cancel_engine = Arc::clone(&engine);
+    let (cancel_done_tx, cancel_done_rx) = mpsc::channel();
+    let cancel = std::thread::spawn(move || {
+        let result = cancel_engine.cancel_attempt(run_id);
+        cancel_done_tx.send(()).unwrap();
+        result
+    });
+    assert!(
+        cancel_done_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "cancellation must not finish while the owned step is running"
+    );
+    assert!(Path::new(&first.workspace).exists());
+    let busy = engine.begin(
+        &begin_intent("ctl", &oid, vec![]),
+        OperationId::new(),
+        OperationId::new(),
+    );
+    assert!(matches!(busy, Err(ProtocolError::ResourceExhausted(_))));
+
+    release_tx.send(()).unwrap();
+    assert_eq!(run.join().unwrap().unwrap().attempt_status, AttemptStatus::Ready);
+    assert_eq!(cancel.join().unwrap().unwrap(), AttemptStatus::Cancelled);
+    assert!(!Path::new(&first.workspace).exists());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn lease_expiry_abandons_the_attempt_and_releases_the_slot() {
     let root = scratch_root("lease");
     let (repo, oid) = init_repo(&root, "ctl");
@@ -997,6 +1087,35 @@ fn begin_records_the_candidate_binding_in_the_manifest() {
     assert_eq!(binding.candidate_oid, candidate);
     assert_eq!(binding.destination_ref, "refs/heads/main");
     assert_eq!(binding.staging_ref, "refs/heads/staging/merge");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn begin_rejects_a_verified_candidate_when_the_test_source_differs() {
+    let root = scratch_root("candidate-source-mismatch");
+    let (repo, old_source) = init_repo(&root, "ctl");
+    let candidate = publish_candidate(&repo, "staging/merge", "main", "c.txt", "c");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "ctl".to_string(),
+        project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]),
+    );
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+    let mut intent = begin_intent("ctl", &old_source, vec![]);
+    intent.destination_ref = Some("refs/heads/main".to_string());
+    intent.staging_ref = Some("refs/heads/staging/merge".to_string());
+    intent.candidate_oid = Some(candidate);
+    let execution_id = OperationId::new();
+    let err = h
+        .engine
+        .begin(&intent, execution_id, OperationId::new())
+        .unwrap_err();
+    assert!(matches!(err, ProtocolError::StalePrecondition(_)), "{err:?}");
+    assert!(err.to_string().contains("tested source object"), "{err}");
+    assert!(!root.join("runs/attempts").join(execution_id.to_string()).exists());
+    let private_clone = root.join("repos/ctl");
+    let worktree_list = git(&private_clone, &["worktree", "list", "--porcelain"]);
+    assert!(!worktree_list.contains(&execution_id.to_string()));
     std::fs::remove_dir_all(&root).ok();
 }
 

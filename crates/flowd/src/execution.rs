@@ -49,7 +49,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use forge_core::SandboxConfig;
 use forge_flowd_proto_grpc::DurableStore;
@@ -140,6 +140,10 @@ pub struct AttemptEngine {
     repos_root: PathBuf,
     run_root: PathBuf,
     state: Mutex<EngineState>,
+    /// Serialize submissions and cancellation for each attempt. Without
+    /// this, cancellation could free a slot and delete a workspace while a
+    /// submitted step was still running in it.
+    attempt_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
     step_runner: Arc<dyn StepRunner>,
     docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -266,6 +270,7 @@ impl AttemptEngine {
             repos_root,
             run_root,
             state: Mutex::new(EngineState::default()),
+            attempt_locks: Mutex::new(HashMap::new()),
             step_runner: Arc::new(ConfinedStepRunner),
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
@@ -359,6 +364,17 @@ impl AttemptEngine {
         self.projects.get(project_id).ok_or_else(|| {
             ProtocolError::PolicyDenied(format!("project not registered: {}", project_id))
         })
+    }
+
+    fn attempt_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {
+        let mut locks = self.attempt_locks.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&execution_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(execution_id, Arc::downgrade(&lock));
+        lock
     }
 
     /// Reserve the project's one execution slot. The reservation is
@@ -644,23 +660,21 @@ impl AttemptEngine {
         Ok((workspace.display().to_string(), object_format))
     }
 
-    fn remove_workspace(&self, workspace: &str) {
-        if !workspace.starts_with(self.run_root.to_str().unwrap_or("\u{0}")) {
-            return; // Caller-owned mutable workspace; never flowd's to remove.
-        }
-        let clone_marker = Path::new(workspace).join(".git");
-        if !clone_marker.exists() {
-            return;
-        }
-        // The worktree's .git file names its repo; remove the worktree and
-        // prune, best-effort (the slot release below is the authority's
-        // binding decision either way).
-        for (repo, _) in forge_git::git_worktree_list() {
-            if Path::new(&repo).join("attempts").exists() {
-                let _ = forge_git::git_worktree_remove_in(&repo, workspace);
-                let _ = forge_git::run_in("git", &["-C", &repo, "worktree", "prune"], None);
-                break;
-            }
+    fn remove_workspace(&self, project_id: &str, execution_id: OperationId) {
+        // Derive both paths from authority-owned identifiers. A caller-owned
+        // developer workspace is never a cleanup target, even if its string
+        // happens to share a prefix with run_root.
+        let workspace = self
+            .run_root
+            .join("attempts")
+            .join(execution_id.to_string());
+        let clone = self.clone_path(project_id);
+        if workspace.join(".git").exists() {
+            let _ = forge_git::git_worktree_remove_in(
+                clone.to_str().unwrap_or_default(),
+                workspace.to_str().unwrap_or_default(),
+            );
+            forge_git::git_worktree_prune_in(clone.to_str().unwrap_or_default());
         }
         let _ = std::fs::remove_dir_all(workspace);
     }
@@ -1071,7 +1085,9 @@ impl AttemptEngine {
     /// Finalize a terminal attempt: remove the flowd-owned workspace,
     /// release the project's one slot, and settle the operation journal.
     fn cleanup_attempt(&self, record: &AttemptRecord) {
-        self.remove_workspace(&record.workspace);
+        if record.manifest.gate_eligible {
+            self.remove_workspace(&record.project_id, record.execution_id);
+        }
         self.release_slot(&record.project_id, record.execution_id);
         match record.status {
             AttemptStatus::Succeeded => {
@@ -1250,6 +1266,9 @@ impl ExecutionBackend for AttemptEngine {
         match result {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
+                if intent.workspace.is_none() {
+                    self.remove_workspace(&project.project_id, execution_id);
+                }
                 self.release_slot(&project.project_id, execution_id);
                 self.transition_operation(
                     execution_id,
@@ -1268,6 +1287,8 @@ impl ExecutionBackend for AttemptEngine {
         &self,
         intent: &SubmitStepIntent,
     ) -> Result<StepSubmissionOutcome, ProtocolError> {
+        let attempt_lock = self.attempt_lock(intent.execution_id);
+        let _attempt_guard = attempt_lock.lock().unwrap();
         let now = (self.clock)();
         let mut record = self.load(intent.execution_id)?;
         if record.session_id != intent.session_id {
@@ -1446,6 +1467,8 @@ impl ExecutionBackend for AttemptEngine {
     }
 
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError> {
+        let attempt_lock = self.attempt_lock(execution_id);
+        let _attempt_guard = attempt_lock.lock().unwrap();
         let now = (self.clock)();
         let mut record = self.load(execution_id)?;
         if record.status.is_terminal() {
@@ -1523,6 +1546,14 @@ impl AttemptEngine {
                 ))
             }
         };
+        if let Some(binding) = &candidate {
+            if spec.source_oid != binding.candidate_oid {
+                return Err(ProtocolError::StalePrecondition(format!(
+                    "the tested source object {} differs from the candidate object {} intended for {}",
+                    spec.source_oid, binding.candidate_oid, binding.destination_ref
+                )));
+            }
+        }
 
         // Confined builder for a dockerfile: image spec.
         let build = if project.image.starts_with(forge_sandbox::DOCKERFILE_PREFIX) && gate_eligible

@@ -320,8 +320,24 @@ impl FlowdService {
     /// The canonical admission digest of a submitted intent: restricted
     /// RFC 8785 JCS, never a generic JSON serializer whose key ordering is
     /// unspecified (acceptance criterion of the manifest format).
-    fn intent_canonical_digest(spec: &ExecutionSpec) -> Result<String, Status> {
-        let value = serde_json::to_value(spec).map_err(|e| Status::internal(e.to_string()))?;
+    fn intent_canonical_digest(
+        spec: &ExecutionSpec,
+        workspace: &str,
+        destination_ref: &str,
+        staging_ref: &str,
+        candidate_oid: &str,
+    ) -> Result<String, Status> {
+        // Every caller-controlled field that can change the admitted effect
+        // belongs in the idempotency and one-action binding. In particular,
+        // a different candidate must not replay a previous admission merely
+        // because the execution spec happened to match.
+        let value = serde_json::json!({
+            "spec": spec,
+            "workspace": workspace,
+            "destination_ref": destination_ref,
+            "staging_ref": staging_ref,
+            "candidate_oid": candidate_oid,
+        });
         let canonical = forge_flowd_protocol::jcs::canonicalize_restricted(&value)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         Ok(forge_flowd_protocol::jcs::digest(&canonical))
@@ -601,7 +617,16 @@ impl Flowd for FlowdService {
         let idempotency_key = inner.idempotency_key;
 
         // Canonical digest for one-action binding and idempotency checking
-        let canonical_digest = {
+        let canonical_digest = if let Some(execution_id) = inner.execution_id.as_ref() {
+            let value = serde_json::json!({
+                "spec": spec,
+                "execution_id": OperationId::from(execution_id.clone()).to_string(),
+                "step_id": inner.step_id,
+            });
+            let canonical = forge_flowd_protocol::jcs::canonicalize_restricted(&value)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            forge_flowd_protocol::jcs::digest(&canonical)
+        } else {
             let json = serde_json::to_string(&spec).unwrap_or_default();
             session::hex_encode(&session::sha256_digest(json.as_bytes()))
         };
@@ -1092,7 +1117,13 @@ impl Flowd for FlowdService {
 
         // Canonical intent digest: restricted RFC 8785 JCS — the versioned
         // normalization including defaults; never a generic serializer.
-        let canonical_digest = Self::intent_canonical_digest(&spec)?;
+        let canonical_digest = Self::intent_canonical_digest(
+            &spec,
+            &inner.workspace,
+            &inner.destination_ref,
+            &inner.staging_ref,
+            &inner.candidate_oid,
+        )?;
 
         // Durable admission: reserves one execution slot (run capacity) and
         // the session quota, or returns RESOURCE_EXHAUSTED without creating
@@ -1122,14 +1153,24 @@ impl Flowd for FlowdService {
         // Preparation is itself a durably admitted operation, admitted as
         // control (no second run slot: the attempt holds the one).
         let prep_key = format!("{}:prep", idempotency_key);
-        let (preparation_operation_id, _, _) = self.session_store.admit_operation(
+        let preparation = self.session_store.admit_operation(
             &token,
             "run.submit",
             Some(&spec.project_id),
             &prep_key,
             &canonical_digest,
             false,
-        )?;
+        );
+        let (preparation_operation_id, _, _) = match preparation {
+            Ok(admission) => admission,
+            Err(status) => {
+                let _ = self
+                    .session_store
+                    .durable()
+                    .transition_operation_status(&execution_id, OperationStatus::Refused);
+                return Err(status);
+            }
+        };
 
         let intent = forge_flowd_protocol::BeginExecutionIntent {
             spec,
@@ -1144,9 +1185,21 @@ impl Flowd for FlowdService {
                 .unwrap_or_default()
                 .as_secs(),
         };
-        let outcome = backend
-            .begin(&intent, execution_id, preparation_operation_id)
-            .map_err(Self::status_from_protocol_error)?;
+        let outcome = match backend.begin(&intent, execution_id, preparation_operation_id) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // The engine may reject before it takes a project slot (in
+                // particular RESOURCE_EXHAUSTED). An admitted operation must
+                // not remain pending or keep session capacity in that case.
+                for id in [execution_id, preparation_operation_id] {
+                    let _ = self
+                        .session_store
+                        .durable()
+                        .transition_operation_status(&id, OperationStatus::Refused);
+                }
+                return Err(Self::status_from_protocol_error(error));
+            }
+        };
 
         Ok(TonicResponse::new(BeginExecutionResponse {
             execution_id: Some(outcome.execution_id.into()),
@@ -1308,6 +1361,45 @@ impl Flowd for FlowdService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_intent_digest_binds_candidate_and_workspace_fields() {
+        let spec = ExecutionSpec {
+            project_id: "ctl".to_string(),
+            source_oid: "a".repeat(40),
+            ..ExecutionSpec::default()
+        };
+        let digest = FlowdService::intent_canonical_digest(
+            &spec,
+            "",
+            "refs/heads/main",
+            "refs/heads/staging/one",
+            &"a".repeat(40),
+        )
+        .unwrap();
+        assert_ne!(
+            digest,
+            FlowdService::intent_canonical_digest(
+                &spec,
+                "",
+                "refs/heads/main",
+                "refs/heads/staging/two",
+                &"a".repeat(40),
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            digest,
+            FlowdService::intent_canonical_digest(
+                &spec,
+                "/mutable/workspace",
+                "refs/heads/main",
+                "refs/heads/staging/one",
+                &"a".repeat(40),
+            )
+            .unwrap()
+        );
+    }
 
     #[test]
     fn session_context_conversion_roundtrip() {
