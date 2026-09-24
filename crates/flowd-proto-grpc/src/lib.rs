@@ -331,6 +331,10 @@ impl FlowdService {
             forge_flowd_protocol::ProtocolError::Protocol(m) => Status::internal(m),
             forge_flowd_protocol::ProtocolError::MessageTooLarge(m) => Status::invalid_argument(m),
             forge_flowd_protocol::ProtocolError::ResultExpired(m) => Status::failed_precondition(m),
+            forge_flowd_protocol::ProtocolError::UnsupportedProtocol(m) => Status::unimplemented(m),
+            forge_flowd_protocol::ProtocolError::Cancelling(m) => {
+                Status::failed_precondition(format!("cancelling: {m}"))
+            }
         }
     }
 
@@ -494,6 +498,18 @@ impl FlowdService {
             ProtocolError::ResultExpired(msg) => (
                 pb::ProtocolErrorCode::ResultExpired,
                 msg,
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::UnsupportedProtocol(msg) => (
+                pb::ProtocolErrorCode::Protocol,
+                format!("unsupported protocol: {msg}"),
+                String::new(),
+                String::new(),
+            ),
+            ProtocolError::Cancelling(msg) => (
+                pb::ProtocolErrorCode::CancelledError,
+                format!("cancelling: {msg}"),
                 String::new(),
                 String::new(),
             ),

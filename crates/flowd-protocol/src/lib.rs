@@ -1172,6 +1172,10 @@ pub enum ProtocolError {
     MessageTooLarge(String),
     #[error("result expired: {0}")]
     ResultExpired(String),
+    #[error("unsupported protocol or capability: {0}")]
+    UnsupportedProtocol(String),
+    #[error("cancelling: {0}")]
+    Cancelling(String),
 }
 
 /// Request/Response envelopes for the minimal RPC surface.

@@ -82,7 +82,7 @@ pub const GLOBAL_CONFIG_RELATIVE: &str = "forgectl/config.yaml";
 
 /// How the global file is spelled in a diagnostic when its real path is not
 /// known — [`GlobalConfig::parse`] has only the text.
-const GLOBAL_CONFIG_DISPLAY: &str = "~/.config/forgectl/config.yaml";
+pub(crate) const GLOBAL_CONFIG_DISPLAY: &str = "~/.config/forgectl/config.yaml";
 
 /// The node key's name when nothing configures it: beside the config file, the
 /// way ssh keeps a key beside the identity that uses it.
@@ -92,6 +92,8 @@ const DEFAULT_NODE_KEY_NAME: &str = "node.key";
 /// `docs/technical/daemon.md` §5.1's own default, repeated here as the value
 /// [`Config::flowd_socket`] falls back to.
 pub const DEFAULT_FLOWD_SOCKET: &str = "/run/flowd/flowd.sock";
+pub const DEFAULT_FLOWD_ENDPOINT: &str = "https://127.0.0.1:7443";
+pub const DEFAULT_FLOWD_INSTALLATION: &str = "installation-42";
 
 // --- Layers ---
 
@@ -192,6 +194,13 @@ const ENV_NAMES: &[&str] = &[
     ENV_LOG_RETENTION_DAYS,
     ENV_LOG_GREP_HORIZON_DAYS,
     ENV_LOG_COMPRESS_BEYOND_HORIZON,
+    ENV_FLOWD_SOCKET,
+    ENV_FLOWD_ENDPOINT,
+    ENV_FLOWD_INSTALLATION,
+    ENV_FLOWD_TRUST_FILE,
+    ENV_FLOWD_CREDENTIAL_FILE,
+    ENV_FLOWD_TOKEN,
+    ENV_FLOWD_TLS_DOMAIN,
 ];
 
 const ENV_TRUNK: &str = "FORGECTL_TRUNK";
@@ -210,6 +219,13 @@ const ENV_CLUSTER_SECRET_ENV: &str = "FORGECTL_CLUSTER_SECRET_ENV";
 const ENV_LOG_RETENTION_DAYS: &str = "FORGECTL_LOG_RETENTION_DAYS";
 const ENV_LOG_GREP_HORIZON_DAYS: &str = "FORGECTL_LOG_GREP_HORIZON_DAYS";
 const ENV_LOG_COMPRESS_BEYOND_HORIZON: &str = "FORGECTL_LOG_COMPRESS_BEYOND_HORIZON";
+const ENV_FLOWD_SOCKET: &str = "FLOWD_SOCKET";
+const ENV_FLOWD_ENDPOINT: &str = "FLOWD_ENDPOINT";
+const ENV_FLOWD_INSTALLATION: &str = "FLOWD_INSTALLATION";
+const ENV_FLOWD_TRUST_FILE: &str = "FLOWD_TRUST_FILE";
+const ENV_FLOWD_CREDENTIAL_FILE: &str = "FLOWD_CREDENTIAL_FILE";
+const ENV_FLOWD_TOKEN: &str = "FLOWD_TOKEN";
+const ENV_FLOWD_TLS_DOMAIN: &str = "FLOWD_TLS_DOMAIN";
 
 /// A snapshot of the `FORGECTL_*` variables this resolver knows.
 ///
@@ -524,6 +540,18 @@ impl Default for GlobalConfig {
 pub struct FlowdSection {
     #[serde(default)]
     pub socket: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub installation: String,
+    #[serde(default)]
+    pub trust_file: String,
+    #[serde(default)]
+    pub credential_file: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub tls_domain: String,
 }
 
 /// This node's identity on disk.
@@ -626,7 +654,9 @@ fn default_grep_horizon_days() -> u32 {
 // The inventories and the `Which` enum live in `crate::config_keys` — a pure
 // data-and-enum extraction with no behaviour moved, made purely to stay under
 // this workspace's per-file navigation ceiling (`tests/source_layout.rs`).
-use crate::config_keys::Which;
+use crate::config_keys::{
+    check_layer_keys, no_empty_entries, quoted_list, validate_branch, validate_env_pointer, Which,
+};
 
 // --- Reading a file ---
 
@@ -899,156 +929,6 @@ fn declared_version(text: &str) -> u32 {
 /// has never heard of without a word, so the file has to be walked for its
 /// shape before it is read for its values.
 ///
-/// All offenders are reported at once, sorted by path: a file with three
-/// mistakes should cost one round trip, not three.
-fn check_layer_keys(text: &str, file: &str, which: Which) -> Result<(), String> {
-    let shape: Shape = yaml::parse(text).map_err(|e| format!("{}:\n{}", file, e))?;
-    let mut check = KeyCheck {
-        file,
-        which,
-        problems: Vec::new(),
-    };
-    check.walk(&shape, "");
-    if check.problems.is_empty() {
-        return Ok(());
-    }
-    Err(check.problems.join("\n"))
-}
-
-/// A configuration file reduced to its shape: which mappings hold which keys,
-/// with every scalar collapsed to nothing.
-///
-/// `untagged` tries the variants in declaration order, so a mapping is a
-/// [`Shape::Map`], a list is a [`Shape::Seq`], and everything else is a scalar
-/// this check has no opinion about. It is deliberately not the real
-/// [`ProjectConfig`], because the whole point is to see the keys serde is
-/// about to throw away.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum Shape {
-    Map(BTreeMap<String, Shape>),
-    Seq(Vec<Shape>),
-    /// The payload is where serde puts the value it consumed. Nothing reads
-    /// it: a scalar's *key* was checked by the mapping that holds it.
-    Scalar(#[allow(dead_code)] serde::de::IgnoredAny),
-}
-
-/// One walk over one file's shape.
-struct KeyCheck<'a> {
-    file: &'a str,
-    which: Which,
-    problems: Vec<String>,
-}
-
-impl KeyCheck<'_> {
-    fn walk(&mut self, node: &Shape, path: &str) {
-        match node {
-            Shape::Map(entries) => {
-                // A mapping at a path with no inventory is a mapping this
-                // build knows nothing about — an element of `peers` if
-                // somebody wrote one as a mapping — and guessing at its keys
-                // would refuse a file for the wrong reason.
-                let Some(allowed) = self.allowed_at(path) else {
-                    return;
-                };
-                for (key, value) in entries {
-                    if !allowed.contains(&key.as_str()) {
-                        let problem = self.unknown(path, key, allowed);
-                        self.problems.push(problem);
-                        continue;
-                    }
-                    self.walk(value, &join(path, key));
-                }
-            }
-            Shape::Seq(items) => {
-                let path = format!("{}[]", path);
-                for item in items {
-                    self.walk(item, &path);
-                }
-            }
-            Shape::Scalar(_) => {}
-        }
-    }
-
-    /// The keys the mapping at `path` may hold. The empty path is the file
-    /// itself, whose inventory is the layer's.
-    fn allowed_at(&self, path: &str) -> Option<&'static [&'static str]> {
-        if path.is_empty() {
-            return Some(self.which.inventories().0);
-        }
-        self.which
-            .sections()
-            .iter()
-            .find(|(name, _)| *name == path)
-            .map(|(_, keys)| *keys)
-    }
-
-    fn unknown(&self, path: &str, key: &str, allowed: &[&str]) -> String {
-        // `capability_grants` moved off forgectl's own config entirely
-        // (`flowd-switch-run-executor`): it is no longer a key either layer
-        // may hold, in either file, so the generic "unknown key" message
-        // (which lists what *is* valid, not where this one went) would leave
-        // an operator upgrading from before this feature to guess. Named
-        // explicitly instead, at the top level of either layer.
-        if path.is_empty() && key == "capability_grants" {
-            return format!(
-                "{} sets 'capability_grants', which is no longer a forgectl config key. \
-                 Capability grants live in /etc/flowd/config.yaml's own 'capability_grants' \
-                 section now (docs/technical/daemon.md \u{a7}5.1) \u{2014} flowd's config, not \
-                 forgectl's. Move it there and remove it from {}.",
-                self.file, self.file
-            );
-        }
-        let (mine, theirs) = self.which.inventories();
-        if path.is_empty() && theirs.contains(&key) {
-            return misplaced_key(self.file, key, self.which);
-        }
-        let inventory = if path.is_empty() {
-            format!("The {} keys are: {}", self.which.word(), mine.join(", "))
-        } else {
-            format!("The keys under '{}' are: {}", path, allowed.join(", "))
-        };
-        format!(
-            "{} sets '{}', which forgectl does not know. {}. A key nobody reads is a \
-             setting that silently does nothing, which is why this is an error rather \
-             than a warning.",
-            self.file,
-            join(path, key),
-            inventory
-        )
-    }
-}
-
-/// The dotted path of `key` inside the mapping at `path`.
-fn join(path: &str, key: &str) -> String {
-    if path.is_empty() {
-        key.to_string()
-    } else {
-        format!("{}.{}", path, key)
-    }
-}
-
-/// The two refusals criterion 4 asks for. Each one names the key, the layer it
-/// was found in, and the layer it belongs to — and says *why* the split falls
-/// where it does, because the rule is not arbitrary and a reader who
-/// understands it will not make the mistake twice.
-fn misplaced_key(file: &str, key: &str, which: Which) -> String {
-    match which {
-        Which::Project => format!(
-            "{} sets '{}', but '{}' is a global-only key: it belongs to the operator \
-             running this node, not to the project, and this file is committed for every \
-             clone to read. Move it to {}.",
-            file, key, key, GLOBAL_CONFIG_DISPLAY
-        ),
-        Which::Global => format!(
-            "{} sets '{}', but '{}' is a project-only key: every node working on this \
-             repository has to agree on it, so it belongs in the committed {} at the code \
-             repo root.",
-            file, key, key, PROJECT_CONFIG_NAME
-        ),
-    }
-}
-
 /// Read a file that is allowed not to exist.
 fn read_optional(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
@@ -1056,69 +936,6 @@ fn read_optional(path: &Path) -> Result<Option<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("could not read {}: {}", path.display(), e)),
     }
-}
-
-fn no_empty_entries(values: &[String], field: &str, file: &str) -> Result<(), String> {
-    if values.iter().any(String::is_empty) {
-        return Err(format!(
-            "{} has an empty entry in '{}'. An empty value is not a setting, and it is \
-             almost always a stray '-' left behind by an edit.",
-            file, field
-        ));
-    }
-    Ok(())
-}
-
-/// A branch name is spliced into `git checkout` and `git merge`, so the two
-/// shapes that would be read as something other than a branch are refused
-/// here rather than at the git call, where the diagnostic is git's.
-fn validate_branch(branch: &str, file: &str) -> Result<(), String> {
-    if branch.chars().any(char::is_whitespace) || branch.starts_with('-') {
-        return Err(format!(
-            "{} sets 'trunk' to '{}', which is not a usable branch name: it is spliced \
-             into 'git checkout' and 'git merge', so whitespace in it, or a leading '-', \
-             would be read as flags rather than as a branch.",
-            file, branch
-        ));
-    }
-    Ok(())
-}
-
-/// A credential pointer is the *name* of an environment variable and nothing
-/// else. The `=` case gets its own sentence because it is not a typo — it is
-/// somebody one commit away from publishing a token.
-fn validate_env_pointer(name: &str, what: &str, file: &str) -> Result<(), String> {
-    if name.contains('=') {
-        return Err(format!(
-            "{} sets the {} '{}', which carries a value. These are environment variable \
-             names, never values: forgectl reads the value from the environment at the \
-             moment it needs it, so the secret never lands in a file that gets copied, \
-             committed or backed up. Write the name alone and export the value in your \
-             shell.",
-            file, what, name
-        ));
-    }
-    let mut chars = name.chars();
-    let head_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-    let tail_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !head_ok || !tail_ok {
-        return Err(format!(
-            "{} sets the {} '{}', which is not a usable environment variable name. A \
-             name is a letter or underscore followed by letters, digits and underscores, \
-             because that is what a shell can export.",
-            file, what, name
-        ));
-    }
-    Ok(())
-}
-
-fn quoted_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
-    values
-        .map(|v| format!("'{}'", v))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 // --- Finding the files ---
@@ -1288,6 +1105,12 @@ pub struct Config {
     /// `/run/flowd/flowd.sock`, the daemon.md-documented path, when no layer
     /// sets one. See [`GlobalConfig::flowd`].
     pub flowd_socket: Resolved<PathBuf>,
+    pub flowd_endpoint: Resolved<String>,
+    pub flowd_installation: Resolved<String>,
+    pub flowd_trust_file: Resolved<Option<PathBuf>>,
+    pub flowd_credential_file: Resolved<Option<PathBuf>>,
+    pub flowd_token: Resolved<Option<String>>,
+    pub flowd_tls_domain: Resolved<Option<String>>,
     // Facts about the resolution rather than keys of it.
     pub project_root: Option<PathBuf>,
     pub project_file: Option<PathBuf>,
@@ -1349,6 +1172,12 @@ impl Default for Config {
             log_grep_horizon_days: Resolved::default_of(default_grep_horizon_days()),
             log_compress_beyond_horizon: Resolved::default_of(false),
             flowd_socket: Resolved::default_of(PathBuf::from(DEFAULT_FLOWD_SOCKET)),
+            flowd_endpoint: Resolved::default_of(DEFAULT_FLOWD_ENDPOINT.to_string()),
+            flowd_installation: Resolved::default_of(DEFAULT_FLOWD_INSTALLATION.to_string()),
+            flowd_trust_file: Resolved::default_of(None),
+            flowd_credential_file: Resolved::default_of(None),
+            flowd_token: Resolved::default_of(None),
+            flowd_tls_domain: Resolved::default_of(None),
             project_root: None,
             project_file: None,
             global_file: None,
@@ -1358,6 +1187,48 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Whether flowd v1 protocol is explicitly configured.
+    ///
+    /// Per migration invariants, when `flowd.socket` is explicitly configured
+    /// without v2 endpoint settings, v1 is used. If v2 endpoint or TLS settings
+    /// are configured, or by default, v2 is used.
+    pub fn is_flowd_v1(&self) -> bool {
+        self.flowd_socket.is_set() && !self.flowd_endpoint.is_set()
+    }
+
+    /// Construct the `Endpoint` specification for flowd v2.
+    pub fn flowd_endpoint_spec(&self) -> forge_flowd_protocol::Endpoint {
+        let address = if self.flowd_endpoint.value.is_empty() {
+            DEFAULT_FLOWD_ENDPOINT.to_string()
+        } else {
+            self.flowd_endpoint.value.clone()
+        };
+        let installation = if self.flowd_installation.value.is_empty() {
+            DEFAULT_FLOWD_INSTALLATION.to_string()
+        } else {
+            self.flowd_installation.value.clone()
+        };
+        let trust = self
+            .flowd_trust_file
+            .value
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("platform-config://flowd/{}/trust", installation));
+        let session = self
+            .flowd_credential_file
+            .value
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "runtime-credential://flowd/current-session".to_string());
+
+        forge_flowd_protocol::Endpoint {
+            address,
+            installation,
+            trust,
+            session,
+        }
+    }
+
     /// The image `run-ci`/`ci-exec` confine the CI command in: `ci.image` if
     /// any layer set it, else `sandbox.image` — the agent's — else empty,
     /// which the caller reads as "refuse and name both keys". This is the
@@ -1686,6 +1557,42 @@ fn apply_global(config: &mut Config, global: &GlobalConfig) {
             layer: Layer::Global,
         };
     }
+    if !global.flowd.endpoint.is_empty() {
+        config.flowd_endpoint = Resolved {
+            value: global.flowd.endpoint.clone(),
+            layer: Layer::Global,
+        };
+    }
+    if !global.flowd.installation.is_empty() {
+        config.flowd_installation = Resolved {
+            value: global.flowd.installation.clone(),
+            layer: Layer::Global,
+        };
+    }
+    if !global.flowd.trust_file.is_empty() {
+        config.flowd_trust_file = Resolved {
+            value: Some(PathBuf::from(&global.flowd.trust_file)),
+            layer: Layer::Global,
+        };
+    }
+    if !global.flowd.credential_file.is_empty() {
+        config.flowd_credential_file = Resolved {
+            value: Some(PathBuf::from(&global.flowd.credential_file)),
+            layer: Layer::Global,
+        };
+    }
+    if !global.flowd.token.is_empty() {
+        config.flowd_token = Resolved {
+            value: Some(global.flowd.token.clone()),
+            layer: Layer::Global,
+        };
+    }
+    if !global.flowd.tls_domain.is_empty() {
+        config.flowd_tls_domain = Resolved {
+            value: Some(global.flowd.tls_domain.clone()),
+            layer: Layer::Global,
+        };
+    }
     // The log numbers are the one place where "set" cannot be read off the
     // value: `0` days and `false` are meaningful settings, not absence. So the
     // section is compared against its own default as a whole — a file that
@@ -1872,6 +1779,48 @@ fn apply_env(config: &mut Config, env: &Env) -> Result<(), String> {
     if let Some(value) = env.get(ENV_LOG_COMPRESS_BEYOND_HORIZON) {
         config.log_compress_beyond_horizon = Resolved {
             value: parse_flag(ENV_LOG_COMPRESS_BEYOND_HORIZON, value)?,
+            layer: Layer::Env,
+        };
+    }
+    if let Some(value) = env.get(ENV_FLOWD_SOCKET) {
+        config.flowd_socket = Resolved {
+            value: PathBuf::from(value),
+            layer: Layer::Env,
+        };
+    }
+    if let Some(value) = env.get(ENV_FLOWD_ENDPOINT) {
+        config.flowd_endpoint = Resolved {
+            value: value.to_string(),
+            layer: Layer::Env,
+        };
+    }
+    if let Some(value) = env.get(ENV_FLOWD_INSTALLATION) {
+        config.flowd_installation = Resolved {
+            value: value.to_string(),
+            layer: Layer::Env,
+        };
+    }
+    if let Some(value) = env.get(ENV_FLOWD_TRUST_FILE) {
+        config.flowd_trust_file = Resolved {
+            value: Some(PathBuf::from(value)),
+            layer: Layer::Env,
+        };
+    }
+    if let Some(value) = env.get(ENV_FLOWD_CREDENTIAL_FILE) {
+        config.flowd_credential_file = Resolved {
+            value: Some(PathBuf::from(value)),
+            layer: Layer::Env,
+        };
+    }
+    if let Some(value) = env.get(ENV_FLOWD_TOKEN) {
+        config.flowd_token = Resolved {
+            value: Some(value.to_string()),
+            layer: Layer::Env,
+        };
+    }
+    if let Some(value) = env.get(ENV_FLOWD_TLS_DOMAIN) {
+        config.flowd_tls_domain = Resolved {
+            value: Some(value.to_string()),
             layer: Layer::Env,
         };
     }

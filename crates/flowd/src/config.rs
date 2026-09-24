@@ -128,6 +128,21 @@ pub struct FlowdConfig {
     /// Distinct from TLS credentials, trunk-push SSH key, and node pairing keys.
     #[serde(default)]
     pub receipt_key: Option<PathBuf>,
+    /// Flowd v2 transport address (e.g. `https://127.0.0.1:7443`).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Server TLS certificate path for server-authenticated TLS.
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    /// Server TLS private key path for server-authenticated TLS.
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    /// Expected installation identity (e.g. `installation-42`).
+    #[serde(default)]
+    pub installation: Option<String>,
+    /// Root path for durable store objects.
+    #[serde(default)]
+    pub durable_root: Option<PathBuf>,
 }
 
 /// `/etc/flowd/config.yaml`'s `push:` section (§5.1) — `merge-feature`'s

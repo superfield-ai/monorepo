@@ -109,6 +109,7 @@
             },
             flowd: FlowdSection {
                 socket: "/run/flowd/flowd.sock".to_string(),
+                ..Default::default()
             },
         }
     }

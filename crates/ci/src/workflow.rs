@@ -101,6 +101,7 @@ pub struct CiExecWorkflow<'a> {
     pub slots: usize,
     /// Unix seconds; the run's log partition follows from it.
     pub now: u64,
+    pub flowd_client_config: Option<&'a forge_flowd_client::FlowdClientConfig>,
 }
 
 /// Run every step of `request.steps`, in order, holding one worktree and one
@@ -119,6 +120,10 @@ pub struct CiExecWorkflow<'a> {
 pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, String> {
     if request.steps.is_empty() {
         return Err("ci.workflow has no steps to run".to_string());
+    }
+
+    if let Some(client_config) = request.flowd_client_config {
+        return ci_exec_workflow_v2(request, client_config);
     }
 
     // Same reasoning and the same guard position as `ci_exec`: an unconfined
@@ -354,6 +359,127 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
         cleaned_up,
         cleanup_note,
     })))
+}
+
+fn ci_exec_workflow_v2(
+    request: &CiExecWorkflow<'_>,
+    client_config: &forge_flowd_client::FlowdClientConfig,
+) -> Result<CiExecResult, String> {
+    use forge_flowd_client::{BeginExecutionOptions, ClientError, FlowdClient, GrpcFlowdClient};
+    use forge_flowd_protocol::{ExecutionSpec, ProtocolError};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to initialize tokio runtime: {e}"))?;
+
+    rt.block_on(async {
+        let client = GrpcFlowdClient::connect(client_config)
+            .await
+            .map_err(|e| format!("flowd v2 connect failed: {e}"))?;
+
+        let spec = ExecutionSpec {
+            project_id: request.project.to_string(),
+            workflow_digest: request.workflow_hash.to_string(),
+            source_oid: request.sha.to_string(),
+            execution_profile: "ci-unprivileged".to_string(),
+            commands: request.steps.iter().map(|s| s.run.clone()).collect(),
+            env: std::collections::HashMap::new(),
+            capabilities: request
+                .steps
+                .iter()
+                .flat_map(|s| s.capabilities.clone())
+                .collect(),
+            secrets: request
+                .steps
+                .iter()
+                .flat_map(|s| s.secrets.clone())
+                .collect(),
+            cache: Vec::new(),
+            ..Default::default()
+        };
+
+        let begin_key = format!(
+            "exec:{}:{}:{}",
+            request.project, request.sha, request.workflow_hash
+        );
+
+        let (execution_id, _prep_id, _manifest_digest, _step_ids) = match client
+            .begin_execution(spec.clone(), begin_key, BeginExecutionOptions::default())
+            .await
+        {
+            Ok(res) => res,
+            Err(ClientError::Protocol(ProtocolError::ResourceExhausted(_))) => {
+                return Ok(CiExecResult::Busy { total: 1 });
+            }
+            Err(e) => {
+                return Err(format!("begin_execution failed: {e}"));
+            }
+        };
+
+        let mut overall_success = true;
+        let mut overall_exit_code = Some(0);
+        let mut step_outcomes = Vec::new();
+        let mut failed_step = None;
+        let start_time = now_secs();
+
+        for step in request.steps {
+            let step_key = format!(
+                "step:{}:{}:{}",
+                execution_id,
+                step.name,
+                forge_flowd_protocol::jcs::digest(&step.run)
+            );
+
+            let sub = match client
+                .submit_step(spec.clone(), step_key, execution_id, step.name.clone())
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    return Err(format!("submit_step '{}' failed: {e}", step.name));
+                }
+            };
+
+            let code = sub.exit_code.unwrap_or(0);
+            let success = code == 0;
+            step_outcomes.push(serde_json::json!({
+                "step": step.name,
+                "exit_code": code,
+                "success": success,
+            }));
+
+            if !success {
+                overall_success = false;
+                overall_exit_code = sub.exit_code;
+                failed_step = Some(step.name.clone());
+                break;
+            }
+        }
+
+        let ended_all = now_secs();
+
+        Ok(CiExecResult::Ran(Box::new(CiExecReport {
+            conclusion: if overall_success {
+                StepConclusion::Success
+            } else {
+                StepConclusion::Failure
+            },
+            exit_code: overall_exit_code,
+            outcome: serde_json::json!({
+                "success": overall_success,
+                "steps": step_outcomes,
+                "failed_step": failed_step,
+            }),
+            log: None,
+            log_note: None,
+            slot: 0,
+            duration_secs: ended_all.saturating_sub(start_time),
+            cost: RunCost::default(),
+            cleaned_up: true,
+            cleanup_note: None,
+        })))
+    })
 }
 
 #[cfg(test)]
