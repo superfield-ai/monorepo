@@ -2,6 +2,8 @@
 
 use super::pb;
 use super::StoredOperation;
+use forge_flowd_protocol::AttemptRecord;
+use forge_flowd_protocol::AttemptStepStatus;
 use forge_flowd_protocol::{
     CacheMount, CancelResult, CancellationResult, ExecutionSpec, ExecutionState, GateAction,
     LeaseRenewal, OneActionBinding, OperationEvent, OperationId, OperationResult, OperationState,
@@ -658,5 +660,63 @@ impl From<pb::ProtocolError> for ProtocolError {
             pb::ProtocolErrorCode::ResultExpired => ProtocolError::ResultExpired(err.message),
             _ => ProtocolError::Protocol(err.message),
         }
+    }
+}
+
+/// `Some(s)` when `s` is non-empty — proto string fields default to `""`,
+/// and an empty value means "not provided".
+pub(crate) fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+/// Build the wire `ExecutionState` from the authority-owned attempt record —
+/// the daemon's record of the attempt is the only source of this view.
+pub(crate) fn execution_state_from_record(record: AttemptRecord) -> pb::ExecutionState {
+    pb::ExecutionState {
+        execution_id: Some(record.execution_id.into()),
+        status: record.status.as_str().to_string(),
+        resolved_manifest_digest: record.manifest_digest.clone(),
+        required_step_ids: record.manifest.required_step_ids.clone(),
+        steps: record
+            .steps
+            .iter()
+            .map(|s| {
+                let step_status = match s.status {
+                    AttemptStepStatus::Pending => pb::OperationStatus::Accepted as i32,
+                    AttemptStepStatus::Running => pb::OperationStatus::Running as i32,
+                    AttemptStepStatus::Succeeded => pb::OperationStatus::Succeeded as i32,
+                    AttemptStepStatus::Failed => pb::OperationStatus::Failed as i32,
+                    AttemptStepStatus::Skipped => pb::OperationStatus::Cancelled as i32,
+                };
+                pb::StepState {
+                    step_id: s.step_id.clone(),
+                    status: step_status,
+                    operation_id: Some(s.operation_id.unwrap_or(record.execution_id).into()),
+                    exit_code: s.exit_code.unwrap_or(-1),
+                    started_at: s.started_at.unwrap_or(0),
+                    finished_at: s.finished_at.unwrap_or(0),
+                }
+            })
+            .collect(),
+        current_step_operation_id: Some(
+            record
+                .steps
+                .iter()
+                .find(|s| s.status == AttemptStepStatus::Running)
+                .and_then(|s| s.operation_id)
+                .unwrap_or(record.execution_id)
+                .into(),
+        ),
+        current_step_id: record
+            .next_step_id()
+            .map(str::to_string)
+            .unwrap_or_default(),
+        created_at: record.created_at,
+        started_at: record.started_at.unwrap_or(0),
+        finished_at: record.finished_at.unwrap_or(0),
+        failure_reason: record.failure_reason.unwrap_or_default(),
+        workspace_path: record.workspace,
+        source_oid: record.manifest.source_oid,
+        workflow_digest: record.manifest_digest.clone(),
     }
 }

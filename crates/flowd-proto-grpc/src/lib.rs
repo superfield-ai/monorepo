@@ -7,6 +7,7 @@ pub mod pb {
 }
 
 mod convert;
+use convert::{execution_state_from_record, non_empty};
 pub mod durable;
 pub mod session;
 pub use durable::{AuditRecord, DurableConfig, DurableError, DurableStore};
@@ -222,10 +223,11 @@ pub struct ServerSession {
 }
 
 /// gRPC service implementation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FlowdService {
     server_info: ServerInfo,
     session_store: SessionStore,
+    execution: Option<Arc<dyn forge_flowd_protocol::ExecutionBackend>>,
 }
 
 impl FlowdService {
@@ -238,6 +240,7 @@ impl FlowdService {
                 profiles: vec!["ci-unprivileged".to_string()],
             },
             session_store: SessionStore::new(installation),
+            execution: None,
         }
     }
 
@@ -250,6 +253,7 @@ impl FlowdService {
                 profiles: vec!["ci-unprivileged".to_string()],
             },
             session_store,
+            execution: None,
         }
     }
 
@@ -260,6 +264,91 @@ impl FlowdService {
     pub fn with_session_store(mut self, session_store: SessionStore) -> Self {
         self.session_store = session_store;
         self
+    }
+
+    /// Attach the authority-owned execution backend
+    /// (`flowd-v2-execution-attempts-provenance`). Without one, the
+    /// execution methods refuse outright: the service never invents an
+    /// executor.
+    pub fn with_execution_backend(
+        mut self,
+        execution: Arc<dyn forge_flowd_protocol::ExecutionBackend>,
+    ) -> Self {
+        self.execution = Some(execution);
+        self
+    }
+
+    pub fn execution_backend(&self) -> Option<&Arc<dyn forge_flowd_protocol::ExecutionBackend>> {
+        self.execution.as_ref()
+    }
+
+    /// Map a backend [`ProtocolError`] onto the gRPC status that preserves
+    /// the distinct cause families §8.4 names.
+    pub fn status_from_protocol_error(err: forge_flowd_protocol::ProtocolError) -> Status {
+        match err {
+            forge_flowd_protocol::ProtocolError::Unauthenticated(m) => Status::unauthenticated(m),
+            forge_flowd_protocol::ProtocolError::WrongIdentity { expected, got } => {
+                Status::unauthenticated(format!(
+                    "wrong identity: expected {}, got {}",
+                    expected, got
+                ))
+            }
+            forge_flowd_protocol::ProtocolError::PolicyDenied(m) => Status::permission_denied(m),
+            forge_flowd_protocol::ProtocolError::InvalidRequest(m) => {
+                if m.starts_with("execution not found") {
+                    Status::not_found(m)
+                } else {
+                    Status::invalid_argument(m)
+                }
+            }
+            forge_flowd_protocol::ProtocolError::ResourceExhausted(m) => {
+                Status::resource_exhausted(m)
+            }
+            forge_flowd_protocol::ProtocolError::StalePrecondition(m) => {
+                Status::failed_precondition(m)
+            }
+            forge_flowd_protocol::ProtocolError::Unavailable(m) => Status::unavailable(m),
+            forge_flowd_protocol::ProtocolError::ExecutionFailed(m) => Status::internal(m),
+            forge_flowd_protocol::ProtocolError::Cancelled(m) => Status::cancelled(m),
+            forge_flowd_protocol::ProtocolError::UnknownOutcome(m) => Status::unknown(m),
+            forge_flowd_protocol::ProtocolError::Protocol(m) => Status::internal(m),
+            forge_flowd_protocol::ProtocolError::MessageTooLarge(m) => Status::invalid_argument(m),
+            forge_flowd_protocol::ProtocolError::ResultExpired(m) => Status::failed_precondition(m),
+        }
+    }
+
+    /// The canonical admission digest of a submitted intent: restricted
+    /// RFC 8785 JCS, never a generic JSON serializer whose key ordering is
+    /// unspecified (acceptance criterion of the manifest format).
+    fn intent_canonical_digest(
+        spec: &ExecutionSpec,
+        workspace: &str,
+        destination_ref: &str,
+        staging_ref: &str,
+        candidate_oid: &str,
+    ) -> Result<String, Status> {
+        // Every caller-controlled field that can change the admitted effect
+        // belongs in the idempotency and one-action binding. In particular,
+        // a different candidate must not replay a previous admission merely
+        // because the execution spec happened to match.
+        let value = serde_json::json!({
+            "spec": spec,
+            "workspace": workspace,
+            "destination_ref": destination_ref,
+            "staging_ref": staging_ref,
+            "candidate_oid": candidate_oid,
+        });
+        let canonical = forge_flowd_protocol::jcs::canonicalize_restricted(&value)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        Ok(forge_flowd_protocol::jcs::digest(&canonical))
+    }
+
+    fn execution_backend_required(
+        &self,
+    ) -> Result<&Arc<dyn forge_flowd_protocol::ExecutionBackend>, Status> {
+        self.execution
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("execution backend not configured on this flowd"))
     }
 
     pub fn session_store(&self) -> &SessionStore {
@@ -528,10 +617,67 @@ impl Flowd for FlowdService {
         let idempotency_key = inner.idempotency_key;
 
         // Canonical digest for one-action binding and idempotency checking
-        let canonical_digest = {
+        let canonical_digest = if let Some(execution_id) = inner.execution_id.as_ref() {
+            let value = serde_json::json!({
+                "spec": spec,
+                "execution_id": OperationId::from(execution_id.clone()).to_string(),
+                "step_id": inner.step_id,
+            });
+            let canonical = forge_flowd_protocol::jcs::canonicalize_restricted(&value)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            forge_flowd_protocol::jcs::digest(&canonical)
+        } else {
             let json = serde_json::to_string(&spec).unwrap_or_default();
             session::hex_encode(&session::sha256_digest(json.as_bytes()))
         };
+
+        // Per-step submission against an admitted execution attempt
+        // (§7.1: "forge-ci/workctl submits each next step against that ID;
+        // flowd accepts only the next permitted step from the manifest").
+        if let Some(execution_id_pb) = inner.execution_id {
+            let execution_id: OperationId = execution_id_pb.into();
+            let step_id = inner.step_id;
+            let backend = self.execution_backend_required()?;
+
+            let (op_id, recovered, session_id) = self.session_store.admit_operation(
+                &token,
+                "run.submit",
+                Some(&spec.project_id),
+                &format!("{}:step:{}", idempotency_key, step_id),
+                &canonical_digest,
+                false,
+            )?;
+            if recovered {
+                return Ok(TonicResponse::new(SubmitRunResponse {
+                    operation_id: Some(op_id.into()),
+                    error: None,
+                    step_exit_code: -1,
+                    attempt_terminal: false,
+                    attempt_status: String::new(),
+                    remaining_step_ids: Vec::new(),
+                }));
+            }
+            let outcome = backend
+                .submit_step(&forge_flowd_protocol::SubmitStepIntent {
+                    execution_id,
+                    step_id,
+                    session_id,
+                    now: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                    operation_id: Some(op_id),
+                })
+                .map_err(Self::status_from_protocol_error)?;
+            return Ok(TonicResponse::new(SubmitRunResponse {
+                operation_id: Some(op_id.into()),
+                error: None,
+                step_exit_code: outcome.exit_code.unwrap_or(-1),
+                attempt_terminal: outcome.attempt_status.is_terminal(),
+                attempt_status: outcome.attempt_status.as_str().to_string(),
+                remaining_step_ids: outcome.remaining_step_ids,
+            }));
+        }
 
         // Transactional admission: checks quota, policy, one-action, and recovers idempotency
         let (op_id, recovered, session_id) = self.session_store.admit_operation(
@@ -547,6 +693,10 @@ impl Flowd for FlowdService {
             return Ok(TonicResponse::new(SubmitRunResponse {
                 operation_id: Some(op_id.into()),
                 error: None,
+                step_exit_code: -1,
+                attempt_terminal: false,
+                attempt_status: String::new(),
+                remaining_step_ids: Vec::new(),
             }));
         }
 
@@ -593,6 +743,10 @@ impl Flowd for FlowdService {
         Ok(TonicResponse::new(SubmitRunResponse {
             operation_id: Some(op_id.into()),
             error: None,
+            step_exit_code: -1,
+            attempt_terminal: false,
+            attempt_status: String::new(),
+            remaining_step_ids: Vec::new(),
         }))
     }
 
@@ -959,14 +1113,21 @@ impl Flowd for FlowdService {
             .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
             .into();
         let idempotency_key = inner.idempotency_key;
+        let backend = self.execution_backend_required()?;
 
-        // Canonical digest for one-action binding and idempotency checking
-        let canonical_digest = {
-            let json = serde_json::to_string(&spec).unwrap_or_default();
-            session::hex_encode(&session::sha256_digest(json.as_bytes()))
-        };
+        // Canonical intent digest: restricted RFC 8785 JCS — the versioned
+        // normalization including defaults; never a generic serializer.
+        let canonical_digest = Self::intent_canonical_digest(
+            &spec,
+            &inner.workspace,
+            &inner.destination_ref,
+            &inner.staging_ref,
+            &inner.candidate_oid,
+        )?;
 
-        // Transactional admission: checks quota, policy, one-action, and recovers idempotency
+        // Durable admission: reserves one execution slot (run capacity) and
+        // the session quota, or returns RESOURCE_EXHAUSTED without creating
+        // pending work. Identical retries recover the original admission.
         let (execution_id, recovered, session_id) = self.session_store.admit_operation(
             &token,
             "run.submit",
@@ -976,99 +1137,75 @@ impl Flowd for FlowdService {
             true,
         )?;
 
-        // For a recovered execution, return the existing execution state
         if recovered {
-            // Try to get existing execution state
-            let exec_state = self
-                .session_store
-                .durable()
-                .get_operation(&execution_id)
-                .map_err(|e| Status::internal(e.to_string()))?;
-
-            let required_step_ids = exec_state
-                .as_ref()
-                .map(|s| {
-                    s.events
-                        .iter()
-                        .filter(|e| e.kind == forge_flowd_protocol::EventKind::StateChange)
-                        .filter_map(|e| {
-                            let payload = &e.payload;
-                            payload
-                                .get("step_id")
-                                .and_then(|v| v.as_str())
-                                .map(String::from)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
+            let record = backend
+                .get_attempt(execution_id)
+                .map_err(Self::status_from_protocol_error)?;
             return Ok(TonicResponse::new(BeginExecutionResponse {
                 execution_id: Some(execution_id.into()),
-                preparation_operation_id: Some(execution_id.into()),
-                resolved_manifest_digest: canonical_digest,
-                required_step_ids,
+                preparation_operation_id: Some(record.preparation_operation_id.into()),
+                resolved_manifest_digest: record.manifest_digest,
+                required_step_ids: record.manifest.required_step_ids,
                 error: None,
             }));
         }
 
-        // For a new execution, we need to:
-        // 1. Resolve the authority-owned manifest (project, source, workflow, commands, etc.)
-        // 2. Create preparation operation
-        // 3. Record the resolved manifest digest and required steps
-        let durable = self.session_store.durable_arc();
-        let session_store = self.session_store.clone();
-        let execution_id_clone = execution_id;
-        let session_id_clone = session_id;
-        let spec_clone = spec.clone();
-
-        // Spawn preparation as a separate operation
-        let _prep_op_id = OperationId::new();
-        let _ = durable.transition_operation_status(&execution_id_clone, OperationStatus::Running);
-        let _ = durable.append_event(
-            &execution_id_clone,
-            forge_flowd_protocol::EventKind::StateChange,
-            serde_json::json!({"state": "preparing"}),
+        // Preparation is itself a durably admitted operation, admitted as
+        // control (no second run slot: the attempt holds the one).
+        let prep_key = format!("{}:prep", idempotency_key);
+        let preparation = self.session_store.admit_operation(
+            &token,
+            "run.submit",
+            Some(&spec.project_id),
+            &prep_key,
+            &canonical_digest,
+            false,
         );
+        let (preparation_operation_id, _, _) = match preparation {
+            Ok(admission) => admission,
+            Err(status) => {
+                let _ = self
+                    .session_store
+                    .durable()
+                    .transition_operation_status(&execution_id, OperationStatus::Refused);
+                return Err(status);
+            }
+        };
 
-        // In a full implementation, this would:
-        // - Fetch the registered project identity and repository
-        // - Fetch the immutable source object (git object ID)
-        // - Resolve workflow, commands, defaults, allowed parameters from registered policy
-        // - Verify source object matches expected hash
-        // - Record resolved manifest digest
-        // - Create isolated workspace
-        // - Reserve execution slot
-        // For now, we simulate this with a simple transition
-
-        tokio::spawn(async move {
-            // Simulate preparation work
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-
-            let _ = durable.append_event(
-                &execution_id_clone,
-                forge_flowd_protocol::EventKind::StateChange,
-                serde_json::json!({"state": "prepared", "step_ids": spec_clone.commands.iter().enumerate().map(|(i, _)| format!("step-{}", i)).collect::<Vec<_>>()}),
-            );
-
-            let _ =
-                durable.transition_operation_status(&execution_id_clone, OperationStatus::Accepted);
-
-            // Release reserved concurrency capacity for preparation
-            session_store.release_capacity(&session_id_clone);
-        });
-
-        let required_step_ids: Vec<String> = spec
-            .commands
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("step-{}", i))
-            .collect();
+        let intent = forge_flowd_protocol::BeginExecutionIntent {
+            spec,
+            idempotency_key: idempotency_key.clone(),
+            workspace: non_empty(inner.workspace),
+            destination_ref: non_empty(inner.destination_ref),
+            staging_ref: non_empty(inner.staging_ref),
+            candidate_oid: non_empty(inner.candidate_oid),
+            session_id,
+            now: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        };
+        let outcome = match backend.begin(&intent, execution_id, preparation_operation_id) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // The engine may reject before it takes a project slot (in
+                // particular RESOURCE_EXHAUSTED). An admitted operation must
+                // not remain pending or keep session capacity in that case.
+                for id in [execution_id, preparation_operation_id] {
+                    let _ = self
+                        .session_store
+                        .durable()
+                        .transition_operation_status(&id, OperationStatus::Refused);
+                }
+                return Err(Self::status_from_protocol_error(error));
+            }
+        };
 
         Ok(TonicResponse::new(BeginExecutionResponse {
-            execution_id: Some(execution_id.into()),
-            preparation_operation_id: Some(execution_id.into()),
-            resolved_manifest_digest: canonical_digest,
-            required_step_ids,
+            execution_id: Some(outcome.execution_id.into()),
+            preparation_operation_id: Some(outcome.preparation_operation_id.into()),
+            resolved_manifest_digest: outcome.manifest_digest,
+            required_step_ids: outcome.required_step_ids,
             error: None,
         }))
     }
@@ -1078,104 +1215,23 @@ impl Flowd for FlowdService {
         request: TonicRequest<GetExecutionRequest>,
     ) -> Result<TonicResponse<GetExecutionResponse>, Status> {
         let auth_ctx = self.authenticate(&request, "operation.read")?;
-
         let inner = request.into_inner();
         let execution_id: OperationId = inner
             .execution_id
             .ok_or_else(|| Status::invalid_argument("missing execution id"))?
             .into();
+        let backend = self.execution_backend_required()?;
 
-        let op_session_id = self
-            .session_store
-            .durable()
-            .get_operation_session_id(&execution_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("execution not found: {}", execution_id)))?;
-
-        self.session_store
-            .durable()
-            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
-
-        let op_state = self
-            .session_store
-            .durable()
-            .get_operation(&execution_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("execution not found: {}", execution_id)))?;
-
-        // Extract step states from events
-        let step_states = Vec::new();
-        let mut current_step_id = String::new();
-        let mut current_step_operation_id = OperationId::default();
-        let mut required_step_ids = Vec::new();
-        let mut resolved_manifest_digest = String::new();
-        let mut failure_reason = String::new();
-        let workspace_path = String::new();
-        let source_oid = String::new();
-        let workflow_digest = String::new();
-
-        for event in &op_state.events {
-            if event.kind == forge_flowd_protocol::EventKind::StateChange {
-                let payload = &event.payload;
-
-                if let Some(step_id) = payload.get("step_id").and_then(|v| v.as_str()) {
-                    required_step_ids.push(step_id.to_string());
-                }
-
-                if let Some(digest) = payload
-                    .get("resolved_manifest_digest")
-                    .and_then(|v| v.as_str())
-                {
-                    resolved_manifest_digest = digest.to_string();
-                }
-
-                if let Some(step_id) = payload.get("step_id").and_then(|v| v.as_str()) {
-                    current_step_id = step_id.to_string();
-                }
-
-                if let Some(op_id_str) = payload.get("operation_id").and_then(|v| v.as_str()) {
-                    if let Ok(op_id) = op_id_str.parse::<OperationId>() {
-                        current_step_operation_id = op_id;
-                    }
-                }
-
-                if let Some(reason) = payload.get("failure_reason").and_then(|v| v.as_str()) {
-                    failure_reason = reason.to_string();
-                }
-            }
+        let record = backend
+            .get_attempt(execution_id)
+            .map_err(Self::status_from_protocol_error)?;
+        if record.session_id != auth_ctx.session_id {
+            return Err(Status::permission_denied(
+                "this session does not own the execution attempt",
+            ));
         }
-
-        let status_str = match op_state.status {
-            OperationStatus::Accepted => "accepted",
-            OperationStatus::Running => "running",
-            OperationStatus::Succeeded => "succeeded",
-            OperationStatus::Failed => "failed",
-            OperationStatus::Cancelling => "cancelling",
-            OperationStatus::Cancelled => "cancelled",
-            OperationStatus::Reconciling => "reconciling",
-            OperationStatus::Refused => "refused",
-            OperationStatus::Unknown => "unknown",
-        };
-
-        let exec_state = pb::ExecutionState {
-            execution_id: Some(execution_id.into()),
-            status: status_str.to_string(),
-            resolved_manifest_digest,
-            required_step_ids,
-            steps: step_states,
-            current_step_operation_id: Some(current_step_operation_id.into()),
-            current_step_id,
-            created_at: op_state.created_at,
-            started_at: op_state.started_at.unwrap_or(0),
-            finished_at: op_state.finished_at.unwrap_or(0),
-            failure_reason,
-            workspace_path,
-            source_oid,
-            workflow_digest,
-        };
-
         Ok(TonicResponse::new(GetExecutionResponse {
-            state: Some(exec_state),
+            state: Some(execution_state_from_record(record)),
             error: None,
         }))
     }
@@ -1185,40 +1241,39 @@ impl Flowd for FlowdService {
         request: TonicRequest<CancelExecutionRequest>,
     ) -> Result<TonicResponse<CancelExecutionResponse>, Status> {
         let auth_ctx = self.authenticate(&request, "operation.cancel")?;
-
         let inner = request.into_inner();
         let execution_id: OperationId = inner
             .execution_id
             .ok_or_else(|| Status::invalid_argument("missing execution id"))?
             .into();
+        let backend = self.execution_backend_required()?;
 
-        let op_session_id = self
-            .session_store
-            .durable()
-            .get_operation_session_id(&execution_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("execution not found: {}", execution_id)))?;
-
-        self.session_store
-            .durable()
-            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
-
-        // Cancel execution transitions to Cancelled and invalidates for passing evidence
-        let cancel_result = self
-            .session_store
-            .durable()
-            .cancel_operation(&execution_id)
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        // Also mark execution as invalidated for passing evidence
-        let _ = self.session_store.durable().append_event(
-            &execution_id,
-            forge_flowd_protocol::EventKind::StateChange,
-            serde_json::json!({"state": "cancelled", "invalidated_for_passing": true}),
-        );
-
+        let record = backend
+            .get_attempt(execution_id)
+            .map_err(Self::status_from_protocol_error)?;
+        if record.session_id != auth_ctx.session_id {
+            return Err(Status::permission_denied(
+                "this session does not own the execution attempt",
+            ));
+        }
+        let status = backend
+            .cancel_attempt(execution_id)
+            .map_err(Self::status_from_protocol_error)?;
+        let result = match status {
+            forge_flowd_protocol::AttemptStatus::Cancelled => CancellationResult::Stopping,
+            forge_flowd_protocol::AttemptStatus::Succeeded
+            | forge_flowd_protocol::AttemptStatus::Failed
+            | forge_flowd_protocol::AttemptStatus::Abandoned => CancellationResult::Completed,
+            _ => CancellationResult::TooLate,
+        };
         Ok(TonicResponse::new(CancelExecutionResponse {
-            result: Some(cancel_result.into()),
+            result: Some(
+                CancelResult {
+                    operation_id: execution_id,
+                    result,
+                }
+                .into(),
+            ),
             error: None,
         }))
     }
@@ -1306,6 +1361,45 @@ impl Flowd for FlowdService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_intent_digest_binds_candidate_and_workspace_fields() {
+        let spec = ExecutionSpec {
+            project_id: "ctl".to_string(),
+            source_oid: "a".repeat(40),
+            ..ExecutionSpec::default()
+        };
+        let digest = FlowdService::intent_canonical_digest(
+            &spec,
+            "",
+            "refs/heads/main",
+            "refs/heads/staging/one",
+            &"a".repeat(40),
+        )
+        .unwrap();
+        assert_ne!(
+            digest,
+            FlowdService::intent_canonical_digest(
+                &spec,
+                "",
+                "refs/heads/main",
+                "refs/heads/staging/two",
+                &"a".repeat(40),
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            digest,
+            FlowdService::intent_canonical_digest(
+                &spec,
+                "/mutable/workspace",
+                "refs/heads/main",
+                "refs/heads/staging/one",
+                &"a".repeat(40),
+            )
+            .unwrap()
+        );
+    }
 
     #[test]
     fn session_context_conversion_roundtrip() {

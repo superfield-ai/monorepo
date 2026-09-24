@@ -6,8 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use thiserror::Error;
 use uuid::Uuid;
+
+/// RFC 8785 JCS canonicalization — the versioned restricted representation
+/// both caller intent and resolved execution manifests are serialized
+/// through (§7.1). See the module doc for the selection record.
+pub mod jcs;
 
 /// Unique identifier for an operation admitted by flowd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,13 +115,13 @@ pub struct ExecutionSpec {
     pub resources: ResourceLimits,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CacheMount {
     pub name: String,
     pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ResourceLimits {
     pub cpu_millicores: Option<u64>,
     pub memory_bytes: Option<u64>,
@@ -480,6 +486,563 @@ pub struct LeaseRenewal {
     pub new_expiry: u64,
 }
 
+/// Version of the resolved execution-manifest object shape (not the JCS
+/// algorithm version — see [`jcs::JCS_VERSION`]). Bump when a field is
+/// added, removed or reinterpreted, so an old authority's manifest bytes and
+/// a new authority's manifest bytes never share one format number.
+pub const EXECUTION_MANIFEST_FORMAT: u32 = 1;
+
+/// Schema name of the restricted JCS manifest representation (§7.1).
+pub const EXECUTION_MANIFEST_SCHEMA: &str = "flowd.execution-manifest.v1";
+
+/// One resolved, authority-owned step of an execution attempt.
+///
+/// Commands here are *resolved by flowd* from registered project policy (or
+/// from the verified source under an explicit policy-adoption rule). A
+/// caller-supplied rendered command is never trusted by being echoed into
+/// this list — it is an expectation to compare against it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestStep {
+    pub id: String,
+    pub command: String,
+    /// Per-step runtime cap; `None` falls back to
+    /// [`ManifestDefaults::max_runtime_seconds`].
+    pub timeout_seconds: Option<u64>,
+}
+
+/// The defaults that were actually applied when the manifest was resolved.
+/// Recorded explicitly so the manifest bytes say what the run meant without
+/// any reader re-deriving defaults (§7.1: "including defaults").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestDefaults {
+    pub max_runtime_seconds: u64,
+    pub lease_seconds: u64,
+    pub max_attempt_duration_seconds: u64,
+}
+
+/// A named secret the manifest may reference. Only the *name* is ever part
+/// of the public manifest — never the value (§7.1: "Sensitive environment
+/// values must not leak into public digest manifests; use protected secret
+/// references").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretReference {
+    pub name: String,
+}
+
+/// Provenance of a Dockerfile/dependency build, recorded when preparation
+/// ran a confined builder (§7.1: "Resolve and record those inputs and build
+/// in a separately confined builder").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildProvenance {
+    /// `sha256:` hex digest of the Dockerfile bytes that were built — the
+    /// recipe.
+    pub recipe_digest: String,
+    /// Resolved build context path relative to the source object root.
+    pub context: String,
+    /// The base image named by the recipe's `FROM` line.
+    pub base_image: String,
+    /// The image tag the builder produced.
+    pub result_image: String,
+    /// The builder's reported content digest of the result image
+    /// (`sha256:...`), when the confined builder could establish it.
+    pub result_digest: Option<String>,
+    /// The recipe's `ENTRYPOINT`, if any.
+    pub entrypoint: Vec<String>,
+    /// The platform the recipe was built for (`--platform=`), or the
+    /// execution profile's default.
+    pub platform: String,
+}
+
+/// Exact merge-candidate binding (§7.3): the candidate object that a
+/// protected gate policy tested is this exact object, published to an
+/// allowed staging ref in the registered repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateBinding {
+    pub destination_ref: String,
+    pub staging_ref: String,
+    pub candidate_oid: String,
+    pub object_format: String,
+    pub verified_at: u64,
+}
+
+/// The resolved execution manifest — the authority-owned record of *what*
+/// an attempt is allowed to run. Everything here was resolved by flowd from
+/// registered project policy and the verified source object; the caller's
+/// submitted fields are expectations to compare, never trusted facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionManifest {
+    pub format: u32,
+    pub schema: String,
+    pub project_id: String,
+    /// Repository the source object was resolved from — always the
+    /// registered one, never a caller-nominated URL or host path.
+    pub repository: String,
+    pub source_oid: String,
+    /// Explicit git object format: `"sha1"` or `"sha256"`.
+    pub object_format: String,
+    pub workflow: String,
+    /// `false` for developer mutable-workspace runs: such attempts are
+    /// labeled non-gating and can never satisfy a protected gate.
+    pub gate_eligible: bool,
+    pub required_step_ids: Vec<String>,
+    pub steps: Vec<ManifestStep>,
+    pub defaults: ManifestDefaults,
+    pub allowed_parameters: Vec<String>,
+    pub environment: Vec<SecretReference>,
+    pub mounts: Vec<CacheMount>,
+    pub network_rules: Vec<String>,
+    pub execution_profile: String,
+    pub runtime_limits: ResourceLimits,
+    pub policy_version: String,
+    pub build: Option<BuildProvenance>,
+    pub candidate: Option<CandidateBinding>,
+}
+
+impl Default for ExecutionManifest {
+    fn default() -> Self {
+        ExecutionManifest {
+            format: EXECUTION_MANIFEST_FORMAT,
+            schema: EXECUTION_MANIFEST_SCHEMA.to_string(),
+            project_id: String::new(),
+            repository: String::new(),
+            source_oid: String::new(),
+            object_format: "sha1".to_string(),
+            workflow: String::new(),
+            gate_eligible: true,
+            required_step_ids: Vec::new(),
+            steps: Vec::new(),
+            defaults: ManifestDefaults {
+                max_runtime_seconds: 3600,
+                lease_seconds: 600,
+                max_attempt_duration_seconds: 4 * 3600,
+            },
+            allowed_parameters: Vec::new(),
+            environment: Vec::new(),
+            mounts: Vec::new(),
+            network_rules: Vec::new(),
+            execution_profile: "ci-unprivileged".to_string(),
+            runtime_limits: ResourceLimits::default(),
+            policy_version: String::new(),
+            build: None,
+            candidate: None,
+        }
+    }
+}
+
+impl ExecutionManifest {
+    /// The versioned restricted RFC 8785 JCS representation of this
+    /// manifest (bounded integers, no secrets — environment carries only
+    /// references). This is the bytes the manifest digest commits to.
+    pub fn canonical_json(&self) -> Result<String, jcs::JcsError> {
+        let value =
+            serde_json::to_value(self).map_err(|e| jcs::JcsError::Unsupported(e.to_string()))?;
+        jcs::canonicalize_restricted(&value)
+    }
+
+    /// `sha256:` digest of the canonical manifest bytes.
+    pub fn digest(&self) -> Result<String, jcs::JcsError> {
+        Ok(jcs::digest(&self.canonical_json()?))
+    }
+}
+
+/// Lifecycle of one execution attempt (§7.1: preparation, ready,
+/// running steps, finalization, and the terminal or abandoned outcomes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptStatus {
+    /// Preparation (source verification, workspace, builder) in progress.
+    Preparing,
+    /// Preparation succeeded; the attempt accepts the first required step.
+    Ready,
+    /// A required step is running.
+    RunningStep,
+    /// Final required step succeeded; finalization/cleanup in progress.
+    Finalizing,
+    /// Complete sequential attempt passed.
+    Succeeded,
+    /// A required step failed (or preparation failed) — terminal, cannot
+    /// pass by retrying a step.
+    Failed,
+    /// Explicitly cancelled — invalidated for passing evidence.
+    Cancelled,
+    /// The attempt's lease expired or its session lapsed between steps —
+    /// invalidated for passing evidence.
+    Abandoned,
+    /// Daemon crashed mid-attempt; outcome not yet re-established.
+    Reconciling,
+}
+
+impl AttemptStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Abandoned
+        )
+    }
+
+    pub fn is_passing(&self) -> bool {
+        *self == Self::Succeeded
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Ready => "ready",
+            Self::RunningStep => "running_step",
+            Self::Finalizing => "finalizing",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Abandoned => "abandoned",
+            Self::Reconciling => "reconciling",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "preparing" => Some(Self::Preparing),
+            "ready" => Some(Self::Ready),
+            "running_step" => Some(Self::RunningStep),
+            "finalizing" => Some(Self::Finalizing),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "abandoned" => Some(Self::Abandoned),
+            "reconciling" => Some(Self::Reconciling),
+            _ => None,
+        }
+    }
+
+    /// Whether a transition is legal in the attempt state machine. Terminal
+    /// states accept no further transitions.
+    #[allow(clippy::match_like_matches_macro)]
+    pub fn can_advance_to(&self, next: AttemptStatus) -> bool {
+        use AttemptStatus::*;
+        if self.is_terminal() {
+            return false;
+        }
+        match (self, next) {
+            (Preparing, Ready) => true,
+            (Preparing, Failed) => true,
+            (Preparing, Cancelled) => true,
+            (Preparing, Abandoned) => true,
+            (Ready, RunningStep) => true,
+            (Ready, Cancelled) => true,
+            (Ready, Abandoned) => true,
+            (RunningStep, Ready) => true,
+            (RunningStep, Finalizing) => true,
+            (RunningStep, Failed) => true,
+            (RunningStep, Cancelled) => true,
+            (RunningStep, Abandoned) => true,
+            (Finalizing, Succeeded) => true,
+            (Finalizing, Failed) => true,
+            (Finalizing, Cancelled) => true,
+            (Finalizing, Abandoned) => true,
+            (Preparing, Reconciling) => true,
+            (Ready, Reconciling) => true,
+            (RunningStep, Reconciling) => true,
+            (Finalizing, Reconciling) => true,
+            (Reconciling, Ready) => true,
+            (Reconciling, RunningStep) => true,
+            (Reconciling, Finalizing) => true,
+            (Reconciling, Succeeded) => true,
+            (Reconciling, Failed) => true,
+            (Reconciling, Cancelled) => true,
+            (Reconciling, Abandoned) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for AttemptStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}
+
+impl std::str::FromStr for AttemptStatus {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str(s).ok_or(())
+    }
+}
+
+/// One required step's state within an attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptStep {
+    pub step_id: String,
+    pub command: String,
+    pub status: AttemptStepStatus,
+    pub exit_code: Option<i32>,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub failed_command: Option<String>,
+    /// The durable operation that ran this step, when it was submitted
+    /// through the RPC surface.
+    pub operation_id: Option<OperationId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptStepStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    /// Not run because an earlier step failed or the attempt was cancelled.
+    Skipped,
+}
+
+impl AttemptStepStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Skipped)
+    }
+}
+
+/// The durable authority-owned record of one execution attempt.
+///
+/// Stored per attempt (file-per-object under the flowd durable store) and
+/// reloaded at daemon startup so a crashed daemon re-reserves the slot and
+/// marks the attempt `Reconciling` rather than forgetting it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptRecord {
+    pub execution_id: OperationId,
+    pub preparation_operation_id: OperationId,
+    pub session_id: String,
+    pub project_id: String,
+    pub status: AttemptStatus,
+    /// JCS digest of the caller's submitted intent — the idempotency
+    /// commitment, distinct from `manifest_digest` (§8.2).
+    pub intent_digest: String,
+    pub manifest: ExecutionManifest,
+    /// JCS digest of the resolved manifest.
+    pub manifest_digest: String,
+    /// The isolated shared workspace owned by this attempt.
+    pub workspace: String,
+    /// The one execution slot this attempt holds for its whole lifetime.
+    pub slot: u64,
+    pub steps: Vec<AttemptStep>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub failure_reason: Option<String>,
+    pub lease_until: Option<u64>,
+}
+
+impl AttemptRecord {
+    /// Index of the next step the attempt accepts: the first step that is
+    /// not terminal. Only exactly this step may be submitted next.
+    pub fn next_step_index(&self) -> Option<usize> {
+        self.steps.iter().position(|s| !s.status.is_terminal())
+    }
+
+    pub fn next_step_id(&self) -> Option<&str> {
+        self.next_step_index()
+            .map(|i| self.steps[i].step_id.as_str())
+    }
+}
+
+/// A project registered with the flowd authority — the only source of
+/// repository, workflow, and execution-policy facts for gate-quality runs
+/// (§7.1: "flowd must resolve registered project IDs to authoritative
+/// repository locations, approved execution policies, and fixed push
+/// destinations").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredProject {
+    pub project_id: String,
+    /// Path or URL of the registered repository. A caller may never
+    /// nominate another repository, host path, or artifact URL.
+    pub repository: String,
+    /// The protected destination ref gate-quality runs test against
+    /// (e.g. `refs/heads/main`).
+    pub protected_destination: String,
+    /// Staging refs the candidate may be published to before testing.
+    pub allowed_staging_refs: Vec<String>,
+    /// The registered gate workflow. Without an explicit policy-adoption
+    /// rule this is the *only* source of steps and commands.
+    pub gate_workflow: RegisteredWorkflow,
+    /// Optional explicit rule permitting candidate source to contribute
+    /// workflow steps. When absent or disabled, candidate `ci.workflow`
+    /// changes cannot affect what tests run at all.
+    pub policy_adoption: Option<PolicyAdoptionRule>,
+    pub execution_profile: String,
+    /// Image steps run in. A `dockerfile:` spec is built by the confined
+    /// builder during preparation.
+    pub image: String,
+    /// Image the confined builder runs in. Never a host path; the builder
+    /// gets no Docker control credentials and no push credentials.
+    pub builder_image: String,
+    pub builder_platform: String,
+    /// Secret *references* the attempt may use; values are resolved by the
+    /// authority at run time from protected sources.
+    pub secrets: Vec<SecretSourceEntry>,
+    pub mounts: Vec<CacheMount>,
+    pub network_rules: Vec<String>,
+    pub allowed_parameters: Vec<String>,
+    pub defaults: ManifestDefaults,
+    pub runtime_limits: ResourceLimits,
+    pub policy_version: String,
+    /// Submodule fetch/checkout during preparation; disabled unless an
+    /// execution policy explicitly allows it.
+    pub allow_submodules: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredWorkflow {
+    pub name: String,
+    /// All registered steps are required: a passing attempt must run every
+    /// one of them in order.
+    pub steps: Vec<ManifestStep>,
+}
+
+/// The explicit policy-adoption rule (§7.1): candidate workflow changes can
+/// affect tests only through this rule, and can never remove a required
+/// check — the adopted step set must cover the registered one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyAdoptionRule {
+    /// Adopt steps from the verified source's `ci.workflow` when the
+    /// registered gate definition allows it.
+    pub adopt_source_workflow: bool,
+    /// Refuse adoption when the source's adopted steps would leave the
+    /// registered required steps uncovered.
+    pub min_required_steps: usize,
+}
+
+/// Authority-resolved location of one secret's value. Only the name travels
+/// in public manifests; the file is read by the authority at run time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretSourceEntry {
+    pub name: String,
+    pub file: PathBuf,
+}
+
+/// Caller intent admitted by `BeginExecution` — source and preparation
+/// intent, durably admitted before any resolution happens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeginExecutionIntent {
+    pub spec: ExecutionSpec,
+    pub idempotency_key: String,
+    /// Developer mutable-workspace run: the attempt is labeled non-gating.
+    pub workspace: Option<String>,
+    pub destination_ref: Option<String>,
+    pub staging_ref: Option<String>,
+    pub candidate_oid: Option<String>,
+    pub session_id: String,
+    pub now: u64,
+}
+
+impl BeginExecutionIntent {
+    /// JCS digest of the submitted intent (canonicalized with explicit
+    /// defaults and bounded integers, like every manifest).
+    pub fn intent_digest(&self) -> Result<String, jcs::JcsError> {
+        let value = serde_json::to_value(&self.spec)
+            .map_err(|e| jcs::JcsError::Unsupported(e.to_string()))?;
+        let canonical = jcs::canonicalize_restricted(&value)?;
+        Ok(jcs::digest(&canonical))
+    }
+}
+
+/// What `BeginExecution` returned after durable admission and resolution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeginExecutionOutcome {
+    pub execution_id: OperationId,
+    pub preparation_operation_id: OperationId,
+    pub manifest_digest: String,
+    pub required_step_ids: Vec<String>,
+    pub workspace: String,
+    pub gate_eligible: bool,
+}
+
+/// A step submission against an admitted attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmitStepIntent {
+    pub execution_id: OperationId,
+    pub step_id: String,
+    pub session_id: String,
+    pub now: u64,
+    /// The durably admitted operation this submission is journaled under.
+    pub operation_id: Option<OperationId>,
+}
+
+/// What accepting the next manifest step produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepSubmissionOutcome {
+    pub step_id: String,
+    pub exit_code: Option<i32>,
+    pub step_status: AttemptStepStatus,
+    pub attempt_status: AttemptStatus,
+    pub remaining_step_ids: Vec<String>,
+}
+
+/// A candidate-object verification request (§7.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateRequest {
+    pub project_id: String,
+    pub destination_ref: String,
+    pub staging_ref: String,
+    pub candidate_oid: String,
+    pub now: u64,
+}
+
+/// The authority-owned execution surface the gRPC service calls into.
+///
+/// The trait lives here (the standalone protocol crate) so the server crate
+/// can call it without depending on the daemon crate, and the daemon crate
+/// implements it with the daemon's real machinery (spawn, sandbox, git,
+/// durable store). A service without a configured backend refuses
+/// execution methods outright rather than inventing one.
+pub trait ExecutionBackend: Send + Sync {
+    /// Durably admit preparation intent, reserve the one execution slot,
+    /// resolve the manifest, and prepare the workspace/builder. Returns
+    /// [`ProtocolError::ResourceExhausted`] when the project's single slot
+    /// is already held — no pending work is created.
+    fn begin(
+        &self,
+        intent: &BeginExecutionIntent,
+        execution_id: OperationId,
+        preparation_operation_id: OperationId,
+    ) -> Result<BeginExecutionOutcome, ProtocolError>;
+
+    /// Accept only the next manifest step and run it in the attempt's
+    /// isolated workspace. Any other step is refused
+    /// ([`ProtocolError::StalePrecondition`]); terminal failure, a missing
+    /// required step, cancellation or abandonment prevents a passing
+    /// result.
+    fn submit_step(
+        &self,
+        intent: &SubmitStepIntent,
+    ) -> Result<StepSubmissionOutcome, ProtocolError>;
+
+    /// Read the authorized attempt state.
+    fn get_attempt(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError>;
+
+    /// Cancel the whole attempt; idempotent. A cancelled attempt is
+    /// invalidated for passing evidence.
+    fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError>;
+
+    /// Verify the exact candidate object intended for the destination ref,
+    /// fetched from the registered repository only (an allowed staging ref).
+    fn verify_candidate(
+        &self,
+        request: &CandidateRequest,
+    ) -> Result<CandidateBinding, ProtocolError>;
+}
+
 /// Protocol errors.
 #[derive(Debug, Clone, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProtocolError {
@@ -737,6 +1300,220 @@ mod tests {
         assert!(json.contains("WrongIdentity"));
         assert!(json.contains("installation-42"));
         assert!(json.contains("installation-99"));
+    }
+
+    /// The resolved manifest serializes through the restricted JCS
+    /// representation: canonical bytes, order-independent digest, bounded
+    /// integers, and *no secrets* — environment carries only references.
+    #[test]
+    fn execution_manifest_canonical_json_commits_to_restricted_jcs() {
+        let manifest = ExecutionManifest {
+            project_id: "ctl".to_string(),
+            repository: "/srv/git/ctl.git".to_string(),
+            source_oid: "a".repeat(40),
+            object_format: "sha1".to_string(),
+            workflow: "gate".to_string(),
+            required_step_ids: vec!["build".to_string(), "test".to_string()],
+            steps: vec![
+                ManifestStep {
+                    id: "build".to_string(),
+                    command: "cargo build --release".to_string(),
+                    timeout_seconds: None,
+                },
+                ManifestStep {
+                    id: "test".to_string(),
+                    command: "cargo test --workspace".to_string(),
+                    timeout_seconds: None,
+                },
+            ],
+            environment: vec![SecretReference {
+                name: "registry-token".to_string(),
+            }],
+            ..ExecutionManifest::default()
+        };
+        // Environment holds a reference, never a value: the canonical bytes
+        // must not contain the literal.
+        let canonical = manifest.canonical_json().unwrap();
+        assert!(!canonical.contains("s3cr3t"), "{}", canonical);
+        assert!(canonical.contains("registry-token"), "{}", canonical);
+        assert!(canonical.contains("\"format\":1"), "{}", canonical);
+        assert!(
+            canonical.contains("\"schema\":\"flowd.execution-manifest.v1\""),
+            "{}",
+            canonical
+        );
+        assert!(
+            canonical.contains("\"object_format\":\"sha1\""),
+            "{}",
+            canonical
+        );
+        assert!(
+            canonical.contains("\"defaults\":{\"lease_seconds\":600,\"max_attempt_duration_seconds\":14400,\"max_runtime_seconds\":3600}"),
+            "{}",
+            canonical
+        );
+
+        let digest_a = manifest.digest().unwrap();
+        // Re-serializing from the canonical bytes yields the same digest.
+        let reparse: ExecutionManifest = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(manifest, reparse);
+        assert_eq!(digest_a, reparse.digest().unwrap());
+        assert!(digest_a.starts_with("sha256:"));
+
+        // A different source object is a different manifest and digest.
+        let other = ExecutionManifest {
+            source_oid: "b".repeat(40),
+            ..manifest.clone()
+        };
+        assert_ne!(manifest.digest().unwrap(), other.digest().unwrap());
+    }
+
+    /// Unknown security-relevant fields are rejected when a manifest is
+    /// parsed from text (a peer's manifest), not silently dropped.
+    #[test]
+    fn execution_manifest_rejects_unknown_security_relevant_fields() {
+        let text = r#"{
+            "format": 1,
+            "schema": "flowd.execution-manifest.v1",
+            "project_id": "ctl",
+            "repository": "/srv/git/ctl.git",
+            "source_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "object_format": "sha1",
+            "workflow": "gate",
+            "gate_eligible": true,
+            "required_step_ids": ["build"],
+            "steps": [{"id": "build", "command": "true"}],
+            "defaults": {"max_runtime_seconds": 3600, "lease_seconds": 600, "max_attempt_duration_seconds": 14400},
+            "allowed_parameters": [],
+            "environment": [],
+            "mounts": [],
+            "network_rules": [],
+            "execution_profile": "ci-unprivileged",
+            "runtime_limits": {},
+            "policy_version": "1",
+            "override_result": "pass"
+        }"#;
+        let err = serde_json::from_str::<ExecutionManifest>(text).unwrap_err();
+        assert!(err.to_string().contains("override_result"), "{}", err);
+    }
+
+    /// The manifest's JCS bytes are deterministic across key orderings the
+    /// caller might choose: the digest is a property of the manifest, not of
+    /// the serialization order.
+    #[test]
+    fn execution_manifest_digest_is_order_independent() {
+        let a = r#"{"b":1,"a":2}"#;
+        let b = r#"{"a":2,"b":1}"#;
+        assert_eq!(
+            jcs::digest(&jcs::canonicalize_text(a).unwrap()),
+            jcs::digest(&jcs::canonicalize_text(b).unwrap())
+        );
+    }
+
+    /// Attempt lifecycle: only legal transitions advance, terminal states
+    /// are absorbing, and only a `Succeeded` attempt is passing.
+    #[test]
+    fn attempt_status_transitions_are_strict() {
+        use AttemptStatus::*;
+        assert!(Ready.can_advance_to(RunningStep));
+        assert!(RunningStep.can_advance_to(Ready));
+        assert!(RunningStep.can_advance_to(Finalizing));
+        assert!(Finalizing.can_advance_to(Succeeded));
+        // No bypass: a ready attempt cannot jump to Finalizing, and a
+        // failed/cancelled/abandoned attempt cannot become passing.
+        assert!(!Ready.can_advance_to(Finalizing));
+        assert!(!Ready.can_advance_to(Succeeded));
+        assert!(!Failed.can_advance_to(Succeeded));
+        assert!(!Cancelled.can_advance_to(Ready));
+        assert!(!Abandoned.can_advance_to(RunningStep));
+        assert!(!Succeeded.can_advance_to(Ready));
+        assert!(!Succeeded.can_advance_to(Finalizing));
+        assert!(Succeeded.is_terminal());
+        assert!(Succeeded.is_passing());
+        assert!(!Failed.is_passing());
+        assert!(!Cancelled.is_passing());
+        assert!(!Abandoned.is_passing());
+    }
+
+    /// The attempt record's next-step rule: exactly the first non-terminal
+    /// step is the one that may be submitted next.
+    #[test]
+    fn attempt_record_names_only_the_next_step() {
+        let record = AttemptRecord {
+            execution_id: OperationId::new(),
+            preparation_operation_id: OperationId::new(),
+            session_id: "s".to_string(),
+            project_id: "ctl".to_string(),
+            status: AttemptStatus::Ready,
+            intent_digest: "sha256:aa".to_string(),
+            manifest: ExecutionManifest::default(),
+            manifest_digest: "sha256:bb".to_string(),
+            workspace: "/var/lib/flowd/attempts/1".to_string(),
+            slot: 1,
+            steps: vec![
+                AttemptStep {
+                    step_id: "build".to_string(),
+                    command: "cargo build".to_string(),
+                    status: AttemptStepStatus::Succeeded,
+                    exit_code: Some(0),
+                    started_at: Some(1),
+                    finished_at: Some(2),
+                    failed_command: None,
+                    operation_id: None,
+                },
+                AttemptStep {
+                    step_id: "test".to_string(),
+                    command: "cargo test".to_string(),
+                    status: AttemptStepStatus::Pending,
+                    exit_code: None,
+                    started_at: None,
+                    finished_at: None,
+                    failed_command: None,
+                    operation_id: None,
+                },
+            ],
+            created_at: 1,
+            updated_at: 2,
+            started_at: Some(1),
+            finished_at: None,
+            failure_reason: None,
+            lease_until: Some(1000),
+        };
+        assert_eq!(record.next_step_id(), Some("test"));
+        assert_eq!(record.next_step_index(), Some(1));
+    }
+
+    /// Intent digest is the JCS of the submitted spec — deterministic and
+    /// distinct from the resolved manifest digest.
+    #[test]
+    fn begin_intent_digest_is_canonical() {
+        let intent = BeginExecutionIntent {
+            spec: ExecutionSpec {
+                project_id: "ctl".to_string(),
+                source_oid: "a".repeat(40),
+                commands: vec!["cargo test".to_string()],
+                ..ExecutionSpec::default()
+            },
+            idempotency_key: "k".to_string(),
+            workspace: None,
+            destination_ref: None,
+            staging_ref: None,
+            candidate_oid: None,
+            session_id: "s".to_string(),
+            now: 100,
+        };
+        let d1 = intent.intent_digest().unwrap();
+        assert!(d1.starts_with("sha256:"));
+        let same = BeginExecutionIntent { ..intent.clone() };
+        assert_eq!(d1, same.intent_digest().unwrap());
+        let changed = BeginExecutionIntent {
+            spec: ExecutionSpec {
+                commands: vec!["cargo build".to_string()],
+                ..intent.spec.clone()
+            },
+            ..intent
+        };
+        assert_ne!(d1, changed.intent_digest().unwrap());
     }
 
     #[test]

@@ -161,16 +161,35 @@ message PreviewRunResponse {
 message SubmitRunRequest {
   ExecutionSpec spec = 1;
   string idempotency_key = 2;
+  // Per-step submission against an admitted execution attempt
+  // (flowd-v2-execution-attempts-provenance, §7.1): when set, this call
+  // submits exactly the named manifest step of `execution_id` instead of a
+  // whole new run.
+  OperationId execution_id = 3;
+  string step_id = 4;
 }
 
 message SubmitRunResponse {
   OperationId operation_id = 1;
   ProtocolError error = 2;
+  // Per-step submission outcome.
+  int32 step_exit_code = 3;
+  bool attempt_terminal = 4;
+  string attempt_status = 5;
+  repeated string remaining_step_ids = 6;
 }
 
 message BeginExecutionRequest {
   ExecutionSpec spec = 1;
   string idempotency_key = 2;
+  // Developer mutable-workspace run: labeled non-gating, can never satisfy
+  // a protected gate (§7.1).
+  string workspace = 3;
+  // Exact merge-candidate binding (§7.3): the candidate object published
+  // to an allowed staging ref that the gate must test.
+  string destination_ref = 4;
+  string staging_ref = 5;
+  string candidate_oid = 6;
 }
 
 message BeginExecutionResponse {

@@ -8,6 +8,7 @@
 pub mod bootstrap;
 pub mod capability;
 pub mod config;
+pub mod execution;
 pub mod gate;
 pub mod ledger;
 pub mod merge;

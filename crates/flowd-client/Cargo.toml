@@ -30,3 +30,9 @@ async-stream = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# `tests/execution_attempt_tests.rs` names the `StepRunner` sandbox type.
+forge-core = { path = "../core" }
+# `tests/execution_attempt_tests.rs` wires a real `forge_flowd::execution::
+# AttemptEngine` behind the gRPC service. No cycle: forge-flowd depends on
+# neither this crate nor the client.
+forge-flowd = { path = "../flowd" }

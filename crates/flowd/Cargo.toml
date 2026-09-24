@@ -23,6 +23,11 @@ forge-core = { path = "../core" }
 # (`docs/technical/daemon.md` §6, §10). Not deleted from `crates/sandbox`:
 # flowd links it, per this feature's handoff notes.
 forge-sandbox = { path = "../sandbox" }
+# `crates/flowd/src/execution.rs` — the v2 execution-attempt engine resolves
+# and verifies the immutable source object in flowd's own private clone and
+# creates the isolated per-attempt workspace with `git worktree` calls, so
+# the daemon crate needs the shared git helper layer (`flowd-v2-execution-attempts-provenance`).
+forge-git = { path = "../git" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # config.yaml/policy.yaml are YAML, parsed the same way the rest of the repo
