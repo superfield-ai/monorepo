@@ -648,6 +648,18 @@ reproducible, or code is correct. It also cannot protect against an executor's
 own administrator falsifying evidence. Developer-mode receipts must not satisfy
 an isolated gate merely because they have a cryptographically valid signature.
 
+**Implementation status (`flowd-v2-peer-receipts-protected-push`):**
+The receipt infrastructure is implemented across `crates/flowd-protocol` (types
+`ExecutionReceipt`, `ReceiptPayload`, `ReceiptStepResult`, `TrustedExecutor`,
+`RevokedKey`, constants `RECEIPT_SCHEMA = "flowd.execution-receipt.v1"`,
+`RECEIPT_ALGORITHM = "ed25519"`, `RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"`),
+`crates/flowd/src/receipt.rs` (Ed25519 signing with `ring`, key distinctness
+auditing, canonical JCS payload signing, public manifest attachment without
+secrets, and gate verification matrix), and `crates/flowd/src/execution.rs` (attaching
+signed receipts to successful attempts). Project policies in `/etc/flowd/policy.yaml`
+specify `trusted_executors`, `revoked_keys`, and `receipt_freshness_seconds`. Git fact
+sync transports receipts byte-for-byte in step result files (`crates/core/src/plan/results.rs`).
+
 ### 7.3 Exact protected ref updates
 
 Default protected merge policy tests the exact candidate object that will be
@@ -669,7 +681,42 @@ immediately before that effect. An uncertain response is reconciled, never
 automatically converted into a new push request. Protection also requires that
 the worker cannot bypass flowd using its own credential to update that ref.
 
-## 8. RPC and operation lifecycle
+**Implementation status (`flowd-v2-peer-receipts-protected-push`):**
+Protected pushes are implemented in `crates/flowd/src/merge.rs` and `crates/flowd/src/gate.rs`:
+- Destination ref resolution validates target against `protected_destination` full ref (e.g. `refs/heads/main`).
+- Configured ancestry rules (`fast_forward_or_merge`, `fast_forward_only`, `exact_parent`) are verified in flowd's private clone prior to push.
+- Pre-push durable checkpointing persists a `PushRecord` in `DurableStore` with `PushStatus::Pushing` before contacting the remote.
+- Immediate pre-push live policy recheck runs immediately before issuing `git push --force-with-lease`.
+- Post-push reconciliation queries destination via `git ls-remote`:
+  - Remote holds exact new OID → `PushStatus::Succeeded`, returning `Done`.
+  - Remote remains at expected trunk OID → `PushStatus::Failed`, clean refusal.
+  - Remote advanced to a different OID → `PushStatus::Conflict`, requiring candidate rebuild and retest.
+  - Remote query inconclusive or unreachable → `PushStatus::Unknown`, recorded durably and refusing automated key retry.
+
+### 7.4 Key rotation, revocation, and disaster recovery runbook
+
+1. **Key rotation procedure:**
+   - Generate a new Ed25519 signing key on the executor node:
+     `flowd-keygen receipt --key-id <new-key-id> --out /etc/flowd/receipt.key`
+   - In `/etc/flowd/policy.yaml` on all gate nodes, append the new key to `projects.<id>.trusted_executors`.
+   - Update the executor node's `config.yaml` to point `receipt_key` to the new key.
+   - Once all gate authorities have reloaded policy and in-flight runs completed, retire the old key ID from `trusted_executors`.
+2. **Emergency revocation procedure:**
+   - In `/etc/flowd/policy.yaml`, append the compromised key to `projects.<id>.revoked_keys`:
+     ```yaml
+     revoked_keys:
+       - key_id: "compromised-key-id"
+         revoked_at: 1727200000
+         reason: "Private key compromise detected on executor-node-3"
+     ```
+   - Gate authorities re-read `policy.yaml` on every request. Any subsequent receipt signed by that key is immediately refused with `ReceiptVerificationError::KeyRevoked`.
+3. **Disaster recovery from lost push responses:**
+   - Inspect durable store push records:
+     `flowd-admin list-pushes --project <id> --status unknown`
+   - Run authoritative remote check:
+     `git ls-remote <remote-url> <protected-ref>`
+   - If the remote reflects the candidate commit, the push actually landed; mark the record as resolved. If the remote has moved or diverged, re-queue the feature candidate for clean rebuild, re-execution, and receipt generation. Never retry a failed push under a new authorization key.
+
 
 ### 8.1 A bounded service surface
 

@@ -545,6 +545,30 @@ which after `flowd-secrets` folds `capabilities` and `secrets` names in, so
 a step whose confinement request changed is a different hash and needs a
 fresh green run.
 
+### 7.4 Peer receipts and protected push authority
+
+Implemented under `flowd-v2-peer-receipts-protected-push` (completing `flowd-transports.md` §7.2, §7.3):
+
+1. **Receipt generation and signing:**
+   - Dedicated Ed25519 signing key (`receipt_key` in `config.yaml`), verified by `check_key_distinctness` to never share key material or paths with TLS credentials, trunk-push SSH keys, or node pairing keys.
+   - Signs domain-separated canonical payload (`RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"` + JCS canonical bytes).
+   - Binds issuer, key ID, project, source OID & format, execution & attempt IDs, resolved manifest digest, policy version, ordered required step results, build/image provenance, platform, execution profile, timestamps, final outcome, and attempt cleanup state.
+   - Public manifest published alongside without secrets.
+2. **Gate verification:**
+   - Evaluates project `trusted_executors` and `revoked_keys`.
+   - Rejects untrusted keys, revoked keys, disallowed profiles, stale receipts (beyond `receipt_freshness_seconds`), future timestamps, and mismatched project/source/format.
+   - Requires full step sequence from **one single successful attempt** (no stitching retries or nodes).
+3. **Protected push & destination CAS:**
+   - Verifies target ref matches project `protected_destination` (full ref, e.g. `refs/heads/main`).
+   - Verifies configured ancestry rule (`fast_forward_or_merge`, `fast_forward_only`, or `exact_parent`) in flowd's private clone.
+   - Persists a `PushRecord` in `DurableStore` with `PushStatus::Pushing` before attempting network I/O.
+   - Rechecks live gate policy immediately before issuing `git push --force-with-lease`.
+   - Reconciles push outcome via authoritative `git ls-remote`:
+     - Matching new OID → `PushStatus::Succeeded`, returns `Done`.
+     - Stale trunk OID → `PushStatus::Failed`.
+     - Moved trunk → `PushStatus::Conflict` (requires candidate rebuild and retest).
+     - Inconclusive / network unreachable → `PushStatus::Unknown`, permanently recorded without automatic key reuse.
+
 ## 8. Failure modes
 
 | Situation | Behaviour |
@@ -557,8 +581,13 @@ fresh green run.
 | Container exceeds the caller's timeout | The caller's timeout is the caller's; it disconnects; previous row applies (v1: the run still completes). flowd itself imposes no timeout. |
 | flowd crashes mid-run | On next start, before accepting: `docker ps --filter label=flowd.run` → `docker rm -f` each; `rm -rf run_root/*` (tmpfs, so also empty after reboot). The caller saw a closed socket and treats the step as not-run. This is the docker-label reconciliation `flowd.md` shelved, landed as a startup step. |
 | Secrets dir cannot be created / chowned | `error{internal}` before spawn; nothing ran. |
-| `merge-feature` with no matching ledger line | `refused`; the fix names `forgectl sync-all <id>`. |
-| Push rejected (trunk moved) | `error{internal}` carrying git's message; nothing local changed; caller retries after `sync-all`. |
+| `merge-feature` with no matching ledger line / receipt | `refused`; names missing receipt or unverified attempt; fix names `forgectl sync-all <id>`. |
+| Receipt verification fails (revoked / untrusted / stale / profile) | `refused` with explicit `ReceiptVerificationError` reason. Audit line written. |
+| Destination ref mismatch | `refused`; target ref differs from configured `protected_destination`. |
+| Ancestry rule violation (merge commit on FF-only, or mismatched parent) | `refused` naming rule violation; no push attempted. |
+| Pre-push live policy check failure | `refused`; marks durable push record `Refused`, aborts push. |
+| Push rejected (trunk moved) | `error{internal}`; reconciled via `ls-remote` as `PushStatus::Conflict`; candidate rebuild and retest required. |
+| Push response lost / remote unreachable | `error{internal}`; reconciled via `ls-remote` as `PushStatus::Unknown`; no retry under new key. |
 | `config.yaml`/`policy.yaml` unparseable at request time | `error{internal}` naming the file and line; flowd keeps serving other requests that do not need the broken file (a run step with no grants still runs). At startup the same condition refuses to start (§3). |
 | Two clients, one slot | Not flowd's problem: capacity is the caller's (§6). flowd runs what it is asked to. |
 
@@ -711,6 +740,7 @@ is-active flowd` is the health check.
 | Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
 | §7.1 authority-resolved execution and §8.1/§8.2 v2 execution attempts: `flowd-transports.md`'s `BeginExecution`/per-step `SubmitRun`/`GetExecution`/`CancelExecution` surface, authority-owned attempt records (one slot, one isolated shared workspace per complete sequential attempt), daemon-resolved manifests (registered `projects:` in policy.yaml), restricted RFC 8785 JCS intent/manifest digests, confined builders with recorded provenance, exact merge-candidate binding, non-gating developer workspaces, policy adoption that cannot remove required checks | `flowd-v2-execution-attempts-provenance` (see `crates/flowd/src/execution.rs`; cross-node receipts and protected ref pushes are a later feature) |
 | §4.1, `flowd-transports.md` §8.3 & §8.4 runtime supervision: external authority-controlled watchdog arming and persistence, crash reconciliation without blind replay, idempotent cancellation with container stop verification, attempt horizons/deadlines, continuous secret-scrubbed output draining across chunk boundaries, `OUTPUT_LIMIT_EXCEEDED` termination and diagnostic capture, degraded executor capacity reservation retention, control/build concurrency partitioning via semaphores, non-blocking network event loop, CPU/memory/disk runtime limit enforcement, and numeric budgets | `flowd-v2-runtime-supervision` |
+| §7.4, `flowd-transports.md` §7.2, §7.3, §7.4: dedicated Ed25519 receipt key distinct from TLS/SSH/node keys, canonical JCS receipt with NUL domain separator, public manifest attachment without secrets, gate verification allowlist & single-attempt requirement, protected ref CAS push with ancestry rules (`fast_forward_or_merge`, `fast_forward_only`, `exact_parent`), pre-push durable persistence & live policy recheck, lost push reconciliation via `git ls-remote` (conflict on moved trunk, inconclusive unknown without key reuse), credential isolation, and disaster recovery runbook | `flowd-v2-peer-receipts-protected-push` |
 
 ## 13. Open questions
 

@@ -271,6 +271,8 @@ pub struct ExecutionState {
     pub source_oid: ::prost::alloc::string::String,
     #[prost(string, tag = "14")]
     pub workflow_digest: ::prost::alloc::string::String,
+    #[prost(string, tag = "15")]
+    pub receipt_json: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StepState {

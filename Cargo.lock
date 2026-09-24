@@ -446,6 +446,7 @@ dependencies = [
 name = "forge-core"
 version = "0.1.0"
 dependencies = [
+ "forge-flowd-protocol",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -471,9 +472,11 @@ dependencies = [
  "forge-git",
  "forge-sandbox",
  "libc",
+ "ring",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

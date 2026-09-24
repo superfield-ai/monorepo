@@ -20,6 +20,7 @@
 //! - JSONL audit log projection from committed records without credentials.
 
 pub mod attempts;
+pub mod pushes;
 pub mod types;
 pub use types::*;
 

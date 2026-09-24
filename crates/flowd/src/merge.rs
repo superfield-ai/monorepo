@@ -29,6 +29,7 @@
 //! "trunk" stand in for a real remote in tests without any of this module's
 //! logic branching on "am I in a test."
 use crate::config::PushConfig;
+use forge_flowd_protocol::{AncestryRule, OperationId, PushRecord, PushStatus};
 use std::path::Path;
 use std::process::Command;
 
@@ -48,6 +49,45 @@ pub struct MergeArgs<'a> {
     /// `<repos_root>/<project>`.
     pub repos_root: &'a Path,
     pub push: &'a PushConfig,
+    pub session_id: Option<String>,
+    pub receipt_digest: Option<String>,
+    pub ancestry_rule: Option<forge_flowd_protocol::AncestryRule>,
+    pub protected_destination: Option<&'a str>,
+    pub durable: Option<&'a forge_flowd_proto_grpc::DurableStore>,
+    pub policy_check: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    pub now: Option<u64>,
+}
+
+impl<'a> MergeArgs<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        project: &'a str,
+        feature_id: &'a str,
+        caller_repo: &'a Path,
+        branch: &'a str,
+        trunk: &'a str,
+        expected_trunk_sha: &'a str,
+        repos_root: &'a Path,
+        push: &'a PushConfig,
+    ) -> Self {
+        Self {
+            project,
+            feature_id,
+            caller_repo,
+            branch,
+            trunk,
+            expected_trunk_sha,
+            repos_root,
+            push,
+            session_id: None,
+            receipt_digest: None,
+            ancestry_rule: None,
+            protected_destination: None,
+            durable: None,
+            policy_check: None,
+            now: None,
+        }
+    }
 }
 
 /// What flowd did, or why it could not — already shaped for
@@ -205,6 +245,21 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
             args.repos_root.display()
         ));
     }
+
+    let full_dest_ref = if args.trunk.starts_with("refs/") {
+        args.trunk.to_string()
+    } else {
+        format!("refs/heads/{}", args.trunk)
+    };
+    if let Some(expected_dest) = args.protected_destination {
+        if full_dest_ref != expected_dest && args.trunk != expected_dest {
+            return MergeOutcome::Refused(format!(
+                "destination ref mismatch: target '{}' does not match protected destination '{}'",
+                args.trunk, expected_dest
+            ));
+        }
+    }
+
     let repo_dir = args.repos_root.join(args.project);
     let remote_url = discover_remote_url(args.caller_repo, &args.push.remote);
     if let Err(e) = ensure_clone(&repo_dir, &args.push.remote, &remote_url) {
@@ -299,6 +354,118 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         Err(e) => return MergeOutcome::Error(format!("could not read the merge commit: {e}")),
     };
 
+    let rule = args
+        .ancestry_rule
+        .unwrap_or(AncestryRule::FastForwardOrMerge);
+    match rule {
+        AncestryRule::FastForwardOrMerge | AncestryRule::FastForwardOnly => {
+            let is_ancestor = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args([
+                    "merge-base",
+                    "--is-ancestor",
+                    args.expected_trunk_sha,
+                    &new_trunk_sha,
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !is_ancestor {
+                let _ = git(&repo_dir, &["checkout", "--detach"], None);
+                let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
+                let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+                return MergeOutcome::Refused(format!(
+                    "ancestry rule violation: new commit {} does not contain expected trunk {} as an ancestor (non-descendant rewind rejected)",
+                    new_trunk_sha, args.expected_trunk_sha
+                ));
+            }
+            if rule == AncestryRule::FastForwardOnly {
+                let parents_out = git(
+                    &repo_dir,
+                    &["rev-list", "--parents", "-n", "1", &new_trunk_sha],
+                    None,
+                )
+                .unwrap_or_default();
+                let parents: Vec<&str> = parents_out.split_whitespace().collect();
+                if parents.len() > 2 {
+                    let _ = git(&repo_dir, &["checkout", "--detach"], None);
+                    let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
+                    let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+                    return MergeOutcome::Refused(format!(
+                        "ancestry rule violation: fast-forward only required, but merge commit created (parents: {:?})",
+                        &parents[1..]
+                    ));
+                }
+            }
+        }
+        AncestryRule::ExactParent => {
+            let parents_out = git(
+                &repo_dir,
+                &["rev-list", "--parents", "-n", "1", &incoming_ref],
+                None,
+            )
+            .unwrap_or_default();
+            let parents: Vec<&str> = parents_out.split_whitespace().collect();
+            if parents.len() < 2 || parents[1] != args.expected_trunk_sha {
+                let _ = git(&repo_dir, &["checkout", "--detach"], None);
+                let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
+                let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+                return MergeOutcome::Refused(format!(
+                    "ancestry rule violation: exact parent {} expected, got {:?}",
+                    args.expected_trunk_sha,
+                    parents.get(1)
+                ));
+            }
+        }
+    }
+
+    let push_id = OperationId::new();
+    let now = args.now.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    });
+    let mut push_record = PushRecord {
+        push_id,
+        session_id: args.session_id.clone().unwrap_or_default(),
+        project_id: args.project.to_string(),
+        feature_id: args.feature_id.to_string(),
+        destination_ref: full_dest_ref.clone(),
+        expected_old_oid: args.expected_trunk_sha.to_string(),
+        new_oid: new_trunk_sha.clone(),
+        decision: "authorized".to_string(),
+        status: PushStatus::Pushing,
+        receipt_digest: args.receipt_digest.clone(),
+        created_at: now,
+        updated_at: now,
+        failure_reason: None,
+    };
+    if let Some(durable) = args.durable {
+        if let Err(e) = durable.save_push(&push_record) {
+            let _ = git(&repo_dir, &["checkout", "--detach"], None);
+            let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
+            let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+            return MergeOutcome::Error(format!("failed to persist pre-push record: {}", e));
+        }
+    }
+
+    if let Some(policy_check) = &args.policy_check {
+        if let Err(e) = policy_check() {
+            if let Some(durable) = args.durable {
+                push_record.status = PushStatus::Refused;
+                push_record.failure_reason = Some(e.clone());
+                push_record.updated_at = now;
+                let _ = durable.save_push(&push_record);
+            }
+            let _ = git(&repo_dir, &["checkout", "--detach"], None);
+            let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
+            let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+            return MergeOutcome::Refused(format!("pre-push live policy check failed: {}", e));
+        }
+    }
+
     let lease_refspec = format!(
         "--force-with-lease={}:{}",
         args.trunk, args.expected_trunk_sha
@@ -318,17 +485,71 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
     let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
 
     match push_result {
-        Ok(_) => MergeOutcome::Done { new_trunk_sha },
-        // §8: "Push rejected (trunk moved) → error{internal} carrying git's
-        // message; nothing local changed" — every push failure here,
-        // lease-rejection or otherwise, is reported the same way: the
-        // caller's own repo was never touched by any of the above, only
-        // flowd's private clone, so "nothing local changed" already holds
-        // from the caller's point of view before this line even runs.
-        Err(e) => MergeOutcome::Error(format!(
-            "push to {}/{} was rejected: {e}. Run `forgectl sync-all {}` and retry.",
-            args.push.remote, args.trunk, args.feature_id
-        )),
+        Ok(_) => {
+            if let Some(durable) = args.durable {
+                push_record.status = PushStatus::Succeeded;
+                push_record.updated_at = now;
+                let _ = durable.save_push(&push_record);
+            }
+            MergeOutcome::Done { new_trunk_sha }
+        }
+        Err(push_err) => {
+            let ls_res = git(
+                &repo_dir,
+                &["ls-remote", &args.push.remote, &full_dest_ref],
+                Some(args.push),
+            );
+            let remote_oid = ls_res.ok().and_then(|out| {
+                out.lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().next().map(str::to_string))
+            });
+
+            if remote_oid.as_deref() == Some(new_trunk_sha.as_str()) {
+                if let Some(durable) = args.durable {
+                    push_record.status = PushStatus::Succeeded;
+                    push_record.updated_at = now;
+                    let _ = durable.save_push(&push_record);
+                }
+                MergeOutcome::Done { new_trunk_sha }
+            } else if remote_oid.as_deref() == Some(args.expected_trunk_sha) {
+                if let Some(durable) = args.durable {
+                    push_record.status = PushStatus::Failed;
+                    push_record.failure_reason = Some(push_err.clone());
+                    push_record.updated_at = now;
+                    let _ = durable.save_push(&push_record);
+                }
+                MergeOutcome::Error(format!(
+                    "push to {}/{} was rejected: {push_err}. Run `forgectl sync-all {}` and retry.",
+                    args.push.remote, args.trunk, args.feature_id
+                ))
+            } else if let Some(moved_oid) = remote_oid {
+                if let Some(durable) = args.durable {
+                    push_record.status = PushStatus::Conflict;
+                    push_record.failure_reason = Some(format!("trunk moved to {}", moved_oid));
+                    push_record.updated_at = now;
+                    let _ = durable.save_push(&push_record);
+                }
+                MergeOutcome::Error(format!(
+                    "push rejected: trunk on {}/{} moved to {}; candidate rebuild and retest required",
+                    args.push.remote, args.trunk, moved_oid
+                ))
+            } else {
+                if let Some(durable) = args.durable {
+                    push_record.status = PushStatus::Unknown;
+                    push_record.failure_reason = Some(format!(
+                        "lost push response; destination reconciliation failed: {}",
+                        push_err
+                    ));
+                    push_record.updated_at = now;
+                    let _ = durable.save_push(&push_record);
+                }
+                MergeOutcome::Error(format!(
+                    "push response lost and destination reconciliation inconclusive for {}/{}; outcome marked Unknown, refusing retry under new key",
+                    args.push.remote, args.trunk
+                ))
+            }
+        }
     }
 }
 
@@ -405,16 +626,16 @@ mod tests {
             .parent()
             .unwrap()
             .join("escaped-outside-repos-root");
-        let outcome = perform(MergeArgs {
-            project: "../escaped-outside-repos-root",
-            feature_id: "a",
-            caller_repo: &fleet.caller_repo,
-            branch: "feature/a",
-            trunk: "main",
-            expected_trunk_sha: &fleet.trunk_sha,
-            repos_root: &fleet.repos_root,
-            push: &push,
-        });
+        let outcome = perform(MergeArgs::new(
+            "../escaped-outside-repos-root",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        ));
         match outcome {
             MergeOutcome::Error(msg) => {
                 assert!(msg.contains("not a valid single path component"), "{msg}");
@@ -546,16 +767,16 @@ mod tests {
     fn a_clean_merge_pushes_the_new_trunk_sha_to_the_shared_remote() {
         let fleet = build_fleet("clean-merge");
         let push = push_config();
-        let outcome = perform(MergeArgs {
-            project: "ctl",
-            feature_id: "a",
-            caller_repo: &fleet.caller_repo,
-            branch: "feature/a",
-            trunk: "main",
-            expected_trunk_sha: &fleet.trunk_sha,
-            repos_root: &fleet.repos_root,
-            push: &push,
-        });
+        let outcome = perform(MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        ));
         let new_sha = match outcome {
             MergeOutcome::Done { new_trunk_sha } => new_trunk_sha,
             MergeOutcome::Refused(r) => panic!("expected Done, got Refused: {r}"),
@@ -581,16 +802,16 @@ mod tests {
     fn the_merge_commit_carries_flowds_own_identity_not_the_callers() {
         let fleet = build_fleet("identity");
         let push = push_config();
-        let outcome = perform(MergeArgs {
-            project: "ctl",
-            feature_id: "a",
-            caller_repo: &fleet.caller_repo,
-            branch: "feature/a",
-            trunk: "main",
-            expected_trunk_sha: &fleet.trunk_sha,
-            repos_root: &fleet.repos_root,
-            push: &push,
-        });
+        let outcome = perform(MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        ));
         assert!(matches!(outcome, MergeOutcome::Done { .. }));
         // Read the pushed commit back off the bare "remote" itself, not
         // flowd's clone's own local `main` — that local branch only tracks
@@ -610,16 +831,16 @@ mod tests {
     fn flowds_private_clone_is_a_separate_directory_the_caller_never_writes_to() {
         let fleet = build_fleet("separate-clone");
         let push = push_config();
-        let outcome = perform(MergeArgs {
-            project: "ctl",
-            feature_id: "a",
-            caller_repo: &fleet.caller_repo,
-            branch: "feature/a",
-            trunk: "main",
-            expected_trunk_sha: &fleet.trunk_sha,
-            repos_root: &fleet.repos_root,
-            push: &push,
-        });
+        let outcome = perform(MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        ));
         assert!(matches!(outcome, MergeOutcome::Done { .. }));
         let repo_dir = fleet.repos_root.join("ctl");
         assert!(repo_dir.join(".git").is_dir());
@@ -656,21 +877,20 @@ mod tests {
         assert_ne!(winner_sha, fleet.trunk_sha);
 
         let push = push_config();
-        let outcome = perform(MergeArgs {
-            project: "ctl",
-            feature_id: "a",
-            caller_repo: &fleet.caller_repo,
-            branch: "feature/a",
-            trunk: "main",
+        let outcome = perform(MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
             // Stale on purpose: what the caller last saw, before the racer won.
-            expected_trunk_sha: &fleet.trunk_sha,
-            repos_root: &fleet.repos_root,
-            push: &push,
-        });
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        ));
         match outcome {
             MergeOutcome::Error(msg) => {
-                assert!(msg.contains("rejected") || msg.contains("stale"), "{msg}");
-                assert!(msg.contains("sync-all"), "{msg}");
+                assert!(msg.contains("rejected") || msg.contains("moved"), "{msg}");
             }
             other => panic!("expected Error (trunk moved), got {other:?}"),
         }
@@ -733,16 +953,16 @@ mod tests {
         assert_ne!(trunk_sha, common_ancestor);
 
         let push = push_config();
-        let outcome = perform(MergeArgs {
-            project: "ctl",
-            feature_id: "a",
-            caller_repo: &caller_repo,
-            branch: "feature/a",
-            trunk: "main",
-            expected_trunk_sha: &trunk_sha,
-            repos_root: &repos_root,
-            push: &push,
-        });
+        let outcome = perform(MergeArgs::new(
+            "ctl",
+            "a",
+            &caller_repo,
+            "feature/a",
+            "main",
+            &trunk_sha,
+            &repos_root,
+            &push,
+        ));
         assert!(
             matches!(outcome, MergeOutcome::Refused(_)),
             "a conflicting merge must be refused, not force-pushed"
@@ -751,5 +971,326 @@ mod tests {
         // trunk push above.
         let remote_main = sh(&bare, &["rev-parse", "main"]);
         assert_eq!(remote_main, trunk_sha);
+    }
+
+    #[test]
+    fn ancestry_rule_fast_forward_only_refuses_merge_commit() {
+        let fleet = build_fleet("ancestry-ff-only");
+        let push = push_config();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.ancestry_rule = Some(AncestryRule::FastForwardOnly);
+        let outcome = perform(args);
+        match outcome {
+            MergeOutcome::Refused(reason) => {
+                assert!(
+                    reason.contains("fast-forward only required"),
+                    "expected fast-forward refusal, got: {reason}"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        // Remote main must remain unchanged
+        let remote_main = sh(&fleet.bare, &["rev-parse", "main"]);
+        assert_eq!(remote_main, fleet.trunk_sha);
+    }
+
+    #[test]
+    fn ancestry_rule_exact_parent_allows_matching_parent() {
+        let fleet = build_fleet("ancestry-exact-parent");
+        let push = push_config();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.ancestry_rule = Some(AncestryRule::ExactParent);
+        let outcome = perform(args);
+        assert!(
+            matches!(outcome, MergeOutcome::Done { .. }),
+            "expected Done when expected_trunk_sha matches first parent"
+        );
+    }
+
+    #[test]
+    fn ancestry_rule_exact_parent_refuses_mismatched_parent() {
+        let fleet = build_fleet("ancestry-exact-mismatch");
+        // Advance main with a new commit so fleet.trunk_sha is not the parent of feature/a's target
+        write(&fleet.caller_repo, "m.txt", "m\n");
+        sh(&fleet.caller_repo, &["add", "m.txt"]);
+        sh(&fleet.caller_repo, &["commit", "-q", "-m", "advance main"]);
+        sh(&fleet.caller_repo, &["push", "-q", "arbiter", "main"]);
+        let new_trunk_sha = sh(&fleet.caller_repo, &["rev-parse", "main"]);
+
+        let push = push_config();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &new_trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.ancestry_rule = Some(AncestryRule::ExactParent);
+        let outcome = perform(args);
+        match outcome {
+            MergeOutcome::Refused(reason) => {
+                assert!(
+                    reason.contains("ancestry rule violation: exact parent"),
+                    "expected exact parent refusal, got: {reason}"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protected_destination_ref_mismatch_is_refused() {
+        let fleet = build_fleet("dest-mismatch");
+        let push = push_config();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.protected_destination = Some("refs/heads/production");
+        let outcome = perform(args);
+        match outcome {
+            MergeOutcome::Refused(reason) => {
+                assert!(
+                    reason.contains("destination ref mismatch: target 'main' does not match protected destination 'refs/heads/production'"),
+                    "expected destination mismatch refusal, got: {reason}"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pre_push_live_policy_check_failure_aborts_push_and_marks_refused() {
+        let fleet = build_fleet("policy-check-fail");
+        let push = push_config();
+        let durable = forge_flowd_proto_grpc::DurableStore::new_in_memory(
+            "test-node",
+            forge_flowd_proto_grpc::DurableConfig::default(),
+        )
+        .unwrap();
+
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+        args.policy_check = Some(std::sync::Arc::new(|| {
+            Err("signing key revoked by emergency administrator policy".to_string())
+        }));
+
+        let outcome = perform(args);
+        match outcome {
+            MergeOutcome::Refused(reason) => {
+                assert!(
+                    reason.contains("pre-push live policy check failed: signing key revoked"),
+                    "got: {reason}"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        // Verify remote was not updated
+        let remote_main = sh(&fleet.bare, &["rev-parse", "main"]);
+        assert_eq!(remote_main, fleet.trunk_sha);
+
+        // Verify durable push record was saved with status Refused
+        let records = durable.list_pushes().unwrap();
+        assert_eq!(records.len(), 1);
+        let rec = &records[0];
+        assert_eq!(rec.status, PushStatus::Refused);
+        assert_eq!(rec.decision, "authorized");
+        assert!(rec
+            .failure_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("signing key revoked"));
+    }
+
+    #[test]
+    fn durable_push_record_saved_with_succeeded_on_clean_push() {
+        let fleet = build_fleet("durable-success");
+        let push = push_config();
+        let durable = forge_flowd_proto_grpc::DurableStore::new_in_memory(
+            "test-node",
+            forge_flowd_proto_grpc::DurableConfig::default(),
+        )
+        .unwrap();
+
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+        args.session_id = Some("sess-123".to_string());
+        args.receipt_digest = Some("receipt-digest-xyz".to_string());
+
+        let outcome = perform(args);
+        let new_sha = match outcome {
+            MergeOutcome::Done { new_trunk_sha } => new_trunk_sha,
+            other => panic!("expected Done, got {other:?}"),
+        };
+
+        let records = durable.list_pushes().unwrap();
+        assert_eq!(records.len(), 1);
+        let rec = &records[0];
+        assert_eq!(rec.status, PushStatus::Succeeded);
+        assert_eq!(rec.session_id, "sess-123");
+        assert_eq!(rec.project_id, "ctl");
+        assert_eq!(rec.feature_id, "a");
+        assert_eq!(rec.destination_ref, "refs/heads/main");
+        assert_eq!(rec.expected_old_oid, fleet.trunk_sha);
+        assert_eq!(rec.new_oid, new_sha);
+        assert_eq!(rec.decision, "authorized");
+        assert_eq!(rec.receipt_digest.as_deref(), Some("receipt-digest-xyz"));
+    }
+
+    #[test]
+    fn lost_push_destination_reconciliation_conflict_when_trunk_moved() {
+        let fleet = build_fleet("reconcile-conflict");
+        // Competing commit pushes to remote
+        let racer = fleet.bare.parent().unwrap().join("racer");
+        sh(
+            fleet.bare.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                fleet.bare.to_str().unwrap(),
+                racer.to_str().unwrap(),
+            ],
+        );
+        sh(&racer, &["config", "user.email", "racer@example.com"]);
+        sh(&racer, &["config", "user.name", "racer"]);
+        write(&racer, "racer.txt", "raced\n");
+        sh(&racer, &["add", "racer.txt"]);
+        sh(&racer, &["commit", "-q", "-m", "raced"]);
+        sh(&racer, &["push", "-q", "origin", "main"]);
+        let winner_sha = sh(&racer, &["rev-parse", "main"]);
+
+        let push = push_config();
+        let durable = forge_flowd_proto_grpc::DurableStore::new_in_memory(
+            "test-node",
+            forge_flowd_proto_grpc::DurableConfig::default(),
+        )
+        .unwrap();
+
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha, // Stale
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+
+        let outcome = perform(args);
+        match outcome {
+            MergeOutcome::Error(msg) => {
+                assert!(msg.contains("trunk on arbiter/main moved to"), "got: {msg}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        let records = durable.list_pushes().unwrap();
+        assert_eq!(records.len(), 1);
+        let rec = &records[0];
+        assert_eq!(rec.status, PushStatus::Conflict);
+        assert!(rec
+            .failure_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains(&winner_sha));
+    }
+
+    #[test]
+    fn lost_push_destination_reconciliation_inconclusive_marks_unknown() {
+        let fleet = build_fleet("reconcile-unknown");
+        let push = push_config();
+
+        let durable = forge_flowd_proto_grpc::DurableStore::new_in_memory(
+            "test-node",
+            forge_flowd_proto_grpc::DurableConfig::default(),
+        )
+        .unwrap();
+
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+        let bare_path = fleet.bare.clone();
+        // Right before git push, simulate remote loss / network outage by deleting the remote bare repository
+        args.policy_check = Some(std::sync::Arc::new(move || {
+            let _ = std::fs::remove_dir_all(&bare_path);
+            Ok(())
+        }));
+
+        let outcome = perform(args);
+        match outcome {
+            MergeOutcome::Error(msg) => {
+                assert!(
+                    msg.contains("outcome marked Unknown, refusing retry under new key"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+
+        let records = durable.list_pushes().unwrap();
+        assert_eq!(records.len(), 1);
+        let rec = &records[0];
+        assert_eq!(rec.status, PushStatus::Unknown);
+        assert!(rec
+            .failure_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("lost push response"));
     }
 }

@@ -130,6 +130,7 @@ fn start_scratch_flowd_granting(commands: &[&str]) -> PathBuf {
         }],
         push: None,
         repos_root: dir.join("repos"),
+        ..forge_flowd::gate::GateContext::default()
     };
     let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {

@@ -547,6 +547,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 tests_collected: ci.tests_collected,
                 tests_executed: ci.tests_executed,
                 recorded_at: ended_at,
+                receipt: None,
             };
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));

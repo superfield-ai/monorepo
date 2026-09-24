@@ -106,6 +106,7 @@ impl ScratchFlowd {
                 git_identity: "flowd <flowd@test-node>".to_string(),
             }),
             repos_root: dir.join("repos"),
+            ..forge_flowd::gate::GateContext::default()
         };
         let socket_for_serve = socket.clone();
         std::thread::spawn(move || {

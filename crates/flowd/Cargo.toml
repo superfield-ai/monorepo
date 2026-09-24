@@ -40,3 +40,8 @@ serde-saphyr = "1"
 libc = "0.2"
 forge-flowd-protocol = { path = "../flowd-protocol" }
 forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
+ring = "0.17"
+
+[dev-dependencies]
+tempfile = "3"
+
