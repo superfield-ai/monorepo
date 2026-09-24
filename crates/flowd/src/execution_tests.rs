@@ -1393,6 +1393,237 @@ fn reconcile_marks_interrupted_attempts_reconciling_and_holds_their_slot() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+// --- runtime supervision & watchdog tests ------------------------------------
+
+#[test]
+fn attempt_deadline_exhaustion_terminates_attempt() {
+    let root = scratch_root("deadline-exhaustion");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    let mut p = project(
+        "ctl",
+        repo.to_str().unwrap(),
+        vec![manifest_step("a", "true"), manifest_step("b", "true")],
+    );
+    p.defaults.max_attempt_duration_seconds = 100;
+    projects.insert("ctl".to_string(), p);
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+
+    let outcome = h
+        .engine
+        .begin(
+            &begin_intent("ctl", &oid, vec![]),
+            OperationId::new(),
+            OperationId::new(),
+        )
+        .expect("begin");
+
+    let record = h.engine.get_attempt(outcome.execution_id).unwrap();
+    assert_eq!(record.absolute_deadline, Some(1100)); // now 1000 + 100
+
+    // Advance clock past the attempt deadline
+    h.clock.store(1101, Ordering::SeqCst);
+
+    let err = h
+        .engine
+        .submit_step(&SubmitStepIntent {
+            execution_id: outcome.execution_id,
+            step_id: "a".to_string(),
+            session_id: h.session_id.clone(),
+            now: 1101,
+            operation_id: None,
+        })
+        .unwrap_err();
+
+    assert!(matches!(err, ProtocolError::StalePrecondition(_)));
+    let record = h.engine.get_attempt(outcome.execution_id).unwrap();
+    assert_eq!(record.status, AttemptStatus::Failed);
+    assert!(record.failure_reason.as_deref().unwrap().contains("attempt deadline exceeded"));
+
+    // Slot should be released so a new attempt can begin
+    let next_begin = h.engine.begin(
+        &begin_intent("ctl", &oid, vec![]),
+        OperationId::new(),
+        OperationId::new(),
+    );
+    assert!(next_begin.is_ok());
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn output_exhaustion_terminates_and_records_limit_exceeded() {
+    let root = scratch_root("output-exhaustion");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "ctl".to_string(),
+        project(
+            "ctl",
+            repo.to_str().unwrap(),
+            vec![manifest_step("a", "echo 'This output is definitely longer than twenty bytes'")],
+        ),
+    );
+    let mut h = harness(projects, root.join("repos"), root.join("runs"));
+    h.engine = h.engine.with_max_output_bytes(20);
+
+    let outcome = h
+        .engine
+        .begin(
+            &begin_intent("ctl", &oid, vec![]),
+            OperationId::new(),
+            OperationId::new(),
+        )
+        .expect("begin");
+
+    let err = h
+        .engine
+        .submit_step(&SubmitStepIntent {
+            execution_id: outcome.execution_id,
+            step_id: "a".to_string(),
+            session_id: h.session_id.clone(),
+            now: 1001,
+            operation_id: None,
+        })
+        .unwrap_err();
+
+    assert!(matches!(err, ProtocolError::ExecutionFailed(_)));
+    assert!(err.to_string().contains("OUTPUT_LIMIT_EXCEEDED"));
+
+    let record = h.engine.get_attempt(outcome.execution_id).unwrap();
+    assert_eq!(record.status, AttemptStatus::Failed);
+    assert!(record.failure_reason.as_deref().unwrap().contains("OUTPUT_LIMIT_EXCEEDED"));
+
+    // Slot reservation released
+    let next_begin = h.engine.begin(
+        &begin_intent("ctl", &oid, vec![]),
+        OperationId::new(),
+        OperationId::new(),
+    );
+    assert!(next_begin.is_ok());
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn degraded_executor_refuses_admissions_until_reconciled() {
+    let root = scratch_root("degraded-executor");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "ctl".to_string(),
+        project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]),
+    );
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+
+    h.engine.set_degraded(true);
+    assert!(h.engine.is_degraded());
+
+    let err = h
+        .engine
+        .begin(
+            &begin_intent("ctl", &oid, vec![]),
+            OperationId::new(),
+            OperationId::new(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, ProtocolError::ResourceExhausted(_)));
+    assert!(err.to_string().contains("runtime capacity is degraded"));
+
+    h.engine.set_degraded(false);
+    let ok = h.engine.begin(
+        &begin_intent("ctl", &oid, vec![]),
+        OperationId::new(),
+        OperationId::new(),
+    );
+    assert!(ok.is_ok());
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cancellation_is_idempotent_and_cleans_up() {
+    let root = scratch_root("cancel-idempotent");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    projects.insert(
+        "ctl".to_string(),
+        project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]),
+    );
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+
+    let outcome = h
+        .engine
+        .begin(
+            &begin_intent("ctl", &oid, vec![]),
+            OperationId::new(),
+            OperationId::new(),
+        )
+        .expect("begin");
+
+    let first_cancel = h.engine.cancel_attempt(outcome.execution_id).expect("first cancel");
+    assert_eq!(first_cancel, AttemptStatus::Cancelled);
+
+    let second_cancel = h.engine.cancel_attempt(outcome.execution_id).expect("idempotent second cancel");
+    assert_eq!(second_cancel, AttemptStatus::Cancelled);
+
+    let record = h.engine.get_attempt(outcome.execution_id).unwrap();
+    assert_eq!(record.status, AttemptStatus::Cancelled);
+
+    // Slot is released, can start another
+    let next_begin = h.engine.begin(
+        &begin_intent("ctl", &oid, vec![]),
+        OperationId::new(),
+        OperationId::new(),
+    );
+    assert!(next_begin.is_ok());
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn runtime_limits_are_applied_to_sandbox() {
+    let root = scratch_root("runtime-limits");
+    let (repo, oid) = init_repo(&root, "ctl");
+    let mut projects = HashMap::new();
+    let mut p = project("ctl", repo.to_str().unwrap(), vec![manifest_step("a", "true")]);
+    p.runtime_limits = forge_flowd_protocol::ResourceLimits {
+        cpu_millicores: Some(2500),
+        memory_bytes: Some(512 * 1024 * 1024),
+        disk_bytes: Some(20 * 1024 * 1024 * 1024),
+    };
+    projects.insert("ctl".to_string(), p);
+    let h = harness(projects, root.join("repos"), root.join("runs"));
+
+    let outcome = h
+        .engine
+        .begin(
+            &begin_intent("ctl", &oid, vec![]),
+            OperationId::new(),
+            OperationId::new(),
+        )
+        .expect("begin");
+
+    let submission = h
+        .engine
+        .submit_step(&SubmitStepIntent {
+            execution_id: outcome.execution_id,
+            step_id: "a".to_string(),
+            session_id: h.session_id.clone(),
+            now: 1001,
+            operation_id: None,
+        })
+        .expect("submit step");
+    assert_eq!(submission.step_status, AttemptStepStatus::Succeeded);
+
+    let sb = h.runner.last_sandbox().expect("sandbox config captured");
+    assert_eq!(sb.cpus, "2.50");
+    assert_eq!(sb.memory, "536870912b");
+    assert!(sb.docker_args.iter().any(|arg| arg.starts_with("--storage-opt=size=21474836480b")));
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 // --- config validation -------------------------------------------------------
 
 #[test]

@@ -49,6 +49,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use forge_core::SandboxConfig;
@@ -147,6 +148,9 @@ pub struct AttemptEngine {
     step_runner: Arc<dyn StepRunner>,
     docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
+    degraded: Arc<AtomicBool>,
+    max_output_bytes: u64,
 }
 
 fn now_secs() -> u64 {
@@ -264,6 +268,8 @@ impl AttemptEngine {
         repos_root: PathBuf,
         run_root: PathBuf,
     ) -> Self {
+        let watchdog_manager =
+            Arc::new(crate::watchdog::WatchdogManager::new(durable.storage_dir()));
         AttemptEngine {
             projects: Arc::new(projects),
             durable,
@@ -274,6 +280,9 @@ impl AttemptEngine {
             step_runner: Arc::new(ConfinedStepRunner),
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
+            watchdog_manager,
+            degraded: Arc::new(AtomicBool::new(false)),
+            max_output_bytes: crate::output::DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
 
@@ -301,6 +310,33 @@ impl AttemptEngine {
         self
     }
 
+    /// Inject a watchdog manager (tests).
+    pub fn with_watchdog_manager(mut self, wm: Arc<crate::watchdog::WatchdogManager>) -> Self {
+        self.watchdog_manager = wm;
+        self
+    }
+
+    /// Set maximum allowed output bytes.
+    pub fn with_max_output_bytes(mut self, bytes: u64) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+
+    /// Whether the executor runtime is currently marked degraded.
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.load(Ordering::SeqCst)
+    }
+
+    /// Mark the executor degraded or healthy.
+    pub fn set_degraded(&self, val: bool) {
+        self.degraded.store(val, Ordering::SeqCst);
+    }
+
+    /// Reference to the watchdog manager.
+    pub fn watchdog_manager(&self) -> &Arc<crate::watchdog::WatchdogManager> {
+        &self.watchdog_manager
+    }
+
     /// Rebuild the in-memory reservation table from durable attempt
     /// records and mark interrupted attempts `Reconciling`: a crashed
     /// daemon must not forget the slot a still-running (or still-owned)
@@ -308,6 +344,13 @@ impl AttemptEngine {
     /// forgetting the resources already in use"). Returns how many attempts
     /// were reconciled.
     pub fn reconcile(&self) -> Result<usize, String> {
+        let now = (self.clock)();
+        let _triggered = self.watchdog_manager.reconcile_watchdogs(now)?;
+        let docker_available = (self.docker_ready)();
+        if !docker_available {
+            self.set_degraded(true);
+        }
+
         let attempts = self
             .durable
             .list_attempts()
@@ -330,7 +373,8 @@ impl AttemptEngine {
                         "abandoned at startup: another attempt ({}) holds the project's one slot",
                         existing
                     ));
-                    record.finished_at = Some((self.clock)());
+                    record.finished_at = Some(now);
+                    record.updated_at = now;
                     if let Err(e) = self.durable.save_attempt(&record) {
                         return Err(format!("cannot save abandoned attempt: {}", e));
                     }
@@ -348,9 +392,56 @@ impl AttemptEngine {
                     .insert(record.project_id.clone(), record.execution_id);
             }
             drop(state);
-            if record.status != AttemptStatus::Reconciling {
+
+            // Check if attempt absolute deadline expired while flowd was offline
+            if let Some(deadline) = record.absolute_deadline {
+                if now >= deadline {
+                    record.status = AttemptStatus::Failed;
+                    record.failure_reason = Some(format!(
+                        "attempt deadline expired at {}; terminated during reconciliation",
+                        deadline
+                    ));
+                    record.finished_at = Some(now);
+                    record.updated_at = now;
+                    let _ = self.durable.save_attempt(&record);
+                    self.cleanup_attempt(&record);
+                    reconciled += 1;
+                    continue;
+                }
+            }
+
+            // If docker is unavailable, capacity is degraded: keep in Reconciling, retain reservation
+            if !docker_available {
+                record.degraded = true;
                 record.status = AttemptStatus::Reconciling;
-                record.updated_at = (self.clock)();
+                record.updated_at = now;
+                self.durable
+                    .save_attempt(&record)
+                    .map_err(|e| format!("cannot save reconciled attempt: {}", e))?;
+                reconciled += 1;
+                continue;
+            }
+
+            if record.status == AttemptStatus::Cancelling {
+                // Confirm container termination during reconciliation
+                let label = format!("flowd.execution={}", record.execution_id);
+                if let Ok(containers) = crate::spawn::containers_with_label(&label) {
+                    for c in containers {
+                        let _ = crate::spawn::remove_container(&c);
+                    }
+                }
+                record.status = AttemptStatus::Cancelled;
+                record.failure_reason =
+                    Some("cancelled; confirmed stopped during reconciliation".to_string());
+                record.finished_at = Some(now);
+                record.updated_at = now;
+                self.durable
+                    .save_attempt(&record)
+                    .map_err(|e| format!("cannot save reconciled attempt: {}", e))?;
+                self.cleanup_attempt(&record);
+            } else if record.status != AttemptStatus::Reconciling {
+                record.status = AttemptStatus::Reconciling;
+                record.updated_at = now;
                 self.durable
                     .save_attempt(&record)
                     .map_err(|e| format!("cannot save reconciled attempt: {}", e))?;
@@ -385,6 +476,12 @@ impl AttemptEngine {
         project_id: &str,
         execution_id: OperationId,
     ) -> Result<(), ProtocolError> {
+        if self.is_degraded() {
+            return Err(ProtocolError::ResourceExhausted(
+                "executor runtime capacity is degraded or uncertain; new admissions refused until reconciliation"
+                    .to_string(),
+            ));
+        }
         let mut state = self.state.lock().unwrap();
         if let Some(existing) = state.reservations.get(project_id) {
             return Err(ProtocolError::ResourceExhausted(format!(
@@ -691,6 +788,23 @@ impl AttemptEngine {
             .unwrap_or_else(|| project.image.clone())
     }
 
+    fn apply_runtime_limits(
+        sandbox: &mut SandboxConfig,
+        limits: &forge_flowd_protocol::ResourceLimits,
+    ) {
+        if let Some(millicores) = limits.cpu_millicores {
+            sandbox.cpus = format!("{:.2}", millicores as f64 / 1000.0);
+        }
+        if let Some(bytes) = limits.memory_bytes {
+            sandbox.memory = format!("{}b", bytes);
+        }
+        if let Some(disk) = limits.disk_bytes {
+            sandbox
+                .docker_args
+                .push(format!("--storage-opt=size={}b", disk));
+        }
+    }
+
     fn step_sandbox(
         &self,
         project: &RegisteredProject,
@@ -701,11 +815,13 @@ impl AttemptEngine {
             .first()
             .cloned()
             .unwrap_or_else(|| forge_sandbox::DEFAULT_SANDBOX_NETWORK.to_string());
-        SandboxConfig {
+        let mut sandbox = SandboxConfig {
             image: self.step_image(project, manifest),
             network,
             ..SandboxConfig::default()
-        }
+        };
+        Self::apply_runtime_limits(&mut sandbox, &project.runtime_limits);
+        sandbox
     }
 
     /// Resolve the secret *values* for the manifest's references from the
@@ -1038,12 +1154,13 @@ impl AttemptEngine {
             })?;
         let tag = format!("flowd-builder/{:016x}", fnv1a(&recipe));
         let label = format!("flowd.builder={}", execution_id);
-        let sandbox = SandboxConfig {
+        let mut sandbox = SandboxConfig {
             image: project.builder_image.clone(),
             network: manifest_network(&project.network_rules),
             nested_containers: true,
             ..SandboxConfig::default()
         };
+        Self::apply_runtime_limits(&mut sandbox, &project.runtime_limits);
         let command = format!(
             "docker build -f {} -t {} {} && docker inspect --format 'FLOWD_BUILD_DIGEST={{{{.Id}}}}' {}",
             dockerfile_path.display(),
@@ -1051,10 +1168,23 @@ impl AttemptEngine {
             Path::new(workspace).join(&context_rel).display(),
             tag
         );
+        let now = (self.clock)();
+        let builder_deadline = now.saturating_add(600);
+        let wd = self
+            .watchdog_manager
+            .arm(
+                execution_id,
+                crate::watchdog::WatchdogRuntimeKind::DockerContainer,
+                label.clone(),
+                builder_deadline,
+                now,
+            )
+            .map_err(ProtocolError::ExecutionFailed)?;
         let run = self
             .step_runner
-            .run(&command, Path::new(workspace), &sandbox, &[], &label)
-            .map_err(ProtocolError::ExecutionFailed)?;
+            .run(&command, Path::new(workspace), &sandbox, &[], &label);
+        let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
+        let run = run.map_err(ProtocolError::ExecutionFailed)?;
         let digest_line = run
             .stdout
             .lines()
@@ -1297,6 +1427,29 @@ impl ExecutionBackend for AttemptEngine {
             ));
         }
 
+        // Absolute attempt deadline check
+        if let Some(deadline) = record.absolute_deadline {
+            if now >= deadline {
+                record.status = AttemptStatus::Failed;
+                record.failure_reason = Some(format!(
+                    "attempt deadline exceeded (horizon: {}, now: {})",
+                    deadline, now
+                ));
+                record.finished_at = Some(now);
+                record.updated_at = now;
+                for step in &mut record.steps {
+                    if !step.status.is_terminal() {
+                        step.status = AttemptStepStatus::Skipped;
+                    }
+                }
+                let _ = self.save(&record);
+                self.cleanup_attempt(&record);
+                return Err(ProtocolError::StalePrecondition(
+                    record.failure_reason.clone().unwrap_or_default(),
+                ));
+            }
+        }
+
         // Lease: a bounded lease covers gaps between submissions as well as
         // execution; an expired lease abandons the attempt, which can never
         // pass.
@@ -1353,7 +1506,6 @@ impl ExecutionBackend for AttemptEngine {
         record.steps[next_index].status = AttemptStepStatus::Running;
         record.steps[next_index].started_at = Some(now);
         record.updated_at = now;
-        self.save(&record)?;
 
         let sandbox = self.step_sandbox(project, &record.manifest);
         let env = match self.secret_env(project, &record.manifest) {
@@ -1371,6 +1523,29 @@ impl ExecutionBackend for AttemptEngine {
             }
         };
         let label = format!("flowd.execution={}", record.execution_id);
+
+        let step_timeout = record
+            .manifest
+            .steps
+            .get(next_index)
+            .and_then(|s| s.timeout_seconds)
+            .unwrap_or(record.manifest.defaults.max_runtime_seconds);
+        let step_deadline = now
+            .saturating_add(step_timeout)
+            .min(record.absolute_deadline.unwrap_or(u64::MAX));
+        let wd = self
+            .watchdog_manager
+            .arm(
+                record.execution_id,
+                crate::watchdog::WatchdogRuntimeKind::DockerContainer,
+                label.clone(),
+                step_deadline,
+                now,
+            )
+            .map_err(ProtocolError::ExecutionFailed)?;
+        record.active_watchdog_id = Some(wd.watchdog_id.clone());
+        self.save(&record)?;
+
         let run = self.step_runner.run(
             &step.command,
             Path::new(&record.workspace),
@@ -1378,6 +1553,53 @@ impl ExecutionBackend for AttemptEngine {
             &env,
             &label,
         );
+
+        let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
+        record.active_watchdog_id = None;
+
+        // Continuous scrubbing of output
+        let secret_values: Vec<String> = env
+            .iter()
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+            .collect();
+        let mut scrubber = crate::output::SecretScrubber::from_strings(&secret_values);
+        let run = match run {
+            Ok(mut r) => {
+                let s_out = scrubber.scrub_chunk(r.stdout.as_bytes());
+                let s_err = scrubber.scrub_chunk(r.stderr.as_bytes());
+                let rem = scrubber.finish();
+                let mut all_scrubbed = s_out;
+                all_scrubbed.extend_from_slice(&s_err);
+                all_scrubbed.extend_from_slice(&rem);
+                r.stdout = String::from_utf8_lossy(&all_scrubbed).to_string();
+                Ok(r)
+            }
+            Err(e) => Err(e),
+        };
+
+        let step_bytes = run
+            .as_ref()
+            .map(|r| (r.stdout.len() + r.stderr.len()) as u64)
+            .unwrap_or(0);
+        record.output_bytes = record.output_bytes.saturating_add(step_bytes);
+
+        if record.output_bytes > self.max_output_bytes {
+            let msg = format!(
+                "{}: exceeded maximum allowed output limit of {} bytes",
+                crate::output::OUTPUT_LIMIT_EXCEEDED,
+                self.max_output_bytes
+            );
+            record.steps[next_index].status = AttemptStepStatus::Failed;
+            record.steps[next_index].finished_at = Some(now);
+            record.status = AttemptStatus::Failed;
+            record.failure_reason = Some(msg.clone());
+            record.finished_at = Some(now);
+            record.updated_at = now;
+            let _ = self.save(&record);
+            self.cleanup_attempt(&record);
+            return Err(ProtocolError::ExecutionFailed(msg));
+        }
 
         let (step_status, failure_reason) = match &run {
             Ok(run) if run.exit_code == Some(0) => (AttemptStepStatus::Succeeded, None),
@@ -1474,6 +1696,46 @@ impl ExecutionBackend for AttemptEngine {
         if record.status.is_terminal() {
             return Ok(record.status);
         }
+
+        // Idempotent cancellation: transition to Cancelling first while terminating
+        record.status = AttemptStatus::Cancelling;
+        record.updated_at = now;
+        self.save(&record)?;
+
+        // Disarm active watchdog if armed
+        if let Some(wd_id) = &record.active_watchdog_id {
+            let _ = self.watchdog_manager.disarm(wd_id);
+        }
+
+        // Stop target containers/processes
+        let label = format!("flowd.execution={}", execution_id);
+        let builder_label = format!("flowd.builder={}", execution_id);
+
+        let mut stopped = true;
+        for target_label in [&label, &builder_label] {
+            if let Ok(containers) = crate::spawn::containers_with_label(target_label) {
+                for c in &containers {
+                    let _ = crate::spawn::remove_container(c);
+                }
+                // Verify containers stopped and removed
+                if let Ok(remaining) = crate::spawn::containers_with_label(target_label) {
+                    if !remaining.is_empty() {
+                        stopped = false;
+                    }
+                }
+            }
+        }
+
+        if !stopped {
+            record.status = AttemptStatus::Reconciling;
+            record.degraded = true;
+            self.set_degraded(true);
+            self.save(&record)?;
+            return Err(ProtocolError::Unavailable(
+                "unable to confirm container termination; reservation retained and executor marked degraded".to_string(),
+            ));
+        }
+
         record.status = AttemptStatus::Cancelled;
         record.failure_reason =
             Some("cancelled by CancelExecution; invalidated for passing evidence".to_string());
@@ -1614,6 +1876,12 @@ impl AttemptEngine {
             finished_at: None,
             failure_reason: None,
             lease_until: Some(now.saturating_add(manifest.defaults.lease_seconds)),
+            absolute_deadline: Some(
+                now.saturating_add(manifest.defaults.max_attempt_duration_seconds),
+            ),
+            active_watchdog_id: None,
+            output_bytes: 0,
+            degraded: false,
         };
         self.save(&record)?;
 

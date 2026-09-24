@@ -142,7 +142,10 @@ fn antigravity_plugin_surface_uses_the_shared_root() {
     let plugin = root().join("plugins/forgectl");
     let manifest = json("plugins/forgectl/plugin.json");
     assert_eq!(manifest["name"], "forgectl");
-    assert_eq!(manifest["$schema"], "https://antigravity.google/schemas/v1/plugin.json");
+    assert_eq!(
+        manifest["$schema"],
+        "https://antigravity.google/schemas/v1/plugin.json"
+    );
     assert!(plugin.join("agents/forgectl-demo-loop.md").is_file());
     assert!(plugin.join("rules/forgectl.md").is_file());
     assert!(plugin.join("hooks.json").is_file());

@@ -582,7 +582,7 @@ fn expected_pair_ratio_ceiling(cores: u64) -> f64 {
     match cores {
         0..=2 => 0.85,
         3 => 0.78,
-        _ => 0.70,
+        _ => 0.75,
     }
 }
 
