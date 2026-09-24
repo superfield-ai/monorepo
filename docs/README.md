@@ -1,0 +1,85 @@
+# Design documentation index
+
+This index is the single entry point to the design documents. It assigns
+exactly **one canonical owner** to every design topic, so a reader who wants
+the contract for a topic opens that owner and not a search. Every document in
+`docs/` and the two planning documents at the repository root are classified
+here, including the historical ones and why each is kept.
+
+A document's status is a property of the document itself: each file carries a
+`Status:` line near the top (an adoption date, or "proposal", or "definitive
+specification") and documents that are superseded-for-behaviour say so and
+name the winner. This index agrees with those lines and does not override
+them; where the two disagree, the document's own status line wins.
+
+## Status legend
+
+| Status | Meaning |
+|---|---|
+| **Definitive / canonical** | The current contract for the behaviour it owns. Read this, and its amendments, before touching that behaviour. |
+| **Adopted** | The decision was taken on the dated line; later documents may refine or implement it. |
+| **Proposal** | Nothing is decided. The document describes options or a target, not current behaviour. |
+| **Decision record** | A choice was made and recorded, including the alternatives rejected. Keep it: the record is the reason that later changes stay honest. |
+| **Rationale** | Explains *why* a decision now located elsewhere was taken. The behaviour lives in the doc it points at, not here. |
+| **Superseded** | A newer document wins for behaviour. This one is kept for its reasoning or its history, with a replacement link. |
+| **Review record** | A dated, point-in-time audit. It describes the code at one commit, not a contract. |
+
+## Canonical documents — one owner per topic
+
+Each row is the **single canonical owner** of its design topic.
+
+| Topic | Canonical owner | Status |
+|---|---|---|
+| System architecture as built (components, data model, DAG, lifecycle, CLI, sandboxing) | [`architecture.md`](architecture.md) | canonical |
+| Implementation evidence, proven gaps, production delivery order | [`architecture-status.md`](architecture-status.md) | canonical |
+| flowd v2 transport, authority, durability and protected push (target contract) | [`flowd-transports.md`](flowd-transports.md) | revised proposal — target behaviour, not current daemon |
+| flowd v2 single production carrier (gRPC over TLS) | [`flowd-transports-comparison.md`](flowd-transports-comparison.md) | decision record on top of `flowd-transports.md` |
+| flowd daemon specification (protocol, gate authority, secrets, egress, install) | [`technical/daemon.md`](technical/daemon.md) | definitive |
+| flowd daemon lifecycle (lazy spawn; amends `daemon.md` §9) | [`technical/lazy-spawn.md`](technical/lazy-spawn.md) | definitive |
+| Universal isolation: one confinement policy for agents and CI | [`technical/universal-isolation.md`](technical/universal-isolation.md) | adopted |
+| Flow DSL: one state machine for agent flows and CI workflows | [`technical/statemachine-dsl-unification.md`](technical/statemachine-dsl-unification.md) | adopted |
+| Plan store: the plan as a git repo, nodes as peers | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) | adopted |
+| Store formats: which format for which kind of state | [`technical/store-formats.md`](technical/store-formats.md) | decision record |
+| CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
+| Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
+| Phase-2 delivery plan (this repo's working roadmap) | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) | plan, proposed |
+
+Where a canonical document points to a precise section for a subtopic, that
+anchor is part of the contract. Code and ledger handoffs reference
+`docs/technical/daemon.md`, `docs/technical/universal-isolation.md`,
+`docs/technical/multimaster-forge.md`, `docs/technical/flowd.md` sections and
+`docs/flowd-transports.md` sections; those paths and `#anchors` are stable and
+must not be renamed or deleted.
+
+## Historical documents — source-to-destination map
+
+These documents are kept, but their **behavioural** authority has moved. Each
+carries a banner pointing at its replacement and is listed here so no reader
+mistakes it for the current contract.
+
+| Source (kept) | Status | Destination (canonical) |
+|---|---|---|
+| [`technical/flowd.md`](technical/flowd.md) — original module-shaped design rationale | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) (its "Revision: flowd is a daemon" section) |
+| [`technical/capability-grants.md`](technical/capability-grants.md) — why `$FORGECTL_CAPS` was replaced | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) §2, §5.2, §7, §10 |
+| [`technical/unix-data-store.md`](technical/unix-data-store.md) — why the store is the filesystem | rationale for a decision already taken | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) §1, [`technical/store-formats.md`](technical/store-formats.md) |
+| [`plan/phase-flowd.md`](plan/phase-flowd.md) — flowd phase reading order | superseded | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) |
+
+The following are **review records**, not contracts: dated point-in-time
+audits whose findings feed `architecture-status.md` and the ledger but whose
+text describes one commit, not the current system.
+
+| Review record | Date | Purpose |
+|---|---|---|
+| [`code-reivew/20260917-134455-astra/`](code-reivew/20260917-134455-astra/README.md) | 2026-09-17 | Architecture and engineering design answers (the directory spelling `code-reivew` is intentional) |
+| [`code-reviews/20260821-031024-code-review-codex.md`](code-reviews/20260821-031024-code-review-codex.md) | 2026-08-21 | Engineering implementation review of the pre-dogfooding codebase |
+
+## Reading the design
+
+- Start at `README.md` in the repository root (a tools overview), then this
+  index, then [`architecture.md`](architecture.md) for the system as built.
+- For one component's contract, open the canonical owner above and follow its
+  own links. `architecture-status.md` is the evidence overlay: it records
+  which boundaries are proven in code and which remain migration work, and it
+  must accompany any production claim.
+- A historical document is read for *why*; the link in its banner says where
+  the behaviour lives.

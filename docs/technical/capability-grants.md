@@ -1,5 +1,10 @@
 # Capability grants: options for replacing self-settable `$FORGECTL_CAPS`
 
+> **Kept as a decision record.** The behaviour it describes is superseded by
+> [`daemon.md`](daemon.md) §2, §5.2, §7 and §10, which are the definitive
+> specification of the flowd gate authority that shipped. See the
+> [documentation index](../README.md) for the full owner map.
+
 **Status: decided and implemented.** Option 3 (flowd as the boundary) was
 selected and built as `flowd-gate-authority`, on the daemon
 `flowd-bound-scaffold`/`flowd-switch-run-executor` already stood up for the
