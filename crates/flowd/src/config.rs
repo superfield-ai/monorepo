@@ -151,6 +151,97 @@ pub struct PushConfig {
 pub struct PolicyConfig {
     #[serde(default)]
     pub gate: Vec<PolicyEntry>,
+    /// Registered projects — the only source of repository, workflow, and
+    /// execution-policy facts for gate-quality runs
+    /// (`flowd-v2-execution-attempts-provenance`, `docs/flowd-transports.md`
+    /// §7.1). A project that is not registered here cannot begin an
+    /// execution at all.
+    #[serde(default)]
+    pub projects: Vec<RegisteredProjectYaml>,
+}
+
+/// One `projects:` entry in policy.yaml — deserialized shape of
+/// [`forge_flowd_protocol::RegisteredProject`], validated by
+/// [`crate::execution::validate_registered_projects`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegisteredProjectYaml {
+    pub project_id: String,
+    pub repository: String,
+    pub protected_destination: String,
+    #[serde(default)]
+    pub allowed_staging_refs: Vec<String>,
+    pub gate_workflow: RegisteredWorkflowYaml,
+    #[serde(default)]
+    pub policy_adoption: Option<PolicyAdoptionRuleYaml>,
+    #[serde(default = "default_execution_profile")]
+    pub execution_profile: String,
+    pub image: String,
+    pub builder_image: String,
+    #[serde(default = "default_builder_platform")]
+    pub builder_platform: String,
+    #[serde(default)]
+    pub secrets: Vec<SecretSourceEntryYaml>,
+    #[serde(default)]
+    pub mounts: Vec<forge_flowd_protocol::CacheMount>,
+    #[serde(default)]
+    pub network_rules: Vec<String>,
+    #[serde(default)]
+    pub allowed_parameters: Vec<String>,
+    #[serde(default = "default_manifest_defaults")]
+    pub defaults: forge_flowd_protocol::ManifestDefaults,
+    #[serde(default)]
+    pub runtime_limits: forge_flowd_protocol::ResourceLimits,
+    pub policy_version: String,
+    #[serde(default)]
+    pub allow_submodules: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegisteredWorkflowYaml {
+    pub name: String,
+    pub steps: Vec<ManifestStepYaml>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestStepYaml {
+    pub id: String,
+    pub command: String,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PolicyAdoptionRuleYaml {
+    #[serde(default)]
+    pub adopt_source_workflow: bool,
+    #[serde(default = "default_min_required_steps")]
+    pub min_required_steps: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecretSourceEntryYaml {
+    pub name: String,
+    pub file: PathBuf,
+}
+
+fn default_execution_profile() -> String {
+    "ci-unprivileged".to_string()
+}
+
+fn default_builder_platform() -> String {
+    "linux/amd64".to_string()
+}
+
+fn default_min_required_steps() -> usize {
+    1
+}
+
+fn default_manifest_defaults() -> forge_flowd_protocol::ManifestDefaults {
+    forge_flowd_protocol::ManifestDefaults {
+        max_runtime_seconds: 3600,
+        lease_seconds: 600,
+        max_attempt_duration_seconds: 4 * 3600,
+    }
 }
 
 /// Read and parse `path` as [`FlowdConfig`]. The one error string names the

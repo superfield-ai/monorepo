@@ -172,6 +172,14 @@ pub struct SubmitRunRequest {
     pub spec: ::core::option::Option<ExecutionSpec>,
     #[prost(string, tag = "2")]
     pub idempotency_key: ::prost::alloc::string::String,
+    /// Per-step submission against an admitted execution attempt
+    /// (flowd-v2-execution-attempts-provenance, §7.1): when set, this call
+    /// submits exactly the named manifest step of `execution_id` instead of a
+    /// whole new run.
+    #[prost(message, optional, tag = "3")]
+    pub execution_id: ::core::option::Option<OperationId>,
+    #[prost(string, tag = "4")]
+    pub step_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SubmitRunResponse {
@@ -179,6 +187,15 @@ pub struct SubmitRunResponse {
     pub operation_id: ::core::option::Option<OperationId>,
     #[prost(message, optional, tag = "2")]
     pub error: ::core::option::Option<ProtocolError>,
+    /// Per-step submission outcome.
+    #[prost(int32, tag = "3")]
+    pub step_exit_code: i32,
+    #[prost(bool, tag = "4")]
+    pub attempt_terminal: bool,
+    #[prost(string, tag = "5")]
+    pub attempt_status: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "6")]
+    pub remaining_step_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BeginExecutionRequest {
@@ -186,6 +203,18 @@ pub struct BeginExecutionRequest {
     pub spec: ::core::option::Option<ExecutionSpec>,
     #[prost(string, tag = "2")]
     pub idempotency_key: ::prost::alloc::string::String,
+    /// Developer mutable-workspace run: labeled non-gating, can never satisfy
+    /// a protected gate (§7.1).
+    #[prost(string, tag = "3")]
+    pub workspace: ::prost::alloc::string::String,
+    /// Exact merge-candidate binding (§7.3): the candidate object published
+    /// to an allowed staging ref that the gate must test.
+    #[prost(string, tag = "4")]
+    pub destination_ref: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub staging_ref: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub candidate_oid: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BeginExecutionResponse {

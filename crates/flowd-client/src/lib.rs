@@ -5,9 +5,9 @@
 //! plan, vendor, or server-side credential dependencies.
 
 use forge_flowd_protocol::{
-    BearerToken, CancelResult, ExecutionSpec, ExecutionState, GateAction, LeaseRenewal,
-    OperationId, OperationState, ProtocolError, Request, Response, ServerInfo, SessionConstraints,
-    SessionInfo,
+    AttemptStatus, BearerToken, CancelResult, ExecutionSpec, ExecutionState, GateAction,
+    LeaseRenewal, OperationId, OperationState, ProtocolError, Request, Response, ServerInfo,
+    SessionConstraints, SessionInfo,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::future::Future;
@@ -39,12 +39,24 @@ pub trait FlowdClient: Send + Sync {
         idempotency_key: String,
     ) -> Result<OperationId, ClientError>;
 
-    /// Begin an execution attempt: admit preparation, reserve slot, return execution and preparation IDs.
+    /// Begin an execution attempt: admit preparation, reserve slot, return
+    /// execution and preparation IDs.
     async fn begin_execution(
         &self,
         spec: ExecutionSpec,
         idempotency_key: String,
+        options: BeginExecutionOptions,
     ) -> Result<(OperationId, OperationId, String, Vec<String>), ClientError>;
+
+    /// Submit exactly the next manifest step of an admitted execution
+    /// attempt.
+    async fn submit_step(
+        &self,
+        spec: ExecutionSpec,
+        idempotency_key: String,
+        execution_id: OperationId,
+        step_id: String,
+    ) -> Result<StepSubmission, ClientError>;
 
     /// Get execution attempt state.
     async fn get_execution(&self, execution_id: OperationId)
@@ -180,6 +192,38 @@ impl FlowdClientConfig {
         self.bearer_token = Some(token.into());
         self
     }
+}
+
+/// Options carried on a `BeginExecution` call beyond the spec itself
+/// (`flowd-v2-execution-attempts-provenance`, §7.1/§7.3).
+#[derive(Debug, Clone, Default)]
+pub struct BeginExecutionOptions {
+    /// Developer mutable-workspace run: labeled non-gating, can never
+    /// satisfy a protected gate.
+    pub workspace: Option<String>,
+    /// Exact merge-candidate binding: the destination ref the gate would
+    /// protect.
+    pub destination_ref: Option<String>,
+    /// Exact merge-candidate binding: the allowed staging ref the candidate
+    /// was published to.
+    pub staging_ref: Option<String>,
+    /// Exact merge-candidate binding: the candidate object id.
+    pub candidate_oid: Option<String>,
+}
+
+/// What submitting one manifest step produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepSubmission {
+    /// The durably admitted operation this step ran under.
+    pub operation_id: OperationId,
+    pub exit_code: Option<i32>,
+    /// `true` once the attempt reached a terminal state.
+    pub attempt_terminal: bool,
+    /// The attempt's status after this step (None when the response did not
+    /// name one).
+    pub attempt_status: Option<AttemptStatus>,
+    /// Steps still required for a passing result; empty once terminal.
+    pub remaining_step_ids: Vec<String>,
 }
 
 /// Client errors.
@@ -428,6 +472,8 @@ impl FlowdClient for GrpcFlowdClient {
         let req = forge_flowd_proto_grpc::pb::SubmitRunRequest {
             spec: Some(spec.into()),
             idempotency_key,
+            execution_id: None,
+            step_id: String::new(),
         };
         let resp = self.inner.clone().submit_run(req).await?;
         let inner = resp.into_inner();
@@ -438,6 +484,40 @@ impl FlowdClient for GrpcFlowdClient {
             .operation_id
             .ok_or_else(|| ClientError::InvalidResponse("missing operation id".to_string()))?;
         Ok(op_id.into())
+    }
+
+    /// Submit exactly the next manifest step of an admitted execution
+    /// attempt (§7.1): flowd accepts only the next permitted step from the
+    /// resolved manifest, never an arbitrary replacement command.
+    async fn submit_step(
+        &self,
+        spec: ExecutionSpec,
+        idempotency_key: String,
+        execution_id: OperationId,
+        step_id: String,
+    ) -> Result<StepSubmission, ClientError> {
+        let req = forge_flowd_proto_grpc::pb::SubmitRunRequest {
+            spec: Some(spec.into()),
+            idempotency_key,
+            execution_id: Some(execution_id.into()),
+            step_id,
+        };
+        let resp = self.inner.clone().submit_run(req).await?;
+        let inner = resp.into_inner();
+        if let Some(err) = inner.error {
+            return Err(ClientError::Protocol(err.into()));
+        }
+        let op_id = inner
+            .operation_id
+            .ok_or_else(|| ClientError::InvalidResponse("missing operation id".to_string()))?;
+        let attempt_status = forge_flowd_protocol::AttemptStatus::from_str(&inner.attempt_status);
+        Ok(StepSubmission {
+            operation_id: op_id.into(),
+            exit_code: (inner.step_exit_code >= 0).then_some(inner.step_exit_code),
+            attempt_terminal: inner.attempt_terminal,
+            attempt_status,
+            remaining_step_ids: inner.remaining_step_ids,
+        })
     }
 
     async fn perform_gate(
@@ -580,10 +660,15 @@ impl FlowdClient for GrpcFlowdClient {
         &self,
         spec: ExecutionSpec,
         idempotency_key: String,
+        options: BeginExecutionOptions,
     ) -> Result<(OperationId, OperationId, String, Vec<String>), ClientError> {
         let req = forge_flowd_proto_grpc::pb::BeginExecutionRequest {
             spec: Some(spec.into()),
             idempotency_key,
+            workspace: options.workspace.unwrap_or_default(),
+            destination_ref: options.destination_ref.unwrap_or_default(),
+            staging_ref: options.staging_ref.unwrap_or_default(),
+            candidate_oid: options.candidate_oid.unwrap_or_default(),
         };
         let resp = self.inner.clone().begin_execution(req).await?;
         let inner = resp.into_inner();

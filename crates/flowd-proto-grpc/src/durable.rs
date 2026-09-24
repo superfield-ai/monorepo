@@ -19,6 +19,7 @@
 //! - Detach semantics: Losing a client watch does NOT terminate admitted operations.
 //! - JSONL audit log projection from committed records without credentials.
 
+pub mod attempts;
 pub mod types;
 pub use types::*;
 
