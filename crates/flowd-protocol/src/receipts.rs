@@ -265,6 +265,19 @@ pub enum ReceiptVerificationError {
         expected: Vec<String>,
         got: Vec<String>,
     },
+    #[error(
+        "policy version mismatch: receipt has '{receipt_version}', expected '{expected_version}'"
+    )]
+    PolicyVersionMismatch {
+        receipt_version: String,
+        expected_version: String,
+    },
+    #[error("step command mismatch for step '{step_id}': receipt has '{receipt_command}', expected '{expected_command}'")]
+    StepCommandMismatch {
+        step_id: String,
+        receipt_command: String,
+        expected_command: String,
+    },
     #[error("step {step_id} failed or not succeeded: status {status:?}, exit code {exit_code:?}")]
     StepNotSucceeded {
         step_id: String,

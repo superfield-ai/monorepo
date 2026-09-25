@@ -430,6 +430,20 @@ pub fn verify_receipt(
         });
     }
 
+    if receipt.policy_version != project.policy_version {
+        return Err(ReceiptVerificationError::PolicyVersionMismatch {
+            receipt_version: receipt.policy_version.clone(),
+            expected_version: project.policy_version.clone(),
+        });
+    }
+
+    if manifest.policy_version != project.policy_version {
+        return Err(ReceiptVerificationError::PolicyVersionMismatch {
+            receipt_version: manifest.policy_version.clone(),
+            expected_version: project.policy_version.clone(),
+        });
+    }
+
     // 10. Required steps verification
     let expected_step_ids: Vec<String> = project
         .gate_workflow
@@ -445,9 +459,29 @@ pub fn verify_receipt(
 
     if expected_step_ids != receipt_step_ids {
         return Err(ReceiptVerificationError::StepSequenceMismatch {
-            expected: expected_step_ids,
-            got: receipt_step_ids,
+            expected: expected_step_ids.clone(),
+            got: receipt_step_ids.clone(),
         });
+    }
+
+    let require_command_match = project.policy_adoption.is_none()
+        || !project
+            .policy_adoption
+            .as_ref()
+            .unwrap()
+            .adopt_source_workflow;
+    if require_command_match {
+        for expected_step in &project.gate_workflow.steps {
+            if let Some(m_step) = manifest.steps.iter().find(|s| s.id == expected_step.id) {
+                if m_step.command != expected_step.command {
+                    return Err(ReceiptVerificationError::StepCommandMismatch {
+                        step_id: expected_step.id.clone(),
+                        receipt_command: m_step.command.clone(),
+                        expected_command: expected_step.command.clone(),
+                    });
+                }
+            }
+        }
     }
 
     for step in &receipt.required_step_results {
@@ -558,6 +592,18 @@ mod tests {
             object_format: "sha1".to_string(),
             gate_eligible: true,
             required_step_ids: vec!["build".to_string(), "test".to_string()],
+            steps: vec![
+                ManifestStep {
+                    id: "build".to_string(),
+                    command: "cargo build".to_string(),
+                    timeout_seconds: Some(600),
+                },
+                ManifestStep {
+                    id: "test".to_string(),
+                    command: "cargo test".to_string(),
+                    timeout_seconds: Some(1200),
+                },
+            ],
             execution_profile: "ci-unprivileged".to_string(),
             policy_version: "v1".to_string(),
             ..ExecutionManifest::default()
@@ -657,6 +703,22 @@ mod tests {
         assert!(matches!(
             verify_receipt(&no_cleanup, &project, source_oid, "sha1", 215),
             Err(ReceiptVerificationError::CleanupNotConfirmed)
+        ));
+
+        // 7. Policy version mismatch fails (e.g. updating project policy to v2)
+        let mut v2_project = project.clone();
+        v2_project.policy_version = "v2".to_string();
+        assert!(matches!(
+            verify_receipt(&receipt, &v2_project, source_oid, "sha1", 215),
+            Err(ReceiptVerificationError::PolicyVersionMismatch { .. })
+        ));
+
+        // 8. Command mismatch fails (e.g. changed test command in policy without updating version)
+        let mut modified_cmd_project = project.clone();
+        modified_cmd_project.gate_workflow.steps[1].command = "cargo test --release".to_string();
+        assert!(matches!(
+            verify_receipt(&receipt, &modified_cmd_project, source_oid, "sha1", 215),
+            Err(ReceiptVerificationError::StepCommandMismatch { .. })
         ));
     }
 
