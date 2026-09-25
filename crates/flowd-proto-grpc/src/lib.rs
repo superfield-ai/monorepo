@@ -587,7 +587,7 @@ impl FlowdAdmin for FlowdAdminService {
         Ok(TonicResponse::new(EnrollControllerResponse {
             session: Some(info.into()),
             credential_id: cred_id,
-            bearer_token: bearer_token.to_string(),
+            bearer_token: bearer_token.as_str().to_string(),
             error: None,
         }))
     }
@@ -1435,7 +1435,7 @@ impl Flowd for FlowdService {
         Ok(TonicResponse::new(CreateChildSessionResponse {
             session: Some(info.into()),
             credential_id: cred_id,
-            bearer_token: bearer_token.to_string(),
+            bearer_token: bearer_token.as_str().to_string(),
             error: None,
         }))
     }
@@ -1458,7 +1458,7 @@ impl Flowd for FlowdService {
         Ok(TonicResponse::new(RotateCredentialResponse {
             session_id,
             new_credential_id: cred_id,
-            new_bearer_token: bearer_token.to_string(),
+            new_bearer_token: bearer_token.as_str().to_string(),
             old_credential_expires_at: old_exp,
             error: None,
         }))

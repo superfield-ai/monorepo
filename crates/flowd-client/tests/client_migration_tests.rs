@@ -200,8 +200,14 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
     let key = std::fs::read_to_string(fixtures_dir().join("server.key")).expect("read key");
     let identity = Identity::from_pem(cert, key);
 
+    struct DummyGate;
+    impl forge_flowd_protocol::GateBackend for DummyGate {
+        fn perform_gate(&self, _action: &forge_flowd_protocol::GateAction) -> Result<serde_json::Value, forge_flowd_protocol::ProtocolError> {
+            Ok(serde_json::json!({}))
+        }
+    }
     let svc = FlowdService::new_with_session_store("test-inst", session_store.clone())
-        .with_execution_backend(engine);
+        .with_execution_backend(engine).with_gate_backend(std::sync::Arc::new(DummyGate));
     let admin_svc = FlowdAdminService::new(session_store.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
