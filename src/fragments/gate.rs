@@ -311,6 +311,7 @@ fn send_gate_v2(
             }
             "merge-feature" => GateAction::MergeFeature {
                 feature_id: feature_id.to_string(),
+                args: args.clone(),
             },
             "set-default-branch" => {
                 let branch = args

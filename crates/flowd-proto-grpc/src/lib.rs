@@ -236,6 +236,7 @@ pub struct FlowdService {
     server_info: ServerInfo,
     session_store: SessionStore,
     execution: Option<Arc<dyn forge_flowd_protocol::ExecutionBackend>>,
+    gate_backend: Option<Arc<dyn forge_flowd_protocol::GateBackend>>,
     build_semaphore: Arc<tokio::sync::Semaphore>,
     control_semaphore: Arc<tokio::sync::Semaphore>,
     watcher_semaphore: Arc<tokio::sync::Semaphore>,
@@ -256,6 +257,7 @@ impl FlowdService {
             },
             session_store,
             execution: None,
+            gate_backend: None,
             build_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BUILDS)),
             control_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONTROL)),
             watcher_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WATCHERS)),
@@ -280,6 +282,14 @@ impl FlowdService {
         execution: Arc<dyn forge_flowd_protocol::ExecutionBackend>,
     ) -> Self {
         self.execution = Some(execution);
+        self
+    }
+
+    pub fn with_gate_backend(
+        mut self,
+        gate_backend: Arc<dyn forge_flowd_protocol::GateBackend>,
+    ) -> Self {
+        self.gate_backend = Some(gate_backend);
         self
     }
 
@@ -577,7 +587,7 @@ impl FlowdAdmin for FlowdAdminService {
         Ok(TonicResponse::new(EnrollControllerResponse {
             session: Some(info.into()),
             credential_id: cred_id,
-            bearer_token: bearer_token.as_str().to_string(),
+            bearer_token: bearer_token.to_string(),
             error: None,
         }))
     }
@@ -823,8 +833,22 @@ impl Flowd for FlowdService {
             false,
         )?;
 
+        let backend = self
+            .gate_backend
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("gate backend not configured on this flowd"))?;
+
+        let output = tokio::task::spawn_blocking({
+            let action = action.clone();
+            let backend = backend.clone();
+            move || backend.perform_gate(&action)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(Self::status_from_protocol_error)?;
+
         Ok(TonicResponse::new(PerformGateResponse {
-            output_json: serde_json::json!({"status": "ok"}).to_string(),
+            output_json: serde_json::to_string(&output).unwrap_or_default(),
             error: None,
         }))
     }
@@ -1411,7 +1435,7 @@ impl Flowd for FlowdService {
         Ok(TonicResponse::new(CreateChildSessionResponse {
             session: Some(info.into()),
             credential_id: cred_id,
-            bearer_token: bearer_token.as_str().to_string(),
+            bearer_token: bearer_token.to_string(),
             error: None,
         }))
     }
@@ -1434,7 +1458,7 @@ impl Flowd for FlowdService {
         Ok(TonicResponse::new(RotateCredentialResponse {
             session_id,
             new_credential_id: cred_id,
-            new_bearer_token: bearer_token.as_str().to_string(),
+            new_bearer_token: bearer_token.to_string(),
             old_credential_expires_at: old_exp,
             error: None,
         }))
@@ -1466,6 +1490,25 @@ impl Flowd for FlowdService {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn gate_rpc_without_backend_fails() {
+        let store = SessionStore::new("test");
+        let svc = FlowdService::new_with_session_store("test", store.clone());
+        let token = "test-token";
+        store.register_simple_session(token, "s-1", vec!["gate.perform".to_string()], 9999999999);
+        let mut req = tonic::Request::new(pb::PerformGateRequest {
+            action: Some(pb::GateAction {
+                r#type: pb::GateActionType::MergeFeature as i32,
+                feature_id: "f1".to_string(),
+                ..Default::default()
+            }),
+            idempotency_key: "idempotency_key".to_string(),
+        });
+        req.metadata_mut().insert("authorization", tonic::metadata::MetadataValue::try_from(format!("Bearer {}", token)).unwrap());
+        let resp = svc.perform_gate(req).await;
+        assert!(resp.is_err());
+        assert_eq!(resp.unwrap_err().code(), tonic::Code::Unimplemented);
+    }
     use super::*;
 
     #[test]
@@ -1530,6 +1573,7 @@ mod tests {
     fn gate_action_conversion_roundtrip() {
         let action = GateAction::MergeFeature {
             feature_id: "feat-auth-1".to_string(),
+            args: serde_json::json!({}),
         };
         let pb_action: pb::GateAction = action.clone().into();
         assert_eq!(pb_action.r#type, pb::GateActionType::MergeFeature as i32);

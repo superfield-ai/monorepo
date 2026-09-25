@@ -461,11 +461,16 @@ fn main() -> ExitCode {
         let session_store_instance = shared_session_store
             .clone()
             .unwrap_or_else(|| forge_flowd_proto_grpc::SessionStore::new(&installation));
+        let gate_engine = std::sync::Arc::new(forge_flowd::gate::GateEngine::new(
+            gate_context_for_request.clone(),
+            config.log_root.clone(),
+        ));
         let flowd_svc = forge_flowd_proto_grpc::FlowdService::new_with_session_store(
             &installation,
             session_store_instance.clone(),
         )
-        .with_execution_backend(engine);
+        .with_execution_backend(engine)
+        .with_gate_backend(gate_engine);
         let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance);
 
         eprintln!("flowd: v2 authority listening on {} (TLS)", addr);

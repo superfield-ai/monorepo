@@ -141,27 +141,22 @@ pub(super) fn execute(
             let trunk_before = forge_git::git_head_sha(&trunk).unwrap_or_default();
             let workflow_hash = db.config().ci_cost_workflow_hash();
             let repo = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let gate_result = forge_core::bound::gate(
-                forge_core::bound::GateArgs {
-                    command: "merge-feature",
-                    project: &gate_project_name(db.config()),
-                    feature_id: &id,
-                    repo: &repo,
-                    args: serde_json::json!({
-                        "head_sha": gated_sha,
-                        "branch": branch,
-                        "workflow_hash": workflow_hash,
-                        "expected_trunk_sha": trunk_before,
-                        "trunk": trunk,
-                    }),
-                },
-                &db.config().flowd_socket.value,
-                "forgectl merge-feature",
-            );
-            let output = match gate_result {
-                Ok(outcome) => outcome.output,
-                Err(err) => {
-                    let failure = GateFailure::from_bound_error(err);
+            let output = match send_gate(
+                db.config(),
+                "merge-feature",
+                &id,
+                serde_json::json!({
+                    "project": gate_project_name(db.config()),
+                    "repo": repo.display().to_string(),
+                    "head_sha": gated_sha,
+                    "branch": branch,
+                    "workflow_hash": workflow_hash,
+                    "expected_trunk_sha": trunk_before,
+                    "trunk": trunk,
+                })
+            ) {
+                Ok(out) => out,
+                Err(failure) => {
                     eprintln!("{}", failure.message());
                     return CommandOutcome::with_code(failure.exit_code());
                 }
