@@ -464,7 +464,12 @@ pub fn verify_receipt(
         });
     }
 
-    let require_command_match = project.policy_adoption.is_none() || !project.policy_adoption.as_ref().unwrap().adopt_source_workflow;
+    let require_command_match = project.policy_adoption.is_none()
+        || !project
+            .policy_adoption
+            .as_ref()
+            .unwrap()
+            .adopt_source_workflow;
     if require_command_match {
         for expected_step in &project.gate_workflow.steps {
             if let Some(m_step) = manifest.steps.iter().find(|s| s.id == expected_step.id) {

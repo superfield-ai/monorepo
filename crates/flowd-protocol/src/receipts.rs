@@ -265,7 +265,9 @@ pub enum ReceiptVerificationError {
         expected: Vec<String>,
         got: Vec<String>,
     },
-    #[error("policy version mismatch: receipt has '{receipt_version}', expected '{expected_version}'")]
+    #[error(
+        "policy version mismatch: receipt has '{receipt_version}', expected '{expected_version}'"
+    )]
     PolicyVersionMismatch {
         receipt_version: String,
         expected_version: String,
