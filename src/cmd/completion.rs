@@ -153,7 +153,7 @@ pub(super) fn execute(
                     "workflow_hash": workflow_hash,
                     "expected_trunk_sha": trunk_before,
                     "trunk": trunk,
-                })
+                }),
             ) {
                 Ok(out) => out,
                 Err(failure) => {
@@ -893,19 +893,19 @@ pub(super) fn execute(
                     }
                 }
             } else {
-                let path =
-                    match edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone())
-                    {
-                        Ok(path) => path,
-                        // Reported and handed back, never exited on: this arm is
-                        // reached from the `forgectl shell` prompt as well as from the
-                        // command line, and see [`edit_project_config`] for what
-                        // exiting from here used to do to a session.
-                        Err(e) => {
-                            eprintln!("Error: {}", e);
-                            return CommandOutcome::failed();
-                        }
-                    };
+                let path = match edit_project_config(db, "set-ci-command", |p| {
+                    p.ci.command = command.clone()
+                }) {
+                    Ok(path) => path,
+                    // Reported and handed back, never exited on: this arm is
+                    // reached from the `forgectl shell` prompt as well as from the
+                    // command line, and see [`edit_project_config`] for what
+                    // exiting from here used to do to a session.
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
+                };
                 println!("CI command updated in {}.", path.display());
                 // The plan store's copy is now the stale one. Clearing it is the
                 // migration, and it is the only reason this arm reports a dirty
@@ -958,14 +958,15 @@ pub(super) fn execute(
                     }
                 }
             } else {
-                let path =
-                    match edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone()) {
-                        Ok(path) => path,
-                        Err(e) => {
-                            eprintln!("Error: {}", e);
-                            return CommandOutcome::failed();
-                        }
-                    };
+                let path = match edit_project_config(db, "set-default-branch", |p| {
+                    p.trunk = branch.clone()
+                }) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        return CommandOutcome::failed();
+                    }
+                };
                 println!("Default branch set to {} in {}.", branch, path.display());
                 let migrated = !db.default_branch.is_empty();
                 db.default_branch.clear();

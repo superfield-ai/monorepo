@@ -226,11 +226,16 @@ fn test_cli_merge_uses_session_routing_via_grpc_instead_of_unix_socket() {
     let f = _db.features.get("a").unwrap();
     let real_sha = f.branch_sha.clone().unwrap();
     seed_passing_run(&repo, "v2-merge", &real_sha, "b87bdd5ab675c914");
-    
-    std::fs::create_dir_all(repo.join(".forge")).unwrap(); std::fs::write(repo.join(".forge/config.yaml"), "flowd:
+
+    std::fs::create_dir_all(repo.join(".forge")).unwrap();
+    std::fs::write(
+        repo.join(".forge/config.yaml"),
+        "flowd:
   endpoint: https://127.0.0.1:9999
-").unwrap();
-    
+",
+    )
+    .unwrap();
+
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .current_dir(&repo)
         .env("XDG_CONFIG_HOME", repo.join("xdg"))
@@ -238,9 +243,20 @@ fn test_cli_merge_uses_session_routing_via_grpc_instead_of_unix_socket() {
         .args(["merge-feature", "a"])
         .output()
         .unwrap();
-    
+
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("transport error") || stderr.contains("connection error") || stderr.contains("invalid URL") || stderr.contains("error trying to connect"), "expected gRPC connection error, got: {}", stderr);
-    assert!(!stderr.contains("No such file or directory"), "should not attempt unix socket connection, got: {}", stderr);
+    assert!(
+        stderr.contains("transport error")
+            || stderr.contains("connection error")
+            || stderr.contains("invalid URL")
+            || stderr.contains("error trying to connect"),
+        "expected gRPC connection error, got: {}",
+        stderr
+    );
+    assert!(
+        !stderr.contains("No such file or directory"),
+        "should not attempt unix socket connection, got: {}",
+        stderr
+    );
 }

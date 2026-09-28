@@ -1036,7 +1036,10 @@ mod tests {
             }),
             idempotency_key: "idempotency_key".to_string(),
         });
-        req.metadata_mut().insert("authorization", tonic::metadata::MetadataValue::try_from(format!("Bearer {}", token)).unwrap());
+        req.metadata_mut().insert(
+            "authorization",
+            tonic::metadata::MetadataValue::try_from(format!("Bearer {}", token)).unwrap(),
+        );
         let resp = svc.perform_gate(req).await;
         assert!(resp.is_err());
         assert_eq!(resp.unwrap_err().code(), tonic::Code::Unimplemented);

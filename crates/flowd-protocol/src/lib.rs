@@ -1179,10 +1179,7 @@ pub enum ProtocolError {
 }
 
 pub trait GateBackend: Send + Sync {
-    fn perform_gate(
-        &self,
-        action: &GateAction,
-    ) -> Result<serde_json::Value, ProtocolError>;
+    fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError>;
 }
 
 /// Request/Response envelopes for the minimal RPC surface.

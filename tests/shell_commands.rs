@@ -72,7 +72,7 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
     if !config_file.exists() {
         std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
     }
-    
+
     Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .env("XDG_CONFIG_HOME", &fallback_xdg)
         .env("HOME", fallback_xdg.parent().unwrap())
@@ -314,7 +314,7 @@ fn session_inner(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    
+
     if let Some(caps) = caps {
         cmd.env("FORGECTL_CAPS", caps);
     }

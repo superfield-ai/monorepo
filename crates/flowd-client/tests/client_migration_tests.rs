@@ -202,12 +202,16 @@ async fn start_harness(name: &str) -> (TestHarness, String, PathBuf) {
 
     struct DummyGate;
     impl forge_flowd_protocol::GateBackend for DummyGate {
-        fn perform_gate(&self, _action: &forge_flowd_protocol::GateAction) -> Result<serde_json::Value, forge_flowd_protocol::ProtocolError> {
+        fn perform_gate(
+            &self,
+            _action: &forge_flowd_protocol::GateAction,
+        ) -> Result<serde_json::Value, forge_flowd_protocol::ProtocolError> {
             Ok(serde_json::json!({}))
         }
     }
     let svc = FlowdService::new_with_session_store("test-inst", session_store.clone())
-        .with_execution_backend(engine).with_gate_backend(std::sync::Arc::new(DummyGate));
+        .with_execution_backend(engine)
+        .with_gate_backend(std::sync::Arc::new(DummyGate));
     let admin_svc = FlowdAdminService::new(session_store.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -267,7 +271,11 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
         source_oid: oid.clone(),
         ..ExecutionSpec::default()
     };
-    let err = client.preview_run(spec.clone()).await.err().expect("expected an error");
+    let err = client
+        .preview_run(spec.clone())
+        .await
+        .err()
+        .expect("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 3. BeginExecution
@@ -287,7 +295,11 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
 
     // 4. SubmitRun (submit_step)
     let step_key = "idemp-key-step-1".to_string();
-    let err = client.submit_step(spec.clone(), step_key.clone(), exec_id, "step1".to_string()).await.err().expect("expected an error");
+    let err = client
+        .submit_step(spec.clone(), step_key.clone(), exec_id, "step1".to_string())
+        .await
+        .err()
+        .expect("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 5. GetExecution
@@ -308,23 +320,43 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     assert!(gate_res.is_object());
 
     // 7. GetOperation
-    let err = client.get_operation(exec_id).await.err().expect("expected an error");
+    let err = client
+        .get_operation(exec_id)
+        .await
+        .err()
+        .expect("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 8. LookupRequest
-    let err = client.lookup_request(String::new(), begin_key).await.err().expect("expected an error");
+    let err = client
+        .lookup_request(String::new(), begin_key)
+        .await
+        .err()
+        .expect("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 9. WatchOperation
-    let err = client.watch_operation(exec_id, 0).await.err().expect("expected an error");
+    let err = client
+        .watch_operation(exec_id, 0)
+        .await
+        .err()
+        .expect("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 10. RenewExecutionLease / RenewOperationLease
-    let err = client.renew_execution_lease(exec_id).await.err().expect("expected an error");
+    let err = client
+        .renew_execution_lease(exec_id)
+        .await
+        .err()
+        .expect("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 11. CancelOperation
-    let err = client.cancel_operation(exec_id).await.err().expect("expected an error");
+    let err = client
+        .cancel_operation(exec_id)
+        .await
+        .err()
+        .expect("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 12. CancelExecution

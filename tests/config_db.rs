@@ -13,7 +13,6 @@ fn set_default_branch_writes_the_project_file_and_not_the_database() {
     cfg.flowd_socket.layer = forge_core::config::Layer::Global;
     db.set_config(cfg);
 
-
     in_dir(&repo, || {
         let _ = execute_command(
             &mut db,
@@ -63,7 +62,6 @@ fn set_ci_command_writes_the_project_file() {
     cfg.flowd_socket.layer = forge_core::config::Layer::Global;
     db.set_config(cfg);
 
-
     in_dir(&repo, || {
         let _ = execute_command(
             &mut db,
@@ -98,7 +96,6 @@ fn setting_a_value_clears_the_deprecated_copy_in_the_plan_store() {
     let mut cfg = db.config().clone();
     cfg.flowd_socket.layer = forge_core::config::Layer::Global;
     db.set_config(cfg);
-
 
     db.default_branch = "old".to_string();
 

@@ -374,7 +374,10 @@ fn main() -> ExitCode {
                 Vec::new()
             });
         let registered_projects = policy_cfg
-            .and_then(|p| forge_flowd::execution::validate_registered_projects(&p.projects).map_err(|e| e.to_string()))
+            .and_then(|p| {
+                forge_flowd::execution::validate_registered_projects(&p.projects)
+                    .map_err(|e| e.to_string())
+            })
             .unwrap_or_default();
         let loaded_cfg = load_flowd_config(&gate_config_path).ok();
         let legacy_mode = loaded_cfg

@@ -1152,7 +1152,10 @@ pub struct GateEngine {
 }
 
 impl GateEngine {
-    pub fn new(context_provider: impl Fn() -> GateContext + Send + Sync + 'static, log_root: PathBuf) -> Self {
+    pub fn new(
+        context_provider: impl Fn() -> GateContext + Send + Sync + 'static,
+        log_root: PathBuf,
+    ) -> Self {
         Self {
             context_provider: Box::new(context_provider),
             log_root,
@@ -1179,7 +1182,10 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 args: config.clone(),
                 session_token: None,
             },
-            GateAction::SetReview { feature_id, verdict } => GateRequest {
+            GateAction::SetReview {
+                feature_id,
+                verdict,
+            } => GateRequest {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "set-review".to_string(),
@@ -1193,9 +1199,17 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 protocol: 1,
                 kind: "gate".to_string(),
                 command: "merge-feature".to_string(),
-                project: args.get("project").and_then(|v| v.as_str()).unwrap_or("ctl").to_string(),
+                project: args
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ctl")
+                    .to_string(),
                 feature_id: feature_id.clone(),
-                repo: args.get("repo").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                repo: args
+                    .get("repo")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 args: args.clone(),
                 session_token: None,
             },
