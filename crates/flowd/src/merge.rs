@@ -43,6 +43,7 @@ pub struct MergeArgs<'a> {
     /// branch, never written to.
     pub caller_repo: &'a Path,
     pub branch: &'a str,
+    pub head_sha: &'a str,
     pub trunk: &'a str,
     pub expected_trunk_sha: &'a str,
     /// `/var/lib/flowd/repos` (§3) — this project's private clone lives at
@@ -65,6 +66,7 @@ impl<'a> MergeArgs<'a> {
         feature_id: &'a str,
         caller_repo: &'a Path,
         branch: &'a str,
+        head_sha: &'a str,
         trunk: &'a str,
         expected_trunk_sha: &'a str,
         repos_root: &'a Path,
@@ -75,6 +77,7 @@ impl<'a> MergeArgs<'a> {
             feature_id,
             caller_repo,
             branch,
+            head_sha,
             trunk,
             expected_trunk_sha,
             repos_root,
@@ -278,7 +281,7 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         return MergeOutcome::Error(format!("fetch from {} failed: {e}", args.push.remote));
     }
 
-    // Fetch the feature branch straight from the caller's own repo path —
+    // Fetch the feature exact sha straight from the caller's own repo path —
     // it may never have been pushed anywhere else (§7.1: "fetch args.branch
     // from the caller's repo path").
     let incoming_ref = format!(
@@ -290,13 +293,13 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         &[
             "fetch",
             &args.caller_repo.display().to_string(),
-            &format!("+{}:{}", args.branch, incoming_ref),
+            &format!("+{}:{}", args.head_sha, incoming_ref),
         ],
         None,
     ) {
         return MergeOutcome::Error(format!(
-            "fetch of branch '{}' from the caller's repo failed: {e}",
-            args.branch
+            "fetch of candidate sha '{}' (branch '{}') from the caller's repo failed: {e}",
+            args.head_sha, args.branch
         ));
     }
 
@@ -343,9 +346,9 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         };
         let _ = git(&repo_dir, &["merge", "--abort"], None);
         return MergeOutcome::Refused(format!(
-            "{}: branch '{}' does not merge cleanly onto {} in flowd's own clone: {}. Run \
+            "{}: branch '{}' (sha {}) does not merge cleanly onto {} in flowd's own clone: {}. Run \
              `forgectl sync-all {}` and re-check.",
-            args.feature_id, args.branch, args.expected_trunk_sha, msg, args.feature_id
+            args.feature_id, args.branch, args.head_sha, args.expected_trunk_sha, msg, args.feature_id
         ));
     }
 
@@ -468,9 +471,9 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
 
     let lease_refspec = format!(
         "--force-with-lease={}:{}",
-        args.trunk, args.expected_trunk_sha
+        full_dest_ref, args.expected_trunk_sha
     );
-    let push_refspec = format!("{}:refs/heads/{}", merge_branch, args.trunk);
+    let push_refspec = format!("{}:{}", merge_branch, full_dest_ref);
     let push_result = git(
         &repo_dir,
         &["push", &lease_refspec, &args.push.remote, &push_refspec],
@@ -631,6 +634,7 @@ mod tests {
             "a",
             &fleet.caller_repo,
             "feature/a",
+            "feature/a",
             "main",
             &fleet.trunk_sha,
             &fleet.repos_root,
@@ -772,6 +776,7 @@ mod tests {
             "a",
             &fleet.caller_repo,
             "feature/a",
+            "feature/a",
             "main",
             &fleet.trunk_sha,
             &fleet.repos_root,
@@ -807,6 +812,7 @@ mod tests {
             "a",
             &fleet.caller_repo,
             "feature/a",
+            "feature/a",
             "main",
             &fleet.trunk_sha,
             &fleet.repos_root,
@@ -835,6 +841,7 @@ mod tests {
             "ctl",
             "a",
             &fleet.caller_repo,
+            "feature/a",
             "feature/a",
             "main",
             &fleet.trunk_sha,
@@ -881,6 +888,7 @@ mod tests {
             "ctl",
             "a",
             &fleet.caller_repo,
+            "feature/a",
             "feature/a",
             "main",
             // Stale on purpose: what the caller last saw, before the racer won.
@@ -958,6 +966,7 @@ mod tests {
             "a",
             &caller_repo,
             "feature/a",
+            "feature/a",
             "main",
             &trunk_sha,
             &repos_root,
@@ -981,6 +990,7 @@ mod tests {
             "ctl",
             "a",
             &fleet.caller_repo,
+            "feature/a",
             "feature/a",
             "main",
             &fleet.trunk_sha,
@@ -1012,6 +1022,7 @@ mod tests {
             "a",
             &fleet.caller_repo,
             "feature/a",
+            "feature/a",
             "main",
             &fleet.trunk_sha,
             &fleet.repos_root,
@@ -1041,6 +1052,7 @@ mod tests {
             "a",
             &fleet.caller_repo,
             "feature/a",
+            "feature/a",
             "main",
             &new_trunk_sha,
             &fleet.repos_root,
@@ -1067,6 +1079,7 @@ mod tests {
             "ctl",
             "a",
             &fleet.caller_repo,
+            "feature/a",
             "feature/a",
             "main",
             &fleet.trunk_sha,
@@ -1100,6 +1113,7 @@ mod tests {
             "ctl",
             "a",
             &fleet.caller_repo,
+            "feature/a",
             "feature/a",
             "main",
             &fleet.trunk_sha,
@@ -1153,6 +1167,7 @@ mod tests {
             "ctl",
             "a",
             &fleet.caller_repo,
+            "feature/a",
             "feature/a",
             "main",
             &fleet.trunk_sha,
@@ -1217,6 +1232,7 @@ mod tests {
             "a",
             &fleet.caller_repo,
             "feature/a",
+            "feature/a",
             "main",
             &fleet.trunk_sha, // Stale
             &fleet.repos_root,
@@ -1258,6 +1274,7 @@ mod tests {
             "ctl",
             "a",
             &fleet.caller_repo,
+            "feature/a",
             "feature/a",
             "main",
             &fleet.trunk_sha,
