@@ -1,120 +1,42 @@
-# CCSD - Credential Daemon
-A credential daemon that combines a sealed secret store, an execution proxy, a leaked-secret monitor, and multi-human approval — in a single self-hosted binary. 
+# CCSD — Credential Daemon
 
-**Dev mode**: Zero external dependencies — local file audit sink, OS keychain/software KEK.
+CCSD is a proposed self-hosted credential system for developers, CI, and teams running potentially compromised tools or AI agents. It combines an encrypted store, an execution proxy, out-of-band leak monitoring, and multi-human approval.
 
-**Production hardening**: Adds optional operator-provided infrastructure you control — WORM object sink (S3/GCS Object Lock) in a separate account for audit chain, KMS/TPM/Enclave for KEK sealing. No required SaaS, orchestration, or DB cluster.
+**Status, 28 September 2026:** design and Rust workspace scaffolding only. The six `credd-*` crates contain module comments, not implemented features. There is no runnable daemon, supported deployment, release, or executable test suite. The documents below specify intended behavior and release gates; they are not evidence of security guarantees.
 
-ccsd replaces the stack most teams cobble together (Vault + sops + aws-vault + gitleaks + manual rotation runbooks) with one daemon that has a coherent security model from a developer's sandbox keys to a production cluster's signing credentials.
+## Product and deployment
 
-### What's with the name
-It comes from a Portuguese interjection to ward off evil:
-#### "Cruz, credo, sai demônio!"
+The first milestone is a Linux development workflow: import a sandbox credential, authorize a command, inject an expiring provider credential through a per-run proxy, record its use, and stop local use on expiry or revocation. Provider expiry and remote revocation remain provider-specific.
 
+One eventual distribution can launch several processes: a privileged core, disposable execution and monitor guards, and narrowly trusted provider/identity services where required. The core has no network listener. An adapter handling provider authentication is a different trust boundary from a disposable guard.
 
-## Architecture
+Development mode requires no external storage, key service, or database server: a local file audit sink and software sealing backend suffice. Calling a cloud API still requires that provider. Hardened deployment adds operator-managed sealing, off-host immutable audit retention, and, for remote callers, workload identity infrastructure. Linux is the first isolation target; macOS is a later convenience target with explicitly weaker isolation.
 
-Two processes, not one.
+## Documentation
 
-**credd-core** owns the unsealed key material and does three things: decrypt a lease, sign an audit event, verify a multisig bundle. It has no network listener and no JSON parser for untrusted input — it speaks a tiny length-prefixed protocol over a Unix socket it owns.
+| Document | Purpose |
+|---|---|
+| [Product requirements](docs/prd.md) | Users, scope, acceptance criteria, and delivery stages |
+| [Architecture](docs/architecture.md) | Components, trust boundaries, data ownership, protocol, and invariants |
+| [Security design](docs/DESIGN.md) | Threat model, controls, and residual risks |
+| [Decision records](docs/adr/README.md) | Concrete proposed protocols and tradeoffs |
+| [Harness-first testing design](docs/testing-design.md) | Application, CI, developer, shard, and isolated-agent acceptance scenarios |
+| [Engineering plan](docs/plan.md) | Dependency order and evidence required to complete each milestone |
+| [Validation and release policy](docs/CI.md) | Required checks and production release gates |
+| [Review and disposition](docs/code-reviews/2026-09-18-200107-nemotron-3-ultra.md) | Original review and current status of every finding |
 
-**Guards** (exec proxy, leak monitor, MCP server) are separate stateless processes that hold nothing durable. A guard compromise gets an attacker only the leases that guard currently holds — never the root key.
+The PRD owns product scope, the architecture owns component boundaries, and ADRs own detailed protocol decisions. Security design explains their consequences. Conflicting changes must update these documents together.
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                credd-core (sealed, privileged)           │
-│  Envelope key · AEAD store · audit signing · quorum     │
-│  No network · No JSON parser · Dedicated UID · seccomp  │
-└──────────────────────────┬──────────────────────────────┘
-                           │ Unix socket (length-prefixed)
-        ┌──────────────────┼──────────────────┐
-        ▼                  ▼                  ▼
-┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-│  Exec Proxy  │  │ Leak Monitor │  │  MCP Server  │  ...
-│  Guard       │  │  Guard       │  │  Guard       │
-│  (stateless) │  │  (stateless) │  │  (stateless) │
-└──────────────┘  └──────────────┘  └──────────────┘
-```
+## Positioning
 
-Every secret is classified into one of three tiers (Local, Leased, Ceremonial) with distinct security properties, and every use is attributed, rate-limited, and logged in a hash-chained, Ed25519-signed audit trail shipped to an append-only sink.
+CCSD aims to provide one seamless credential-management product across applications, CI, developer operations and isolated agents. It includes its own vault and credential brokerage; iron-proxy, Bitwarden and other external credential-management products are not required. Protocol/provider adapters extend the same policy, audit and lifecycle model. Hermes is limited prior art for a subset of execution-proxy workflows, not the boundary of CCSD’s intended coverage.
 
----
+CCSD focuses on the credential boundary around local tools and node workloads. It is not a general agent runtime or a fleet-wide secret distribution service. Existing credential stores and execution frameworks inform the design; this repository does not yet offer a deployable alternative to them.
 
-## How credd Compares
+## Name and package names
 
-### vs. HashiCorp Vault
-
-Vault is the industry standard for centralized secret management. It does many things well: dynamic secrets, lease-based access, pluggable auth backends, a rich policy language. credd is not trying to replace Vault in the data center.
-
-Where credd diverges:
-
-| | Vault | credd |
-|---|---|---|
-| **Deployment** | Requires its own HA cluster (often with Consul), an ops team, and ongoing infrastructure cost | Single binary, runs on a laptop or a production node, zero external services |
-| **License** | BSL 1.1 (no longer open source) | Open source |
-| **Dev-machine story** | Vault Agent or `vault` CLI with env-var injection; no execution proxy, no leak monitor | Native exec proxy with wire injection, leak monitor — all local |
-| **Credential injection** | Env vars, file templates, or API calls — the child process holds the secret | Wire injection by default (HTTPS_PROXY + per-run CA); child never holds the credential |
-| **Multi-human approval** | Enterprise-only Control Groups; Shamir unsealing is init-time only | M-of-N hardware-backed signatures on every Tier 2 operation and policy change, included in the open-source core |
-| **Audit chain** | HMAC-hashed audit log to file/syslog; no cryptographic hash chain, no signed events | Ed25519-signed hash chain shipped to a WORM sink; gaps are detectable and alertable |
-| **AI-agent awareness** | None — designed for services and humans, not for prompt-injected agents that run arbitrary code | Threat model starts from "the agent may be compromised"; short-lived leases, out-of-band log scanning, attribution per principal |
-
-**When to use Vault instead**: You already run Vault, your secrets are centralized across hundreds of services, and you need its plugin ecosystem (database dynamic creds, PKI CA, transit encryption). credd is not a Vault replacement for large-scale centralized secret management.
-
-**When to use credd instead**: You need credential management on developer machines, in CI, or in small-to-medium clusters where running a Vault cluster is overkill. You want wire injection, leak monitoring, and multi-human approval without an enterprise license.
-
----
-
-### vs. Hermes
-
-[Hermes](https://github.com/rubra-ai/hermes) pioneered the execution-proxy pattern for AI agents: sandboxed command execution, an egress proxy (`iron-proxy`) that swaps opaque tokens for real credentials on the wire, dangerous-command approval workflows, and session isolation.
-
-credd's exec proxy is directly inspired by this architecture. The differences are in scope and trust model:
-
-| | Hermes | credd |
-|---|---|---|
-| **Scope** | Agent execution framework (chat, tools, backends) | Credential daemon only — works with any agent framework, CLI tool, or container |
-| **Secret storage** | Delegates to external stores; no built-in sealed store | Built-in AEAD envelope store with tiered access, TPM/Enclave/KMS sealing |
-| **Credential lifecycle** | Proxy token → real credential swap at the egress proxy | Full lifecycle: mint short-lived derivatives, rotate, revoke, audit |
-| **Multi-human approval** | Dangerous-command approval (human-in-the-loop for risky commands) | Cryptographic M-of-N quorum on hardware keys for Tier 2 secrets and all policy changes |
-| **Audit** | Application-level logging | Cryptographically signed hash chain with WORM sink |
-| **Leak detection** | Not built-in | Integrated monitor: git hooks, proxy egress, shell history, clipboard |
-| **Production deployment** | Designed for single-agent instances | Designed to scale: two cores per zone, SPIFFE mTLS between nodes |
-
-**When to use Hermes instead**: You want a complete agent framework with chat integrations (Telegram, Discord, Slack), tool orchestration, and sandboxed backends. Hermes is an agent runtime; credd is infrastructure.
-
-**When to use credd instead**: You need credential management that works for agents *and* for non-agent workloads (CI pipelines, container deployments, developer machines), with cryptographic audit and multi-human approval.
-
----
-
-### vs. Arcade
-
-[Arcade](https://arcade.dev) provides zero-token-exposure credential brokering specifically for AI agents. The agent never sees the real credential; Arcade injects it at execution time and returns only the result. It's MCP-native with OpenTelemetry audit.
-
-| | Arcade | credd |
-|---|---|---|
-| **Deployment** | Cloud-hosted SaaS | Self-hosted, open source, zero external dependencies |
-| **Trust model** | You trust Arcade's infrastructure with your credentials | Credentials never leave your hardware; sealed to TPM/Enclave/KMS |
-| **Scope** | AI agent API tool execution | Any credential consumer: agents, CLI tools, containers, CI, services |
-| **Credential injection** | API-level brokering (Arcade executes the tool call) | Wire injection (HTTPS_PROXY) + exec proxy with namespace isolation — works for shell commands, not just APIs |
-| **Leak detection** | Not built-in | Integrated runtime monitor |
-| **Multi-human approval** | Not available | M-of-N hardware-backed quorum |
-| **Audit** | OpenTelemetry events | Ed25519-signed hash chain with WORM sink |
-| **Cost** | Subscription | Free and open source |
-
-**When to use Arcade instead**: You want managed, zero-ops credential brokering for AI agents and you're comfortable with a cloud trust model. Arcade is polished and works today.
-
-**When to use credd instead**: You need self-hosted credential management, you have non-agent workloads, you need multi-human approval, or your security posture requires that credentials never leave hardware you control.
-
----
-
-## Status
-
-Early development. See [DESIGN.md](docs/DESIGN.md) for the full design proposal.
+The name comes from the Portuguese interjection “Cruz, credo, sai demônio!” The product is CCSD; existing Rust packages retain their `credd-*` names until an explicit code migration. Examples in design documents describe future interfaces.
 
 ## License
 
-TBD
-
-## Architectural Decision Records
-
-Significant architectural decisions are captured in [docs/adr/](docs/adr/). See [docs/adr/README.md](docs/adr/README.md) for the index and process.
+Workspace package metadata declares Apache-2.0. A root license file and release notices still need to be added before distribution; see the release gate in [CI.md](docs/CI.md).

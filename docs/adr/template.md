@@ -1,45 +1,27 @@
-# ADR NNNN: <Title>
+# ADR NNNN: Decision title
 
-**Status**: Proposed | Accepted | Superseded | Rejected
-**Date**: YYYY-MM-DD
-**Author**: <name>
-**Deciders**: <names>
-**Supersedes**: ADR-NNNN (if applicable)
-**Superseded by**: ADR-NNNN (if applicable)
+**Status:** Proposed | Accepted | Superseded | Rejected
+**Date:** YYYY-MM-DD
+**Scope:** PRD requirement IDs, architecture section, and review finding IDs
+**Reviewers / acceptance evidence:** Pending
+**Supersedes / superseded by:** None
 
 ## Context
 
-What is the issue that motivates this decision? What is the current state? Link to relevant PRD/DESIGN sections, GitHub issues, or prior art.
+Describe the concrete ambiguity or failure being resolved and its trust assumptions.
 
 ## Decision
 
-What is the decision? Be specific — include wire formats, trait definitions, API signatures, configuration schemas, or algorithm choices.
+Specify the schema/protocol, component owner, authority, lifecycle, limits, error behavior, persistence, concurrency, and versioning. Distinguish proposed APIs from existing code. Include downgrade, retry, crash, and recovery behavior.
 
-## Consequences
+## Consequences and alternatives
 
-### Positive
-- What becomes easier or possible?
-
-### Negative
-- What becomes harder or impossible?
-- What risks are introduced?
-
-### Neutral
-- What trade-offs are accepted?
-
-## Alternatives Considered
-
-| Alternative | Why Rejected |
-|-------------|--------------|
-| ... | ... |
+Explain benefits, costs, residual risks, and why alternatives were rejected. Identify product scope changes and affected documents.
 
 ## Validation
 
-How will we verify this decision works? (Tests, spikes, benchmarks, threat model updates)
+List measurable tests/spikes, the milestone that owns each, and the release behavior when evidence is missing. Record actual evidence only after it exists; never equate prose with a tested control.
 
 ## References
 
-- PRD §X.Y
-- DESIGN.md §Section
-- Related ADRs
-- External specs (RFCs, vendor docs)
+Link owning PRD/architecture sections, related ADRs, review dispositions, and primary external specifications where relevant.

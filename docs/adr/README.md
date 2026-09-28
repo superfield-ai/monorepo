@@ -1,32 +1,21 @@
-# Architecture Decision Records (ADRs)
+# CCSD architecture decision records
 
-This directory captures significant architectural decisions for credd. Each ADR follows the format in `template.md`.
+These records are **proposed implementation decisions**, not evidence of implemented behavior or independent security approval. They supply the missing specifications identified by the September review. Validation gates remain open until recorded with reproducible evidence.
 
-## Index
+| ADR | Decision | Status | Validation owner milestone |
+|---|---|---|---|
+| [0001](0001-approval-protocol.md) | Approval bytes, replay, enrollment, and quorum | Proposed | M3 |
+| [0002](0002-derivative-credentials.md) | Provider contract, actual expiry, and trusted broker | Proposed | M2 / M3 |
+| [0003](0003-remote-identity.md) | SPIFFE gateway and single-core ownership | Proposed | M5 |
+| [0004](0004-policy.md) | Typed policy, matching, budgets, and updates | Proposed | M1 / M3 |
+| [0005](0005-sealing-and-recovery.md) | Backend contract, shared custody, restore | Proposed | M1 / M3 / M5 |
+| [0006](0006-monitoring.md) | Source adapters, cursors, backpressure, response | Proposed | M4 |
+| [0007](0007-rotation-and-releases.md) | Rotation states and release verification | Proposed | M4 / M5 / M6 |
 
-| ADR | Title | Status | Date | Supersedes |
-|-----|-------|--------|------|------------|
-| 0001 | Approval Protocol Wire Format | Proposed | — | — |
-| 0002 | Derivative Credential Trait | Proposed | — | — |
-| 0003 | SPIFFE Integration Strategy | Proposed | — | — |
-| 0004 | Policy Language & Evaluation | Proposed | — | — |
-| 0005 | Seal Backend Abstraction | Proposed | — | — |
+All current records are dated 2026-09-28. Milestones are defined in [plan.md](../plan.md). Cross-platform limitations are owned by [DESIGN.md](../DESIGN.md), not a second conflicting ADR 0004. Old references to a nonexistent ADR 0011 are replaced by ADR 0006.
 
 ## Process
 
-1. Copy `template.md` to `NNNN-short-title.md`
-2. Fill in all sections
-3. Submit as PR for review
-4. On merge, update this index and set status to `Accepted`
-5. If superseded, mark old ADR `Superseded` and link from new ADR
+Use the [template](template.md) for cross-component protocols, schemas, dependency choices, trust boundaries, and operational ceremonies. Record alternatives, consequences, and executable validation. Proposed decisions guide implementation but cannot be described as validated security controls. Move to Accepted only after maintainer review and recorded disposition of required design validation; list remaining implementation/release gates explicitly. A superseding decision links both records and updates PRD/architecture/security design as needed.
 
-## Scope
-
-ADRs are required for decisions that:
-- Affect multiple crates or cross-cutting concerns
-- Define wire formats, protocols, or data schemas
-- Choose external dependencies with architectural impact
-- Establish security boundaries or trust models
-- Define operational procedures (bootstrapping, rotation, disaster recovery)
-
-Decisions local to a single crate or purely implementation details belong in code comments with PRD/DESIGN back-links, not ADRs.
+Local implementation choices belong in code contracts with links to the owning requirement. ADR acceptance does not imply milestone completion, and milestone completion requires executable evidence.
