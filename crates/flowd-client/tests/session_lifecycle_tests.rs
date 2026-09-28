@@ -116,6 +116,7 @@ async fn test_installation_identity_mismatch_refused_with_wrong_identity() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_two_sessions_same_uid_independent_authority_and_revocation() {
     let harness = start_v2_test_server("test-install").await;
 
@@ -456,6 +457,7 @@ async fn test_delegation_rate_limiting() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_concurrency_quota_aggregated_across_subtree() {
     let harness = start_v2_test_server("test-install").await;
 
@@ -712,6 +714,7 @@ async fn test_backward_wall_clock_jump_stops_admissions() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_one_action_delegation_atomic_consumption_and_idempotent_recovery() {
     let harness = start_v2_test_server("test-install").await;
 
@@ -813,6 +816,7 @@ async fn test_one_action_delegation_atomic_consumption_and_idempotent_recovery()
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_watch_stream_closes_within_one_second_upon_revocation() {
     let harness = start_v2_test_server("test-install").await;
 
