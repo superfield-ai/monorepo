@@ -830,7 +830,10 @@ mod tests {
         let response = resolve_gate(req, &ctx, &log_root, 1000, 42, 0);
         match response {
             forge_core::bound::wire::GateResponse::Done { output } => {
-                assert!(output.contains("arbiter/main") || output.contains("arbiter/refs/heads/main"), "{output}");
+                assert!(
+                    output.contains("arbiter/main") || output.contains("arbiter/refs/heads/main"),
+                    "{output}"
+                );
             }
             other => panic!("expected Done, got {other:?}"),
         }
@@ -1246,7 +1249,10 @@ mod tests {
         let response = resolve_gate(req_valid, &ctx_valid, &log_root, 1000, 42, now);
         match response {
             forge_core::bound::wire::GateResponse::Done { output } => {
-                assert!(output.contains("arbiter/main") || output.contains("arbiter/refs/heads/main"), "{output}");
+                assert!(
+                    output.contains("arbiter/main") || output.contains("arbiter/refs/heads/main"),
+                    "{output}"
+                );
             }
             other => panic!("expected Done, got {other:?}"),
         }
