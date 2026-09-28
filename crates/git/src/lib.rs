@@ -427,6 +427,19 @@ pub fn git_worktree_list() -> Vec<(String, String)> {
     result
 }
 
+/// Return the absolute root of the repository containing the current
+/// directory, including when called from a linked worktree.
+pub fn git_repo_root() -> Option<String> {
+    let result = run("git", &["rev-parse", "--show-toplevel"]);
+    if result.exit_ok {
+        let root = result.stdout.trim();
+        if !root.is_empty() {
+            return Some(root.to_string());
+        }
+    }
+    None
+}
+
 pub fn git_worktree_remove(path: &str) -> bool {
     run("git", &["worktree", "remove", "--force", path]).exit_ok
 }

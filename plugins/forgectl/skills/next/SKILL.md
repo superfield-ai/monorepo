@@ -3,6 +3,8 @@ name: next
 description: Pick the next feature to work on via forgectl, or show details for a specific one
 ---
 
+Worktrees created by `ensure-worktree` live under `~/tmp/superfield-worktrees/<repo>/wt-<id>` by default.
+
 Resolve the binary once: `$FORGECTL_BIN` if it is set and executable, otherwise `<repo-root>/target/release/forgectl` (`git rev-parse --show-toplevel`), otherwise `forgectl` on `PATH` — never `target/debug`, which is the build being edited. `forgectl` used to also answer to a short name, `fctl`, now retired; an operator with an old `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall or rebuild so a `forgectl` binary exists at one of these positions instead. If none resolves, say so and name those as the fix — don't guess at a path. *Building* the binary is the operator's job, not this plugin's.
 
 First run `<bin> check-clean`. If it reports uncommitted paths (exit 1), say so before selecting anything and offer the `capture` skill — `select-next` refuses on a dirty trunk, prints the refusal on **stderr** and exits **6**, and that refusal is the answer to report rather than something to work around with `--allow-dirty`. Exit 128 from `check-clean` means it could not look — you are not in the main checkout — and is a reason to move, not an answer.

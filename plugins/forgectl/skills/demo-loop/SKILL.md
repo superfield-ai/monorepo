@@ -3,6 +3,8 @@ name: demo-loop
 description: Demo the forgectl-only agent loop (interim stopgap, plugin-loop-stopgap) — cycling reconcile → dispatch → collect → merge, spawning a subagent per claimed feature, ending only when the operator cancels. A demonstration of driving forgectl standalone, not the production loop — that is `workctl run`.
 ---
 
+Worktrees created by `ensure-worktree` live under `~/tmp/superfield-worktrees/<repo>/wt-<id>` by default.
+
 # The forgectl demo loop
 
 **This is a demo, not the production loop.** It exists so a user can try the agent-driven loop against a `forgectl`-managed repo without also standing up `workctl` — every command below is a bare `forgectl` primitive, nothing else. The actual, industrial continuous loop this repo intends operators to run is `workctl run` (see `docs/architecture.md`'s "The continuous loop: `workctl run`"): durable claim/execution correspondence across a supervisor restart, exactly-once dispatch, and a real supervisor process, none of which this skill has. Reach for `demo-loop` to see forgectl's primitives work end to end on a small repo or in a walkthrough; reach for `workctl run` for anything meant to keep running unattended.
