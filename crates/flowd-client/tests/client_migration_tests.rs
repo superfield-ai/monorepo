@@ -335,6 +335,7 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     let err = client
         .watch_operation(exec_id, 0)
         .await
+        .map(|_| ())
         .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 

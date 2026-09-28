@@ -407,6 +407,111 @@ fn sweep_dead_scratch_dirs_15f238e4() {
     }
 }
 
+use forge_flowd_protocol::{GateAction, ProtocolError};
+pub struct GateEngine {
+    pub context_provider: Box<dyn Fn() -> GateContext + Send + Sync>,
+    pub log_root: PathBuf,
+}
+
+impl GateEngine {
+    pub fn new(
+        context_provider: impl Fn() -> GateContext + Send + Sync + 'static,
+        log_root: PathBuf,
+    ) -> Self {
+        Self {
+            context_provider: Box::new(context_provider),
+            log_root,
+        }
+    }
+}
+
+impl forge_flowd_protocol::GateBackend for GateEngine {
+    fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError> {
+        let ctx = (self.context_provider)();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let req = match action {
+            GateAction::SetCi { feature_id, config } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "set-ci".to_string(),
+                project: "ctl".to_string(),
+                feature_id: feature_id.clone(),
+                repo: "".to_string(),
+                args: config.clone(),
+                session_token: None,
+            },
+            GateAction::SetReview {
+                feature_id,
+                verdict,
+            } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "set-review".to_string(),
+                project: "ctl".to_string(),
+                feature_id: feature_id.clone(),
+                repo: "".to_string(),
+                args: serde_json::json!({ "verdict": verdict }),
+                session_token: None,
+            },
+            GateAction::MergeFeature { feature_id, args } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "merge-feature".to_string(),
+                project: args
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ctl")
+                    .to_string(),
+                feature_id: feature_id.clone(),
+                repo: args
+                    .get("repo")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                args: args.clone(),
+                session_token: None,
+            },
+            GateAction::SetDefaultBranch { branch } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "set-default-branch".to_string(),
+                project: "ctl".to_string(),
+                feature_id: "".to_string(),
+                repo: "".to_string(),
+                args: serde_json::json!({ "branch": branch }),
+                session_token: None,
+            },
+            GateAction::Import { data } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "import".to_string(),
+                project: "ctl".to_string(),
+                feature_id: "".to_string(),
+                repo: "".to_string(),
+                args: data.clone(),
+                session_token: None,
+            },
+        };
+
+        let response = resolve_gate(req, &ctx, &self.log_root, 0, 0, now);
+        match response {
+            forge_core::bound::wire::GateResponse::Done { output } => {
+                Ok(serde_json::json!({ "output": output }))
+            }
+            forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
+                Err(ProtocolError::PolicyDenied(reason))
+            }
+            forge_core::bound::wire::GateResponse::Error { message, .. } => {
+                Err(ProtocolError::ExecutionFailed(message))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,109 +1248,5 @@ mod tests {
         std::fs::remove_dir_all(&repos_root).ok();
         std::fs::remove_dir_all(&bare).ok();
         std::fs::remove_dir_all(&caller_repo).ok();
-    }
-}
-use forge_flowd_protocol::{GateAction, ProtocolError};
-pub struct GateEngine {
-    pub context_provider: Box<dyn Fn() -> GateContext + Send + Sync>,
-    pub log_root: PathBuf,
-}
-
-impl GateEngine {
-    pub fn new(
-        context_provider: impl Fn() -> GateContext + Send + Sync + 'static,
-        log_root: PathBuf,
-    ) -> Self {
-        Self {
-            context_provider: Box::new(context_provider),
-            log_root,
-        }
-    }
-}
-
-impl forge_flowd_protocol::GateBackend for GateEngine {
-    fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError> {
-        let ctx = (self.context_provider)();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        let req = match action {
-            GateAction::SetCi { feature_id, config } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "set-ci".to_string(),
-                project: "ctl".to_string(),
-                feature_id: feature_id.clone(),
-                repo: "".to_string(),
-                args: config.clone(),
-                session_token: None,
-            },
-            GateAction::SetReview {
-                feature_id,
-                verdict,
-            } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "set-review".to_string(),
-                project: "ctl".to_string(),
-                feature_id: feature_id.clone(),
-                repo: "".to_string(),
-                args: serde_json::json!({ "verdict": verdict }),
-                session_token: None,
-            },
-            GateAction::MergeFeature { feature_id, args } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "merge-feature".to_string(),
-                project: args
-                    .get("project")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ctl")
-                    .to_string(),
-                feature_id: feature_id.clone(),
-                repo: args
-                    .get("repo")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                args: args.clone(),
-                session_token: None,
-            },
-            GateAction::SetDefaultBranch { branch } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "set-default-branch".to_string(),
-                project: "ctl".to_string(),
-                feature_id: "".to_string(),
-                repo: "".to_string(),
-                args: serde_json::json!({ "branch": branch }),
-                session_token: None,
-            },
-            GateAction::Import { data } => GateRequest {
-                protocol: 1,
-                kind: "gate".to_string(),
-                command: "import".to_string(),
-                project: "ctl".to_string(),
-                feature_id: "".to_string(),
-                repo: "".to_string(),
-                args: data.clone(),
-                session_token: None,
-            },
-        };
-
-        let response = resolve_gate(req, &ctx, &self.log_root, 0, 0, now);
-        match response {
-            forge_core::bound::wire::GateResponse::Done { output } => {
-                Ok(serde_json::json!({ "output": output }))
-            }
-            forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
-                Err(ProtocolError::PolicyDenied(reason))
-            }
-            forge_core::bound::wire::GateResponse::Error { message, .. } => {
-                Err(ProtocolError::ExecutionFailed(message))
-            }
-        }
     }
 }
