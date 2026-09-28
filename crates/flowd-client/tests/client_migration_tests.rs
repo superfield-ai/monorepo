@@ -274,8 +274,7 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     let err = client
         .preview_run(spec.clone())
         .await
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 3. BeginExecution
@@ -298,8 +297,7 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     let err = client
         .submit_step(spec.clone(), step_key.clone(), exec_id, "step1".to_string())
         .await
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 5. GetExecution
@@ -323,40 +321,35 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     let err = client
         .get_operation(exec_id)
         .await
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 8. LookupRequest
     let err = client
         .lookup_request(String::new(), begin_key)
         .await
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 9. WatchOperation
     let err = client
         .watch_operation(exec_id, 0)
         .await
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 10. RenewExecutionLease / RenewOperationLease
     let err = client
         .renew_execution_lease(exec_id)
         .await
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 11. CancelOperation
     let err = client
         .cancel_operation(exec_id)
         .await
-        .err()
-        .expect("expected an error");
+        .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
     // 12. CancelExecution
