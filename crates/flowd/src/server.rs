@@ -224,7 +224,9 @@ pub fn serve(
                 let roots = roots.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = handle_connection(stream, &grants, &roots, &gate_ctx) {
-                        eprintln!("flowd: connection error: {e}");
+                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                            eprintln!("flowd: connection error: {e}");
+                        }
                     }
                 });
                 last_activity = Instant::now();
