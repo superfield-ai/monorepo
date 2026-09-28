@@ -65,7 +65,17 @@ fn sh(dir: &Path, script: &str) {
 /// inherited `FORGECTL_CAPS` would let a capability refusal stand in for the
 /// thing under test.
 fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
+    let fallback_xdg = store.parent().unwrap().join("xdg-fallback-forgectl");
+    let config_dir = fallback_xdg.join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("config.yaml");
+    if !config_file.exists() {
+        std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
+    }
+    
     Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .env("XDG_CONFIG_HOME", &fallback_xdg)
+        .env("HOME", fallback_xdg.parent().unwrap())
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -304,12 +314,26 @@ fn session_inner(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    
     if let Some(caps) = caps {
         cmd.env("FORGECTL_CAPS", caps);
     }
-    if let Some(xdg) = xdg_config_home {
-        cmd.env("XDG_CONFIG_HOME", xdg);
-    }
+
+    // Always isolate HOME/XDG_CONFIG_HOME, generating a fallback V1 mock config if none was provided.
+    let xdg = if let Some(x) = xdg_config_home {
+        x.to_path_buf()
+    } else {
+        let fallback_xdg = store.parent().unwrap().join("xdg-fallback");
+        let config_dir = fallback_xdg.join("forgectl");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_file = config_dir.join("config.yaml");
+        if !config_file.exists() {
+            std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
+        }
+        fallback_xdg
+    };
+    cmd.env("XDG_CONFIG_HOME", &xdg);
+    cmd.env("HOME", xdg.parent().unwrap());
     let mut child = cmd.spawn().expect("the forgectl binary must be runnable");
     child
         .stdin
