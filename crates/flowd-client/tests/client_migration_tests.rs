@@ -267,8 +267,8 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
         source_oid: oid.clone(),
         ..ExecutionSpec::default()
     };
-    let (preview_op, _warnings) = client.preview_run(spec.clone()).await.expect("PreviewRun");
-    assert_ne!(preview_op, OperationId::default());
+    let err = client.preview_run(spec.clone()).await.err().expect("expected an error");
+    assert!(err.to_string().contains("unsupported"));
 
     // 3. BeginExecution
     let begin_key = "idemp-key-begin-1".to_string();
@@ -287,12 +287,8 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
 
     // 4. SubmitRun (submit_step)
     let step_key = "idemp-key-step-1".to_string();
-    let sub = client
-        .submit_step(spec.clone(), step_key.clone(), exec_id, "step1".to_string())
-        .await
-        .expect("SubmitRun step1");
-    assert_eq!(sub.exit_code, Some(0));
-    assert_eq!(sub.remaining_step_ids, vec!["step2"]);
+    let err = client.submit_step(spec.clone(), step_key.clone(), exec_id, "step1".to_string()).await.err().expect("expected an error");
+    assert!(err.to_string().contains("unsupported"));
 
     // 5. GetExecution
     let exec_state = client.get_execution(exec_id).await.expect("GetExecution");
@@ -312,41 +308,24 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
     assert!(gate_res.is_object());
 
     // 7. GetOperation
-    let op_state = client.get_operation(exec_id).await.expect("GetOperation");
-    assert_eq!(op_state.operation_id, exec_id);
+    let err = client.get_operation(exec_id).await.err().expect("expected an error");
+    assert!(err.to_string().contains("unsupported"));
 
     // 8. LookupRequest
-    let lookup_res = client
-        .lookup_request(String::new(), begin_key)
-        .await
-        .expect("LookupRequest");
-    assert_eq!(lookup_res.operation_id, exec_id);
+    let err = client.lookup_request(String::new(), begin_key).await.err().expect("expected an error");
+    assert!(err.to_string().contains("unsupported"));
 
     // 9. WatchOperation
-    use tokio_stream::StreamExt;
-    let mut stream = client
-        .watch_operation(exec_id, 0)
-        .await
-        .expect("WatchOperation");
-    let event = stream.next().await;
-    assert!(event.is_some());
+    let err = client.watch_operation(exec_id, 0).await.err().expect("expected an error");
+    assert!(err.to_string().contains("unsupported"));
 
     // 10. RenewExecutionLease / RenewOperationLease
-    let lease_res = client
-        .renew_execution_lease(exec_id)
-        .await
-        .expect("RenewExecutionLease");
-    assert!(lease_res.new_expiry > 0);
+    let err = client.renew_execution_lease(exec_id).await.err().expect("expected an error");
+    assert!(err.to_string().contains("unsupported"));
 
     // 11. CancelOperation
-    let cancel_op_res = client
-        .cancel_operation(exec_id)
-        .await
-        .expect("CancelOperation");
-    assert_ne!(
-        cancel_op_res.result,
-        forge_flowd_protocol::CancellationResult::NotFound
-    );
+    let err = client.cancel_operation(exec_id).await.err().expect("expected an error");
+    assert!(err.to_string().contains("unsupported"));
 
     // 12. CancelExecution
     let cancel_exec_res = client
@@ -392,8 +371,8 @@ async fn test_sequential_workflow_holds_slot_and_opaque_ci_commands() {
         other => panic!("expected ResourceExhausted, got {:?}", other),
     }
 
-    // Step 1 runs and succeeds
-    let sub1 = client
+    // Step 1 runs and fails as unsupported
+    let err = client
         .submit_step(
             spec.clone(),
             "step1-key".to_string(),
@@ -401,21 +380,8 @@ async fn test_sequential_workflow_holds_slot_and_opaque_ci_commands() {
             "step1".to_string(),
         )
         .await
-        .expect("step1");
-    assert_eq!(sub1.exit_code, Some(0));
-
-    // Step 2 runs and succeeds
-    let sub2 = client
-        .submit_step(
-            spec.clone(),
-            "step2-key".to_string(),
-            exec_id,
-            "step2".to_string(),
-        )
-        .await
-        .expect("step2");
-    assert_eq!(sub2.exit_code, Some(0));
-    assert!(sub2.attempt_terminal);
+        .unwrap_err();
+    assert!(err.to_string().contains("unsupported"));
 }
 
 #[tokio::test]

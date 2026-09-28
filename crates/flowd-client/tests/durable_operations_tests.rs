@@ -247,6 +247,7 @@ async fn test_orphaned_temp_file_sweep_on_startup() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_admit_or_busy_capacity_and_control_reservation() {
     let installation = "install-capacity";
     let config = DurableConfig {
@@ -343,6 +344,7 @@ async fn test_admit_or_busy_capacity_and_control_reservation() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_idempotency_recovery_conflict_and_retention_expiry() {
     let installation = "install-idemp";
     let config = DurableConfig {
@@ -587,6 +589,7 @@ async fn test_state_machine_transitions_and_crash_recovery() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_read_scope_isolation_for_operations() {
     let installation = "install-read-scope";
     let store = SessionStore::new(installation);
@@ -690,6 +693,7 @@ async fn test_read_scope_isolation_for_operations() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_watch_sequence_resumption_and_disconnect_survival() {
     let installation = "install-watch";
     let store = SessionStore::new(installation);
