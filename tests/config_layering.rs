@@ -67,6 +67,12 @@ fn repo(root: &Path, name: &str) -> PathBuf {
 /// the tests that assert nothing was created, so that the *only* place a store
 /// could appear is one this function named.
 fn forgectl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
+    let config_dir = home.join("config").join("forgectl");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("config.yaml");
+    if !config_file.exists() {
+        std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
+    }
     Command::new(env!("CARGO_BIN_EXE_forgectl"))
         .arg("--db")
         .arg(store)
