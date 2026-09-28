@@ -125,6 +125,20 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let durable_dir = config
+        .durable_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/var/lib/flowd/durable"));
+
+    if durable_dir.starts_with(&config.run_root) || config.run_root.starts_with(&durable_dir) {
+        eprintln!(
+            "flowd: refusing to start: durable_root ({}) must live outside disposable run_root ({})",
+            durable_dir.display(),
+            config.run_root.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
     // `flowd-secrets` criterion 11's other half: every `SecretSource::EnvVar`
     // must name a variable present in flowd's own environment right now —
     // checked here, alongside the rest of the self-check, before anything
@@ -341,10 +355,7 @@ fn main() -> ExitCode {
         .installation
         .clone()
         .unwrap_or_else(|| "installation-42".to_string());
-    let durable_dir = config
-        .durable_root
-        .clone()
-        .unwrap_or_else(|| config.run_root.join("durable"));
+
     let durable = forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_dir,
         &installation,
