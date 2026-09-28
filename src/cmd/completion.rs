@@ -872,26 +872,48 @@ pub(super) fn execute(
         }
 
         Commands::SetCiCommand { command } => {
-            let path =
-                match edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone())
-                {
-                    Ok(path) => path,
-                    // Reported and handed back, never exited on: this arm is
-                    // reached from the `forgectl shell` prompt as well as from the
-                    // command line, and see [`edit_project_config`] for what
-                    // exiting from here used to do to a session.
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        return CommandOutcome::failed();
+            if !db.config().is_flowd_v1() {
+                match send_gate(
+                    db.config(),
+                    "set-ci",
+                    "",
+                    serde_json::json!({"command": command}),
+                ) {
+                    Ok(out) => {
+                        if !out.is_empty() {
+                            println!("{}", out);
+                        } else {
+                            println!("CI command updated via gate.");
+                        }
+                        CommandOutcome::ok()
                     }
-                };
-            println!("CI command updated in {}.", path.display());
-            // The plan store's copy is now the stale one. Clearing it is the
-            // migration, and it is the only reason this arm reports a dirty
-            // database at all — the setting itself no longer lives there.
-            let migrated = !db.ci_command.is_empty();
-            db.ci_command.clear();
-            CommandOutcome::from_dirty(migrated)
+                    Err(failure) => {
+                        eprintln!("{}", failure.message());
+                        CommandOutcome::with_code(failure.exit_code())
+                    }
+                }
+            } else {
+                let path =
+                    match edit_project_config(db, "set-ci-command", |p| p.ci.command = command.clone())
+                    {
+                        Ok(path) => path,
+                        // Reported and handed back, never exited on: this arm is
+                        // reached from the `forgectl shell` prompt as well as from the
+                        // command line, and see [`edit_project_config`] for what
+                        // exiting from here used to do to a session.
+                        Err(e) => {
+                            eprintln!("Error: {}", e);
+                            return CommandOutcome::failed();
+                        }
+                    };
+                println!("CI command updated in {}.", path.display());
+                // The plan store's copy is now the stale one. Clearing it is the
+                // migration, and it is the only reason this arm reports a dirty
+                // database at all — the setting itself no longer lives there.
+                let migrated = !db.ci_command.is_empty();
+                db.ci_command.clear();
+                CommandOutcome::from_dirty(migrated)
+            }
         }
         Commands::ShowCiCommand => {
             let command = db.effective_ci_command().to_string();
@@ -915,18 +937,40 @@ pub(super) fn execute(
             CommandOutcome::ok()
         }
         Commands::SetDefaultBranch { branch } => {
-            let path =
-                match edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone()) {
-                    Ok(path) => path,
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        return CommandOutcome::failed();
+            if !db.config().is_flowd_v1() {
+                match send_gate(
+                    db.config(),
+                    "set-default-branch",
+                    "",
+                    serde_json::json!({"branch": branch}),
+                ) {
+                    Ok(out) => {
+                        if !out.is_empty() {
+                            println!("{}", out);
+                        } else {
+                            println!("Default branch set via gate.");
+                        }
+                        CommandOutcome::ok()
                     }
-                };
-            println!("Default branch set to {} in {}.", branch, path.display());
-            let migrated = !db.default_branch.is_empty();
-            db.default_branch.clear();
-            CommandOutcome::from_dirty(migrated)
+                    Err(failure) => {
+                        eprintln!("{}", failure.message());
+                        CommandOutcome::with_code(failure.exit_code())
+                    }
+                }
+            } else {
+                let path =
+                    match edit_project_config(db, "set-default-branch", |p| p.trunk = branch.clone()) {
+                        Ok(path) => path,
+                        Err(e) => {
+                            eprintln!("Error: {}", e);
+                            return CommandOutcome::failed();
+                        }
+                    };
+                println!("Default branch set to {} in {}.", branch, path.display());
+                let migrated = !db.default_branch.is_empty();
+                db.default_branch.clear();
+                CommandOutcome::from_dirty(migrated)
+            }
         }
         Commands::ShowDefaultBranch => {
             let trunk = db.effective_default_branch().to_string();

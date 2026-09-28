@@ -729,203 +729,23 @@ impl Flowd for FlowdService {
 
     async fn begin_execution(
         &self,
-        request: TonicRequest<BeginExecutionRequest>,
+        _request: TonicRequest<BeginExecutionRequest>,
     ) -> Result<TonicResponse<BeginExecutionResponse>, Status> {
-        let _build_permit = self
-            .build_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("build/execution capacity exhausted"))?;
-        let token = Self::extract_bearer_token(&request)?;
-        let inner = request.into_inner();
-        let spec: ExecutionSpec = inner
-            .spec
-            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
-            .into();
-        let idempotency_key = inner.idempotency_key;
-        let backend = self.execution_backend_required()?.clone();
-
-        // Canonical intent digest: restricted RFC 8785 JCS — the versioned
-        // normalization including defaults; never a generic serializer.
-        let canonical_digest = Self::intent_canonical_digest(
-            &spec,
-            &inner.workspace,
-            &inner.destination_ref,
-            &inner.staging_ref,
-            &inner.candidate_oid,
-        )?;
-
-        // Durable admission: reserves one execution slot (run capacity) and
-        // the session quota, or returns RESOURCE_EXHAUSTED without creating
-        // pending work. Identical retries recover the original admission.
-        let (execution_id, recovered, session_id) = self.session_store.admit_operation(
-            &token,
-            "run.submit",
-            Some(&spec.project_id),
-            &idempotency_key,
-            &canonical_digest,
-            true,
-        )?;
-
-        if recovered {
-            let backend_clone = backend.clone();
-            let record =
-                tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
-                    .await
-                    .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-                    .map_err(Self::status_from_protocol_error)?;
-            return Ok(TonicResponse::new(BeginExecutionResponse {
-                execution_id: Some(execution_id.into()),
-                preparation_operation_id: Some(record.preparation_operation_id.into()),
-                resolved_manifest_digest: record.manifest_digest,
-                required_step_ids: record.manifest.required_step_ids,
-                error: None,
-            }));
-        }
-
-        // Preparation is itself a durably admitted operation, admitted as
-        // control (no second run slot: the attempt holds the one).
-        let prep_key = format!("{}:prep", idempotency_key);
-        let preparation = self.session_store.admit_operation(
-            &token,
-            "run.submit",
-            Some(&spec.project_id),
-            &prep_key,
-            &canonical_digest,
-            false,
-        );
-        let (preparation_operation_id, _, _) = match preparation {
-            Ok(admission) => admission,
-            Err(status) => {
-                let _ = self
-                    .session_store
-                    .durable()
-                    .transition_operation_status(&execution_id, OperationStatus::Refused);
-                return Err(status);
-            }
-        };
-
-        let intent = forge_flowd_protocol::BeginExecutionIntent {
-            spec,
-            idempotency_key: idempotency_key.clone(),
-            workspace: non_empty(inner.workspace),
-            destination_ref: non_empty(inner.destination_ref),
-            staging_ref: non_empty(inner.staging_ref),
-            candidate_oid: non_empty(inner.candidate_oid),
-            session_id,
-            now: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        };
-        let backend_clone = backend.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            backend_clone.begin(&intent, execution_id, preparation_operation_id)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("task join error: {}", e)))?;
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // The engine may reject before it takes a project slot (in
-                // particular RESOURCE_EXHAUSTED). An admitted operation must
-                // not remain pending or keep session capacity in that case.
-                for id in [execution_id, preparation_operation_id] {
-                    let _ = self
-                        .session_store
-                        .durable()
-                        .transition_operation_status(&id, OperationStatus::Refused);
-                }
-                return Err(Self::status_from_protocol_error(error));
-            }
-        };
-
-        Ok(TonicResponse::new(BeginExecutionResponse {
-            execution_id: Some(outcome.execution_id.into()),
-            preparation_operation_id: Some(outcome.preparation_operation_id.into()),
-            resolved_manifest_digest: outcome.manifest_digest,
-            required_step_ids: outcome.required_step_ids,
-            error: None,
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn get_execution(
         &self,
-        request: TonicRequest<GetExecutionRequest>,
+        _request: TonicRequest<GetExecutionRequest>,
     ) -> Result<TonicResponse<GetExecutionResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.read")?;
-        let inner = request.into_inner();
-        let execution_id: OperationId = inner
-            .execution_id
-            .ok_or_else(|| Status::invalid_argument("missing execution id"))?
-            .into();
-        let backend = self.execution_backend_required()?.clone();
-
-        let record = tokio::task::spawn_blocking(move || backend.get_attempt(execution_id))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-            .map_err(Self::status_from_protocol_error)?;
-        if record.session_id != auth_ctx.session_id {
-            return Err(Status::permission_denied(
-                "this session does not own the execution attempt",
-            ));
-        }
-        Ok(TonicResponse::new(GetExecutionResponse {
-            state: Some(execution_state_from_record(record)),
-            error: None,
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn cancel_execution(
         &self,
-        request: TonicRequest<CancelExecutionRequest>,
+        _request: TonicRequest<CancelExecutionRequest>,
     ) -> Result<TonicResponse<CancelExecutionResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.cancel")?;
-        let inner = request.into_inner();
-        let execution_id: OperationId = inner
-            .execution_id
-            .ok_or_else(|| Status::invalid_argument("missing execution id"))?
-            .into();
-        let backend = self.execution_backend_required()?.clone();
-
-        let backend_clone = backend.clone();
-        let record = tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-            .map_err(Self::status_from_protocol_error)?;
-        if record.session_id != auth_ctx.session_id {
-            return Err(Status::permission_denied(
-                "this session does not own the execution attempt",
-            ));
-        }
-        let status = tokio::task::spawn_blocking(move || backend.cancel_attempt(execution_id))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-            .map_err(Self::status_from_protocol_error)?;
-        let result = match status {
-            forge_flowd_protocol::AttemptStatus::Cancelled => CancellationResult::Stopping,
-            forge_flowd_protocol::AttemptStatus::Succeeded
-            | forge_flowd_protocol::AttemptStatus::Failed
-            | forge_flowd_protocol::AttemptStatus::Abandoned => CancellationResult::Completed,
-            _ => CancellationResult::TooLate,
-        };
-        Ok(TonicResponse::new(CancelExecutionResponse {
-            result: Some(
-                CancelResult {
-                    operation_id: execution_id,
-                    result,
-                }
-                .into(),
-            ),
-            error: None,
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn create_child_session(
