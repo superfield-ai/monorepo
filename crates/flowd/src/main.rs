@@ -363,13 +363,22 @@ fn main() -> ExitCode {
     let gate_config_path = config_path.clone();
     let gate_policy_path = policy_path.clone();
     let gate_session_store = shared_session_store.clone();
+    let gate_durable = durable.clone();
     let gate_context_for_request = move || {
-        let policy = forge_flowd::config::load_policy_config(&gate_policy_path)
-            .map(|p| p.gate)
+        let policy_cfg = forge_flowd::config::load_policy_config(&gate_policy_path);
+        let policy = policy_cfg
+            .as_ref()
+            .map(|p| p.gate.clone())
             .unwrap_or_else(|e| {
                 eprintln!("flowd: policy.yaml unreadable mid-run, treating as no policy: {e}");
                 Vec::new()
             });
+        let registered_projects = policy_cfg
+            .and_then(|p| {
+                forge_flowd::execution::validate_registered_projects(&p.projects)
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap_or_default();
         let loaded_cfg = load_flowd_config(&gate_config_path).ok();
         let legacy_mode = loaded_cfg
             .as_ref()
@@ -389,6 +398,8 @@ fn main() -> ExitCode {
             policy,
             push,
             repos_root,
+            registered_projects,
+            durable: gate_durable.clone(),
             legacy_listener_mode: Some(legacy_mode),
             session_store: gate_session_store.clone(),
             ..forge_flowd::gate::GateContext::default()
@@ -461,11 +472,16 @@ fn main() -> ExitCode {
         let session_store_instance = shared_session_store
             .clone()
             .unwrap_or_else(|| forge_flowd_proto_grpc::SessionStore::new(&installation));
+        let gate_engine = std::sync::Arc::new(forge_flowd::gate::GateEngine::new(
+            gate_context_for_request.clone(),
+            config.log_root.clone(),
+        ));
         let flowd_svc = forge_flowd_proto_grpc::FlowdService::new_with_session_store(
             &installation,
             session_store_instance.clone(),
         )
-        .with_execution_backend(engine);
+        .with_execution_backend(engine)
+        .with_gate_backend(gate_engine);
         let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance);
 
         eprintln!("flowd: v2 authority listening on {} (TLS)", addr);

@@ -1178,6 +1178,10 @@ pub enum ProtocolError {
     Cancelling(String),
 }
 
+pub trait GateBackend: Send + Sync {
+    fn perform_gate(&self, action: &GateAction) -> Result<serde_json::Value, ProtocolError>;
+}
+
 /// Request/Response envelopes for the minimal RPC surface.
 ///
 /// Per docs/flowd-transports.md §8.1: "Define typed run and gate requests,
@@ -1231,6 +1235,7 @@ pub enum GateAction {
     },
     MergeFeature {
         feature_id: String,
+        args: serde_json::Value,
     },
     SetDefaultBranch {
         branch: String,

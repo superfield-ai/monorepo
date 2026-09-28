@@ -9,6 +9,9 @@ fn set_default_branch_writes_the_project_file_and_not_the_database() {
     let repo = init_repo("forgectl-lib-set-default-branch-test");
 
     let (mut db, root) = db_in(&repo);
+    let mut cfg = db.config().clone();
+    cfg.flowd_socket.layer = forge_core::config::Layer::Global;
+    db.set_config(cfg);
 
     in_dir(&repo, || {
         let _ = execute_command(
@@ -55,6 +58,9 @@ fn set_ci_command_writes_the_project_file() {
     let repo = init_repo("forgectl-lib-set-ci-command-test");
 
     let (mut db, root) = db_in(&repo);
+    let mut cfg = db.config().clone();
+    cfg.flowd_socket.layer = forge_core::config::Layer::Global;
+    db.set_config(cfg);
 
     in_dir(&repo, || {
         let _ = execute_command(
@@ -87,6 +93,9 @@ fn setting_a_value_clears_the_deprecated_copy_in_the_plan_store() {
     let repo = init_repo("forgectl-lib-config-migration-test");
 
     let (mut db, _root) = db_in(&repo);
+    let mut cfg = db.config().clone();
+    cfg.flowd_socket.layer = forge_core::config::Layer::Global;
+    db.set_config(cfg);
 
     db.default_branch = "old".to_string();
 

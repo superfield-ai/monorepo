@@ -236,6 +236,7 @@ pub struct FlowdService {
     server_info: ServerInfo,
     session_store: SessionStore,
     execution: Option<Arc<dyn forge_flowd_protocol::ExecutionBackend>>,
+    gate_backend: Option<Arc<dyn forge_flowd_protocol::GateBackend>>,
     build_semaphore: Arc<tokio::sync::Semaphore>,
     control_semaphore: Arc<tokio::sync::Semaphore>,
     watcher_semaphore: Arc<tokio::sync::Semaphore>,
@@ -256,6 +257,7 @@ impl FlowdService {
             },
             session_store,
             execution: None,
+            gate_backend: None,
             build_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BUILDS)),
             control_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONTROL)),
             watcher_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WATCHERS)),
@@ -280,6 +282,14 @@ impl FlowdService {
         execution: Arc<dyn forge_flowd_protocol::ExecutionBackend>,
     ) -> Self {
         self.execution = Some(execution);
+        self
+    }
+
+    pub fn with_gate_backend(
+        mut self,
+        gate_backend: Arc<dyn forge_flowd_protocol::GateBackend>,
+    ) -> Self {
+        self.gate_backend = Some(gate_backend);
         self
     }
 
@@ -622,179 +632,16 @@ impl Flowd for FlowdService {
 
     async fn preview_run(
         &self,
-        request: TonicRequest<PreviewRunRequest>,
+        _request: TonicRequest<PreviewRunRequest>,
     ) -> Result<TonicResponse<PreviewRunResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        self.authenticate(&request, "run.submit")?;
-
-        let inner = request.into_inner();
-        let _spec: ExecutionSpec = inner
-            .spec
-            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
-            .into();
-        let op_id = OperationId::new();
-        let warnings = vec!["preview: authority verified".to_string()];
-
-        Ok(TonicResponse::new(PreviewRunResponse {
-            operation_id: Some(op_id.into()),
-            warnings,
-            error: None,
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn submit_run(
         &self,
-        request: TonicRequest<SubmitRunRequest>,
+        _request: TonicRequest<SubmitRunRequest>,
     ) -> Result<TonicResponse<SubmitRunResponse>, Status> {
-        let _build_permit = self
-            .build_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("build/execution capacity exhausted"))?;
-        let token = Self::extract_bearer_token(&request)?;
-        let inner = request.into_inner();
-        let spec: ExecutionSpec = inner
-            .spec
-            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
-            .into();
-        let idempotency_key = inner.idempotency_key;
-
-        // Canonical digest for one-action binding and idempotency checking
-        let canonical_digest = if let Some(execution_id) = inner.execution_id.as_ref() {
-            let value = serde_json::json!({
-                "spec": spec,
-                "execution_id": OperationId::from(execution_id.clone()).to_string(),
-                "step_id": inner.step_id,
-            });
-            let canonical = forge_flowd_protocol::jcs::canonicalize_restricted(&value)
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            forge_flowd_protocol::jcs::digest(&canonical)
-        } else {
-            let json = serde_json::to_string(&spec).unwrap_or_default();
-            session::hex_encode(&session::sha256_digest(json.as_bytes()))
-        };
-
-        // Per-step submission against an admitted execution attempt
-        // (§7.1: "forge-ci/workctl submits each next step against that ID;
-        // flowd accepts only the next permitted step from the manifest").
-        if let Some(execution_id_pb) = inner.execution_id {
-            let execution_id: OperationId = execution_id_pb.into();
-            let step_id = inner.step_id;
-            let backend = self.execution_backend_required()?.clone();
-
-            let (op_id, recovered, session_id) = self.session_store.admit_operation(
-                &token,
-                "run.submit",
-                Some(&spec.project_id),
-                &format!("{}:step:{}", idempotency_key, step_id),
-                &canonical_digest,
-                false,
-            )?;
-            if recovered {
-                return Ok(TonicResponse::new(SubmitRunResponse {
-                    operation_id: Some(op_id.into()),
-                    error: None,
-                    step_exit_code: -1,
-                    attempt_terminal: false,
-                    attempt_status: String::new(),
-                    remaining_step_ids: Vec::new(),
-                }));
-            }
-            let intent = forge_flowd_protocol::SubmitStepIntent {
-                execution_id,
-                step_id,
-                session_id,
-                now: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                operation_id: Some(op_id),
-            };
-            let outcome = tokio::task::spawn_blocking(move || backend.submit_step(&intent))
-                .await
-                .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-                .map_err(Self::status_from_protocol_error)?;
-            return Ok(TonicResponse::new(SubmitRunResponse {
-                operation_id: Some(op_id.into()),
-                error: None,
-                step_exit_code: outcome.exit_code.unwrap_or(-1),
-                attempt_terminal: outcome.attempt_status.is_terminal(),
-                attempt_status: outcome.attempt_status.as_str().to_string(),
-                remaining_step_ids: outcome.remaining_step_ids,
-            }));
-        }
-
-        // Transactional admission: checks quota, policy, one-action, and recovers idempotency
-        let (op_id, recovered, session_id) = self.session_store.admit_operation(
-            &token,
-            "run.submit",
-            Some(&spec.project_id),
-            &idempotency_key,
-            &canonical_digest,
-            true,
-        )?;
-
-        if recovered {
-            return Ok(TonicResponse::new(SubmitRunResponse {
-                operation_id: Some(op_id.into()),
-                error: None,
-                step_exit_code: -1,
-                attempt_terminal: false,
-                attempt_status: String::new(),
-                remaining_step_ids: Vec::new(),
-            }));
-        }
-
-        let durable = self.session_store.durable_arc();
-        let session_store = self.session_store.clone();
-        let op_id_clone = op_id;
-        let session_id_clone = session_id;
-
-        tokio::spawn(async move {
-            let _ = durable.transition_operation_status(&op_id_clone, OperationStatus::Running);
-            let _ = durable.append_event(
-                &op_id_clone,
-                forge_flowd_protocol::EventKind::StateChange,
-                serde_json::json!({"state": "running"}),
-            );
-
-            for i in 0..5 {
-                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-                let _ = durable.append_event(
-                    &op_id_clone,
-                    forge_flowd_protocol::EventKind::Stdout,
-                    serde_json::json!({"line": format!("output line {}", i)}),
-                );
-            }
-
-            let result = OperationResult {
-                exit_code: Some(0),
-                stdout: "completed\n".to_string(),
-                stderr: "".to_string(),
-                duration_ms: 50,
-            };
-            let _ = durable.set_operation_result(&op_id_clone, result);
-            let _ = durable.transition_operation_status(&op_id_clone, OperationStatus::Succeeded);
-            let _ = durable.append_event(
-                &op_id_clone,
-                forge_flowd_protocol::EventKind::StateChange,
-                serde_json::json!({"state": "succeeded"}),
-            );
-
-            // Release reserved concurrency capacity
-            session_store.release_capacity(&session_id_clone);
-        });
-
-        Ok(TonicResponse::new(SubmitRunResponse {
-            operation_id: Some(op_id.into()),
-            error: None,
-            step_exit_code: -1,
-            attempt_terminal: false,
-            attempt_status: String::new(),
-            remaining_step_ids: Vec::new(),
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn perform_gate(
@@ -823,352 +670,61 @@ impl Flowd for FlowdService {
             false,
         )?;
 
+        let backend = self
+            .gate_backend
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("gate backend not configured on this flowd"))?;
+
+        let output = tokio::task::spawn_blocking({
+            let action = action.clone();
+            let backend = backend.clone();
+            move || backend.perform_gate(&action)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(Self::status_from_protocol_error)?;
+
         Ok(TonicResponse::new(PerformGateResponse {
-            output_json: serde_json::json!({"status": "ok"}).to_string(),
+            output_json: serde_json::to_string(&output).unwrap_or_default(),
             error: None,
         }))
     }
 
     async fn get_operation(
         &self,
-        request: TonicRequest<GetOperationRequest>,
+        _request: TonicRequest<GetOperationRequest>,
     ) -> Result<TonicResponse<GetOperationResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.read")?;
-
-        let inner = request.into_inner();
-        let op_id: OperationId = inner
-            .operation_id
-            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
-            .into();
-
-        let op_session_id = self
-            .session_store
-            .durable()
-            .get_operation_session_id(&op_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
-
-        self.session_store
-            .durable()
-            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
-
-        let state = self
-            .session_store
-            .durable()
-            .get_operation(&op_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
-
-        Ok(TonicResponse::new(GetOperationResponse {
-            state: Some(state.into()),
-            error: None,
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn lookup_request(
         &self,
-        request: TonicRequest<LookupRequestRequest>,
+        _request: TonicRequest<LookupRequestRequest>,
     ) -> Result<TonicResponse<LookupRequestResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.read")?;
-        let inner = request.into_inner();
-
-        let target_session_id = if inner.session_id.is_empty() {
-            auth_ctx.session_id.clone()
-        } else {
-            inner.session_id
-        };
-
-        self.session_store
-            .durable()
-            .check_read_scope(&auth_ctx.session_id, &target_session_id)?;
-
-        match self
-            .session_store
-            .durable()
-            .lookup_request(&target_session_id, &inner.idempotency_key)
-        {
-            Ok(state) => Ok(TonicResponse::new(LookupRequestResponse {
-                state: Some(state.into()),
-                error: None,
-            })),
-            Err(DurableError::NotFound(_)) => {
-                Err(Status::not_found("no request found for idempotency key"))
-            }
-            Err(DurableError::ResultExpired(msg)) => Err(Status::failed_precondition(format!(
-                "result expired: {}",
-                msg
-            ))),
-            Err(e) => Err(Status::internal(e.to_string())),
-        }
+        Err(Status::unimplemented("unsupported"))
     }
 
     type WatchOperationStream = ReceiverStream<Result<WatchOperationResponse, Status>>;
 
     async fn watch_operation(
         &self,
-        request: TonicRequest<WatchOperationRequest>,
+        _request: TonicRequest<WatchOperationRequest>,
     ) -> Result<TonicResponse<Self::WatchOperationStream>, Status> {
-        let watcher_permit = self
-            .watcher_semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("watcher capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.read")?;
-        let session_id = auth_ctx.session_id;
-
-        let inner = request.into_inner();
-        let op_id: OperationId = inner
-            .operation_id
-            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
-            .into();
-        let from_sequence = inner.from_sequence;
-
-        let current_op = self
-            .session_store
-            .durable()
-            .get_operation(&op_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
-
-        let op_session_id = self
-            .session_store
-            .durable()
-            .get_operation_session_id(&op_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
-
-        self.session_store
-            .durable()
-            .check_read_scope(&session_id, &op_session_id)?;
-
-        // Subscribe to live broadcast before reading historical events to avoid missing events
-        let mut broadcast_rx = self
-            .session_store
-            .durable()
-            .get_or_create_event_channel(&op_id);
-
-        let (historic_events, retention_gap) = self
-            .session_store
-            .durable()
-            .get_events_after(&op_id, from_sequence)
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        let (tx, rx) = tokio::sync::mpsc::channel(100);
-        let mut highest_sent_seq = 0u64;
-
-        if let Some(first_available) = retention_gap {
-            let gap_event = pb::OperationEvent {
-                sequence: 0,
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-                kind: pb::EventKind::Progress as i32,
-                payload: serde_json::json!({
-                    "retention_gap": true,
-                    "requested_sequence": from_sequence,
-                    "first_available_sequence": first_available
-                })
-                .to_string(),
-            };
-            let _ = tx
-                .send(Ok(WatchOperationResponse {
-                    events: vec![gap_event],
-                    more: true,
-                    error: None,
-                }))
-                .await;
-        }
-
-        for event in historic_events {
-            let seq = event.sequence;
-            if seq > highest_sent_seq {
-                highest_sent_seq = seq;
-            }
-            if tx
-                .send(Ok(WatchOperationResponse {
-                    events: vec![event.into()],
-                    more: true,
-                    error: None,
-                }))
-                .await
-                .is_err()
-            {
-                return Ok(TonicResponse::new(ReceiverStream::new(rx)));
-            }
-        }
-
-        if current_op.status.is_terminal() {
-            let _ = tx
-                .send(Ok(WatchOperationResponse {
-                    events: vec![],
-                    more: false,
-                    error: None,
-                }))
-                .await;
-            return Ok(TonicResponse::new(ReceiverStream::new(rx)));
-        }
-
-        let session_store = self.session_store.clone();
-        tokio::spawn(async move {
-            let _permit = watcher_permit;
-            let mut check_interval = tokio::time::interval(tokio::time::Duration::from_millis(250));
-            loop {
-                tokio::select! {
-                    _ = check_interval.tick() => {
-                        // Check live session validity: closes within <=1s of expiry or revocation
-                        if session_store.check_session_alive(&session_id).is_err() {
-                            let _ = tx
-                                .send(Err(Status::permission_denied("session expired or revoked")))
-                                .await;
-                            return;
-                        }
-                    }
-                    recv_res = broadcast_rx.recv() => {
-                        match recv_res {
-                            Ok(event) => {
-                                if event.sequence > 0 && event.sequence <= highest_sent_seq {
-                                    continue;
-                                }
-                                if event.sequence > highest_sent_seq {
-                                    highest_sent_seq = event.sequence;
-                                }
-                                let is_terminal = event.kind == pb::EventKind::StateChange as i32
-                                    && (event.payload.contains("succeeded")
-                                        || event.payload.contains("failed")
-                                        || event.payload.contains("cancelled")
-                                        || event.payload.contains("refused"));
-
-                                if tx
-                                    .send(Ok(WatchOperationResponse {
-                                        events: vec![event],
-                                        more: !is_terminal,
-                                        error: None,
-                                    }))
-                                    .await
-                                    .is_err()
-                                {
-                                    // Watch disconnect survival: client disconnect does not stop operation
-                                    return;
-                                }
-
-                                if is_terminal {
-                                    break;
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                break;
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let _ = tx
-                .send(Ok(WatchOperationResponse {
-                    events: vec![],
-                    more: false,
-                    error: None,
-                }))
-                .await;
-        });
-
-        Ok(TonicResponse::new(ReceiverStream::new(rx)))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn cancel_operation(
         &self,
-        request: TonicRequest<CancelOperationRequest>,
+        _request: TonicRequest<CancelOperationRequest>,
     ) -> Result<TonicResponse<CancelOperationResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.cancel")?;
-
-        let inner = request.into_inner();
-        let op_id: OperationId = inner
-            .operation_id
-            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
-            .into();
-
-        let op_session_id = self
-            .session_store
-            .durable()
-            .get_operation_session_id(&op_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
-
-        self.session_store
-            .durable()
-            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
-
-        let cancel_result = self
-            .session_store
-            .durable()
-            .cancel_operation(&op_id)
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        Ok(TonicResponse::new(CancelOperationResponse {
-            result: Some(cancel_result.into()),
-            error: None,
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn renew_operation_lease(
         &self,
-        request: TonicRequest<RenewOperationLeaseRequest>,
+        _request: TonicRequest<RenewOperationLeaseRequest>,
     ) -> Result<TonicResponse<RenewOperationLeaseResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.renew")?;
-
-        let inner = request.into_inner();
-        let op_id: OperationId = inner
-            .operation_id
-            .ok_or_else(|| Status::invalid_argument("missing operation id"))?
-            .into();
-
-        let op_session_id = self
-            .session_store
-            .durable()
-            .get_operation_session_id(&op_id)
-            .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(format!("operation not found: {}", op_id)))?;
-
-        self.session_store
-            .durable()
-            .check_read_scope(&auth_ctx.session_id, &op_session_id)?;
-
-        let new_expiry = self
-            .session_store
-            .durable()
-            .renew_operation_lease(&op_id, 3600)
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        Ok(TonicResponse::new(RenewOperationLeaseResponse {
-            renewal: Some(
-                LeaseRenewal {
-                    operation_id: op_id,
-                    new_expiry,
-                }
-                .into(),
-            ),
-            error: None,
-        }))
+        Err(Status::unimplemented("unsupported"))
     }
 
     async fn begin_execution(
@@ -1466,6 +1022,28 @@ impl Flowd for FlowdService {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn gate_rpc_without_backend_fails() {
+        let store = SessionStore::new("test");
+        let svc = FlowdService::new_with_session_store("test", store.clone());
+        let token = "test-token";
+        store.register_simple_session(token, "s-1", vec!["gate.perform".to_string()], 9999999999);
+        let mut req = tonic::Request::new(pb::PerformGateRequest {
+            action: Some(pb::GateAction {
+                r#type: pb::GateActionType::MergeFeature as i32,
+                feature_id: "f1".to_string(),
+                ..Default::default()
+            }),
+            idempotency_key: "idempotency_key".to_string(),
+        });
+        req.metadata_mut().insert(
+            "authorization",
+            tonic::metadata::MetadataValue::try_from(format!("Bearer {}", token)).unwrap(),
+        );
+        let resp = svc.perform_gate(req).await;
+        assert!(resp.is_err());
+        assert_eq!(resp.unwrap_err().code(), tonic::Code::Unimplemented);
+    }
     use super::*;
 
     #[test]
@@ -1530,6 +1108,7 @@ mod tests {
     fn gate_action_conversion_roundtrip() {
         let action = GateAction::MergeFeature {
             feature_id: "feat-auth-1".to_string(),
+            args: serde_json::json!({}),
         };
         let pb_action: pb::GateAction = action.clone().into();
         assert_eq!(pb_action.r#type, pb::GateActionType::MergeFeature as i32);

@@ -226,10 +226,11 @@ pub fn send_gate(
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
     if config.is_flowd_v1() {
-        let repo = config
-            .project_root
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("."));
+        let repo = if let Some(r) = args.get("repo").and_then(|v| v.as_str()) {
+            PathBuf::from(r)
+        } else {
+            config.project_root.clone().unwrap_or_else(|| PathBuf::from("."))
+        };
         let project = gate_project_name(config);
         let caller_command = format!("forgectl {}", command);
         forge_core::bound::gate(
@@ -250,7 +251,7 @@ pub fn send_gate(
     }
 }
 
-fn send_gate_v2(
+pub fn send_gate_v2(
     config: &forge_core::config::Config,
     command: &str,
     feature_id: &str,
@@ -311,6 +312,7 @@ fn send_gate_v2(
             }
             "merge-feature" => GateAction::MergeFeature {
                 feature_id: feature_id.to_string(),
+                args: args.clone(),
             },
             "set-default-branch" => {
                 let branch = args

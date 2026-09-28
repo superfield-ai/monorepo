@@ -347,9 +347,10 @@ impl From<GateAction> for pb::GateAction {
                 verdict,
                 ..Default::default()
             },
-            GateAction::MergeFeature { feature_id } => pb::GateAction {
+            GateAction::MergeFeature { feature_id, args } => pb::GateAction {
                 r#type: pb::GateActionType::MergeFeature as i32,
                 feature_id,
+                data_json: args.to_string(),
                 ..Default::default()
             },
             GateAction::SetDefaultBranch { branch } => pb::GateAction {
@@ -381,6 +382,7 @@ impl From<pb::GateAction> for GateAction {
             },
             pb::GateActionType::MergeFeature => GateAction::MergeFeature {
                 feature_id: a.feature_id,
+                args: serde_json::from_str(&a.data_json).unwrap_or_else(|_| serde_json::json!({})),
             },
             pb::GateActionType::SetDefaultBranch => {
                 GateAction::SetDefaultBranch { branch: a.branch }
