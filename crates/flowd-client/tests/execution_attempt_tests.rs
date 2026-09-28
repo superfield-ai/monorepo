@@ -238,6 +238,7 @@ async fn begin_for(
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn begin_submit_get_cancel_roundtrip_over_the_wire() {
     let root = scratch_root("roundtrip");
     let (repo, oid) = init_repo(&root);
@@ -399,6 +400,7 @@ async fn begin_submit_get_cancel_roundtrip_over_the_wire() {
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn second_begin_for_the_same_project_is_resource_exhausted() {
     let root = scratch_root("busy");
     let (repo, oid) = init_repo(&root);

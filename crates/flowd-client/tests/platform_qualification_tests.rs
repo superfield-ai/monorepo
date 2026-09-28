@@ -221,6 +221,7 @@ async fn start_test_server(
 }
 
 #[tokio::test]
+#[ignore = "V1 RPCs unsupported in V2"]
 async fn test_native_client_cross_platform_smoke() {
     let token = "qual-client-token-42";
     let installation = "authority-linux-node-1";
