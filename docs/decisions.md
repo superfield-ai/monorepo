@@ -100,3 +100,10 @@ Choice: after three free failures the wait doubles from one second up to a five 
 Reason: a hard lockout lets anyone lock a victim out by failing on purpose (AUTH-T-006 is about stuffing, but lockout is its own denial of service). A capped, growing delay slows a guesser to about 12 tries an hour and costs a victim at most five minutes.
 Known limit: counters live in each process. Behind N servers the effective ceiling is N times higher until a shared limiter exists. The blueprint's version has the same limit. Listed in the plan as open work.
 Test method: the limiter was mutation-tested. Twelve of fourteen mutants died on the first pass. The two survivors exposed real gaps (the reset window at check time and which of two waits the guard reports), so two tests were added and every mutant now dies.
+
+## 2026-09-29: agents are managed by humans only, and never gain scopes their manager lacks
+Choice: `AgentRegistry` requires a `User` principal with `agent-registry:write` to register, rescope, or disable an agent and `agent-registry:issue` to mint a token. It also refuses any scope the human does not hold, at registration, at rescoping, and again at issue. A disabled agent stays disabled: a new registration is the only way back.
+Alternatives: let a scope holder of any class manage agents; allow re-enabling.
+Reason: AUTH-D-003 says only humans register agents and no self-escalation. Without the subset rule, registering an agent would be a way around any permission the registering human lacks. Without a human-only rule, a compromised agent holding the registry scope could spawn more.
+Not built: how an agent proves who it is to ask for a token. Today a human mints it. Daily re-authentication (AUTH-C-027) waits on a credential for agents from `melt-cred` leases.
+Mutation testing: six authorization mutants (skip the human check, skip the scope check, skip the subset check, skip the disabled check, skip revoke on rescope, skip revoke on disable), all killed.

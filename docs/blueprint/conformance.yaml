@@ -51,7 +51,7 @@ rules:
 - {hash: 475e5e614e4c, id: ARCH-X-004, kind: antipattern, status: pending, note: ""}
 - {hash: f45cd0927a41, id: AUTH-A-001, kind: architecture, status: pending, note: ""}
 - {hash: 1e1cdc5ea63a, id: AUTH-A-002, kind: architecture, status: pending, note: ""}
-- {hash: ec6383e4a5ef, id: AUTH-A-003, kind: architecture, status: pending, note: ""}
+- {hash: ec6383e4a5ef, id: AUTH-A-003, kind: architecture, status: framework, note: "changing scopes or disabling an agent revokes every outstanding token at once; a reissue carries the new scopes; tested"}
 - {hash: eb8f9a2630ca, id: AUTH-C-001, kind: checklist, status: pending, note: ""}
 - {hash: 022df6c2433d, id: AUTH-C-002, kind: checklist, status: pending, note: ""}
 - {hash: 6d5f068940bd, id: AUTH-C-003, kind: checklist, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
@@ -62,7 +62,7 @@ rules:
 - {hash: 01df602a7a97, id: AUTH-C-008, kind: checklist, status: framework, note: "agent token lifetime is capped at 24 hours at issue and re-checked at verify; scopes are claims; tested"}
 - {hash: 4a27dd2618ac, id: AUTH-C-009, kind: checklist, status: pending, note: ""}
 - {hash: da787ad20e22, id: AUTH-C-010, kind: checklist, status: framework, note: "agent token lifetime is capped at 24 hours at issue and re-checked at verify; scopes are claims; tested"}
-- {hash: 14a49f9d38c7, id: AUTH-C-011, kind: checklist, status: pending, note: ""}
+- {hash: 14a49f9d38c7, id: AUTH-C-011, kind: checklist, status: framework, note: "agent registry mutations write an audit entry first and are refused if it cannot be written; tested with the audit store down"}
 - {hash: 5735c9a86613, id: AUTH-C-012, kind: checklist, status: pending, note: ""}
 - {hash: a8a0ddb7ccf1, id: AUTH-C-013, kind: checklist, status: pending, note: ""}
 - {hash: be4504ccae63, id: AUTH-C-014, kind: checklist, status: pending, note: ""}
@@ -73,7 +73,7 @@ rules:
 - {hash: 81b4e68a86cf, id: AUTH-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 31e5409b6092, id: AUTH-C-020, kind: checklist, status: pending, note: ""}
 - {hash: 63fce4c14f99, id: AUTH-C-021, kind: checklist, status: pending, note: ""}
-- {hash: b1c33c5ad6b9, id: AUTH-C-022, kind: checklist, status: pending, note: ""}
+- {hash: b1c33c5ad6b9, id: AUTH-C-022, kind: checklist, status: framework, note: "changing scopes or disabling an agent revokes every outstanding token at once; a reissue carries the new scopes; tested"}
 - {hash: cf924b57504f, id: AUTH-C-023, kind: checklist, status: pending, note: ""}
 - {hash: e2110b5f1e53, id: AUTH-C-024, kind: checklist, status: framework, note: "melt-auth::ratelimit progressive delay: three free failures, then 1s doubling to a 300s cap, cleared by success and forgiven after idle time; mutation-tested"}
 - {hash: 80d3c4308a7a, id: AUTH-C-025, kind: checklist, status: pending, note: ""}
@@ -86,7 +86,7 @@ rules:
 - {hash: 6ce9ea582409, id: AUTH-C-032, kind: checklist, status: pending, note: ""}
 - {hash: 91782768755f, id: AUTH-D-001, kind: design_pattern, status: pending, note: ""}
 - {hash: 7a27eb77385c, id: AUTH-D-002, kind: design_pattern, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
-- {hash: 47fb0e2f6869, id: AUTH-D-003, kind: design_pattern, status: pending, note: ""}
+- {hash: 47fb0e2f6869, id: AUTH-D-003, kind: design_pattern, status: framework, note: "melt-auth::agents: only a human with agent-registry scopes can register, change, disable, or mint tokens for an agent; agents and workers cannot; mutation-tested"}
 - {hash: f44eec767f47, id: AUTH-D-004, kind: design_pattern, status: pending, note: ""}
 - {hash: bb7657f78351, id: AUTH-D-005, kind: design_pattern, status: pending, note: ""}
 - {hash: 9011fdadc942, id: AUTH-D-006, kind: design_pattern, status: pending, note: ""}
@@ -105,20 +105,20 @@ rules:
 - {hash: 8122afb85345, id: AUTH-T-001, kind: threat, status: pending, note: ""}
 - {hash: f6770a061f91, id: AUTH-T-002, kind: threat, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 6209f9dcbb96, id: AUTH-T-003, kind: threat, status: pending, note: ""}
-- {hash: ba558b0ef32a, id: AUTH-T-004, kind: threat, status: pending, note: ""}
+- {hash: ba558b0ef32a, id: AUTH-T-004, kind: threat, status: framework, note: "melt-auth::agents: only a human with agent-registry scopes can register, change, disable, or mint tokens for an agent; agents and workers cannot; mutation-tested"}
 - {hash: 6db7c60cbba6, id: AUTH-T-005, kind: threat, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
 - {hash: 51b316e8cf7f, id: AUTH-T-006, kind: threat, status: framework, note: "melt-auth::ratelimit token buckets keyed by client address and by account, plus LoginGuard combining both; one address cannot stuff many accounts and one account cannot be guessed from many addresses; mutation-tested"}
 - {hash: b23a5949b8dc, id: AUTH-T-007, kind: threat, status: pending, note: ""}
 - {hash: 2bc0827e581f, id: AUTH-T-008, kind: threat, status: pending, note: ""}
 - {hash: 5a23762c9b47, id: AUTH-T-009, kind: threat, status: pending, note: ""}
-- {hash: 2e60e9e971a2, id: AUTH-T-010, kind: threat, status: pending, note: ""}
+- {hash: 2e60e9e971a2, id: AUTH-T-010, kind: threat, status: framework, note: "every agent has its own id and its own tokens; revoking one leaves others untouched; tested"}
 - {hash: ad98bf6ca677, id: AUTH-X-001, kind: antipattern, status: pending, note: ""}
 - {hash: 1b840588d7ed, id: AUTH-X-002, kind: antipattern, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: af21f9cd0cc1, id: AUTH-X-003, kind: antipattern, status: pending, note: ""}
 - {hash: 178dc0b4cde5, id: AUTH-X-004, kind: antipattern, status: pending, note: ""}
 - {hash: 917f546b2ccc, id: AUTH-X-005, kind: antipattern, status: pending, note: ""}
 - {hash: 8c6a9f9b4552, id: AUTH-X-006, kind: antipattern, status: pending, note: ""}
-- {hash: 4338bafe526c, id: AUTH-X-007, kind: antipattern, status: pending, note: ""}
+- {hash: 4338bafe526c, id: AUTH-X-007, kind: antipattern, status: framework, note: "every agent has its own id and its own tokens; revoking one leaves others untouched; tested"}
 - {hash: 0738a9c607a9, id: AUTH-X-008, kind: antipattern, status: pending, note: ""}
 - {hash: 4e13f71c51cd, id: AUTH-X-009, kind: antipattern, status: framework, note: "revocation rows live in Postgres and are checked on every request; tested across two authenticators"}
 - {hash: e58dde384025, id: DATA-A-001, kind: architecture, status: pending, note: ""}
@@ -568,9 +568,9 @@ rules:
 - {hash: 5c8e57a66c2b, id: IMPL-AUTH-RS-010, kind: implementation, status: framework, note: "revoking an agent, worker, or delegated token takes effect at once on every process; only user tokens are cached, for at most 60 seconds; tested"}
 - {hash: 7184337f4ef3, id: IMPL-AUTH-RS-011, kind: implementation, status: framework, note: "revoking an agent, worker, or delegated token takes effect at once on every process; only user tokens are cached, for at most 60 seconds; tested"}
 - {hash: eec220241001, id: IMPL-AUTH-RS-012, kind: implementation, status: framework, note: "revocation rows live in Postgres and are checked on every request; tested across two authenticators"}
-- {hash: ce786a1d663a, id: IMPL-AUTH-RS-013, kind: implementation, status: pending, note: ""}
-- {hash: 0f35c3dd7814, id: IMPL-AUTH-RS-014, kind: implementation, status: pending, note: ""}
-- {hash: 4159e982e108, id: IMPL-AUTH-RS-015, kind: implementation, status: pending, note: ""}
+- {hash: ce786a1d663a, id: IMPL-AUTH-RS-013, kind: implementation, status: framework, note: "agent scopes are stored on the agent and become the scope claims of every token minted for it"}
+- {hash: 0f35c3dd7814, id: IMPL-AUTH-RS-014, kind: implementation, status: framework, note: "AgentRegistry::issue_token refuses agent tokens longer than 24 hours; tested at 24h and 24h+1s"}
+- {hash: 4159e982e108, id: IMPL-AUTH-RS-015, kind: implementation, status: framework, note: "melt-auth::agents: only a human with agent-registry scopes can register, change, disable, or mint tokens for an agent; agents and workers cannot; mutation-tested"}
 - {hash: e5054dce48f5, id: IMPL-AUTH-RS-016, kind: implementation, status: pending, note: ""}
 - {hash: f6f5f547bb91, id: IMPL-AUTH-RS-017, kind: implementation, status: framework, note: "melt-auth::ratelimit token buckets keyed by client address and by account, plus LoginGuard combining both; one address cannot stuff many accounts and one account cannot be guessed from many addresses; mutation-tested"}
 - {hash: 2b2cdeead4c1, id: IMPL-AUTH-RS-018, kind: implementation, status: framework, note: "melt-auth::ratelimit progressive delay: three free failures, then 1s doubling to a 300s cap, cleared by success and forgiven after idle time; mutation-tested"}

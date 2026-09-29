@@ -20,7 +20,7 @@ pub const ALG: &str = "ES256";
 pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// How far in the future an `iat` may be, to allow for clock drift between hosts.
 pub const CLOCK_SKEW_SECS: u64 = 30;
-const MAX_SCOPES: usize = 64;
+pub(crate) const MAX_SCOPES: usize = 64;
 const MAX_SCOPE_LEN: usize = 128;
 
 /// The four credential classes. They never merge (AUTH-P-004). Twin access is a scope, not a class.
@@ -105,7 +105,7 @@ fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn valid_scope(s: &str) -> bool {
+pub(crate) fn valid_scope(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_SCOPE_LEN
         && s.bytes()
