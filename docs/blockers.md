@@ -19,3 +19,7 @@ What the loop does meanwhile: M2 (`melt-cred` on the exception crates), M4 (`mel
 
 ## Runbook operator identity
 The CLI takes the operator name and scopes from environment variables. Verifying them against a melt-auth token needs the HTTP layer, which waits on the melt-http decision above.
+
+## State of the loop on 2026-09-29
+
+The autonomous loop has built every slice that needs no owner decision and most of the buildable ones. What is left is listed with its cause in `docs/blueprint/triage.md`. The three decisions that unblock the most work are the HTTP layer, the async runtime, and which Node and TypeScript rules are `n/a`. Until they are made, further loop iterations would be picking the smallest leftovers (TLS, IDLE, CronJobs, lints) and not the milestones.
