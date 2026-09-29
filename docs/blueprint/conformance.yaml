@@ -129,7 +129,7 @@ rules:
 - {hash: 90cf3db02e62, id: DATA-C-003, kind: checklist, status: framework, note: "melt-data::schema creates entities, relations, entity_types; tested as app_rw on real Postgres"}
 - {hash: 6452802894f9, id: DATA-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 03eb3c217c19, id: DATA-C-005, kind: checklist, status: pending, note: ""}
-- {hash: d3654bc07931, id: DATA-C-006, kind: checklist, status: pending, note: ""}
+- {hash: d3654bc07931, id: DATA-C-006, kind: checklist, status: framework, note: "melt-data::registry encrypts sensitive properties before insert; a raw table dump holds no plaintext; tested on real Postgres"}
 - {hash: e1be2f2f1847, id: DATA-C-007, kind: checklist, status: framework, note: "melt-cred::keyfile loads master keys only from a regular file with mode 0600 or 0400; env vars are not a source; tested"}
 - {hash: a49a8c360813, id: DATA-C-008, kind: checklist, status: pending, note: ""}
 - {hash: 601e0d14ee88, id: DATA-C-009, kind: checklist, status: pending, note: ""}
@@ -139,7 +139,7 @@ rules:
 - {hash: f87c3c6aa92e, id: DATA-C-013, kind: checklist, status: pending, note: ""}
 - {hash: 90a125682538, id: DATA-C-014, kind: checklist, status: pending, note: ""}
 - {hash: b79051bf62a8, id: DATA-C-015, kind: checklist, status: pending, note: ""}
-- {hash: 6539ad97bbcb, id: DATA-C-016, kind: checklist, status: pending, note: ""}
+- {hash: 6539ad97bbcb, id: DATA-C-016, kind: checklist, status: framework, note: "reencrypt_stale rewrites old-version rows under load-safe optimistic updates; old and new versions readable throughout; tested"}
 - {hash: 95ffe3fd6a11, id: DATA-C-017, kind: checklist, status: pending, note: ""}
 - {hash: 37bcb53d30b5, id: DATA-C-018, kind: checklist, status: pending, note: ""}
 - {hash: 5530e7aa04c0, id: DATA-C-019, kind: checklist, status: pending, note: ""}
@@ -160,11 +160,11 @@ rules:
 - {hash: 8069bf079897, id: DATA-C-034, kind: checklist, status: pending, note: ""}
 - {hash: c098605d9d53, id: DATA-C-035, kind: checklist, status: pending, note: ""}
 - {hash: 0c5daf43769f, id: DATA-C-036, kind: checklist, status: pending, note: ""}
-- {hash: 8b531a730c7d, id: DATA-D-001, kind: design_pattern, status: pending, note: ""}
+- {hash: 8b531a730c7d, id: DATA-D-001, kind: design_pattern, status: framework, note: "melt-data::registry encrypts sensitive properties before insert; a raw table dump holds no plaintext; tested on real Postgres"}
 - {hash: ad20dbdec789, id: DATA-D-002, kind: design_pattern, status: pending, note: ""}
 - {hash: 522c78fa3ceb, id: DATA-D-003, kind: design_pattern, status: framework, note: "melt-data::registry validates every entity write against its type schema before insert; real-Postgres tests"}
 - {hash: 0d599f9046de, id: DATA-D-004, kind: design_pattern, status: pending, note: ""}
-- {hash: 60ed722d31f6, id: DATA-D-005, kind: design_pattern, status: pending, note: ""}
+- {hash: 60ed722d31f6, id: DATA-D-005, kind: design_pattern, status: framework, note: "sensitive properties and their key id are declared in the registry row; the database refuses a sensitive list with no key"}
 - {hash: f8dc70f7a4ff, id: DATA-D-006, kind: design_pattern, status: pending, note: ""}
 - {hash: 41bebcc94544, id: DATA-D-007, kind: design_pattern, status: pending, note: ""}
 - {hash: eb6fb098108a, id: DATA-D-008, kind: design_pattern, status: pending, note: ""}
@@ -187,14 +187,14 @@ rules:
 - {hash: d4f39216240f, id: DATA-P-009, kind: principle, status: pending, note: ""}
 - {hash: f37fd58f94b8, id: DATA-P-010, kind: principle, status: pending, note: ""}
 - {hash: 266d60e3f2a6, id: DATA-P-011, kind: principle, status: pending, note: ""}
-- {hash: 2dc96e2c134e, id: DATA-T-001, kind: threat, status: pending, note: ""}
-- {hash: 69dc1d627be5, id: DATA-T-002, kind: threat, status: pending, note: ""}
+- {hash: 2dc96e2c134e, id: DATA-T-001, kind: threat, status: framework, note: "melt-data::registry encrypts sensitive properties before insert; a raw table dump holds no plaintext; tested on real Postgres"}
+- {hash: 69dc1d627be5, id: DATA-T-002, kind: threat, status: framework, note: "melt-data::registry encrypts sensitive properties before insert; a raw table dump holds no plaintext; tested on real Postgres"}
 - {hash: 8bf9d7f0acd0, id: DATA-T-003, kind: threat, status: framework, note: "melt-cred::keyfile loads master keys only from a regular file with mode 0600 or 0400; env vars are not a source; tested"}
 - {hash: e35f0e3a69ab, id: DATA-T-004, kind: threat, status: pending, note: ""}
 - {hash: e929ac34c20d, id: DATA-T-005, kind: threat, status: pending, note: ""}
 - {hash: 7bf0c58e9812, id: DATA-T-006, kind: threat, status: pending, note: ""}
 - {hash: 79671d91bc6e, id: DATA-T-007, kind: threat, status: framework, note: "per-type data keys derived with HKDF from the master key; cross-type decrypt tested to fail"}
-- {hash: 943721d22c4f, id: DATA-T-008, kind: threat, status: pending, note: ""}
+- {hash: 943721d22c4f, id: DATA-T-008, kind: threat, status: framework, note: "no key material outside melt-cred; the app calls encrypt and decrypt with a key id and never sees a key"}
 - {hash: 1d7c346efcf4, id: DATA-T-009, kind: threat, status: pending, note: ""}
 - {hash: 80a03d11a7eb, id: DATA-T-010, kind: threat, status: pending, note: ""}
 - {hash: 5841f3d1f349, id: DATA-T-011, kind: threat, status: pending, note: ""}
@@ -644,9 +644,9 @@ rules:
 - {hash: a94a87852ed4, id: IMPL-DATA-RS-009, kind: implementation, status: framework, note: "melt-data::registry validates every entity write against its type schema before insert; real-Postgres tests"}
 - {hash: 2258f7313992, id: IMPL-DATA-RS-010, kind: implementation, status: framework, note: "melt-cred::kms envelope base64url(version 4B, nonce 12B, ciphertext+tag) with AES-256-GCM; known-answer test verified against Python cryptography"}
 - {hash: 9528f0741fe4, id: IMPL-DATA-RS-011, kind: implementation, status: framework, note: "per-type data keys derived with HKDF from the master key; cross-type decrypt tested to fail"}
-- {hash: c3e75ce07e45, id: IMPL-DATA-RS-012, kind: implementation, status: pending, note: ""}
+- {hash: c3e75ce07e45, id: IMPL-DATA-RS-012, kind: implementation, status: framework, note: "melt-data::registry encrypts sensitive properties before insert; a raw table dump holds no plaintext; tested on real Postgres"}
 - {hash: 988967d1f090, id: IMPL-DATA-RS-013, kind: implementation, status: framework, note: "melt-cred::kms envelope base64url(version 4B, nonce 12B, ciphertext+tag) with AES-256-GCM; known-answer test verified against Python cryptography"}
-- {hash: c93d947af148, id: IMPL-DATA-RS-014, kind: implementation, status: pending, note: ""}
+- {hash: c93d947af148, id: IMPL-DATA-RS-014, kind: implementation, status: framework, note: "reencrypt_stale rewrites old-version rows under load-safe optimistic updates; old and new versions readable throughout; tested"}
 - {hash: 3ad2be4db439, id: IMPL-DATA-RS-015, kind: implementation, status: pending, note: ""}
 - {hash: c7af07749421, id: IMPL-DATA-RS-016, kind: implementation, status: pending, note: ""}
 - {hash: 8347e7f2ef8c, id: IMPL-DATA-RS-017, kind: implementation, status: pending, note: ""}

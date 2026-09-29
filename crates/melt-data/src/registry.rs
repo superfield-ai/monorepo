@@ -1,13 +1,19 @@
 //! The entity type registry and validated entity writes (DATA-D-002, DATA-D-003, IMPL-DATA-RS-008/009).
 //!
 //! A new type is a row in `entity_types`. Every entity write is validated against its type's JSON Schema
-//! before it reaches the database. A type that declares sensitive properties cannot be written yet,
-//! because field encryption arrives in M2 and plaintext PII must never be stored (DATA-T-002).
+//! before it reaches the database.
+//!
+//! Sensitive properties (DATA-D-001, DATA-D-005) are encrypted in this process before insert. The type's
+//! `kms_key_id` names the key, the entity id and property name are authenticated context, and the stored
+//! value is `{"$enc": "<envelope>"}`. Without a KMS, a type with sensitive properties cannot be written or
+//! read, so plaintext PII is never stored (DATA-T-002). Encrypted properties are not searchable.
 
 use crate::jsonschema::{Schema, SchemaError, Violation};
+use melt_cred::kms::{Kms, KmsError};
 use melt_pg::{PgError, Pool};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -22,6 +28,7 @@ pub enum DataError {
     /// The stored row could not be read back as expected. Points at a corrupt registry.
     Corrupt(&'static str),
     BadInput(&'static str),
+    Kms(KmsError),
 }
 
 impl fmt::Display for DataError {
@@ -43,11 +50,18 @@ impl fmt::Display for DataError {
             ),
             DataError::Corrupt(m) => write!(f, "corrupt registry: {m}"),
             DataError::BadInput(m) => write!(f, "{m}"),
+            DataError::Kms(e) => write!(f, "kms: {e}"),
         }
     }
 }
 
 impl std::error::Error for DataError {}
+
+impl From<KmsError> for DataError {
+    fn from(e: KmsError) -> Self {
+        DataError::Kms(e)
+    }
+}
 
 impl From<PgError> for DataError {
     fn from(e: PgError) -> Self {
@@ -63,9 +77,22 @@ pub struct Entity {
     pub version: i64,
 }
 
+struct TypeInfo {
+    schema: Schema,
+    sensitive: Vec<String>,
+    kms_key_id: Option<String>,
+}
+
 pub struct Registry {
     pool: Pool,
     wait: Duration,
+    kms: Option<Arc<Kms>>,
+}
+
+const ENC_KEY: &str = "$enc";
+
+fn context(id: &str, prop: &str) -> String {
+    format!("{id}/{prop}")
 }
 
 impl Registry {
@@ -74,7 +101,14 @@ impl Registry {
         Registry {
             pool,
             wait: Duration::from_secs(5),
+            kms: None,
         }
+    }
+
+    /// Enable field encryption. Without it, types with sensitive properties are refused.
+    pub fn with_kms(mut self, kms: Arc<Kms>) -> Registry {
+        self.kms = Some(kms);
+        self
     }
 
     /// Create or replace a type. The schema is compiled first, so a schema melt cannot enforce is never stored.
@@ -108,46 +142,123 @@ impl Registry {
         Ok(())
     }
 
-    fn load_type(&self, name: &str) -> Result<(Schema, bool), DataError> {
+    fn load_type(&self, name: &str) -> Result<TypeInfo, DataError> {
         let mut c = self.pool.get(self.wait)?;
-        let r = c.query(
-            "select schema::text, cardinality(sensitive)::text from entity_types where type = $1",
-            &[Some(name)],
-        )?;
+        let r = c.query("select schema::text, to_jsonb(sensitive)::text, kms_key_id from entity_types where type = $1", &[Some(name)])?;
         let row = r
             .rows
             .first()
             .ok_or_else(|| DataError::UnknownType(name.to_string()))?;
-        let schema_json =
+        let schema_json: Value =
             serde_json::from_str(row[0].as_deref().ok_or(DataError::Corrupt("null schema"))?)
                 .map_err(|_| DataError::Corrupt("schema is not JSON"))?;
-        let schema = Schema::compile(&schema_json).map_err(DataError::BadSchema)?;
-        let has_sensitive = row[1].as_deref() != Some("0");
-        Ok((schema, has_sensitive))
+        let sensitive: Vec<String> = serde_json::from_str(
+            row[1]
+                .as_deref()
+                .ok_or(DataError::Corrupt("null sensitive list"))?,
+        )
+        .map_err(|_| DataError::Corrupt("bad sensitive list"))?;
+        Ok(TypeInfo {
+            schema: Schema::compile(&schema_json).map_err(DataError::BadSchema)?,
+            sensitive,
+            kms_key_id: row[2].clone(),
+        })
     }
 
-    /// Validate `properties` against the type's schema and insert. Returns the new id.
+    /// The KMS and key id, or an error if this type needs encryption and cannot have it.
+    fn crypto<'a>(
+        &'a self,
+        ty: &'a TypeInfo,
+        type_name: &str,
+    ) -> Result<Option<(&'a Kms, &'a str)>, DataError> {
+        if ty.sensitive.is_empty() {
+            return Ok(None);
+        }
+        match (&self.kms, &ty.kms_key_id) {
+            (Some(kms), Some(key)) => Ok(Some((kms.as_ref(), key.as_str()))),
+            _ => Err(DataError::EncryptionRequired(type_name.to_string())),
+        }
+    }
+
+    fn seal(
+        kms: &Kms,
+        key_id: &str,
+        ty: &TypeInfo,
+        id: &str,
+        props: &Value,
+    ) -> Result<Value, DataError> {
+        let mut out = props.clone();
+        if let Some(map) = out.as_object_mut() {
+            for prop in &ty.sensitive {
+                if let Some(v) = map.get(prop) {
+                    let plain = serde_json::to_vec(v)
+                        .map_err(|_| DataError::BadInput("unserializable property"))?;
+                    let env = kms.encrypt(key_id, &context(id, prop), &plain)?;
+                    map.insert(prop.clone(), json!({ ENC_KEY: env }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn open_props(
+        kms: &Kms,
+        key_id: &str,
+        ty: &TypeInfo,
+        id: &str,
+        stored: Value,
+    ) -> Result<Value, DataError> {
+        let mut out = stored;
+        if let Some(map) = out.as_object_mut() {
+            for prop in &ty.sensitive {
+                let Some(v) = map.get(prop) else { continue };
+                // A sensitive property stored as anything but an envelope means someone wrote around us.
+                let env = v
+                    .as_object()
+                    .filter(|o| o.len() == 1)
+                    .and_then(|o| o.get(ENC_KEY))
+                    .and_then(Value::as_str)
+                    .ok_or(DataError::Corrupt("sensitive property is not encrypted"))?;
+                let plain = kms.decrypt(key_id, &context(id, prop), env)?;
+                let value = serde_json::from_slice(&plain)
+                    .map_err(|_| DataError::Corrupt("decrypted value is not JSON"))?;
+                map.insert(prop.clone(), value);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Validate `properties` against the type's schema, encrypt sensitive properties, and insert. Returns the new id.
     pub fn create(
         &self,
         entity_type: &str,
         properties: &Value,
         tenant_id: Option<&str>,
     ) -> Result<String, DataError> {
-        let (schema, has_sensitive) = self.load_type(entity_type)?;
-        if has_sensitive {
-            return Err(DataError::EncryptionRequired(entity_type.to_string()));
-        }
-        let violations = schema.validate(properties);
+        let ty = self.load_type(entity_type)?;
+        let crypto = self.crypto(&ty, entity_type)?;
+        let violations = ty.schema.validate(properties);
         if !violations.is_empty() {
             return Err(DataError::Invalid(violations));
         }
-        let text = properties.to_string();
+        let id = uuid::Uuid::new_v4().to_string();
+        let stored = match crypto {
+            Some((kms, key)) => Self::seal(kms, key, &ty, &id, properties)?,
+            None => properties.clone(),
+        };
+        let text = stored.to_string();
         let mut c = self.pool.get(self.wait)?;
-        let r = c.query("insert into entities (type, properties, tenant_id) values ($1, $2::jsonb, $3::uuid) returning id::text", &[Some(entity_type), Some(&text), tenant_id])?;
-        r.rows
+        c.query("insert into entities (id, type, properties, tenant_id) values ($1::uuid, $2, $3::jsonb, $4::uuid)", &[Some(&id), Some(entity_type), Some(&text), tenant_id])?;
+        Ok(id)
+    }
+
+    fn entity_type_of(&self, id: &str) -> Result<String, DataError> {
+        let mut c = self.pool.get(self.wait)?;
+        let t = c.query("select type from entities where id = $1::uuid", &[Some(id)])?;
+        t.rows
             .first()
-            .and_then(|row| row[0].clone())
-            .ok_or(DataError::Corrupt("insert returned no id"))
+            .and_then(|r| r[0].clone())
+            .ok_or_else(|| DataError::UnknownType(id.to_string()))
     }
 
     /// Replace an entity's properties. `expected_version` makes it an optimistic-lock update:
@@ -158,47 +269,92 @@ impl Registry {
         properties: &Value,
         expected_version: i64,
     ) -> Result<bool, DataError> {
-        let mut c = self.pool.get(self.wait)?;
-        let t = c.query("select type from entities where id = $1::uuid", &[Some(id)])?;
-        let entity_type = t
-            .rows
-            .first()
-            .and_then(|r| r[0].clone())
-            .ok_or_else(|| DataError::UnknownType(id.to_string()))?;
-        drop(c);
-        let (schema, has_sensitive) = self.load_type(&entity_type)?;
-        if has_sensitive {
-            return Err(DataError::EncryptionRequired(entity_type));
-        }
-        let violations = schema.validate(properties);
+        let entity_type = self.entity_type_of(id)?;
+        let ty = self.load_type(&entity_type)?;
+        let crypto = self.crypto(&ty, &entity_type)?;
+        let violations = ty.schema.validate(properties);
         if !violations.is_empty() {
             return Err(DataError::Invalid(violations));
         }
-        let text = properties.to_string();
+        let stored = match crypto {
+            Some((kms, key)) => Self::seal(kms, key, &ty, id, properties)?,
+            None => properties.clone(),
+        };
+        let text = stored.to_string();
         let version = expected_version.to_string();
         let mut c = self.pool.get(self.wait)?;
-        let r = c.query(
-            "update entities set properties = $2::jsonb, version = version + 1, updated_at = now() where id = $1::uuid and version = $3::int",
-            &[Some(id), Some(&text), Some(&version)],
-        )?;
+        let r = c.query("update entities set properties = $2::jsonb, version = version + 1, updated_at = now() where id = $1::uuid and version = $3::int", &[Some(id), Some(&text), Some(&version)])?;
         Ok(r.affected() == Some(1))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Entity>, DataError> {
         let mut c = self.pool.get(self.wait)?;
         let r = c.query("select id::text, type, properties::text, version::text from entities where id = $1::uuid", &[Some(id)])?;
+        drop(c);
         let Some(row) = r.rows.first() else {
             return Ok(None);
         };
         let col = |i: usize| row[i].as_deref().ok_or(DataError::Corrupt("null column"));
+        let entity_type = col(1)?.to_string();
+        let stored: Value = serde_json::from_str(col(2)?)
+            .map_err(|_| DataError::Corrupt("properties are not JSON"))?;
+        let ty = self.load_type(&entity_type)?;
+        let properties = match self.crypto(&ty, &entity_type)? {
+            Some((kms, key)) => Self::open_props(kms, key, &ty, col(0)?, stored)?,
+            None => stored,
+        };
         Ok(Some(Entity {
             id: col(0)?.to_string(),
-            entity_type: col(1)?.to_string(),
-            properties: serde_json::from_str(col(2)?)
-                .map_err(|_| DataError::Corrupt("properties are not JSON"))?,
+            entity_type,
+            properties,
             version: col(3)?
                 .parse()
                 .map_err(|_| DataError::Corrupt("bad version"))?,
         }))
+    }
+
+    /// Re-encrypt every entity of `entity_type` whose sensitive properties use an older key version.
+    /// Returns how many entities were rewritten. Old versions stay readable throughout, so this is safe
+    /// to run under load (DATA-C-016, DATA-C-024). An entity that changed while it was being rewritten is
+    /// skipped and picked up on the next run.
+    pub fn reencrypt_stale(&self, entity_type: &str) -> Result<usize, DataError> {
+        let ty = self.load_type(entity_type)?;
+        let Some((kms, key)) = self.crypto(&ty, entity_type)? else {
+            return Ok(0);
+        };
+        let current = kms.current_version();
+        let mut rewritten = 0;
+        let mut after = String::from("00000000-0000-0000-0000-000000000000");
+        loop {
+            let page = {
+                let mut c = self.pool.get(self.wait)?;
+                c.query("select id::text, properties::text, version::text from entities where type = $1 and id > $2::uuid order by id limit 200", &[Some(entity_type), Some(&after)])?
+            };
+            let Some(last) = page.rows.last() else { break };
+            after = last[0].clone().ok_or(DataError::Corrupt("null id"))?;
+            for row in &page.rows {
+                let col = |i: usize| row[i].as_deref().ok_or(DataError::Corrupt("null column"));
+                let (id, version) = (col(0)?, col(2)?);
+                let stored: Value = serde_json::from_str(col(1)?)
+                    .map_err(|_| DataError::Corrupt("properties are not JSON"))?;
+                let stale = ty.sensitive.iter().filter_map(|p| stored.get(p)).any(|v| {
+                    v.get(ENC_KEY)
+                        .and_then(Value::as_str)
+                        .and_then(|e| Kms::version_of(e).ok())
+                        .is_some_and(|ver| ver < current)
+                });
+                if !stale {
+                    continue;
+                }
+                let plain = Self::open_props(kms, key, &ty, id, stored)?;
+                let sealed = Self::seal(kms, key, &ty, id, &plain)?.to_string();
+                let mut c = self.pool.get(self.wait)?;
+                let r = c.query("update entities set properties = $2::jsonb, version = version + 1, updated_at = now() where id = $1::uuid and version = $3::int", &[Some(id), Some(&sealed), Some(version)])?;
+                if r.affected() == Some(1) {
+                    rewritten += 1;
+                }
+            }
+        }
+        Ok(rewritten)
     }
 }

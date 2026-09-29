@@ -323,9 +323,11 @@ name = "melt-data"
 version = "0.1.0"
 dependencies = [
  "melt-core",
+ "melt-cred",
  "melt-pg",
  "melt-runtime",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -665,6 +667,17 @@ checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
 dependencies = [
  "crypto-common",
  "ctutils",
+]
+
+[[package]]
+name = "uuid"
+version = "1.26.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
+dependencies = [
+ "getrandom",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
