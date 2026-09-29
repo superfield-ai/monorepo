@@ -16,3 +16,13 @@ Reason: `audit_w` can only be insert-only if it owns nothing. ENV-D-008 also say
 Choice: `relations.source_id` and `target_id` reference `entities(id) ON DELETE CASCADE`.
 Alternatives: RESTRICT, or no foreign key.
 Reason: the blueprint is silent. A dangling relation is worse than a removed one, and the business journal (a later slice) records consequential deletes.
+
+## 2026-09-29: runbooks use flowd for execution and melt-runbook for orchestration
+Choice: flowd runs each step confined. `melt-runbook` owns the DAG, `check`/`receipt` idempotency, operator gates, attestation, and the ci to stage to prod promotion rule.
+Alternatives: run runbooks through `workctl flow` (robotmoney found it lacks check, receipt, actor, and stable execution logs); fork the shape and skip flowd entirely (loses confined execution and its audit line).
+Reason: matches the owner's request to use flowd, and follows robotmoney's finding about what flowd is. Runbooks are not valid `workctl flow register` input, on purpose.
+
+## 2026-09-29: runbooks are YAML, parsed by a restricted subset parser in melt-runbook
+Choice: YAML for compatibility with robotmoney and flowd tooling, parsed by a small in-house parser that refuses anchors, tags, merge keys, and flow style.
+Alternatives: a `serde_yaml` dependency; a line format like the conformance ledger.
+Reason: keeps the dependency list empty and the accepted grammar small enough to review.

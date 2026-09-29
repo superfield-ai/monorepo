@@ -50,5 +50,5 @@ Follows section 5 of the plan. Current queue, in order:
 2. M3 and M2 in parallel order: `melt-http`, `melt-telemetry`, then `melt-cred`.
 3. M4: `melt-auth`.
 4. M5, M6, M8 in any order.
-5. M7, then M9, then M10.
+5. M7, then M9, then M10, then M12 (runbooks, `docs/design/runbooks.md`).
 6. M11: close the ledger.
