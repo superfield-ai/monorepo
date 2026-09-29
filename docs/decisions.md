@@ -151,3 +151,8 @@ Choice: `serde` and `serde-saphyr`. serde-saphyr is the parser workctl itself us
 Supersedes the 2026-09-29 entry that planned a restricted-subset YAML parser inside melt. That plan predates the buy-versus-build ruling. A YAML parser is a general-purpose library with a mature crate, so it is bought.
 Step ids are now `<env>:<name>`, so the two steps that appear in both stage and prod (baseline and preflight) have distinct ids, and the id itself carries the environment the validator checks against `runs-on`.
 Mutation testing: 19 of 20 rule mutants died on the first pass. The survivor was a redundant condition in the code (two checks that caught the same cases), so the code was simplified and the mutant then died.
+
+## 2026-09-29: the runbook engine checks promotion twice, on purpose
+The parse-time validator proves a runbook is shaped correctly. It cannot prove a migration is authorized for this digest. The engine therefore checks the chain again at run time from sealed records, because a scheduler can skip a step and a file can be edited.
+Records are sealed with the KMS and bound to kind, runbook, digest, and step, so moving or editing one makes it refuse to open. The body is also checked against its filed name. A test now forges a body under the right key and context to prove that check.
+Mutation testing: 3 of 16 mutants survived the first pass. One test could not tell the promotion check from the needs check, so it now asserts the message names the stage step. One condition was dead code (a step is not in its own closure), so it was removed. One check had no test, so a forgery test was added.

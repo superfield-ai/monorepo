@@ -277,7 +277,7 @@ rules:
 - {hash: 584e64645b8f, id: DEPLOY-P-009, kind: principle, status: pending, note: ""}
 - {hash: b2c3d4e5f6a1, id: DEPLOY-P-010, kind: principle, status: framework, note: "migrations are forward-only; the runner has no down path; failure rolls the transaction back"}
 - {hash: c3d4e5f6a1b2, id: DEPLOY-P-011, kind: principle, status: pending, note: ""}
-- {hash: d4e5f6a1b2c3, id: DEPLOY-P-012, kind: principle, status: framework, note: "melt-runbook::validate refuses a runbook whose stage steps do not follow every ci step or whose prod steps do not follow every stage step, including added steps; mutation-tested"}
+- {hash: d4e5f6a1b2c3, id: DEPLOY-P-012, kind: principle, status: framework, note: "melt-runbook validates the promotion chain at parse time and Engine re-checks it at run time from sealed records; both mutation-tested"}
 - {hash: e5f6a1b2c3d4, id: DEPLOY-P-013, kind: principle, status: pending, note: ""}
 - {hash: f6a1b2c3d4e5, id: DEPLOY-P-014, kind: principle, status: pending, note: ""}
 - {hash: 9074d442cfb5, id: DEPLOY-P-015, kind: principle, status: pending, note: ""}

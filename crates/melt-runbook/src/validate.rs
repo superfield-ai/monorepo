@@ -245,7 +245,7 @@ fn check_run_line(ctx: &mut Ctx<'_>, step: &Step, kind: Kind) {
 }
 
 /// Every step id each step needs, transitively. `None` if the graph has a cycle.
-fn closures(flow: &Flow) -> Option<HashMap<String, BTreeSet<String>>> {
+pub(crate) fn closures(flow: &Flow) -> Option<HashMap<String, BTreeSet<String>>> {
     let by_id: HashMap<&str, &Step> = flow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
     fn visit(
         id: &str,
