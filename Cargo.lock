@@ -566,13 +566,21 @@ dependencies = [
 name = "melt-cli"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "hkdf",
+ "melt-auth",
  "melt-core",
  "melt-cred",
+ "melt-data",
+ "melt-pg",
  "melt-runbook",
+ "melt-runtime",
  "melt-test",
  "melt-worker",
  "serde-saphyr",
  "serde_json",
+ "sha2",
+ "zeroize",
 ]
 
 [[package]]

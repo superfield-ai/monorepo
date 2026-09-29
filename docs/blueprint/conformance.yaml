@@ -337,8 +337,8 @@ rules:
 - {hash: 23ca21b165ab, id: ENV-C-024, kind: checklist, status: pending, note: ""}
 - {hash: 82ee45bfff52, id: ENV-C-025, kind: checklist, status: pending, note: ""}
 - {hash: 4e57e33623dd, id: ENV-C-026, kind: checklist, status: pending, note: ""}
-- {hash: 4e8cdad721fd, id: ENV-C-027, kind: checklist, status: pending, note: ""}
-- {hash: 49305029ccae, id: ENV-C-028, kind: checklist, status: pending, note: ""}
+- {hash: 4e8cdad721fd, id: ENV-C-027, kind: checklist, status: framework, note: "the admin credential is used once to create roles and is never written; a test searches every output file and the report for it"}
+- {hash: 49305029ccae, id: ENV-C-028, kind: checklist, status: framework, note: "melt init-host reads the phrase from standard input, derives every secret with HKDF in the same process, starts no child and touches no environment (a source guard test checks), and wipes the phrase and entropy on drop"}
 - {hash: 743a3efd893b, id: ENV-D-001, kind: design_pattern, status: pending, note: ""}
 - {hash: 4117a6c1f4d3, id: ENV-D-002, kind: design_pattern, status: pending, note: ""}
 - {hash: 0442588e8a04, id: ENV-D-003, kind: design_pattern, status: framework, note: "melt-pg tests bind the container on a random port; TestPg starts on a random 127.0.0.1 port"}
