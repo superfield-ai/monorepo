@@ -54,12 +54,8 @@ use std::time::{Duration, Instant};
 /// it — it sits beside this test binary in the target directory, exactly as
 /// `merge_contract.rs`'s own copy of this function documents.
 fn forgectl() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test exe path");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    let path = dir.join("forgectl");
+    let mut path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
         "forgectl not found at {} — build the workspace first",
@@ -456,6 +452,7 @@ impl Fixture {
     fn base_env(&self, cmd: &mut Command) {
         cmd.env("XDG_CONFIG_HOME", &self.xdg)
             .env("FORGECTL_STATE_DIR", &self.state_dir)
+            .env("HOME", &self.root)
             .env("PATH", self.path_with_fake_docker())
             .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_AGENT");

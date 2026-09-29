@@ -44,12 +44,26 @@ use std::process::Command;
 /// directory, same as `forgectl` does for `workctl`'s own tests
 /// (`workctl/tests/merge_contract.rs`).
 fn workctl() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test exe path");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
+    let forgectl = std::path::PathBuf::from(env!("CARGO_BIN_EXE_forgectl"));
+    let mut path = forgectl.clone();
+    path.set_file_name(format!("workctl{}", std::env::consts::EXE_SUFFIX));
+
+    if !path.exists() {
+        let is_release = forgectl.to_string_lossy().contains("/release/")
+            || forgectl.to_string_lossy().contains("\\release\\");
+
+        let mut args = vec!["build", "-p", "workctl", "--bin", "workctl"];
+        if is_release {
+            args.push("--release");
+        }
+
+        let status = Command::new(env!("CARGO"))
+            .args(&args)
+            .status()
+            .expect("failed to run cargo build");
+        assert!(status.success(), "cargo {:?} failed", args);
     }
-    let path = dir.join("workctl");
+
     assert!(
         path.exists(),
         "workctl not found at {} — build the workspace first",

@@ -1,4 +1,17 @@
 use crate::*;
+use std::{env, fs, path::PathBuf};
+
+fn default_worktree_path(feature_id: &str) -> Option<PathBuf> {
+    let home = env::var_os("HOME")?;
+    let repo_root = forge_git::git_repo_root()?;
+    let repo_name = std::path::Path::new(&repo_root).file_name()?;
+    let path = PathBuf::from(home)
+        .join("tmp/superfield-worktrees")
+        .join(repo_name)
+        .join(format!("wt-{}", feature_id));
+    fs::create_dir_all(path.parent()?).ok()?;
+    Some(path)
+}
 
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
@@ -125,7 +138,17 @@ pub(super) fn execute(
                     return CommandOutcome::refused();
                 }
             };
-            let wt_path = format!("../wt-{}", id);
+            let wt_path = match default_worktree_path(&id) {
+                Some(path) => path,
+                None => {
+                    println!(
+                        "{}: cannot determine HOME or repository root for worktree path",
+                        id
+                    );
+                    return CommandOutcome::failed();
+                }
+            };
+            let wt_path_string = wt_path.to_string_lossy().into_owned();
             let existing = forge_git::git_worktree_list();
             if existing.iter().any(|(_, b)| b == &f.branch_name) {
                 // Exit 0: the command is `ensure`, and the state it exists to
@@ -141,17 +164,17 @@ pub(super) fn execute(
             }
             let trunk = db.effective_default_branch();
             if forge_git::git_branch_exists(&f.branch_name) {
-                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
+                if !forge_git::git_worktree_attach(&wt_path_string, &f.branch_name) {
                     println!("{}: failed to create worktree", id);
                     return CommandOutcome::failed();
                 }
             } else {
-                if !forge_git::git_worktree_create(&wt_path, &f.branch_name, trunk) {
+                if !forge_git::git_worktree_create(&wt_path_string, &f.branch_name, trunk) {
                     println!("{}: failed to create worktree + branch", id);
                     return CommandOutcome::failed();
                 }
             }
-            println!("{}: worktree created at {}", id, wt_path);
+            println!("{}: worktree created at {}", id, wt_path_string);
             CommandOutcome::changed()
         }
 

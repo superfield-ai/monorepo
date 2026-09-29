@@ -26,12 +26,8 @@ fn workctl() -> PathBuf {
 /// it — it sits beside this test binary in the target directory, the same
 /// lookup `standalone.rs`/`merge_contract.rs` already use.
 fn forgectl() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test exe path");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    let path = dir.join("forgectl");
+    let mut path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
         "forgectl not found at {} — build the workspace first",
