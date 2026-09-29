@@ -1,0 +1,268 @@
+# melt engineering plan
+
+melt is the reference implementation of an enterprise application built the superfield way. Users build their own apps on melt and follow the [superfield blueprint](../../blueprint). This plan covers every feature melt needs so that a user's app passes the blueprint by default.
+
+Source of truth for the rules: `../blueprint/rules/` at commit `2bca19f` (2026-06-11). 1372 rules in 14 domains, plus Rust implementation notes under `rules/implementations/rs/`.
+
+## 1. Stance toward the blueprint
+
+The blueprint has two layers. The domain blueprints (`rules/blueprints/*.yaml`) state threats, principles, patterns, and checklists. The Rust implementation files (`rules/implementations/rs/*.yaml`) describe one way to satisfy them, and they name Leptos, Tailwind, Axum, Tokio, and sqlx.
+
+melt's stance:
+
+1. melt satisfies every domain blueprint rule, or records a deviation with a reason.
+2. melt is a second Rust implementation. It does not adopt the `rs/*.yaml` files where they name a vendor. It keeps its own rule-to-code mapping in this repo.
+3. Where a domain rule and an `rs` rule conflict, the domain rule wins.
+4. melt does not send changes to the blueprint. Conflicts inside the blueprint are listed in section 8 with the reading melt chose.
+
+The mapping lives in `docs/blueprint/conformance.yaml`. One entry per rule. Each entry says how melt handles it:
+
+| Status | Meaning |
+|---|---|
+| `framework` | a melt crate provides it, with a named test |
+| `scaffold` | `melt new` generates it into the app |
+| `lint` | `melt check` enforces it on app code or CI config |
+| `app` | only the app author can do it. melt provides a template or a checklist item |
+| `deviation` | melt does it differently. The reason is in the entry |
+| `n/a` | rule about a stack melt does not use, or about the blueprint itself |
+
+`melt check` fails if any rule lacks an entry. This is the first lint melt ships.
+
+## 2. Decisions forced by the blueprint
+
+These change what `docs/plan.md` said before this plan existed.
+
+**PostgreSQL is a named exception.** The blueprint puts everything in Postgres: the property graph (DATA-P-004), the task queue (TQ-A-001), telemetry (OBS-P-002), audit, journal, flags, and the ETL journal. Postgres is infrastructure here, like the kernel. melt does not rewrite it. melt does rewrite the client: `melt-pg` speaks the Postgres wire protocol directly. sqlx, tokio-postgres, and every ORM stay out.
+
+**Kubernetes is a deployment target, not a dependency.** The blueprint's ENV and DEPLOY domains assume k3s, Secrets, NetworkPolicy, Jobs, and CronJobs. melt emits those manifests from `melt-cli deploy`. No melt binary links a Kubernetes client. `melt-runtime` runs the same OCI images locally for development, tests, workers, and probes.
+
+**melt-cred is the KMS.** DATA-P-007 makes a KMS a hard dependency and DATA-C-007 forbids keys in env vars. The `rs` files put keys in env vars anyway. melt resolves this by making `melt-cred` the KMS: envelope encryption, key versions, rotation, leases, and audit, served over a local socket. Apps never see a key.
+
+**melt-telemetry is the direct-to-Postgres exporter.** OBS-P-003 forbids collectors and hosted ingest. That matches melt. Spans and logs go into the `episodes` schema over the app's own pool. Probes stay external and write to the same schema over the API.
+
+**melt-queue is the single-table Postgres queue.** Not an on-disk log. Atomic claim with `UPDATE ... RETURNING`, bounded retries, dead rows kept, LISTEN/NOTIFY only in the API, fan-out over SSE, polling as the source of truth.
+
+**The cryptography exception list is now concrete.** `aes-gcm`, `hkdf`, `hmac`, `sha2`, `p256`, `ecdsa`, `argon2`, and `rustls`. Nothing else in that area. `zeroize`, base64url, BIP-39 wordlists, Laplace noise, token buckets, and JWT encoding are small and are written in melt.
+
+## 3. Crates
+
+Every crate is standard library only except where `docs/deps.md` lists an exception. Each crate has a `docs/design/<name>.md` that one agent can rewrite the crate from in a day.
+
+The **Home** column names the sibling repo whose concern the crate covers. melt still writes every crate here. The home repo is the pattern source now and the extraction target later. `melt` means the crate has no sibling and stays in melt. Section 3a lists the sub-parts of mixed crates.
+
+| Crate | Home | Blueprint domains | What it provides |
+|---|---|---|---|
+| `melt-core` | melt | ARCH | service trait, config loaded from env with fail-fast on missing keys, lifecycle, typed errors, redacting `Debug` wrapper for PII types, `ActorType`, `Capability`, `AuditEntry`, `AnalyticsEvent`, `TokenPayload` with all four credential kinds |
+| `melt-pg` | melt | DATA | Postgres wire protocol client, three pools for three roles, parameterized queries only, LISTEN/NOTIFY, COPY for bulk, TLS through `rustls` |
+| `melt-data` | melt | DATA, PRUNE | property graph (`entities`, `relations`, `entity_types`), JSON Schema validation, field encryption envelope with key versions, audit-first reads, append-only business journal with compensation and replay, session pseudonyms, analytics pipeline to the second store, differential privacy budgets, retention engine, three-layer migrator (init job, idempotent DDL, versioned expand-then-contract runner), `feature_flags` with flip job and request-time cache |
+| `melt-cred` | ccsd | DATA, AUTH, WORKER | KMS: envelope encryption, per-type keys, rotation, DEK cache of 5 minutes or less in memory only, leases, revocation, audit log, Shamir M-of-N for privileged keys, import from Vault and Bitwarden export formats |
+| `melt-auth` | melt, ccsd | AUTH, WORKER | WebAuthn passkeys (registration, assertion, time-bound challenges), ES256 JWT with pinned algorithm, HttpOnly cookies, durable `jti` revocation checked on every request, refresh rotation, agent tokens with scopes and 24 hour cap, delegated single-use task-scoped tokens, twin credentials, dual attribution, recovery via passphrase plus second factor, rate limits and progressive delay, `RequireScope` and `Public` route markers |
+| `melt-http` | melt, anomaly | ARCH, DEPLOY, AUTH | HTTP/1.1 server and client, layered middleware (trace id, auth, rate limit, request span), `/health/live`, `/health/ready`, `/health/deep`, browser error intake endpoint, SSE, typed JSON contracts shared with clients, versioned agent routes |
+| `melt-queue` | melt | TASK-QUEUE | `task_queue` table and indexes, status machine with CHECK constraint, atomic claim, idempotency keys, payload denylist, priority then FIFO, stale-claim sweep with audit, NOTIFY per agent type, SSE fan-out with heartbeat, cron and webhook dispatch through the create endpoint |
+| `melt-worker` | melt, ccsd | WORKER | poll loop over SSE with heartbeat fallback, claim and submit through the API only, semaphore-bounded concurrency, `JoinSet` supervision, array-form process spawn, graceful drain on SIGTERM, audit through the API with hashes not plaintext, startup refusal if any DB env var is set, twin mode |
+| `melt-telemetry` | anomaly | OBS, DEPLOY | tracing facade, one process-wide subscriber, OTLP-shaped span and log rows into `episodes.spans` and `episodes.logs`, buffered exporter with interval, size, and shutdown flush, disable guard, analysis cursor with error clusters, latency outliers, and orphan calls, deduplicated `uniques` summary, structured JSON stdout |
+| `melt-probe` | anomaly | OBS, TEST, UX | external executables in their own container: API call, HTTP check, Chromium journey over the DevTools Protocol. Screenshot capture, ARIA snapshot, DOM measurement for UX gates, W3C trace root linked to app spans |
+| `melt-etl` | melt | ETL, IMAP-ETL | source adapter trait, journal (`load`, `commit`, `history`) with strictly increasing cursor per epoch, run ledger, batch manifest, item lineage, overlap window, poison policy with quarantine, reconciliation levels, budgets, IMAP adapter with UID cursors and UIDVALIDITY epochs |
+| `melt-ui` | melt, wham, anomaly | UX, ARCH | server-driven UI model and wire format, HTML renderer, design tokens, baseline grid, progressive disclosure component, agent presence and action log views, admin surface kit, UX governance artifact schemas and the five gates, `ux-conformance-report.json` and `spec-conformance-report.json`, view directory layout with build-time spec binding |
+| `melt-runtime` | fastenv | ENV, TEST, WORKER | OCI image launcher with namespaces, cgroups, overlay filesystem, ephemeral Postgres for tests on a random port with teardown on drop, distroless image assembly, network policy for local runs |
+| `melt-flow` | ctl | none directly | agent graph runner speaking the flowd wire protocol so workctl can drive it. Steps run in `melt-runtime`, get credentials from `melt-cred`, emit spans to `melt-telemetry` |
+| `melt-test` | melt | TEST | conformance suites for every crate, golden fixture recorder writing files under `tests/fixtures/`, HTTP interception at the `melt-http` client layer, replay and recovery harness, twin lifecycle harness, adversarial PII log tests, property test helpers |
+| `melt-cli` | melt, ctl, blueprint | PROCESS, ENV, DEPLOY, PRUNE | `melt new`, `melt doctor`, `melt check`, `melt migrate`, `melt deploy`, `melt prune report`, `melt conformance`. Generates the repo layout, CI workflows, rulesets, hooks, PR template, PRD stub, workflow YAML, and Kubernetes manifests |
+
+### 3a. Sub-parts of mixed crates by home
+
+Mixed crates keep a module boundary at each line below, so extraction later is a move, not a rewrite.
+
+| Home | Sub-parts |
+|---|---|
+| ccsd | `melt-auth::delegated`, `melt-auth::worker_token`, `melt-auth::twin`, `melt-auth::attribution`. `melt-worker::secrets` (delivery that never touches argv or env). |
+| anomaly | `melt-http::browser_errors` (intake endpoint). `melt-ui::measure` (ARIA snapshot, bounding boxes, density counts, spacing, screenshots, render sanity, all run through `melt-probe`). `melt-data::usage_signals` (the report behind `melt prune report`). |
+| fastenv | `melt-data::twin` (digital twin provisioning and teardown), which calls `melt-runtime`. |
+| ctl | `melt-cli::doctor`, `melt-cli::workflow` (workflow YAML, rulesets, the five PR workflows, `next-prompt.md`), `melt-cli::orchestrate`. |
+| blueprint | `melt-cli::check` (section 7 lints), `melt-cli::conformance` (the `conformance.yaml` schema and report), `melt-cli::new` (the scaffold layout in section 6). |
+| wham | `melt-ui::semantic` (the semantic tree both renderers expose), the wham adapter in `examples/wham-demo`. |
+
+### 3b. What that means for the sibling repos
+
+- ccsd, anomaly, and fastenv are each thinner today than what melt needs. melt's versions become the fuller implementations. If a sibling is later made canonical, it is extracted from melt, not merged into.
+- anomaly has no repo. `melt-telemetry` and `melt-probe` are its first implementation.
+- ctl already has flowd and workctl. `melt-flow` speaks their protocol and stays compatible. The process parts of `melt-cli` restate forgectl's job in melt's shape.
+- blueprint stays the spec. `melt-cli check` is the enforcement tool it lacks.
+- wham is imported, not rewritten. It is the only sibling melt links.
+
+Milestones by home: M2 and the credential half of M4 are ccsd work. M3 and M6 are anomaly work. The local half of M9 is fastenv work. M10 is ctl work. M0, M1, M5, M8, and most of M7 and M9 are melt's alone.
+
+Examples:
+
+- `examples/enterprise-app`: the reference app. Passes every checklist item that is `framework` or `scaffold`. Has one user role, one admin surface, one agent capability, one worker type, one ETL source, one probe, one pruned feature.
+- `examples/agent-graph`: linear, fan-out, and human-approval graphs through `melt-flow`.
+- `examples/wham-demo`: the same server-driven page in the HTML renderer and in wham.
+- `examples/imap-etl`: the IMAP adapter against a local IMAP server in a container.
+
+## 4. Milestones
+
+Each milestone ends with its design docs written, its conformance entries filled, and its example passing in CI. Milestones are sized so one agent finishes one in about a week. Each heading names its home in brackets.
+
+### M0: conformance ledger and core [melt, blueprint]
+
+- `docs/blueprint/conformance.yaml` with all 1372 rules entered. Most start as `pending`.
+- `melt check` fails on any `pending` entry once M0 closes. Until then it reports the count.
+- `melt-core` with config, errors, lifecycle, and the shared domain types the `rs` files put in `crates/core`.
+- `melt-cli new` generates the layout: `crates/{server,web,core,db,worker}`, `tests/{integration,e2e,smoke,fixtures}`, `docs/{prd.md,architecture.md,dependencies.md}`, `.superfield/`, `.github/workflows/`, `rust-toolchain.toml`.
+- Exit: `melt new demo && cd demo && melt check` runs and prints the pending count.
+
+### M1: Postgres and data [melt]
+
+- `melt-pg`: wire protocol, startup and auth (SCRAM-SHA-256 through the `sha2` and `hmac` exceptions), simple and extended query, LISTEN/NOTIFY, COPY, TLS.
+- `melt-runtime` ephemeral Postgres so `melt-test` can run real database tests from day one.
+- `melt-data` graph tables, registry, JSON Schema validation, the three-layer migrator, roles `app_rw`, `analytics_w`, `audit_w`, audit-first reads.
+- Exit: DATA-C-001 through DATA-C-005, DATA-C-008, DATA-C-009, DATA-C-013, DATA-C-022 pass in `examples/enterprise-app`.
+
+### M2: credentials and encryption [ccsd]
+
+- `melt-cred` as the KMS with a local socket, envelope format `keyVersion ‖ nonce ‖ ciphertext+tag`, per-type keys, rotation task, Shamir splits.
+- `melt-data` field encryption through `melt-cred`, separate audit key, blind index helper.
+- Exit: DATA-C-006, DATA-C-007, DATA-C-016, DATA-C-024 pass. A secret never appears in argv, env, or a log.
+
+### M3: HTTP, telemetry, and health [melt, anomaly]
+
+- `melt-http` server, client, middleware layers, health endpoints, browser error intake, SSE.
+- `melt-telemetry` subscriber, exporter to `episodes`, disable guard, `uniques` summary, trace id from request header to response header to DB query tag.
+- Exit: OBS-C-002 through OBS-C-005 and DEPLOY-C-005 through DEPLOY-C-010, DEPLOY-C-021 pass. One trace spans browser, API, and DB.
+
+### M4: authentication [melt, ccsd]
+
+- `melt-auth` passkeys, ES256 JWT, cookies, revocation, refresh rotation, agent tokens, delegated tokens, twin credentials, dual attribution, rate limits, recovery.
+- Route markers so a handler without `RequireScope` or `Public` fails to compile.
+- Exit: AUTH-C-001 through AUTH-C-015, AUTH-C-018, AUTH-C-022 through AUTH-C-026, AUTH-C-028, AUTH-C-032 pass.
+
+### M5: queue and workers [melt]
+
+- `melt-queue` table, claim, sweep, NOTIFY, SSE, dispatch endpoint, idempotency, payload denylist.
+- `melt-worker` loop, delegated token use, spawn helper, audit, drain, DB env var refusal, distroless image via `melt-runtime`.
+- Exit: TQ-C-001 through TQ-C-008 and WORKER-C-001 through WORKER-C-005, WORKER-C-007, WORKER-C-008, WORKER-C-013 through WORKER-C-016, WORKER-C-018, WORKER-C-021, WORKER-C-022 pass. Two replicas under load produce zero duplicate executions.
+
+### M6: probes and testing [anomaly, melt]
+
+- `melt-probe` API, HTTP, and Chromium kinds. The Chromium driver follows wham's `cdp-runner` pattern.
+- `melt-test` fixture recorder, HTTP interception, replay and recovery harness, twin harness, adversarial PII suite.
+- `melt-cli new` emits one CI workflow per suite plus a separate quality gate. Local and CI commands are identical.
+- Exit: TEST-C-001 through TEST-C-012, TEST-C-018, TEST-C-019, TEST-C-022, TEST-C-025, TEST-C-027 pass. DATA-C-012 and DATA-C-034 pass.
+
+### M7: server-driven UI [melt, wham, anomaly]
+
+- `melt-ui` model, wire format, HTML renderer, design tokens, grid, disclosure, agent presence and action log, admin kit.
+- UX governance schemas, the five gates, both conformance reports, view directory layout, build-time spec binding.
+- UX checks that need a browser run through `melt-probe`: ARIA snapshot, bounding boxes per breakpoint, density counts, spacing on grid, screenshot baselines, render sanity.
+- `examples/wham-demo` adapter to wham's form model. wham gets the same semantic tree the HTML renderer exposes, so the same gates run on both.
+- Exit: UX-C-002, UX-C-004 through UX-C-007, UX-C-012, UX-C-013, UX-C-015, UX-C-017, UX-C-019 through UX-C-021, UX-C-023 through UX-C-031, UX-C-037 through UX-C-051 pass on the reference app.
+
+### M8: ETL [melt]
+
+- `melt-etl` journal, ledger, manifest, lineage, overlap, poison policy, reconciliation, budgets.
+- IMAP adapter in `examples/imap-etl` against a containerized IMAP server.
+- Exit: ETL-C-001 through ETL-C-010 and IMAP-C-001 through IMAP-C-011 pass.
+
+### M9: deploy, environment, prune [melt, fastenv]
+
+- `melt-cli deploy`: migration job, wait, rollout order (migrations, frontend, worker, static), health gates, eager rollback to a prior digest, audit record, labeled snapshot before migration, `deployments.jsonl`.
+- `melt-cli` emits manifests: three containers, NetworkPolicy blocking workers from the DB, per-workload Secrets, probes, CronJobs, rulesets. `init-host` and `db-init` as Rust binaries that never pass the mnemonic to a child.
+- `melt-data` flags flip job, notice component in `melt-ui`, `melt prune report` from analytics.
+- Exit: DEPLOY-C-001 through DEPLOY-C-013, DEPLOY-C-016, DEPLOY-C-018 through DEPLOY-C-021, DEPLOY-C-025 through DEPLOY-C-027, DEPLOY-C-030 through DEPLOY-C-035, DEPLOY-C-041, DEPLOY-C-042, DEPLOY-C-046, ENV-C-005, ENV-C-006, ENV-C-014 through ENV-C-019, ENV-C-026 through ENV-C-028, PRUNE-C-001 through PRUNE-C-006 pass.
+
+### M10: process and agent graphs [ctl]
+
+- `melt-cli doctor` checks tools, hooks, workflows, ruleset with `bypass_actors: []`, and pre-registered check names.
+- `melt-cli new` writes the workflow YAML, PR template with `Depends-on`, the five PR workflows, the PRD stub, and the interview questionnaire.
+- `melt-flow` runner speaking the flowd protocol. `examples/agent-graph` runs on it, driven by workctl.
+- Exit: PROCESS-C-003 through PROCESS-C-006, PROCESS-C-020 through PROCESS-C-024, PROCESS-C-028 through PROCESS-C-031 pass. Each graph example runs end to end.
+
+### M11: close the ledger [melt, blueprint]
+
+- Every rule has a non-`pending` status. Every `deviation` has a reason. Every `app` entry has a template or checklist line in the generated repo.
+- `melt check` runs in CI on melt itself and on `examples/enterprise-app`.
+- Exit: `melt conformance` prints zero pending and the reference app is green on all suites.
+
+## 5. Order
+
+```text
+M0 -> M1 -> M2 -> M4
+M0 -> M1 -> M3
+M1, M3 -> M5
+M1, M3 -> M6
+M3, M4, M6 -> M7
+M1 -> M8
+M3, M5, M6 -> M9
+M6, M9 -> M10
+all -> M11
+```
+
+After M1 and M3, up to four agents can work in parallel on M4, M5, M6, and M8.
+
+## 6. What `melt new` generates
+
+The generated app is blueprint-compliant before its author writes a line.
+
+- Cargo workspace with `crates/{server,web,core,db,worker}`. `crates/web` builds for `wasm32` only. `crates/server` is native only. Shared types live in `crates/core`. Server code cannot be imported by the web crate. The build fails if it is.
+- `docs/prd.md` stub with the interview questionnaire, `docs/architecture.md` generated from the tree, `docs/dependencies.md` with a line per crate.
+- `tests/{unit,integration,e2e,smoke,fixtures}` with failing stubs.
+- `.github/workflows/`: `quality-gate`, `test-unit`, `test-integration`, `test-e2e`, `test-property`, `test-coverage`, `pr-checklist`, `pr-depends-on`, `pr-issue-checklist`, `pr-conflicts`, `pr-single-issue`, `fixture-refresh`, `release`, `rollout-demo`, `rollout-stage`, `rollout-prod` (manual only).
+- `ruleset.json` with all twelve checks and `bypass_actors: []`.
+- `.superfield/` with the workflow YAML, hooks, and `next-prompt.md` ignored by git.
+- `k8s/` manifests for three containers, NetworkPolicy, Secrets templates, probes, CronJobs.
+- `Dockerfile` per deployable, multi-stage to distroless, static binary, no shell.
+- `rust-toolchain.toml` pinned, `Cargo.lock` committed.
+- A first migration for the graph tables, `episodes`, `task_queue`, `feature_flags`, `schema_migrations`, and the auth entity types.
+
+## 7. What `melt check` lints
+
+Each lint names the rules it enforces in `conformance.yaml`.
+
+- No `pending` conformance entries.
+- Every dependency in `Cargo.lock` has a line in `docs/dependencies.md`.
+- No `println!` or `eprintln!` outside tests.
+- No `unwrap()` or `expect()` outside tests.
+- No `Command::new("sh").arg("-c")`.
+- No DB crate dependency in the worker crate. No DB env var names in worker manifests.
+- No `#[derive(Debug)]` on types marked PII. Use the redacting wrapper.
+- No `format!` into SQL. Parameterized queries only.
+- No `ALTER TABLE` in startup code.
+- No tokens in browser storage code paths.
+- No mock crates. No `mockall`. No fixtures in env vars. Fixtures younger than 30 days.
+- No image with `/bin/sh`. No build tools in runtime images.
+- Every route handler carries `RequireScope` or `Public`.
+- Every view directory has its `*.view.json`, `*.state-matrix.json`, and last conformance reports.
+- Specs contain no framework, component, library, or CSS names.
+- Every `DORMANT_BY_DESIGN` block parses and was reviewed within six months.
+- Every migration has all five compatibility boxes checked.
+- CI workflows for tests only run tests. Local and CI commands match.
+- Ruleset has twelve checks and no bypass actors.
+- No `.env` files. Config documented in `docs/`.
+
+## 8. Blueprint conflicts and the reading melt chose
+
+| Conflict | Sources | melt's reading |
+|---|---|---|
+| Workers must not touch the DB, yet `rs` files give workers a SELECT-only pool | WORKER-P-001, TQ-X-006 vs IMPL-TQ-RS-001, IMPL-WORKER-RS-002 | Workers never touch the DB. Discovery is SSE from the API. |
+| Nine required checks vs twelve | PROCESS-P-009 vs PROCESS-D-011 | Twelve. The extra three exist as rules of their own. |
+| Layout `/apps`, `/packages` vs `/crates` | ARCH-A-001 vs IMPL-ARCH-RS-011 | `/crates`. The ARCH principle is physical separation, which `/crates` gives. |
+| `/health` vs `/health/{live,ready,deep}` | DEPLOY-C-009, ENV-C-005 vs IMPL-DEPLOY-RS-021..023 | Three endpoints. `/health` redirects to `/health/live` and reports `RELEASE_TAG`. |
+| Keys in env vars | DATA-C-007 vs IMPL-DATA-RS-027, -034, -038 | No keys in env. `melt-cred` serves them over a socket. |
+| Passwords for client-side key derivation vs no passwords ever | DATA-D-015 vs AUTH-P-001 | Derive from the recovery passphrase or a WebAuthn PRF extension. Never a password. |
+| OTel crates required by name | OBS-P-001, OBS-C-001 | Deviation. melt emits OTLP-shaped rows from its own types. The intent, OTLP as the only standard with no vendor SDK, holds. |
+| Leptos, Tailwind, Axum, Tokio, sqlx named | IMPL-ARCH-RS-003..010, -018 | `n/a`. These describe another implementation. melt's equivalents are `melt-ui`, `melt-http`, `melt-pg`. |
+| Playwright and axe-core for browser checks | UX-C-017, UX-C-026, IMPL-TEST-RS-002 | Deviation. `melt-probe` drives Chromium over CDP. axe rules that matter are reimplemented against the ARIA snapshot. Listed per rule. |
+| `TokenKind` has two variants, AUTH-P-004 needs four | IMPL-AUTH-RS-023 vs AUTH-P-004 | Four: User, Agent, Worker, Delegated, plus Twin as a scope on any of them. |
+| `uniques.log` file vs no unrotated log files | IMPL-DEPLOY-RS-008 vs DEPLOY-X-003 | `uniques` summary goes to stdout as structured JSON on an interval and into `episodes`. No file. |
+| Workflow YAML location | IMPL-PROCESS-RS-002 vs IMPL-SCAFFOLD-RS-007 | `.superfield/workflow.yaml`. |
+| `feature_flags` state enum lacks `archived` | PRUNE-D-003 vs PRUNE-C-006 | Four states: `enabled`, `deprecated_notice`, `disabled`, `archived`. |
+| Migrations specified as TypeScript files | DATA-D-014 | Rust migration modules with `id`, `pre_check`, `up`, `post_check`, and the five-box header in a doc comment. |
+| Coverage gated at 99 percent vs measured but not gated | state-machine-rs vs TEST-C-022 | Measured and visible. Gating is an app decision, generated as off. |
+
+## 9. Risks
+
+- `melt-pg` is the largest single rewrite and everything sits on it. It lands first and gets the most test time.
+- WebAuthn attestation parsing is intricate. melt supports attestation `none` and `packed` only at first, which covers platform authenticators.
+- The UX domain has 118 rules and needs a semantic tree from both renderers. wham's accessibility mirror is the hook for its side. If that mirror lacks bounding boxes, gates on the wham renderer degrade to warnings until wham exposes them.
+- Differential privacy and Shamir splitting are small in code and large in consequence. Both get property tests and a written review before M11.
+- The process domain assumes an orchestrator. melt ships `melt-cli` for scaffold and doctor. The orchestrator loop itself stays in `melt-flow` driven by workctl, and is the last thing built.

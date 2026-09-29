@@ -22,18 +22,30 @@ Sibling repos are read, not linked. melt takes their designs and rewrites what i
 | `melt-flow` | ctl flowd and workctl | the wire protocol, so workctl can drive melt | forgectl, the plan store, CI sweeps |
 | `melt-queue`, `melt-worker` | blueprint rules | every rule as a test | rules that do not fit, listed with a reason |
 
+## Blueprint
+
+Users of melt follow the superfield blueprint at `../blueprint`. melt satisfies every domain rule or records a deviation in `docs/blueprint/conformance.yaml`. Where a domain rule conflicts with the blueprint's own Rust implementation notes, the domain rule wins. See [engineering-plan.md](engineering-plan.md).
+
 ## Crates
 
-- `melt-core`: service trait, config, lifecycle, errors. Standard library only.
-- `melt-runtime`: OCI container launcher with namespaces, cgroups, overlay filesystem.
-- `melt-cred`: encrypted secret store, leases, local socket, audit log. Imports Vault and Bitwarden exports.
-- `melt-telemetry`: OTLP receiver, on-disk store, cross-tier trace query, and the emit layer.
-- `melt-probe`: external probe executables. API call, HTTP check, Chromium journey.
-- `melt-queue`: durable append-only task log.
-- `melt-worker`: pull loop, retries, graceful shutdown.
-- `melt-http`: HTTP/1.1 server and client.
+The full list with blueprint domains is in the engineering plan. In short:
+
+- `melt-core`: config, errors, lifecycle, shared domain types.
+- `melt-pg`: Postgres wire protocol client. Three pools, three roles.
+- `melt-data`: property graph, field encryption, audit-first reads, journal, pseudonyms, differential privacy, retention, migrator, feature flags.
+- `melt-cred`: the KMS. Envelope encryption, rotation, leases, Shamir splits, local socket. Imports Vault and Bitwarden exports.
+- `melt-auth`: passkeys, ES256 JWT, cookies, revocation, agent and delegated tokens, recovery.
+- `melt-http`: HTTP/1.1 server and client, middleware, health endpoints, SSE.
+- `melt-queue`: single-table Postgres task queue.
+- `melt-worker`: API-only worker loop.
+- `melt-telemetry`: tracing facade and direct exporter into the `episodes` schema. No collector.
+- `melt-probe`: external probes. API, HTTP, Chromium over CDP.
+- `melt-etl`: journaled resumable ingestion with an IMAP adapter.
+- `melt-ui`: server-driven UI, HTML renderer, UX governance gates.
+- `melt-runtime`: OCI launcher, ephemeral test Postgres, distroless image assembly.
 - `melt-flow`: graph runner speaking the flowd wire protocol.
-- `melt-ui`: serves web pages and server-driven UI. Owns the UI model, its wire format, an HTML renderer, and page serving on `melt-http`.
+- `melt-test`: conformance suites, fixture recorder, harnesses.
+- `melt-cli`: `new`, `doctor`, `check`, `migrate`, `deploy`, `prune report`, `conformance`.
 
 ## Server-driven UI
 

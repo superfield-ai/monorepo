@@ -10,10 +10,13 @@ These are never rewritten in melt. Not as a milestone, not as an experiment. Eac
 |---|---|
 | Linux kernel | namespaces, cgroups, overlayfs. Not software melt writes. |
 | Chromium | browser probes. No credible rewrite exists. |
-| TLS implementation | one mistake leaks every secret. Use a reviewed crate. |
-| Cryptographic primitives (AEAD, KDF, hashing) | same reason as TLS. Use reviewed crates. |
+| PostgreSQL | the blueprint puts the graph, queue, telemetry, audit, and journal in Postgres. It is infrastructure. melt rewrites the client (`melt-pg`), not the server. |
+| `rustls` | TLS. One mistake leaks every secret. |
+| `aes-gcm`, `hkdf`, `hmac`, `sha2` | field encryption envelope, key derivation, event signatures, SCRAM auth to Postgres. |
+| `p256`, `ecdsa` | ES256 JWT signatures and WebAuthn assertion verification. |
+| `argon2` | recovery backup code hashing. |
 
-Exact crate names for TLS and cryptography are chosen in M2 and listed below once chosen.
+Small pieces near cryptography are written in melt, not imported: zeroize-on-drop, base64url, BIP-39 wordlist and checksum, Laplace noise, token buckets, JWT encoding.
 
 ## Current dependencies
 

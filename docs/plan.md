@@ -23,7 +23,11 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 | Secrets | HashiCorp Vault, Bitwarden | export formats for import only | ccsd design docs | `melt-cred` |
 | Telemetry | Datadog, Grafana, OTel Collector | OTLP, W3C Trace Context, semantic conventions | anomaly (designed here first) | `melt-telemetry` |
 | Synthetic monitoring | Checkly, Pingdom | HTTP, Chrome DevTools Protocol | anomaly probes, wham `cdp-runner` | `melt-probe` |
-| Task queue | Redis, RabbitMQ, SQS | none | blueprint task-queue and worker rules | `melt-queue`, `melt-worker` |
+| Database client | sqlx, tokio-postgres, Diesel, SeaORM | Postgres wire protocol | none | `melt-pg` |
+| Task queue | Redis, RabbitMQ, SQS | none, one Postgres table | blueprint task-queue and worker rules | `melt-queue`, `melt-worker` |
+| Data layer | ORMs, hosted KMS SDKs | JSON Schema, AES-GCM envelope | blueprint data rules | `melt-data`, `melt-cred` |
+| Authentication | Auth0, Clerk, jsonwebtoken | WebAuthn, JWT with pinned ES256 | blueprint auth rules | `melt-auth` |
+| ETL | Airbyte, Fivetran | IMAP, source adapter trait | blueprint etl rules | `melt-etl` |
 | Agent graphs | LangGraph, Temporal | flowd wire protocol | ctl flowd and workctl | `melt-flow` |
 | HTTP server and client | axum, actix, reqwest | HTTP/1.1 | none | `melt-http` |
 | Web pages and server-driven UI | none, wham is the starting point | HTTP, HTML, WebAssembly, a melt UI wire format | wham as the exemplar wasm renderer | `melt-ui`, `examples/wham-demo` |
@@ -31,6 +35,8 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 The table grows. Any vendor a melt app would reach for gets a row and a rewrite.
 
 ## Milestones
+
+Superseded. The full milestone list, crate list, and blueprint conformance approach are in [engineering-plan.md](engineering-plan.md). That plan changes three things below: PostgreSQL becomes a named exception, `melt-queue` becomes a single-table Postgres queue, and `melt-telemetry` stores into Postgres rather than its own on-disk store. The sections below are kept for the reasoning behind each crate.
 
 Each milestone ends with a design doc that one agent can rewrite the crate from. The design doc is the product. The code proves the doc is enough.
 
