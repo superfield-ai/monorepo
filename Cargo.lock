@@ -406,6 +406,7 @@ dependencies = [
  "base64",
  "getrandom",
  "melt-core",
+ "melt-data",
  "melt-pg",
  "melt-runtime",
  "p256",

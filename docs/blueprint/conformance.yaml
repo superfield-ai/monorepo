@@ -56,8 +56,8 @@ rules:
 - {hash: 022df6c2433d, id: AUTH-C-002, kind: checklist, status: pending, note: ""}
 - {hash: 6d5f068940bd, id: AUTH-C-003, kind: checklist, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 6bb64ef301b9, id: AUTH-C-004, kind: checklist, status: pending, note: ""}
-- {hash: 8a34380aff0a, id: AUTH-C-005, kind: checklist, status: pending, note: ""}
-- {hash: fd3e123e8b7c, id: AUTH-C-006, kind: checklist, status: pending, note: ""}
+- {hash: 8a34380aff0a, id: AUTH-C-005, kind: checklist, status: framework, note: "expired tokens are rejected on every request with 401 semantics and never reach the store; tested"}
+- {hash: fd3e123e8b7c, id: AUTH-C-006, kind: checklist, status: framework, note: "revocation rows live in Postgres and are checked on every request; tested across two authenticators"}
 - {hash: ea0b6ab72f87, id: AUTH-C-007, kind: checklist, status: pending, note: ""}
 - {hash: 01df602a7a97, id: AUTH-C-008, kind: checklist, status: framework, note: "agent token lifetime is capped at 24 hours at issue and re-checked at verify; scopes are claims; tested"}
 - {hash: 4a27dd2618ac, id: AUTH-C-009, kind: checklist, status: pending, note: ""}
@@ -77,7 +77,7 @@ rules:
 - {hash: cf924b57504f, id: AUTH-C-023, kind: checklist, status: pending, note: ""}
 - {hash: e2110b5f1e53, id: AUTH-C-024, kind: checklist, status: pending, note: ""}
 - {hash: 80d3c4308a7a, id: AUTH-C-025, kind: checklist, status: pending, note: ""}
-- {hash: 4f24092b5eea, id: AUTH-C-026, kind: checklist, status: pending, note: ""}
+- {hash: 4f24092b5eea, id: AUTH-C-026, kind: checklist, status: framework, note: "revoking an agent, worker, or delegated token takes effect at once on every process; only user tokens are cached, for at most 60 seconds; tested"}
 - {hash: b8943d5ab2c1, id: AUTH-C-027, kind: checklist, status: pending, note: ""}
 - {hash: 5b25f07e3a13, id: AUTH-C-028, kind: checklist, status: pending, note: ""}
 - {hash: 038c9e1c374e, id: AUTH-C-029, kind: checklist, status: pending, note: ""}
@@ -92,7 +92,7 @@ rules:
 - {hash: 9011fdadc942, id: AUTH-D-006, kind: design_pattern, status: pending, note: ""}
 - {hash: 583a1a04f43b, id: AUTH-D-007, kind: design_pattern, status: pending, note: ""}
 - {hash: e6c8393de085, id: AUTH-D-008, kind: design_pattern, status: pending, note: ""}
-- {hash: 61846075d02a, id: AUTH-D-009, kind: design_pattern, status: pending, note: ""}
+- {hash: 61846075d02a, id: AUTH-D-009, kind: design_pattern, status: framework, note: "an unreachable revocation store denies the request; tested"}
 - {hash: 24cd299b632f, id: AUTH-P-001, kind: principle, status: pending, note: ""}
 - {hash: 98659756871c, id: AUTH-P-002, kind: principle, status: pending, note: ""}
 - {hash: adff78a52d6d, id: AUTH-P-003, kind: principle, status: pending, note: ""}
@@ -106,7 +106,7 @@ rules:
 - {hash: f6770a061f91, id: AUTH-T-002, kind: threat, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 6209f9dcbb96, id: AUTH-T-003, kind: threat, status: pending, note: ""}
 - {hash: ba558b0ef32a, id: AUTH-T-004, kind: threat, status: pending, note: ""}
-- {hash: 6db7c60cbba6, id: AUTH-T-005, kind: threat, status: pending, note: ""}
+- {hash: 6db7c60cbba6, id: AUTH-T-005, kind: threat, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
 - {hash: 51b316e8cf7f, id: AUTH-T-006, kind: threat, status: pending, note: ""}
 - {hash: b23a5949b8dc, id: AUTH-T-007, kind: threat, status: pending, note: ""}
 - {hash: 2bc0827e581f, id: AUTH-T-008, kind: threat, status: pending, note: ""}
@@ -120,7 +120,7 @@ rules:
 - {hash: 8c6a9f9b4552, id: AUTH-X-006, kind: antipattern, status: pending, note: ""}
 - {hash: 4338bafe526c, id: AUTH-X-007, kind: antipattern, status: pending, note: ""}
 - {hash: 0738a9c607a9, id: AUTH-X-008, kind: antipattern, status: pending, note: ""}
-- {hash: 4e13f71c51cd, id: AUTH-X-009, kind: antipattern, status: pending, note: ""}
+- {hash: 4e13f71c51cd, id: AUTH-X-009, kind: antipattern, status: framework, note: "revocation rows live in Postgres and are checked on every request; tested across two authenticators"}
 - {hash: e58dde384025, id: DATA-A-001, kind: architecture, status: pending, note: ""}
 - {hash: c9b045a4c37e, id: DATA-A-002, kind: architecture, status: pending, note: ""}
 - {hash: 77279ebf396f, id: DATA-A-003, kind: architecture, status: pending, note: ""}
@@ -564,17 +564,17 @@ rules:
 - {hash: b859b69ef2f3, id: IMPL-AUTH-RS-006, kind: implementation, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 48900cfbcc19, id: IMPL-AUTH-RS-007, kind: implementation, status: pending, note: ""}
 - {hash: 1205f7a09bfd, id: IMPL-AUTH-RS-008, kind: implementation, status: pending, note: ""}
-- {hash: 21f7f598490b, id: IMPL-AUTH-RS-009, kind: implementation, status: pending, note: ""}
-- {hash: 5c8e57a66c2b, id: IMPL-AUTH-RS-010, kind: implementation, status: pending, note: ""}
-- {hash: 7184337f4ef3, id: IMPL-AUTH-RS-011, kind: implementation, status: pending, note: ""}
-- {hash: eec220241001, id: IMPL-AUTH-RS-012, kind: implementation, status: pending, note: ""}
+- {hash: 21f7f598490b, id: IMPL-AUTH-RS-009, kind: implementation, status: framework, note: "revocation rows live in Postgres and are checked on every request; tested across two authenticators"}
+- {hash: 5c8e57a66c2b, id: IMPL-AUTH-RS-010, kind: implementation, status: framework, note: "revoking an agent, worker, or delegated token takes effect at once on every process; only user tokens are cached, for at most 60 seconds; tested"}
+- {hash: 7184337f4ef3, id: IMPL-AUTH-RS-011, kind: implementation, status: framework, note: "revoking an agent, worker, or delegated token takes effect at once on every process; only user tokens are cached, for at most 60 seconds; tested"}
+- {hash: eec220241001, id: IMPL-AUTH-RS-012, kind: implementation, status: framework, note: "revocation rows live in Postgres and are checked on every request; tested across two authenticators"}
 - {hash: ce786a1d663a, id: IMPL-AUTH-RS-013, kind: implementation, status: pending, note: ""}
 - {hash: 0f35c3dd7814, id: IMPL-AUTH-RS-014, kind: implementation, status: pending, note: ""}
 - {hash: 4159e982e108, id: IMPL-AUTH-RS-015, kind: implementation, status: pending, note: ""}
 - {hash: e5054dce48f5, id: IMPL-AUTH-RS-016, kind: implementation, status: pending, note: ""}
 - {hash: f6f5f547bb91, id: IMPL-AUTH-RS-017, kind: implementation, status: pending, note: ""}
 - {hash: 2b2cdeead4c1, id: IMPL-AUTH-RS-018, kind: implementation, status: pending, note: ""}
-- {hash: d38b10aa9a83, id: IMPL-AUTH-RS-019, kind: implementation, status: pending, note: ""}
+- {hash: d38b10aa9a83, id: IMPL-AUTH-RS-019, kind: implementation, status: framework, note: "Principal::has_scope matches exact scopes and suffix wildcards only; RequireScope-style check via require_scope"}
 - {hash: 01f6414634e0, id: IMPL-AUTH-RS-020, kind: implementation, status: pending, note: ""}
 - {hash: e08213b8244f, id: IMPL-AUTH-RS-021, kind: implementation, status: pending, note: ""}
 - {hash: 34f28745aa52, id: IMPL-AUTH-RS-022, kind: implementation, status: pending, note: ""}
@@ -1319,8 +1319,8 @@ rules:
 - {hash: 6cee5e4dbf44, id: WORKER-C-001, kind: checklist, status: pending, note: ""}
 - {hash: ba3b855fc0a5, id: WORKER-C-002, kind: checklist, status: pending, note: ""}
 - {hash: ab32dbdcf326, id: WORKER-C-003, kind: checklist, status: pending, note: ""}
-- {hash: f594ba0a6011, id: WORKER-C-004, kind: checklist, status: pending, note: ""}
-- {hash: 52b3c6dd312d, id: WORKER-C-005, kind: checklist, status: pending, note: ""}
+- {hash: f594ba0a6011, id: WORKER-C-004, kind: checklist, status: framework, note: "a delegated token presented for the wrong task is Forbidden and not consumed; tested"}
+- {hash: 52b3c6dd312d, id: WORKER-C-005, kind: checklist, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
 - {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: pending, note: ""}
 - {hash: fb9c8615723a, id: WORKER-C-007, kind: checklist, status: pending, note: ""}
 - {hash: 69e1235be7de, id: WORKER-C-008, kind: checklist, status: pending, note: ""}
@@ -1328,7 +1328,7 @@ rules:
 - {hash: a83da95e0890, id: WORKER-C-010, kind: checklist, status: pending, note: ""}
 - {hash: 7affec197709, id: WORKER-C-011, kind: checklist, status: pending, note: ""}
 - {hash: 26d63fdd6ec7, id: WORKER-C-012, kind: checklist, status: pending, note: ""}
-- {hash: ea60e28aaddd, id: WORKER-C-013, kind: checklist, status: pending, note: ""}
+- {hash: ea60e28aaddd, id: WORKER-C-013, kind: checklist, status: framework, note: "delegated tokens are refused as ordinary credentials and ordinary tokens are refused as delegated; tested"}
 - {hash: f020f72a449a, id: WORKER-C-014, kind: checklist, status: pending, note: ""}
 - {hash: fa8aa9357401, id: WORKER-C-015, kind: checklist, status: pending, note: ""}
 - {hash: 56ad6f7154f6, id: WORKER-C-016, kind: checklist, status: pending, note: ""}
@@ -1336,7 +1336,7 @@ rules:
 - {hash: 1d4f90a4eaed, id: WORKER-C-018, kind: checklist, status: pending, note: ""}
 - {hash: 5931495979c4, id: WORKER-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 21a4ba78c3c5, id: WORKER-C-020, kind: checklist, status: pending, note: ""}
-- {hash: 6c7fc9318906, id: WORKER-C-021, kind: checklist, status: pending, note: ""}
+- {hash: 6c7fc9318906, id: WORKER-C-021, kind: checklist, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
 - {hash: 3706f476ff5d, id: WORKER-C-022, kind: checklist, status: pending, note: ""}
 - {hash: 7fc3eae9c037, id: WORKER-C-023, kind: checklist, status: pending, note: ""}
 - {hash: a1524a8bda56, id: WORKER-C-024, kind: checklist, status: pending, note: ""}
@@ -1360,7 +1360,7 @@ rules:
 - {hash: 6259fcb38e4b, id: WORKER-T-001, kind: threat, status: pending, note: ""}
 - {hash: dc243cc9fac7, id: WORKER-T-002, kind: threat, status: pending, note: ""}
 - {hash: 6dbf9c26bf09, id: WORKER-T-003, kind: threat, status: pending, note: ""}
-- {hash: 6f31a0c88cf2, id: WORKER-T-004, kind: threat, status: pending, note: ""}
+- {hash: 6f31a0c88cf2, id: WORKER-T-004, kind: threat, status: framework, note: "a delegated token presented for the wrong task is Forbidden and not consumed; tested"}
 - {hash: 87b56473f379, id: WORKER-T-005, kind: threat, status: pending, note: ""}
 - {hash: 7262b1c5db4f, id: WORKER-T-006, kind: threat, status: pending, note: ""}
 - {hash: 5ae0f5e26e80, id: WORKER-T-007, kind: threat, status: pending, note: ""}

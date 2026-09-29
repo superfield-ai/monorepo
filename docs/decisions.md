@@ -85,3 +85,12 @@ Verification of the tests: every security check was mutated (removed or inverted
 Two commits went out past a failing clippy run because the check was piped through `grep` and `tail`, whose exit status is what the shell saw. The second time it also hid a workspace test failure (the container guard flagged the word `localhost` in a scrubber test) because only per-crate tests had been run.
 Choice: `scripts/verify.sh` runs format check, clippy, the ledger check, and the full workspace suite under `set -euo pipefail`. The dev loop commits only after it prints `verify: OK`. `cargo fmt` runs without `--all`, because `--all` also reformats path dependencies, including the sibling wham repo.
 Also: `melt-auth::token::Issuer::issue` now takes an `IssueRequest` struct. Clippy flagged eight positional arguments. Two adjacent `Option<&str>` arguments (task id and principal) are exactly what gets swapped by mistake in security code, so the struct is better than an allow attribute.
+
+## 2026-09-29: only user tokens are cached, and delegated tokens are consumed by an insert
+Choice: the authenticator caches "not revoked" for user tokens only, for at most 60 seconds. Agent, worker, and delegated tokens ask the store on every request. A delegated token is used once: the first use inserts its jti into the revocation table with `ON CONFLICT DO NOTHING` and only the caller whose insert affected a row succeeds.
+Alternatives: the blueprint's 60 second cache for every token class with an explicit bypass for critical revocations.
+Reason: a bypass list needs every process to learn which tokens are critical, which is the same distribution problem revocation is meant to solve. Restricting the cache by class makes the rule local and testable: AUTH-C-026 (revocation is immediate) holds for every credential that can act without a human watching.
+Cost: one indexed primary-key lookup per agent or worker request.
+
+## 2026-09-29: test timeouts are 30 seconds
+An auth test failed once on a 5 second query timeout while the shared host had a load average above 30. All integration test connection timeouts are now 30 seconds. Two consecutive runs of the auth suite passed. TEST-C-021 says zero flaky tests, so a failure that does not reproduce is treated as a flake to fix, not to rerun past.

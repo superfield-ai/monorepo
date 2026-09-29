@@ -13,7 +13,7 @@ fn conn(pg: &TestPg) -> Connection {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: DATABASE.into(),
-        timeout: Some(Duration::from_secs(10)),
+        timeout: Some(Duration::from_secs(30)),
     })
     .unwrap()
 }

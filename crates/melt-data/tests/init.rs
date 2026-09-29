@@ -13,7 +13,7 @@ fn opts(pg: &TestPg, user: &str, password: &str, db: &str) -> ConnectOptions {
         user: user.into(),
         password: Redacted::new(password.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(10)),
+        timeout: Some(Duration::from_secs(30)),
     }
 }
 
