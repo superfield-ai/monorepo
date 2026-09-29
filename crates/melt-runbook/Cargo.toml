@@ -1,6 +1,6 @@
 [package]
 name = "melt-runbook"
-description = "Runbook interpreter: ci, stage, prod promotion chain, receipts, gates. Steps run through flowd."
+description = "Runbook validator and step commands: ci, stage, prod promotion chain, receipts, gates. Runbooks are valid workctl flows."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

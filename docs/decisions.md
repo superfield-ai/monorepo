@@ -17,7 +17,7 @@ Choice: `relations.source_id` and `target_id` reference `entities(id) ON DELETE 
 Alternatives: RESTRICT, or no foreign key.
 Reason: the blueprint is silent. A dangling relation is worse than a removed one, and the business journal (a later slice) records consequential deletes.
 
-## 2026-09-29: runbooks use flowd for execution and melt-runbook for orchestration
+## 2026-09-29: runbooks use flowd for execution and melt-runbook for orchestration (SUPERSEDED, see next entry)
 Choice: flowd runs each step confined. `melt-runbook` owns the DAG, `check`/`receipt` idempotency, operator gates, attestation, and the ci to stage to prod promotion rule.
 Alternatives: run runbooks through `workctl flow` (robotmoney found it lacks check, receipt, actor, and stable execution logs); fork the shape and skip flowd entirely (loses confined execution and its audit line).
 Reason: matches the owner's request to use flowd, and follows robotmoney's finding about what flowd is. Runbooks are not valid `workctl flow register` input, on purpose.
@@ -31,3 +31,8 @@ Reason: keeps the dependency list empty and the accepted grammar small enough to
 Choice: a std-only strict JSON crate, added to the plan as `melt-json`. Objects are `BTreeMap`, so output is canonical. Duplicate keys are an error.
 Alternatives: depend on `serde` and `serde_json` (the rs blueprint files and wham use them).
 Reason: JSON arrives from clients, workers, and probes, so the accepted grammar must be small and strict. Canonical output helps hashing and signing. There is no derive macro, so types convert by hand. That cost is accepted for an empty dependency list. wham still brings serde into the demo only.
+
+## 2026-09-29: runbooks run inside workctl as valid flows (supersedes the flowd-only entry)
+Choice: a melt runbook is a valid workctl flow with no extra keys. workctl schedules it and routes steps by `env:` labels. flowd confines each step. Check, receipt, gate, and promotion semantics live in `melt runbook step` and `gate`, configured through `env`.
+Alternatives: my earlier reading, where `melt-runbook` was its own DAG interpreter and only borrowed flowd; forking the schema as robotmoney did; changing workctl (rejected: no changes to sibling repos).
+Reason: the owner said runbooks run inside workctl. The schema's `env`, `runs-on`, `needs`, `secrets`, and `capabilities` fields are enough to carry everything, so no ctl change is needed. Cost: metadata rides in `env` strings, and the run-time promotion check is repeated in the step command because workctl does not know about it.

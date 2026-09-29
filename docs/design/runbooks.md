@@ -1,6 +1,6 @@
 # Runbooks: safe upgrades through ci, stage, and prod
 
-Status: design. Pattern source: `~/robotmoney/devops` (read only). Execution: flowd.
+Status: design. Pattern source: `~/robotmoney/devops` (read only). Execution: **workctl**, with flowd confining each step.
 
 ## Rule
 
@@ -18,15 +18,15 @@ Every upgrade of a melt app goes through one runbook, and the runbook forces the
 - Human gates. A step with `actor: operator` parks the run until someone records a decision with `attest`.
 - Prose docs and YAML cannot drift. A test fails when a doc names a step no file has, and the reverse.
 
-What robotmoney found about flowd, and how melt resolves it:
+What robotmoney found about the flow DSL, and how melt resolves it:
 
-- robotmoney concluded that `flowd` is a narrow per-node daemon. It answers two requests, "run this step confined" and "perform this gate action". It has no plan, no DAG, no `check`, no `receipt`, no `actor`. So they forked the step shape and did not run runbooks through `workctl`.
-- melt agrees with the analysis and still uses flowd. **flowd executes each step. `melt-runbook` decides which step runs next.** The interpreter owns the DAG, receipts, gates, and attestation. For every step that runs, it sends one confined-run request to flowd and reads back the result. That is the job flowd was built for, and it gives every step capability grants and an audit line for free.
-- A melt runbook is therefore not valid input to `workctl flow register`. That is deliberate. The step vocabulary (`id`, `run`, `needs`, `runs-on`, `env`, `timeout_minutes`) stays recognizable.
+- robotmoney studied workctl's `Flow` schema and found it has no `check`, `receipt`, `actor`, or `retry`. The parser is `deny_unknown_fields`, so extra keys are a hard error. They forked the shape and did not run runbooks through workctl.
+- melt does run runbooks inside workctl. **A melt runbook is a valid workctl flow file, with no extra keys.** workctl schedules it (`needs`), routes each step to a node by label (`runs-on`), and hands each `run` step to flowd for confined execution. Nothing in ctl changes and nothing is sent to it.
+- The idempotency, gate, and promotion semantics that workctl lacks are not new keys. They are the `melt runbook` commands each step calls, configured through the step's `env`, which is a valid field. `melt-runbook` is the library behind those commands plus a validator.
 
-## Environments and the promotion chain
+## Environments and the promotion chain## Environments and the promotion chain
 
-Three environments, in order. Each has its own preflight set and its own receipts.
+Three environments, in order. Each has its own preflight set and its own receipts. In workctl each environment is a set of nodes carrying a label (`env:ci`, `env:stage`, `env:prod`). A step's `runs-on` picks the environment.
 
 | Env | Where it runs | Purpose | Blocks the next env until |
 |---|---|---|---|
@@ -67,60 +67,86 @@ Every step writes an audit record (timestamp, operator, tag, environment, phase,
 
 ## File format
 
+A runbook is a workctl flow. This is a complete, valid one-file excerpt:
+
 ```yaml
 name: app-upgrade-v1.4.x-to-v1.5.x
-runbook: upgrade            # initialization | deployment | upgrade
-allow_production: true      # required for any step with runs-on: cutover
-defaults:
-  env: stage                # ci | stage | prod
-  lane: staging
 steps:
   - id: gate:code-readiness
-    env: ci
-    label: "the candidate is allowed to proceed"
-    check: "test -n \"$(git tag --points-at HEAD -l \"$TARGET_TAG\")\""
+    runs-on: [env:ci]
+    run: ["melt runbook step gate:code-readiness"]
+    env:
+      MELT_STEP_KIND: check
+      MELT_CMD: 'test -n "$(git tag --points-at HEAD -l "$TARGET_TAG")"'
   - id: backup:restore-proof
-    env: stage
+    runs-on: [env:stage]
     needs: [gate:code-readiness]
-    receipt:
-      depends_on: ["repo:crates/db/**", "repo:crates/melt-cli/src/restore.rs"]
-      ttl_hours: 48
-      artifacts: ["$BACKUP_DIR/preupgrade-<STAMP>.dump.enc"]
-    run: ["melt runbook step restore-proof"]
+    run: ["melt runbook step backup:restore-proof"]
+    timeout_minutes: 30
+    env:
+      MELT_STEP_KIND: receipt
+      MELT_CMD: "melt restore-proof"
+      MELT_DEPENDS_ON: "repo:crates/db/** repo:crates/melt-cli/src/restore.rs"
+      MELT_TTL_HOURS: "48"
+      MELT_ARTIFACTS: "$BACKUP_DIR/preupgrade-<STAMP>.dump.enc"
   - id: authorize:cutover
-    env: prod
-    runs-on: cutover
-    actor: operator
+    runs-on: [env:prod, role:cutover]
     needs: [report:stage-rehearsal]
+    run: ["melt runbook gate authorize:cutover"]
+    secrets: [cutover-token]
+    capabilities: [cutover]
 ```
 
-Fields: `id`, `label`, `env`, `lane`, `needs`, `runs-on`, `run`, `check`, `receipt`, `retry` (only with `check`), `always`, `actor`, `secret_files`, `timeout_minutes`, `planned_minutes`, `env_vars`, `working_directory`. Unknown fields are a parse error.
+Fields used: `id`, `run`, `needs`, `runs-on`, `env`, `timeout_minutes`, `capabilities`, `secrets`, `if`. Nothing else. `prompt` is empty on every step. The metadata melt needs rides in `env`:
 
-Parse-time refusals:
+| Env key | Meaning |
+|---|---|
+| `MELT_STEP_KIND` | `check`, `receipt`, `run`, or `gate` |
+| `MELT_CMD` | the real command, run by `melt runbook step` when the kind needs it |
+| `MELT_DEPENDS_ON` | space-separated `repo:glob` list that invalidates a receipt |
+| `MELT_TTL_HOURS` | receipt lifetime |
+| `MELT_ARTIFACTS` | files that must still exist for a receipt to count |
+| `MELT_RETRY` | attempts for a `check` step |
 
-- a `cutover` step without `allow_production: true`
-- a `runs-on` that names a literal host instead of a role
-- a step with both `check` and `receipt`, or `retry` without `check`
-- an `env: prod` step whose `needs` chain does not pass through every `env: stage` step of the fixed catalog
-- an `env: stage` step whose `needs` chain does not pass through every `env: ci` step of the catalog
-- a missing step from the fixed catalog
-- a secret value inline. Secrets are `secret_files` paths only
+`runs-on` carries the environment and the role. The prod role label is `role:cutover`, never a host name. Step names in `id` follow the fixed catalog, and lane and section text live in the prose docs, tied to ids by the drift test.
 
-The refusals are what make the chain a rule and not a habit.
+### What `melt runbook validate` refuses
 
-## The interpreter
+It reads the same file workctl reads, with melt's own restricted YAML parser.
 
-`melt-runbook` reads a file, validates it, and runs it. Its job:
+- any key outside the list above, so the file stays valid workctl input
+- a step with no `env:` label in `runs-on`, or with two
+- a `role:cutover` step without a `secrets` entry and a `capabilities: [cutover]` grant
+- a `runs-on` label that names a host
+- `MELT_STEP_KIND: receipt` without `MELT_DEPENDS_ON` and `MELT_TTL_HOURS`
+- `MELT_RETRY` on anything but a `check`
+- a step with `env:prod` whose `needs` chain does not pass through every `env:stage` step of the catalog
+- a step with `env:stage` whose `needs` chain does not pass through every `env:ci` step of the catalog
+- a missing catalog step
+- a secret value inline in `env`
+- a cycle in `needs`
 
-1. Parse the restricted YAML subset. Refuse anchors, tags, merge keys, and flow style.
-2. Resolve `needs` into a DAG. Refuse cycles.
-3. For each step in order, decide: skip on a valid receipt, run a `check` probe, park on an operator gate, or run.
-4. To run, send a confined-run request to flowd with the step's declared capability grant. Read the exit status and captured output.
-5. Write a receipt when a `receipt` step succeeds. Bind it to the artifact digest and the `depends_on` hash.
-6. Append events: `exec:start`, `step:start`, `step:end`, `gate`, `exec:end`. The same vocabulary anomaly and Control Tower read.
-7. On any failure after `execute:migrate`, run `rollback:eager` before anything else.
+The refusals are what make the promotion chain a rule and not a habit.
 
-A run is resumable. Re-running the same file with the same `--from`, `--to`, and digest picks up where it stopped, because receipts and attestations persist.
+## The step commands
+
+workctl calls these. Each is a `melt` subcommand and exits 0 for success and non-zero otherwise.
+
+`melt runbook step <id>` reads its own `MELT_*` env and does this:
+
+1. `check`: run `MELT_CMD` every time. Retry up to `MELT_RETRY`. Passing is the step's success. No receipt.
+2. `receipt`: look for a receipt bound to `(runbook, step, artifact digest, depends_on hash)`. If it is valid (within TTL, artifacts present), skip with exit 0. Otherwise run `MELT_CMD` and write the receipt on success.
+3. `run`: run `MELT_CMD`. On failure in any `env:prod` step after `execute:migrate`, first run the eager rollback, then exit non-zero.
+4. Before any of the above on an `env:stage` or `env:prod` step, check the promotion rule at run time: every step of the earlier environment must hold a valid receipt for this digest. This repeats the parse-time check, because workctl does not know about it.
+5. Append events for every outcome: `exec:start`, `step:start`, `step:end`, `gate`, `exec:end`. The same vocabulary anomaly and Control Tower read. Append the audit record to `deployments.jsonl` and `episodes`.
+
+`melt runbook gate <id>` is the operator gate. It exits with code 75 (parked) until an attestation for this digest exists, then exits 0. workctl stops the flow at that step, so nothing downstream runs. Once the attestation is recorded, re-running the flow resumes, because earlier receipts make earlier steps instant.
+
+A flow run is resumable and idempotent. Re-running with the same digest picks up where it stopped.
+
+## Rollback
+
+`rollback:eager` is two things. Every `env:prod` step after `execute:migrate` runs the rollback itself on failure (step command, point 3). The flow also contains a `rollback:eager` step with `if:` set to the failure of `verify:postflight`, as a second net. Rollback restores the prior digest, never runs a down-migration, then parks the flow in a blocked state (DEPLOY-P-016, DEPLOY-C-045).
 
 ## Attestation
 
@@ -132,19 +158,20 @@ A run is resumable. Re-running the same file with the same `--from`, `--to`, and
 |---|---|
 | `melt runbook validate <file>` | parse and apply every refusal |
 | `melt runbook preview <file> --from X --to Y` | render the plan and mark which steps have valid receipts |
-| `melt runbook run <file> --from X --to Y --digest D --env ci\|stage\|prod` | run one environment's steps |
+| `melt runbook step <id>` | what a workctl step calls: check, receipt, or run semantics |
+| `melt runbook gate <id>` | what a workctl gate step calls: parked until attested |
 | `melt runbook attest <file> <step> --detail "..."` | record an operator decision |
 | `melt runbook status` | list runs, parked gates, and receipt expiry |
 | `melt runbook emit` | record a hand-followed runbook into the same event log |
 | `melt new-upgrade <from> <to>` | copy the exemplar and re-derive `depends_on` |
 
-`run --env prod` refuses unless stage receipts and the stage attestation exist for the same digest.
+The environment is not a flag. It is the node label workctl matches, so `env:prod` steps only run on prod nodes.
 
 ## Where it runs
 
-- CI runs `melt runbook run --env ci` on every release candidate. The three ci receipts are a required check in the ruleset (`bypass_actors: []`).
-- Stage and prod are run by an operator or by an orchestrating agent through workctl, driving `melt-flow`. The agent may run everything except an operator gate.
-- Prod credentials are minted per operation with a short TTL and minimal scope (DEPLOY-P-020). A static kubeconfig is refused.
+- **CI** registers a ci node with label `env:ci`. On every release candidate it starts the flow with `workctl`. The three ci receipts are a required check in the ruleset (`bypass_actors: []`).
+- **Stage and prod** have their own workctl nodes with `env:stage` and `env:prod,role:cutover`. flowd on each node confines each step and writes its audit line.
+- An orchestrating agent may run any step except an operator gate. Prod credentials are minted per operation with a short TTL and minimal scope (DEPLOY-P-020). A static kubeconfig is refused.
 
 ## Keeping docs and YAML in sync
 
@@ -158,4 +185,5 @@ A run is resumable. Re-running the same file with the same `--from`, `--to`, and
 
 - Cluster provisioning and host bootstrap (DEPLOY-P-013, DEPLOY-P-019). That is `melt deploy init` and belongs to M9.
 - Choosing a single orchestrator for containers. `melt-runtime` and the manifest emitter cover it.
+- Any change to ctl. This design needs none, so nothing is sent to it.
 - Runtime detection of API and DB version skew. The compatibility rules and fixtures cover it for now.

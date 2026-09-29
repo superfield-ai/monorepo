@@ -66,7 +66,7 @@ The **Home** column names the sibling repo whose concern the crate covers. melt 
 | `melt-etl` | melt | ETL, IMAP-ETL | source adapter trait, journal (`load`, `commit`, `history`) with strictly increasing cursor per epoch, run ledger, batch manifest, item lineage, overlap window, poison policy with quarantine, reconciliation levels, budgets, IMAP adapter with UID cursors and UIDVALIDITY epochs |
 | `melt-ui` | melt, wham, anomaly | UX, ARCH | server-driven UI model and wire format, HTML renderer, design tokens, baseline grid, progressive disclosure component, agent presence and action log views, admin surface kit, UX governance artifact schemas and the five gates, `ux-conformance-report.json` and `spec-conformance-report.json`, view directory layout with build-time spec binding |
 | `melt-runtime` | fastenv | ENV, TEST, WORKER | OCI image launcher with namespaces, cgroups, overlay filesystem, ephemeral Postgres for tests on a random port with teardown on drop, distroless image assembly, network policy for local runs |
-| `melt-runbook` | ctl | DEPLOY, PROCESS, DATA | runbook interpreter: restricted YAML parser, DAG, `check` and `receipt` idempotency, operator gates and attestation, fixed ci/stage/prod step catalog with parse-time promotion refusals, confined step execution through flowd, eager rollback, audit events. Full design in `docs/design/runbooks.md` |
+| `melt-runbook` | ctl | DEPLOY, PROCESS, DATA | validator for runbooks (which are valid workctl flows), the `melt runbook step` and `gate` commands workctl calls (check and receipt semantics, operator gates, run-time promotion check, eager rollback), receipt and attestation store, audit events, restricted YAML parser. Full design in `docs/design/runbooks.md` |
 | `melt-flow` | ctl | none directly | agent graph runner speaking the flowd wire protocol so workctl can drive it. Steps run in `melt-runtime`, get credentials from `melt-cred`, emit spans to `melt-telemetry` |
 | `melt-test` | melt | TEST | conformance suites for every crate, golden fixture recorder writing files under `tests/fixtures/`, HTTP interception at the `melt-http` client layer, replay and recovery harness, twin lifecycle harness, adversarial PII log tests, property test helpers |
 | `melt-cli` | melt, ctl, blueprint | PROCESS, ENV, DEPLOY, PRUNE | `melt new`, `melt doctor`, `melt check`, `melt migrate`, `melt deploy`, `melt prune report`, `melt conformance`, `melt runbook` (validate, preview, run, attest, status, emit), `melt new-upgrade`. Generates the repo layout, CI workflows, rulesets, hooks, PR template, PRD stub, workflow YAML, and Kubernetes manifests |
@@ -80,7 +80,7 @@ Mixed crates keep a module boundary at each line below, so extraction later is a
 | ccsd | `melt-auth::delegated`, `melt-auth::worker_token`, `melt-auth::twin`, `melt-auth::attribution`. `melt-worker::secrets` (delivery that never touches argv or env). |
 | anomaly | `melt-http::browser_errors` (intake endpoint). `melt-ui::measure` (ARIA snapshot, bounding boxes, density counts, spacing, screenshots, render sanity, all run through `melt-probe`). `melt-data::usage_signals` (the report behind `melt prune report`). |
 | fastenv | `melt-data::twin` (digital twin provisioning and teardown), which calls `melt-runtime`. |
-| ctl | `melt-runbook` (executes every step through flowd, which owns confined execution). `melt-cli::doctor`, `melt-cli::workflow` (workflow YAML, rulesets, the five PR workflows, `next-prompt.md`), `melt-cli::orchestrate`. |
+| ctl | `melt-runbook` (runbooks are workctl flows. workctl schedules them and flowd confines each step). `melt-cli::doctor`, `melt-cli::workflow` (workflow YAML, rulesets, the five PR workflows, `next-prompt.md`), `melt-cli::orchestrate`. |
 | blueprint | `melt-cli::check` (section 7 lints), `melt-cli::conformance` (the `conformance.yaml` schema and report), `melt-cli::new` (the scaffold layout in section 6). |
 | wham | `melt-ui::semantic` (the semantic tree both renderers expose), the wham adapter in `examples/wham-demo`. |
 
@@ -189,11 +189,12 @@ Each milestone ends with its design docs written, its conformance entries filled
 
 Design: `docs/design/runbooks.md`. Pattern source: `~/robotmoney/devops`. Rule: every upgrade passes an ordered preflight on ci, then stage, then prod, and a later environment cannot start without the earlier one's receipt for the same image digest.
 
-- `melt-runbook`: restricted YAML parser, DAG, `check` and `receipt` modes, operator gates, attestation, the fixed step catalog, parse-time refusals for skipped environments, literal prod hosts, and inline secrets.
-- Step execution through flowd confined-run requests. The interpreter owns ordering. flowd owns confinement and its audit line.
+- `melt-runbook`: restricted YAML parser, `melt runbook validate`, the fixed step catalog, and parse-time refusals for skipped environments, literal prod hosts, and inline secrets.
+- Runbooks are valid workctl flows. workctl schedules them and routes steps to nodes by `env:` label. flowd confines each step. No change to ctl.
+- `melt runbook step` and `gate`: `check` and `receipt` semantics through `MELT_*` step env, operator gates that park with exit code 75, run-time promotion check.
 - Receipts bound to `(runbook, step, digest, depends_on hash)` with TTL and artifact checks.
 - `rollback:eager` guard after `execute:migrate`, verified by a deliberate failure in the stage rehearsal.
-- `melt runbook` commands and `melt new-upgrade`.
+- `melt runbook` commands and `melt new-upgrade`. Nodes for ci, stage, and prod register with workctl under `env:` labels.
 - `melt new` emits `runbooks/` with the exemplar and a doc-drift test.
 - CI workflow runs the ci environment on every release candidate. The three ci receipts join the required checks.
 - Exit: DEPLOY-C-013, DEPLOY-C-016, DEPLOY-C-029, DEPLOY-C-033, DEPLOY-C-034, DEPLOY-C-037, DEPLOY-C-045, DEPLOY-C-046, DEPLOY-P-016, DEPLOY-P-017, DEPLOY-P-021 pass. `examples/enterprise-app` runs a full ci to stage to prod upgrade against local clusters, and a forced postflight failure rolls back to the prior digest.
@@ -272,7 +273,7 @@ Each lint names the rules it enforces in `conformance.yaml`.
 | Playwright and axe-core for browser checks | UX-C-017, UX-C-026, IMPL-TEST-RS-002 | Deviation. `melt-probe` drives Chromium over CDP. axe rules that matter are reimplemented against the ARIA snapshot. Listed per rule. |
 | `TokenKind` has two variants, AUTH-P-004 needs four | IMPL-AUTH-RS-023 vs AUTH-P-004 | Four: User, Agent, Worker, Delegated, plus Twin as a scope on any of them. |
 | `uniques.log` file vs no unrotated log files | IMPL-DEPLOY-RS-008 vs DEPLOY-X-003 | `uniques` summary goes to stdout as structured JSON on an interval and into `episodes`. No file. |
-| Runbooks through flowd | robotmoney ADR: flowd is a per-node confined runner with no DAG, check, receipt, or actor | flowd executes each step. `melt-runbook` owns the DAG, receipts, gates, and attestation. Runbooks are not valid `workctl flow register` input. |
+| Runbooks through workctl | robotmoney found workctl's flow schema has no check, receipt, or actor, and rejects unknown keys | Runbooks are valid workctl flows with no extra keys. The extra semantics live in the `melt runbook step` and `gate` commands the steps call, configured through `env`. |
 | Workflow YAML location | IMPL-PROCESS-RS-002 vs IMPL-SCAFFOLD-RS-007 | `.superfield/workflow.yaml`. |
 | `feature_flags` state enum lacks `archived` | PRUNE-D-003 vs PRUNE-C-006 | Four states: `enabled`, `deprecated_notice`, `disabled`, `archived`. |
 | Migrations specified as TypeScript files | DATA-D-014 | Rust migration modules with `id`, `pre_check`, `up`, `post_check`, and the five-box header in a doc comment. |
