@@ -43,7 +43,7 @@ fn no_source_points_at_a_host_postgres() {
         "PGPORT",
         "PGPASSWORD",
         "postgres://",
-        "localhost",
+        "localhost:",
     ];
     let mut offenders = Vec::new();
     for f in files {

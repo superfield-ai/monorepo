@@ -112,6 +112,47 @@ fn valid_scope(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-' | b'*'))
 }
 
+/// Everything needed to issue one token. A struct, because two adjacent `Option<&str>` arguments
+/// (task and principal) are too easy to swap.
+#[derive(Debug, Clone, Copy)]
+pub struct IssueRequest<'a> {
+    pub kind: TokenKind,
+    pub sub: &'a str,
+    pub scopes: &'a [&'a str],
+    pub ttl_secs: u64,
+    pub now: u64,
+    /// Delegated tokens only: the task this token is bound to.
+    pub task_id: Option<&'a str>,
+    /// Delegated tokens only: the principal the worker acts for.
+    pub on_behalf_of: Option<&'a str>,
+}
+
+impl<'a> IssueRequest<'a> {
+    pub fn new(kind: TokenKind, sub: &'a str, ttl_secs: u64, now: u64) -> IssueRequest<'a> {
+        IssueRequest {
+            kind,
+            sub,
+            scopes: &[],
+            ttl_secs,
+            now,
+            task_id: None,
+            on_behalf_of: None,
+        }
+    }
+
+    pub fn scopes(mut self, scopes: &'a [&'a str]) -> Self {
+        self.scopes = scopes;
+        self
+    }
+
+    /// Bind to a task and the principal the worker acts for. Only meaningful for `Delegated`.
+    pub fn bound_to(mut self, task_id: &'a str, on_behalf_of: &'a str) -> Self {
+        self.task_id = Some(task_id);
+        self.on_behalf_of = Some(on_behalf_of);
+        self
+    }
+}
+
 pub struct KeyHolder {
     key: SigningKey,
     kid: String,
@@ -138,16 +179,16 @@ impl Issuer {
     }
 
     /// Issue a token. The lifetime is capped by class, and delegated tokens must name a task and a principal.
-    pub fn issue(
-        &self,
-        kind: TokenKind,
-        sub: &str,
-        scopes: &[&str],
-        ttl_secs: u64,
-        now: u64,
-        task_id: Option<&str>,
-        on_behalf_of: Option<&str>,
-    ) -> Result<(String, Claims), TokenError> {
+    pub fn issue(&self, req: &IssueRequest<'_>) -> Result<(String, Claims), TokenError> {
+        let IssueRequest {
+            kind,
+            sub,
+            scopes,
+            ttl_secs,
+            now,
+            task_id,
+            on_behalf_of,
+        } = *req;
         if sub.is_empty() || sub.len() > 256 {
             return Err(TokenError::BadRequest(
                 "subject must be 1 to 256 characters",
@@ -348,16 +389,8 @@ mod tests {
     }
 
     fn user_token(iss: &Issuer) -> (String, Claims) {
-        iss.issue(
-            TokenKind::User,
-            "user-1",
-            &["orders:read"],
-            3600,
-            NOW,
-            None,
-            None,
-        )
-        .unwrap()
+        iss.issue(&IssueRequest::new(TokenKind::User, "user-1", 3600, NOW).scopes(&["orders:read"]))
+            .unwrap()
     }
 
     /// Re-sign arbitrary header and payload JSON with a key, to build hostile tokens.
@@ -411,38 +444,27 @@ mod tests {
     fn lifetimes_are_capped_per_class() {
         let (iss, _) = pair();
         assert!(iss
-            .issue(TokenKind::User, "u", &[], 3601, NOW, None, None)
+            .issue(&IssueRequest::new(TokenKind::User, "u", 3601, NOW))
             .is_err());
         assert!(iss
-            .issue(TokenKind::Agent, "a", &[], 24 * 3600, NOW, None, None)
+            .issue(&IssueRequest::new(TokenKind::Agent, "a", 24 * 3600, NOW))
             .is_ok());
         assert!(iss
-            .issue(TokenKind::Agent, "a", &[], 24 * 3600 + 1, NOW, None, None)
+            .issue(&IssueRequest::new(
+                TokenKind::Agent,
+                "a",
+                24 * 3600 + 1,
+                NOW
+            ))
             .is_err());
         assert!(iss
-            .issue(
-                TokenKind::Delegated,
-                "w",
-                &[],
-                900,
-                NOW,
-                Some("task"),
-                Some("user")
-            )
+            .issue(&IssueRequest::new(TokenKind::Delegated, "w", 900, NOW).bound_to("task", "user"))
             .is_ok());
         assert!(iss
-            .issue(
-                TokenKind::Delegated,
-                "w",
-                &[],
-                901,
-                NOW,
-                Some("task"),
-                Some("user")
-            )
+            .issue(&IssueRequest::new(TokenKind::Delegated, "w", 901, NOW).bound_to("task", "user"))
             .is_err());
         assert!(iss
-            .issue(TokenKind::User, "u", &[], 0, NOW, None, None)
+            .issue(&IssueRequest::new(TokenKind::User, "u", 0, NOW))
             .is_err());
     }
 
@@ -463,23 +485,31 @@ mod tests {
     fn delegated_tokens_need_task_and_principal_and_others_must_not_have_them() {
         let (iss, ver) = pair();
         assert!(iss
-            .issue(TokenKind::Delegated, "w", &[], 60, NOW, None, Some("u"))
+            .issue(&IssueRequest {
+                task_id: None,
+                on_behalf_of: Some("u"),
+                ..IssueRequest::new(TokenKind::Delegated, "w", 60, NOW)
+            })
             .is_err());
         assert!(iss
-            .issue(TokenKind::Delegated, "w", &[], 60, NOW, Some("t"), None)
+            .issue(&IssueRequest {
+                task_id: Some("t"),
+                on_behalf_of: None,
+                ..IssueRequest::new(TokenKind::Delegated, "w", 60, NOW)
+            })
             .is_err());
         assert!(iss
-            .issue(TokenKind::User, "u", &[], 60, NOW, Some("t"), None)
+            .issue(&IssueRequest {
+                task_id: Some("t"),
+                on_behalf_of: None,
+                ..IssueRequest::new(TokenKind::User, "u", 60, NOW)
+            })
             .is_err());
         let (tok, c) = iss
             .issue(
-                TokenKind::Delegated,
-                "worker-1",
-                &["task:submit"],
-                60,
-                NOW,
-                Some("task-9"),
-                Some("user-1"),
+                &IssueRequest::new(TokenKind::Delegated, "worker-1", 60, NOW)
+                    .scopes(&["task:submit"])
+                    .bound_to("task-9", "user-1"),
             )
             .unwrap();
         let got = ver.verify(&tok, NOW).unwrap();
@@ -695,24 +725,21 @@ mod tests {
             &"x".repeat(MAX_SCOPE_LEN + 1),
         ] {
             assert!(
-                iss.issue(TokenKind::User, "u", &[bad], 60, NOW, None, None)
+                iss.issue(&IssueRequest::new(TokenKind::User, "u", 60, NOW).scopes(&[bad]))
                     .is_err(),
                 "{bad:?}"
             );
         }
         assert!(iss
-            .issue(
-                TokenKind::User,
-                "u",
-                &["analytics:read", "orders.write", "a-b_c", "admin:*"],
-                60,
-                NOW,
-                None,
-                None
-            )
+            .issue(&IssueRequest::new(TokenKind::User, "u", 60, NOW).scopes(&[
+                "analytics:read",
+                "orders.write",
+                "a-b_c",
+                "admin:*"
+            ]))
             .is_ok());
         assert!(iss
-            .issue(TokenKind::User, "", &[], 60, NOW, None, None)
+            .issue(&IssueRequest::new(TokenKind::User, "", 60, NOW))
             .is_err());
     }
 
