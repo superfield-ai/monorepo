@@ -160,3 +160,8 @@ Mutation testing: 3 of 16 mutants survived the first pass. One test could not te
 ## 2026-09-29: the runbook CLI treats "human" as "has a terminal"
 `melt runbook attest` only counts as a human when stdin is a terminal. An agent or a script has no terminal, so it cannot attest a gate. The operator name and scopes come from `MELT_OPERATOR` and `MELT_OPERATOR_SCOPES`, which anyone with shell access can set. That is a known gap, not a security claim. The fix is to verify a user token through melt-auth, which waits for the HTTP layer.
 Mutation testing: 2 of 4 mutants survived first. The empty-setting rule and the scope pass-through had no test, so an empty-setting case and a full walk to the production cutover gate were added. Both mutants now die.
+
+## 2026-09-29: telemetry uses the tracing crate and no OpenTelemetry crate
+App code emits spans and events through `tracing`, which is the ubiquitous Rust API. It is bought, with `tracing-subscriber` limited to its `registry` feature. The bridge to `episodes` rows is written in melt, about 300 lines, because melt's rows are already the OTLP data model. The `opentelemetry` crates would add a large tree for no gain.
+W3C `traceparent` parsing is written in melt. It is 60 lines, strict about lowercase hex and non-zero ids, and its output is safe inside a SQL comment.
+Mutation testing: 11 of 13 mutants died first. The survivors were the version-character check and the clock-step guard on span end. The guard became a small function with its own test.

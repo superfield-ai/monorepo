@@ -231,7 +231,7 @@ rules:
 - {hash: ab5db7cd8374, id: DEPLOY-C-018, kind: checklist, status: pending, note: ""}
 - {hash: bd28ad6f0308, id: DEPLOY-C-019, kind: checklist, status: pending, note: ""}
 - {hash: d65e70a5425b, id: DEPLOY-C-020, kind: checklist, status: pending, note: ""}
-- {hash: 5ead7b43c21d, id: DEPLOY-C-021, kind: checklist, status: pending, note: ""}
+- {hash: 5ead7b43c21d, id: DEPLOY-C-021, kind: checklist, status: framework, note: "one query by trace_id returns spans and logs; tested end to end from a traceparent header through tracing into Postgres"}
 - {hash: 4905666fc7a6, id: DEPLOY-C-022, kind: checklist, status: pending, note: ""}
 - {hash: d365a1009d3f, id: DEPLOY-C-023, kind: checklist, status: pending, note: ""}
 - {hash: e9edcb824436, id: DEPLOY-C-024, kind: checklist, status: pending, note: ""}

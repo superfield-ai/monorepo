@@ -51,3 +51,6 @@ Crates that arrive through wham are wham's to justify. melt lists them so the lo
 - Name the crate and the melt crate that uses it.
 - Give one sentence on why a rewrite is not worth it.
 - Prefer a crate with no dependencies of its own.
+
+| `tracing`, `tracing-subscriber` (`registry`, `std` only) | `melt-telemetry` | The standard Rust API for spans and events. Bought. The bridge to OTLP-shaped rows is written in melt. |
+| `getrandom` | `melt-telemetry` | Trace and span ids. Already bought for `melt-cred` and `melt-auth`. |

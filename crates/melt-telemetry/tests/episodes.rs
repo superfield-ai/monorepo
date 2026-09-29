@@ -343,3 +343,54 @@ fn the_disable_guard_builds_no_store_and_writes_nothing() {
         ex.shutdown();
     }
 }
+
+#[test]
+fn one_trace_id_runs_from_the_request_header_through_tracing_into_the_database() {
+    use melt_telemetry::bridge::{context_of, TelemetryLayer};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let pg = setup();
+    let ex = std::sync::Arc::new(Exporter::start(
+        store(&pg),
+        ExporterConfig {
+            capacity: 1000,
+            batch: 100,
+            interval: Duration::from_secs(3600),
+        },
+    ));
+    let sub = tracing_subscriber::Registry::default().with(TelemetryLayer::new(
+        ex.clone(),
+        "app",
+        "orders",
+    ));
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let (response_header, tagged) = tracing::subscriber::with_default(sub, || {
+        let span = tracing::info_span!("request", traceparent = incoming, otel.kind = "server");
+        let _g = span.enter();
+        tracing::info!("charged ada@example.com");
+        let ctx = context_of(&span).unwrap();
+        (ctx.to_header(), ctx.tag_query("select 1::text"))
+    });
+    // The tagged query is real SQL to Postgres.
+    let ran = admin(&pg).query(&tagged, &[]).unwrap().rows;
+    assert_eq!(ran, vec![vec![Some("1".into())]]);
+    assert!(ex.flush(Duration::from_secs(20)));
+
+    let rows = admin(&pg)
+        .query(
+            "select s.trace_id, s.parent_span_id, s.kind::text, l.body from episodes.logs l join episodes.spans s using (trace_id)",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(rows[0][1].as_deref(), Some("00f067aa0ba902b7"));
+    assert_eq!(rows[0][2].as_deref(), Some("2"));
+    let body = rows[0][3].clone().unwrap();
+    assert!(!body.contains("ada@example.com"), "{body}");
+    assert!(response_header.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
+}
