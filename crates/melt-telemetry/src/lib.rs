@@ -1,3 +1,13 @@
-//! OTLP receiver, on-disk store, cross-tier trace query, emit layer.
+//! OpenTelemetry-shaped telemetry stored in the app's own Postgres. Blueprint domains: OBS, DEPLOY.
 //!
-//! Scaffold only: no behavior is implemented yet.
+//! No collector, no sidecar, no hosted ingest (OBS-P-003). Spans and logs are written to the `episodes`
+//! schema so they can be joined with code and data in one SQL query (OBS-P-002).
+//!
+//! Built so far: `model` (OTLP-shaped rows and validation), `scrub` (PII removal at the sink),
+//! `store` (the `episodes` schema and batch insert), and `exporter` (buffered, bounded, never blocks the app).
+//! Not built yet: the bridge from the `tracing` and `opentelemetry` crates into the exporter.
+
+pub mod exporter;
+pub mod model;
+pub mod scrub;
+pub mod store;

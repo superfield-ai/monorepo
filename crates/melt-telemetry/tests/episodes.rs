@@ -1,0 +1,345 @@
+//! Telemetry storage and export against real Postgres.
+
+use melt_core::{Config, Redacted};
+use melt_data::init::{default_roles, run, InitPlan};
+use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_telemetry::exporter::{Exporter, ExporterConfig, DISABLE_KEY};
+use melt_telemetry::model::{LogRow, Row, SpanRow};
+use melt_telemetry::store::{apply, Store};
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: user.into(),
+        password: Redacted::new(pw.into()),
+        database: db.into(),
+        timeout: Some(Duration::from_secs(10)),
+    }
+}
+
+fn setup() -> TestPg {
+    let pg = start();
+    let roles = default_roles()
+        .into_iter()
+        .map(|r| (r, Redacted::new("pw".to_string())))
+        .collect();
+    run(&InitPlan {
+        admin: opts(&pg, USER, &pg.password, DATABASE),
+        roles,
+    })
+    .unwrap();
+    apply(&mut admin(&pg), "app_rw").unwrap();
+    pg
+}
+
+fn admin(pg: &TestPg) -> Connection {
+    Connection::connect(&opts(pg, USER, &pg.password, "superfield_app")).unwrap()
+}
+
+fn store(pg: &TestPg) -> Store {
+    Store::new(Pool::new(opts(pg, "app_rw", "pw", "superfield_app"), 2))
+}
+
+fn span(n: u64) -> SpanRow {
+    SpanRow {
+        trace_id: format!("{n:032x}"),
+        span_id: format!("{n:016x}"),
+        parent_span_id: None,
+        name: format!("op-{n}"),
+        kind: 2,
+        start_unix_nano: 1_000 + n as i64,
+        end_unix_nano: 2_000 + n as i64,
+        status_code: 1,
+        status_message: None,
+        attributes: json!({"http.method": "GET"}),
+        resource: json!({"service.name": "t", "melt.tier": "app"}),
+        events: json!([]),
+    }
+}
+
+fn log(n: u64) -> LogRow {
+    LogRow {
+        time_unix_nano: 5_000 + n as i64,
+        severity_number: 9,
+        severity_text: "INFO".into(),
+        body: format!("hello {n}"),
+        trace_id: Some(format!("{n:032x}")),
+        span_id: Some(format!("{n:016x}")),
+        attributes: json!({}),
+        resource: json!({"melt.tier": "app"}),
+    }
+}
+
+fn count(pg: &TestPg, table: &str) -> i64 {
+    admin(pg)
+        .query(&format!("select count(*)::text from episodes.{table}"), &[])
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn store_scrubs_validates_dedupes_and_joins_logs_to_spans() {
+    let pg = setup();
+    let st = store(&pg);
+    let mut leaky = span(1);
+    leaky.attributes = json!({"user.email": "ada@example.com", "note": "call ada@example.com re 123-45-6789", "http.route": "/orders"});
+    leaky.events = json!([{"name": "auth", "attributes": {"Authorization": "Bearer abc.def"}}]);
+    let mut bad = span(2);
+    bad.trace_id = "nope".into();
+    let mut leaky_log = log(1);
+    leaky_log.body = "card 4111 1111 1111 1111 declined for ada@example.com".into();
+
+    let (w, rejected) = st
+        .write(&[
+            Row::Span(leaky.clone()),
+            Row::Span(bad),
+            Row::Log(leaky_log),
+        ])
+        .unwrap();
+    assert_eq!((w.spans, w.logs, rejected), (1, 1, 1));
+
+    // No PII at rest, in any column.
+    let dump = admin(&pg)
+        .query("select coalesce(string_agg(attributes::text || events::text || name, '|'), '') || (select coalesce(string_agg(body || attributes::text, '|'), '') from episodes.logs) from episodes.spans", &[])
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    for leak in ["ada@example.com", "123-45-6789", "4111", "abc.def"] {
+        assert!(!dump.contains(leak), "{leak} leaked: {dump}");
+    }
+    assert!(dump.contains("/orders"), "harmless attributes survive");
+
+    // Idempotent: the same span again writes nothing new.
+    let (again, _) = st.write(&[Row::Span(leaky)]).unwrap();
+    assert_eq!(again.spans, 0);
+    assert_eq!(count(&pg, "spans"), 1);
+
+    // Logs join to spans on trace_id in one query (OBS-C-004).
+    let joined = admin(&pg).query("select s.name, l.severity_text from episodes.logs l join episodes.spans s using (trace_id)", &[]).unwrap().rows;
+    assert_eq!(joined, vec![vec![Some("op-1".into()), Some("INFO".into())]]);
+}
+
+#[test]
+fn indexes_and_the_app_role_boundary() {
+    let pg = setup();
+    let idx = admin(&pg)
+        .query("select string_agg(indexname, ',' order by indexname) from pg_indexes where schemaname = 'episodes'", &[])
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    for needed in [
+        "logs_trace",
+        "spans_status_error",
+        "spans_start",
+        "spans_pkey",
+    ] {
+        assert!(idx.contains(needed), "missing {needed}: {idx}");
+    }
+    // Re-applying is a no-op.
+    apply(&mut admin(&pg), "app_rw").unwrap();
+    // The app role reads, writes, and deletes telemetry but cannot change the schema.
+    let mut app = Connection::connect(&opts(&pg, "app_rw", "pw", "superfield_app")).unwrap();
+    store(&pg).write(&[Row::Span(span(3))]).unwrap();
+    assert_eq!(
+        app.query("select count(*)::text from episodes.spans", &[])
+            .unwrap()
+            .rows[0][0]
+            .as_deref(),
+        Some("1")
+    );
+    app.query(
+        "insert into episodes.analysis_cursor (name, last_unix_nano) values ('errors', 5)",
+        &[],
+    )
+    .unwrap();
+    for sql in [
+        "alter table episodes.spans add column x int",
+        "drop table episodes.logs",
+        "create table episodes.sneaky (x int)",
+        "truncate episodes.spans",
+    ] {
+        assert_eq!(
+            app.query(sql, &[]).err().unwrap().sqlstate(),
+            Some("42501"),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn prune_removes_only_old_telemetry() {
+    let pg = setup();
+    let st = store(&pg);
+    st.write(&[
+        Row::Span(span(1)),
+        Row::Span(span(900_000)),
+        Row::Log(log(1)),
+        Row::Log(log(900_000)),
+    ])
+    .unwrap();
+    let removed = st.prune_before(10_000).unwrap();
+    assert_eq!((removed.spans, removed.logs), (1, 1));
+    assert_eq!((count(&pg, "spans"), count(&pg, "logs")), (1, 1));
+}
+
+#[test]
+fn exporter_flushes_on_batch_size_flush_call_and_shutdown() {
+    let pg = setup();
+    // An hour-long interval proves the batch-size trigger, not the timer, does the first write.
+    let ex = Exporter::start(
+        store(&pg),
+        ExporterConfig {
+            capacity: 1000,
+            batch: 5,
+            interval: Duration::from_secs(3600),
+        },
+    );
+    for n in 1..=5 {
+        assert!(ex.submit(Row::Span(span(n))));
+    }
+    wait_for("the batch-size flush", || count(&pg, "spans") == 5);
+
+    // Fewer than a batch waits until flush is called.
+    ex.submit(Row::Log(log(1)));
+    ex.submit(Row::Log(log(2)));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        count(&pg, "logs"),
+        0,
+        "below the batch size and before the interval, nothing is written"
+    );
+    assert!(ex.flush(Duration::from_secs(20)));
+    assert_eq!(count(&pg, "logs"), 2);
+
+    // Shutdown writes what is left.
+    ex.submit(Row::Span(span(10)));
+    ex.submit(Row::Span(span(11)));
+    let stats_before = ex.stats();
+    ex.shutdown();
+    assert_eq!(count(&pg, "spans"), 7);
+    assert_eq!(stats_before.dropped, 0);
+}
+
+#[test]
+fn a_full_queue_drops_the_oldest_and_counts_it_and_submit_never_blocks() {
+    let pg = setup();
+    let ex = Exporter::start(
+        store(&pg),
+        ExporterConfig {
+            capacity: 3,
+            batch: 1000,
+            interval: Duration::from_secs(3600),
+        },
+    );
+    let started = Instant::now();
+    let kept: Vec<bool> = (1..=6).map(|n| ex.submit(Row::Span(span(n)))).collect();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "submit must not block"
+    );
+    assert_eq!(kept, [true, true, true, false, false, false]);
+    assert_eq!(ex.stats().dropped, 3);
+    assert!(ex.flush(Duration::from_secs(20)));
+    // The newest three survived.
+    let ids = admin(&pg)
+        .query(
+            "select string_agg(name, ',' order by name) from episodes.spans",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert_eq!(ids, "op-4,op-5,op-6");
+    let s = ex.stats();
+    assert_eq!((s.submitted, s.written_spans, s.dropped), (6, 3, 3));
+}
+
+#[test]
+fn failed_writes_keep_the_rows_and_a_later_flush_delivers_them() {
+    let pg = setup();
+    let ex = Exporter::start(
+        store(&pg),
+        ExporterConfig {
+            capacity: 100,
+            batch: 100,
+            interval: Duration::from_millis(100),
+        },
+    );
+    // Break writes the way a real outage would: the app role loses INSERT.
+    admin(&pg)
+        .batch_execute("revoke insert on episodes.spans from app_rw")
+        .unwrap();
+    for n in 1..=4 {
+        ex.submit(Row::Span(span(n)));
+    }
+    wait_for("a recorded flush error", || ex.stats().flush_errors >= 1);
+    assert_eq!(count(&pg, "spans"), 0);
+    assert_eq!(ex.stats().dropped, 0, "failed rows are kept, not dropped");
+    // Restore and confirm every row arrives, once.
+    admin(&pg)
+        .batch_execute("grant insert on episodes.spans to app_rw")
+        .unwrap();
+    wait_for("the retry to land", || count(&pg, "spans") == 4);
+    assert!(ex.flush(Duration::from_secs(20)));
+    assert_eq!(count(&pg, "spans"), 4);
+    assert_eq!(ex.stats().written_spans, 4);
+}
+
+#[test]
+fn the_disable_guard_builds_no_store_and_writes_nothing() {
+    let pg = setup();
+    let built = AtomicBool::new(false);
+    let off = Config::from_pairs([(DISABLE_KEY, "1")]);
+    let ex = Exporter::from_config(
+        &off,
+        || {
+            built.store(true, Ordering::SeqCst);
+            store(&pg)
+        },
+        ExporterConfig::default(),
+    );
+    assert!(!ex.is_enabled());
+    assert!(
+        !built.load(Ordering::SeqCst),
+        "the store must not even be constructed"
+    );
+    for n in 1..=10 {
+        ex.submit(Row::Span(span(n)));
+        ex.submit(Row::Log(log(n)));
+    }
+    assert!(ex.flush(Duration::from_secs(1)));
+    assert_eq!(ex.stats(), Default::default());
+    ex.shutdown();
+    assert_eq!(
+        (count(&pg, "spans"), count(&pg, "logs")),
+        (0, 0),
+        "zero rows"
+    );
+
+    // Not set, or set to an empty string: telemetry is on.
+    for on in [Config::default(), Config::from_pairs([(DISABLE_KEY, "")])] {
+        let ex = Exporter::from_config(&on, || store(&pg), ExporterConfig::default());
+        assert!(ex.is_enabled());
+        ex.shutdown();
+    }
+}
