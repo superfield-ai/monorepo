@@ -569,6 +569,7 @@ dependencies = [
  "melt-core",
  "melt-cred",
  "melt-runbook",
+ "melt-test",
  "melt-worker",
  "serde-saphyr",
  "serde_json",
@@ -696,6 +697,14 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "melt-test"
+version = "0.1.0"
+dependencies = [
+ "melt-telemetry",
+ "serde_json",
 ]
 
 [[package]]

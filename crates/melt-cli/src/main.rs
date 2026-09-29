@@ -1,4 +1,4 @@
-//! `melt` command line. Today: `melt new`, `melt check`, `melt runbook validate|emit`, `melt new-upgrade`, and `melt doctor`.
+//! `melt` command line. Today: `melt new`, `melt check`, `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, and `melt fixtures check`.
 
 mod doctor;
 mod ledger;
@@ -69,6 +69,37 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("lint-tests") => {
+            let root = args.get(1).map(String::as_str).unwrap_or(".");
+            let found = melt_test::lint::scan(Path::new(root));
+            for f in &found {
+                eprintln!("error: test code holds a double: {f}");
+            }
+            if found.is_empty() {
+                println!("lint-tests: no doubles");
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("fixtures") if args.get(1).map(String::as_str) == Some("check") => {
+            let dir = args.get(2).map(String::as_str).unwrap_or("tests/fixtures");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let problems =
+                melt_test::check_dir(Path::new(dir), now, melt_test::fixtures::MAX_AGE_DAYS);
+            for p in &problems {
+                eprintln!("error: {p}");
+            }
+            if problems.is_empty() {
+                println!("fixtures: all current");
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
         Some("doctor") => {
             let root = args.get(1).map(String::as_str).unwrap_or(".");
             let found = doctor::check(Path::new(root), &doctor::path_dirs());
@@ -120,7 +151,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt doctor [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
+        "usage: melt new <name> | melt check [--strict] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
     );
     ExitCode::from(2)
 }

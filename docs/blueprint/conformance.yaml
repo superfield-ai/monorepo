@@ -1148,14 +1148,14 @@ rules:
 - {hash: b8b90c432e76, id: TEST-C-015, kind: checklist, status: pending, note: ""}
 - {hash: 8ff4458283c5, id: TEST-C-016, kind: checklist, status: pending, note: ""}
 - {hash: b70f8063710d, id: TEST-C-017, kind: checklist, status: pending, note: ""}
-- {hash: 757f0cb7f942, id: TEST-C-018, kind: checklist, status: pending, note: ""}
+- {hash: 757f0cb7f942, id: TEST-C-018, kind: checklist, status: lint, note: "melt lint-tests scans test code and dev-dependencies for mock, jest.fn, vi.fn, sinon, and faux, and runs in scripts/verify.sh; tested on each kind and each skip"}
 - {hash: 05d7d8bf3011, id: TEST-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 44b95721cd57, id: TEST-C-020, kind: checklist, status: pending, note: ""}
 - {hash: 15aa30217ba8, id: TEST-C-021, kind: checklist, status: pending, note: ""}
 - {hash: a9aac2bccf29, id: TEST-C-022, kind: checklist, status: pending, note: ""}
 - {hash: 904267ec78f8, id: TEST-C-023, kind: checklist, status: pending, note: ""}
 - {hash: a4f8d9204053, id: TEST-C-024, kind: checklist, status: pending, note: ""}
-- {hash: 2e780501c8e9, id: TEST-C-025, kind: checklist, status: pending, note: ""}
+- {hash: 2e780501c8e9, id: TEST-C-025, kind: checklist, status: lint, note: "melt fixtures check fails on any fixture older than 30 days, dated in the future, damaged, or holding data the scrubber removes"}
 - {hash: d4e204527e22, id: TEST-C-026, kind: checklist, status: pending, note: ""}
 - {hash: 1be4caaaa2b1, id: TEST-C-027, kind: checklist, status: pending, note: ""}
 - {hash: 510e8a346547, id: TEST-C-028, kind: checklist, status: pending, note: ""}
