@@ -73,7 +73,7 @@ fn card_like(run: &str) -> bool {
             }
         })
         .sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// Replace email-like, SSN-like, card-like, and bearer-token-like substrings.
