@@ -1847,9 +1847,10 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
         destination_ref: None,
         staging_ref: None,
         candidate_oid: None,
-        operation_id: None,
+        idempotency_key: "key-s2".to_string(),
+        now: 1000,
     };
-    let e2 = engine2.begin(intent2, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
+    let e2 = engine2.begin(&intent2, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
     assert!(e2.is_err());
     
     // Start reaper
@@ -1873,8 +1874,9 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
         destination_ref: None,
         staging_ref: None,
         candidate_oid: None,
-        operation_id: None,
+        idempotency_key: "key-s3".to_string(),
+        now: 2000,
     };
-    let e3 = engine2.begin(intent3, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
+    let e3 = engine2.begin(&intent3, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
     assert!(e3.is_ok(), "Slot should be freed after lease expiry");
 }
