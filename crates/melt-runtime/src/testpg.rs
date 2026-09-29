@@ -45,7 +45,7 @@ pub struct TestPg {
     pub password: String,
 }
 
-fn docker(args: &[&str]) -> Result<String, String> {
+pub(crate) fn docker(args: &[&str]) -> Result<String, String> {
     let out = Command::new("docker")
         .args(args)
         .output()
@@ -57,7 +57,7 @@ fn docker(args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn random_password() -> std::io::Result<String> {
+pub(crate) fn random_password() -> std::io::Result<String> {
     use std::io::Read;
     let mut raw = [0u8; 12];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
