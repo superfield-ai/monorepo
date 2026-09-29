@@ -75,7 +75,7 @@ rules:
 - {hash: 63fce4c14f99, id: AUTH-C-021, kind: checklist, status: pending, note: ""}
 - {hash: b1c33c5ad6b9, id: AUTH-C-022, kind: checklist, status: pending, note: ""}
 - {hash: cf924b57504f, id: AUTH-C-023, kind: checklist, status: pending, note: ""}
-- {hash: e2110b5f1e53, id: AUTH-C-024, kind: checklist, status: pending, note: ""}
+- {hash: e2110b5f1e53, id: AUTH-C-024, kind: checklist, status: framework, note: "melt-auth::ratelimit progressive delay: three free failures, then 1s doubling to a 300s cap, cleared by success and forgiven after idle time; mutation-tested"}
 - {hash: 80d3c4308a7a, id: AUTH-C-025, kind: checklist, status: pending, note: ""}
 - {hash: 4f24092b5eea, id: AUTH-C-026, kind: checklist, status: framework, note: "revoking an agent, worker, or delegated token takes effect at once on every process; only user tokens are cached, for at most 60 seconds; tested"}
 - {hash: b8943d5ab2c1, id: AUTH-C-027, kind: checklist, status: pending, note: ""}
@@ -107,7 +107,7 @@ rules:
 - {hash: 6209f9dcbb96, id: AUTH-T-003, kind: threat, status: pending, note: ""}
 - {hash: ba558b0ef32a, id: AUTH-T-004, kind: threat, status: pending, note: ""}
 - {hash: 6db7c60cbba6, id: AUTH-T-005, kind: threat, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
-- {hash: 51b316e8cf7f, id: AUTH-T-006, kind: threat, status: pending, note: ""}
+- {hash: 51b316e8cf7f, id: AUTH-T-006, kind: threat, status: framework, note: "melt-auth::ratelimit token buckets keyed by client address and by account, plus LoginGuard combining both; one address cannot stuff many accounts and one account cannot be guessed from many addresses; mutation-tested"}
 - {hash: b23a5949b8dc, id: AUTH-T-007, kind: threat, status: pending, note: ""}
 - {hash: 2bc0827e581f, id: AUTH-T-008, kind: threat, status: pending, note: ""}
 - {hash: 5a23762c9b47, id: AUTH-T-009, kind: threat, status: pending, note: ""}
@@ -572,8 +572,8 @@ rules:
 - {hash: 0f35c3dd7814, id: IMPL-AUTH-RS-014, kind: implementation, status: pending, note: ""}
 - {hash: 4159e982e108, id: IMPL-AUTH-RS-015, kind: implementation, status: pending, note: ""}
 - {hash: e5054dce48f5, id: IMPL-AUTH-RS-016, kind: implementation, status: pending, note: ""}
-- {hash: f6f5f547bb91, id: IMPL-AUTH-RS-017, kind: implementation, status: pending, note: ""}
-- {hash: 2b2cdeead4c1, id: IMPL-AUTH-RS-018, kind: implementation, status: pending, note: ""}
+- {hash: f6f5f547bb91, id: IMPL-AUTH-RS-017, kind: implementation, status: framework, note: "melt-auth::ratelimit token buckets keyed by client address and by account, plus LoginGuard combining both; one address cannot stuff many accounts and one account cannot be guessed from many addresses; mutation-tested"}
+- {hash: 2b2cdeead4c1, id: IMPL-AUTH-RS-018, kind: implementation, status: framework, note: "melt-auth::ratelimit progressive delay: three free failures, then 1s doubling to a 300s cap, cleared by success and forgiven after idle time; mutation-tested"}
 - {hash: d38b10aa9a83, id: IMPL-AUTH-RS-019, kind: implementation, status: framework, note: "Principal::has_scope matches exact scopes and suffix wildcards only; RequireScope-style check via require_scope"}
 - {hash: 01f6414634e0, id: IMPL-AUTH-RS-020, kind: implementation, status: pending, note: ""}
 - {hash: e08213b8244f, id: IMPL-AUTH-RS-021, kind: implementation, status: pending, note: ""}

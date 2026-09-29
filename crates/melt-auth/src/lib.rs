@@ -2,7 +2,9 @@
 //!
 //! Built so far: `token` (ES256 tokens with a pinned algorithm, four credential classes, capped lifetimes) and
 //! `authenticator` (durable revocation, single-use delegated tokens, principals and scopes).
-//! Not built yet: passkeys, cookies, rate limits, recovery, M-of-N.
+//! `ratelimit` (token buckets and progressive delay for the login path).
+//! Not built yet: passkeys, cookies, recovery, M-of-N.
 
 pub mod authenticator;
+pub mod ratelimit;
 pub mod token;

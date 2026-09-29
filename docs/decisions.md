@@ -94,3 +94,9 @@ Cost: one indexed primary-key lookup per agent or worker request.
 
 ## 2026-09-29: test timeouts are 30 seconds
 An auth test failed once on a 5 second query timeout while the shared host had a load average above 30. All integration test connection timeouts are now 30 seconds. Two consecutive runs of the auth suite passed. TEST-C-021 says zero flaky tests, so a failure that does not reproduce is treated as a flake to fix, not to rerun past.
+
+## 2026-09-29: progressive delay with a cap, not lockout, and per-process limits
+Choice: after three free failures the wait doubles from one second up to a five minute cap, per client address and per account. Success clears it. Ten idle minutes forgive it.
+Reason: a hard lockout lets anyone lock a victim out by failing on purpose (AUTH-T-006 is about stuffing, but lockout is its own denial of service). A capped, growing delay slows a guesser to about 12 tries an hour and costs a victim at most five minutes.
+Known limit: counters live in each process. Behind N servers the effective ceiling is N times higher until a shared limiter exists. The blueprint's version has the same limit. Listed in the plan as open work.
+Test method: the limiter was mutation-tested. Twelve of fourteen mutants died on the first pass. The two survivors exposed real gaps (the reset window at check time and which of two waits the guard reports), so two tests were added and every mutant now dies.
