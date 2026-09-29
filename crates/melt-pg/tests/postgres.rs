@@ -1,6 +1,6 @@
 //! Runs against a real Postgres in a throwaway container on a random port (blueprint TEST-P-001, ENV-P-005).
 //! The container comes from `melt_runtime::testpg`.
-//! Set `MELT_REQUIRE_DOCKER=1` in CI so a missing Docker fails the run instead of skipping.
+//! A missing Docker fails the run. `MELT_ALLOW_NO_DOCKER=1` skips locally only.
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection, PgError};
