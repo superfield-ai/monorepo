@@ -641,3 +641,208 @@ fn no_step_of_the_state_machine_works_on_an_expired_claim() {
         );
     }
 }
+
+fn make_views(env: &Env, types: &[&str]) {
+    for t in types {
+        melt_queue::views::create_type_view(&mut env.admin(), t, "app_rw").unwrap();
+    }
+}
+
+#[test]
+fn a_type_view_shows_only_its_type_and_only_safe_columns() {
+    use melt_queue::views::VIEW_COLUMNS;
+    let env = Env::new();
+    make_views(&env, &["coding", "analysis"]);
+    make_views(&env, &["coding"]); // refreshing is safe
+    let q = env.queue();
+    let coding = q
+        .enqueue(&NewTask::new(
+            "coding",
+            "review",
+            &json!({"pr": "p1"}),
+            "v-1",
+        ))
+        .unwrap();
+    let analysis = q
+        .enqueue(&NewTask::new(
+            "analysis",
+            "score",
+            &json!({"doc_id": "d1"}),
+            "v-2",
+        ))
+        .unwrap();
+
+    // The columns are exactly the safe list, in order, and none of the sensitive ones exist.
+    let cols: Vec<String> = env
+        .admin()
+        .query("select column_name from information_schema.columns where table_name = 'task_queue_view_coding' order by ordinal_position", &[])
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|r| r[0].clone())
+        .collect();
+    assert_eq!(
+        cols,
+        VIEW_COLUMNS
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+    );
+    for hidden in [
+        "claim_token",
+        "claimed_by",
+        "claimed_at",
+        "claim_expires_at",
+        "last_error",
+        "idempotency_key",
+    ] {
+        assert!(!cols.contains(&hidden.to_string()), "{hidden} is exposed");
+    }
+
+    // A type sees its own task and never another type's, whatever the id.
+    let mine = q.task_view("coding", &coding.id).unwrap().unwrap();
+    assert_eq!(
+        (mine.job_type.as_str(), mine.status.as_str()),
+        ("review", "pending")
+    );
+    assert_eq!(mine.payload, json!({"pr": "p1"}));
+    assert_eq!(q.task_view("coding", &analysis.id).unwrap(), None);
+    assert_eq!(q.task_view("analysis", &coding.id).unwrap(), None);
+    assert!(q.task_view("analysis", &analysis.id).unwrap().is_some());
+
+    // The rows behind the view do carry a claim token, so the exclusion is the view's doing.
+    let claimed = q.claim("coding", "w1", 60).unwrap().unwrap();
+    assert!(!claimed.token.is_empty());
+    let after = q.task_view("coding", &coding.id).unwrap().unwrap();
+    assert_eq!((after.status.as_str(), after.attempts), ("claimed", 1));
+    let base_has_token = env
+        .admin()
+        .query(
+            "select count(*)::text from task_queue where claim_token is not null",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert_eq!(base_has_token, "1");
+}
+
+#[test]
+fn the_view_is_a_security_barrier() {
+    let env = Env::new();
+    make_views(&env, &["coding"]);
+    let opts = env
+        .admin()
+        .query("select coalesce(array_to_string(reloptions, ','), '') from pg_class where relname = 'task_queue_view_coding'", &[])
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert!(opts.contains("security_barrier=true"), "{opts}");
+}
+
+#[test]
+fn pending_counts_are_per_type_and_skip_backed_off_and_claimed_tasks() {
+    let env = Env::new();
+    make_views(&env, &["coding", "analysis"]);
+    let q = env.queue();
+    for i in 0..3 {
+        q.enqueue(&NewTask::new(
+            "coding",
+            "review",
+            &json!({"n": i}),
+            &format!("c-{i}"),
+        ))
+        .unwrap();
+    }
+    q.enqueue(&NewTask::new("analysis", "score", &json!({"n": 0}), "a-0"))
+        .unwrap();
+    assert_eq!(
+        (
+            q.pending_count("coding").unwrap(),
+            q.pending_count("analysis").unwrap()
+        ),
+        (3, 1)
+    );
+    let taken = q.claim("coding", "w1", 60).unwrap().unwrap();
+    assert_eq!(
+        q.pending_count("coding").unwrap(),
+        2,
+        "a claimed task is not pending"
+    );
+    env.sql(
+        "update task_queue set run_after = now() + interval '1 hour' where id = (select id from task_queue where agent_type = 'coding' and status = 'pending' limit 1)"
+    );
+    assert_eq!(
+        q.pending_count("coding").unwrap(),
+        1,
+        "a task backed off into the future is not runnable"
+    );
+    assert_eq!(q.pending_count("analysis").unwrap(), 1);
+    let _ = taken;
+}
+
+#[test]
+fn a_type_without_a_view_is_not_a_registered_type_and_bad_names_are_refused() {
+    let env = Env::new();
+    let q = env.queue();
+    make_views(&env, &["coding"]);
+    let e = q.pending_count("research").unwrap_err();
+    assert!(
+        matches!(&e, QueueError::Invalid(m) if m.contains("no view")),
+        "{e}"
+    );
+    assert!(q
+        .task_view("research", "00000000-0000-0000-0000-000000000000")
+        .is_err());
+    for bad in [
+        "",
+        "Coding",
+        "a-b",
+        "a'; drop table task_queue; --",
+        &"x".repeat(41),
+    ] {
+        assert!(q.pending_count(bad).is_err(), "{bad}");
+        assert!(
+            melt_queue::views::create_type_view(&mut env.admin(), bad, "app_rw").is_err(),
+            "{bad}"
+        );
+    }
+    let still = env
+        .admin()
+        .query("select count(*)::text from task_queue", &[])
+        .unwrap();
+    assert_eq!(still.rows[0][0].as_deref(), Some("0"), "the table survived");
+}
+
+#[test]
+fn the_grant_gives_a_role_the_view_and_not_the_table() {
+    let env = Env::new();
+    env.sql("create role viewer_x login password 'pw'; grant connect on database superfield_app to viewer_x; grant usage on schema public to viewer_x");
+    let q = env.queue();
+    q.enqueue(&NewTask::new(
+        "coding",
+        "review",
+        &json!({"pr": "p1"}),
+        "g-1",
+    ))
+    .unwrap();
+    melt_queue::views::create_type_view(&mut env.admin(), "coding", "viewer_x").unwrap();
+    let mut viewer =
+        Connection::connect(&opts(&env.pg, "viewer_x", "pw", "superfield_app")).unwrap();
+    let rows = viewer
+        .query("select job_type from task_queue_view_coding", &[])
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Some("review".to_string())]]);
+    let denied = viewer
+        .query("select id from task_queue", &[])
+        .err()
+        .unwrap();
+    assert_eq!(
+        denied.sqlstate(),
+        Some("42501"),
+        "no access to the base table"
+    );
+}

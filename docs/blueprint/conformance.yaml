@@ -1106,7 +1106,7 @@ rules:
 - {hash: 8660c94a5a85, id: TQ-D-001, kind: design_pattern, status: framework, note: "melt-queue: one task_queue table with the fixed columns, status CHECK, partial indexes; tested on real Postgres"}
 - {hash: 7801939f0c57, id: TQ-D-002, kind: design_pattern, status: framework, note: "status machine pending, claimed, running, submitting, completed, dead enforced by guarded updates; there is no cancel state; tested"}
 - {hash: 0a1dff1eb92b, id: TQ-D-003, kind: design_pattern, status: framework, note: "claims expire, a sweep returns them to the queue with an audit entry each, and a zombie worker cannot finish a swept task because the token changed; tested"}
-- {hash: e9256535c69a, id: TQ-D-004, kind: design_pattern, status: pending, note: ""}
+- {hash: e9256535c69a, id: TQ-D-004, kind: design_pattern, status: framework, note: "melt-queue::views creates task_queue_view_<type> filtered by agent type with only safe columns and security_barrier; the API reads status and pending counts through it; a type without a view is refused; tested on real Postgres"}
 - {hash: 869d373d9461, id: TQ-D-005, kind: design_pattern, status: framework, note: "a trigger notifies task_queue_<agent_type> on insert and on return to pending; only the matching listener hears it; claim polling works with no listener"}
 - {hash: 2e8c0bffa8d2, id: TQ-D-006, kind: design_pattern, status: framework, note: "claims and priority order are per agent type; ordering is priority then created_at"}
 - {hash: 05868a1ea754, id: TQ-D-007, kind: design_pattern, status: pending, note: ""}

@@ -13,6 +13,8 @@
 //!   the task after someone else took it (TQ-T-001).
 //! - Inserting a pending task notifies the channel for its agent type. Polling stays the source of truth (TQ-P-005, TQ-X-004).
 
+pub mod views;
+
 use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_data::audit::{AuditError, AuditLog};
 use melt_pg::escape::quote_ident;
