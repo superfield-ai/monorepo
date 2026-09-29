@@ -1,0 +1,739 @@
+//! ES256 tokens with a pinned algorithm (blueprint AUTH-P-009, AUTH-D-002, AUTH-X-002, AUTH-X-001, IMPL-AUTH-RS-005/006/030).
+//!
+//! Written here on purpose and small. The blueprint forbids a general JWT library because such libraries
+//! read the algorithm from the token and have shipped `alg: none` and HS256-key-confusion bugs. This module
+//! has one algorithm, fixed in code. The header's `alg` is never used to choose anything: it must equal
+//! `ES256` or the token is refused. The signature primitive is `p256`, a named crypto exception.
+//!
+//! Wire format: `base64url(header).base64url(payload).base64url(r || s)`, no padding, 64 byte signature.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use p256::ecdsa::signature::{Signer as _, Verifier as _};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// The only algorithm. Not configurable at runtime (AUTH-C-023).
+pub const ALG: &str = "ES256";
+pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
+/// How far in the future an `iat` may be, to allow for clock drift between hosts.
+pub const CLOCK_SKEW_SECS: u64 = 30;
+const MAX_SCOPES: usize = 64;
+const MAX_SCOPE_LEN: usize = 128;
+
+/// The four credential classes. They never merge (AUTH-P-004). Twin access is a scope, not a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    User,
+    Agent,
+    Worker,
+    Delegated,
+}
+
+impl TokenKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TokenKind::User => "user",
+            TokenKind::Agent => "agent",
+            TokenKind::Worker => "worker",
+            TokenKind::Delegated => "delegated",
+        }
+    }
+
+    fn parse(s: &str) -> Option<TokenKind> {
+        Some(match s {
+            "user" => TokenKind::User,
+            "agent" => TokenKind::Agent,
+            "worker" => TokenKind::Worker,
+            "delegated" => TokenKind::Delegated,
+            _ => return None,
+        })
+    }
+
+    /// Longest lifetime this class may have, in seconds (AUTH-P-003, AUTH-C-010, WORKER-P-006).
+    pub fn max_ttl_secs(self) -> u64 {
+        match self {
+            TokenKind::User => 3600,
+            TokenKind::Agent => 24 * 3600,
+            TokenKind::Worker => 24 * 3600,
+            TokenKind::Delegated => 15 * 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claims {
+    /// Subject: a user id, an agent id, or a worker id, as a string.
+    pub sub: String,
+    /// Unique token id, a UUID. Revocation and single-use track this.
+    pub jti: String,
+    pub kind: TokenKind,
+    pub scopes: Vec<String>,
+    pub iat: u64,
+    pub exp: u64,
+    /// Delegated tokens only: the task this token is bound to (WORKER-D-002).
+    pub task_id: Option<String>,
+    /// Delegated tokens only: the principal the executing worker acts for (AUTH-D-004).
+    pub on_behalf_of: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TokenError {
+    /// Malformed, wrong algorithm, bad signature, or unreadable claims. Deliberately one bucket so callers
+    /// cannot leak which check failed (AUTH-C-032).
+    Invalid,
+    Expired,
+    /// Refused at issue time.
+    BadRequest(&'static str),
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenError::Invalid => write!(f, "invalid token"),
+            TokenError::Expired => write!(f, "token expired"),
+            TokenError::BadRequest(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn valid_scope(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_SCOPE_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-' | b'*'))
+}
+
+pub struct KeyHolder {
+    key: SigningKey,
+    kid: String,
+}
+
+/// Signs tokens. Holds one private key.
+pub struct Issuer(KeyHolder);
+
+impl Issuer {
+    /// `kid` names the key so a verifier holding several can pick the right one. It selects a key, never an algorithm.
+    pub fn new(key: SigningKey, kid: &str) -> Issuer {
+        Issuer(KeyHolder {
+            key,
+            kid: kid.to_string(),
+        })
+    }
+
+    pub fn verifying_key(&self) -> VerifyingKey {
+        *self.0.key.verifying_key()
+    }
+
+    pub fn kid(&self) -> &str {
+        &self.0.kid
+    }
+
+    /// Issue a token. The lifetime is capped by class, and delegated tokens must name a task and a principal.
+    pub fn issue(
+        &self,
+        kind: TokenKind,
+        sub: &str,
+        scopes: &[&str],
+        ttl_secs: u64,
+        now: u64,
+        task_id: Option<&str>,
+        on_behalf_of: Option<&str>,
+    ) -> Result<(String, Claims), TokenError> {
+        if sub.is_empty() || sub.len() > 256 {
+            return Err(TokenError::BadRequest(
+                "subject must be 1 to 256 characters",
+            ));
+        }
+        if ttl_secs == 0 || ttl_secs > kind.max_ttl_secs() {
+            return Err(TokenError::BadRequest(
+                "lifetime exceeds the maximum for this token class",
+            ));
+        }
+        if scopes.len() > MAX_SCOPES || !scopes.iter().all(|s| valid_scope(s)) {
+            return Err(TokenError::BadRequest(
+                "scopes must be short strings of letters, digits, and : . _ - *",
+            ));
+        }
+        match (kind, task_id, on_behalf_of) {
+            (TokenKind::Delegated, Some(_), Some(_)) => {}
+            (TokenKind::Delegated, _, _) => {
+                return Err(TokenError::BadRequest(
+                    "a delegated token needs a task id and a principal",
+                ))
+            }
+            (_, None, None) => {}
+            _ => {
+                return Err(TokenError::BadRequest(
+                    "only delegated tokens carry a task id or a principal",
+                ))
+            }
+        }
+        let claims = Claims {
+            sub: sub.to_string(),
+            jti: uuid::Uuid::new_v4().to_string(),
+            kind,
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            iat: now,
+            exp: now + ttl_secs,
+            task_id: task_id.map(String::from),
+            on_behalf_of: on_behalf_of.map(String::from),
+        };
+        Ok((self.sign(&claims), claims))
+    }
+
+    fn sign(&self, c: &Claims) -> String {
+        let header = json!({ "alg": ALG, "typ": "JWT", "kid": self.0.kid });
+        let mut payload = json!({ "sub": c.sub, "jti": c.jti, "kind": c.kind.as_str(), "scopes": c.scopes, "iat": c.iat, "exp": c.exp });
+        if let Some(t) = &c.task_id {
+            payload["task_id"] = json!(t);
+        }
+        if let Some(p) = &c.on_behalf_of {
+            payload["on_behalf_of"] = json!(p);
+        }
+        let signing_input = format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(payload.to_string().as_bytes())
+        );
+        let sig: Signature = self.0.key.sign(signing_input.as_bytes());
+        format!("{signing_input}.{}", b64(&sig.to_bytes()))
+    }
+}
+
+/// Checks tokens against a set of public keys by `kid`. The algorithm is fixed.
+pub struct Verifier {
+    keys: BTreeMap<String, VerifyingKey>,
+}
+
+impl Verifier {
+    pub fn new(keys: Vec<(String, VerifyingKey)>) -> Verifier {
+        Verifier {
+            keys: keys.into_iter().collect(),
+        }
+    }
+
+    /// Verify signature, algorithm, structure, and expiry. Does not check revocation or scopes.
+    pub fn verify(&self, token: &str, now: u64) -> Result<Claims, TokenError> {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(TokenError::Invalid);
+        }
+        let parts: Vec<&str> = token.split('.').collect();
+        let [h, p, s] = parts[..] else {
+            return Err(TokenError::Invalid);
+        };
+        let header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).map_err(|_| TokenError::Invalid)?)
+                .map_err(|_| TokenError::Invalid)?;
+        let hobj = header.as_object().ok_or(TokenError::Invalid)?;
+        // The header must say ES256 and only carry the fields we write. Anything else, including `jku`, `jwk`,
+        // `x5u`, `crit`, or a second algorithm, is refused rather than interpreted.
+        if hobj.get("alg").and_then(Value::as_str) != Some(ALG)
+            || hobj.get("typ").and_then(Value::as_str) != Some("JWT")
+        {
+            return Err(TokenError::Invalid);
+        }
+        if hobj
+            .keys()
+            .any(|k| !matches!(k.as_str(), "alg" | "typ" | "kid"))
+        {
+            return Err(TokenError::Invalid);
+        }
+        let kid = hobj
+            .get("kid")
+            .and_then(Value::as_str)
+            .ok_or(TokenError::Invalid)?;
+        let key = self.keys.get(kid).ok_or(TokenError::Invalid)?;
+        let sig_bytes = URL_SAFE_NO_PAD.decode(s).map_err(|_| TokenError::Invalid)?;
+        if sig_bytes.len() != 64 {
+            return Err(TokenError::Invalid);
+        }
+        let sig = Signature::from_slice(&sig_bytes).map_err(|_| TokenError::Invalid)?;
+        key.verify(format!("{h}.{p}").as_bytes(), &sig)
+            .map_err(|_| TokenError::Invalid)?;
+
+        // Only now is the payload trusted enough to parse.
+        let payload: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).map_err(|_| TokenError::Invalid)?)
+                .map_err(|_| TokenError::Invalid)?;
+        let claims = parse_claims(&payload).ok_or(TokenError::Invalid)?;
+        if claims.iat > now + CLOCK_SKEW_SECS
+            || claims.exp <= claims.iat
+            || claims.exp - claims.iat > claims.kind.max_ttl_secs()
+        {
+            return Err(TokenError::Invalid);
+        }
+        if claims.exp <= now {
+            return Err(TokenError::Expired);
+        }
+        Ok(claims)
+    }
+}
+
+fn parse_claims(v: &Value) -> Option<Claims> {
+    let o = v.as_object()?;
+    let allowed = [
+        "sub",
+        "jti",
+        "kind",
+        "scopes",
+        "iat",
+        "exp",
+        "task_id",
+        "on_behalf_of",
+    ];
+    if o.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return None;
+    }
+    let text = |k: &str| o.get(k).and_then(Value::as_str).map(String::from);
+    let kind = TokenKind::parse(o.get("kind")?.as_str()?)?;
+    let jti = text("jti")?;
+    uuid::Uuid::parse_str(&jti).ok()?;
+    let scopes: Vec<String> = o
+        .get("scopes")?
+        .as_array()?
+        .iter()
+        .map(|s| s.as_str().map(String::from))
+        .collect::<Option<_>>()?;
+    if scopes.len() > MAX_SCOPES || !scopes.iter().all(|s| valid_scope(s)) {
+        return None;
+    }
+    let (task_id, on_behalf_of) = (text("task_id"), text("on_behalf_of"));
+    match (kind, &task_id, &on_behalf_of) {
+        (TokenKind::Delegated, Some(_), Some(_))
+        | (TokenKind::User | TokenKind::Agent | TokenKind::Worker, None, None) => {}
+        _ => return None,
+    }
+    Some(Claims {
+        sub: text("sub").filter(|s| !s.is_empty())?,
+        jti,
+        kind,
+        scopes,
+        iat: o.get("iat")?.as_u64()?,
+        exp: o.get("exp")?.as_u64()?,
+        task_id,
+        on_behalf_of,
+    })
+}
+
+/// A random P-256 private key from the OS. Loop because a random 32 byte string is a valid scalar with probability just under one.
+pub fn generate_signing_key() -> Result<SigningKey, getrandom::Error> {
+    loop {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b)?;
+        if let Ok(k) = SigningKey::from_slice(&b) {
+            return Ok(k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn pair() -> (Issuer, Verifier) {
+        let iss = Issuer::new(generate_signing_key().unwrap(), "k1");
+        let ver = Verifier::new(vec![("k1".into(), iss.verifying_key())]);
+        (iss, ver)
+    }
+
+    fn user_token(iss: &Issuer) -> (String, Claims) {
+        iss.issue(
+            TokenKind::User,
+            "user-1",
+            &["orders:read"],
+            3600,
+            NOW,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Re-sign arbitrary header and payload JSON with a key, to build hostile tokens.
+    fn forge(key: &SigningKey, header: &Value, payload: &Value) -> String {
+        let input = format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(payload.to_string().as_bytes())
+        );
+        let sig: Signature = key.sign(input.as_bytes());
+        format!("{input}.{}", b64(&sig.to_bytes()))
+    }
+
+    fn good_header() -> Value {
+        json!({"alg": "ES256", "typ": "JWT", "kid": "k1"})
+    }
+
+    fn good_payload() -> Value {
+        json!({"sub": "u", "jti": uuid::Uuid::new_v4().to_string(), "kind": "user", "scopes": [], "iat": NOW, "exp": NOW + 60})
+    }
+
+    #[test]
+    fn round_trip() {
+        let (iss, ver) = pair();
+        let (tok, claims) = user_token(&iss);
+        assert_eq!(tok.split('.').count(), 3);
+        assert_eq!(ver.verify(&tok, NOW + 10).unwrap(), claims);
+    }
+
+    #[test]
+    fn expiry_is_enforced_at_the_boundary() {
+        let (iss, ver) = pair();
+        let (tok, c) = user_token(&iss);
+        assert!(ver.verify(&tok, c.exp - 1).is_ok());
+        assert_eq!(ver.verify(&tok, c.exp), Err(TokenError::Expired));
+        assert_eq!(ver.verify(&tok, c.exp + 1), Err(TokenError::Expired));
+    }
+
+    #[test]
+    fn a_token_from_the_future_is_refused_beyond_the_skew() {
+        let (iss, ver) = pair();
+        let (tok, _) = user_token(&iss);
+        assert!(ver.verify(&tok, NOW - CLOCK_SKEW_SECS).is_ok());
+        assert_eq!(
+            ver.verify(&tok, NOW - CLOCK_SKEW_SECS - 1),
+            Err(TokenError::Invalid)
+        );
+    }
+
+    #[test]
+    fn lifetimes_are_capped_per_class() {
+        let (iss, _) = pair();
+        assert!(iss
+            .issue(TokenKind::User, "u", &[], 3601, NOW, None, None)
+            .is_err());
+        assert!(iss
+            .issue(TokenKind::Agent, "a", &[], 24 * 3600, NOW, None, None)
+            .is_ok());
+        assert!(iss
+            .issue(TokenKind::Agent, "a", &[], 24 * 3600 + 1, NOW, None, None)
+            .is_err());
+        assert!(iss
+            .issue(
+                TokenKind::Delegated,
+                "w",
+                &[],
+                900,
+                NOW,
+                Some("task"),
+                Some("user")
+            )
+            .is_ok());
+        assert!(iss
+            .issue(
+                TokenKind::Delegated,
+                "w",
+                &[],
+                901,
+                NOW,
+                Some("task"),
+                Some("user")
+            )
+            .is_err());
+        assert!(iss
+            .issue(TokenKind::User, "u", &[], 0, NOW, None, None)
+            .is_err());
+    }
+
+    #[test]
+    fn a_verifier_also_enforces_the_cap_against_a_forged_long_lived_token() {
+        let key = generate_signing_key().unwrap();
+        let ver = Verifier::new(vec![("k1".into(), *key.verifying_key())]);
+        let mut p = good_payload();
+        p["kind"] = json!("agent");
+        p["exp"] = json!(NOW + 25 * 3600);
+        assert_eq!(
+            ver.verify(&forge(&key, &good_header(), &p), NOW),
+            Err(TokenError::Invalid)
+        );
+    }
+
+    #[test]
+    fn delegated_tokens_need_task_and_principal_and_others_must_not_have_them() {
+        let (iss, ver) = pair();
+        assert!(iss
+            .issue(TokenKind::Delegated, "w", &[], 60, NOW, None, Some("u"))
+            .is_err());
+        assert!(iss
+            .issue(TokenKind::Delegated, "w", &[], 60, NOW, Some("t"), None)
+            .is_err());
+        assert!(iss
+            .issue(TokenKind::User, "u", &[], 60, NOW, Some("t"), None)
+            .is_err());
+        let (tok, c) = iss
+            .issue(
+                TokenKind::Delegated,
+                "worker-1",
+                &["task:submit"],
+                60,
+                NOW,
+                Some("task-9"),
+                Some("user-1"),
+            )
+            .unwrap();
+        let got = ver.verify(&tok, NOW).unwrap();
+        assert_eq!(
+            (got.task_id.as_deref(), got.on_behalf_of.as_deref()),
+            (Some("task-9"), Some("user-1"))
+        );
+        assert_eq!(got, c);
+    }
+
+    #[test]
+    fn alg_none_and_other_algorithms_are_refused() {
+        let key = generate_signing_key().unwrap();
+        let ver = Verifier::new(vec![("k1".into(), *key.verifying_key())]);
+        for alg in ["none", "None", "HS256", "RS256", "ES384", "es256", ""] {
+            let mut h = good_header();
+            h["alg"] = json!(alg);
+            assert_eq!(
+                ver.verify(&forge(&key, &h, &good_payload()), NOW),
+                Err(TokenError::Invalid),
+                "alg {alg:?}"
+            );
+        }
+        // The classic: alg none with an empty signature.
+        let unsigned = format!(
+            "{}.{}.",
+            b64(br#"{"alg":"none","typ":"JWT","kid":"k1"}"#),
+            b64(good_payload().to_string().as_bytes())
+        );
+        assert_eq!(ver.verify(&unsigned, NOW), Err(TokenError::Invalid));
+        // HS256 key confusion: a MAC keyed with the public key bytes. No HMAC path exists, so it cannot verify.
+        let hs = format!(
+            "{}.{}.{}",
+            b64(br#"{"alg":"HS256","typ":"JWT","kid":"k1"}"#),
+            b64(good_payload().to_string().as_bytes()),
+            b64(&[7u8; 32])
+        );
+        assert_eq!(ver.verify(&hs, NOW), Err(TokenError::Invalid));
+    }
+
+    #[test]
+    fn extra_or_dangerous_header_fields_are_refused() {
+        let key = generate_signing_key().unwrap();
+        let ver = Verifier::new(vec![("k1".into(), *key.verifying_key())]);
+        for extra in ["jku", "jwk", "x5u", "x5c", "crit", "cty", "zip", "b64"] {
+            let mut h = good_header();
+            h[extra] = json!("x");
+            assert_eq!(
+                ver.verify(&forge(&key, &h, &good_payload()), NOW),
+                Err(TokenError::Invalid),
+                "{extra}"
+            );
+        }
+        let mut h = good_header();
+        h["typ"] = json!("JOSE");
+        assert!(ver.verify(&forge(&key, &h, &good_payload()), NOW).is_err());
+        assert!(
+            ver.verify(
+                &forge(&key, &json!({"alg":"ES256","typ":"JWT"}), &good_payload()),
+                NOW
+            )
+            .is_err(),
+            "kid is required"
+        );
+    }
+
+    #[test]
+    fn signatures_are_checked_and_tampering_fails() {
+        let (iss, ver) = pair();
+        let (tok, _) = user_token(&iss);
+        let parts: Vec<&str> = tok.split('.').collect();
+        // Different key.
+        let other = generate_signing_key().unwrap();
+        assert!(ver
+            .verify(&forge(&other, &good_header(), &good_payload()), NOW)
+            .is_err());
+        // Payload swapped for one with a bigger scope list, signature kept.
+        let mut p = good_payload();
+        p["scopes"] = json!(["admin:*"]);
+        let swapped = format!(
+            "{}.{}.{}",
+            parts[0],
+            b64(p.to_string().as_bytes()),
+            parts[2]
+        );
+        assert_eq!(ver.verify(&swapped, NOW), Err(TokenError::Invalid));
+        // Every single-bit flip in the signature fails.
+        let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        for i in [0, 31, 32, 63] {
+            let mut s = sig.clone();
+            s[i] ^= 1;
+            assert!(
+                ver.verify(&format!("{}.{}.{}", parts[0], parts[1], b64(&s)), NOW)
+                    .is_err(),
+                "flip {i}"
+            );
+        }
+        // Truncated and padded signatures.
+        assert!(ver
+            .verify(
+                &format!("{}.{}.{}", parts[0], parts[1], b64(&sig[..63])),
+                NOW
+            )
+            .is_err());
+        assert!(ver
+            .verify(
+                &format!(
+                    "{}.{}.{}",
+                    parts[0],
+                    parts[1],
+                    b64(&[sig.clone(), vec![0]].concat())
+                ),
+                NOW
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn unknown_kid_and_key_rotation() {
+        let old = Issuer::new(generate_signing_key().unwrap(), "2026-01");
+        let new = Issuer::new(generate_signing_key().unwrap(), "2026-07");
+        let both = Verifier::new(vec![
+            ("2026-01".into(), old.verifying_key()),
+            ("2026-07".into(), new.verifying_key()),
+        ]);
+        let only_new = Verifier::new(vec![("2026-07".into(), new.verifying_key())]);
+        let (t_old, _) = user_token(&old);
+        let (t_new, _) = user_token(&new);
+        assert!(both.verify(&t_old, NOW).is_ok() && both.verify(&t_new, NOW).is_ok());
+        assert!(
+            only_new.verify(&t_old, NOW).is_err(),
+            "a retired key stops verifying"
+        );
+        assert!(only_new.verify(&t_new, NOW).is_ok());
+        // A token claiming one kid but signed by the other key fails.
+        let liar = forge(
+            &generate_signing_key().unwrap(),
+            &json!({"alg":"ES256","typ":"JWT","kid":"2026-07"}),
+            &good_payload(),
+        );
+        assert!(only_new.verify(&liar, NOW).is_err());
+    }
+
+    #[test]
+    fn structure_and_claims_are_strict() {
+        let key = generate_signing_key().unwrap();
+        let ver = Verifier::new(vec![("k1".into(), *key.verifying_key())]);
+        let ok = |p: Value| ver.verify(&forge(&key, &good_header(), &p), NOW).is_ok();
+        assert!(ok(good_payload()));
+        for (field, bad) in [
+            ("kind", json!("root")),
+            ("kind", json!(1)),
+            ("jti", json!("not-a-uuid")),
+            ("scopes", json!("a")),
+            ("scopes", json!([1])),
+            ("scopes", json!(["bad scope"])),
+            ("sub", json!("")),
+            ("exp", json!(-1)),
+            ("iat", json!("now")),
+        ] {
+            let mut p = good_payload();
+            p[field] = bad.clone();
+            assert!(!ok(p), "{field} = {bad}");
+        }
+        for missing in ["sub", "jti", "kind", "scopes", "iat", "exp"] {
+            let mut p = good_payload();
+            p.as_object_mut().unwrap().remove(missing);
+            assert!(!ok(p), "missing {missing}");
+        }
+        let mut extra = good_payload();
+        extra["admin"] = json!(true);
+        assert!(!ok(extra), "unknown claims are refused");
+        let mut inverted = good_payload();
+        inverted["exp"] = json!(NOW - 5);
+        assert!(!ok(inverted));
+        // A user token cannot smuggle delegated fields.
+        let mut smuggled = good_payload();
+        smuggled["task_id"] = json!("t");
+        assert!(!ok(smuggled));
+    }
+
+    #[test]
+    fn malformed_tokens_are_refused_without_panicking() {
+        let (_, ver) = pair();
+        for t in [
+            "",
+            ".",
+            "..",
+            "a.b",
+            "a.b.c.d",
+            "!!!.???.***",
+            &"x".repeat(MAX_TOKEN_BYTES + 1),
+            "e30.e30.e30",
+            "eyJ9.e30.AAAA",
+        ] {
+            assert_eq!(
+                ver.verify(t, NOW),
+                Err(TokenError::Invalid),
+                "{:?}",
+                &t[..t.len().min(20)]
+            );
+        }
+    }
+
+    #[test]
+    fn scopes_are_validated_at_issue() {
+        let (iss, _) = pair();
+        for bad in [
+            "",
+            "has space",
+            "semi;colon",
+            "quote\"",
+            &"x".repeat(MAX_SCOPE_LEN + 1),
+        ] {
+            assert!(
+                iss.issue(TokenKind::User, "u", &[bad], 60, NOW, None, None)
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(iss
+            .issue(
+                TokenKind::User,
+                "u",
+                &["analytics:read", "orders.write", "a-b_c", "admin:*"],
+                60,
+                NOW,
+                None,
+                None
+            )
+            .is_ok());
+        assert!(iss
+            .issue(TokenKind::User, "", &[], 60, NOW, None, None)
+            .is_err());
+    }
+
+    #[test]
+    fn token_ids_are_unique() {
+        let (iss, _) = pair();
+        let a = user_token(&iss).1.jti;
+        let b = user_token(&iss).1.jti;
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn errors_do_not_say_which_check_failed() {
+        let (iss, ver) = pair();
+        let (tok, _) = user_token(&iss);
+        let mut bad_sig = tok.clone();
+        bad_sig.pop();
+        bad_sig.push(if tok.ends_with('A') { 'B' } else { 'A' });
+        assert_eq!(
+            ver.verify(&bad_sig, NOW).unwrap_err().to_string(),
+            ver.verify("garbage", NOW).unwrap_err().to_string()
+        );
+    }
+}

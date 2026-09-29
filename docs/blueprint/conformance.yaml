@@ -54,14 +54,14 @@ rules:
 - {hash: ec6383e4a5ef, id: AUTH-A-003, kind: architecture, status: pending, note: ""}
 - {hash: eb8f9a2630ca, id: AUTH-C-001, kind: checklist, status: pending, note: ""}
 - {hash: 022df6c2433d, id: AUTH-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 6d5f068940bd, id: AUTH-C-003, kind: checklist, status: pending, note: ""}
+- {hash: 6d5f068940bd, id: AUTH-C-003, kind: checklist, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 6bb64ef301b9, id: AUTH-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 8a34380aff0a, id: AUTH-C-005, kind: checklist, status: pending, note: ""}
 - {hash: fd3e123e8b7c, id: AUTH-C-006, kind: checklist, status: pending, note: ""}
 - {hash: ea0b6ab72f87, id: AUTH-C-007, kind: checklist, status: pending, note: ""}
-- {hash: 01df602a7a97, id: AUTH-C-008, kind: checklist, status: pending, note: ""}
+- {hash: 01df602a7a97, id: AUTH-C-008, kind: checklist, status: framework, note: "agent token lifetime is capped at 24 hours at issue and re-checked at verify; scopes are claims; tested"}
 - {hash: 4a27dd2618ac, id: AUTH-C-009, kind: checklist, status: pending, note: ""}
-- {hash: da787ad20e22, id: AUTH-C-010, kind: checklist, status: pending, note: ""}
+- {hash: da787ad20e22, id: AUTH-C-010, kind: checklist, status: framework, note: "agent token lifetime is capped at 24 hours at issue and re-checked at verify; scopes are claims; tested"}
 - {hash: 14a49f9d38c7, id: AUTH-C-011, kind: checklist, status: pending, note: ""}
 - {hash: 5735c9a86613, id: AUTH-C-012, kind: checklist, status: pending, note: ""}
 - {hash: a8a0ddb7ccf1, id: AUTH-C-013, kind: checklist, status: pending, note: ""}
@@ -85,7 +85,7 @@ rules:
 - {hash: 67b942f06e0e, id: AUTH-C-031, kind: checklist, status: pending, note: ""}
 - {hash: 6ce9ea582409, id: AUTH-C-032, kind: checklist, status: pending, note: ""}
 - {hash: 91782768755f, id: AUTH-D-001, kind: design_pattern, status: pending, note: ""}
-- {hash: 7a27eb77385c, id: AUTH-D-002, kind: design_pattern, status: pending, note: ""}
+- {hash: 7a27eb77385c, id: AUTH-D-002, kind: design_pattern, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 47fb0e2f6869, id: AUTH-D-003, kind: design_pattern, status: pending, note: ""}
 - {hash: f44eec767f47, id: AUTH-D-004, kind: design_pattern, status: pending, note: ""}
 - {hash: bb7657f78351, id: AUTH-D-005, kind: design_pattern, status: pending, note: ""}
@@ -96,14 +96,14 @@ rules:
 - {hash: 24cd299b632f, id: AUTH-P-001, kind: principle, status: pending, note: ""}
 - {hash: 98659756871c, id: AUTH-P-002, kind: principle, status: pending, note: ""}
 - {hash: adff78a52d6d, id: AUTH-P-003, kind: principle, status: pending, note: ""}
-- {hash: fe40f06bf5c2, id: AUTH-P-004, kind: principle, status: pending, note: ""}
+- {hash: fe40f06bf5c2, id: AUTH-P-004, kind: principle, status: framework, note: "TokenKind has four distinct classes: user, agent, worker, delegated; each has its own lifetime cap"}
 - {hash: b38917607d24, id: AUTH-P-005, kind: principle, status: pending, note: ""}
 - {hash: b8af437531ff, id: AUTH-P-006, kind: principle, status: pending, note: ""}
 - {hash: 0962b79e682e, id: AUTH-P-007, kind: principle, status: pending, note: ""}
 - {hash: 701fb5c194b8, id: AUTH-P-008, kind: principle, status: pending, note: ""}
-- {hash: 0ce2a38691c6, id: AUTH-P-009, kind: principle, status: pending, note: ""}
+- {hash: 0ce2a38691c6, id: AUTH-P-009, kind: principle, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 8122afb85345, id: AUTH-T-001, kind: threat, status: pending, note: ""}
-- {hash: f6770a061f91, id: AUTH-T-002, kind: threat, status: pending, note: ""}
+- {hash: f6770a061f91, id: AUTH-T-002, kind: threat, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 6209f9dcbb96, id: AUTH-T-003, kind: threat, status: pending, note: ""}
 - {hash: ba558b0ef32a, id: AUTH-T-004, kind: threat, status: pending, note: ""}
 - {hash: 6db7c60cbba6, id: AUTH-T-005, kind: threat, status: pending, note: ""}
@@ -113,7 +113,7 @@ rules:
 - {hash: 5a23762c9b47, id: AUTH-T-009, kind: threat, status: pending, note: ""}
 - {hash: 2e60e9e971a2, id: AUTH-T-010, kind: threat, status: pending, note: ""}
 - {hash: ad98bf6ca677, id: AUTH-X-001, kind: antipattern, status: pending, note: ""}
-- {hash: 1b840588d7ed, id: AUTH-X-002, kind: antipattern, status: pending, note: ""}
+- {hash: 1b840588d7ed, id: AUTH-X-002, kind: antipattern, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: af21f9cd0cc1, id: AUTH-X-003, kind: antipattern, status: pending, note: ""}
 - {hash: 178dc0b4cde5, id: AUTH-X-004, kind: antipattern, status: pending, note: ""}
 - {hash: 917f546b2ccc, id: AUTH-X-005, kind: antipattern, status: pending, note: ""}
@@ -560,8 +560,8 @@ rules:
 - {hash: a4a23ee8e667, id: IMPL-AUTH-RS-002, kind: implementation, status: pending, note: ""}
 - {hash: 7704ad62af58, id: IMPL-AUTH-RS-003, kind: implementation, status: pending, note: ""}
 - {hash: 6157a46d0025, id: IMPL-AUTH-RS-004, kind: implementation, status: pending, note: ""}
-- {hash: 5c1aeec07db5, id: IMPL-AUTH-RS-005, kind: implementation, status: pending, note: ""}
-- {hash: b859b69ef2f3, id: IMPL-AUTH-RS-006, kind: implementation, status: pending, note: ""}
+- {hash: 5c1aeec07db5, id: IMPL-AUTH-RS-005, kind: implementation, status: framework, note: "hand-written ES256 token on p256, no general JWT library"}
+- {hash: b859b69ef2f3, id: IMPL-AUTH-RS-006, kind: implementation, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 48900cfbcc19, id: IMPL-AUTH-RS-007, kind: implementation, status: pending, note: ""}
 - {hash: 1205f7a09bfd, id: IMPL-AUTH-RS-008, kind: implementation, status: pending, note: ""}
 - {hash: 21f7f598490b, id: IMPL-AUTH-RS-009, kind: implementation, status: pending, note: ""}
@@ -578,14 +578,14 @@ rules:
 - {hash: 01f6414634e0, id: IMPL-AUTH-RS-020, kind: implementation, status: pending, note: ""}
 - {hash: e08213b8244f, id: IMPL-AUTH-RS-021, kind: implementation, status: pending, note: ""}
 - {hash: 34f28745aa52, id: IMPL-AUTH-RS-022, kind: implementation, status: pending, note: ""}
-- {hash: 2b3a1c72b047, id: IMPL-AUTH-RS-023, kind: implementation, status: pending, note: ""}
+- {hash: 2b3a1c72b047, id: IMPL-AUTH-RS-023, kind: implementation, status: deviation, note: "TokenClaims has four kinds instead of two, plus task_id and on_behalf_of for delegated tokens, to satisfy AUTH-P-004"}
 - {hash: 10b234431b18, id: IMPL-AUTH-RS-024, kind: implementation, status: pending, note: ""}
-- {hash: ec86c48b3c46, id: IMPL-AUTH-RS-025, kind: implementation, status: pending, note: ""}
+- {hash: ec86c48b3c46, id: IMPL-AUTH-RS-025, kind: implementation, status: framework, note: "hand-written ES256 token on p256, no general JWT library"}
 - {hash: 3fd1fcd283fd, id: IMPL-AUTH-RS-026, kind: implementation, status: pending, note: ""}
 - {hash: 3e8b9e900c24, id: IMPL-AUTH-RS-027, kind: implementation, status: pending, note: ""}
 - {hash: ed9c8dfe749d, id: IMPL-AUTH-RS-028, kind: implementation, status: pending, note: ""}
 - {hash: 70403f77d2cd, id: IMPL-AUTH-RS-029, kind: implementation, status: pending, note: ""}
-- {hash: bf012b998881, id: IMPL-AUTH-RS-030, kind: implementation, status: pending, note: ""}
+- {hash: bf012b998881, id: IMPL-AUTH-RS-030, kind: implementation, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: ed2299449f46, id: IMPL-AUTH-RS-031, kind: implementation, status: pending, note: ""}
 - {hash: 75f68e7dbbaf, id: IMPL-DATA-001, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: e9d07a228285, id: IMPL-DATA-002, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}

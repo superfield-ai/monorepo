@@ -74,3 +74,9 @@ Reason: storage, scrubbing, and back-pressure need no SDK and are the parts most
 
 ## 2026-09-29: card detection needs a network prefix and a Luhn checksum
 The first scrubber redacted every 13 to 19 digit run, which turned millisecond timestamps into `[redacted]`. Telemetry is full of timestamps. Detection now needs a first digit of 3 to 6 and a valid Luhn checksum. Known gaps, stated in the module docs: non-ASCII email addresses and Luhn-invalid card typos are not matched.
+
+## 2026-09-29: the token module is hand-written, the one JWT-shaped thing melt writes
+Choice: `melt-auth::token` is about 200 lines on `p256`. It is not a general JWT library.
+Why this is not the JSON mistake again: the blueprint forbids a general JWT library by name (IMPL-AUTH-RS-005, AUTH-X-002) because such libraries read the algorithm from the token and have shipped `alg: none` and key-confusion bugs. The buy-versus-build test (ARCH-D-002) is about maturity, and the blueprint's own answer here is to build the thin, pinned layer over the reviewed primitive.
+Hardening beyond the blueprint: unknown header fields (`jku`, `jwk`, `x5u`, `crit`) and unknown claims are refused, and the verifier re-checks the per-class lifetime cap so a compromised issuer cannot mint a long-lived agent token that verifies.
+Verification of the tests: every security check was mutated (removed or inverted) and the suite failed for each one, apart from a signature-length check that `Signature::from_slice` already duplicates.
