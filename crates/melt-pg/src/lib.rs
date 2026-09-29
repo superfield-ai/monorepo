@@ -5,7 +5,9 @@
 
 mod base64;
 mod conn;
+mod pool;
 mod proto;
 mod scram;
 
 pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows};
+pub use pool::{Pool, PoolSetError, Pooled, Pools};

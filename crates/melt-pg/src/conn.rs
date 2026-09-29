@@ -110,6 +110,7 @@ pub struct Notification {
 pub struct Connection {
     stream: TcpStream,
     notifications: VecDeque<Notification>,
+    broken: bool,
 }
 
 fn random_nonce() -> io::Result<String> {
@@ -160,6 +161,7 @@ impl Connection {
         let mut c = Connection {
             stream,
             notifications: VecDeque::new(),
+            broken: false,
         };
         c.send(&proto::startup(&o.user, &o.database))?;
         c.authenticate(o.password.expose())?;
@@ -168,13 +170,23 @@ impl Connection {
     }
 
     fn send(&mut self, msg: &[u8]) -> Result<(), PgError> {
-        proto::write_all(&mut self.stream, msg)?;
-        self.stream.flush()?;
-        Ok(())
+        let r = proto::write_all(&mut self.stream, msg).and_then(|()| self.stream.flush());
+        r.map_err(|e| {
+            self.broken = true;
+            e.into()
+        })
     }
 
     fn read(&mut self) -> Result<Message, PgError> {
-        Ok(proto::read_message(&mut self.stream)?)
+        proto::read_message(&mut self.stream).map_err(|e| {
+            self.broken = true;
+            e.into()
+        })
+    }
+
+    /// True after an I/O or framing failure. A broken connection must be dropped, not reused.
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     fn authenticate(&mut self, password: &str) -> Result<(), PgError> {

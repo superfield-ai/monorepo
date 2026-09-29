@@ -176,7 +176,7 @@ rules:
 - {hash: 4527709a85b6, id: DATA-D-014, kind: design_pattern, status: pending, note: ""}
 - {hash: 4fc0f92e5f53, id: DATA-D-015, kind: design_pattern, status: pending, note: ""}
 - {hash: a2724a897352, id: DATA-D-016, kind: design_pattern, status: pending, note: ""}
-- {hash: d7eca61da7e1, id: DATA-P-001, kind: principle, status: pending, note: ""}
+- {hash: d7eca61da7e1, id: DATA-P-001, kind: principle, status: framework, note: "melt-pg::Pools requires distinct roles and databases; tested against real Postgres"}
 - {hash: 3be027de3daf, id: DATA-P-002, kind: principle, status: pending, note: ""}
 - {hash: c1a58c5b6248, id: DATA-P-003, kind: principle, status: pending, note: ""}
 - {hash: 2148c73bfc28, id: DATA-P-004, kind: principle, status: pending, note: ""}
@@ -636,7 +636,7 @@ rules:
 - {hash: 53eb269377bc, id: IMPL-DATA-RS-001, kind: implementation, status: pending, note: ""}
 - {hash: d19ee121795d, id: IMPL-DATA-RS-002, kind: implementation, status: pending, note: ""}
 - {hash: 609e756a8b8e, id: IMPL-DATA-RS-003, kind: implementation, status: pending, note: ""}
-- {hash: 2d1c367cb973, id: IMPL-DATA-RS-004, kind: implementation, status: pending, note: ""}
+- {hash: 2d1c367cb973, id: IMPL-DATA-RS-004, kind: implementation, status: framework, note: "melt-pg::Pools requires distinct roles and databases; tested against real Postgres"}
 - {hash: 333c6bd7817c, id: IMPL-DATA-RS-005, kind: implementation, status: pending, note: ""}
 - {hash: 6429e85396f1, id: IMPL-DATA-RS-006, kind: implementation, status: pending, note: ""}
 - {hash: f69637a4b3bf, id: IMPL-DATA-RS-007, kind: implementation, status: pending, note: ""}
