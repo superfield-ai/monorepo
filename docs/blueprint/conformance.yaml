@@ -872,17 +872,17 @@ rules:
 - {hash: 8884f4d887b9, id: IMPL-TEST-RS-021, kind: implementation, status: pending, note: ""}
 - {hash: c5c5a9c203ba, id: IMPL-TEST-RS-022, kind: implementation, status: pending, note: ""}
 - {hash: 7ee624329725, id: IMPL-TQ-RS-001, kind: implementation, status: pending, note: ""}
-- {hash: fc2ce2f78070, id: IMPL-TQ-RS-002, kind: implementation, status: pending, note: ""}
-- {hash: e3d7f2989fd1, id: IMPL-TQ-RS-003, kind: implementation, status: pending, note: ""}
-- {hash: 470feb8b598a, id: IMPL-TQ-RS-004, kind: implementation, status: pending, note: ""}
+- {hash: fc2ce2f78070, id: IMPL-TQ-RS-002, kind: implementation, status: framework, note: "a permit count bounds concurrent tasks; the high-water mark was at most the limit and above one in a test; permits return on panic"}
+- {hash: e3d7f2989fd1, id: IMPL-TQ-RS-003, kind: implementation, status: framework, note: "handler panics are caught, the task is failed for retry, and the worker keeps working; tested"}
+- {hash: 470feb8b598a, id: IMPL-TQ-RS-004, kind: implementation, status: framework, note: "melt-worker::spawn runs programs with separate arguments, refuses shells however spelled, clears the environment, caps output, and kills on timeout; mutation-tested"}
 - {hash: fa2afaf6c599, id: IMPL-TQ-RS-005, kind: implementation, status: pending, note: ""}
 - {hash: c19537090360, id: IMPL-TQ-RS-006, kind: implementation, status: pending, note: ""}
 - {hash: a308d2105df5, id: IMPL-TQ-RS-007, kind: implementation, status: pending, note: ""}
-- {hash: 9f59d621b537, id: IMPL-TQ-RS-008, kind: implementation, status: pending, note: ""}
+- {hash: 9f59d621b537, id: IMPL-TQ-RS-008, kind: implementation, status: framework, note: "shutdown stops claiming, drains in-flight work, and submits nothing after the drain time; tested"}
 - {hash: d2437d5007c1, id: IMPL-TQ-RS-009, kind: implementation, status: pending, note: ""}
-- {hash: 1d2ab9eea175, id: IMPL-TQ-RS-010, kind: implementation, status: pending, note: ""}
+- {hash: 1d2ab9eea175, id: IMPL-TQ-RS-010, kind: implementation, status: framework, note: "melt-worker has no database dependency and its source never names one; guard test reads Cargo.toml and src"}
 - {hash: d3c3f329cfac, id: IMPL-TQ-RS-011, kind: implementation, status: pending, note: ""}
-- {hash: c7e7338e85eb, id: IMPL-TQ-RS-012, kind: implementation, status: pending, note: ""}
+- {hash: c7e7338e85eb, id: IMPL-TQ-RS-012, kind: implementation, status: framework, note: "a permit count bounds concurrent tasks; the high-water mark was at most the limit and above one in a test; permits return on panic"}
 - {hash: c9183c1222df, id: IMPL-UX-001, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: e403416186fd, id: IMPL-UX-002, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: 45c3e9f3959c, id: IMPL-UX-003, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
@@ -956,8 +956,8 @@ rules:
 - {hash: cc1a65763a30, id: IMPL-WORKER-RS-008, kind: implementation, status: pending, note: ""}
 - {hash: 6684af4bc7d6, id: IMPL-WORKER-RS-009, kind: implementation, status: pending, note: ""}
 - {hash: ac2d477b8cea, id: IMPL-WORKER-RS-010, kind: implementation, status: pending, note: ""}
-- {hash: 45be317d2e76, id: IMPL-WORKER-RS-011, kind: implementation, status: pending, note: ""}
-- {hash: ab87c165ed4e, id: IMPL-WORKER-RS-012, kind: implementation, status: pending, note: ""}
+- {hash: 45be317d2e76, id: IMPL-WORKER-RS-011, kind: implementation, status: framework, note: "WorkerConfig::from_config refuses every database key in the environment, even an empty one; tested per key"}
+- {hash: ab87c165ed4e, id: IMPL-WORKER-RS-012, kind: implementation, status: framework, note: "melt-worker::spawn runs programs with separate arguments, refuses shells however spelled, clears the environment, caps output, and kills on timeout; mutation-tested"}
 - {hash: 6bb4a88dcfbc, id: IMPL-WORKER-RS-013, kind: implementation, status: pending, note: ""}
 - {hash: 5646914dd59f, id: OBS-A-001, kind: architecture, status: pending, note: ""}
 - {hash: 9c325e06b0c8, id: OBS-C-001, kind: checklist, status: pending, note: ""}
@@ -1102,7 +1102,7 @@ rules:
 - {hash: 27665f1d78de, id: TQ-C-005, kind: checklist, status: framework, note: "idempotency_key UNIQUE with ON CONFLICT DO NOTHING; a duplicate, including 8 racing, returns the existing task"}
 - {hash: add350cf11b9, id: TQ-C-006, kind: checklist, status: framework, note: "a trigger notifies task_queue_<agent_type> on insert and on return to pending; only the matching listener hears it; claim polling works with no listener"}
 - {hash: 39230fd6f00e, id: TQ-C-007, kind: checklist, status: framework, note: "claims and priority order are per agent type; ordering is priority then created_at"}
-- {hash: 9110f8b7a172, id: TQ-C-008, kind: checklist, status: pending, note: ""}
+- {hash: 9110f8b7a172, id: TQ-C-008, kind: checklist, status: framework, note: "WorkerConfig::from_config refuses every database key in the environment, even an empty one; tested per key"}
 - {hash: 8660c94a5a85, id: TQ-D-001, kind: design_pattern, status: framework, note: "melt-queue: one task_queue table with the fixed columns, status CHECK, partial indexes; tested on real Postgres"}
 - {hash: 7801939f0c57, id: TQ-D-002, kind: design_pattern, status: framework, note: "status machine pending, claimed, running, submitting, completed, dead enforced by guarded updates; there is no cancel state; tested"}
 - {hash: 0a1dff1eb92b, id: TQ-D-003, kind: design_pattern, status: framework, note: "claims expire, a sweep returns them to the queue with an audit entry each, and a zombie worker cannot finish a swept task because the token changed; tested"}
@@ -1317,13 +1317,13 @@ rules:
 - {hash: 293e98fe383a, id: WORKER-A-001, kind: architecture, status: pending, note: ""}
 - {hash: fee38de47d57, id: WORKER-A-002, kind: architecture, status: pending, note: ""}
 - {hash: 6cee5e4dbf44, id: WORKER-C-001, kind: checklist, status: pending, note: ""}
-- {hash: ba3b855fc0a5, id: WORKER-C-002, kind: checklist, status: pending, note: ""}
+- {hash: ba3b855fc0a5, id: WORKER-C-002, kind: checklist, status: framework, note: "WorkerConfig::from_config refuses every database key in the environment, even an empty one; tested per key"}
 - {hash: ab32dbdcf326, id: WORKER-C-003, kind: checklist, status: pending, note: ""}
 - {hash: f594ba0a6011, id: WORKER-C-004, kind: checklist, status: framework, note: "a delegated token presented for the wrong task is Forbidden and not consumed; tested"}
 - {hash: 52b3c6dd312d, id: WORKER-C-005, kind: checklist, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
 - {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: pending, note: ""}
-- {hash: fb9c8615723a, id: WORKER-C-007, kind: checklist, status: pending, note: ""}
-- {hash: 69e1235be7de, id: WORKER-C-008, kind: checklist, status: pending, note: ""}
+- {hash: fb9c8615723a, id: WORKER-C-007, kind: checklist, status: framework, note: "melt-worker::spawn runs programs with separate arguments, refuses shells however spelled, clears the environment, caps output, and kills on timeout; mutation-tested"}
+- {hash: 69e1235be7de, id: WORKER-C-008, kind: checklist, status: framework, note: "worker audit records hold SHA-256 hashes of input and output, never the data; tested by decrypting the stored record"}
 - {hash: 24b901f01525, id: WORKER-C-009, kind: checklist, status: pending, note: ""}
 - {hash: a83da95e0890, id: WORKER-C-010, kind: checklist, status: framework, note: "Principal::attribution and Accessor::worker record the person and the worker; the audit log stores on_behalf_of and actor_kind worker; tested"}
 - {hash: 7affec197709, id: WORKER-C-011, kind: checklist, status: pending, note: ""}
@@ -1333,7 +1333,7 @@ rules:
 - {hash: fa8aa9357401, id: WORKER-C-015, kind: checklist, status: pending, note: ""}
 - {hash: 56ad6f7154f6, id: WORKER-C-016, kind: checklist, status: pending, note: ""}
 - {hash: 79fd515f9792, id: WORKER-C-017, kind: checklist, status: pending, note: ""}
-- {hash: 1d4f90a4eaed, id: WORKER-C-018, kind: checklist, status: pending, note: ""}
+- {hash: 1d4f90a4eaed, id: WORKER-C-018, kind: checklist, status: framework, note: "worker audit records hold SHA-256 hashes of input and output, never the data; tested by decrypting the stored record"}
 - {hash: 5931495979c4, id: WORKER-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 21a4ba78c3c5, id: WORKER-C-020, kind: checklist, status: pending, note: ""}
 - {hash: 6c7fc9318906, id: WORKER-C-021, kind: checklist, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
@@ -1344,11 +1344,11 @@ rules:
 - {hash: 94e51d38d726, id: WORKER-D-002, kind: design_pattern, status: pending, note: ""}
 - {hash: cbc1e836c877, id: WORKER-D-003, kind: design_pattern, status: pending, note: ""}
 - {hash: 6a55cc478eca, id: WORKER-D-004, kind: design_pattern, status: pending, note: ""}
-- {hash: 8979f3da3356, id: WORKER-D-005, kind: design_pattern, status: pending, note: ""}
+- {hash: 8979f3da3356, id: WORKER-D-005, kind: design_pattern, status: framework, note: "worker audit records hold SHA-256 hashes of input and output, never the data; tested by decrypting the stored record"}
 - {hash: f97902bbcca1, id: WORKER-D-006, kind: design_pattern, status: framework, note: "twin credentials last at most an hour and are all revoked at teardown; tested"}
 - {hash: cebee7387f5b, id: WORKER-D-007, kind: design_pattern, status: pending, note: ""}
 - {hash: 6ce2baacd8ee, id: WORKER-D-008, kind: design_pattern, status: pending, note: ""}
-- {hash: 828eead860c0, id: WORKER-P-001, kind: principle, status: pending, note: ""}
+- {hash: 828eead860c0, id: WORKER-P-001, kind: principle, status: framework, note: "melt-worker has no database dependency and its source never names one; guard test reads Cargo.toml and src"}
 - {hash: 04607753d09a, id: WORKER-P-002, kind: principle, status: pending, note: ""}
 - {hash: 01372075c497, id: WORKER-P-003, kind: principle, status: pending, note: ""}
 - {hash: 04c8e0e0c08d, id: WORKER-P-004, kind: principle, status: pending, note: ""}
@@ -1357,22 +1357,22 @@ rules:
 - {hash: 6e0a5f6d7052, id: WORKER-P-007, kind: principle, status: pending, note: ""}
 - {hash: f84a99a27579, id: WORKER-P-008, kind: principle, status: pending, note: ""}
 - {hash: 1ff01557fc89, id: WORKER-P-009, kind: principle, status: pending, note: ""}
-- {hash: 6259fcb38e4b, id: WORKER-T-001, kind: threat, status: pending, note: ""}
+- {hash: 6259fcb38e4b, id: WORKER-T-001, kind: threat, status: framework, note: "melt-worker has no database dependency and its source never names one; guard test reads Cargo.toml and src"}
 - {hash: dc243cc9fac7, id: WORKER-T-002, kind: threat, status: pending, note: ""}
 - {hash: 6dbf9c26bf09, id: WORKER-T-003, kind: threat, status: pending, note: ""}
-- {hash: 6f31a0c88cf2, id: WORKER-T-004, kind: threat, status: framework, note: "a delegated token presented for the wrong task is Forbidden and not consumed; tested"}
+- {hash: 6f31a0c88cf2, id: WORKER-T-004, kind: threat, status: framework, note: "a worker that learns its claim is gone drops its result and never asks the API to submit; tested with a counting API"}
 - {hash: 87b56473f379, id: WORKER-T-005, kind: threat, status: pending, note: ""}
 - {hash: 7262b1c5db4f, id: WORKER-T-006, kind: threat, status: pending, note: ""}
 - {hash: 5ae0f5e26e80, id: WORKER-T-007, kind: threat, status: pending, note: ""}
 - {hash: 7bd1b8579f60, id: WORKER-T-008, kind: threat, status: framework, note: "twin credentials carry a twin claim; a production Authenticator refuses them and a twin Authenticator accepts only its own twin's; checked before any store lookup; mutation-tested"}
 - {hash: c445b05e81e2, id: WORKER-T-009, kind: threat, status: pending, note: ""}
 - {hash: 1192f1b1f366, id: WORKER-T-010, kind: threat, status: pending, note: ""}
-- {hash: a76fb9bc6f9a, id: WORKER-X-001, kind: antipattern, status: pending, note: ""}
+- {hash: a76fb9bc6f9a, id: WORKER-X-001, kind: antipattern, status: framework, note: "melt-worker has no database dependency and its source never names one; guard test reads Cargo.toml and src"}
 - {hash: 2e7a7257dbee, id: WORKER-X-002, kind: antipattern, status: pending, note: ""}
 - {hash: dc26e8d71101, id: WORKER-X-003, kind: antipattern, status: pending, note: ""}
 - {hash: 93c252df0ba7, id: WORKER-X-004, kind: antipattern, status: pending, note: ""}
 - {hash: cf2b1cacf907, id: WORKER-X-005, kind: antipattern, status: pending, note: ""}
-- {hash: 50e243fb9728, id: WORKER-X-006, kind: antipattern, status: pending, note: ""}
+- {hash: 50e243fb9728, id: WORKER-X-006, kind: antipattern, status: framework, note: "melt-worker::spawn runs programs with separate arguments, refuses shells however spelled, clears the environment, caps output, and kills on timeout; mutation-tested"}
 - {hash: 445514ee90dd, id: WORKER-X-007, kind: antipattern, status: pending, note: ""}
-- {hash: 092c015ce976, id: WORKER-X-008, kind: antipattern, status: pending, note: ""}
-- {hash: b1e3f7a2c849, id: WORKER-X-009, kind: antipattern, status: pending, note: ""}
+- {hash: 092c015ce976, id: WORKER-X-008, kind: antipattern, status: framework, note: "worker audit records hold SHA-256 hashes of input and output, never the data; tested by decrypting the stored record"}
+- {hash: b1e3f7a2c849, id: WORKER-X-009, kind: antipattern, status: framework, note: "WorkerConfig::from_config refuses every database key in the environment, even an empty one; tested per key"}

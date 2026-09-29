@@ -1,7 +1,19 @@
 [package]
 name = "melt-worker"
-description = "Worker runtime that pulls tasks from melt-queue (blueprint: worker)."
+description = "API-only worker: bounded concurrency, heartbeats, graceful drain, no shell, no database."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+melt-core = { path = "../melt-core" }
+serde_json = "1"
+sha2 = "0.11.0"
+
+[dev-dependencies]
+melt-cred = { path = "../melt-cred" }
+melt-data = { path = "../melt-data" }
+melt-pg = { path = "../melt-pg" }
+melt-queue = { path = "../melt-queue" }
+melt-runtime = { path = "../melt-runtime" }

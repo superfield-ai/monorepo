@@ -48,10 +48,11 @@ fn no_source_points_at_a_host_postgres() {
     let mut offenders = Vec::new();
     for f in files {
         let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
-        // config.rs tests that a worker REFUSES a database URL. It never connects to one.
+        // These config files hold refusal lists: keys a process must NOT be started with. They never connect.
         let allowed = rel.ends_with("melt-runtime/src/testpg.rs")
             || rel.ends_with("melt-runtime/tests/containers_only.rs")
-            || rel.ends_with("melt-core/src/config.rs");
+            || rel.ends_with("melt-core/src/config.rs")
+            || rel.ends_with("melt-worker/src/config.rs");
         if allowed {
             continue;
         }

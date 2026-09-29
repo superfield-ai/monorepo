@@ -124,3 +124,14 @@ Reason: TQ-T-001 asks that a worker crash after claiming neither strand the task
 Test method: mutation testing found a real gap. The expiry check inside `complete` and `fail` was untested, because the first expiry test only exercised `start`. A test now walks a task into each in-flight state, expires the claim, and tries every transition. All expiry mutants die.
 Also: the notify trigger uses `CREATE OR REPLACE TRIGGER` (Postgres 14 and later), so layer two needs no `DROP`.
 Not built yet: per-agent-type read views (TQ-D-004), the SSE fan-out and the create-task endpoint (need the HTTP decision), cron and webhook dispatch (TQ-D-007, TQ-D-008), and the startup refusal of database settings in workers (TQ-C-008, which belongs in `melt-worker`).
+
+## 2026-09-29: the worker talks to an `Api` trait, and no runtime signal handling is in the crate
+Choice: `melt-worker` defines an `Api` trait (claim, start, heartbeat, submitting, complete, fail, audit) and a blocking loop with threads and a permit count. It has no HTTP client and no signal handler yet. The API server side and the HTTP client wait on the buy-versus-build decision listed in `docs/blockers.md`. `Shutdown::trigger` is what a signal handler will call.
+Tests use a thin adapter from `Api` to the real queue on real Postgres, standing in for the API server. That is the boundary where the real system splits, so the adapter is not a mock of anything the worker depends on internally.
+Guard: a test reads `Cargo.toml` and the source and fails if the worker gains a database crate or names one, which is WORKER-X-001 as a lint.
+
+## 2026-09-29: mutation testing of the worker found three test defects, all fixed
+1. Two tests watched for a condition in a loop with no deadline. A regression turned a failure into an endless hang, and one did. Every watcher now uses `stop_when`, which triggers shutdown after 90 seconds and reports what it was waiting for.
+2. The environment test dumped the whole environment through a 1 KiB output cap. On a host with a large environment a leak fell past the cap and went unseen, so removing `env_clear` survived. The test now asks for single variables with `printenv NAME`, whose exit status cannot be truncated.
+3. Nothing showed that a worker which lost its claim avoids submitting at all, because the queue's token check rejected the stale submit and hid the difference. A counting API now proves zero submit calls.
+Rule for the loop: a test that waits must have a deadline, and a test that inspects captured output must not depend on a cap it can exceed.

@@ -524,6 +524,16 @@ version = "0.1.0"
 [[package]]
 name = "melt-worker"
 version = "0.1.0"
+dependencies = [
+ "melt-core",
+ "melt-cred",
+ "melt-data",
+ "melt-pg",
+ "melt-queue",
+ "melt-runtime",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "memchr"
