@@ -25,5 +25,6 @@ Agents make software cheap to write. A vendor dependency now costs more than it 
 
 - [Architecture](docs/architecture.md): principles, pattern sources, crates.
 - [Engineering plan](docs/engineering-plan.md): every crate, every milestone, and how melt satisfies the superfield blueprint.
+- [Engineering handbook](docs/engineering-handbook.md): coding rules and bad patterns.
 - [Plan](docs/plan.md): premise, rules, and the vendor replacement table.
 - [Dependencies](docs/deps.md): the budget and the named exceptions.

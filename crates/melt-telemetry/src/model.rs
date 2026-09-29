@@ -62,6 +62,17 @@ fn small_json(v: &Value) -> bool {
     v.to_string().len() <= MAX_ATTRIBUTES_BYTES
 }
 
+fn json_has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(values) => values.iter().any(json_has_nul),
+        Value::Object(values) => values
+            .iter()
+            .any(|(key, value)| key.contains('\0') || json_has_nul(value)),
+        _ => false,
+    }
+}
+
 impl SpanRow {
     pub fn validate(&self) -> Result<(), Invalid> {
         if !hex_id(&self.trace_id, 32) {
@@ -85,6 +96,17 @@ impl SpanRow {
         }
         if self.name.is_empty() || self.name.len() > MAX_NAME {
             return Err(Invalid("span name must be 1 to 1024 bytes"));
+        }
+        if self.name.contains('\0')
+            || self
+                .status_message
+                .as_deref()
+                .is_some_and(|s| s.contains('\0'))
+            || json_has_nul(&self.attributes)
+            || json_has_nul(&self.resource)
+            || json_has_nul(&self.events)
+        {
+            return Err(Invalid("telemetry text must not contain NUL"));
         }
         if self.end_unix_nano < self.start_unix_nano {
             return Err(Invalid("span ends before it starts"));
@@ -112,6 +134,13 @@ impl LogRow {
         }
         if self.span_id.is_some() && self.trace_id.is_none() {
             return Err(Invalid("a log with a span_id needs a trace_id"));
+        }
+        if self.severity_text.contains('\0')
+            || self.body.contains('\0')
+            || json_has_nul(&self.attributes)
+            || json_has_nul(&self.resource)
+        {
+            return Err(Invalid("telemetry text must not contain NUL"));
         }
         if self.body.len() > MAX_ATTRIBUTES_BYTES
             || !small_json(&self.attributes)
@@ -172,6 +201,19 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn rejects_nul_in_text_and_nested_json() {
+        let mut s = span(1);
+        s.status_message = Some("bad\0status".into());
+        assert!(s.validate().is_err());
+        s.status_message = None;
+        s.attributes = serde_json::json!({"nested": ["bad\u{0}value"]});
+        assert!(s.validate().is_err());
+        let mut l = log(1);
+        l.body.push('\0');
+        assert!(l.validate().is_err());
+    }
 
     #[test]
     fn good_rows_validate() {

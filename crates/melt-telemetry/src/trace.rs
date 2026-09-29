@@ -65,10 +65,10 @@ impl TraceContext {
             return None;
         }
         let (version, trace_id, span_id, flags) = (
-            &header[0..2],
-            &header[3..35],
-            &header[36..52],
-            &header[53..55],
+            std::str::from_utf8(&b[0..2]).ok()?,
+            std::str::from_utf8(&b[3..35]).ok()?,
+            std::str::from_utf8(&b[36..52]).ok()?,
+            std::str::from_utf8(&b[53..55]).ok()?,
         );
         if !lower_hex(version) || version == "ff" || !lower_hex(flags) {
             return None;
@@ -136,7 +136,9 @@ mod tests {
         let glued = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01x";
         let upper_version = GOOD.replacen("00-", "0A-", 1);
         let odd_version = GOOD.replacen("00-", "zz-", 1);
+        let split_multibyte = format!("{}aé", &GOOD[..53]);
         for bad in [
+            &split_multibyte,
             &upper_version,
             &odd_version,
             zero_trace,

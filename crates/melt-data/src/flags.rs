@@ -219,6 +219,9 @@ impl Flags {
             return Err(FlagError::Invalid("the silence period is at least 30 days"));
         }
         let now = (self.clock)();
+        if notice_at < now {
+            return Err(FlagError::Invalid("notice date cannot be in the past"));
+        }
         self.tx(|c| {
             let r = c.query(
                 "insert into feature_flags (name, state, owner, created_at, notice_at, scheduled_disable_at, silence_days) values ($1, 'enabled', $2, $3::bigint, $4::bigint, $5::bigint, $6::int) on conflict (name) do nothing",

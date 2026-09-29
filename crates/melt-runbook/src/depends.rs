@@ -44,7 +44,10 @@ fn glob_files(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, DependsError> 
     } else {
         pattern.to_string()
     };
-    let full = format!("{}/{pattern}", root.display());
+    let full = format!(
+        "{}/{pattern}",
+        glob::Pattern::escape(&root.to_string_lossy())
+    );
     let paths = glob::glob(&full).map_err(|_| DependsError::Escapes(pattern))?;
     let root = root
         .canonicalize()
@@ -140,6 +143,17 @@ mod tests {
             "and so does a file appearing or disappearing"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn glob_metacharacters_in_checkout_path_are_literal() {
+        let (dir, _) = lab("special");
+        let special = dir.join("repo[1]");
+        fs::create_dir_all(&special).unwrap();
+        fs::write(special.join("Cargo.lock"), "lock").unwrap();
+        let roots = BTreeMap::from([("app".to_string(), special)]);
+        assert!(hash_depends(&["app:Cargo.lock"], &roots).is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

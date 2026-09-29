@@ -2,6 +2,7 @@
 //! context comes from settings the node is deployed with. A missing or bad setting is an error, never a default.
 
 use melt_cred::keyfile;
+use melt_runbook::catalog;
 use melt_runbook::engine::{roots, system_clock, Attestor, Engine, FileSink, Outcome};
 use melt_runbook::model::Env;
 use melt_runbook::store::{FileStore, RecordKind};
@@ -47,10 +48,21 @@ impl Settings {
             }
             repos.insert(name.trim().to_string(), PathBuf::from(path.trim()));
         }
+        let digest = need("MELT_DIGEST")?;
+        if digest.strip_prefix("sha256:").is_none_or(|hex| {
+            hex.len() != 64
+                || !hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(
+                "MELT_DIGEST must be sha256: followed by 64 lowercase hex characters".into(),
+            );
+        }
         Ok(Settings {
             runbook: need("MELT_RUNBOOK")?.into(),
             env,
-            digest: need("MELT_DIGEST")?,
+            digest,
             keyfile: need("MELT_KEYFILE")?.into(),
             state_dir: need("MELT_STATE_DIR")?.into(),
             node: get("MELT_NODE")
@@ -100,7 +112,10 @@ fn engine<'a>(
         roots: roots(&pairs),
         sink: Box::new(FileSink(s.state_dir.join("events.jsonl"))),
         clock: system_clock(),
-        limits: Limits::default(),
+        limits: Limits {
+            timeout: std::time::Duration::from_secs(60 * 60),
+            ..Limits::default()
+        },
     })
 }
 
@@ -167,6 +182,10 @@ fn status(s: &Settings, flow: &Flow, kms: Arc<melt_cred::kms::Kms>) -> Result<i3
     let now = (system_clock())();
     let mut all = true;
     for step in &flow.steps {
+        if catalog::find(&step.id).is_some_and(|c| c.on_failure) {
+            println!("{:<28} not needed", step.id);
+            continue;
+        }
         let kind = match step.env.get("MELT_STEP_KIND").and_then(|k| Kind::parse(k)) {
             Some(Kind::Gate) => RecordKind::Attestation,
             _ => RecordKind::Completion,
@@ -221,7 +240,7 @@ mod tests {
                 match k {
                     "MELT_ENV" => Some(env.into()),
                     "MELT_RUNBOOK" => Some(d.join("rb.yaml").display().to_string()),
-                    "MELT_DIGEST" => Some("sha256:cli".into()),
+                    "MELT_DIGEST" => Some(format!("sha256:{}", "a".repeat(64))),
                     "MELT_KEYFILE" => Some(d.join("keys").display().to_string()),
                     "MELT_STATE_DIR" => Some(d.join("state").display().to_string()),
                     "MELT_REPOS" => Some(format!("app={}", d.join("app").display())),
@@ -278,6 +297,20 @@ mod tests {
             e.contains("MELT_DIGEST"),
             "an empty setting counts as missing: {e}"
         );
+        for bad in [
+            "latest",
+            "sha256:abc",
+            "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            let g = rig.get("ci");
+            assert!(Settings::read(&|k| if k == "MELT_DIGEST" {
+                Some(bad.into())
+            } else {
+                g(k)
+            })
+            .unwrap_err()
+            .contains("MELT_DIGEST"));
+        }
         assert!(Settings::read(&rig.get("dev"))
             .unwrap_err()
             .contains("ci, stage, or prod"));
@@ -440,5 +473,18 @@ mod tests {
             ..person(true)
         };
         assert_eq!(attest("prod:authorize-cutover", "prod", &cutover), Ok(0));
+        run(
+            "prod",
+            &[
+                "prod:execute-migrate",
+                "prod:execute-rollout",
+                "prod:verify-postflight",
+            ],
+        );
+        assert_eq!(attest("prod:report", "prod", &person(true)), Ok(0));
+        assert_eq!(
+            execute(&a(&["status"]), &rig.get("prod"), &person(true)),
+            Ok(0)
+        );
     }
 }

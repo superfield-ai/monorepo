@@ -184,3 +184,19 @@ Not found: defects in `examples/*` or `scripts/verify.sh`. Also none in `escape.
 ## Totals
 
 About 130 findings. High: 13 (`cred-1`, `etl-1`, `telemetry-1`, `telemetry-2`, `runbook-1`, `runbook-2`, `cli-1` to `cli-6`). Medium: about 45. The rest are low or weak tests.
+
+## Remediation status (WIP)
+
+Checked items below were implemented and covered by focused regression tests in this worktree. Unchecked findings remain open; this list deliberately does not imply that the review is fully closed.
+
+- [x] `cred-1`, `cred-2`, `cred-4`, `cred-5`
+- [x] `pg-1`, `pg-2`, `pg-3`, `pg-6`, `pg-7`
+- [x] `auth-2`, `auth-3`, `auth-4`, `auth-5`
+- [x] `data-1`, `data-2`
+- [x] `worker-7`, `worker-8`
+- [x] `etl-1`, `etl-2`, `etl-3`, `etl-4`, `etl-5`
+- [x] `telemetry-1`, `telemetry-2`, `telemetry-3`, `telemetry-4`, `telemetry-5`, `telemetry-7`
+- [x] `runbook-1`, `runbook-2`, `runbook-3`, `runbook-4`, `runbook-6`, `runbook-9`, `runbook-11`, `runbook-12`
+- [x] `cli-1`, `cli-2`, `cli-3`, `cli-4`, `cli-5`, `cli-6`, `cli-11`, `cli-13`, `cli-14`, `cli-17`
+- [x] `new-runbook-1`, `new-runbook-2`, `new-etl-1`
+- [x] Engineering handbook guidance added for replacing fixed domain string comparisons with enums.

@@ -335,6 +335,12 @@ fn name(d: &Value) -> String {
         .to_string()
 }
 
+fn namespace(d: &Value) -> &str {
+    d.pointer("/metadata/namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+}
+
 fn component(d: &Value) -> Option<String> {
     d.pointer(&format!(
         "/metadata/labels/{}",
@@ -345,23 +351,31 @@ fn component(d: &Value) -> Option<String> {
 }
 
 fn is_workload(d: &Value) -> bool {
-    matches!(kind(d), "Deployment" | "StatefulSet" | "CronJob")
+    matches!(
+        kind(d),
+        "Pod" | "Deployment" | "StatefulSet" | "DaemonSet" | "Job" | "CronJob"
+    )
 }
 
 /// Where the pod template lives: directly under a Deployment or StatefulSet, and under the job template of a CronJob.
 fn tpl(d: &Value) -> &'static str {
-    if kind(d) == "CronJob" {
-        "/spec/jobTemplate/spec/template"
-    } else {
-        "/spec/template"
+    match kind(d) {
+        "Pod" => "",
+        "CronJob" => "/spec/jobTemplate/spec/template",
+        _ => "/spec/template",
     }
 }
 
 fn containers(d: &Value) -> Vec<&Value> {
-    d.pointer(&format!("{}/spec/containers", tpl(d)))
-        .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default()
+    ["containers", "initContainers"]
+        .into_iter()
+        .flat_map(|field| {
+            d.pointer(&format!("{}/spec/{field}", tpl(d)))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .collect()
 }
 
 fn secret_names(d: &Value) -> Vec<String> {
@@ -418,9 +432,14 @@ fn probe_path(c: &Value, which: &str) -> Option<String> {
 fn allows_port(rule: &Value, port: u64) -> bool {
     match rule.get("ports").and_then(Value::as_array) {
         None => true, // no ports listed means every port
+        Some(ports) if ports.is_empty() => true,
         Some(ports) => ports
             .iter()
-            .any(|p| p.get("port").and_then(Value::as_u64) == Some(port)),
+            .any(|p| match p.get("port").and_then(Value::as_u64) {
+                None => true,
+                Some(start) => (start..=p.get("endPort").and_then(Value::as_u64).unwrap_or(start))
+                    .contains(&port),
+            }),
     }
 }
 
@@ -434,9 +453,13 @@ fn matches_component(sel: &Value, comp: &str) -> bool {
 }
 
 fn selects(policy: &Value, comp: &str) -> bool {
-    policy
-        .pointer("/spec/podSelector")
-        .is_some_and(|s| matches_component(s, comp))
+    policy.pointer("/spec/podSelector").is_some_and(|s| {
+        s.as_object().is_some_and(|o| o.is_empty())
+            || s.pointer("/matchLabels")
+                .and_then(Value::as_object)
+                .is_some_and(|o| o.is_empty())
+            || matches_component(s, comp)
+    })
 }
 
 /// A name that suggests its value is a secret. `_DIR`, `_FILE`, and `_PATH` names point at where a secret is mounted,
@@ -475,6 +498,10 @@ fn database_setting(name: &str) -> bool {
         "PGPORT",
         "PGUSER",
         "PGPASSWORD",
+        "PGSSLMODE",
+        "DBURL",
+        "DBHOST",
+        "DSN",
         "DB_",
         "_DB",
     ]
@@ -486,11 +513,20 @@ fn database_setting(name: &str) -> bool {
 pub fn check(docs: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
     let workloads: Vec<&Value> = docs.iter().filter(|d| is_workload(d)).collect();
+    if workloads.is_empty() {
+        out.push("manifest set has no supported workloads".into());
+    }
+    if docs.iter().any(|d| kind(d) == "List") {
+        out.push("kind: List must be expanded into individual resources before checking".into());
+    }
     let policies: Vec<&Value> = docs.iter().filter(|d| kind(d) == "NetworkPolicy").collect();
     let mut secrets_by_workload: Vec<(String, Vec<String>)> = Vec::new();
 
     for w in &workloads {
         let id = format!("{} {}", kind(w), name(w));
+        if component(w).is_none() {
+            out.push(format!("{id}: missing {COMPONENT_LABEL} component label"));
+        }
         let cs = containers(w);
         if cs.is_empty() {
             out.push(format!("{id} has no containers"));
@@ -506,7 +542,7 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                 probe_path(c, "livenessProbe"),
                 probe_path(c, "readinessProbe"),
             );
-            let is_job = kind(w) == "CronJob";
+            let is_job = matches!(kind(w), "Job" | "CronJob");
             if !is_job && c.get("livenessProbe").is_none() {
                 out.push(format!("{at}: no liveness probe"));
             }
@@ -546,10 +582,14 @@ pub fn check(docs: &[Value]) -> Vec<String> {
             if !drops_all || adds {
                 out.push(format!("{at}: capabilities must drop ALL and add none"));
             }
-            let non_root = flag("runAsNonRoot", true)
-                || w.pointer(&format!("{}/spec/securityContext/runAsNonRoot", tpl(w)))
-                    .and_then(Value::as_bool)
-                    == Some(true);
+            let non_root = sc
+                .and_then(|s| s.get("runAsNonRoot"))
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    w.pointer(&format!("{}/spec/securityContext/runAsNonRoot", tpl(w)))
+                        .and_then(Value::as_bool)
+                })
+                == Some(true);
             let root_user = sc.and_then(|s| s.get("runAsUser")).and_then(Value::as_u64) == Some(0)
                 || w.pointer(&format!("{}/spec/securityContext/runAsUser", tpl(w)))
                     .and_then(Value::as_u64)
@@ -574,6 +614,15 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                         "{at}: the worker may not see the database setting {en}"
                     ));
                 }
+            }
+            if component(w).as_deref() == Some("worker")
+                && c.get("envFrom")
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| !entries.is_empty())
+            {
+                out.push(format!(
+                    "{at}: the worker may not import unknown settings through envFrom"
+                ));
             }
         }
         if w.pointer(&format!("{}/spec/automountServiceAccountToken", tpl(w)))
@@ -625,6 +674,7 @@ pub fn check(docs: &[Value]) -> Vec<String> {
         p.pointer("/spec/policyTypes")
             .and_then(Value::as_array)
             .is_some_and(|t| t.iter().any(|x| x == "Egress"))
+            && p.pointer("/spec/egress").is_some()
     });
     if workloads
         .iter()
@@ -649,20 +699,29 @@ pub fn check(docs: &[Value]) -> Vec<String> {
             }
         }
     }
-    let default_deny = policies.iter().any(|p| {
-        p.pointer("/spec/podSelector")
-            .and_then(Value::as_object)
-            .is_some_and(|o| o.is_empty())
-            && p.pointer("/spec/policyTypes")
-                .and_then(Value::as_array)
-                .is_some_and(|t| {
-                    t.iter().any(|x| x == "Ingress") && t.iter().any(|x| x == "Egress")
-                })
-            && p.pointer("/spec/ingress").is_none()
-            && p.pointer("/spec/egress").is_none()
-    });
-    if !workloads.is_empty() && !default_deny {
-        out.push("there is no default-deny network policy for ingress and egress".into());
+    let default_deny = |namespace_name: &str| {
+        policies.iter().any(|p| {
+            namespace(p) == namespace_name
+                && p.pointer("/spec/podSelector")
+                    .and_then(Value::as_object)
+                    .is_some_and(|o| o.is_empty())
+                && p.pointer("/spec/policyTypes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|t| {
+                        t.iter().any(|x| x == "Ingress") && t.iter().any(|x| x == "Egress")
+                    })
+                && p.pointer("/spec/ingress").is_none()
+                && p.pointer("/spec/egress").is_none()
+        })
+    };
+    for namespace_name in workloads
+        .iter()
+        .map(|w| namespace(w))
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if !default_deny(namespace_name) {
+            out.push(format!("there is no default-deny network policy for ingress and egress in namespace {namespace_name}"));
+        }
     }
     if workloads
         .iter()
@@ -675,6 +734,9 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                     && p.pointer("/spec/policyTypes")
                         .and_then(Value::as_array)
                         .is_some_and(|t| t.iter().any(|x| x == "Ingress"))
+                    && p.pointer("/spec/ingress")
+                        .and_then(Value::as_array)
+                        .is_some_and(|rules| !rules.is_empty())
             })
             .collect();
         if db_in.is_empty() {
@@ -715,10 +777,37 @@ pub fn check(docs: &[Value]) -> Vec<String> {
             out.push(format!("Service {} exposes the database as {ty}", name(d)));
         }
     }
-    if docs
+    let database_services: Vec<&str> = docs
         .iter()
-        .any(|d| kind(d) == "Ingress" && d.to_string().contains("-db"))
-    {
+        .filter(|d| kind(d) == "Service")
+        .filter(|d| {
+            d.pointer("/spec/selector")
+                .and_then(|s| s.get(COMPONENT_LABEL))
+                .and_then(Value::as_str)
+                == Some("db")
+        })
+        .filter_map(|d| d.pointer("/metadata/name").and_then(Value::as_str))
+        .collect();
+    if docs.iter().any(|d| {
+        kind(d) == "Ingress"
+            && d.pointer("/spec/rules")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|rule| {
+                    rule.pointer("/http/paths")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .chain(d.pointer("/spec/defaultBackend").into_iter())
+                .any(|path| {
+                    path.pointer("/backend/service/name")
+                        .or_else(|| path.pointer("/service/name"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| database_services.contains(&n))
+                })
+    }) {
         out.push("an Ingress points at the database".into());
     }
 
@@ -743,11 +832,20 @@ pub fn check(docs: &[Value]) -> Vec<String> {
             .is_some_and(|c| {
                 c.iter().any(|x| {
                     x.get("topologyKey").and_then(Value::as_str) == Some("kubernetes.io/hostname")
+                        && x.get("whenUnsatisfiable").and_then(Value::as_str)
+                            == Some("DoNotSchedule")
+                        && x.get("maxSkew").and_then(Value::as_u64) == Some(1)
+                        && x.get("labelSelector")
+                            .is_some_and(|s| matches_component(s, "frontend"))
                 })
             });
         let anti = w
-            .pointer("/spec/template/spec/affinity/podAntiAffinity")
-            .is_some();
+            .pointer("/spec/template/spec/affinity/podAntiAffinity/requiredDuringSchedulingIgnoredDuringExecution")
+            .and_then(Value::as_array)
+            .is_some_and(|terms| terms.iter().any(|term| {
+                term.get("topologyKey").and_then(Value::as_str) == Some("kubernetes.io/hostname")
+                    && term.get("labelSelector").is_some_and(|s| matches_component(s, "frontend"))
+            }));
         if !spread && !anti {
             out.push(format!("{} lets its replicas share a node", name(w)));
         }
@@ -1150,6 +1248,12 @@ mod tests {
                 && f.iter().any(|m| m.contains("share")),
             "{f:?}"
         );
+        let mut d = docs();
+        pod_named(&mut d, "acme-worker")["containers"][0]["envFrom"] =
+            json!([{"secretRef": {"name": "acme-worker-secrets"}}]);
+        assert!(check(&d)
+            .iter()
+            .any(|m| m.contains("unknown settings through envFrom")));
     }
 
     #[test]
@@ -1160,6 +1264,10 @@ mod tests {
             "POSTGRES_PASSWORD_FILE",
             "DB_HOST",
             "APP_DB",
+            "DBURL",
+            "DBHOST",
+            "DSN",
+            "PGSSLMODE",
         ] {
             let mut d = docs();
             wpod(&mut d)["containers"][0]["env"]
@@ -1214,6 +1322,11 @@ mod tests {
             "default-deny",
         );
         breaks(
+            "default deny in another namespace",
+            |d| find(d, "NetworkPolicy", "default-deny")["metadata"]["namespace"] = json!("other"),
+            "default-deny",
+        );
+        breaks(
             "deny without egress",
             |d| {
                 find(d, "NetworkPolicy", "default-deny")["spec"]["policyTypes"] =
@@ -1221,20 +1334,20 @@ mod tests {
             },
             "default-deny",
         );
-        breaks(
-            "deny has a rule",
-            |d| {
-                find(d, "NetworkPolicy", "default-deny")["spec"]["ingress"] = json!([{}]);
-            },
-            "default-deny",
-        );
-        breaks(
-            "deny has an egress rule",
-            |d| {
-                find(d, "NetworkPolicy", "default-deny")["spec"]["egress"] = json!([{}]);
-            },
-            "default-deny",
-        );
+        let mut d = docs();
+        find(&mut d, "NetworkPolicy", "default-deny")["spec"]["ingress"] = json!([{}]);
+        let findings = check(&d);
+        assert!(findings.iter().any(|f| f.contains("default-deny")));
+        assert!(findings
+            .iter()
+            .any(|f| f.contains("other than the frontend")));
+        let mut d = docs();
+        find(&mut d, "NetworkPolicy", "default-deny")["spec"]["egress"] = json!([{}]);
+        let findings = check(&d);
+        assert!(findings.iter().any(|f| f.contains("default-deny")));
+        assert!(findings
+            .iter()
+            .any(|f| f.contains("worker open the database port")));
         breaks(
             "db from frontend in any namespace",
             |d| {
@@ -1321,6 +1434,15 @@ mod tests {
             },
             "Ingress points at the database",
         );
+        let mut d = docs();
+        find(&mut d, "Service", "acme-db")["metadata"]["name"] = json!("postgres");
+        d.push(json!({"kind": "Ingress", "spec": {"rules": [{"http": {"paths": [{"backend": {"service": {"name": "postgres"}}}]}}]}}));
+        assert!(check(&d)
+            .iter()
+            .any(|f| f.contains("Ingress points at the database")));
+        let mut d = docs();
+        d.push(json!({"kind": "Ingress", "spec": {"rules": [{"host": "shop-db.example.com", "http": {"paths": [{"backend": {"service": {"name": "acme-frontend"}}}]}}]}}));
+        assert!(check(&d).is_empty());
     }
 
     #[test]
@@ -1355,9 +1477,20 @@ mod tests {
         pod.as_object_mut()
             .unwrap()
             .remove("topologySpreadConstraints");
+        pod["affinity"] = json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{"topologyKey": "kubernetes.io/hostname", "labelSelector": {"matchLabels": {COMPONENT_LABEL: "frontend"}}}]}});
+        assert_eq!(check(&d), Vec::<String>::new());
+        let mut d = docs();
+        let pod = &mut find(&mut d, "Deployment", "acme-frontend")["spec"]["template"]["spec"];
+        pod.as_object_mut()
+            .unwrap()
+            .remove("topologySpreadConstraints");
         pod["affinity"] =
             json!({"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": []}});
-        assert_eq!(check(&d), Vec::<String>::new());
+        assert!(check(&d).iter().any(|f| f.contains("share a node")));
+        let mut d = docs();
+        find(&mut d, "Deployment", "acme-frontend")["spec"]["template"]["spec"]
+            ["topologySpreadConstraints"][0]["whenUnsatisfiable"] = json!("ScheduleAnyway");
+        assert!(check(&d).iter().any(|f| f.contains("share a node")));
     }
 
     #[test]
@@ -1574,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workload_with_no_containers_is_a_finding_and_an_empty_set_has_none() {
+    fn a_workload_with_no_containers_and_an_empty_set_are_findings() {
         breaks(
             "no containers",
             |d| {
@@ -1583,7 +1716,77 @@ mod tests {
             },
             "no containers",
         );
-        assert_eq!(check(&[]), Vec::<String>::new());
+        assert!(check(&[])
+            .iter()
+            .any(|finding| finding.contains("no supported workloads")));
+    }
+
+    #[test]
+    fn pods_jobs_daemonsets_and_init_containers_are_checked() {
+        for workload_kind in ["Pod", "Job", "DaemonSet"] {
+            let bad = if workload_kind == "Pod" {
+                json!({"kind": workload_kind, "metadata": {"name": "bad"}, "spec": {"containers": [{"name": "x", "image": D1, "securityContext": {"privileged": true, "runAsUser": 0}}]}})
+            } else {
+                json!({"kind": workload_kind, "metadata": {"name": "bad"}, "spec": {"template": {"spec": {"containers": [{"name": "x", "image": D1, "securityContext": {"privileged": true, "runAsUser": 0}}]}}}})
+            };
+            assert!(
+                check(&[bad])
+                    .iter()
+                    .any(|finding| finding.contains("privileged")),
+                "{workload_kind}"
+            );
+        }
+        let mut set = docs();
+        let init = cont(&mut set).clone();
+        let pod = wpod(&mut set);
+        pod["initContainers"] = json!([init]);
+        pod["initContainers"][0]["securityContext"]["privileged"] = json!(true);
+        assert!(check(&set)
+            .iter()
+            .any(|finding| finding.contains("privileged")));
+    }
+
+    #[test]
+    fn broad_policy_selectors_and_ports_are_findings() {
+        let mut set = docs();
+        let policy = find(&mut set, "NetworkPolicy", "worker-to-api-only");
+        policy["spec"]["podSelector"] = json!({});
+        policy["spec"]["egress"] = json!([{}]);
+        assert!(check(&set)
+            .iter()
+            .any(|finding| finding.contains("worker open the database port")));
+        for ports in [
+            json!([]),
+            json!([{"protocol": "TCP"}]),
+            json!([{"port": 5000, "endPort": 6000}]),
+        ] {
+            let mut set = docs();
+            find(&mut set, "NetworkPolicy", "worker-to-api-only")["spec"]["egress"][0]["ports"] =
+                ports;
+            assert!(check(&set)
+                .iter()
+                .any(|finding| finding.contains("worker open the database port")));
+        }
+    }
+
+    #[test]
+    fn missing_component_labels_and_list_wrappers_fail_closed() {
+        let mut set = docs();
+        find(&mut set, "Deployment", "acme-worker")["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove(COMPONENT_LABEL);
+        assert!(check(&set)
+            .iter()
+            .any(|finding| finding.contains("missing") && finding.contains(COMPONENT_LABEL)));
+        assert!(
+            check(&[json!({"kind": "ConfigMap", "metadata": {"name": "only-config"}})])
+                .iter()
+                .any(|finding| finding.contains("no supported workloads"))
+        );
+        assert!(check(&[json!({"kind": "List", "items": docs()})])
+            .iter()
+            .any(|finding| finding.contains("kind: List")));
     }
 
     #[test]

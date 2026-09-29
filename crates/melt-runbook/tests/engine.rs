@@ -4,9 +4,10 @@
 use melt_cred::kms::Kms;
 use melt_runbook::engine::{roots, Attestor, Engine, EventSink, FileSink, Outcome, EXIT_PARKED};
 use melt_runbook::model::Env;
-use melt_runbook::store::FileStore;
+use melt_runbook::store::{FileStore, Record, RecordKind};
 use melt_runbook::{exemplar, Flow};
 use melt_worker::spawn::Limits;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,16 @@ use std::time::Duration;
 
 const T0: u64 = 1_800_000_000;
 const DIGEST: &str = "sha256:aaaaaaaa";
+
+fn record_file(kind: &str, runbook: &str, digest: &str, step: &str) -> String {
+    let mut hash = Sha256::new();
+    for part in [kind, runbook, digest, step] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{kind}__{hex}.rec")
+}
 
 struct Lab {
     dir: PathBuf,
@@ -86,6 +97,21 @@ fn flow_of_trues() -> Flow {
         }
     }
     f
+}
+
+#[test]
+fn step_timeout_overrides_engine_default() {
+    let lab = Lab::new("step-timeout");
+    let mut flow = flow_of_trues();
+    set_cmd(&mut flow, "ci:code-readiness", "sleep 0.1");
+    flow.steps
+        .iter_mut()
+        .find(|s| s.id == "ci:code-readiness")
+        .unwrap()
+        .timeout_minutes = Some(1);
+    let mut engine = lab.engine(&flow, Env::Ci, DIGEST);
+    engine.limits.timeout = Duration::from_millis(1);
+    assert_eq!(engine.run_step("ci:code-readiness"), Outcome::Passed);
 }
 
 fn set_cmd(f: &mut Flow, id: &str, cmd: &str) {
@@ -246,7 +272,7 @@ fn a_later_environment_will_not_start_without_the_earlier_one() {
         .engine(&flow, Env::Stage, DIGEST)
         .run_step("stage:baseline");
     assert!(
-        matches!(&o, Outcome::Refused(m) if m.contains("ci:") && m.contains("no record")),
+        matches!(&o, Outcome::Refused(m) if m.contains("ci:") && m.contains("no valid record")),
         "{o:?}"
     );
     assert_eq!(o.exit_code(), 3);
@@ -320,7 +346,7 @@ fn an_expired_earlier_receipt_stops_promotion_until_it_is_redone() {
         .engine(&flow, Env::Prod, DIGEST)
         .run_step("prod:backup-snapshot");
     assert!(
-        matches!(&o, Outcome::Refused(m) if m.contains("stage:") && m.contains("expired")),
+        matches!(&o, Outcome::Refused(m) if m.contains("stage:") && m.contains("no valid record")),
         "the promotion check itself must name the expired stage step: {o:?}"
     );
     // Redo the stage receipts and the gate still stands, because it is bound to the digest and does not lapse.
@@ -336,7 +362,7 @@ fn an_expired_earlier_receipt_stops_promotion_until_it_is_redone() {
         .engine(&flow, Env::Prod, DIGEST)
         .run_step("prod:backup-snapshot");
     assert!(
-        matches!(&o, Outcome::Refused(m) if m.contains("prod:baseline") && m.contains("expired")),
+        matches!(&o, Outcome::Refused(m) if m.contains("prod:baseline") && m.contains("not passed")),
         "{o:?}"
     );
     assert_eq!(
@@ -649,10 +675,9 @@ fn a_failed_command_leaves_no_record_and_so_promotes_nothing() {
     ));
     let mut ok = flow.clone();
     set_cmd(&mut ok, "ci:rehearse", "true");
-    assert_eq!(
-        lab.engine(&ok, Env::Ci, DIGEST).run_step("ci:rehearse"),
-        Outcome::Passed
-    );
+    assert!(run_env(&lab, &ok, Env::Ci, DIGEST)
+        .iter()
+        .all(|(_, outcome)| *outcome == Outcome::Passed));
     assert_eq!(
         lab.engine(&ok, Env::Stage, DIGEST)
             .run_step("stage:baseline"),
@@ -805,6 +830,59 @@ fn ready_for_prod(lab: &Lab, flow: &Flow) {
 }
 
 #[test]
+fn cutover_attestation_requires_the_whole_production_preflight() {
+    let lab = Lab::new("cutover-ancestors");
+    let flow = flow_of_trues();
+    run_env(&lab, &flow, Env::Ci, DIGEST);
+    run_env(&lab, &flow, Env::Stage, DIGEST);
+    assert_eq!(
+        lab.engine(&flow, Env::Stage, DIGEST)
+            .attest("stage:report", &human(&[]), "ok"),
+        Outcome::Passed
+    );
+    assert!(matches!(
+        lab.engine(&flow, Env::Prod, DIGEST).attest(
+            "prod:authorize-cutover",
+            &human(&["cutover"]),
+            "go"
+        ),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:execute-migrate"),
+        Outcome::Refused(_)
+    ));
+}
+
+#[test]
+fn added_cutover_gate_requires_cutover_scope() {
+    let lab = Lab::new("added-cutover-gate");
+    let mut flow = flow_of_trues();
+    let mut gate = flow
+        .steps
+        .iter()
+        .find(|s| s.id == "prod:authorize-cutover")
+        .unwrap()
+        .clone();
+    gate.id = "prod:extra-gate".into();
+    gate.run = vec!["melt runbook gate prod:extra-gate".into()];
+    gate.needs = vec!["prod:authorize-cutover".into()];
+    flow.steps.push(gate);
+    ready_for_prod(&lab, &flow);
+    assert!(matches!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .attest("prod:extra-gate", &human(&[]), "go"),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .attest("prod:extra-gate", &human(&["cutover"]), "go"),
+        Outcome::Passed
+    );
+}
+
+#[test]
 fn a_failed_rollout_rolls_production_back_at_once() {
     let lab = Lab::new("rollback");
     let mut flow = flow_of_trues();
@@ -841,6 +919,44 @@ fn a_failed_rollout_rolls_production_back_at_once() {
         names.contains(&"rollback:start".to_string())
             && names.contains(&"rollback:end".to_string())
     );
+}
+
+#[test]
+fn completed_migration_is_not_repeated_and_rollback_revokes_its_record() {
+    let lab = Lab::new("migration-resume");
+    let mut flow = flow_of_trues();
+    set_cmd(
+        &mut flow,
+        "prod:execute-migrate",
+        &format!("mkdir {}", lab.path("migrated")),
+    );
+    set_cmd(&mut flow, "prod:execute-rollout", "false");
+    ready_for_prod(&lab, &flow);
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:execute-migrate"),
+        Outcome::Passed
+    );
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:execute-migrate"),
+        Outcome::SkippedByReceipt
+    );
+    assert!(matches!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:execute-rollout"),
+        Outcome::RolledBack(_)
+    ));
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:rollback-eager"),
+        Outcome::SkippedByReceipt
+    );
+    assert!(matches!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:execute-migrate"),
+        Outcome::Refused(_)
+    ));
 }
 
 #[test]
@@ -998,12 +1114,7 @@ fn records_that_are_edited_or_moved_do_not_open_and_block_promotion() {
     let flow = flow_of_trues();
     run_env(&lab, &flow, Env::Ci, DIGEST);
     let records = lab.dir.join("records");
-    let target = fs::read_dir(&records)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.to_string_lossy().contains("ci_rehearse"))
-        .unwrap();
+    let target = records.join(record_file("completion", &flow.name, DIGEST, "ci:rehearse"));
     let original = fs::read_to_string(&target).unwrap();
     // Flip one character of the sealed body.
     let mut edited = original.clone().into_bytes();
@@ -1024,12 +1135,12 @@ fn records_that_are_edited_or_moved_do_not_open_and_block_promotion() {
             .run_step("stage:baseline"),
         Outcome::Passed
     );
-    let other = fs::read_dir(&records)
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.to_string_lossy().contains("ci_code-readiness"))
-        .unwrap();
+    let other = records.join(record_file(
+        "completion",
+        &flow.name,
+        DIGEST,
+        "ci:code-readiness",
+    ));
     fs::copy(&other, &target).unwrap();
     assert!(
         matches!(lab.engine(&flow, Env::Stage, DIGEST).run_step("stage:backup-restore-proof"), Outcome::Refused(m) if m.contains("tampered")),
@@ -1084,7 +1195,7 @@ fn commands_are_never_run_through_a_shell() {
     // An unterminated quote is refused, not guessed.
     set_cmd(&mut flow, "ci:code-readiness", "echo \"open");
     assert!(
-        matches!(lab.engine(&flow, Env::Ci, "sha256:ffffffff").run_step("ci:code-readiness"), Outcome::Failed(m) if m.contains("quote"))
+        matches!(lab.engine(&flow, Env::Ci, "sha256:ffffffff").run_step("ci:code-readiness"), Outcome::Refused(m) if m.contains("quote"))
     );
 }
 
@@ -1168,10 +1279,7 @@ fn a_record_sealed_with_the_right_key_and_name_but_a_different_body_is_refused()
     let lab = Lab::new("forged");
     let flow = flow_of_trues();
     run_env(&lab, &flow, Env::Ci, DIGEST);
-    let name = format!(
-        "completion__{}__sha256_aaaaaaaa__ci_rehearse.rec",
-        flow.name
-    );
+    let name = record_file("completion", &flow.name, DIGEST, "ci:rehearse");
     let context = format!("completion|{}|{DIGEST}|ci:rehearse", flow.name);
     let forge = |body: serde_json::Value| {
         let sealed = lab
@@ -1186,26 +1294,84 @@ fn a_record_sealed_with_the_right_key_and_name_but_a_different_body_is_refused()
         lab.engine(&flow, Env::Stage, DIGEST)
             .run_step("stage:baseline")
     };
-    let body = |runbook: &str, digest: &str, step: &str| {
-        serde_json::json!({
-            "kind": "completion", "runbook": runbook, "digest": digest, "step": step,
-            "depends_hash": null, "created_at": T0, "expires_at": null, "node": "n", "who": null, "detail": null,
-        })
-    };
+    let rec = lab
+        .engine(&flow, Env::Ci, DIGEST)
+        .store
+        .get(RecordKind::Completion, &flow.name, DIGEST, "ci:rehearse")
+        .unwrap()
+        .unwrap();
+    let body = serde_json::json!({
+        "kind": "completion", "runbook": rec.runbook, "digest": rec.digest, "step": rec.step, "flow_hash": rec.flow_hash,
+        "depends_hash": rec.depends_hash, "created_at": rec.created_at, "expires_at": rec.expires_at,
+        "node": rec.node, "who": rec.who, "detail": rec.detail,
+    });
     // Positive control: a body that agrees with its name opens, so the refusals below come from the mismatch.
-    assert_eq!(
-        forge(body(&flow.name, DIGEST, "ci:rehearse")),
-        Outcome::Passed
-    );
+    assert_eq!(forge(body.clone()), Outcome::Passed);
     for (r, d, st) in [
         ("other", DIGEST, "ci:rehearse"),
         (flow.name.as_str(), "sha256:bbbbbbbb", "ci:rehearse"),
         (flow.name.as_str(), DIGEST, "ci:code-readiness"),
     ] {
-        let o = forge(body(r, d, st));
+        let mut changed = body.clone();
+        changed["runbook"] = r.into();
+        changed["digest"] = d.into();
+        changed["step"] = st.into();
+        let o = forge(changed);
         assert!(
             matches!(&o, Outcome::Refused(m) if m.contains("tampered")),
             "{r} {d} {st}: {o:?}"
         );
     }
+}
+
+#[test]
+fn distinct_record_identifiers_have_distinct_files() {
+    let lab = Lab::new("record-collision");
+    let store = FileStore::new(&lab.dir.join("records"), lab.kms.clone()).unwrap();
+    let record = |digest: &str, step: &str| Record {
+        kind: RecordKind::Completion,
+        runbook: "flow".into(),
+        digest: digest.into(),
+        step: step.into(),
+        flow_hash: "flow-hash".into(),
+        depends_hash: None,
+        created_at: T0,
+        expires_at: None,
+        node: "node".into(),
+        who: None,
+        detail: None,
+    };
+    let first = record("sha256:x", "a__b:c");
+    let second = record("sha256_x", "a:b__c");
+    store.put(&first).unwrap();
+    store.put(&second).unwrap();
+    assert_eq!(
+        store
+            .get(first.kind, &first.runbook, &first.digest, &first.step)
+            .unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        store
+            .get(second.kind, &second.runbook, &second.digest, &second.step)
+            .unwrap(),
+        Some(second)
+    );
+}
+
+#[test]
+fn changing_runbook_content_invalidates_prior_completions() {
+    let lab = Lab::new("flow-content");
+    let mut flow = flow_of_trues();
+    run_env(&lab, &flow, Env::Ci, DIGEST);
+    set_cmd(&mut flow, "ci:code-readiness", "false");
+    let outcome = lab
+        .engine(&flow, Env::Stage, DIGEST)
+        .run_step("stage:baseline");
+    assert!(matches!(outcome, Outcome::Refused(message) if message.contains("no valid record")));
+    assert!(matches!(
+        lab.engine(&flow, Env::Ci, DIGEST)
+            .run_step("ci:code-readiness"),
+        Outcome::Failed(_)
+    ));
 }

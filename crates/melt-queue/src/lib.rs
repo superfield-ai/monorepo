@@ -67,10 +67,21 @@ pub fn apply(admin: &mut Connection) -> Result<(), PgError> {
     Ok(())
 }
 
-/// Keys that must never appear in a task payload, at any depth (TQ-C-004). Matched on the whole lowercased key.
+/// Sensitive field names forbidden in task payloads, at any depth (TQ-C-004).
 pub const PAYLOAD_DENYLIST: &[&str] = &[
-    "email", "name", "address", "phone", "ssn", "content", "body", "message", "password", "token",
+    "email",
+    "name",
+    "address",
+    "phone",
+    "ssn",
+    "content",
+    "body",
+    "message",
+    "password",
+    "token",
     "secret",
+    "apikey",
+    "authorization",
 ];
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 const MAX_DEPTH: usize = 16;
@@ -113,7 +124,7 @@ fn find_denied_key(v: &Value, depth: usize) -> Result<Option<String>, QueueError
     match v {
         Value::Object(m) => {
             for (k, val) in m {
-                if PAYLOAD_DENYLIST.contains(&k.to_ascii_lowercase().as_str()) {
+                if denied_payload_key(k) {
                     return Ok(Some(k.clone()));
                 }
                 if let Some(bad) = find_denied_key(val, depth + 1)? {
@@ -132,6 +143,17 @@ fn find_denied_key(v: &Value, depth: usize) -> Result<Option<String>, QueueError
         }
         _ => Ok(None),
     }
+}
+
+fn denied_payload_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let parts: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let joined = parts.concat();
+    PAYLOAD_DENYLIST.contains(&joined.as_str())
+        || parts.iter().any(|part| PAYLOAD_DENYLIST.contains(part))
 }
 
 /// Check a payload before it is stored. Opaque ids and routing data only.
@@ -427,7 +449,7 @@ impl Queue {
         terminal: bool,
     ) -> Result<bool, QueueError> {
         let terminal = terminal.to_string();
-        let error: String = error.chars().take(2000).collect();
+        let error: String = error.chars().filter(|c| *c != '\0').take(2000).collect();
         let r = self.pool.get(self.wait)?.query(
             "update task_queue set
                  status = case when $4::boolean or attempts >= max_attempts then 'dead' else 'pending' end,
@@ -532,7 +554,16 @@ mod tests {
                 "{bad}"
             );
         }
-        // Whole-key match: harmless keys that merely contain a denied word are fine.
+        for key in [
+            "user_email",
+            "e-mail",
+            "first_name",
+            "api_key",
+            "authorization",
+        ] {
+            assert!(validate_payload(&json!({(key): "x"})).is_err(), "{key}");
+        }
+        // Similar but unrelated field names remain valid.
         assert!(validate_payload(
             &json!({"filename_id": "f", "renamed": true, "messages_count": 3})
         )

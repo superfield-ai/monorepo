@@ -7,7 +7,7 @@
 use crate::kms::{Kms, KmsError, KEY_LEN};
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -19,6 +19,7 @@ pub enum KeyFileError {
     NotRegular,
     /// Group or world can read or write it. Carries the mode bits.
     TooPermissive(u32),
+    WrongOwner(u32),
     /// A line is not `version:hex`. Carries the line number. The content is never echoed.
     BadLine(usize),
     Kms(KmsError),
@@ -33,6 +34,9 @@ impl fmt::Display for KeyFileError {
                 f,
                 "key file mode {m:o} lets other users in. It must be 0600 or 0400"
             ),
+            KeyFileError::WrongOwner(uid) => {
+                write!(f, "key file is owned by uid {uid}, not the current user")
+            }
             KeyFileError::BadLine(n) => write!(
                 f,
                 "key file line {n} is not `<version>:<64 hex characters>`"
@@ -91,15 +95,32 @@ pub fn parse(text: &str) -> Result<Vec<(u32, [u8; KEY_LEN])>, KeyFileError> {
 
 /// Read and check a key file, then build a [`Kms`] from it.
 pub fn load(path: &Path) -> Result<Kms, KeyFileError> {
-    let link = fs::symlink_metadata(path)?;
-    if !link.file_type().is_file() {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                KeyFileError::NotRegular
+            } else {
+                KeyFileError::Io(e)
+            }
+        })?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
         return Err(KeyFileError::NotRegular);
     }
-    let mode = link.mode() & 0o777;
+    let mode = metadata.mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(KeyFileError::TooPermissive(mode));
     }
-    let text = Zeroizing::new(fs::read_to_string(path)?);
+    // SAFETY: geteuid has no preconditions and only returns the process's effective uid.
+    let owner = unsafe { libc::geteuid() };
+    if metadata.uid() != owner {
+        return Err(KeyFileError::WrongOwner(metadata.uid()));
+    }
+    let mut text = Zeroizing::new(String::new());
+    file.read_to_string(&mut text)?;
     let keys = parse(&text)?;
     Kms::new(keys).map_err(KeyFileError::Kms)
 }

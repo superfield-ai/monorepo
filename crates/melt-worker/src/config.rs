@@ -51,6 +51,24 @@ impl WorkerConfig {
         c.forbid(DATABASE_KEYS)?;
         let agent_type = c.require("MELT_AGENT_TYPE")?.to_string();
         let worker_id = c.require("MELT_WORKER_ID")?.to_string();
+        if agent_type.is_empty()
+            || agent_type.len() > 40
+            || !agent_type
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(ConfigError::Invalid {
+                key: "MELT_AGENT_TYPE".into(),
+                expected: "1 to 40 lowercase letters, digits, or underscores",
+            });
+        }
+        if worker_id.is_empty() || worker_id.len() > 128 || worker_id.chars().any(char::is_control)
+        {
+            return Err(ConfigError::Invalid {
+                key: "MELT_WORKER_ID".into(),
+                expected: "1 to 128 printable characters",
+            });
+        }
         let max_concurrent: usize = c.parse_or(
             "MAX_CONCURRENT_TASKS",
             "number from 1 to 64",
@@ -115,6 +133,24 @@ mod tests {
             ),
             ("coder", 4, 300, 30, 2000)
         );
+    }
+
+    #[test]
+    fn invalid_worker_identity_fails_at_startup() {
+        for (key, value) in [
+            ("MELT_AGENT_TYPE", "Coder"),
+            ("MELT_AGENT_TYPE", ""),
+            ("MELT_WORKER_ID", ""),
+            ("MELT_WORKER_ID", "worker\0other"),
+        ] {
+            let mut pairs = base();
+            pairs.retain(|(k, _)| *k != key);
+            pairs.push((key, value));
+            assert!(
+                WorkerConfig::from_config(&Config::from_pairs(pairs)).is_err(),
+                "{key}={value:?}"
+            );
+        }
     }
 
     #[test]

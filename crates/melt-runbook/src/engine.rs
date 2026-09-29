@@ -7,7 +7,7 @@
 //! Exit codes for the CLI: 0 passed or skipped by a valid receipt, 1 failed or rolled back, 2 blocked (the rollback also failed),
 //! 3 refused, 75 parked at a gate.
 
-use crate::catalog;
+use crate::catalog::{self, ControlStep};
 use crate::cmd::split_command;
 use crate::depends::{artifacts_present, hash_depends};
 use crate::model::{Env, Flow, Kind, Step};
@@ -15,6 +15,7 @@ use crate::store::{FileStore, Record, RecordKind, StoreError};
 use crate::validate::{closures, validate};
 use melt_worker::spawn::{self, Limits};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -116,6 +117,18 @@ pub fn system_clock() -> Arc<dyn Fn() -> u64 + Send + Sync> {
 }
 
 impl<'a> Engine<'a> {
+    fn flow_hash(&self) -> String {
+        let bytes = serde_json::to_vec(self.flow).expect("runbook model is serializable");
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn record_live(&self, record: &Record, now: u64) -> bool {
+        record.is_live(now) && record.flow_hash == self.flow_hash()
+    }
+
     fn find(&self, id: &str) -> Option<&'a Step> {
         self.flow.steps.iter().find(|s| s.id == id)
     }
@@ -141,30 +154,12 @@ impl<'a> Engine<'a> {
         };
         let now = (self.clock)();
         for earlier in self.flow.steps.iter().filter(|s| step_env(s) == Some(prev)) {
-            let kind = if kind_of(earlier) == Some(Kind::Gate) {
-                RecordKind::Attestation
-            } else {
-                RecordKind::Completion
-            };
-            match self
-                .store
-                .get(kind, &self.flow.name, &self.digest, &earlier.id)
-            {
-                Ok(Some(r)) if r.is_live(now) => {}
-                Ok(Some(_)) => {
-                    return Err(format!(
-                        "{} has a record for this digest, but it has expired",
-                        earlier.id
-                    ))
-                }
-                Ok(None) => {
-                    return Err(format!(
-                        "{} has no record for this digest, so {} cannot start",
-                        earlier.id,
-                        prev.name()
-                    ))
-                }
-                Err(e) => return Err(e.to_string()),
+            if !self.passed(earlier, now)? {
+                return Err(format!(
+                    "{} has no valid record for this digest, so {} cannot start",
+                    earlier.id,
+                    prev.name()
+                ));
             }
         }
         Ok(())
@@ -177,36 +172,43 @@ impl<'a> Engine<'a> {
         let now = (self.clock)();
         let exempt = catalog::find(&step.id)
             .filter(|c| c.on_failure)
-            .map(|_| "prod:verify-postflight");
-        for need in &step.needs {
+            .map(|_| ControlStep::VerifyPostflight.id());
+        let closure = closures(self.flow).ok_or("needs form a cycle")?;
+        let ancestors = closure
+            .get(&step.id)
+            .ok_or("step is absent from the runbook")?;
+        for need in ancestors {
             if Some(need.as_str()) == exempt {
                 continue;
             }
             let Some(needed) = self.find(need) else {
                 continue;
             };
-            let kind = if kind_of(needed) == Some(Kind::Gate) {
-                RecordKind::Attestation
-            } else {
-                RecordKind::Completion
-            };
-            match self.store.get(kind, &self.flow.name, &self.digest, need) {
-                Ok(Some(r)) if r.is_live(now) => {}
-                Ok(Some(_)) => {
-                    return Err(format!(
-                        "{need} has a record for this digest, but it has expired"
-                    ))
-                }
-                Ok(None) => {
-                    return Err(format!(
-                        "{need} has not passed for this digest, so {} cannot start",
-                        step.id
-                    ))
-                }
-                Err(e) => return Err(e.to_string()),
+            if !self.passed(needed, now)? {
+                return Err(format!(
+                    "{need} has not passed for this digest, so {} cannot start",
+                    step.id
+                ));
             }
         }
         Ok(())
+    }
+
+    fn passed(&self, step: &Step, now: u64) -> Result<bool, String> {
+        let kind = kind_of(step).ok_or("step has no kind")?;
+        if kind == Kind::Receipt {
+            let depends = self.depends_of(step)?;
+            return self.receipt_hit(step, &depends);
+        }
+        let record_kind = if kind == Kind::Gate {
+            RecordKind::Attestation
+        } else {
+            RecordKind::Completion
+        };
+        self.store
+            .get(record_kind, &self.flow.name, &self.digest, &step.id)
+            .map(|r| r.is_some_and(|r| self.record_live(&r, now)))
+            .map_err(|e| e.to_string())
     }
 
     fn preflight(&mut self, step: &'a Step) -> Result<Kind, Outcome> {
@@ -250,7 +252,11 @@ impl<'a> Engine<'a> {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-        spawn::run(&words[0], &args, &env_refs, b"", &self.limits).map_err(|e| e.to_string())
+        let mut limits = self.limits.clone();
+        if let Some(minutes) = step.timeout_minutes {
+            limits.timeout = Duration::from_secs(minutes.saturating_mul(60));
+        }
+        spawn::run(&words[0], &args, &env_refs, b"", &limits).map_err(|e| e.to_string())
     }
 
     fn succeeded(o: &spawn::Output) -> bool {
@@ -306,6 +312,7 @@ impl<'a> Engine<'a> {
             runbook: self.flow.name.clone(),
             digest: self.digest.clone(),
             step: step.id.clone(),
+            flow_hash: self.flow_hash(),
             depends_hash,
             created_at: now,
             expires_at,
@@ -329,7 +336,7 @@ impl<'a> Engine<'a> {
         else {
             return Ok(false);
         };
-        if !r.is_live((self.clock)()) || &r.depends_hash != depends_hash {
+        if !self.record_live(&r, (self.clock)()) || &r.depends_hash != depends_hash {
             return Ok(false);
         }
         let artifacts: Vec<&str> = step
@@ -344,25 +351,64 @@ impl<'a> Engine<'a> {
     /// rollback itself and the human gates.
     fn triggers_rollback(&self, step: &Step) -> bool {
         if step_env(step) != Some(Env::Prod)
-            || step.id == "prod:rollback-eager"
+            || ControlStep::from_id(&step.id) == Some(ControlStep::RollbackEager)
             || kind_of(step) == Some(Kind::Gate)
         {
             return false;
         }
         closures(self.flow).is_some_and(|c| {
             c.get(&step.id)
-                .is_some_and(|set| set.contains("prod:execute-migrate"))
+                .is_some_and(|set| set.contains(ControlStep::ExecuteMigrate.id()))
         })
     }
 
     fn rollback(&mut self) -> Outcome {
-        let Some(rb) = self.find("prod:rollback-eager") else {
+        let Some(rb) = self.find(ControlStep::RollbackEager.id()) else {
             return Outcome::Blocked("there is no prod:rollback-eager step".into());
         };
-        let _ = self.event("rollback:start", rb, None, None);
+        match self.store.get(
+            RecordKind::Completion,
+            &self.flow.name,
+            &self.digest,
+            &rb.id,
+        ) {
+            Ok(Some(r)) if self.record_live(&r, (self.clock)()) => {
+                return Outcome::RolledBack("already rolled back to the prior digest".into())
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {}
+            Err(e) => return Outcome::Blocked(e.to_string()),
+        }
+        if self.event("rollback:start", rb, None, None).is_err() {
+            return Outcome::Blocked("the rollback could not be logged".into());
+        }
         match self.run_command(rb) {
             Ok(o) if Self::succeeded(&o) => {
-                let _ = self.write_completion(rb, None);
+                for step in self
+                    .flow
+                    .steps
+                    .iter()
+                    .filter(|s| step_env(s) == Some(Env::Prod))
+                {
+                    if step.id == rb.id {
+                        continue;
+                    }
+                    for kind in [RecordKind::Completion, RecordKind::Attestation] {
+                        if let Err(e) =
+                            self.store
+                                .remove(kind, &self.flow.name, &self.digest, &step.id)
+                        {
+                            return Outcome::Blocked(format!(
+                                "rollback succeeded but records could not be revoked: {e}"
+                            ));
+                        }
+                    }
+                }
+                if let Err(e) = self.write_completion(rb, None) {
+                    return Outcome::Blocked(format!(
+                        "rollback succeeded but could not be recorded: {e}"
+                    ));
+                }
                 let _ = self.event("rollback:end", rb, Some("restored the prior digest"), None);
                 Outcome::RolledBack("rolled back to the prior digest".into())
             }
@@ -384,6 +430,19 @@ impl<'a> Engine<'a> {
         let Some(step) = self.find(id) else {
             return Outcome::Refused(format!("no step {id:?} in this runbook"));
         };
+        if ControlStep::from_id(id) == Some(ControlStep::RollbackEager) {
+            if step_env(step) != Some(self.node_env) {
+                return Outcome::Refused("rollback belongs to a different environment".into());
+            }
+            match self
+                .store
+                .get(RecordKind::Completion, &self.flow.name, &self.digest, id)
+            {
+                Ok(Some(_)) => return Outcome::SkippedByReceipt,
+                Ok(None) => {}
+                Err(e) => return Outcome::Refused(e.to_string()),
+            }
+        }
         let kind = match self.preflight(step) {
             Ok(k) => k,
             Err(o) => return o,
@@ -398,6 +457,29 @@ impl<'a> Engine<'a> {
             },
             _ => None,
         };
+        // Validate the record path and contents before starting a command with side effects.
+        let existing = match self.store.get(
+            RecordKind::Completion,
+            &self.flow.name,
+            &self.digest,
+            &step.id,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Outcome::Refused(e.to_string()),
+        };
+        if kind == Kind::Run && existing.is_some_and(|r| self.record_live(&r, (self.clock)())) {
+            return Outcome::SkippedByReceipt;
+        }
+        if kind == Kind::Check {
+            if let Err(e) = self.store.remove(
+                RecordKind::Completion,
+                &self.flow.name,
+                &self.digest,
+                &step.id,
+            ) {
+                return Outcome::Refused(e.to_string());
+            }
+        }
         if self.event("step:start", step, None, None).is_err() {
             return Outcome::Refused(
                 "the event log could not be written, so the step did not start".into(),
@@ -441,8 +523,34 @@ impl<'a> Engine<'a> {
                             .into();
                         break;
                     }
-                    if self.write_completion(step, depends.clone()).is_err() {
-                        return Outcome::Refused("the record store could not be written".into());
+                    if ControlStep::from_id(&step.id) == Some(ControlStep::ExecuteMigrate) {
+                        if let Err(e) = self.store.remove(
+                            RecordKind::Completion,
+                            &self.flow.name,
+                            &self.digest,
+                            ControlStep::RollbackEager.id(),
+                        ) {
+                            return Outcome::Blocked(format!(
+                                "migration ran but rollback state could not be reset: {e}"
+                            ));
+                        }
+                    }
+                    if let Err(e) = self.write_completion(step, depends.clone()) {
+                        let message = format!(
+                            "command succeeded but its completion could not be recorded: {e}"
+                        );
+                        let _ =
+                            self.event("step:end", step, Some(&message), Some(started.elapsed()));
+                        return if self.triggers_rollback(step) {
+                            match self.rollback() {
+                                Outcome::RolledBack(m) => {
+                                    Outcome::RolledBack(format!("{message}. {m}"))
+                                }
+                                other => other,
+                            }
+                        } else {
+                            Outcome::Blocked(message)
+                        };
                     }
                     let _ = self.event("step:end", step, Some("passed"), Some(started.elapsed()));
                     return Outcome::Passed;
@@ -494,7 +602,7 @@ impl<'a> Engine<'a> {
             &self.digest,
             &step.id,
         ) {
-            Ok(Some(r)) if r.is_live((self.clock)()) => {
+            Ok(Some(r)) if self.record_live(&r, (self.clock)()) => {
                 let _ = self.write_completion(step, None);
                 let _ = self.event(
                     "gate",
@@ -530,7 +638,8 @@ impl<'a> Engine<'a> {
         if !by.human {
             return Outcome::Refused("only a human may attest a gate".into());
         }
-        if catalog::find(id).is_some_and(|c| c.cutover) && !by.scopes.iter().any(|s| s == "cutover")
+        if step.runs_on.iter().any(|label| label == "role:cutover")
+            && !by.scopes.iter().any(|s| s == "cutover")
         {
             return Outcome::Refused("attesting this gate needs the cutover scope".into());
         }
@@ -538,6 +647,9 @@ impl<'a> Engine<'a> {
             return Outcome::Refused("an attestation needs who decided and what they wrote".into());
         }
         if let Err(e) = self.promotion_check(step) {
+            return Outcome::Refused(e);
+        }
+        if let Err(e) = self.needs_check(step) {
             return Outcome::Refused(e);
         }
         if self
@@ -557,6 +669,7 @@ impl<'a> Engine<'a> {
             runbook: self.flow.name.clone(),
             digest: self.digest.clone(),
             step: step.id.clone(),
+            flow_hash: self.flow_hash(),
             depends_hash: None,
             created_at: now,
             expires_at: None,

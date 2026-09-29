@@ -391,6 +391,12 @@ fn an_unreachable_device_is_audited_and_does_not_block_recovery() {
 fn only_a_person_can_set_up_their_own_recovery() {
     let env = Env::new();
     let svc = env.service(devices());
+    let mut twin = env.person(TokenKind::User, "ada");
+    twin.twin = Some("sandbox".into());
+    assert!(matches!(
+        svc.enroll(&twin, "ada", FACTOR),
+        Err(FlowError::Forbidden(_))
+    ));
     for (label, who) in [
         ("another user", env.person(TokenKind::User, "mallory")),
         ("an agent", env.person(TokenKind::Agent, "ada")),
@@ -541,14 +547,16 @@ fn a_success_clears_the_failure_count() {
     let svc = env.service(devices());
     let mut phrase = enrolled(&env, &svc);
     for round in 0..2 {
-        // Two failures each round is under the three free ones. Without the reset the fourth would be slowed.
+        // Each successful recovery clears the account's failures. Address failures remain intact,
+        // so use a different address to isolate the account reset.
+        let ip = if round == 0 { "10.10.0.1" } else { "10.10.0.2" };
         for _ in 0..2 {
             let e = svc
-                .recover("10.10.0.1", "ada", &phrase, "wrong wrong wrong")
+                .recover(ip, "ada", &phrase, "wrong wrong wrong")
                 .unwrap_err();
             assert!(matches!(e, FlowError::Refused), "round {round}: {e}");
         }
-        svc.recover("10.10.0.1", "ada", &phrase, FACTOR)
+        svc.recover(ip, "ada", &phrase, FACTOR)
             .unwrap_or_else(|e| panic!("round {round}: {e}"));
         phrase = svc
             .enroll(&env.person(TokenKind::User, "ada"), "ada", FACTOR)

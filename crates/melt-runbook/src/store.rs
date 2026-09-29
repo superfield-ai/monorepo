@@ -6,6 +6,7 @@
 
 use melt_cred::kms::Kms;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,8 @@ pub struct Record {
     pub runbook: String,
     pub digest: String,
     pub step: String,
+    /// Canonical hash of the full runbook content when this record was written.
+    pub flow_hash: String,
     /// For receipt steps: a hash of the files the step depends on when it ran.
     pub depends_hash: Option<String>,
     pub created_at: u64,
@@ -125,19 +128,19 @@ impl FileStore {
             step,
             "step id has characters a record file name cannot hold",
         )?;
-        Ok(self.dir.join(format!(
-            "{}__{}__{}__{}.rec",
-            kind.name(),
-            runbook,
-            digest.replace(':', "_"),
-            step.replace(':', "_")
-        )))
+        let mut hash = Sha256::new();
+        for part in [kind.name(), runbook, digest, step] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(self.dir.join(format!("{}__{hex}.rec", kind.name())))
     }
 
     pub fn put(&self, r: &Record) -> Result<(), StoreError> {
         let path = self.path(r.kind, &r.runbook, &r.digest, &r.step)?;
         let body = json!({
-            "kind": r.kind.name(), "runbook": r.runbook, "digest": r.digest, "step": r.step, "depends_hash": r.depends_hash,
+            "kind": r.kind.name(), "runbook": r.runbook, "digest": r.digest, "step": r.step, "flow_hash": r.flow_hash, "depends_hash": r.depends_hash,
             "created_at": r.created_at, "expires_at": r.expires_at, "node": r.node, "who": r.who, "detail": r.detail,
         })
         .to_string();
@@ -156,6 +159,21 @@ impl FileStore {
         f.sync_all()?;
         fs::rename(&tmp, &path)?;
         Ok(())
+    }
+
+    pub fn remove(
+        &self,
+        kind: RecordKind,
+        runbook: &str,
+        digest: &str,
+        step: &str,
+    ) -> Result<(), StoreError> {
+        let path = self.path(kind, runbook, digest, step)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Io(e)),
+        }
     }
 
     pub fn get(
@@ -191,6 +209,7 @@ impl FileStore {
             runbook: runbook.into(),
             digest: digest.into(),
             step: step.into(),
+            flow_hash: s("flow_hash").unwrap_or_default(),
             depends_hash: s("depends_hash"),
             created_at: n("created_at").ok_or_else(tampered)?,
             expires_at: n("expires_at"),

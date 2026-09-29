@@ -84,13 +84,14 @@ pub struct Assembly {
 pub struct AssembledKey {
     key: Zeroizing<Vec<u8>>,
     valid_until: u64,
+    clock: Clock,
 }
 
 impl AssembledKey {
     /// Run `f` with the key and then wipe it. Fails if the key's short life is over. It takes `self`, so a key
     /// cannot be used twice.
-    pub fn use_once<T>(self, now: u64, f: impl FnOnce(&[u8]) -> T) -> Result<T, AssemblyError> {
-        if now >= self.valid_until {
+    pub fn use_once<T>(self, f: impl FnOnce(&[u8]) -> T) -> Result<T, AssemblyError> {
+        if (self.clock)() >= self.valid_until {
             return Err(AssemblyError::KeyExpired);
         }
         Ok(f(&self.key))
@@ -113,6 +114,10 @@ impl std::fmt::Debug for AssembledKey {
 
 fn valid_operator(o: &str) -> bool {
     !o.trim().is_empty() && o.len() <= 128 && !o.chars().any(char::is_control)
+}
+
+fn holder_id(operator: &str) -> String {
+    operator.trim().to_lowercase()
 }
 
 impl Assembly {
@@ -185,7 +190,13 @@ impl Assembly {
                 return Err(AssemblyError::Shamir(ShamirError::Mixed));
             }
         }
-        if self.shares.contains_key(operator) {
+        let holder = holder_id(operator);
+        if holder.len() > 128 {
+            return Err(AssemblyError::Refused(
+                "holder name is too long after normalization",
+            ));
+        }
+        if self.shares.contains_key(&holder) {
             return Err(AssemblyError::Refused(
                 "this holder has already submitted a share",
             ));
@@ -201,7 +212,7 @@ impl Assembly {
         self.set = Some(parsed.set.clone());
         self.threshold = Some(parsed.threshold);
         self.shares.insert(
-            operator.to_string(),
+            holder,
             (parsed.index, Zeroizing::new(share.trim().to_string())),
         );
         self.notice.notify(&format!(
@@ -236,6 +247,7 @@ impl Assembly {
         Ok(AssembledKey {
             key,
             valid_until: (self.clock)() + self.key_ttl,
+            clock: self.clock.clone(),
         })
     }
 }
@@ -334,7 +346,7 @@ mod tests {
         assert_eq!(a.submit("cy", &r.shares[4]).unwrap().have, 3);
         let key = a.assemble().unwrap();
         assert_eq!(key.valid_until(), T0 + 60);
-        let out = key.use_once(T0 + 59, |k| k.to_vec()).unwrap();
+        let out = key.use_once(|k| k.to_vec()).unwrap();
         assert_eq!(out, r.secret);
         // The session is spent.
         assert!(matches!(a.assemble(), Err(AssemblyError::Refused(_))));
@@ -366,6 +378,20 @@ mod tests {
     }
 
     #[test]
+    fn holder_names_are_normalized_before_counting() {
+        let r = rig();
+        let mut a = session(&r);
+        a.submit("ana", &r.shares[0]).unwrap();
+        for alias in ["ana ", "ANA", " Ana "] {
+            assert!(matches!(
+                a.submit(alias, &r.shares[1]),
+                Err(AssemblyError::Refused(_))
+            ));
+        }
+        assert_eq!(a.submit("ben", &r.shares[1]).unwrap().have, 2);
+    }
+
+    #[test]
     fn the_assembled_key_lives_a_short_time_and_never_past_it() {
         let r = rig();
         let mut a = session(&r);
@@ -373,17 +399,20 @@ mod tests {
             a.submit(name, &r.shares[i]).unwrap();
         }
         let key = a.assemble().unwrap();
+        r.clock.store(T0 + 60, Ordering::SeqCst);
         assert_eq!(
-            key.use_once(T0 + 60, |k| k.len()),
+            key.use_once(|k| k.len()),
             Err(AssemblyError::KeyExpired),
             "at the deadline it is gone"
         );
         let mut b = session(&r);
+        r.clock.store(T0, Ordering::SeqCst);
         for (i, name) in ["a", "b", "c"].iter().enumerate() {
             b.submit(name, &r.shares[i]).unwrap();
         }
+        r.clock.store(T0 + 59, Ordering::SeqCst);
         assert!(
-            b.assemble().unwrap().use_once(T0 + 59, |k| k.len()).is_ok(),
+            b.assemble().unwrap().use_once(|k| k.len()).is_ok(),
             "a second before it is fine"
         );
     }

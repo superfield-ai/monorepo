@@ -353,6 +353,10 @@ impl Registry {
         properties: &Value,
         expected_version: i64,
     ) -> Result<bool, DataError> {
+        let canonical_id = uuid::Uuid::parse_str(id)
+            .map_err(|_| DataError::BadInput("entity id must be a UUID"))?
+            .to_string();
+        let id = canonical_id.as_str();
         let entity_type = self.entity_type_of(id)?;
         let ty = self.load_type(&entity_type)?;
         let crypto = self.crypto(&ty, &entity_type)?;

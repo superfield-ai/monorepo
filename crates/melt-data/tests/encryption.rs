@@ -284,6 +284,24 @@ fn update_reseals_and_validation_still_runs_on_plaintext() {
 }
 
 #[test]
+fn update_uses_the_canonical_uuid_for_encryption_context() {
+    let env = Env::new();
+    let reg = env.registry(Some(env.kms.clone()));
+    person(&reg);
+    let id = reg
+        .create(&who(), "person", &json!({"name":"A","ssn":"old"}), None)
+        .unwrap();
+    let alias = format!("{{{}}}", id.to_uppercase());
+    assert!(reg
+        .update(&who(), &alias, &json!({"name":"B","ssn":"new"}), 1)
+        .unwrap());
+    assert_eq!(
+        reg.get(&who(), &id).unwrap().unwrap().properties["ssn"],
+        "new"
+    );
+}
+
+#[test]
 fn rotation_reads_old_rows_and_reencrypt_stale_moves_them_to_the_new_key() {
     let env = Env::new();
     let reg = env.registry(Some(env.kms.clone()));

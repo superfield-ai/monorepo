@@ -68,6 +68,48 @@ fn waiting_checkout_wakes_when_a_connection_returns() {
 }
 
 #[test]
+fn returning_a_connection_rolls_back_an_open_transaction() {
+    let pg = melt_runtime::testpg::start();
+    let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
+    let wait = Duration::from_secs(5);
+    let mut first = pool.get(wait).unwrap();
+    first
+        .batch_execute("create temp table tx_marker (n int)")
+        .unwrap();
+    first.batch_execute("begin").unwrap();
+    first
+        .batch_execute("insert into tx_marker values (1)")
+        .unwrap();
+    drop(first);
+    let mut next = pool.get(wait).unwrap();
+    let rows = next
+        .query("select count(*)::text from tx_marker", &[])
+        .unwrap();
+    assert_eq!(rows.rows[0][0].as_deref(), Some("0"));
+}
+
+#[test]
+fn checkout_replaces_a_connection_closed_while_idle() {
+    let pg = melt_runtime::testpg::start();
+    let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
+    let mut first = pool.get(Duration::from_secs(5)).unwrap();
+    let pid = first
+        .query("select pg_backend_pid()::text", &[])
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    drop(first);
+    pg.psql(&format!("select pg_terminate_backend({pid}, 5000)"))
+        .unwrap();
+    let mut next = pool.get(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        next.query("select 1", &[]).unwrap().rows[0][0].as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
 fn three_roles_on_three_databases() {
     let pg = melt_runtime::testpg::start();
     pg.psql("create role app_rw login password 'a'; create role analytics_w login password 'b'; create role audit_w login password 'c'").unwrap();

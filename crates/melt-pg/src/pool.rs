@@ -69,7 +69,7 @@ impl Pool {
         let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             while let Some(c) = st.idle.pop_front() {
-                if !c.is_broken() {
+                if !c.is_broken() && !c.idle_peer_closed() {
                     return Ok(Pooled {
                         conn: Some(c),
                         pool: self.0.clone(),
@@ -133,9 +133,12 @@ impl DerefMut for Pooled {
 
 impl Drop for Pooled {
     fn drop(&mut self) {
-        let Some(c) = self.conn.take() else { return };
+        let Some(mut c) = self.conn.take() else {
+            return;
+        };
+        let reusable = c.ready_for_reuse();
         let mut st = self.pool.state.lock().unwrap_or_else(|p| p.into_inner());
-        if c.is_broken() {
+        if !reusable {
             st.open -= 1;
         } else {
             st.idle.push_back(c);

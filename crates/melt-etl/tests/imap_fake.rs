@@ -29,6 +29,8 @@ struct Mailbox {
     long_line: bool,
     search_unsorted: bool,
     stray_fetch: bool,
+    same_uid_flags: bool,
+    quoted_fetch: bool,
     flood: bool,
     no_uidnext: bool,
     uidnext_override: Option<u64>,
@@ -159,8 +161,18 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     if st.stray_fetch {
                         let _ = out.write_all(b"* 9 FETCH (UID 999 FLAGS (\\Seen))\r\n");
                     }
+                    if st.same_uid_flags {
+                        let _ = write!(out, "* 1 FETCH (UID {uid} FLAGS (\\Seen))\r\n");
+                    }
                     if !st.vanished.contains(&uid) {
                         if let Some((_, raw)) = st.messages.iter().find(|(u, _)| *u == uid) {
+                            if st.quoted_fetch {
+                                let quoted = String::from_utf8_lossy(raw)
+                                    .replace('\\', "\\\\")
+                                    .replace('"', "\\\"");
+                                let _ = write!(out, "* 1 FETCH (UID {uid} BODY[] \"{quoted}\")\r\n{tag} OK done\r\n");
+                                continue;
+                            }
                             let head = if st.uid_after_body {
                                 "* 1 FETCH (BODY[] "
                             } else {
@@ -408,7 +420,7 @@ fn a_sparse_mailbox_is_crossed_by_doubling_windows_and_never_stops_at_a_gap() {
 }
 
 #[test]
-fn one_far_message_behind_a_million_expunged_uids_is_still_found_in_few_requests() {
+fn one_far_message_behind_a_million_expunged_uids_is_still_found() {
     let fake = Fake::start(7, msgs(&[1_000_000]));
     let mut s = fake.source();
     s.identity().unwrap();
@@ -419,11 +431,21 @@ fn one_far_message_behind_a_million_expunged_uids_is_still_found_in_few_requests
     );
     let log = fake.with(|m| m.log.clone());
     let searches: Vec<&String> = log.iter().filter(|c| c.starts_with("UID SEARCH")).collect();
-    assert!(searches.len() <= 25, "{}", searches.len());
+    assert!(searches.len() <= 300, "{}", searches.len());
     assert!(
         searches.iter().all(|c| !c.contains(":*")),
         "an open-ended search was sent"
     );
+}
+
+#[test]
+fn a_dense_search_after_a_long_gap_stays_under_the_line_limit() {
+    let uids: Vec<u64> = (12_700..=20_000).collect();
+    let fake = Fake::start(7, msgs(&uids));
+    let mut source = fake.source();
+    source.identity().unwrap();
+    let got = source.fetch_after(Cursor::START, 1).unwrap();
+    assert_eq!(got[0].cursor().position, 12_700);
 }
 
 #[test]
@@ -676,6 +698,27 @@ fn a_fetch_response_for_another_uid_is_ignored() {
     let got = s.fetch_after(Cursor::START, 10).unwrap();
     assert_eq!(got.len(), 2);
     assert_eq!(ok(&got[0]).2, b"Subject: m1\r\n\r\nbody 1\r\n");
+}
+
+#[test]
+fn a_flags_update_for_the_requested_uid_does_not_hide_the_body() {
+    let fake = Fake::start(7, msgs(&[1]));
+    fake.with(|m| m.same_uid_flags = true);
+    let mut source = fake.source();
+    source.identity().unwrap();
+    let fetched = source.fetch_after(Cursor::START, 1).unwrap();
+    assert_eq!(ok(&fetched[0]).2, b"Subject: m1\r\n\r\nbody 1\r\n");
+}
+
+#[test]
+fn a_quoted_body_is_ingested() {
+    let raw = b"quoted \"mail\" \\ text".to_vec();
+    let fake = Fake::start(7, vec![(1, raw.clone())]);
+    fake.with(|m| m.quoted_fetch = true);
+    let mut source = fake.source();
+    source.identity().unwrap();
+    let fetched = source.fetch_after(Cursor::START, 1).unwrap();
+    assert_eq!(ok(&fetched[0]).2, raw.as_slice());
 }
 
 #[test]

@@ -267,6 +267,36 @@ fn an_overlap_rereads_behind_the_cursor_without_moving_it_backward() {
 }
 
 #[test]
+fn overlap_replays_do_not_exhaust_the_new_item_budget() {
+    let env = Env::new();
+    let mut src = VecSource::numbered("budget-overlap", "e", 50);
+    env.run(&mut src);
+    src.items.extend((51..=60).map(|i| {
+        Fetched::Ok(Item {
+            id: format!("m{i}"),
+            cursor: Cursor::new(i, 0),
+            payload: b"new".to_vec(),
+        })
+    }));
+    let report = env
+        .run_with(
+            &mut src,
+            Config {
+                overlap: 50,
+                budget: Budget {
+                    max_items: Some(10),
+                    ..Budget::default()
+                },
+                ..cfg_batch(10)
+            },
+            &mut NoHooks,
+        )
+        .unwrap();
+    assert_eq!(report.persisted, 10);
+    assert_eq!(env.cursor_of("budget-overlap"), (60, 0));
+}
+
+#[test]
 fn a_source_reset_opens_a_new_epoch_and_keeps_the_old_data() {
     let env = Env::new();
     let mut before = VecSource::numbered("s1", "uidvalidity-100", 5);

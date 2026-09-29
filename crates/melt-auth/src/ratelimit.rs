@@ -273,29 +273,28 @@ impl LoginGuard {
         )
     }
 
-    /// Ask before doing any work for a sign-in attempt, including looking the account up. Every attempt costs
-    /// a token whether or not the account exists, so the answer does not reveal which accounts are real.
+    /// Ask before looking the account up. Attempts allowed past the delay consume bucket tokens
+    /// whether or not the account exists; delayed attempts consume none.
     pub fn check(&self, ip: &str, account: &str, now: Instant) -> Decision {
-        let checks = [
+        let delays = [
             self.ip_failures.check(ip, now),
             self.account_failures.check(account, now),
-            self.by_ip.check(ip, now),
-            self.by_account.check(account, now),
         ];
-        let worst = checks
+        if let Some(retry_after) = delays
             .iter()
-            .filter_map(|d| {
-                if let Decision::Denied { retry_after } = d {
-                    Some(*retry_after)
-                } else {
-                    None
-                }
+            .filter_map(|d| match d {
+                Decision::Denied { retry_after } => Some(*retry_after),
+                Decision::Allowed => None,
             })
-            .max();
-        match worst {
-            Some(retry_after) => Decision::Denied { retry_after },
-            None => Decision::Allowed,
+            .max()
+        {
+            return Decision::Denied { retry_after };
         }
+        let ip_rate = self.by_ip.check(ip, now);
+        if !ip_rate.is_allowed() {
+            return ip_rate;
+        }
+        self.by_account.check(account, now)
     }
 
     pub fn record_failure(&self, ip: &str, account: &str, now: Instant) {
@@ -305,6 +304,11 @@ impl LoginGuard {
 
     pub fn record_success(&self, ip: &str, account: &str) {
         self.ip_failures.record_success(ip);
+        self.account_failures.record_success(account);
+    }
+
+    /// Recovery proves control of an account, not of the source address shared with other callers.
+    pub fn record_account_success(&self, account: &str) {
         self.account_failures.record_success(account);
     }
 }
@@ -602,6 +606,65 @@ mod tests {
             .map(|_| g.check("2.2.2.2", "no-such-account", t0).is_allowed())
             .collect();
         assert_eq!(real, ghost);
+    }
+
+    #[test]
+    fn delayed_attempts_do_not_empty_the_victims_bucket() {
+        let t0 = Instant::now();
+        let g = LoginGuard::new(
+            BucketConfig {
+                capacity: 10,
+                refill_per_sec: 0.001,
+                max_keys: 100,
+            },
+            BucketConfig {
+                capacity: 1,
+                refill_per_sec: 0.001,
+                max_keys: 100,
+            },
+            DelayConfig {
+                free_failures: 0,
+                ..DelayConfig::default()
+            },
+            DelayConfig {
+                free_failures: 100,
+                ..DelayConfig::default()
+            },
+        );
+        g.record_failure("attacker", "victim", t0);
+        for _ in 0..10 {
+            assert!(!g.check("attacker", "victim", t0).is_allowed());
+        }
+        assert!(g.check("different-ip", "victim", t0).is_allowed());
+    }
+
+    #[test]
+    fn account_recovery_does_not_clear_address_failure_history() {
+        let t0 = Instant::now();
+        let g = LoginGuard::new(
+            BucketConfig {
+                capacity: 10,
+                refill_per_sec: 1.0,
+                max_keys: 100,
+            },
+            BucketConfig {
+                capacity: 10,
+                refill_per_sec: 1.0,
+                max_keys: 100,
+            },
+            DelayConfig {
+                free_failures: 0,
+                ..DelayConfig::default()
+            },
+            DelayConfig {
+                free_failures: 0,
+                ..DelayConfig::default()
+            },
+        );
+        g.record_failure("shared-address", "attacker", t0);
+        g.record_account_success("attacker");
+        assert!(!g.check("shared-address", "victim", t0).is_allowed());
+        assert!(g.check("other-address", "attacker", t0).is_allowed());
     }
 
     #[test]

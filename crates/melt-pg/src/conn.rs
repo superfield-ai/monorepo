@@ -115,6 +115,7 @@ pub struct Connection {
     stream: Stream,
     notifications: VecDeque<Notification>,
     broken: bool,
+    tx_status: u8,
 }
 
 fn random_nonce() -> io::Result<String> {
@@ -204,6 +205,7 @@ impl Connection {
             stream,
             notifications: VecDeque::new(),
             broken: false,
+            tx_status: b'I',
         };
         c.send(&proto::startup(&o.user, &o.database))?;
         c.authenticate(o.password.expose())?;
@@ -231,8 +233,34 @@ impl Connection {
         self.broken
     }
 
+    pub(crate) fn idle_peer_closed(&self) -> bool {
+        self.stream.peer_closed()
+    }
+
+    fn ready_status(&mut self, body: &[u8]) -> Result<(), PgError> {
+        if body.len() != 1 || !matches!(body[0], b'I' | b'T' | b'E') {
+            self.broken = true;
+            return Err(PgError::Protocol("bad ReadyForQuery status".into()));
+        }
+        self.tx_status = body[0];
+        Ok(())
+    }
+
+    pub(crate) fn ready_for_reuse(&mut self) -> bool {
+        if self.broken {
+            return false;
+        }
+        if self.tx_status != b'I' {
+            if self.batch_execute("ROLLBACK").is_err() {
+                return false;
+            }
+        }
+        !self.broken && self.tx_status == b'I'
+    }
+
     fn authenticate(&mut self, password: &str) -> Result<(), PgError> {
         let mut scram_client: Option<scram::Client> = None;
+        let mut server_final_verified = false;
         loop {
             let m = self.read()?;
             match m.tag {
@@ -243,7 +271,10 @@ impl Connection {
                         .i32()
                         .ok_or_else(|| PgError::Protocol("short auth message".into()))?
                     {
-                        0 => return Ok(()),
+                        0 if server_final_verified => return Ok(()),
+                        0 => {
+                            return Err(PgError::Auth("SCRAM server proof was not verified".into()))
+                        }
                         10 => {
                             let mut offered = Vec::new();
                             while let Some(name) = r.cstr() {
@@ -282,6 +313,7 @@ impl Connection {
                                 .map_err(|_| PgError::Protocol("bad SASL data".into()))?;
                             c.verify_server(server_final)
                                 .map_err(|e| PgError::Auth(format!("{e:?}")))?;
+                            server_final_verified = true;
                         }
                         3 | 5 => {
                             return Err(PgError::Auth(
@@ -307,7 +339,10 @@ impl Connection {
         loop {
             let m = self.read()?;
             match m.tag {
-                b'Z' => return Ok(()),
+                b'Z' => {
+                    self.ready_status(&m.body)?;
+                    return Ok(());
+                }
                 b'E' => return Err(parse_error(&m.body)),
                 b'A' => self.stash_notification(&m.body),
                 _ => {}
@@ -350,19 +385,37 @@ impl Connection {
         loop {
             let m = self.read()?;
             match m.tag {
-                b'Z' => return failure.map_or(Ok(rows), Err),
+                b'Z' => {
+                    self.ready_status(&m.body)?;
+                    return failure.map_or(Ok(rows), Err);
+                }
                 b'E' if failure.is_none() => failure = Some(parse_error(&m.body)),
                 b'A' => self.stash_notification(&m.body),
                 b'T' => {
                     if keep_last {
                         rows = Rows::default();
                     }
-                    rows.columns = parse_columns(&m.body)?;
+                    rows.columns = parse_columns(&m.body).map_err(|e| {
+                        self.broken = true;
+                        e
+                    })?;
                 }
-                b'D' => rows.rows.push(parse_row(&m.body)?),
+                b'D' => rows.rows.push(parse_row(&m.body).map_err(|e| {
+                    self.broken = true;
+                    e
+                })?),
                 b'C' => {
+                    if keep_last && !rows.tag.is_empty() {
+                        rows = Rows::default();
+                    }
                     let mut r = Reader::new(&m.body);
                     rows.tag = r.cstr().unwrap_or("").to_string();
+                }
+                b'G' | b'H' | b'W' => {
+                    self.broken = true;
+                    return Err(PgError::Protocol(
+                        "COPY is not supported by this client".into(),
+                    ));
                 }
                 _ => {}
             }
@@ -443,6 +496,67 @@ fn parse_row(body: &[u8]) -> Result<Vec<Option<String>>, PgError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn fake_connection() -> (Connection, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (
+            Connection {
+                stream: Stream::Plain(client),
+                notifications: VecDeque::new(),
+                broken: false,
+                tx_status: b'I',
+            },
+            server,
+        )
+    }
+
+    #[test]
+    fn authentication_ok_without_scram_proof_is_refused() {
+        let (mut client, mut server) = fake_connection();
+        server
+            .write_all(&proto::Builder::new(b'R').i32(0).finish())
+            .unwrap();
+        assert!(matches!(
+            client.authenticate("password"),
+            Err(PgError::Auth(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_rows_and_copy_poison_the_connection() {
+        for tag in [b'T', b'D', b'G'] {
+            let (mut client, mut server) = fake_connection();
+            server
+                .write_all(&proto::Builder::new(tag).finish())
+                .unwrap();
+            assert!(client.collect(false).is_err());
+            assert!(client.is_broken(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn batch_execute_returns_only_the_last_statement_result() {
+        let (mut client, mut server) = fake_connection();
+        for message in [
+            proto::Builder::new(b'T')
+                .i16(1)
+                .cstr("n")
+                .bytes(&[0; 18])
+                .finish(),
+            proto::Builder::new(b'D').i16(1).i32(1).bytes(b"1").finish(),
+            proto::Builder::new(b'C').cstr("SELECT 1").finish(),
+            proto::Builder::new(b'C').cstr("INSERT 0 1").finish(),
+            proto::Builder::new(b'Z').byte(b'I').finish(),
+        ] {
+            server.write_all(&message).unwrap();
+        }
+        let result = client.collect(true).unwrap();
+        assert_eq!(result.tag, "INSERT 0 1");
+        assert!(result.columns.is_empty() && result.rows.is_empty());
+    }
 
     #[test]
     fn error_fields_parse() {

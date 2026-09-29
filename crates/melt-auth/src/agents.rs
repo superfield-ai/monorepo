@@ -152,7 +152,7 @@ impl AgentRegistry {
 
     /// The caller must be a human with the given scope. An agent, worker, or delegated principal never qualifies.
     fn require_human(who: &Principal, scope: &'static str) -> Result<(), AgentError> {
-        if who.kind != TokenKind::User {
+        if who.kind != TokenKind::User || who.twin.is_some() {
             return Err(AgentError::Forbidden("only a human may manage agents"));
         }
         if !who.has_scope(scope) {
@@ -238,7 +238,25 @@ impl AgentRegistry {
         ttl_secs: u64,
     ) -> Result<(String, Claims), AgentError> {
         Self::require_human(who, SCOPE_ISSUE)?;
-        let agent = self.get(agent_id)?.ok_or(AgentError::NotFound)?;
+        let mut conn = self.pool.get(self.wait)?;
+        conn.batch_execute("begin")?;
+        let agent = conn.query("select id::text, name, to_jsonb(scopes)::text, status, created_by from agents where id = $1::uuid for update", &[Some(agent_id)])?;
+        let Some(row) = agent.rows.first() else {
+            return Err(AgentError::NotFound);
+        };
+        let scopes: Vec<String> = serde_json::from_str(
+            row[2]
+                .as_deref()
+                .ok_or(AgentError::Invalid("bad scopes column"))?,
+        )
+        .map_err(|_| AgentError::Invalid("bad scopes column"))?;
+        let agent = Agent {
+            id: agent_id.into(),
+            name: row[1].clone().unwrap_or_default(),
+            scopes,
+            active: row[3].as_deref() == Some("active"),
+            created_by: row[4].clone().unwrap_or_default(),
+        };
         if !agent.active {
             return Err(AgentError::Disabled);
         }
@@ -254,14 +272,20 @@ impl AgentRegistry {
             )
             .map_err(AgentError::Token)?;
         let exp = claims.exp.to_string();
-        self.pool.get(self.wait)?.query("insert into agent_tokens (jti, agent_id, expires_at) values ($1::uuid, $2::uuid, $3::bigint)", &[Some(&claims.jti), Some(&agent.id), Some(&exp)])?;
+        conn.query("insert into agent_tokens (jti, agent_id, expires_at) values ($1::uuid, $2::uuid, $3::bigint)", &[Some(&claims.jti), Some(&agent.id), Some(&exp)])?;
+        conn.batch_execute("commit")?;
         Ok((token, claims))
     }
 
     /// Revoke every unexpired token the agent holds. Returns how many rows were added.
-    fn revoke_all(&self, agent_id: &str, reason: &str) -> Result<usize, AgentError> {
+    fn revoke_all(
+        &self,
+        conn: &mut melt_pg::Connection,
+        agent_id: &str,
+        reason: &str,
+    ) -> Result<usize, AgentError> {
         let now = (self.clock)().to_string();
-        let r = self.pool.get(self.wait)?.query(
+        let r = conn.query(
             "insert into revoked_tokens (jti, expires_at, reason) select jti, expires_at, $2 from agent_tokens where agent_id = $1::uuid and expires_at > $3::bigint on conflict (jti) do nothing",
             &[Some(agent_id), Some(reason), Some(&now)],
         )?;
@@ -282,8 +306,18 @@ impl AgentRegistry {
         let agent = self.get(agent_id)?.ok_or(AgentError::NotFound)?;
         self.audit_first(who, "agent.update_scopes", &agent.id)?;
         let list = scopes_json(scopes);
-        self.pool.get(self.wait)?.query("update agents set scopes = array(select jsonb_array_elements_text($2::jsonb)), updated_at = now() where id = $1::uuid", &[Some(agent_id), Some(&list)])?;
-        self.revoke_all(agent_id, "scopes changed")?;
+        let mut conn = self.pool.get(self.wait)?;
+        conn.batch_execute("begin")?;
+        let locked = conn.query(
+            "select id from agents where id = $1::uuid for update",
+            &[Some(agent_id)],
+        )?;
+        if locked.rows.is_empty() {
+            return Err(AgentError::NotFound);
+        }
+        conn.query("update agents set scopes = array(select jsonb_array_elements_text($2::jsonb)), updated_at = now() where id = $1::uuid", &[Some(agent_id), Some(&list)])?;
+        self.revoke_all(&mut conn, agent_id, "scopes changed")?;
+        conn.batch_execute("commit")?;
         Ok(())
     }
 
@@ -292,11 +326,21 @@ impl AgentRegistry {
         Self::require_human(who, SCOPE_WRITE)?;
         self.get(agent_id)?.ok_or(AgentError::NotFound)?;
         self.audit_first(who, "agent.disable", agent_id)?;
-        self.pool.get(self.wait)?.query(
+        let mut conn = self.pool.get(self.wait)?;
+        conn.batch_execute("begin")?;
+        let locked = conn.query(
+            "select id from agents where id = $1::uuid for update",
+            &[Some(agent_id)],
+        )?;
+        if locked.rows.is_empty() {
+            return Err(AgentError::NotFound);
+        }
+        conn.query(
             "update agents set status = 'disabled', updated_at = now() where id = $1::uuid",
             &[Some(agent_id)],
         )?;
-        self.revoke_all(agent_id, "agent disabled")?;
+        self.revoke_all(&mut conn, agent_id, "agent disabled")?;
+        conn.batch_execute("commit")?;
         Ok(())
     }
 

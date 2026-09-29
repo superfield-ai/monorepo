@@ -2,6 +2,8 @@
 
 Scope: a sampled read of about 2,500 of the 44,000 lines added since the first push. It covered the Shamir code, the auth token code, the task queue, the worker and its spawner, and part of the rate limiter. The CLI, ETL, telemetry, Postgres protocol, runbook, and data layers were not reviewed, so this is not a clean bill for them.
 
+WIP remediation tracking for the findings in this document is maintained in the checklist at the end of `docs/code-review/2026-09-29-full-review.md`; unchecked items remain open.
+
 Status of every finding below: open. None is fixed.
 
 ## Medium

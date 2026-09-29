@@ -103,6 +103,8 @@ pub fn startup(user: &str, database: &str) -> Vec<u8> {
         .cstr(user)
         .cstr("database")
         .cstr(database)
+        .cstr("client_encoding")
+        .cstr("UTF8")
         .byte(0)
         .finish()
 }
@@ -204,7 +206,7 @@ mod tests {
         let len = i32::from_be_bytes([m[0], m[1], m[2], m[3]]) as usize;
         assert_eq!(len, m.len());
         assert_eq!(&m[4..8], &PROTOCOL_VERSION.to_be_bytes());
-        assert_eq!(&m[8..], b"user\0u\0database\0d\0\0");
+        assert_eq!(&m[8..], b"user\0u\0database\0d\0client_encoding\0UTF8\0\0");
     }
 
     #[test]

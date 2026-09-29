@@ -167,8 +167,21 @@ fn lock_key(source_key: &str) -> i64 {
     h as i64
 }
 
+pub(crate) fn escape_component(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('|', "%7C")
+}
+
 pub(crate) fn context(source_key: &str, epoch: &str, item_id: &str) -> String {
-    format!("{source_key}|{epoch}|{item_id}")
+    let escape = |value: &str| value.replace('%', "%25").replace('|', "%7C");
+    format!(
+        "{}|{}|{}",
+        escape(source_key),
+        escape(epoch),
+        escape(item_id)
+    )
 }
 
 fn digest_of(ids: &[String]) -> String {
@@ -353,15 +366,13 @@ impl<'a> Runner<'a> {
         hooks: &mut dyn Hooks,
     ) -> Result<(), EtlError> {
         let mut committed = journal.cursor;
+        let mut fresh_items = 0u64;
+        let mut fresh_bytes = 0u64;
         // Where reading resumes. The overlap puts it behind the commit point, and never past it.
         let mut read = committed.back(self.cfg.overlap);
         loop {
-            if self
-                .cfg
-                .budget
-                .max_items
-                .is_some_and(|m| report.fetched >= m)
-                || self.cfg.budget.max_bytes.is_some_and(|m| report.bytes >= m)
+            if self.cfg.budget.max_items.is_some_and(|m| fresh_items >= m)
+                || self.cfg.budget.max_bytes.is_some_and(|m| fresh_bytes >= m)
                 || self
                     .cfg
                     .budget
@@ -375,7 +386,7 @@ impl<'a> Runner<'a> {
                 .cfg
                 .budget
                 .max_items
-                .map_or(u64::MAX, |m| m - report.fetched);
+                .map_or(u64::MAX, |m| m - fresh_items);
             let limit = self
                 .cfg
                 .batch
@@ -396,6 +407,15 @@ impl<'a> Runner<'a> {
             if !items.is_empty() {
                 report.batches += 1;
                 let last = items.last().map(Fetched::cursor).unwrap_or(read);
+                let newly_read = items.iter().filter(|f| f.cursor() > committed).count() as u64;
+                let newly_read_bytes: u64 = items
+                    .iter()
+                    .filter(|f| f.cursor() > committed)
+                    .map(|f| match f {
+                        Fetched::Ok(i) => i.payload.len() as u64,
+                        Fetched::Bad { .. } => 0,
+                    })
+                    .sum();
                 let counts = self.commit_batch(
                     key,
                     journal,
@@ -407,6 +427,8 @@ impl<'a> Runner<'a> {
                     hooks,
                 )?;
                 report.fetched += items.len() as u64;
+                fresh_items += newly_read;
+                fresh_bytes += newly_read_bytes;
                 report.persisted += counts.persisted;
                 report.duplicates += counts.duplicates;
                 report.quarantined += counts.quarantined;
@@ -616,6 +638,13 @@ mod tests {
     fn lock_keys_differ_per_stream_and_are_stable() {
         assert_eq!(lock_key("imap:a"), lock_key("imap:a"));
         assert_ne!(lock_key("imap:a"), lock_key("imap:b"));
+    }
+
+    #[test]
+    fn kms_context_components_cannot_collide_at_delimiters() {
+        assert_ne!(context("a|b", "c", "d"), context("a", "b|c", "d"));
+        assert_ne!(context("a", "b|c", "d"), context("a", "b", "c|d"));
+        assert_ne!(context("a%7Cb", "c", "d"), context("a|b", "c", "d"));
     }
 
     #[test]

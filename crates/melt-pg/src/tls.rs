@@ -98,6 +98,37 @@ impl Stream {
         self.tcp().set_read_timeout(d)
     }
 
+    pub(crate) fn peer_closed(&self) -> bool {
+        let socket = self.tcp();
+        let Ok(old_timeout) = socket.read_timeout() else {
+            return true;
+        };
+        if socket
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .is_err()
+        {
+            return true;
+        }
+        let mut byte = [0u8; 1];
+        let result = socket.peek(&mut byte);
+        if socket.set_read_timeout(old_timeout).is_err() {
+            return true;
+        }
+        match result {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
     pub(crate) fn wrap(sock: TcpStream, cfg: &TlsConfig, host: &str) -> io::Result<Stream> {
         let name = cfg.server_name.clone().unwrap_or_else(|| host.to_string());
         let name = ServerName::try_from(name).map_err(|_| {

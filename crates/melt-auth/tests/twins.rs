@@ -102,8 +102,8 @@ fn a_twin_credential_works_in_its_twin_and_nowhere_else() {
         .issue(
             &alice,
             "twin-1",
-            TokenKind::Agent,
-            "sim-bot",
+            TokenKind::User,
+            "requester",
             &["sim:run"],
             1800,
         )
@@ -182,11 +182,11 @@ fn twin_credentials_last_at_most_an_hour() {
     let alice = env.person(TokenKind::User, &[SCOPE_ISSUE]);
     assert!(env
         .twins()
-        .issue(&alice, "t", TokenKind::Agent, "b", &[], 3600)
+        .issue(&alice, "t", TokenKind::User, "requester", &[], 3600)
         .is_ok());
     assert!(matches!(
         env.twins()
-            .issue(&alice, "t", TokenKind::Agent, "b", &[], 3601),
+            .issue(&alice, "t", TokenKind::User, "requester", &[], 3601),
         Err(TwinError::Token(_))
     ));
 }
@@ -202,8 +202,8 @@ fn teardown_revokes_every_credential_for_that_twin_and_only_that_twin() {
                 .issue(
                     &alice,
                     "twin-1",
-                    TokenKind::Agent,
-                    &format!("bot-{i}"),
+                    TokenKind::User,
+                    "requester",
                     &["sim:run"],
                     1800,
                 )
@@ -214,8 +214,8 @@ fn teardown_revokes_every_credential_for_that_twin_and_only_that_twin() {
         .issue(
             &alice,
             "twin-2",
-            TokenKind::Agent,
-            "bot",
+            TokenKind::User,
+            "requester",
             &["sim:run"],
             1800,
         )
@@ -269,16 +269,31 @@ fn only_a_person_or_an_agent_with_the_scope_may_manage_twins_and_never_beyond_th
         ));
     }
     let agent = env.person(TokenKind::Agent, &[SCOPE_ISSUE, "sim:run"]);
+    assert!(matches!(
+        twins.issue(&agent, "t", TokenKind::User, "requester", &[], 60),
+        Err(TwinError::Forbidden(_))
+    ));
+    assert!(matches!(
+        twins.issue(&agent, "t", TokenKind::Agent, "another-agent", &[], 60),
+        Err(TwinError::Forbidden(_))
+    ));
     assert!(
         twins
-            .issue(&agent, "t", TokenKind::Agent, "b", &["sim:run"], 60)
+            .issue(&agent, "t", TokenKind::Agent, "requester", &["sim:run"], 60)
             .is_ok(),
         "an agent may request its own simulation twin"
     );
     let limited = env.person(TokenKind::User, &[SCOPE_ISSUE, "sim:run"]);
     assert!(
         matches!(
-            twins.issue(&limited, "t", TokenKind::Agent, "b", &["admin:*"], 60),
+            twins.issue(
+                &limited,
+                "t",
+                TokenKind::User,
+                "requester",
+                &["admin:*"],
+                60
+            ),
             Err(TwinError::Forbidden(_))
         ),
         "no scope escalation through a twin"
@@ -291,7 +306,7 @@ fn only_a_person_or_an_agent_with_the_scope_may_manage_twins_and_never_beyond_th
         "delegated tokens are per task"
     );
     assert!(matches!(
-        twins.issue(&limited, "bad id", TokenKind::Agent, "b", &[], 60),
+        twins.issue(&limited, "bad id", TokenKind::User, "requester", &[], 60),
         Err(TwinError::Token(_))
     ));
 }
@@ -305,8 +320,8 @@ fn a_twin_credential_cannot_mint_more_twin_credentials() {
         .issue(
             &alice,
             "twin-1",
-            TokenKind::Agent,
-            "bot",
+            TokenKind::User,
+            "requester",
             &[SCOPE_ISSUE, "sim:run"],
             600,
         )
@@ -317,8 +332,14 @@ fn a_twin_credential_cannot_mint_more_twin_credentials() {
         .unwrap();
     assert!(
         matches!(
-            env.twins()
-                .issue(&inside, "twin-9", TokenKind::Agent, "b", &["sim:run"], 60),
+            env.twins().issue(
+                &inside,
+                "twin-9",
+                TokenKind::User,
+                "requester",
+                &["sim:run"],
+                60
+            ),
             Err(TwinError::Forbidden(_))
         ),
         "a sandbox cannot spawn sandboxes"
@@ -330,7 +351,14 @@ fn twin_management_is_audited_first_and_refused_when_the_audit_store_is_down() {
     let env = Env::new();
     let alice = env.person(TokenKind::User, &[SCOPE_ISSUE, "sim:run"]);
     env.twins()
-        .issue(&alice, "twin-1", TokenKind::Agent, "bot", &["sim:run"], 60)
+        .issue(
+            &alice,
+            "twin-1",
+            TokenKind::User,
+            "requester",
+            &["sim:run"],
+            60,
+        )
         .unwrap();
     env.twins().teardown(&alice, "twin-1").unwrap();
     let mut c =
@@ -356,7 +384,7 @@ fn twin_management_is_audited_first_and_refused_when_the_audit_store_is_down() {
     )
     .with_clock(|| NOW + 1);
     assert!(matches!(
-        blind.issue(&alice, "twin-2", TokenKind::Agent, "b", &[], 60),
+        blind.issue(&alice, "twin-2", TokenKind::User, "requester", &[], 60),
         Err(TwinError::AuditUnavailable(_))
     ));
     assert!(matches!(

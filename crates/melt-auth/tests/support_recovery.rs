@@ -273,6 +273,12 @@ fn the_last_approval_after_the_wait_returns_the_grant_at_once() {
 fn only_the_right_people_may_open_approve_or_cancel() {
     let env = Env::new();
     let svc = env.support();
+    let mut twin = env.requester();
+    twin.twin = Some("sandbox".into());
+    assert!(matches!(
+        svc.open(&twin, "ada", "why"),
+        Err(FlowError::Forbidden(_))
+    ));
     // Opening.
     for (label, who) in [
         ("no scope", env.who(TokenKind::User, "sam", &[])),

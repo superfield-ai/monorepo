@@ -150,6 +150,11 @@ impl TwinTokens {
                 "delegated tokens are minted per task, not per twin",
             ));
         }
+        if kind != who.kind || sub != who.sub {
+            return Err(TwinError::Forbidden(
+                "a twin credential must keep the caller's class and subject",
+            ));
+        }
         if scopes.len() > MAX_SCOPES || !scopes.iter().all(|s| valid_scope(s)) {
             return Err(TwinError::Invalid(
                 "scopes must be short strings of letters, digits, and : . _ - *",

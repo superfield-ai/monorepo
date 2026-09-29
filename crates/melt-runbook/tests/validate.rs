@@ -130,6 +130,20 @@ fn every_stage_and_prod_step_must_follow_the_previous_environment_not_just_the_f
 }
 
 #[test]
+fn an_added_production_step_must_follow_the_cutover_gate() {
+    let mut flow = ok_flow();
+    let mut hotfix = step(&mut flow, "prod:execute-rollout").clone();
+    hotfix.id = "prod:hotfix".into();
+    hotfix.run = vec!["melt runbook step prod:hotfix".into()];
+    hotfix.needs = vec!["stage:report".into()];
+    flow.steps.push(hotfix);
+    assert!(has(
+        &flow,
+        "prod:hotfix: added production steps must come after prod:authorize-cutover"
+    ));
+}
+
+#[test]
 fn a_missing_catalog_step_is_refused() {
     for id in [
         "ci:image-provenance",
@@ -306,6 +320,13 @@ fn melt_settings_are_checked_per_kind() {
                 s.env.insert("MELT_CMD".into(), "  ".into());
             }),
             "needs MELT_CMD",
+        ),
+        (
+            "command has an unterminated quote",
+            Box::new(|s| {
+                s.env.insert("MELT_CMD".into(), "echo \"open".into());
+            }),
+            "MELT_CMD is invalid: unterminated quote",
         ),
         (
             "unknown setting",

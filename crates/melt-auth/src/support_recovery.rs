@@ -149,7 +149,7 @@ impl SupportRecovery {
     }
 
     fn require(who: &Principal, scope: &'static str) -> Result<(), FlowError> {
-        if who.kind != TokenKind::User {
+        if who.kind != TokenKind::User || who.twin.is_some() {
             return Err(FlowError::Forbidden(
                 "only a person may take part in support recovery",
             ));
