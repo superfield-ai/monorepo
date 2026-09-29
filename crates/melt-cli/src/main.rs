@@ -1,7 +1,8 @@
-//! `melt` command line. Today: `melt new` and `melt check`.
+//! `melt` command line. Today: `melt new`, `melt check`, `melt runbook validate|emit`, and `melt new-upgrade`.
 
 mod ledger;
 mod new;
+mod runbook;
 
 use ledger::{counts, parse, problems, Status};
 use std::path::Path;
@@ -66,8 +67,48 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        _ => {
-            eprintln!("usage: melt new <name> | melt check [--strict]");
+        Some("new-upgrade") => match args.get(1) {
+            Some(name) => done(runbook::new_upgrade(Path::new("."), name), |()| {
+                println!("created runbooks/{name}.yaml")
+            }),
+            None => usage(),
+        },
+        Some("runbook") => match (args.get(1).map(String::as_str), args.get(2)) {
+            (Some("validate"), Some(file)) => match runbook::validate_file(Path::new(file)) {
+                Ok(()) => {
+                    println!("{file}: valid");
+                    ExitCode::SUCCESS
+                }
+                Err(problems) => {
+                    for p in problems {
+                        eprintln!("error: {p}");
+                    }
+                    ExitCode::from(1)
+                }
+            },
+            (Some("emit"), Some(name)) => done(runbook::emit(name), |text| print!("{text}")),
+            _ => usage(),
+        },
+        _ => usage(),
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: melt new <name> | melt check [--strict] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name>"
+    );
+    ExitCode::from(2)
+}
+
+/// Exit 0 after `ok` on success. Exit 2 with the error otherwise.
+fn done<T>(r: Result<T, String>, ok: impl FnOnce(T)) -> ExitCode {
+    match r {
+        Ok(v) => {
+            ok(v);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
             ExitCode::from(2)
         }
     }

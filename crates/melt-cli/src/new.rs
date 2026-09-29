@@ -116,6 +116,8 @@ pub fn generate(root: &Path, name: &str) -> io::Result<()> {
     write(root, "docs/dependencies.md", "# Dependencies\n\nEvery crate in `Cargo.lock` needs a line: name, used by, and why a rewrite is not worth it.\n\nNone yet.\n")?;
     write(root, "docs/blueprint/conformance.yaml", LEDGER)?;
     write(root, ".superfield/.gitkeep", "")?;
+    let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
+    write(root, "runbooks/upgrade.yaml", &starter)?;
     Ok(())
 }
 
@@ -149,6 +151,7 @@ mod tests {
             "docs/prd.md",
             "docs/blueprint/conformance.yaml",
             "rust-toolchain.toml",
+            "runbooks/upgrade.yaml",
         ] {
             assert!(root.join(p).exists(), "{p}");
         }
@@ -156,6 +159,7 @@ mod tests {
         assert!(web.contains("wasm32"));
         let ledger = fs::read_to_string(root.join("docs/blueprint/conformance.yaml")).unwrap();
         assert_eq!(crate::ledger::parse(&ledger).unwrap().len(), 1372);
+        crate::runbook::validate_file(&root.join("runbooks/upgrade.yaml")).unwrap();
         let _ = fs::remove_dir_all(root.parent().unwrap());
     }
 

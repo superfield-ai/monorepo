@@ -12,3 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 melt-core = { path = "../melt-core" }
+melt-runbook = { path = "../melt-runbook" }
