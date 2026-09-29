@@ -89,7 +89,7 @@ pub fn run_step_commands(
     }
 
     for command in &request.commands {
-        let sandbox_with_env = with_extra_env(sandbox, &request.env);
+        let (sandbox_with_env, _env_file) = with_extra_env(sandbox, &request.env)?;
         let (program, argv) = forge_sandbox::confine_retained(
             &sandbox_with_env,
             workdir,
@@ -153,16 +153,25 @@ fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
 fn with_extra_env(
     sandbox: &forge_core::SandboxConfig,
     env: &[(String, String)],
-) -> forge_core::SandboxConfig {
+) -> Result<(forge_core::SandboxConfig, Option<tempfile::NamedTempFile>), String> {
     if env.is_empty() {
-        return sandbox.clone();
+        return Ok((sandbox.clone(), None));
     }
     let mut with_env = sandbox.clone();
+    let mut env_file = tempfile::Builder::new()
+        .prefix("flowd-env-")
+        .tempfile()
+        .map_err(|e| format!("cannot create env file: {}", e))?;
     for (key, value) in env {
-        with_env.docker_args.push("-e".to_string());
-        with_env.docker_args.push(format!("{}={}", key, value));
+        use std::io::Write;
+        writeln!(env_file, "{}={}", key, value)
+            .map_err(|e| format!("cannot write env file: {}", e))?;
     }
+    with_env.docker_args.push("--env-file".to_string());
     with_env
+        .docker_args
+        .push(env_file.path().display().to_string());
+    Ok((with_env, Some(env_file)))
 }
 
 /// Container ids currently matching `label` (bare `key=value`, or a bare
