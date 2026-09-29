@@ -1,0 +1,13 @@
+[package]
+name = "melt-pg"
+description = "Postgres wire protocol client. Parameterized queries only. Replaces sqlx and tokio-postgres."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hmac = "0.13.0"
+melt-core = { path = "../melt-core" }
+pbkdf2 = "0.13.0"
+sha2 = "0.11.0"

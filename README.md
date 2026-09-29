@@ -2,7 +2,7 @@
 
 A reference implementation of a business application that owns its whole stack, in Rust.
 
-**Status, 29 September 2026:** M0 done. `melt-core` and `melt-cli` (`new`, `check`) work. The conformance ledger lists all 1372 blueprint rules, 1122 still pending. Every other crate is an empty shell.
+**Status, 29 September 2026:** M0 done. M1 started: `melt-pg` talks to Postgres 16 (SCRAM-SHA-256, parameterized queries, LISTEN/NOTIFY). `melt-core` and `melt-cli` (`new`, `check`) work. The conformance ledger lists all 1372 blueprint rules, 1122 still pending. Other crates are empty shells.
 
 ## Why
 

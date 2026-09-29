@@ -14,13 +14,18 @@ These are never rewritten in melt. Not as a milestone, not as an experiment. Eac
 | `rustls` | TLS. One mistake leaks every secret. |
 | `aes-gcm`, `hkdf`, `hmac`, `sha2` | field encryption envelope, key derivation, event signatures, SCRAM auth to Postgres. |
 | `p256`, `ecdsa` | ES256 JWT signatures and WebAuthn assertion verification. |
+| `pbkdf2` | SCRAM-SHA-256 key derivation for Postgres auth (`melt-pg`). Also a reviewed construction, so not hand-written. |
 | `argon2` | recovery backup code hashing. |
 
 Small pieces near cryptography are written in melt, not imported: zeroize-on-drop, base64url, BIP-39 wordlist and checksum, Laplace noise, token buckets, JWT encoding.
 
 ## Current dependencies
 
-Every `melt-*` crate is standard library only.
+Every `melt-*` crate is standard library only, except `melt-pg`.
+
+| Crate | Used by | Reason |
+|---|---|---|
+| `sha2`, `hmac`, `pbkdf2` | `melt-pg` | SCRAM-SHA-256 auth. Crypto exceptions listed above. |
 
 `examples/wham-demo` imports wham, a sibling superfield repo at `../wham`. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.
 
