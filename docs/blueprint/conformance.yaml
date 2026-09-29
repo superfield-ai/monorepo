@@ -70,7 +70,7 @@ rules:
 - {hash: 57d0563b2774, id: AUTH-C-016, kind: checklist, status: pending, note: ""}
 - {hash: 92bdfe5b1bd8, id: AUTH-C-017, kind: checklist, status: framework, note: "recovery_flow notifies every enrolled device before the grant is filed, audits a device that cannot be reached, and rolls back if devices cannot be revoked; tested with a fake device store"}
 - {hash: fb3677b0b045, id: AUTH-C-018, kind: checklist, status: pending, note: ""}
-- {hash: 81b4e68a86cf, id: AUTH-C-019, kind: checklist, status: framework, note: "melt-auth::support_recovery is an M-of-N approval flow (M of at least two distinct human operators, a wait, a cancel window, audit-first) tested on Postgres for support recovery. It is the approval form, not key splitting: AUTH-D-006 (Shamir shards) stays pending"}
+- {hash: 81b4e68a86cf, id: AUTH-C-019, kind: checklist, status: framework, note: "an M-of-N approval flow is tested twice: support recovery (melt-auth::support_recovery) and key assembly by Shamir shares (melt-cred::assembly)"}
 - {hash: 31e5409b6092, id: AUTH-C-020, kind: checklist, status: pending, note: ""}
 - {hash: 63fce4c14f99, id: AUTH-C-021, kind: checklist, status: pending, note: ""}
 - {hash: b1c33c5ad6b9, id: AUTH-C-022, kind: checklist, status: framework, note: "changing scopes or disabling an agent revokes every outstanding token at once; a reissue carries the new scopes; tested"}
@@ -89,7 +89,7 @@ rules:
 - {hash: 47fb0e2f6869, id: AUTH-D-003, kind: design_pattern, status: framework, note: "melt-auth::agents: only a human with agent-registry scopes can register, change, disable, or mint tokens for an agent; agents and workers cannot; mutation-tested"}
 - {hash: f44eec767f47, id: AUTH-D-004, kind: design_pattern, status: framework, note: "Principal::attribution and Accessor::worker record the person and the worker; the audit log stores on_behalf_of and actor_kind worker; tested"}
 - {hash: bb7657f78351, id: AUTH-D-005, kind: design_pattern, status: framework, note: "twin credentials carry a twin claim; a production Authenticator refuses them and a twin Authenticator accepts only its own twin's; checked before any store lookup; mutation-tested"}
-- {hash: 9011fdadc942, id: AUTH-D-006, kind: design_pattern, status: pending, note: ""}
+- {hash: 9011fdadc942, id: AUTH-D-006, kind: design_pattern, status: framework, note: "melt-cred::shamir splits a key into N checksummed shares (M of at least 2, N of at least 3, at most 255) and rebuilds it with a verifier; melt-cred::assembly is the time-bounded, audit-first, notify-all session that yields the key once for one use; tested against an independent GF(256) vector"}
 - {hash: 583a1a04f43b, id: AUTH-D-007, kind: design_pattern, status: framework, note: "melt-auth::recovery and recovery_flow: phrase plus second factor open a sealed shard the server cannot open; success spends it, revokes devices, and files a single-use grant; the passkey store plugs in through the Devices trait"}
 - {hash: e6c8393de085, id: AUTH-D-008, kind: design_pattern, status: pending, note: ""}
 - {hash: 61846075d02a, id: AUTH-D-009, kind: design_pattern, status: framework, note: "an unreachable revocation store denies the request; tested"}
