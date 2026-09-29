@@ -73,7 +73,18 @@ pub fn run_step_commands(
     max_output_bytes: u64,
 ) -> Result<SpawnResult, String> {
     let started = std::time::Instant::now();
-    let volumes = vec![format!("{}:{}", workdir.display(), workdir.display())];
+    let (volume_mount, sandbox_workdir) = if workdir.is_absolute() {
+        (
+            format!("{}:{}", workdir.display(), workdir.display()),
+            workdir.to_path_buf(),
+        )
+    } else {
+        (
+            format!("{}:/workspace", workdir.display()),
+            Path::new("/workspace").to_path_buf(),
+        )
+    };
+    let volumes = vec![volume_mount];
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut container_bytes: Option<u64> = None;
@@ -93,7 +104,7 @@ pub fn run_step_commands(
         let (sandbox_with_env, _env_file) = with_extra_env(sandbox, &request.env)?;
         let (program, argv) = forge_sandbox::confine_retained(
             &sandbox_with_env,
-            workdir,
+            &sandbox_workdir,
             &volumes,
             label,
             "sh",

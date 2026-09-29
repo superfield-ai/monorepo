@@ -839,7 +839,7 @@ fn a_submission_from_a_non_owner_session_is_refused() {
 #[test]
 fn developer_mutable_workspace_runs_are_labeled_non_gating() {
     let root = scratch_root("non-gating");
-    let dev_workspace = root.join("dev-workspace");
+    let dev_workspace = root.join("runs").join("dev-workspace");
     std::fs::create_dir_all(&dev_workspace).unwrap();
     std::fs::write(dev_workspace.join("WIP.txt"), "wip").unwrap();
     let mut projects = HashMap::new();
