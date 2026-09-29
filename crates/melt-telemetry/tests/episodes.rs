@@ -394,3 +394,60 @@ fn one_trace_id_runs_from_the_request_header_through_tracing_into_the_database()
     assert!(!body.contains("ada@example.com"), "{body}");
     assert!(response_header.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
 }
+
+#[test]
+fn hostile_rows_leave_no_personal_data_in_any_column_of_either_table() {
+    let pg = setup();
+    let st = store(&pg);
+    let email = "ada.lovelace@example.com";
+    let mut s = span(50);
+    s.name = format!("GET /users/{email}");
+    s.status_message = Some(format!("failed for {email} with card 4111111111111111"));
+    s.attributes = json!({
+        "url": "https://x.test/cb?access_token=abc123def456&email=ada.lovelace%40example.com",
+        "headers": "Cookie: sid=abc123def; theme=dark\nAuthorization: Basic YWRhOnB3ZA==",
+        "body": "{\"password\":\"hunter2-secret\",\"n\":1}",
+        "amount": 4111111111111111u64,
+        "ada.lovelace@example.com": 1,
+        "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGEifQ.c2lnbmF0dXJlMTIzNDU2",
+    });
+    s.events = json!([{"name": "auth", "attributes": {"X-Api-Key": "k_abcdef123456", "note": format!("Login {{ password: \"hunter2-secret\" }} for {email}")}}]);
+    let mut l = log(50);
+    l.body = format!("panic: called unwrap on Err(Account {{ email: \"{email}\" }}) ssn 123-45-6789\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----");
+    l.attributes = json!({"error": format!("login failed for {email}"), "key": "sk_live_4eC39HqLyjWDarjtT1zdp7dc"});
+    let (w, rejected) = st.write(&[Row::Span(s), Row::Log(l)]).unwrap();
+    assert_eq!((w.spans, w.logs, rejected), (1, 1, 0));
+
+    let dump = admin(&pg)
+        .query(
+            "select coalesce((select string_agg(name || coalesce(status_message, '') || attributes::text || events::text || resource::text, '|') from episodes.spans), '') || '|' || coalesce((select string_agg(body || attributes::text || resource::text, '|') from episodes.logs), '')",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    for leak in [
+        "ada.lovelace",
+        "example.com",
+        "4111111111111111",
+        "abc123def",
+        "YWRhOnB3ZA",
+        "hunter2",
+        "c2lnbmF0dXJl",
+        "k_abcdef123456",
+        "123-45-6789",
+        "MIIEvQIBADANBg",
+        "sk_live_4eC39",
+        "ada%40",
+    ] {
+        assert!(!dump.contains(leak), "{leak} reached the database: {dump}");
+    }
+    assert!(dump.contains("[redacted]"), "the rows were written: {dump}");
+    assert!(
+        dump.contains("GET /users/")
+            && dump.contains("login failed for")
+            && dump.contains("melt.tier"),
+        "harmless text around the secrets survives: {dump}"
+    );
+}

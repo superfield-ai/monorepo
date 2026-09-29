@@ -135,7 +135,7 @@ rules:
 - {hash: 601e0d14ee88, id: DATA-C-009, kind: checklist, status: framework, note: "Registry requires an audit log; every read, create, and update writes an entry first and is refused if it cannot; tests/audit.rs"}
 - {hash: d00c753cbcec, id: DATA-C-010, kind: checklist, status: pending, note: ""}
 - {hash: 5e9dfa261da1, id: DATA-C-011, kind: checklist, status: pending, note: ""}
-- {hash: 056d2de15d37, id: DATA-C-012, kind: checklist, status: pending, note: ""}
+- {hash: 056d2de15d37, id: DATA-C-012, kind: checklist, status: framework, note: "the adversarial suite (crates/melt-telemetry/tests/pii_adversarial.rs, 20 tests) drives hostile input through tracing, the bridge, and the row scrubber, and a Postgres test dumps every text column to prove nothing leaked"}
 - {hash: f87c3c6aa92e, id: DATA-C-013, kind: checklist, status: pending, note: ""}
 - {hash: 90a125682538, id: DATA-C-014, kind: checklist, status: pending, note: ""}
 - {hash: b79051bf62a8, id: DATA-C-015, kind: checklist, status: pending, note: ""}
@@ -157,7 +157,7 @@ rules:
 - {hash: aaeb7ed6a065, id: DATA-C-031, kind: checklist, status: pending, note: ""}
 - {hash: 8928a4e02a4f, id: DATA-C-032, kind: checklist, status: pending, note: ""}
 - {hash: 4ebd50e170cb, id: DATA-C-033, kind: checklist, status: pending, note: ""}
-- {hash: 8069bf079897, id: DATA-C-034, kind: checklist, status: pending, note: ""}
+- {hash: 8069bf079897, id: DATA-C-034, kind: checklist, status: framework, note: "the adversarial suite (crates/melt-telemetry/tests/pii_adversarial.rs, 20 tests) drives hostile input through tracing, the bridge, and the row scrubber, and a Postgres test dumps every text column to prove nothing leaked"}
 - {hash: c098605d9d53, id: DATA-C-035, kind: checklist, status: pending, note: ""}
 - {hash: 0c5daf43769f, id: DATA-C-036, kind: checklist, status: pending, note: ""}
 - {hash: 8b531a730c7d, id: DATA-D-001, kind: design_pattern, status: framework, note: "melt-data::registry encrypts sensitive properties before insert; a raw table dump holds no plaintext; tested on real Postgres"}

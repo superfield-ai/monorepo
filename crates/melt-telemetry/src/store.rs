@@ -3,8 +3,8 @@
 //! Tables use OTLP column names. Rows are scrubbed before they are written. Span inserts are idempotent
 //! on `(trace_id, span_id)`, so a retried batch cannot duplicate spans.
 
-use crate::model::{LogRow, Row, SpanRow};
-use crate::scrub::{scrub_str, scrub_value};
+use crate::model::Row;
+use crate::scrub::scrub_row;
 use melt_pg::escape::quote_ident;
 use melt_pg::{Connection, PgError, Pool};
 use std::time::Duration;
@@ -86,26 +86,6 @@ pub struct Store {
     wait: Duration,
 }
 
-fn scrubbed_span(s: &SpanRow) -> SpanRow {
-    SpanRow {
-        name: scrub_str(&s.name),
-        status_message: s.status_message.as_deref().map(scrub_str),
-        attributes: scrub_value(&s.attributes),
-        resource: scrub_value(&s.resource),
-        events: scrub_value(&s.events),
-        ..s.clone()
-    }
-}
-
-fn scrubbed_log(l: &LogRow) -> LogRow {
-    LogRow {
-        body: scrub_str(&l.body),
-        attributes: scrub_value(&l.attributes),
-        resource: scrub_value(&l.resource),
-        ..l.clone()
-    }
-}
-
 fn placeholders(rows: usize, cols: usize, casts: &[&str]) -> String {
     (0..rows)
         .map(|r| {
@@ -144,9 +124,9 @@ impl Store {
                 rejected += 1;
                 continue;
             }
-            match r {
-                Row::Span(s) => spans.push(scrubbed_span(s)),
-                Row::Log(l) => logs.push(scrubbed_log(l)),
+            match scrub_row(r) {
+                Row::Span(s) => spans.push(s),
+                Row::Log(l) => logs.push(l),
             }
         }
         let mut written = Written::default();
