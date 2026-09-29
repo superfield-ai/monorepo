@@ -1,6 +1,9 @@
 //! Ephemeral Postgres for tests (blueprint ENV-P-005, ENV-D-003, ENV-C-016).
 //!
-//! Each `TestPg` is a fresh container on a random 127.0.0.1 port, removed on drop.
+//! Each `TestPg` is a fresh container on a random 127.0.0.1 port, removed on drop. This is the same
+//! DIY pattern the other superfield repos use (`monorepo/packages/db/pg-container.ts`): `docker run`,
+//! a random published port, a readiness poll, and removal. Readiness runs `pg_isready` inside the
+//! container, so no Postgres client is needed on the host.
 //! Containers carry the label `melt-test=1` so `sweep_orphans` can remove any left by a crashed run.
 
 use std::fmt;
@@ -167,16 +170,23 @@ pub fn sweep_orphans() -> usize {
         .count()
 }
 
-/// Start a `TestPg`, or explain why not. With `MELT_REQUIRE_DOCKER` set, unavailability is a panic
-/// so CI cannot pass by skipping.
+/// Set to any value to let tests skip when Docker is missing, for example on a laptop that only
+/// runs unit tests. Never set it in CI.
+pub const ALLOW_SKIP_VAR: &str = "MELT_ALLOW_NO_DOCKER";
+
+/// Start a `TestPg`. Postgres tests run in a container or not at all. There is no host-Postgres
+/// fallback and no connection-string override. Missing Docker is a test failure unless
+/// `MELT_ALLOW_NO_DOCKER` is set, so a test run can never pass vacuously by accident.
 pub fn start_or_skip() -> Option<TestPg> {
     match TestPg::start() {
         Ok(pg) => Some(pg),
-        Err(StartError::Unavailable(m)) if std::env::var_os("MELT_REQUIRE_DOCKER").is_none() => {
-            eprintln!("SKIPPED: {m}");
+        Err(StartError::Unavailable(m)) if std::env::var_os(ALLOW_SKIP_VAR).is_some() => {
+            eprintln!("SKIPPED ({ALLOW_SKIP_VAR} is set): {m}");
             None
         }
-        Err(e) => panic!("{e}"),
+        Err(e) => {
+            panic!("{e}. Postgres tests need Docker. Set {ALLOW_SKIP_VAR}=1 to skip them locally.")
+        }
     }
 }
 

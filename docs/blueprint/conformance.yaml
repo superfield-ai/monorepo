@@ -861,7 +861,7 @@ rules:
 - {hash: 59a5a77cdac4, id: IMPL-TEST-RS-010, kind: implementation, status: pending, note: ""}
 - {hash: ab2dcc4ac8a1, id: IMPL-TEST-RS-011, kind: implementation, status: pending, note: ""}
 - {hash: 920d5e075748, id: IMPL-TEST-RS-012, kind: implementation, status: pending, note: ""}
-- {hash: faad5634eb0a, id: IMPL-TEST-RS-013, kind: implementation, status: pending, note: ""}
+- {hash: faad5634eb0a, id: IMPL-TEST-RS-013, kind: implementation, status: framework, note: "Postgres tests use only melt_runtime::testpg containers; guard tests in melt-runtime/tests/containers_only.rs forbid host Postgres"}
 - {hash: 558f243e337e, id: IMPL-TEST-RS-014, kind: implementation, status: pending, note: ""}
 - {hash: 5404c7da1990, id: IMPL-TEST-RS-015, kind: implementation, status: pending, note: ""}
 - {hash: da8a37dc326a, id: IMPL-TEST-RS-016, kind: implementation, status: pending, note: ""}
@@ -1134,7 +1134,7 @@ rules:
 - {hash: e71a98fb1de2, id: TEST-C-001, kind: checklist, status: pending, note: ""}
 - {hash: cd9ec303e282, id: TEST-C-002, kind: checklist, status: pending, note: ""}
 - {hash: a8a20e29fa32, id: TEST-C-003, kind: checklist, status: pending, note: ""}
-- {hash: 70cc4097e39b, id: TEST-C-004, kind: checklist, status: pending, note: ""}
+- {hash: 70cc4097e39b, id: TEST-C-004, kind: checklist, status: framework, note: "Postgres tests use only melt_runtime::testpg containers; guard tests in melt-runtime/tests/containers_only.rs forbid host Postgres"}
 - {hash: 58672304c9d2, id: TEST-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 0dcc3d6b670e, id: TEST-C-006, kind: checklist, status: pending, note: ""}
 - {hash: fb899ca2312e, id: TEST-C-007, kind: checklist, status: pending, note: ""}
@@ -1170,7 +1170,7 @@ rules:
 - {hash: b25f118523ff, id: TEST-D-008, kind: design_pattern, status: pending, note: ""}
 - {hash: 1b3bbdf1be70, id: TEST-P-001, kind: principle, status: pending, note: ""}
 - {hash: 65d4d742b6e6, id: TEST-P-002, kind: principle, status: pending, note: ""}
-- {hash: db116b037c86, id: TEST-P-003, kind: principle, status: pending, note: ""}
+- {hash: db116b037c86, id: TEST-P-003, kind: principle, status: framework, note: "Postgres tests use only melt_runtime::testpg containers; guard tests in melt-runtime/tests/containers_only.rs forbid host Postgres"}
 - {hash: 3c6ad8d36525, id: TEST-P-004, kind: principle, status: pending, note: ""}
 - {hash: 217845b40c8f, id: TEST-P-005, kind: principle, status: pending, note: ""}
 - {hash: 9f579d269f3e, id: TEST-P-006, kind: principle, status: pending, note: ""}
@@ -1194,7 +1194,7 @@ rules:
 - {hash: ff3651f8db7d, id: TEST-X-006, kind: antipattern, status: pending, note: ""}
 - {hash: 0dc684f05dd6, id: TEST-X-007, kind: antipattern, status: pending, note: ""}
 - {hash: 0fc8dd426891, id: TEST-X-008, kind: antipattern, status: pending, note: ""}
-- {hash: 2485ba0453b8, id: TEST-X-009, kind: antipattern, status: pending, note: ""}
+- {hash: 2485ba0453b8, id: TEST-X-009, kind: antipattern, status: framework, note: "Postgres tests use only melt_runtime::testpg containers; guard tests in melt-runtime/tests/containers_only.rs forbid host Postgres"}
 - {hash: 97771e20bb9b, id: TEST-X-010, kind: antipattern, status: pending, note: ""}
 - {hash: 67863239eb85, id: UX-A-001, kind: architecture, status: pending, note: ""}
 - {hash: 300c0e349c72, id: UX-A-002, kind: architecture, status: pending, note: ""}

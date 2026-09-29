@@ -9,7 +9,7 @@ Instructions for an autonomous agent working through `docs/engineering-plan.md`.
 3. Write the design note first if the crate has none: `docs/design/<crate>.md`, one page, enough for another agent to rewrite the crate.
 4. Write tests before or with the code. Use real dependencies. Postgres tests use the throwaway container helper. No mocks.
 5. Implement. Apply the buy-versus-build test (blueprint ARCH-D-002) before writing any crate that reimplements a general-purpose library. Buy when a mature, widely used crate exists and the rewrite is not trivial (JSON, TLS, crypto, async runtime, HTTP protocol stacks). Build when the dependency is a vendor product or service, or a rewrite is small. Every external crate gets a line in `docs/deps.md` with its reason. Record each buy-versus-build call in `docs/decisions.md`.
-6. Run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. All must pass. Set `MELT_REQUIRE_DOCKER=1` for tests that need Docker.
+6. Run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. All must pass. Postgres tests need Docker and fail without it. `MELT_ALLOW_NO_DOCKER=1` skips them locally only, never in CI.
 7. Update `docs/blueprint/conformance.yaml` for every rule the slice satisfies. Set `framework`, `scaffold`, `lint`, `app`, `deviation`, or `n/a`. A `deviation` or `n/a` entry needs a note. Run `cargo run -p melt-cli -- check`.
 8. Append one line to section 10 of the plan. Update the README status line.
 9. Commit with a message that says what and why. End it with the attribution line from the session. Do not push.
