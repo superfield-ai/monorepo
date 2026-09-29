@@ -5,6 +5,7 @@
 
 mod base64;
 mod conn;
+pub mod escape;
 mod pool;
 mod proto;
 mod scram;

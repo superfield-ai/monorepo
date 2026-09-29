@@ -124,8 +124,8 @@ rules:
 - {hash: e58dde384025, id: DATA-A-001, kind: architecture, status: pending, note: ""}
 - {hash: c9b045a4c37e, id: DATA-A-002, kind: architecture, status: pending, note: ""}
 - {hash: 77279ebf396f, id: DATA-A-003, kind: architecture, status: pending, note: ""}
-- {hash: 38d305fb7362, id: DATA-C-001, kind: checklist, status: pending, note: ""}
-- {hash: 127078d82e9d, id: DATA-C-002, kind: checklist, status: pending, note: ""}
+- {hash: 38d305fb7362, id: DATA-C-001, kind: checklist, status: framework, note: "melt-data::init creates three databases; tested against real Postgres"}
+- {hash: 127078d82e9d, id: DATA-C-002, kind: checklist, status: framework, note: "melt-data::init roles app_rw, analytics_w, audit_w with least rights; tested"}
 - {hash: 90cf3db02e62, id: DATA-C-003, kind: checklist, status: pending, note: ""}
 - {hash: 6452802894f9, id: DATA-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 03eb3c217c19, id: DATA-C-005, kind: checklist, status: pending, note: ""}
@@ -145,7 +145,7 @@ rules:
 - {hash: 5530e7aa04c0, id: DATA-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 3b73081ac738, id: DATA-C-020, kind: checklist, status: pending, note: ""}
 - {hash: 0ee540d1f066, id: DATA-C-021, kind: checklist, status: pending, note: ""}
-- {hash: 83c607c6aff9, id: DATA-C-022, kind: checklist, status: pending, note: ""}
+- {hash: 83c607c6aff9, id: DATA-C-022, kind: checklist, status: framework, note: "audit_w gets INSERT only via default privileges; UPDATE, DELETE, TRUNCATE, SELECT, DDL denied in tests/init.rs"}
 - {hash: 022223e5985e, id: DATA-C-023, kind: checklist, status: pending, note: ""}
 - {hash: d27ba8a19e8a, id: DATA-C-024, kind: checklist, status: pending, note: ""}
 - {hash: 11386dd10236, id: DATA-C-025, kind: checklist, status: pending, note: ""}
@@ -172,7 +172,7 @@ rules:
 - {hash: 44465342d178, id: DATA-D-010, kind: design_pattern, status: pending, note: ""}
 - {hash: 2c8d69220e89, id: DATA-D-011, kind: design_pattern, status: pending, note: ""}
 - {hash: ca5f8232e396, id: DATA-D-012, kind: design_pattern, status: pending, note: ""}
-- {hash: c5e9baf55574, id: DATA-D-013, kind: design_pattern, status: pending, note: ""}
+- {hash: c5e9baf55574, id: DATA-D-013, kind: design_pattern, status: deviation, note: "layer two runs in the admin db-init job, not at app startup; see docs/decisions.md 2026-09-29"}
 - {hash: 4527709a85b6, id: DATA-D-014, kind: design_pattern, status: pending, note: ""}
 - {hash: 4fc0f92e5f53, id: DATA-D-015, kind: design_pattern, status: pending, note: ""}
 - {hash: a2724a897352, id: DATA-D-016, kind: design_pattern, status: pending, note: ""}
@@ -635,7 +635,7 @@ rules:
 - {hash: 3e058f79586d, id: IMPL-DATA-046, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: 53eb269377bc, id: IMPL-DATA-RS-001, kind: implementation, status: pending, note: ""}
 - {hash: d19ee121795d, id: IMPL-DATA-RS-002, kind: implementation, status: pending, note: ""}
-- {hash: 609e756a8b8e, id: IMPL-DATA-RS-003, kind: implementation, status: pending, note: ""}
+- {hash: 609e756a8b8e, id: IMPL-DATA-RS-003, kind: implementation, status: framework, note: "melt-data::init roles app_rw, analytics_w, audit_w with least rights; tested"}
 - {hash: 2d1c367cb973, id: IMPL-DATA-RS-004, kind: implementation, status: framework, note: "melt-pg::Pools requires distinct roles and databases; tested against real Postgres"}
 - {hash: 333c6bd7817c, id: IMPL-DATA-RS-005, kind: implementation, status: pending, note: ""}
 - {hash: 6429e85396f1, id: IMPL-DATA-RS-006, kind: implementation, status: pending, note: ""}
@@ -654,7 +654,7 @@ rules:
 - {hash: c2f6fc4125b5, id: IMPL-DATA-RS-019, kind: implementation, status: pending, note: ""}
 - {hash: 1f02b9c61ac1, id: IMPL-DATA-RS-020, kind: implementation, status: pending, note: ""}
 - {hash: 0ecd846fbf23, id: IMPL-DATA-RS-021, kind: implementation, status: pending, note: ""}
-- {hash: 185fbb9fec12, id: IMPL-DATA-RS-022, kind: implementation, status: pending, note: ""}
+- {hash: 185fbb9fec12, id: IMPL-DATA-RS-022, kind: implementation, status: framework, note: "audit_w gets INSERT only via default privileges; UPDATE, DELETE, TRUNCATE, SELECT, DDL denied in tests/init.rs"}
 - {hash: 91f4fcbd78ed, id: IMPL-DATA-RS-023, kind: implementation, status: pending, note: ""}
 - {hash: b00f021b6811, id: IMPL-DATA-RS-024, kind: implementation, status: pending, note: ""}
 - {hash: a11a0af8e0d1, id: IMPL-DATA-RS-025, kind: implementation, status: pending, note: ""}
@@ -671,7 +671,7 @@ rules:
 - {hash: 6a9073137a49, id: IMPL-DATA-RS-036, kind: implementation, status: pending, note: ""}
 - {hash: 28a85c71d9af, id: IMPL-DATA-RS-037, kind: implementation, status: pending, note: ""}
 - {hash: f618111cbf7b, id: IMPL-DATA-RS-038, kind: implementation, status: pending, note: ""}
-- {hash: 12da1fd3b1aa, id: IMPL-DATA-RS-039, kind: implementation, status: pending, note: ""}
+- {hash: 12da1fd3b1aa, id: IMPL-DATA-RS-039, kind: implementation, status: framework, note: "audit_w gets INSERT only via default privileges; UPDATE, DELETE, TRUNCATE, SELECT, DDL denied in tests/init.rs"}
 - {hash: 010678a66327, id: IMPL-DATA-RS-040, kind: implementation, status: pending, note: ""}
 - {hash: 78443b9829d0, id: IMPL-DATA-RS-041, kind: implementation, status: pending, note: ""}
 - {hash: 41ea0553bbe1, id: IMPL-DEPLOY-001, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}

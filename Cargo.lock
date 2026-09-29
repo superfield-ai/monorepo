@@ -202,6 +202,15 @@ name = "melt-cred"
 version = "0.1.0"
 
 [[package]]
+name = "melt-data"
+version = "0.1.0"
+dependencies = [
+ "melt-core",
+ "melt-pg",
+ "melt-runtime",
+]
+
+[[package]]
 name = "melt-example-agent-graph"
 version = "0.1.0"
 
