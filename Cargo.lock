@@ -575,6 +575,10 @@ dependencies = [
 [[package]]
 name = "melt-probe"
 version = "0.1.0"
+dependencies = [
+ "melt-telemetry",
+ "serde_json",
+]
 
 [[package]]
 name = "melt-queue"

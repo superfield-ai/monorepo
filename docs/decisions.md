@@ -165,3 +165,8 @@ Mutation testing: 2 of 4 mutants survived first. The empty-setting rule and the 
 App code emits spans and events through `tracing`, which is the ubiquitous Rust API. It is bought, with `tracing-subscriber` limited to its `registry` feature. The bridge to `episodes` rows is written in melt, about 300 lines, because melt's rows are already the OTLP data model. The `opentelemetry` crates would add a large tree for no gain.
 W3C `traceparent` parsing is written in melt. It is 60 lines, strict about lowercase hex and non-zero ids, and its output is safe inside a SQL comment.
 Mutation testing: 11 of 13 mutants died first. The survivors were the version-character check and the clock-step guard on span end. The guard became a small function with its own test.
+
+## 2026-09-29: the probe core is built before its HTTP transport
+The `melt-http` decision is open, so the probe core takes a `Transport` trait and tests against a fake. The core holds everything that matters for safety: input validation, trace start, judging, and what may reach telemetry. The HTTP transport becomes one small implementation of the trait later.
+A probe holds real credentials, so its rows carry only the method, the URL without credentials, query, or fragment, the status, and the timing. Failure messages never echo a body.
+Mutation testing: 17 of 19 mutants died first. One survivor was a backward clock step, which now has a test. The other was an equivalent mutant (`threshold.max(1)`), so the redundant code was removed.
