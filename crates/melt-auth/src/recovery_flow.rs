@@ -103,6 +103,25 @@ pub struct Grant {
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// File a single-use grant for `user_id`, valid for ten minutes from `now`. Used by every path that ends in a recovery.
+pub(crate) fn file_grant(
+    c: &mut melt_pg::Connection,
+    user_id: &str,
+    now: u64,
+) -> Result<Grant, FlowError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let expires_at = now + GRANT_LIFETIME_SECS;
+    c.query(
+        "insert into recovery_grants (id, user_id, expires_at) values ($1::uuid, $2, $3::bigint)",
+        &[Some(&id), Some(user_id), Some(&expires_at.to_string())],
+    )?;
+    Ok(Grant {
+        id,
+        user_id: user_id.into(),
+        expires_at,
+    })
+}
+
 pub struct RecoveryService {
     pool: Pool,
     audit: Arc<AuditLog>,
@@ -314,17 +333,7 @@ impl RecoveryService {
                     );
                 }
             }
-            let id = uuid::Uuid::new_v4().to_string();
-            let expires_at = (self.clock)() + GRANT_LIFETIME_SECS;
-            c.query(
-                "insert into recovery_grants (id, user_id, expires_at) values ($1::uuid, $2, $3::bigint)",
-                &[Some(&id), Some(user_id), Some(&expires_at.to_string())],
-            )?;
-            Ok(Grant {
-                id,
-                user_id: user_id.into(),
-                expires_at,
-            })
+            file_grant(&mut c, user_id, (self.clock)())
         })();
         match &outcome {
             Ok(_) => {

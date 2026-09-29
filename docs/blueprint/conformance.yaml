@@ -70,7 +70,7 @@ rules:
 - {hash: 57d0563b2774, id: AUTH-C-016, kind: checklist, status: pending, note: ""}
 - {hash: 92bdfe5b1bd8, id: AUTH-C-017, kind: checklist, status: framework, note: "recovery_flow notifies every enrolled device before the grant is filed, audits a device that cannot be reached, and rolls back if devices cannot be revoked; tested with a fake device store"}
 - {hash: fb3677b0b045, id: AUTH-C-018, kind: checklist, status: pending, note: ""}
-- {hash: 81b4e68a86cf, id: AUTH-C-019, kind: checklist, status: pending, note: ""}
+- {hash: 81b4e68a86cf, id: AUTH-C-019, kind: checklist, status: framework, note: "melt-auth::support_recovery is an M-of-N approval flow (M of at least two distinct human operators, a wait, a cancel window, audit-first) tested on Postgres for support recovery. It is the approval form, not key splitting: AUTH-D-006 (Shamir shards) stays pending"}
 - {hash: 31e5409b6092, id: AUTH-C-020, kind: checklist, status: pending, note: ""}
 - {hash: 63fce4c14f99, id: AUTH-C-021, kind: checklist, status: pending, note: ""}
 - {hash: b1c33c5ad6b9, id: AUTH-C-022, kind: checklist, status: framework, note: "changing scopes or disabling an agent revokes every outstanding token at once; a reissue carries the new scopes; tested"}
