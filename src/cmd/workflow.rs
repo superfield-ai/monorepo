@@ -164,7 +164,7 @@ pub(super) fn execute(
             }
             let trunk = db.effective_default_branch();
             if forge_git::git_branch_exists(&f.branch_name) {
-                if !forge_git::git_worktree_create(&wt_path_string, &f.branch_name, trunk) {
+                if !forge_git::git_worktree_attach(&wt_path_string, &f.branch_name) {
                     println!("{}: failed to create worktree", id);
                     return CommandOutcome::failed();
                 }

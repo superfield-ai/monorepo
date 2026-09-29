@@ -449,7 +449,15 @@ pub fn git_worktree_prune() {
 }
 
 pub fn git_worktree_create(path: &str, branch: &str, base: &str) -> bool {
-    run("git", &["worktree", "add", path, "-b", branch, base]).exit_ok
+    let out = run("git", &["worktree", "add", path, "-b", branch, base]);
+    if !out.exit_ok {
+        println!("git_worktree_create error: {}", out.stderr);
+    }
+    out.exit_ok
+}
+
+pub fn git_worktree_attach(path: &str, branch: &str) -> bool {
+    run("git", &["worktree", "add", path, branch]).exit_ok
 }
 
 /// Delete a local branch, freeing it from a linked worktree first if that is

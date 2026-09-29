@@ -50,12 +50,15 @@ fn workctl() -> PathBuf {
         dir.pop();
     }
     let path = dir.join("workctl");
-    
+
     let status = Command::new(env!("CARGO"))
         .args(["build", "-p", "workctl", "--bin", "workctl"])
         .status()
         .expect("failed to run cargo build");
-    assert!(status.success(), "cargo build -p workctl --bin workctl failed");
+    assert!(
+        status.success(),
+        "cargo build -p workctl --bin workctl failed"
+    );
 
     assert!(
         path.exists(),
