@@ -488,7 +488,9 @@ name = "melt-cli"
 version = "0.1.0"
 dependencies = [
  "melt-core",
+ "melt-cred",
  "melt-runbook",
+ "melt-worker",
 ]
 
 [[package]]

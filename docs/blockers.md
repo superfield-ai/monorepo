@@ -16,3 +16,6 @@ Already built, kept, and open to review:
 - `melt-data::jsonschema` (fail-closed validator for a fixed keyword subset). The blueprint says buy the `jsonschema` crate, which supports `pattern` and `$ref`. The subset validator refuses what it cannot enforce, which is a deliberate safety property. Revisit if schemas need `pattern` or `$ref`.
 
 What the loop does meanwhile: M2 (`melt-cred` on the exception crates), M4 (`melt-auth`), M5 queue logic, M8 ETL, and the layer-three migrator. It skips anything that needs the HTTP or runtime decision.
+
+## Runbook operator identity
+The CLI takes the operator name and scopes from environment variables. Verifying them against a melt-auth token needs the HTTP layer, which waits on the melt-http decision above.

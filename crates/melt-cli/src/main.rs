@@ -3,6 +3,7 @@
 mod ledger;
 mod new;
 mod runbook;
+mod runbook_run;
 
 use ledger::{counts, parse, problems, Status};
 use std::path::Path;
@@ -87,6 +88,9 @@ fn main() -> ExitCode {
                 }
             },
             (Some("emit"), Some(name)) => done(runbook::emit(name), |text| print!("{text}")),
+            (Some(sub @ ("step" | "gate" | "attest" | "status")), _) => {
+                run_runbook(sub, &args[2..])
+            }
             _ => usage(),
         },
         _ => usage(),
@@ -95,7 +99,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name>"
+        "usage: melt new <name> | melt check [--strict] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
     );
     ExitCode::from(2)
 }
@@ -107,6 +111,30 @@ fn done<T>(r: Result<T, String>, ok: impl FnOnce(T)) -> ExitCode {
             ok(v);
             ExitCode::SUCCESS
         }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `step`, `gate`, `attest`, `status`. Exit codes come from the engine: 0 done, 1 failed, 2 blocked, 3 refused, 75 parked.
+fn run_runbook(sub: &str, rest: &[String]) -> ExitCode {
+    use std::io::IsTerminal;
+    let mut args = vec![sub.to_string()];
+    args.extend_from_slice(rest);
+    let operator = runbook_run::Operator {
+        id: std::env::var("MELT_OPERATOR").unwrap_or_default(),
+        scopes: std::env::var("MELT_OPERATOR_SCOPES")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        human: std::io::stdin().is_terminal(),
+    };
+    match runbook_run::execute(&args, &|k| std::env::var(k).ok(), &operator) {
+        Ok(code) => ExitCode::from(code as u8),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::from(2)
