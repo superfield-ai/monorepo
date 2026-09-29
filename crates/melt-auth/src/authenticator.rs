@@ -34,6 +34,33 @@ pub fn apply(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
 
 pub const MAX_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Where this process runs. A production process refuses every twin credential. A twin process accepts
+/// only credentials minted for that exact twin, so a twin token is useless against production and against
+/// another twin, and a production token is useless inside a twin (AUTH-D-005, AUTH-C-013, DATA-C-029).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Environment {
+    Production,
+    Twin(String),
+}
+
+impl Environment {
+    fn admits(&self, claims_twin: Option<&str>) -> Result<(), AuthError> {
+        match (self, claims_twin) {
+            (Environment::Production, None) => Ok(()),
+            (Environment::Production, Some(_)) => Err(AuthError::Forbidden(
+                "twin credential used against production",
+            )),
+            (Environment::Twin(me), Some(t)) if me == t => Ok(()),
+            (Environment::Twin(_), Some(_)) => {
+                Err(AuthError::Forbidden("credential is for a different twin"))
+            }
+            (Environment::Twin(_), None) => Err(AuthError::Forbidden(
+                "production credential used inside a twin",
+            )),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum AuthError {
     /// Malformed, wrongly signed, or otherwise unreadable. One bucket, so the response does not say which (AUTH-C-032).
@@ -80,9 +107,33 @@ pub struct Principal {
     pub jti: String,
     pub task_id: Option<String>,
     pub on_behalf_of: Option<String>,
+    pub twin: Option<String>,
+}
+
+/// Who is on the record for an action, and who carried it out (AUTH-D-004, WORKER-C-010).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribution {
+    /// The person or system the action is for.
+    pub principal: String,
+    /// The worker that did it, when it was not the principal.
+    pub executor: Option<String>,
 }
 
 impl Principal {
+    /// A delegated token names the person the worker acts for. Every other class acts for itself.
+    pub fn attribution(&self) -> Attribution {
+        match (&self.kind, &self.on_behalf_of) {
+            (TokenKind::Delegated, Some(person)) => Attribution {
+                principal: person.clone(),
+                executor: Some(self.sub.clone()),
+            },
+            _ => Attribution {
+                principal: self.sub.clone(),
+                executor: None,
+            },
+        }
+    }
+
     fn from_claims(c: Claims) -> Principal {
         Principal {
             sub: c.sub,
@@ -91,6 +142,7 @@ impl Principal {
             jti: c.jti,
             task_id: c.task_id,
             on_behalf_of: c.on_behalf_of,
+            twin: c.twin,
         }
     }
 
@@ -181,6 +233,7 @@ pub struct Authenticator {
     verifier: Verifier,
     store: RevocationStore,
     clock: Clock,
+    environment: Environment,
     cache_ttl: Duration,
     /// jti of a user token seen unrevoked, and when.
     cache: Mutex<HashMap<String, Instant>>,
@@ -192,6 +245,7 @@ impl Authenticator {
             verifier,
             store,
             clock: Arc::new(system_clock),
+            environment: Environment::Production,
             cache_ttl: MAX_CACHE_TTL,
             cache: Mutex::new(HashMap::new()),
         }
@@ -203,18 +257,28 @@ impl Authenticator {
         self
     }
 
+    /// Set where this process runs. The default is production.
+    pub fn with_environment(mut self, environment: Environment) -> Authenticator {
+        self.environment = environment;
+        self
+    }
+
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Authenticator {
         self.clock = Arc::new(clock);
         self
     }
 
     fn verify(&self, token: &str) -> Result<Claims, AuthError> {
-        self.verifier
+        let claims = self
+            .verifier
             .verify(token, (self.clock)())
             .map_err(|e| match e {
                 TokenError::Expired => AuthError::Expired,
                 _ => AuthError::Unauthenticated,
-            })
+            })?;
+        // Before any store lookup, so a token for the wrong environment is never consumed or cached.
+        self.environment.admits(claims.twin.as_deref())?;
+        Ok(claims)
     }
 
     fn recently_clear(&self, jti: &str) -> bool {
@@ -300,6 +364,7 @@ mod tests {
             jti: "j".into(),
             task_id: None,
             on_behalf_of: None,
+            twin: None,
         }
     }
 
@@ -369,5 +434,63 @@ mod tests {
         for sql in AUTH_DDL {
             assert!(sql.to_uppercase().contains("IF NOT EXISTS"));
         }
+    }
+
+    #[test]
+    fn attribution_names_the_person_and_the_worker() {
+        let mut p = principal(&[]);
+        assert_eq!(
+            p.attribution(),
+            Attribution {
+                principal: "u".into(),
+                executor: None
+            }
+        );
+        p.kind = TokenKind::Delegated;
+        p.sub = "worker-3".into();
+        p.on_behalf_of = Some("user-9".into());
+        assert_eq!(
+            p.attribution(),
+            Attribution {
+                principal: "user-9".into(),
+                executor: Some("worker-3".into())
+            }
+        );
+        // A non-delegated token that somehow carries on_behalf_of is not treated as delegated.
+        p.kind = TokenKind::Agent;
+        assert_eq!(
+            p.attribution(),
+            Attribution {
+                principal: "worker-3".into(),
+                executor: None
+            }
+        );
+    }
+
+    #[test]
+    fn environments_admit_only_their_own_credentials() {
+        let prod = Environment::Production;
+        assert!(prod.admits(None).is_ok());
+        assert!(matches!(
+            prod.admits(Some("t1")),
+            Err(AuthError::Forbidden(_))
+        ));
+        let twin = Environment::Twin("t1".into());
+        assert!(twin.admits(Some("t1")).is_ok());
+        assert!(
+            matches!(twin.admits(Some("t2")), Err(AuthError::Forbidden(_))),
+            "another twin's credential"
+        );
+        assert!(
+            matches!(twin.admits(None), Err(AuthError::Forbidden(_))),
+            "a production credential inside a twin"
+        );
+        assert!(
+            matches!(
+                Environment::Twin("T1".into()).admits(Some("t1")),
+                Err(AuthError::Forbidden(_))
+            ),
+            "twin ids compare exactly"
+        );
     }
 }

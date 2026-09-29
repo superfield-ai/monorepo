@@ -182,6 +182,7 @@ impl AgentRegistry {
                 resource_id: agent_id.into(),
                 result: AuditResult::Allowed,
                 justification: None,
+                on_behalf_of: None,
             })
             .map_err(AgentError::AuditUnavailable)
     }

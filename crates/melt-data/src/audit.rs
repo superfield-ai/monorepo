@@ -21,7 +21,8 @@ pub const AUDIT_DDL: &[&str] = &["CREATE TABLE IF NOT EXISTS audit_log (
         at             TIMESTAMPTZ NOT NULL DEFAULT now(),
         action         TEXT NOT NULL,
         actor_id       TEXT NOT NULL,
-        actor_kind     TEXT NOT NULL CHECK (actor_kind IN ('user', 'agent', 'system')),
+        actor_kind     TEXT NOT NULL CHECK (actor_kind IN ('user', 'agent', 'worker', 'system')),
+        on_behalf_of   TEXT,
         resource_type  TEXT NOT NULL,
         resource_id    TEXT NOT NULL,
         result         TEXT NOT NULL CHECK (result IN ('allowed', 'denied')),
@@ -91,8 +92,8 @@ impl AuditLog {
         };
         let mut c = self.pool.get(self.wait)?;
         c.query(
-            "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, justification) values ($1, $2, $3, $4, $5, $6, $7)",
-            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref()],
+            "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of) values ($1, $2, $3, $4, $5, $6, $7, $8)",
+            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref(), e.on_behalf_of.as_deref()],
         )?;
         Ok(())
     }

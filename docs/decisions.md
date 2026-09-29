@@ -107,3 +107,13 @@ Alternatives: let a scope holder of any class manage agents; allow re-enabling.
 Reason: AUTH-D-003 says only humans register agents and no self-escalation. Without the subset rule, registering an agent would be a way around any permission the registering human lacks. Without a human-only rule, a compromised agent holding the registry scope could spawn more.
 Not built: how an agent proves who it is to ask for a token. Today a human mints it. Daily re-authentication (AUTH-C-027) waits on a credential for agents from `melt-cred` leases.
 Mutation testing: six authorization mutants (skip the human check, skip the scope check, skip the subset check, skip the disabled check, skip revoke on rescope, skip revoke on disable), all killed.
+
+## 2026-09-29: twin isolation is a property of the process environment, not of a scope
+Choice: a twin credential carries a `twin` claim. Each process runs in an `Environment`: production refuses any token with a twin claim, and a twin process accepts only tokens for exactly that twin and refuses production tokens. The check runs in `verify`, before any store lookup, so a token in the wrong environment is neither consumed nor cached.
+Alternatives: mark twin access with a scope such as `twin:t1` and let handlers check it. Earlier planning said "twin is a scope on any class".
+Reason: a scope has to be checked by every handler, and one forgotten check reaches production. An environment check at the authentication boundary is a single place. So the plan's earlier wording is superseded: twin is a claim enforced at the boundary, on any credential class.
+Also: twin credentials are capped at one hour, cannot be delegated tokens, cannot mint further twin credentials, and cannot mint scopes the requester lacks.
+Seven isolation mutants (production accepts twin tokens, twin accepts other twins, twin accepts production tokens, check after the store, no one-hour cap, twin mints twins, no subset rule) all killed.
+
+## 2026-09-29: dual attribution added to the audit record
+`AuditEntry` gained `on_behalf_of`, `ActorKind` gained `Worker`, and the audit table has an `on_behalf_of` column and a `worker` actor kind. `Accessor::worker(worker, person, justification)` builds the pair. Nothing was deployed yet, so the table definition was changed in place. Once any environment exists, changes like this go through layer three.

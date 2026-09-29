@@ -29,6 +29,8 @@ impl Capability {
 pub enum ActorKind {
     User,
     Agent,
+    /// A queue worker acting under a delegated token.
+    Worker,
     System,
 }
 
@@ -37,6 +39,7 @@ impl ActorKind {
         match self {
             ActorKind::User => "user",
             ActorKind::Agent => "agent",
+            ActorKind::Worker => "worker",
             ActorKind::System => "system",
         }
     }
@@ -67,6 +70,8 @@ pub struct AuditEntry {
     pub resource_id: String,
     pub result: AuditResult,
     pub justification: Option<String>,
+    /// Dual attribution (AUTH-D-004): when a worker acts for a person, `actor_*` is the worker and this is the person.
+    pub on_behalf_of: Option<String>,
 }
 
 #[cfg(test)]

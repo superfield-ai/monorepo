@@ -62,9 +62,9 @@ rules:
 - {hash: 01df602a7a97, id: AUTH-C-008, kind: checklist, status: framework, note: "agent token lifetime is capped at 24 hours at issue and re-checked at verify; scopes are claims; tested"}
 - {hash: 4a27dd2618ac, id: AUTH-C-009, kind: checklist, status: pending, note: ""}
 - {hash: da787ad20e22, id: AUTH-C-010, kind: checklist, status: framework, note: "agent token lifetime is capped at 24 hours at issue and re-checked at verify; scopes are claims; tested"}
-- {hash: 14a49f9d38c7, id: AUTH-C-011, kind: checklist, status: framework, note: "agent registry mutations write an audit entry first and are refused if it cannot be written; tested with the audit store down"}
+- {hash: 14a49f9d38c7, id: AUTH-C-011, kind: checklist, status: framework, note: "Principal::attribution and Accessor::worker record the person and the worker; the audit log stores on_behalf_of and actor_kind worker; tested"}
 - {hash: 5735c9a86613, id: AUTH-C-012, kind: checklist, status: pending, note: ""}
-- {hash: a8a0ddb7ccf1, id: AUTH-C-013, kind: checklist, status: pending, note: ""}
+- {hash: a8a0ddb7ccf1, id: AUTH-C-013, kind: checklist, status: framework, note: "twin credentials carry a twin claim; a production Authenticator refuses them and a twin Authenticator accepts only its own twin's; checked before any store lookup; mutation-tested"}
 - {hash: be4504ccae63, id: AUTH-C-014, kind: checklist, status: pending, note: ""}
 - {hash: 0fe3d1d82901, id: AUTH-C-015, kind: checklist, status: pending, note: ""}
 - {hash: 57d0563b2774, id: AUTH-C-016, kind: checklist, status: pending, note: ""}
@@ -87,8 +87,8 @@ rules:
 - {hash: 91782768755f, id: AUTH-D-001, kind: design_pattern, status: pending, note: ""}
 - {hash: 7a27eb77385c, id: AUTH-D-002, kind: design_pattern, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 47fb0e2f6869, id: AUTH-D-003, kind: design_pattern, status: framework, note: "melt-auth::agents: only a human with agent-registry scopes can register, change, disable, or mint tokens for an agent; agents and workers cannot; mutation-tested"}
-- {hash: f44eec767f47, id: AUTH-D-004, kind: design_pattern, status: pending, note: ""}
-- {hash: bb7657f78351, id: AUTH-D-005, kind: design_pattern, status: pending, note: ""}
+- {hash: f44eec767f47, id: AUTH-D-004, kind: design_pattern, status: framework, note: "Principal::attribution and Accessor::worker record the person and the worker; the audit log stores on_behalf_of and actor_kind worker; tested"}
+- {hash: bb7657f78351, id: AUTH-D-005, kind: design_pattern, status: framework, note: "twin credentials carry a twin claim; a production Authenticator refuses them and a twin Authenticator accepts only its own twin's; checked before any store lookup; mutation-tested"}
 - {hash: 9011fdadc942, id: AUTH-D-006, kind: design_pattern, status: pending, note: ""}
 - {hash: 583a1a04f43b, id: AUTH-D-007, kind: design_pattern, status: pending, note: ""}
 - {hash: e6c8393de085, id: AUTH-D-008, kind: design_pattern, status: pending, note: ""}
@@ -98,14 +98,14 @@ rules:
 - {hash: adff78a52d6d, id: AUTH-P-003, kind: principle, status: pending, note: ""}
 - {hash: fe40f06bf5c2, id: AUTH-P-004, kind: principle, status: framework, note: "TokenKind has four distinct classes: user, agent, worker, delegated; each has its own lifetime cap"}
 - {hash: b38917607d24, id: AUTH-P-005, kind: principle, status: pending, note: ""}
-- {hash: b8af437531ff, id: AUTH-P-006, kind: principle, status: pending, note: ""}
+- {hash: b8af437531ff, id: AUTH-P-006, kind: principle, status: framework, note: "Principal::attribution and Accessor::worker record the person and the worker; the audit log stores on_behalf_of and actor_kind worker; tested"}
 - {hash: 0962b79e682e, id: AUTH-P-007, kind: principle, status: pending, note: ""}
 - {hash: 701fb5c194b8, id: AUTH-P-008, kind: principle, status: pending, note: ""}
 - {hash: 0ce2a38691c6, id: AUTH-P-009, kind: principle, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 8122afb85345, id: AUTH-T-001, kind: threat, status: pending, note: ""}
 - {hash: f6770a061f91, id: AUTH-T-002, kind: threat, status: framework, note: "melt-auth::token pins ES256 in code; the header alg must equal it and is never used to pick an algorithm; alg none, HS256, other algs, and extra header fields refused; mutation-tested"}
 - {hash: 6209f9dcbb96, id: AUTH-T-003, kind: threat, status: pending, note: ""}
-- {hash: ba558b0ef32a, id: AUTH-T-004, kind: threat, status: framework, note: "melt-auth::agents: only a human with agent-registry scopes can register, change, disable, or mint tokens for an agent; agents and workers cannot; mutation-tested"}
+- {hash: ba558b0ef32a, id: AUTH-T-004, kind: threat, status: framework, note: "TwinTokens::issue and teardown need a person or agent with twin:issue, never grant scopes the requester lacks, and are audited first"}
 - {hash: 6db7c60cbba6, id: AUTH-T-005, kind: threat, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
 - {hash: 51b316e8cf7f, id: AUTH-T-006, kind: threat, status: framework, note: "melt-auth::ratelimit token buckets keyed by client address and by account, plus LoginGuard combining both; one address cannot stuff many accounts and one account cannot be guessed from many addresses; mutation-tested"}
 - {hash: b23a5949b8dc, id: AUTH-T-007, kind: threat, status: pending, note: ""}
@@ -1325,7 +1325,7 @@ rules:
 - {hash: fb9c8615723a, id: WORKER-C-007, kind: checklist, status: pending, note: ""}
 - {hash: 69e1235be7de, id: WORKER-C-008, kind: checklist, status: pending, note: ""}
 - {hash: 24b901f01525, id: WORKER-C-009, kind: checklist, status: pending, note: ""}
-- {hash: a83da95e0890, id: WORKER-C-010, kind: checklist, status: pending, note: ""}
+- {hash: a83da95e0890, id: WORKER-C-010, kind: checklist, status: framework, note: "Principal::attribution and Accessor::worker record the person and the worker; the audit log stores on_behalf_of and actor_kind worker; tested"}
 - {hash: 7affec197709, id: WORKER-C-011, kind: checklist, status: pending, note: ""}
 - {hash: 26d63fdd6ec7, id: WORKER-C-012, kind: checklist, status: pending, note: ""}
 - {hash: ea60e28aaddd, id: WORKER-C-013, kind: checklist, status: framework, note: "delegated tokens are refused as ordinary credentials and ordinary tokens are refused as delegated; tested"}
@@ -1345,7 +1345,7 @@ rules:
 - {hash: cbc1e836c877, id: WORKER-D-003, kind: design_pattern, status: pending, note: ""}
 - {hash: 6a55cc478eca, id: WORKER-D-004, kind: design_pattern, status: pending, note: ""}
 - {hash: 8979f3da3356, id: WORKER-D-005, kind: design_pattern, status: pending, note: ""}
-- {hash: f97902bbcca1, id: WORKER-D-006, kind: design_pattern, status: pending, note: ""}
+- {hash: f97902bbcca1, id: WORKER-D-006, kind: design_pattern, status: framework, note: "twin credentials last at most an hour and are all revoked at teardown; tested"}
 - {hash: cebee7387f5b, id: WORKER-D-007, kind: design_pattern, status: pending, note: ""}
 - {hash: 6ce2baacd8ee, id: WORKER-D-008, kind: design_pattern, status: pending, note: ""}
 - {hash: 828eead860c0, id: WORKER-P-001, kind: principle, status: pending, note: ""}
@@ -1364,7 +1364,7 @@ rules:
 - {hash: 87b56473f379, id: WORKER-T-005, kind: threat, status: pending, note: ""}
 - {hash: 7262b1c5db4f, id: WORKER-T-006, kind: threat, status: pending, note: ""}
 - {hash: 5ae0f5e26e80, id: WORKER-T-007, kind: threat, status: pending, note: ""}
-- {hash: 7bd1b8579f60, id: WORKER-T-008, kind: threat, status: pending, note: ""}
+- {hash: 7bd1b8579f60, id: WORKER-T-008, kind: threat, status: framework, note: "twin credentials carry a twin claim; a production Authenticator refuses them and a twin Authenticator accepts only its own twin's; checked before any store lookup; mutation-tested"}
 - {hash: c445b05e81e2, id: WORKER-T-009, kind: threat, status: pending, note: ""}
 - {hash: 1192f1b1f366, id: WORKER-T-010, kind: threat, status: pending, note: ""}
 - {hash: a76fb9bc6f9a, id: WORKER-X-001, kind: antipattern, status: pending, note: ""}

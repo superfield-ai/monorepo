@@ -21,6 +21,8 @@ pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// How far in the future an `iat` may be, to allow for clock drift between hosts.
 pub const CLOCK_SKEW_SECS: u64 = 30;
 pub(crate) const MAX_SCOPES: usize = 64;
+/// Twin credentials are short lived whatever their class (AUTH-D-005).
+pub const TWIN_MAX_TTL_SECS: u64 = 3600;
 const MAX_SCOPE_LEN: usize = 128;
 
 /// The four credential classes. They never merge (AUTH-P-004). Twin access is a scope, not a class.
@@ -77,6 +79,8 @@ pub struct Claims {
     pub task_id: Option<String>,
     /// Delegated tokens only: the principal the executing worker acts for (AUTH-D-004).
     pub on_behalf_of: Option<String>,
+    /// Set on twin credentials: the digital twin this token is good for, and nothing else (AUTH-D-005).
+    pub twin: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -100,6 +104,22 @@ impl fmt::Display for TokenError {
 }
 
 impl std::error::Error for TokenError {}
+
+/// The lifetime cap for a class, tightened for twin credentials.
+fn max_ttl(kind: TokenKind, twin: bool) -> u64 {
+    if twin {
+        kind.max_ttl_secs().min(TWIN_MAX_TTL_SECS)
+    } else {
+        kind.max_ttl_secs()
+    }
+}
+
+pub(crate) fn valid_twin_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -125,6 +145,8 @@ pub struct IssueRequest<'a> {
     pub task_id: Option<&'a str>,
     /// Delegated tokens only: the principal the worker acts for.
     pub on_behalf_of: Option<&'a str>,
+    /// Twin credentials only: the twin this token is for.
+    pub twin: Option<&'a str>,
 }
 
 impl<'a> IssueRequest<'a> {
@@ -137,11 +159,18 @@ impl<'a> IssueRequest<'a> {
             now,
             task_id: None,
             on_behalf_of: None,
+            twin: None,
         }
     }
 
     pub fn scopes(mut self, scopes: &'a [&'a str]) -> Self {
         self.scopes = scopes;
+        self
+    }
+
+    /// Make this a twin credential: useless outside that twin, and capped at one hour.
+    pub fn in_twin(mut self, twin: &'a str) -> Self {
+        self.twin = Some(twin);
         self
     }
 
@@ -188,13 +217,19 @@ impl Issuer {
             now,
             task_id,
             on_behalf_of,
+            twin,
         } = *req;
         if sub.is_empty() || sub.len() > 256 {
             return Err(TokenError::BadRequest(
                 "subject must be 1 to 256 characters",
             ));
         }
-        if ttl_secs == 0 || ttl_secs > kind.max_ttl_secs() {
+        if twin.is_some_and(|t| !valid_twin_id(t)) {
+            return Err(TokenError::BadRequest(
+                "twin id must be 1 to 128 characters of letters, digits, and . _ -",
+            ));
+        }
+        if ttl_secs == 0 || ttl_secs > max_ttl(kind, twin.is_some()) {
             return Err(TokenError::BadRequest(
                 "lifetime exceeds the maximum for this token class",
             ));
@@ -227,6 +262,7 @@ impl Issuer {
             exp: now + ttl_secs,
             task_id: task_id.map(String::from),
             on_behalf_of: on_behalf_of.map(String::from),
+            twin: twin.map(String::from),
         };
         Ok((self.sign(&claims), claims))
     }
@@ -239,6 +275,9 @@ impl Issuer {
         }
         if let Some(p) = &c.on_behalf_of {
             payload["on_behalf_of"] = json!(p);
+        }
+        if let Some(t) = &c.twin {
+            payload["twin"] = json!(t);
         }
         let signing_input = format!(
             "{}.{}",
@@ -308,7 +347,7 @@ impl Verifier {
         let claims = parse_claims(&payload).ok_or(TokenError::Invalid)?;
         if claims.iat > now + CLOCK_SKEW_SECS
             || claims.exp <= claims.iat
-            || claims.exp - claims.iat > claims.kind.max_ttl_secs()
+            || claims.exp - claims.iat > max_ttl(claims.kind, claims.twin.is_some())
         {
             return Err(TokenError::Invalid);
         }
@@ -330,6 +369,7 @@ fn parse_claims(v: &Value) -> Option<Claims> {
         "exp",
         "task_id",
         "on_behalf_of",
+        "twin",
     ];
     if o.keys().any(|k| !allowed.contains(&k.as_str())) {
         return None;
@@ -353,6 +393,10 @@ fn parse_claims(v: &Value) -> Option<Claims> {
         | (TokenKind::User | TokenKind::Agent | TokenKind::Worker, None, None) => {}
         _ => return None,
     }
+    let twin = match o.get("twin") {
+        None => None,
+        Some(v) => Some(v.as_str().filter(|t| valid_twin_id(t))?.to_string()),
+    };
     Some(Claims {
         sub: text("sub").filter(|s| !s.is_empty())?,
         jti,
@@ -362,6 +406,7 @@ fn parse_claims(v: &Value) -> Option<Claims> {
         exp: o.get("exp")?.as_u64()?,
         task_id,
         on_behalf_of,
+        twin,
     })
 }
 
@@ -761,6 +806,111 @@ mod tests {
         assert_eq!(
             ver.verify(&bad_sig, NOW).unwrap_err().to_string(),
             ver.verify("garbage", NOW).unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn twin_credentials_round_trip_and_carry_the_twin() {
+        let (iss, ver) = pair();
+        let (tok, c) = iss
+            .issue(
+                &IssueRequest::new(TokenKind::Agent, "bot", 600, NOW)
+                    .scopes(&["sim:run"])
+                    .in_twin("twin-7"),
+            )
+            .unwrap();
+        assert_eq!(c.twin.as_deref(), Some("twin-7"));
+        assert_eq!(ver.verify(&tok, NOW).unwrap(), c);
+        assert_eq!(ver.verify(&user_token(&iss).0, NOW).unwrap().twin, None);
+    }
+
+    #[test]
+    fn twin_credentials_are_capped_at_an_hour_whatever_the_class() {
+        let (iss, _) = pair();
+        assert!(iss
+            .issue(&IssueRequest::new(TokenKind::Agent, "a", TWIN_MAX_TTL_SECS, NOW).in_twin("t"))
+            .is_ok());
+        assert!(
+            iss.issue(
+                &IssueRequest::new(TokenKind::Agent, "a", TWIN_MAX_TTL_SECS + 1, NOW).in_twin("t")
+            )
+            .is_err(),
+            "a day is fine for a real agent, not for a twin"
+        );
+        assert!(
+            iss.issue(
+                &IssueRequest::new(TokenKind::Delegated, "w", 901, NOW)
+                    .bound_to("t", "u")
+                    .in_twin("t")
+            )
+            .is_err(),
+            "delegated keeps its own tighter cap"
+        );
+        assert!(
+            iss.issue(&IssueRequest::new(TokenKind::Agent, "a", 3600 * 2, NOW))
+                .is_ok(),
+            "no twin, no twin cap"
+        );
+    }
+
+    #[test]
+    fn a_verifier_enforces_the_twin_cap_against_a_forged_long_twin_token() {
+        let key = generate_signing_key().unwrap();
+        let ver = Verifier::new(vec![("k1".into(), *key.verifying_key())]);
+        let mut p = good_payload();
+        p["kind"] = json!("agent");
+        p["twin"] = json!("t1");
+        p["exp"] = json!(NOW + TWIN_MAX_TTL_SECS + 1);
+        assert_eq!(
+            ver.verify(&forge(&key, &good_header(), &p), NOW),
+            Err(TokenError::Invalid)
+        );
+        p["exp"] = json!(NOW + TWIN_MAX_TTL_SECS);
+        assert!(ver.verify(&forge(&key, &good_header(), &p), NOW).is_ok());
+    }
+
+    #[test]
+    fn twin_ids_are_validated_at_issue_and_at_verify() {
+        let (iss, _) = pair();
+        for bad in ["", "has space", "semi;colon", "a/b", &"x".repeat(129)] {
+            assert!(
+                iss.issue(&IssueRequest::new(TokenKind::User, "u", 60, NOW).in_twin(bad))
+                    .is_err(),
+                "{bad:?}"
+            );
+        }
+        let key = generate_signing_key().unwrap();
+        let ver = Verifier::new(vec![("k1".into(), *key.verifying_key())]);
+        for bad in [json!(""), json!(7), json!("a b"), json!(null), json!(["t"])] {
+            let mut p = good_payload();
+            p["twin"] = bad.clone();
+            assert!(
+                ver.verify(&forge(&key, &good_header(), &p), NOW).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_twin_claim_cannot_be_removed_or_added_without_the_key() {
+        let (iss, ver) = pair();
+        let (tok, _) = iss
+            .issue(&IssueRequest::new(TokenKind::User, "u", 60, NOW).in_twin("t1"))
+            .unwrap();
+        let parts: Vec<&str> = tok.split('.').collect();
+        let mut payload: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        payload.as_object_mut().unwrap().remove("twin");
+        let stripped = format!(
+            "{}.{}.{}",
+            parts[0],
+            b64(payload.to_string().as_bytes()),
+            parts[2]
+        );
+        assert_eq!(
+            ver.verify(&stripped, NOW),
+            Err(TokenError::Invalid),
+            "stripping the twin claim to use the token in production breaks the signature"
         );
     }
 }

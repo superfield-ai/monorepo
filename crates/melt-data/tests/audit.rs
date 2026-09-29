@@ -316,3 +316,37 @@ fn the_audit_role_cannot_read_edit_or_erase_its_own_log() {
     }
     assert_eq!(env.audit_rows().len(), 1, "the log is intact");
 }
+
+#[test]
+fn a_worker_acting_for_a_person_records_both() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    reg.register_type("note", &json!({"type":"object"}), &[], None)
+        .unwrap();
+    let worker = Accessor::worker("worker-3", "user-9", Some("nightly export"));
+    let id = reg.create(&worker, "note", &json!({}), None).unwrap();
+    reg.get(&worker, &id).unwrap();
+    reg.get(&Accessor::user("user-9", None), &id).unwrap();
+
+    let mut c =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let rows = c
+        .query(
+            "select action, actor_id, actor_kind, on_behalf_of from audit_log order by id",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    let text = |r: &Vec<Option<String>>| -> Vec<String> {
+        r.iter()
+            .map(|c| c.clone().unwrap_or_else(|| "-".into()))
+            .collect()
+    };
+    assert_eq!(text(&rows[0]), ["create", "worker-3", "worker", "user-9"]);
+    assert_eq!(text(&rows[1]), ["read", "worker-3", "worker", "user-9"]);
+    assert_eq!(
+        text(&rows[2]),
+        ["read", "user-9", "user", "-"],
+        "a person acting for themselves has no on_behalf_of"
+    );
+}

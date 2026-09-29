@@ -90,6 +90,8 @@ pub struct Accessor {
     pub id: String,
     pub kind: ActorKind,
     pub justification: Option<String>,
+    /// Set when a worker acts for a person: the person the action is for (AUTH-D-004).
+    pub on_behalf_of: Option<String>,
 }
 
 impl Accessor {
@@ -98,6 +100,7 @@ impl Accessor {
             id: id.into(),
             kind: ActorKind::User,
             justification: justification.map(String::from),
+            on_behalf_of: None,
         }
     }
 
@@ -106,6 +109,17 @@ impl Accessor {
             id: id.into(),
             kind: ActorKind::Agent,
             justification: justification.map(String::from),
+            on_behalf_of: None,
+        }
+    }
+
+    /// A worker acting for a person under a delegated token. Both are recorded (AUTH-D-004, WORKER-C-010).
+    pub fn worker(worker_id: &str, on_behalf_of: &str, justification: Option<&str>) -> Accessor {
+        Accessor {
+            id: worker_id.into(),
+            kind: ActorKind::Worker,
+            justification: justification.map(String::from),
+            on_behalf_of: Some(on_behalf_of.into()),
         }
     }
 
@@ -114,6 +128,7 @@ impl Accessor {
             id: name.into(),
             kind: ActorKind::System,
             justification: None,
+            on_behalf_of: None,
         }
     }
 }
@@ -166,6 +181,7 @@ impl Registry {
                 resource_id: resource_id.into(),
                 result,
                 justification: who.justification.clone(),
+                on_behalf_of: who.on_behalf_of.clone(),
             })
             .map_err(DataError::AuditUnavailable)
     }
