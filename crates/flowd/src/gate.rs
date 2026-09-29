@@ -148,11 +148,6 @@ fn resolve_merge_feature(
         .get("expected_trunk_sha")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-    let trunk = request
-        .args
-        .get("trunk")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
 
     if !crate::ledger::has_passing_run(log_root, &request.project, head_sha, workflow_hash) {
         let reason = format!(
@@ -263,11 +258,29 @@ fn resolve_merge_feature(
         }
     }
 
+    let trunk_from_req = request
+        .args
+        .get("trunk")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+
+    let trunk = reg_project
+        .map(|p| p.protected_destination.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trunk_from_req);
+
+    let caller_repo_string = reg_project
+        .map(|p| p.repository.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| request.repo.clone());
+    let caller_repo_path = PathBuf::from(caller_repo_string);
+
     let outcome = crate::merge::perform(crate::merge::MergeArgs {
         project: &request.project,
         feature_id: &request.feature_id,
-        caller_repo: Path::new(&request.repo),
+        caller_repo: &caller_repo_path,
         branch,
+        head_sha,
         trunk,
         expected_trunk_sha,
         repos_root: &ctx.repos_root,
@@ -817,7 +830,10 @@ mod tests {
         let response = resolve_gate(req, &ctx, &log_root, 1000, 42, 0);
         match response {
             forge_core::bound::wire::GateResponse::Done { output } => {
-                assert!(output.contains("arbiter/main"), "{output}");
+                assert!(
+                    output.contains("arbiter/main") || output.contains("arbiter/refs/heads/main"),
+                    "{output}"
+                );
             }
             other => panic!("expected Done, got {other:?}"),
         }
@@ -1233,7 +1249,10 @@ mod tests {
         let response = resolve_gate(req_valid, &ctx_valid, &log_root, 1000, 42, now);
         match response {
             forge_core::bound::wire::GateResponse::Done { output } => {
-                assert!(output.contains("arbiter/main"), "{output}");
+                assert!(
+                    output.contains("arbiter/main") || output.contains("arbiter/refs/heads/main"),
+                    "{output}"
+                );
             }
             other => panic!("expected Done, got {other:?}"),
         }

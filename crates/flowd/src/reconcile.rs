@@ -56,6 +56,9 @@ pub fn reconcile_orphans(run_root: &Path) -> Result<ReconcileReport, String> {
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot read {}: {}", run_root.display(), e))?;
             let path = entry.path();
+            if path.file_name() == Some(std::ffi::OsStr::new("durable")) {
+                continue;
+            }
             let removed = if path.is_dir() {
                 std::fs::remove_dir_all(&path)
             } else {
