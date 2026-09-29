@@ -70,6 +70,7 @@ pub fn run_step_commands(
     sandbox: &forge_core::SandboxConfig,
     workdir: &Path,
     label: &str,
+    max_output_bytes: u64,
 ) -> Result<SpawnResult, String> {
     let started = std::time::Instant::now();
     let volumes = vec![format!("{}:{}", workdir.display(), workdir.display())];
@@ -98,12 +99,69 @@ pub fn run_step_commands(
             "sh",
             &["-c".to_string(), command.clone()],
         )?;
-        let output = Command::new(&program)
+
+        let mut child = Command::new(&program)
             .args(&argv)
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| format!("cannot spawn {}: {}", program, e))?;
-        stdout.push_str(&String::from_utf8_lossy(&output.stdout));
-        stderr.push_str(&String::from_utf8_lossy(&output.stderr));
+
+        let mut child_stdout = child.stdout.take().unwrap();
+        let mut child_stderr = child.stderr.take().unwrap();
+
+        let out_limit = max_output_bytes.saturating_sub(stdout.len() as u64) as usize;
+        let err_limit = max_output_bytes.saturating_sub(stderr.len() as u64) as usize;
+
+        let stdout_thread = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = {
+                    use std::io::Read;
+                    child_stdout.read(&mut buf).unwrap_or(0)
+                };
+                if n == 0 {
+                    break;
+                }
+                if out.len() < out_limit {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.len() > out_limit {
+                        out.truncate(out_limit);
+                    }
+                }
+            }
+            out
+        });
+
+        let stderr_thread = std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = {
+                    use std::io::Read;
+                    child_stderr.read(&mut buf).unwrap_or(0)
+                };
+                if n == 0 {
+                    break;
+                }
+                if err.len() < err_limit {
+                    err.extend_from_slice(&buf[..n]);
+                    if err.len() > err_limit {
+                        err.truncate(err_limit);
+                    }
+                }
+            }
+            err
+        });
+
+        let status = child.wait().map_err(|e| format!("wait failed: {}", e))?;
+
+        let out_bytes = stdout_thread.join().unwrap();
+        let err_bytes = stderr_thread.join().unwrap();
+
+        stdout.push_str(&String::from_utf8_lossy(&out_bytes));
+        stderr.push_str(&String::from_utf8_lossy(&err_bytes));
 
         // The container this command just ran in — found by its label,
         // exactly one match because the previous iteration's container (if
@@ -118,9 +176,9 @@ pub fn run_step_commands(
             let _ = remove_container(id);
         }
 
-        if !output.status.success() {
+        if !status.success() {
             return Ok(SpawnResult {
-                exit_code: output.status.code(),
+                exit_code: status.code(),
                 stdout,
                 stderr,
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
