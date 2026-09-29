@@ -27,7 +27,7 @@ Counts are from `docs/blueprint/conformance.yaml` on 2026-09-29. `melt check` pr
 
 ## Slices that need no decision
 
-- TLS for `melt-pg` and the IMAP adapter (`rustls`, a named exception).
+- TLS for the IMAP adapter (`melt-pg` already has it).
 - IDLE for the IMAP adapter.
 - CronJobs in `melt manifests emit`.
 - Unused-dependency detection and a transitive dependency audit in `melt check`.

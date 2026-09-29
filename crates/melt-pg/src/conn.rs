@@ -5,6 +5,7 @@
 
 use crate::proto::{self, Message, Reader};
 use crate::scram;
+use crate::tls::{Stream, TlsConfig};
 use melt_core::Redacted;
 use std::collections::VecDeque;
 use std::fmt;
@@ -24,6 +25,8 @@ pub enum PgError {
         message: String,
     },
     Closed,
+    /// TLS was asked for and could not be set up. Never downgraded to plain text.
+    Tls(String),
 }
 
 impl fmt::Display for PgError {
@@ -38,6 +41,7 @@ impl fmt::Display for PgError {
                 message,
             } => write!(f, "{severity} {code}: {message}"),
             PgError::Closed => write!(f, "connection closed"),
+            PgError::Tls(m) => write!(f, "tls: {m}"),
         }
     }
 }
@@ -108,7 +112,7 @@ pub struct Notification {
 }
 
 pub struct Connection {
-    stream: TcpStream,
+    stream: Stream,
     notifications: VecDeque<Notification>,
     broken: bool,
 }
@@ -152,12 +156,50 @@ fn no_nul(sql: &str) -> Result<(), PgError> {
 
 impl Connection {
     pub fn connect(o: &ConnectOptions) -> Result<Connection, PgError> {
+        Self::connect_with(o, None)
+    }
+
+    /// Connect over TLS. The server must offer it and its certificate must chain to the configured authority and match
+    /// the name. There is no fallback to plain text.
+    pub fn connect_tls(o: &ConnectOptions, tls: &TlsConfig) -> Result<Connection, PgError> {
+        Self::connect_with(o, Some(tls))
+    }
+
+    fn connect_with(o: &ConnectOptions, tls: Option<&TlsConfig>) -> Result<Connection, PgError> {
         no_nul(&o.user)?;
         no_nul(&o.database)?;
-        let stream = TcpStream::connect((o.host.as_str(), o.port))?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(o.timeout)?;
-        stream.set_write_timeout(o.timeout)?;
+        let mut sock = TcpStream::connect((o.host.as_str(), o.port))?;
+        sock.set_nodelay(true)?;
+        sock.set_read_timeout(o.timeout)?;
+        sock.set_write_timeout(o.timeout)?;
+        let stream = match tls {
+            None => Stream::Plain(sock),
+            Some(cfg) => {
+                use std::io::{Read, Write};
+                // SSLRequest: length 8, then the magic code 80877103. The server answers one byte, S or N.
+                let mut request = Vec::with_capacity(8);
+                request.extend_from_slice(&8i32.to_be_bytes());
+                request.extend_from_slice(&80_877_103i32.to_be_bytes());
+                sock.write_all(&request)?;
+                let mut answer = [0u8; 1];
+                sock.read_exact(&mut answer)?;
+                match answer[0] {
+                    b'S' => {
+                        Stream::wrap(sock, cfg, &o.host).map_err(|e| PgError::Tls(e.to_string()))?
+                    }
+                    b'N' => {
+                        return Err(PgError::Tls(
+                            "the server does not offer TLS, and plain text is not an option".into(),
+                        ))
+                    }
+                    other => {
+                        return Err(PgError::Protocol(format!(
+                            "unexpected answer {other:#04x} to the TLS request"
+                        )))
+                    }
+                }
+            }
+        };
         let mut c = Connection {
             stream,
             notifications: VecDeque::new(),

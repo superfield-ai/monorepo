@@ -8,7 +8,7 @@ The owner ruled that a hand-written JSON parser crossed the buy-versus-build lin
 
 - `melt-http`: a hand-written HTTP/1.1 server and client (M3, M5), versus buying `hyper` or a small server crate. Blueprint files name axum and tokio.
 - The async runtime: melt is blocking and threaded today. The blueprint names tokio.
-- TLS for `melt-pg` and `melt-http` will use `rustls` regardless (already an exception).
+- TLS for `melt-pg` is built with `rustls`. TLS for `melt-http` and the IMAP adapter will use it too.
 
 Already built, kept, and open to review:
 

@@ -2,6 +2,7 @@
 //! Blueprint: DATA-P-001, DATA-C-002, IMPL-DATA-RS-004.
 
 use crate::conn::{ConnectOptions, Connection, PgError};
+use crate::tls::TlsConfig;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,6 +16,7 @@ struct State {
 
 struct Shared {
     options: ConnectOptions,
+    tls: Option<TlsConfig>,
     max: usize,
     state: Mutex<State>,
     freed: Condvar,
@@ -31,9 +33,19 @@ pub struct Pooled {
 impl Pool {
     /// Connections open lazily. `max` must be at least 1.
     pub fn new(options: ConnectOptions, max: usize) -> Pool {
+        Self::build(options, None, max)
+    }
+
+    /// A pool whose every connection uses TLS, verified against `tls`.
+    pub fn with_tls(options: ConnectOptions, tls: TlsConfig, max: usize) -> Pool {
+        Self::build(options, Some(tls), max)
+    }
+
+    fn build(options: ConnectOptions, tls: Option<TlsConfig>, max: usize) -> Pool {
         assert!(max >= 1, "pool needs room for at least one connection");
         Pool(Arc::new(Shared {
             options,
+            tls,
             max,
             state: Mutex::new(State {
                 idle: VecDeque::new(),
@@ -68,7 +80,11 @@ impl Pool {
             if st.open < self.0.max {
                 st.open += 1;
                 drop(st);
-                return match Connection::connect(&self.0.options) {
+                let opened = match &self.0.tls {
+                    Some(tls) => Connection::connect_tls(&self.0.options, tls),
+                    None => Connection::connect(&self.0.options),
+                };
+                return match opened {
                     Ok(c) => Ok(Pooled {
                         conn: Some(c),
                         pool: self.0.clone(),

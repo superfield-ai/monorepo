@@ -139,6 +139,34 @@ impl TestPg {
         }
     }
 
+    /// Turn TLS on in this container. A fresh private authority signs a server certificate valid for 127.0.0.1 and
+    /// `localhost`, and the authority's certificate is returned as PEM. Everything is made inside the container, so no
+    /// key material touches the host.
+    pub fn enable_tls(&self) -> Result<String, String> {
+        let sh = |script: &str| docker(&["exec", "-u", "root", &self.id, "sh", "-c", script]);
+        sh("cd /var/lib/postgresql && \
+            openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.crt -subj /CN=melt-test-ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign && \
+            openssl req -newkey rsa:2048 -nodes -keyout tls.key -out tls.csr -subj /CN=localhost && \
+            printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\\nbasicConstraints=CA:FALSE\\nextendedKeyUsage=serverAuth\\nkeyUsage=digitalSignature,keyEncipherment\\n' > ext.cnf && \
+            openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out tls.crt -days 2 -extfile ext.cnf && \
+            chown postgres:postgres tls.key tls.crt && chmod 600 tls.key")?;
+        self.psql("alter system set ssl_cert_file = '/var/lib/postgresql/tls.crt'")?;
+        self.psql("alter system set ssl_key_file = '/var/lib/postgresql/tls.key'")?;
+        self.psql("alter system set ssl = on")?;
+        self.psql("select pg_reload_conf()")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if self.psql("show ssl").is_ok_and(|v| v.trim() == "on") {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err("ssl never turned on".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        docker(&["exec", &self.id, "cat", "/var/lib/postgresql/ca.crt"])
+    }
+
     /// Run SQL as the superuser inside the container. For test setup only.
     pub fn psql(&self, sql: &str) -> Result<String, String> {
         docker(&[
