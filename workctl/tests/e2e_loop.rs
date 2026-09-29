@@ -54,12 +54,30 @@ use std::time::{Duration, Instant};
 /// it — it sits beside this test binary in the target directory, exactly as
 /// `merge_contract.rs`'s own copy of this function documents.
 fn forgectl() -> PathBuf {
-    let mut dir = std::env::current_exe().expect("test exe path");
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
+    let workctl = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
+    let mut path = workctl.clone();
+    path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
+
+    if !path.exists() {
+        let is_release = workctl.to_string_lossy().contains("/release/") 
+            || workctl.to_string_lossy().contains("\\release\\");
+            
+        let mut args = vec!["build", "-p", "forgectl", "--bin", "forgectl"];
+        if is_release {
+            args.push("--release");
+        }
+
+        let status = Command::new(env!("CARGO"))
+            .args(&args)
+            .status()
+            .expect("failed to run cargo build");
+        assert!(
+            status.success(),
+            "cargo {:?} failed",
+            args
+        );
     }
-    let path = dir.join("forgectl");
+
     assert!(
         path.exists(),
         "forgectl not found at {} — build the workspace first",
@@ -456,6 +474,7 @@ impl Fixture {
     fn base_env(&self, cmd: &mut Command) {
         cmd.env("XDG_CONFIG_HOME", &self.xdg)
             .env("FORGECTL_STATE_DIR", &self.state_dir)
+            .env("HOME", &self.root)
             .env("PATH", self.path_with_fake_docker())
             .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_AGENT");
