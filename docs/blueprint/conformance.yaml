@@ -130,7 +130,7 @@ rules:
 - {hash: 6452802894f9, id: DATA-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 03eb3c217c19, id: DATA-C-005, kind: checklist, status: pending, note: ""}
 - {hash: d3654bc07931, id: DATA-C-006, kind: checklist, status: pending, note: ""}
-- {hash: e1be2f2f1847, id: DATA-C-007, kind: checklist, status: pending, note: ""}
+- {hash: e1be2f2f1847, id: DATA-C-007, kind: checklist, status: framework, note: "melt-cred::keyfile loads master keys only from a regular file with mode 0600 or 0400; env vars are not a source; tested"}
 - {hash: a49a8c360813, id: DATA-C-008, kind: checklist, status: pending, note: ""}
 - {hash: 601e0d14ee88, id: DATA-C-009, kind: checklist, status: pending, note: ""}
 - {hash: d00c753cbcec, id: DATA-C-010, kind: checklist, status: pending, note: ""}
@@ -189,7 +189,7 @@ rules:
 - {hash: 266d60e3f2a6, id: DATA-P-011, kind: principle, status: pending, note: ""}
 - {hash: 2dc96e2c134e, id: DATA-T-001, kind: threat, status: pending, note: ""}
 - {hash: 69dc1d627be5, id: DATA-T-002, kind: threat, status: pending, note: ""}
-- {hash: 8bf9d7f0acd0, id: DATA-T-003, kind: threat, status: pending, note: ""}
+- {hash: 8bf9d7f0acd0, id: DATA-T-003, kind: threat, status: framework, note: "melt-cred::keyfile loads master keys only from a regular file with mode 0600 or 0400; env vars are not a source; tested"}
 - {hash: e35f0e3a69ab, id: DATA-T-004, kind: threat, status: pending, note: ""}
 - {hash: e929ac34c20d, id: DATA-T-005, kind: threat, status: pending, note: ""}
 - {hash: 7bf0c58e9812, id: DATA-T-006, kind: threat, status: pending, note: ""}
@@ -203,7 +203,7 @@ rules:
 - {hash: f2c4aa2f6dee, id: DATA-X-003, kind: antipattern, status: pending, note: ""}
 - {hash: 74b0d37b402a, id: DATA-X-004, kind: antipattern, status: pending, note: ""}
 - {hash: 338f28f21935, id: DATA-X-005, kind: antipattern, status: pending, note: ""}
-- {hash: 3f2840ae0508, id: DATA-X-006, kind: antipattern, status: pending, note: ""}
+- {hash: 3f2840ae0508, id: DATA-X-006, kind: antipattern, status: framework, note: "keys never leave a file with group or world access; loader refuses symlinks and permissive modes"}
 - {hash: 3b4888fcb503, id: DATA-X-007, kind: antipattern, status: framework, note: "per-type data keys derived with HKDF from the master key; cross-type decrypt tested to fail"}
 - {hash: 845a26aaeb89, id: DATA-X-008, kind: antipattern, status: pending, note: ""}
 - {hash: eaf52669c958, id: DATA-X-009, kind: antipattern, status: pending, note: ""}
