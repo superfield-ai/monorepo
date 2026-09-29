@@ -24,6 +24,51 @@ impl Capability {
     }
 }
 
+/// Who is acting on a record, for the audit log. Blueprint: IMPL-DATA-RS-025.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActorKind {
+    User,
+    Agent,
+    System,
+}
+
+impl ActorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ActorKind::User => "user",
+            ActorKind::Agent => "agent",
+            ActorKind::System => "system",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditResult {
+    Allowed,
+    Denied,
+}
+
+impl AuditResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuditResult::Allowed => "allowed",
+            AuditResult::Denied => "denied",
+        }
+    }
+}
+
+/// One audit record. `justification` may be sensitive, so the audit store encrypts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub action: String,
+    pub actor_id: String,
+    pub actor_kind: ActorKind,
+    pub resource_type: String,
+    pub resource_id: String,
+    pub result: AuditResult,
+    pub justification: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

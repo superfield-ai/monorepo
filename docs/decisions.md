@@ -48,3 +48,13 @@ Choice: `melt_runtime::testpg` is the only way tests get Postgres. It is the sam
 Missing Docker fails the test run loudly, with a message that names the cause and the fix. There is no environment variable, flag, or fallback that skips these tests (an earlier draft had `MELT_ALLOW_NO_DOCKER`. The owner removed it). `crates/melt-runtime/tests/no_docker.rs` empties PATH and asserts the failure and its message.
 Guards in `crates/melt-runtime/tests/containers_only.rs`: no source file may hard-code a Postgres port, URL, or libpq variable. Every test that opens a connection must use `testpg`. The server must be a labelled `postgres:16` container published on loopback only.
 Alternatives: the `testcontainers` crate, which the blueprint names (IMPL-TEST-RS-013). Adding it as an optional dependency failed to resolve against the workspace and would add a large async tree. The superfield repos use the DIY helper, so melt follows them. This supersedes the earlier "testpg uses the docker CLI for now" entry: the native launcher replaces the backend in M9, but the docker helper is now the house way, not a stopgap.
+
+## 2026-09-29: there is no unaudited registry
+Choice: `Registry::new` takes an `AuditLog`, and `get`, `create`, `update`, and `reencrypt_stale` all take an `Accessor`. Each writes its audit entry before touching data and refuses the access if the entry cannot be written. A lookup for a missing id is audited as denied, so id probing leaves a trace.
+Alternatives: optional audit; audit only reads of sensitive types.
+Reason: DATA-P-008 says audit failure denies the read, and DATA-C-008 says all entity reads. Making audit optional would let a caller skip it by omission. Writes are audited too, which goes beyond the blueprint's minimum and costs one insert per write.
+Open: `melt-data` builds the `audit_w` pool from caller-supplied options, so IMPL-DATA-RS-024 (only the audit writer sees `audit_w` credentials) is not enforced by visibility yet.
+
+## 2026-09-29: test containers start one at a time per test binary, with a 240 second readiness limit
+Choice: `testpg` takes a process-wide lock while a container initialises, and waits up to 240 seconds.
+Reason: on a shared, loaded host (load average above 30 today) eight tests starting Postgres at once starved each other and hit the old 60 second limit. Serialising startup keeps the load flat. Tests still run their bodies in parallel.

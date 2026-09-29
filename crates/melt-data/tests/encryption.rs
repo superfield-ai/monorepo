@@ -2,8 +2,9 @@
 
 use melt_core::Redacted;
 use melt_cred::kms::{Kms, KmsError};
+use melt_data::audit::{apply_audit, AuditLog};
 use melt_data::init::{default_roles, run, InitPlan};
-use melt_data::registry::{DataError, Registry};
+use melt_data::registry::{Accessor, DataError, Registry};
 use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
@@ -43,6 +44,10 @@ impl Env {
             &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap(),
         )
         .unwrap();
+        apply_audit(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+        )
+        .unwrap();
         Env {
             pg,
             kms: Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap()),
@@ -50,10 +55,15 @@ impl Env {
     }
 
     fn registry(&self, kms: Option<Arc<Kms>>) -> Registry {
-        let r = Registry::new(Pool::new(
-            opts(&self.pg, "app_rw", "pw", "superfield_app"),
-            3,
+        let audit_kms = Arc::new(Kms::new(vec![(1, [4u8; 32])]).unwrap());
+        let audit = Arc::new(AuditLog::new(
+            Pool::new(opts(&self.pg, "audit_w", "pw", "superfield_audit"), 2),
+            audit_kms,
         ));
+        let r = Registry::new(
+            Pool::new(opts(&self.pg, "app_rw", "pw", "superfield_app"), 3),
+            audit,
+        );
         match kms {
             Some(k) => r.with_kms(k),
             None => r,
@@ -79,6 +89,10 @@ impl Env {
     }
 }
 
+fn who() -> Accessor {
+    Accessor::user("tester", Some("test"))
+}
+
 fn person(reg: &Registry) {
     let schema = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"ssn":{"type":"string"},"age":{"type":"integer"}}});
     reg.register_type("person", &schema, &["ssn", "age"], Some("key-person"))
@@ -92,6 +106,7 @@ fn sensitive_fields_are_ciphertext_at_rest_and_plaintext_through_the_registry() 
     person(&reg);
     let id = reg
         .create(
+            &who(),
             "person",
             &json!({"name":"Ada","ssn":"123-45-6789","age":36}),
             None,
@@ -109,7 +124,7 @@ fn sensitive_fields_are_ciphertext_at_rest_and_plaintext_through_the_registry() 
     assert!(raw["ssn"]["$enc"].is_string() && raw["age"]["$enc"].is_string());
 
     // What the app sees.
-    let got = reg.get(&id).unwrap().unwrap();
+    let got = reg.get(&who(), &id).unwrap().unwrap();
     assert_eq!(
         got.properties,
         json!({"name":"Ada","ssn":"123-45-6789","age":36})
@@ -130,10 +145,10 @@ fn sensitive_fields_are_ciphertext_at_rest_and_plaintext_through_the_registry() 
 
     // A missing sensitive property is fine.
     let id2 = reg
-        .create("person", &json!({"name":"Grace"}), None)
+        .create(&who(), "person", &json!({"name":"Grace"}), None)
         .unwrap();
     assert_eq!(
-        reg.get(&id2).unwrap().unwrap().properties,
+        reg.get(&who(), &id2).unwrap().unwrap().properties,
         json!({"name":"Grace"})
     );
 }
@@ -144,10 +159,10 @@ fn every_write_uses_a_fresh_nonce() {
     let reg = env.registry(Some(env.kms.clone()));
     person(&reg);
     let a = reg
-        .create("person", &json!({"name":"x","ssn":"same"}), None)
+        .create(&who(), "person", &json!({"name":"x","ssn":"same"}), None)
         .unwrap();
     let b = reg
-        .create("person", &json!({"name":"x","ssn":"same"}), None)
+        .create(&who(), "person", &json!({"name":"x","ssn":"same"}), None)
         .unwrap();
     assert_ne!(
         env.raw(&a)["ssn"],
@@ -162,22 +177,32 @@ fn ciphertext_cannot_be_moved_between_entities_or_fields() {
     let reg = env.registry(Some(env.kms.clone()));
     person(&reg);
     let a = reg
-        .create("person", &json!({"name":"A","ssn":"aaa-aa-aaaa"}), None)
+        .create(
+            &who(),
+            "person",
+            &json!({"name":"A","ssn":"aaa-aa-aaaa"}),
+            None,
+        )
         .unwrap();
     let b = reg
-        .create("person", &json!({"name":"B","ssn":"bbb-bb-bbbb"}), None)
+        .create(
+            &who(),
+            "person",
+            &json!({"name":"B","ssn":"bbb-bb-bbbb"}),
+            None,
+        )
         .unwrap();
     // An attacker with write access to the table copies A's ssn envelope onto B.
     let stolen = env.raw(&a)["ssn"]["$enc"].as_str().unwrap().to_string();
     env.admin().query("update entities set properties = jsonb_set(properties, '{ssn}', jsonb_build_object('$enc', $2::text)) where id = $1::uuid", &[Some(&b), Some(&stolen)]).unwrap();
     assert!(matches!(
-        reg.get(&b),
+        reg.get(&who(), &b),
         Err(DataError::Kms(KmsError::DecryptFailed))
     ));
     // Moving it to another field of the same entity fails too.
     env.admin().query("update entities set properties = properties - 'ssn' || jsonb_build_object('age', jsonb_build_object('$enc', $2::text)) where id = $1::uuid", &[Some(&a), Some(&stolen)]).unwrap();
     assert!(matches!(
-        reg.get(&a),
+        reg.get(&who(), &a),
         Err(DataError::Kms(KmsError::DecryptFailed))
     ));
 }
@@ -188,11 +213,11 @@ fn plaintext_written_around_the_registry_is_detected_not_returned() {
     let reg = env.registry(Some(env.kms.clone()));
     person(&reg);
     let id = reg
-        .create("person", &json!({"name":"A","ssn":"x"}), None)
+        .create(&who(), "person", &json!({"name":"A","ssn":"x"}), None)
         .unwrap();
     env.admin().query("update entities set properties = jsonb_set(properties, '{ssn}', '\"sneaked-in\"') where id = $1::uuid", &[Some(&id)]).unwrap();
     assert!(matches!(
-        reg.get(&id),
+        reg.get(&who(), &id),
         Err(DataError::Corrupt("sensitive property is not encrypted"))
     ));
 }
@@ -203,19 +228,19 @@ fn without_a_kms_sensitive_types_are_refused_for_read_and_write() {
     let with = env.registry(Some(env.kms.clone()));
     person(&with);
     let id = with
-        .create("person", &json!({"name":"A","ssn":"x"}), None)
+        .create(&who(), "person", &json!({"name":"A","ssn":"x"}), None)
         .unwrap();
     let without = env.registry(None);
     assert!(matches!(
-        without.create("person", &json!({"name":"B"}), None),
+        without.create(&who(), "person", &json!({"name":"B"}), None),
         Err(DataError::EncryptionRequired(_))
     ));
     assert!(matches!(
-        without.get(&id),
+        without.get(&who(), &id),
         Err(DataError::EncryptionRequired(_))
     ));
     assert!(matches!(
-        without.update(&id, &json!({"name":"B"}), 1),
+        without.update(&who(), &id, &json!({"name":"B"}), 1),
         Err(DataError::EncryptionRequired(_))
     ));
     // A sensitive type with no key id cannot be written even with a KMS.
@@ -236,20 +261,23 @@ fn update_reseals_and_validation_still_runs_on_plaintext() {
     let reg = env.registry(Some(env.kms.clone()));
     person(&reg);
     let id = reg
-        .create("person", &json!({"name":"A","ssn":"old"}), None)
+        .create(&who(), "person", &json!({"name":"A","ssn":"old"}), None)
         .unwrap();
     let before = env.raw(&id)["ssn"].clone();
     assert!(reg
-        .update(&id, &json!({"name":"A","ssn":"new"}), 1)
+        .update(&who(), &id, &json!({"name":"A","ssn":"new"}), 1)
         .unwrap());
     assert_ne!(env.raw(&id)["ssn"], before);
-    assert_eq!(reg.get(&id).unwrap().unwrap().properties["ssn"], "new");
+    assert_eq!(
+        reg.get(&who(), &id).unwrap().unwrap().properties["ssn"],
+        "new"
+    );
     assert!(matches!(
-        reg.update(&id, &json!({"name":"A","age":"not a number"}), 2),
+        reg.update(&who(), &id, &json!({"name":"A","age":"not a number"}), 2),
         Err(DataError::Invalid(_))
     ));
     assert_eq!(
-        reg.get(&id).unwrap().unwrap().properties["ssn"],
+        reg.get(&who(), &id).unwrap().unwrap().properties["ssn"],
         "new",
         "failed update changed nothing"
     );
@@ -263,6 +291,7 @@ fn rotation_reads_old_rows_and_reencrypt_stale_moves_them_to_the_new_key() {
     let old_ids: Vec<String> = (0..5)
         .map(|i| {
             reg.create(
+                &who(),
                 "person",
                 &json!({"name":format!("old{i}"),"ssn":format!("ssn-{i}")}),
                 None,
@@ -273,7 +302,7 @@ fn rotation_reads_old_rows_and_reencrypt_stale_moves_them_to_the_new_key() {
 
     env.kms.rotate(2, [6u8; 32]).unwrap();
     let new_id = reg
-        .create("person", &json!({"name":"new","ssn":"fresh"}), None)
+        .create(&who(), "person", &json!({"name":"new","ssn":"fresh"}), None)
         .unwrap();
     let version_in_db =
         |id: &str| Kms::version_of(env.raw(id)["ssn"]["$enc"].as_str().unwrap()).unwrap();
@@ -282,13 +311,13 @@ fn rotation_reads_old_rows_and_reencrypt_stale_moves_them_to_the_new_key() {
     // Old rows stay readable the moment the new key exists.
     for (i, id) in old_ids.iter().enumerate() {
         assert_eq!(
-            reg.get(id).unwrap().unwrap().properties["ssn"],
+            reg.get(&who(), id).unwrap().unwrap().properties["ssn"],
             format!("ssn-{i}")
         );
     }
 
     assert_eq!(
-        reg.reencrypt_stale("person").unwrap(),
+        reg.reencrypt_stale(&who(), "person").unwrap(),
         5,
         "only the five old rows"
     );
@@ -296,12 +325,12 @@ fn rotation_reads_old_rows_and_reencrypt_stale_moves_them_to_the_new_key() {
         assert_eq!(version_in_db(id), 2);
     }
     assert_eq!(
-        reg.reencrypt_stale("person").unwrap(),
+        reg.reencrypt_stale(&who(), "person").unwrap(),
         0,
         "second run finds nothing"
     );
     for (i, id) in old_ids.iter().enumerate() {
-        let e = reg.get(id).unwrap().unwrap();
+        let e = reg.get(&who(), id).unwrap().unwrap();
         assert_eq!(e.properties["ssn"], format!("ssn-{i}"));
         assert_eq!(e.version, 2, "rewrite bumps the row version");
     }
@@ -309,7 +338,11 @@ fn rotation_reads_old_rows_and_reencrypt_stale_moves_them_to_the_new_key() {
     // With only the new key, everything still reads. Version 1 can be retired.
     let only_new = env.registry(Some(Arc::new(Kms::new(vec![(2, [6u8; 32])]).unwrap())));
     assert_eq!(
-        only_new.get(&old_ids[3]).unwrap().unwrap().properties["ssn"],
+        only_new
+            .get(&who(), &old_ids[3])
+            .unwrap()
+            .unwrap()
+            .properties["ssn"],
         "ssn-3"
     );
 }
@@ -320,6 +353,6 @@ fn reencrypt_skips_types_without_sensitive_properties() {
     let reg = env.registry(Some(env.kms.clone()));
     reg.register_type("note", &json!({"type":"object"}), &[], None)
         .unwrap();
-    reg.create("note", &json!({"t":"x"}), None).unwrap();
-    assert_eq!(reg.reencrypt_stale("note").unwrap(), 0);
+    reg.create(&who(), "note", &json!({"t":"x"}), None).unwrap();
+    assert_eq!(reg.reencrypt_stale(&who(), "note").unwrap(), 0);
 }

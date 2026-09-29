@@ -132,7 +132,7 @@ rules:
 - {hash: d3654bc07931, id: DATA-C-006, kind: checklist, status: framework, note: "melt-data::registry encrypts sensitive properties before insert; a raw table dump holds no plaintext; tested on real Postgres"}
 - {hash: e1be2f2f1847, id: DATA-C-007, kind: checklist, status: framework, note: "melt-cred::keyfile loads master keys only from a regular file with mode 0600 or 0400; env vars are not a source; tested"}
 - {hash: a49a8c360813, id: DATA-C-008, kind: checklist, status: pending, note: ""}
-- {hash: 601e0d14ee88, id: DATA-C-009, kind: checklist, status: pending, note: ""}
+- {hash: 601e0d14ee88, id: DATA-C-009, kind: checklist, status: framework, note: "Registry requires an audit log; every read, create, and update writes an entry first and is refused if it cannot; tests/audit.rs"}
 - {hash: d00c753cbcec, id: DATA-C-010, kind: checklist, status: pending, note: ""}
 - {hash: 5e9dfa261da1, id: DATA-C-011, kind: checklist, status: pending, note: ""}
 - {hash: 056d2de15d37, id: DATA-C-012, kind: checklist, status: pending, note: ""}
@@ -169,7 +169,7 @@ rules:
 - {hash: 41bebcc94544, id: DATA-D-007, kind: design_pattern, status: pending, note: ""}
 - {hash: eb6fb098108a, id: DATA-D-008, kind: design_pattern, status: pending, note: ""}
 - {hash: b6e2c422c2db, id: DATA-D-009, kind: design_pattern, status: pending, note: ""}
-- {hash: 44465342d178, id: DATA-D-010, kind: design_pattern, status: pending, note: ""}
+- {hash: 44465342d178, id: DATA-D-010, kind: design_pattern, status: framework, note: "Registry requires an audit log; every read, create, and update writes an entry first and is refused if it cannot; tests/audit.rs"}
 - {hash: 2c8d69220e89, id: DATA-D-011, kind: design_pattern, status: pending, note: ""}
 - {hash: ca5f8232e396, id: DATA-D-012, kind: design_pattern, status: pending, note: ""}
 - {hash: c5e9baf55574, id: DATA-D-013, kind: design_pattern, status: deviation, note: "layer two runs in the admin db-init job, not at app startup; see docs/decisions.md 2026-09-29"}
@@ -183,7 +183,7 @@ rules:
 - {hash: 24b0de7f78fe, id: DATA-P-005, kind: principle, status: pending, note: ""}
 - {hash: 20f68dd7d339, id: DATA-P-006, kind: principle, status: pending, note: ""}
 - {hash: ed6163ae0eaf, id: DATA-P-007, kind: principle, status: framework, note: "data keys cached in memory only, five minute cap enforced, zeroized on drop; cache expiry tested"}
-- {hash: c9d640683d0c, id: DATA-P-008, kind: principle, status: pending, note: ""}
+- {hash: c9d640683d0c, id: DATA-P-008, kind: principle, status: framework, note: "Registry requires an audit log; every read, create, and update writes an entry first and is refused if it cannot; tests/audit.rs"}
 - {hash: d4f39216240f, id: DATA-P-009, kind: principle, status: pending, note: ""}
 - {hash: f37fd58f94b8, id: DATA-P-010, kind: principle, status: pending, note: ""}
 - {hash: 266d60e3f2a6, id: DATA-P-011, kind: principle, status: pending, note: ""}
@@ -653,11 +653,11 @@ rules:
 - {hash: 4a003717d288, id: IMPL-DATA-RS-018, kind: implementation, status: pending, note: ""}
 - {hash: c2f6fc4125b5, id: IMPL-DATA-RS-019, kind: implementation, status: pending, note: ""}
 - {hash: 1f02b9c61ac1, id: IMPL-DATA-RS-020, kind: implementation, status: pending, note: ""}
-- {hash: 0ecd846fbf23, id: IMPL-DATA-RS-021, kind: implementation, status: pending, note: ""}
+- {hash: 0ecd846fbf23, id: IMPL-DATA-RS-021, kind: implementation, status: framework, note: "Registry requires an audit log; every read, create, and update writes an entry first and is refused if it cannot; tests/audit.rs"}
 - {hash: 185fbb9fec12, id: IMPL-DATA-RS-022, kind: implementation, status: framework, note: "audit_w gets INSERT only via default privileges; UPDATE, DELETE, TRUNCATE, SELECT, DDL denied in tests/init.rs"}
-- {hash: 91f4fcbd78ed, id: IMPL-DATA-RS-023, kind: implementation, status: pending, note: ""}
+- {hash: 91f4fcbd78ed, id: IMPL-DATA-RS-023, kind: implementation, status: framework, note: "audit justifications are encrypted with the separate key id melt-audit"}
 - {hash: b00f021b6811, id: IMPL-DATA-RS-024, kind: implementation, status: pending, note: ""}
-- {hash: a11a0af8e0d1, id: IMPL-DATA-RS-025, kind: implementation, status: pending, note: ""}
+- {hash: a11a0af8e0d1, id: IMPL-DATA-RS-025, kind: implementation, status: framework, note: "AuditEntry, ActorKind, AuditResult live in melt-core"}
 - {hash: 69af1334b5a6, id: IMPL-DATA-RS-026, kind: implementation, status: pending, note: ""}
 - {hash: 38b2031f52e1, id: IMPL-DATA-RS-027, kind: implementation, status: pending, note: ""}
 - {hash: 9189824d4770, id: IMPL-DATA-RS-028, kind: implementation, status: framework, note: "melt-cred::kms envelope base64url(version 4B, nonce 12B, ciphertext+tag) with AES-256-GCM; known-answer test verified against Python cryptography"}

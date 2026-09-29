@@ -8,7 +8,9 @@
 //! value is `{"$enc": "<envelope>"}`. Without a KMS, a type with sensitive properties cannot be written or
 //! read, so plaintext PII is never stored (DATA-T-002). Encrypted properties are not searchable.
 
+use crate::audit::{AuditError, AuditLog};
 use crate::jsonschema::{Schema, SchemaError, Violation};
+use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_cred::kms::{Kms, KmsError};
 use melt_pg::{PgError, Pool};
 use serde_json::{json, Value};
@@ -29,6 +31,8 @@ pub enum DataError {
     Corrupt(&'static str),
     BadInput(&'static str),
     Kms(KmsError),
+    /// The audit entry could not be written, so the access was refused. Nothing was read or changed.
+    AuditUnavailable(AuditError),
 }
 
 impl fmt::Display for DataError {
@@ -51,6 +55,9 @@ impl fmt::Display for DataError {
             DataError::Corrupt(m) => write!(f, "corrupt registry: {m}"),
             DataError::BadInput(m) => write!(f, "{m}"),
             DataError::Kms(e) => write!(f, "kms: {e}"),
+            DataError::AuditUnavailable(e) => {
+                write!(f, "access refused because it could not be audited: {e}")
+            }
         }
     }
 }
@@ -77,6 +84,40 @@ pub struct Entity {
     pub version: i64,
 }
 
+/// Who is asking, and why. Every registry call needs one, because every call is audited first.
+#[derive(Debug, Clone)]
+pub struct Accessor {
+    pub id: String,
+    pub kind: ActorKind,
+    pub justification: Option<String>,
+}
+
+impl Accessor {
+    pub fn user(id: &str, justification: Option<&str>) -> Accessor {
+        Accessor {
+            id: id.into(),
+            kind: ActorKind::User,
+            justification: justification.map(String::from),
+        }
+    }
+
+    pub fn agent(id: &str, justification: Option<&str>) -> Accessor {
+        Accessor {
+            id: id.into(),
+            kind: ActorKind::Agent,
+            justification: justification.map(String::from),
+        }
+    }
+
+    pub fn system(name: &str) -> Accessor {
+        Accessor {
+            id: name.into(),
+            kind: ActorKind::System,
+            justification: None,
+        }
+    }
+}
+
 struct TypeInfo {
     schema: Schema,
     sensitive: Vec<String>,
@@ -87,6 +128,7 @@ pub struct Registry {
     pool: Pool,
     wait: Duration,
     kms: Option<Arc<Kms>>,
+    audit: Arc<AuditLog>,
 }
 
 const ENC_KEY: &str = "$enc";
@@ -96,13 +138,36 @@ fn context(id: &str, prop: &str) -> String {
 }
 
 impl Registry {
-    /// `pool` connects as the app role to the app database.
-    pub fn new(pool: Pool) -> Registry {
+    /// `pool` connects as the app role to the app database. `audit` is required: there is no unaudited registry.
+    pub fn new(pool: Pool, audit: Arc<AuditLog>) -> Registry {
         Registry {
             pool,
             wait: Duration::from_secs(5),
             kms: None,
+            audit,
         }
+    }
+
+    /// Write the audit entry first. If it cannot be written, refuse the access.
+    fn audit_first(
+        &self,
+        who: &Accessor,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+        result: AuditResult,
+    ) -> Result<(), DataError> {
+        self.audit
+            .record(&AuditEntry {
+                action: action.into(),
+                actor_id: who.id.clone(),
+                actor_kind: who.kind,
+                resource_type: resource_type.into(),
+                resource_id: resource_id.into(),
+                result,
+                justification: who.justification.clone(),
+            })
+            .map_err(DataError::AuditUnavailable)
     }
 
     /// Enable field encryption. Without it, types with sensitive properties are refused.
@@ -231,6 +296,7 @@ impl Registry {
     /// Validate `properties` against the type's schema, encrypt sensitive properties, and insert. Returns the new id.
     pub fn create(
         &self,
+        who: &Accessor,
         entity_type: &str,
         properties: &Value,
         tenant_id: Option<&str>,
@@ -242,6 +308,7 @@ impl Registry {
             return Err(DataError::Invalid(violations));
         }
         let id = uuid::Uuid::new_v4().to_string();
+        self.audit_first(who, "create", entity_type, &id, AuditResult::Allowed)?;
         let stored = match crypto {
             Some((kms, key)) => Self::seal(kms, key, &ty, &id, properties)?,
             None => properties.clone(),
@@ -265,6 +332,7 @@ impl Registry {
     /// it returns false if the row changed since it was read.
     pub fn update(
         &self,
+        who: &Accessor,
         id: &str,
         properties: &Value,
         expected_version: i64,
@@ -276,6 +344,7 @@ impl Registry {
         if !violations.is_empty() {
             return Err(DataError::Invalid(violations));
         }
+        self.audit_first(who, "update", &entity_type, id, AuditResult::Allowed)?;
         let stored = match crypto {
             Some((kms, key)) => Self::seal(kms, key, &ty, id, properties)?,
             None => properties.clone(),
@@ -287,7 +356,19 @@ impl Registry {
         Ok(r.affected() == Some(1))
     }
 
-    pub fn get(&self, id: &str) -> Result<Option<Entity>, DataError> {
+    /// Read one entity. The read is audited first: the entry is written before any property is fetched,
+    /// and if it cannot be written the read is refused. A lookup for an id that does not exist is audited
+    /// too, as denied, so probing for ids leaves a trace.
+    pub fn get(&self, who: &Accessor, id: &str) -> Result<Option<Entity>, DataError> {
+        let entity_type = match self.entity_type_of(id) {
+            Ok(t) => t,
+            Err(DataError::UnknownType(_)) => {
+                self.audit_first(who, "read", "unknown", id, AuditResult::Denied)?;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        self.audit_first(who, "read", &entity_type, id, AuditResult::Allowed)?;
         let mut c = self.pool.get(self.wait)?;
         let r = c.query("select id::text, type, properties::text, version::text from entities where id = $1::uuid", &[Some(id)])?;
         drop(c);
@@ -295,7 +376,6 @@ impl Registry {
             return Ok(None);
         };
         let col = |i: usize| row[i].as_deref().ok_or(DataError::Corrupt("null column"));
-        let entity_type = col(1)?.to_string();
         let stored: Value = serde_json::from_str(col(2)?)
             .map_err(|_| DataError::Corrupt("properties are not JSON"))?;
         let ty = self.load_type(&entity_type)?;
@@ -317,11 +397,12 @@ impl Registry {
     /// Returns how many entities were rewritten. Old versions stay readable throughout, so this is safe
     /// to run under load (DATA-C-016, DATA-C-024). An entity that changed while it was being rewritten is
     /// skipped and picked up on the next run.
-    pub fn reencrypt_stale(&self, entity_type: &str) -> Result<usize, DataError> {
+    pub fn reencrypt_stale(&self, who: &Accessor, entity_type: &str) -> Result<usize, DataError> {
         let ty = self.load_type(entity_type)?;
         let Some((kms, key)) = self.crypto(&ty, entity_type)? else {
             return Ok(0);
         };
+        self.audit_first(who, "reencrypt", entity_type, "*", AuditResult::Allowed)?;
         let current = kms.current_version();
         let mut rewritten = 0;
         let mut after = String::from("00000000-0000-0000-0000-000000000000");

@@ -1,0 +1,107 @@
+//! The audit log: written before the access it records (DATA-P-008, DATA-D-010, IMPL-DATA-RS-021..025).
+//!
+//! Callers write the entry first and proceed only if the write succeeds. If the audit store is down,
+//! the access is denied. Entries go through the `audit_w` role, which can insert and nothing else, into
+//! a separate database. The justification is encrypted with its own key id, so a reader of the audit
+//! table learns who touched what and when, but not the free-text reason without the audit key.
+
+use melt_core::AuditEntry;
+use melt_cred::kms::{Kms, KmsError};
+use melt_pg::{PgError, Pool};
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The KMS key id for audit justifications. Separate from every entity type key (IMPL-DATA-RS-023).
+pub const AUDIT_KEY_ID: &str = "melt-audit";
+
+/// Layer two for the audit database. Run as the admin. `audit_w` gets INSERT only, by default privileges.
+pub const AUDIT_DDL: &[&str] = &["CREATE TABLE IF NOT EXISTS audit_log (
+        id             BIGSERIAL PRIMARY KEY,
+        at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+        action         TEXT NOT NULL,
+        actor_id       TEXT NOT NULL,
+        actor_kind     TEXT NOT NULL CHECK (actor_kind IN ('user', 'agent', 'system')),
+        resource_type  TEXT NOT NULL,
+        resource_id    TEXT NOT NULL,
+        result         TEXT NOT NULL CHECK (result IN ('allowed', 'denied')),
+        justification  TEXT
+    )"];
+
+pub fn apply_audit(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
+    for sql in AUDIT_DDL {
+        admin.batch_execute(sql)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum AuditError {
+    Pg(PgError),
+    Kms(KmsError),
+}
+
+impl fmt::Display for AuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AuditError::Pg(e) => write!(f, "audit store: {e}"),
+            AuditError::Kms(e) => write!(f, "audit key: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for AuditError {}
+
+impl From<PgError> for AuditError {
+    fn from(e: PgError) -> Self {
+        AuditError::Pg(e)
+    }
+}
+
+impl From<KmsError> for AuditError {
+    fn from(e: KmsError) -> Self {
+        AuditError::Kms(e)
+    }
+}
+
+pub struct AuditLog {
+    pool: Pool,
+    kms: Arc<Kms>,
+    wait: Duration,
+}
+
+impl AuditLog {
+    /// `pool` connects as `audit_w` to the audit database.
+    pub fn new(pool: Pool, kms: Arc<Kms>) -> AuditLog {
+        AuditLog {
+            pool,
+            kms,
+            wait: Duration::from_secs(5),
+        }
+    }
+
+    /// Write one entry, synchronously. No batching, so the entry exists before the caller proceeds.
+    pub fn record(&self, e: &AuditEntry) -> Result<(), AuditError> {
+        let justification = match &e.justification {
+            Some(j) => Some(
+                self.kms
+                    .encrypt(AUDIT_KEY_ID, "audit/justification", j.as_bytes())?,
+            ),
+            None => None,
+        };
+        let mut c = self.pool.get(self.wait)?;
+        c.query(
+            "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, justification) values ($1, $2, $3, $4, $5, $6, $7)",
+            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref()],
+        )?;
+        Ok(())
+    }
+
+    /// Open a stored justification. For the operators who hold the audit key.
+    pub fn open_justification(&self, envelope: &str) -> Result<String, KmsError> {
+        let plain = self
+            .kms
+            .decrypt(AUDIT_KEY_ID, "audit/justification", envelope)?;
+        String::from_utf8(plain.to_vec()).map_err(|_| KmsError::DecryptFailed)
+    }
+}

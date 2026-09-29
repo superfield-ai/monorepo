@@ -10,6 +10,10 @@ use std::fmt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// Generous, because CI hosts and shared dev hosts can be heavily loaded. Readiness normally takes seconds.
+const READY_LIMIT: Duration = Duration::from_secs(240);
+static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub const LABEL: &str = "melt-test=1";
 pub const IMAGE: &str = "postgres:16";
 pub const USER: &str = "postgres";
@@ -74,6 +78,9 @@ pub fn parse_port(output: &str) -> Option<u16> {
 
 impl TestPg {
     pub fn start() -> Result<TestPg, StartError> {
+        // One container initialises at a time per test binary. Parallel tests would otherwise start a
+        // dozen Postgres instances at once and starve each other on a busy host.
+        let _one_at_a_time = START_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let password = random_password().map_err(|e| StartError::Unavailable(e.to_string()))?;
         let env = format!("POSTGRES_PASSWORD={password}");
         let id = docker(&[
@@ -99,7 +106,7 @@ impl TestPg {
         let mapped = docker(&["port", &pg.id, "5432/tcp"]).map_err(StartError::NotReady)?;
         pg.port = parse_port(&mapped)
             .ok_or_else(|| StartError::NotReady(format!("bad port output {mapped:?}")))?;
-        pg.wait_ready(Duration::from_secs(60))?;
+        pg.wait_ready(READY_LIMIT)?;
         Ok(pg)
     }
 

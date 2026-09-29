@@ -8,7 +8,7 @@ pub mod error;
 pub mod redact;
 pub mod service;
 
-pub use actor::{ActorType, Capability};
+pub use actor::{ActorKind, ActorType, AuditEntry, AuditResult, Capability};
 pub use config::{Config, ConfigError};
 pub use error::{Error, Result};
 pub use redact::Redacted;
