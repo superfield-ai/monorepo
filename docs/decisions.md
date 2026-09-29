@@ -192,3 +192,9 @@ Mutation testing: 9 of 10 died first. The survivor was the `GRANT`, because defa
 The blueprint asks for a scheduled disable date as a database field. Times are stored as unix seconds, so tests inject a clock and hit the exact boundary second. Both 30 day rules are checked in the code, for a useful message, and by table constraints, so a direct insert cannot break them.
 Archiving, re-enabling, and the scheduler flip each run as one update whose WHERE clause names the state it expects, inside a transaction with its event. Two schedulers or two archivers cannot both win.
 Mutation testing: 4 of 23 mutants survived first. Two were hidden by the table constraint returning the same error class, so tests now assert the message from the code check. One was the boundary second of a complaint. One was a race that needed a slow update trigger to open the window.
+
+## 2026-09-29: "untracked" is never "unused" in the prune report
+A surface that has never emitted an event blocks its feature. A feature seen on only one kind of surface blocks too, and so does one with a surface declared inside the lookback window. Each gives a reason in the report. This turns the blueprint's analytics blind spot (PRUNE-T-004) into a stop rather than a guess.
+Events carry only feature, surface, time, and a synthetic flag. There is no user column, so usage data cannot become personal data. A test pins the column list.
+The recorder role is insert-only from `init`, but default privileges let it insert into every table. A trigger on `usage_surfaces` refuses it there, since a re-run of `init` would undo a REVOKE and a trigger survives.
+Mutation testing killed all 25 mutants on the first pass. The tests were written with the mutation targets in mind: each window edge, each annotation age, and each block reason has its own case.

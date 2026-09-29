@@ -1074,20 +1074,20 @@ rules:
 - {hash: fdf787257fb4, id: PRUNE-AR-001, kind: architecture, status: pending, note: ""}
 - {hash: 4d57f8e54c9f, id: PRUNE-C-001, kind: checklist, status: pending, note: ""}
 - {hash: 01398d6cad24, id: PRUNE-C-002, kind: checklist, status: framework, note: "melt-data::flags creates the feature_flags table with every PRUNE-D-003 column plus an append-only history; disabling is a scheduled job that flips and records once"}
-- {hash: 57e7cbd5c6f6, id: PRUNE-C-003, kind: checklist, status: pending, note: ""}
+- {hash: 57e7cbd5c6f6, id: PRUNE-C-003, kind: checklist, status: framework, note: "annotations need depends_on and a real reviewed_at; one older than 180 days blocks pruning and protection until reviewed"}
 - {hash: da1407058697, id: PRUNE-C-004, kind: checklist, status: framework, note: "the disable date must be at least 30 days after the notice, checked in code and by a table constraint"}
 - {hash: 2c18d779967e, id: PRUNE-C-005, kind: checklist, status: framework, note: "removal_check refuses until removal_eligible_at has passed and while any escalation since the disable stands; tested at the boundary second"}
 - {hash: 8aae5f3fea65, id: PRUNE-C-006, kind: checklist, status: framework, note: "the pipeline runs in four ordered stages with a person approving each move; flags are archived, never deleted (a trigger forbids it)"}
-- {hash: 4dccbb1f2ad0, id: PRUNE-D-001, kind: design_pattern, status: pending, note: ""}
+- {hash: 4dccbb1f2ad0, id: PRUNE-D-001, kind: design_pattern, status: framework, note: "melt-data::prune::report lists feature, surface kind, count, last seen, and dormant state over a lookback window; only unused-everywhere features become candidates; tested on real Postgres"}
 - {hash: 944704e35afa, id: PRUNE-D-002, kind: design_pattern, status: pending, note: ""}
 - {hash: c16a927bb6e2, id: PRUNE-D-003, kind: design_pattern, status: framework, note: "melt-data::flags creates the feature_flags table with every PRUNE-D-003 column plus an append-only history; disabling is a scheduled job that flips and records once"}
-- {hash: b63537e4c2fe, id: PRUNE-D-004, kind: design_pattern, status: pending, note: ""}
-- {hash: 1438ada3a835, id: PRUNE-P-001, kind: principle, status: pending, note: ""}
-- {hash: c2a7486d692b, id: PRUNE-P-002, kind: principle, status: pending, note: ""}
+- {hash: b63537e4c2fe, id: PRUNE-D-004, kind: design_pattern, status: framework, note: "parse_annotations reads DORMANT_BY_DESIGN comments, refuses malformed ones, and a current annotation excludes the feature until its dependency ships"}
+- {hash: 1438ada3a835, id: PRUNE-P-001, kind: principle, status: framework, note: "a candidate needs every surface observed and at least two kinds of surface with zero use for the full window; anything less is blocked with a reason"}
+- {hash: c2a7486d692b, id: PRUNE-P-002, kind: principle, status: framework, note: "parse_annotations reads DORMANT_BY_DESIGN comments, refuses malformed ones, and a current annotation excludes the feature until its dependency ships"}
 - {hash: 7318713d7b43, id: PRUNE-P-003, kind: principle, status: framework, note: "the pipeline runs in four ordered stages with a person approving each move; flags are archived, never deleted (a trigger forbids it)"}
 - {hash: 07ee97f9b031, id: PRUNE-P-004, kind: principle, status: pending, note: ""}
 - {hash: 0f951a811306, id: PRUNE-P-005, kind: principle, status: framework, note: "melt-data::flags: flag state is a database row with scheduled_disable_at, disabled_at, removal_eligible_at, an append-only event per change in the same transaction; a person with flags:write is the only actor; tested on real Postgres"}
-- {hash: 9d2eb17aef39, id: PRUNE-P-006, kind: principle, status: pending, note: ""}
+- {hash: 9d2eb17aef39, id: PRUNE-P-006, kind: principle, status: framework, note: "a surface that never emitted an event blocks the verdict as not instrumented, never as zero use; surfaces are declared by the deploy and the recorder is insert-only"}
 - {hash: 4d3b72367590, id: PRUNE-P-007, kind: principle, status: framework, note: "removal_check refuses until removal_eligible_at has passed and while any escalation since the disable stands; tested at the boundary second"}
 - {hash: 96efe7bb1102, id: PRUNE-T-001, kind: threat, status: pending, note: ""}
 - {hash: ebaa368d90a0, id: PRUNE-T-002, kind: threat, status: pending, note: ""}
