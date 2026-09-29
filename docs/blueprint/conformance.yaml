@@ -24,7 +24,7 @@ rules:
 - {hash: 67d85f32d0db, id: ARCH-C-015, kind: checklist, status: pending, note: ""}
 - {hash: 63daab32362c, id: ARCH-C-016, kind: checklist, status: pending, note: ""}
 - {hash: 81c88052bc06, id: ARCH-C-017, kind: checklist, status: lint, note: "melt check requires every crate directory to be named in docs/architecture.md and the crate list there to name only crates that exist"}
-- {hash: 4938d7d9ae1a, id: ARCH-C-018, kind: checklist, status: pending, note: ""}
+- {hash: 4938d7d9ae1a, id: ARCH-C-018, kind: checklist, status: lint, note: "melt check fails when a crate declares a dependency its own source never names, unless the manifest lists it under [package.metadata.melt] unused-ok with a reason; melt itself passes"}
 - {hash: d0faeb455f4e, id: ARCH-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 606403ab9c33, id: ARCH-C-020, kind: checklist, status: lint, note: "melt check requires every crate directory to be named in docs/architecture.md and the crate list there to name only crates that exist"}
 - {hash: 39e42948f441, id: ARCH-D-001, kind: design_pattern, status: pending, note: ""}

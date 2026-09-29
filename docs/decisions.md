@@ -246,3 +246,8 @@ Mutation testing: 9 of 42 mutants survived or did not match first. Tests were ad
 The scheduler and the queue sweep need the database, and the worker may not have it. Labelling job pods as the frontend would have given them database access, but it would also have put them behind the frontend Service, so a request could land on a job. Jobs are a third component with their own label. The database policy admits the frontend and jobs by name, and the checker accepts exactly those two selectors, so a worker added later is still refused.
 Each job has its own service account and Secret, like every other workload, and the checker holds it to the same rules. Probes do not apply to a run-to-completion pod, and `concurrencyPolicy: Forbid` stops a slow sweep from overlapping the next one.
 Mutation testing: 16 of 18 job mutants died at once, and the two that the formatter hid were run again and died.
+
+## 2026-09-29: unused dependencies are found by name in the crate's own source, with a written exemption
+A real unused-dependency tool needs a compiler pass. The lint asks a simpler question: does the crate's own source ever name the dependency? Run on melt, it found only the wham demo shell, which is wired for its future adapter. That low noise is why a text search is enough for now. The cost is a false negative when a dependency is named only in a comment, and a false positive when a dependency is used only through a macro that hides its name. Both are rare, and an exemption with a reason handles the second.
+The exemption lives in the manifest, next to the dependency, so a reader sees why it stays.
+Mutation testing: 2 of 10 mutants survived first: an empty exemption list and the lint being left out of `check_all`. Tests were added for both.

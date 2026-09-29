@@ -3,6 +3,8 @@
 //! - Every direct dependency of every workspace crate has a line in the dependency document (Buy or DIY, and why).
 //! - Every crate directory is named in `docs/architecture.md`, and the crate list there names only crates that exist.
 //! - The browser crate depends on no server-side crate, and the server crate on no browser crate.
+//! - No crate declares a dependency its own source never names (ARCH-C-018). A crate that must keep one, such as a shell
+//!   waiting for its first code, lists it under `[package.metadata.melt] unused-ok = ["name"]` with the reason beside it.
 //!
 //! Manifests are read line by line, which is enough for the shapes cargo accepts in this workspace. The lint does not
 //! resolve `workspace = true` inheritance, so a workspace-inherited dependency counts as a named dependency.
@@ -232,11 +234,87 @@ pub fn check_isolation(root: &Path) -> Vec<String> {
     out
 }
 
+/// Names listed in `[package.metadata.melt] unused-ok = ["a", "b"]`.
+fn unused_ok(manifest: &str) -> Vec<String> {
+    let mut in_table = false;
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_table = line == "[package.metadata.melt]";
+            continue;
+        }
+        if in_table {
+            if let Some(rest) = line.strip_prefix("unused-ok") {
+                let list = rest
+                    .trim_start()
+                    .strip_prefix('=')
+                    .unwrap_or("")
+                    .split('#')
+                    .next()
+                    .unwrap_or("");
+                return list
+                    .trim()
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .split(',')
+                    .map(|n| n.trim().trim_matches('"').to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// All Rust source text under a crate directory, skipping build output.
+fn crate_source(dir: &Path) -> String {
+    let mut text = String::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if e.file_name() != "target" && !e.file_name().to_string_lossy().starts_with('.') {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                text.push_str(&fs::read_to_string(&path).unwrap_or_default());
+                text.push('\n');
+            }
+        }
+    }
+    text
+}
+
+/// A dependency whose name, as a Rust identifier, appears in no source file of the crate that declares it.
+pub fn check_unused(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in members(root) {
+        let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue;
+        };
+        let allowed = unused_ok(&manifest);
+        let source = crate_source(&dir);
+        let rel = dir.strip_prefix(root).unwrap_or(&dir).display().to_string();
+        for d in deps_of(&manifest) {
+            if allowed.contains(&d.name) {
+                continue;
+            }
+            if !word_in(&source, &d.name.replace('-', "_")) {
+                out.push(format!("{rel} declares {:?} and its source never names it. Remove it, or list it under [package.metadata.melt] unused-ok with a reason", d.name));
+            }
+        }
+    }
+    out
+}
+
 /// Every architecture lint, in order.
 pub fn check_all(root: &Path) -> Vec<String> {
     let mut out = check_dependencies(root);
     out.extend(check_architecture(root));
     out.extend(check_isolation(root));
+    out.extend(check_unused(root));
     out
 }
 
@@ -276,6 +354,10 @@ mod tests {
             "ok",
             &[
                 ("crates/core/Cargo.toml", CORE),
+                (
+                    "crates/core/src/lib.rs",
+                    "use serde as _; use local as _; use tempfile as _;",
+                ),
                 (
                     "docs/dependencies.md",
                     "| serde | app-core | Buy: ubiquitous |\n| tempfile | tests | Buy |\n",
@@ -487,11 +569,121 @@ mod tests {
     {
         let root = tree("paths", &[
             ("crates/core/Cargo.toml", "[package]\nname = \"c\"\n[dependencies]\na = { path=\"../a\" }\nb = { path = \"../b\" }\n"),
+            ("crates/core/src/lib.rs", "use a as _; use b as _;"),
             ("examples/demo/Cargo.toml", "[package]\nname = \"demo\"\n"),
             ("docs/dependencies.md", ""),
             ("docs/architecture.md", "## Crates\n- `crates/core`\n"),
         ]);
         assert_eq!(check_all(&root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dependency_the_source_never_names_is_found_and_hyphens_become_underscores() {
+        let root = tree("unused", &[
+            ("crates/core/Cargo.toml", "[package]\nname = \"c\"\n[dependencies]\nserde-json = \"1\"\nunused-one = \"1\"\n[dev-dependencies]\nonly-in-tests = \"1\"\nghost = \"1\"\n"),
+            ("crates/core/src/lib.rs", "use serde_json::Value;\n"),
+            ("crates/core/tests/t.rs", "use only_in_tests::x;\n"),
+            ("docs/dependencies.md", "serde-json unused-one only-in-tests ghost\n"),
+            ("docs/architecture.md", "## Crates\n- `crates/core`\n"),
+        ]);
+        let f = check_unused(&root);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(
+            f.iter().any(|m| m.contains("unused-one")) && f.iter().any(|m| m.contains("ghost")),
+            "{f:?}"
+        );
+        assert!(
+            f.iter()
+                .all(|m| m.contains("crates/core") && m.contains("unused-ok")),
+            "{f:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_name_inside_a_longer_word_does_not_count_as_use() {
+        let root = tree(
+            "longer",
+            &[
+                (
+                    "crates/core/Cargo.toml",
+                    "[package]\nname = \"c\"\n[dependencies]\nserde = \"1\"\n",
+                ),
+                (
+                    "crates/core/src/lib.rs",
+                    "use serde_json::Value; fn my_serde_thing() {}\n",
+                ),
+            ],
+        );
+        assert_eq!(check_unused(&root).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_opt_out_names_exactly_the_listed_dependencies() {
+        let manifest = "[package]\nname = \"c\"\n[package.metadata.melt]\nunused-ok = [\"a-b\", \"c\"] # a shell for now\n[dependencies]\na-b = \"1\"\nc = \"1\"\nd = \"1\"\n";
+        assert_eq!(unused_ok(manifest), ["a-b", "c"]);
+        assert_eq!(unused_ok("[package]\nname = \"x\"\n"), Vec::<String>::new());
+        assert_eq!(
+            unused_ok("[package.metadata.other]\nunused-ok = [\"a\"]\n"),
+            Vec::<String>::new()
+        );
+        let root = tree(
+            "optout",
+            &[
+                ("crates/core/Cargo.toml", manifest),
+                ("crates/core/src/lib.rs", ""),
+            ],
+        );
+        let f = check_unused(&root);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("\"d\""), "{f:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_output_and_hidden_directories_are_not_source() {
+        let root = tree(
+            "skipdirs",
+            &[
+                (
+                    "crates/core/Cargo.toml",
+                    "[package]\nname = \"c\"\n[dependencies]\nhidden-use = \"1\"\n",
+                ),
+                ("crates/core/target/debug/x.rs", "use hidden_use::x;\n"),
+                ("crates/core/.cache/y.rs", "use hidden_use::y;\n"),
+            ],
+        );
+        assert_eq!(check_unused(&root).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_opt_out_list_lists_nothing_and_check_all_includes_the_unused_lint() {
+        assert_eq!(
+            unused_ok("[package.metadata.melt]\nunused-ok = []\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            unused_ok("[package.metadata.melt]\nunused-ok = [ ]\n"),
+            Vec::<String>::new()
+        );
+        let root = tree(
+            "all-unused",
+            &[
+                (
+                    "crates/core/Cargo.toml",
+                    "[package]\nname = \"c\"\n[dependencies]\nghost = \"1\"\n",
+                ),
+                ("crates/core/src/lib.rs", ""),
+                ("docs/dependencies.md", "ghost\n"),
+                ("docs/architecture.md", "## Crates\n- `crates/core`\n"),
+            ],
+        );
+        let f = check_all(&root);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(f[0].contains("never names it"));
         let _ = fs::remove_dir_all(&root);
     }
 
