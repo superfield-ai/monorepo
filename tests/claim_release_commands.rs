@@ -45,6 +45,7 @@ fn scratch(name: &str) -> PathBuf {
 fn forgectl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(cwd)
+        .env("HOME", cwd.parent().unwrap())
         .arg("--db")
         .arg(store)
         .args(args)

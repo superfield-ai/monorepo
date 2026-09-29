@@ -889,6 +889,7 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
         .args(["ensure-worktree", "dropped"])
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
+        .env("HOME", &root)
         .env("FORGECTL_NODE_KEY_PATH", support::absent_node_key())
         .output()
         .expect("the forgectl binary must be runnable");

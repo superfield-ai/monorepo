@@ -93,6 +93,7 @@ fn forgectl(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Out
 fn forgectl_raw(dir: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(dir)
+        .env("HOME", dir.parent().unwrap())
         .arg("--db")
         .arg(store)
         .args(args)
