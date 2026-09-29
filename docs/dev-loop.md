@@ -52,3 +52,6 @@ Follows section 5 of the plan. Current queue, in order:
 4. M5, M6, M8 in any order.
 5. M7, then M9, then M10, then M12 (runbooks, `docs/design/runbooks.md`).
 6. M11: close the ledger.
+
+## Commit only on a passing gate, in the same command
+Run `./scripts/verify.sh > log; rc=$?` and commit only `if [ $rc -eq 0 ]`. Never chain the commit after a pipe to `tail`, `grep`, or `head`, because the pipe hides the failure. Iteration 25 committed a red gate this way, and a flaky test (random ciphertext containing the digits 36) was the cause.
