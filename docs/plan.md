@@ -1,0 +1,125 @@
+# melt plan
+
+## Premise
+
+Agents make software cheap to write. That changes what a dependency costs. A vendor library used to save months. Now it costs more than it saves: a large manifest, someone else's release schedule, someone else's security surface, someone else's opinions.
+
+melt is a reference implementation, not a framework. A melt app owns its whole stack. It keeps protocols and drops vendors.
+
+## Rules
+
+1. Do not send pull requests to ccsd, anomaly, fastenv, or ctl. Read them as patterns. Rewrite what melt needs inside melt.
+2. Keep protocols, drop vendors. A protocol is small, stable, and written down. A vendor is a moving product. OTLP stays. Datadog goes. The OCI image format stays. The Docker daemon goes.
+3. Every dependency in `Cargo.lock` has a one-line reason in `docs/deps.md`. No reason means it gets rewritten or removed.
+4. Compatibility means speaking the protocol, not linking the product. `melt-runtime` runs OCI images. `melt-cred` imports Vault and Bitwarden export formats. Neither links the vendor.
+5. Each subsystem must be small enough for one agent to rewrite from its design doc in one day. A subsystem that fails this test gets split.
+6. Named exceptions only. melt never rewrites the Linux kernel, Chromium, TLS, or cryptographic primitives. Each exception is listed in `docs/deps.md` with its reason.
+
+## What melt replaces
+
+| Concern | Vendor dropped | Protocol kept | Pattern source | melt crate |
+|---|---|---|---|---|
+| Container runtime | Docker, Kubernetes | OCI image spec, OCI runtime spec | fastenv | `melt-runtime` |
+| Secrets | HashiCorp Vault, Bitwarden | export formats for import only | ccsd design docs | `melt-cred` |
+| Telemetry | Datadog, Grafana, OTel Collector | OTLP, W3C Trace Context, semantic conventions | anomaly (designed here first) | `melt-telemetry` |
+| Synthetic monitoring | Checkly, Pingdom | HTTP, Chrome DevTools Protocol | anomaly probes, wham `cdp-runner` | `melt-probe` |
+| Task queue | Redis, RabbitMQ, SQS | none | blueprint task-queue and worker rules | `melt-queue`, `melt-worker` |
+| Agent graphs | LangGraph, Temporal | flowd wire protocol | ctl flowd and workctl | `melt-flow` |
+| HTTP server and client | axum, actix, reqwest | HTTP/1.1 | none | `melt-http` |
+| Web pages and server-driven UI | none, wham is the starting point | HTTP, HTML, WebAssembly, a melt UI wire format | wham as the exemplar wasm renderer | `melt-ui`, `examples/wham-demo` |
+
+The table grows. Any vendor a melt app would reach for gets a row and a rewrite.
+
+## Milestones
+
+Each milestone ends with a design doc that one agent can rewrite the crate from. The design doc is the product. The code proves the doc is enough.
+
+### M0: core and dependency budget
+
+- `melt-core`: service trait, config, lifecycle, errors. Standard library only.
+- `docs/deps.md`: the budget, the exception list, and the reason for each crate present.
+- Exit: `cargo tree` fits on one screen.
+
+### M1: runtime
+
+- Read fastenv's architecture and OCI design. Write `docs/design/runtime.md`.
+- `melt-runtime` launches an OCI image with namespaces, cgroups, and an overlay filesystem. No Docker daemon. No crun.
+- Exit: a hello-service runs from an image built by any OCI tool.
+
+### M2: credentials
+
+- Read ccsd's PRD, architecture, and ADRs. Write `docs/design/cred.md`. Keep leases, revocation, audit, and approval. Drop everything a first app does not need.
+- `melt-cred`: encrypted store on disk, expiring leases, a local socket, an audit log.
+- Import from Vault KV export and Bitwarden JSON export.
+- Exit: a service fetches a secret with a lease. The secret never appears in argv or environment.
+
+### M3: telemetry and probes
+
+anomaly has no repo. melt writes the first design and the first implementation. If anomaly is later extracted, it is extracted from melt.
+
+- Write `docs/design/telemetry.md` on the OpenTelemetry data model.
+- `melt-telemetry`: an OTLP receiver over HTTP, an on-disk trace and metric store, a query for one trace across infra, app, and client tiers. Also the thin client layer every melt crate uses to emit.
+- `melt-probe`: separate executables that run outside the app in their own container. Kinds: API call, HTTP check, Chromium journey over the DevTools Protocol. Each probe starts a W3C trace and links to the app's spans. Each gets credentials from `melt-cred`.
+- Exit: a probe run is the root of a trace that also contains service and worker spans.
+
+### M4: queue and workers
+
+- Read blueprint's task-queue and worker rules. Write `docs/design/queue.md`.
+- `melt-queue`: durable append-only log on disk, visibility timeouts, idempotency keys.
+- `melt-worker`: pull loop, retries with backoff, graceful shutdown, one span per task.
+- Exit: every blueprint rule is either a test or a listed deviation with a reason.
+
+### M5: HTTP
+
+- `melt-http`: HTTP/1.1 server and client. Enough for JSON APIs and probes.
+- Exit: `melt-telemetry` ingest and `melt-probe` HTTP checks run on it. axum and reqwest are gone from the lockfile.
+
+### M6: agent graphs
+
+- Read ctl's flowd protocol and workctl. Write `docs/design/flow.md`.
+- `melt-flow`: a small graph runner that speaks the flowd wire protocol, so workctl can drive it. Steps run through `melt-runtime`, get secrets from `melt-cred`, and emit spans to `melt-telemetry`.
+- Examples: a linear graph (fetch, summarize, store), a fan-out graph with a join, a human-approval graph.
+- Exit: each example runs end to end with no crate outside this workspace except the named exceptions.
+
+### M7: web pages and server-driven UI
+
+melt owns the server side of the UI. `melt-ui` serves web pages and server-driven UI. wham is the exemplar wasm renderer of what `melt-ui` sends.
+
+`melt-ui`:
+
+- A UI model in Rust: page, form, field, table, action. Built on the server per request.
+- A wire format for that model. Small, versioned, written down in `docs/design/ui.md`. Renderer-neutral.
+- Two renderers of the same model. The first is server-side HTML, so a page works with no wasm at all. The second is wham, which draws the same model on a canvas in the browser.
+- Page serving on `melt-http`: routes, static assets, the wham host page and wasm file.
+- Client spans from both renderers to `melt-telemetry`, so the client tier is real.
+
+wham ([superfield-ai/wham](https://github.com/superfield-ai/wham), cloned at `../wham`) is a GPU-rendered forms library: Rust plus wasm, everything drawn on a `<canvas>` through WebGL2, no DOM form elements, immediate mode, with a hidden DOM mirror for accessibility. It is imported, not rewritten, because the demo exists to show wham as the exemplar renderer. The demo depends on `ui-core` (host side) and, for the `wasm32` build only, `ui-wasm` (WebGL2 renderer, wasm-bindgen glue).
+
+Work:
+
+- Write `docs/design/ui.md`: the UI model, the wire format, and the renderer contract.
+- `melt-ui`: model, wire format, HTML renderer, page serving.
+- `examples/wham-demo`: an adapter from the melt UI model to wham's form model, so wham renders what the server sends. A toggle between the HTML renderer and the wham renderer for the same page. A `melt-probe` Chromium journey drives both.
+- Exit: one server-built page renders in HTML and in wham from the same wire message. The probe trace reaches from browser to worker.
+
+## Order
+
+```text
+M0 -> M1 -> M3 (probes need a container)
+M0 -> M2 -> M3 (probes need credentials)
+M0 -> M4
+M3, M4 -> M5
+M1, M2, M3, M4 -> M6
+M3, M5 -> M7
+```
+
+M1, M2, and M4 can run in parallel after M0. M6 and M7 can run in parallel after M5.
+
+## Risks
+
+- Cryptography and TLS are never rewritten. This is not a judgment call. melt uses reviewed crates and names them in `docs/deps.md`.
+- A rewrite can silently drop a guarantee the pattern source had. Each design doc lists what it dropped and why.
+- `melt-http` is the largest rewrite. It comes late so nothing else waits on it.
+- wham has no server-driven mode. The adapter from the melt UI model to wham's form model may hit shapes wham cannot express. The HTML renderer keeps M7 useful if that happens.
+- wham brings serde, serde_json, regex, unicode-segmentation, thiserror, and once_cell into the lockfile. Those are wham's decisions, listed in `docs/deps.md` as coming through wham.
+- Chromium is a hard dependency for browser probes. It is the biggest single binary in the system and stays a named exception.

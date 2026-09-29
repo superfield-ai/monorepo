@@ -1,0 +1,28 @@
+# melt
+
+A reference implementation of a business application that owns its whole stack, in Rust.
+
+**Status, 29 September 2026:** scaffold only. Every crate is an empty shell with a module comment. The design docs describe intent, not behavior.
+
+## Why
+
+Agents make software cheap to write. A vendor dependency now costs more than it saves. melt keeps protocols (OCI, OTLP, W3C Trace Context, HTTP/1.1) and drops vendors (Docker, Vault, Datadog, Redis, axum). Sibling superfield repos such as [fastenv](../fastenv), [ccsd](../ccsd), and [ctl](../ctl) are read as patterns and rewritten here, never linked and never sent pull requests.
+
+## Crates
+
+| Concern | Vendor dropped | melt crate |
+|---|---|---|
+| Container runtime | Docker, Kubernetes | `melt-runtime` |
+| Secrets | HashiCorp Vault, Bitwarden | `melt-cred` |
+| Telemetry | Datadog, Grafana, OTel Collector | `melt-telemetry` |
+| External probes | Checkly, Pingdom | `melt-probe` |
+| Task queue and workers | Redis, RabbitMQ, SQS | `melt-queue`, `melt-worker` |
+| HTTP | axum, reqwest | `melt-http` |
+| Agent graphs | LangGraph, Temporal | `melt-flow` |
+| Web pages and server-driven UI | none, wham is the starting point | `melt-ui`, with [wham](../wham) as the exemplar wasm renderer in `examples/wham-demo` |
+
+## Docs
+
+- [Architecture](docs/architecture.md): principles, pattern sources, crates.
+- [Plan](docs/plan.md): rules, the vendor replacement table, milestones.
+- [Dependencies](docs/deps.md): the budget and the named exceptions.
