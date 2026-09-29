@@ -4,6 +4,7 @@ mod arch;
 mod doctor;
 mod init_host;
 mod ledger;
+mod manifests;
 mod new;
 mod runbook;
 mod runbook_run;
@@ -115,6 +116,20 @@ fn main() -> ExitCode {
             }
             done(init_host::cli(&args[1..], &input), |text| print!("{text}"))
         }
+        Some("manifests") => {
+            let read =
+                |p: &str| std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"));
+            match manifests::cli(&args[1..], &read) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err((code, msg)) => {
+                    eprintln!("{msg}");
+                    ExitCode::from(code as u8)
+                }
+            }
+        }
         Some("doctor") => {
             let root = args.get(1).map(String::as_str).unwrap_or(".");
             let found = doctor::check(Path::new(root), &doctor::path_dirs());
@@ -166,7 +181,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
     );
     ExitCode::from(2)
 }

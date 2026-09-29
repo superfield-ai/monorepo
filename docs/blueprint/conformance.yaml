@@ -213,7 +213,7 @@ rules:
 - {hash: 765231ae4d6c, id: DEPLOY-A-003, kind: architecture, status: pending, note: ""}
 - {hash: 3a7b8dab73da, id: DEPLOY-C-001, kind: checklist, status: pending, note: ""}
 - {hash: b9d1a6dddde4, id: DEPLOY-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: pending, note: ""}
+- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: framework, note: "melt manifests emit/check: each workload mounts only its own Secret, no Secret is shared, no secret value sits in a plain env entry; manifest level, and the live cluster is checked again by deploy"}
 - {hash: 5286b4639f51, id: DEPLOY-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 681125756d40, id: DEPLOY-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 969f83c41da9, id: DEPLOY-C-006, kind: checklist, status: pending, note: ""}
@@ -226,7 +226,7 @@ rules:
 - {hash: cb07dc6a3f20, id: DEPLOY-C-013, kind: checklist, status: pending, note: ""}
 - {hash: 30358b6f4470, id: DEPLOY-C-014, kind: checklist, status: pending, note: ""}
 - {hash: e65b8926fb2d, id: DEPLOY-C-015, kind: checklist, status: pending, note: ""}
-- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: pending, note: ""}
+- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: framework, note: "melt manifests check refuses any image not named name@sha256:<64 hex>; manifest level"}
 - {hash: a4907601abd3, id: DEPLOY-C-017, kind: checklist, status: pending, note: ""}
 - {hash: ab5db7cd8374, id: DEPLOY-C-018, kind: checklist, status: pending, note: ""}
 - {hash: bd28ad6f0308, id: DEPLOY-C-019, kind: checklist, status: pending, note: ""}
@@ -240,7 +240,7 @@ rules:
 - {hash: d5e6f7a2b3c4, id: DEPLOY-C-027, kind: checklist, status: pending, note: ""}
 - {hash: e6f7a2b3c4d5, id: DEPLOY-C-028, kind: checklist, status: pending, note: ""}
 - {hash: b1d2e3f4a5c6, id: DEPLOY-C-029, kind: checklist, status: pending, note: ""}
-- {hash: f1a2b3c4d5e6, id: DEPLOY-C-030, kind: checklist, status: pending, note: ""}
+- {hash: f1a2b3c4d5e6, id: DEPLOY-C-030, kind: checklist, status: framework, note: "every container needs a liveness probe that does not ask about readiness or dependencies, and a readiness probe; manifest level"}
 - {hash: a3b4c5d6e7f8, id: DEPLOY-C-031, kind: checklist, status: pending, note: ""}
 - {hash: b4c5d6e7f8a9, id: DEPLOY-C-032, kind: checklist, status: pending, note: ""}
 - {hash: c5d6e7f8a9b0, id: DEPLOY-C-033, kind: checklist, status: pending, note: ""}
@@ -317,7 +317,7 @@ rules:
 - {hash: 54bdaf625e7e, id: ENV-C-004, kind: checklist, status: pending, note: ""}
 - {hash: edd5ed9ab836, id: ENV-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 6e3989b7d23e, id: ENV-C-006, kind: checklist, status: pending, note: ""}
-- {hash: 453adad8b9a9, id: ENV-C-007, kind: checklist, status: pending, note: ""}
+- {hash: 453adad8b9a9, id: ENV-C-007, kind: checklist, status: framework, note: "the database Service must be ClusterIP, no Ingress may point at it, and only frontend pods may reach it by policy; manifest level"}
 - {hash: 1d0d5a6c0fde, id: ENV-C-008, kind: checklist, status: pending, note: ""}
 - {hash: 223b1f507440, id: ENV-C-009, kind: checklist, status: pending, note: ""}
 - {hash: 1dd18f5de28f, id: ENV-C-010, kind: checklist, status: pending, note: ""}
@@ -331,7 +331,7 @@ rules:
 - {hash: 8e744e7eed06, id: ENV-C-018, kind: checklist, status: framework, note: "melt-runtime testpg: fresh container per test, removed on drop"}
 - {hash: 88c582ac51cc, id: ENV-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 6019254f0685, id: ENV-C-020, kind: checklist, status: pending, note: ""}
-- {hash: 1b688f4c648d, id: ENV-C-021, kind: checklist, status: pending, note: ""}
+- {hash: 1b688f4c648d, id: ENV-C-021, kind: checklist, status: framework, note: "the frontend needs two replicas or more and a hostname spread or anti-affinity so they cannot share a node; manifest level"}
 - {hash: 1666c944cbe0, id: ENV-C-022, kind: checklist, status: pending, note: ""}
 - {hash: 536e54c43e5c, id: ENV-C-023, kind: checklist, status: pending, note: ""}
 - {hash: 23ca21b165ab, id: ENV-C-024, kind: checklist, status: pending, note: ""}
@@ -1321,7 +1321,7 @@ rules:
 - {hash: ab32dbdcf326, id: WORKER-C-003, kind: checklist, status: pending, note: ""}
 - {hash: f594ba0a6011, id: WORKER-C-004, kind: checklist, status: framework, note: "a delegated token presented for the wrong task is Forbidden and not consumed; tested"}
 - {hash: 52b3c6dd312d, id: WORKER-C-005, kind: checklist, status: framework, note: "delegated tokens are single use through an atomic insert; a replay or race has one winner; tested with 16 racing threads"}
-- {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: pending, note: ""}
+- {hash: bf7fc36b1d50, id: WORKER-C-006, kind: checklist, status: framework, note: "the worker sees no database setting, a default-deny policy exists, and no worker egress rule allows port 5432; manifest level, live probing comes with deploy"}
 - {hash: fb9c8615723a, id: WORKER-C-007, kind: checklist, status: framework, note: "melt-worker::spawn runs programs with separate arguments, refuses shells however spelled, clears the environment, caps output, and kills on timeout; mutation-tested"}
 - {hash: 69e1235be7de, id: WORKER-C-008, kind: checklist, status: framework, note: "worker audit records hold SHA-256 hashes of input and output, never the data; tested by decrypting the stored record"}
 - {hash: 24b901f01525, id: WORKER-C-009, kind: checklist, status: pending, note: ""}
