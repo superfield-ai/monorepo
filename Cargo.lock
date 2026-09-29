@@ -208,6 +208,7 @@ dependencies = [
  "melt-core",
  "melt-pg",
  "melt-runtime",
+ "serde_json",
 ]
 
 [[package]]
@@ -228,10 +229,6 @@ version = "0.1.0"
 
 [[package]]
 name = "melt-http"
-version = "0.1.0"
-
-[[package]]
-name = "melt-json"
 version = "0.1.0"
 
 [[package]]

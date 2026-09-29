@@ -162,7 +162,7 @@ rules:
 - {hash: 0c5daf43769f, id: DATA-C-036, kind: checklist, status: pending, note: ""}
 - {hash: 8b531a730c7d, id: DATA-D-001, kind: design_pattern, status: pending, note: ""}
 - {hash: ad20dbdec789, id: DATA-D-002, kind: design_pattern, status: pending, note: ""}
-- {hash: 522c78fa3ceb, id: DATA-D-003, kind: design_pattern, status: pending, note: ""}
+- {hash: 522c78fa3ceb, id: DATA-D-003, kind: design_pattern, status: framework, note: "melt-data::registry validates every entity write against its type schema before insert; real-Postgres tests"}
 - {hash: 0d599f9046de, id: DATA-D-004, kind: design_pattern, status: pending, note: ""}
 - {hash: 60ed722d31f6, id: DATA-D-005, kind: design_pattern, status: pending, note: ""}
 - {hash: f8dc70f7a4ff, id: DATA-D-006, kind: design_pattern, status: pending, note: ""}
@@ -507,7 +507,7 @@ rules:
 - {hash: 615ec2ed7698, id: IMPL-ARCH-RS-013, kind: implementation, status: pending, note: ""}
 - {hash: 2c3cda54781e, id: IMPL-ARCH-RS-014, kind: implementation, status: pending, note: ""}
 - {hash: b4804925a566, id: IMPL-ARCH-RS-015, kind: implementation, status: pending, note: ""}
-- {hash: 9ceb4dd1e041, id: IMPL-ARCH-RS-016, kind: implementation, status: deviation, note: "melt-json replaces serde and serde_json: strict RFC 8259 parser, canonical output; see docs/decisions.md"}
+- {hash: 9ceb4dd1e041, id: IMPL-ARCH-RS-016, kind: implementation, status: framework, note: "serde and serde_json are used for JSON, as the blueprint prescribes"}
 - {hash: 835b5da75146, id: IMPL-ARCH-RS-017, kind: implementation, status: pending, note: ""}
 - {hash: 8d088273a850, id: IMPL-ARCH-RS-018, kind: implementation, status: pending, note: ""}
 - {hash: 412c1d9096ba, id: IMPL-ARCH-RS-019, kind: implementation, status: pending, note: ""}
@@ -640,8 +640,8 @@ rules:
 - {hash: 333c6bd7817c, id: IMPL-DATA-RS-005, kind: implementation, status: pending, note: ""}
 - {hash: 6429e85396f1, id: IMPL-DATA-RS-006, kind: implementation, status: pending, note: ""}
 - {hash: f69637a4b3bf, id: IMPL-DATA-RS-007, kind: implementation, status: pending, note: ""}
-- {hash: bf33a1923c6a, id: IMPL-DATA-RS-008, kind: implementation, status: pending, note: ""}
-- {hash: a94a87852ed4, id: IMPL-DATA-RS-009, kind: implementation, status: pending, note: ""}
+- {hash: bf33a1923c6a, id: IMPL-DATA-RS-008, kind: implementation, status: framework, note: "melt-data::registry validates every entity write against its type schema before insert; real-Postgres tests"}
+- {hash: a94a87852ed4, id: IMPL-DATA-RS-009, kind: implementation, status: framework, note: "melt-data::registry validates every entity write against its type schema before insert; real-Postgres tests"}
 - {hash: 2258f7313992, id: IMPL-DATA-RS-010, kind: implementation, status: pending, note: ""}
 - {hash: 9528f0741fe4, id: IMPL-DATA-RS-011, kind: implementation, status: pending, note: ""}
 - {hash: c3e75ce07e45, id: IMPL-DATA-RS-012, kind: implementation, status: pending, note: ""}

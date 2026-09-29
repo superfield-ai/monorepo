@@ -27,7 +27,7 @@ Choice: YAML for compatibility with robotmoney and flowd tooling, parsed by a sm
 Alternatives: a `serde_yaml` dependency; a line format like the conformance ledger.
 Reason: keeps the dependency list empty and the accepted grammar small enough to review.
 
-## 2026-09-29: melt-json replaces serde and serde_json
+## 2026-09-29: melt-json replaces serde and serde_json (SUPERSEDED, see next entry)
 Choice: a std-only strict JSON crate, added to the plan as `melt-json`. Objects are `BTreeMap`, so output is canonical. Duplicate keys are an error.
 Alternatives: depend on `serde` and `serde_json` (the rs blueprint files and wham use them).
 Reason: JSON arrives from clients, workers, and probes, so the accepted grammar must be small and strict. Canonical output helps hashing and signing. There is no derive macro, so types convert by hand. That cost is accepted for an empty dependency list. wham still brings serde into the demo only.
@@ -36,3 +36,9 @@ Reason: JSON arrives from clients, workers, and probes, so the accepted grammar 
 Choice: a melt runbook is a valid workctl flow with no extra keys. workctl schedules it and routes steps by `env:` labels. flowd confines each step. Check, receipt, gate, and promotion semantics live in `melt runbook step` and `gate`, configured through `env`.
 Alternatives: my earlier reading, where `melt-runbook` was its own DAG interpreter and only borrowed flowd; forking the schema as robotmoney did; changing workctl (rejected: no changes to sibling repos).
 Reason: the owner said runbooks run inside workctl. The schema's `env`, `runs-on`, `needs`, `secrets`, and `capabilities` fields are enough to carry everything, so no ctl change is needed. Cost: metadata rides in `env` strings, and the run-time promotion check is repeated in the step command because workctl does not know about it.
+
+## 2026-09-29: buy serde_json, remove melt-json (supersedes the melt-json entry)
+Choice: JSON uses `serde_json`. The `melt-json` crate is deleted. melt-data was ported and all tests pass.
+Alternatives: keep the hand-written parser.
+Reason: the owner said rewriting a JSON parser crossed the buy-versus-build line. serde_json is mature, ubiquitous, and named by the blueprint (IMPL-ARCH-RS-016). ARCH-D-002 says build only when a rewrite is feasible AND the library is not mature. What was lost: strict duplicate-key refusal (serde_json keeps the last key) and my canonical output guarantee beyond serde_json's sorted-map default. Both are minor and noted in `jsonschema.rs`.
+Rule going forward: own-the-stack targets vendor products, services, and sibling patterns. It does not target general-purpose libraries such as JSON, HTTP protocol stacks, async runtimes, or TLS, where a mature crate exists. Apply the ARCH-D-002 test and record the answer before writing any crate that reimplements one.

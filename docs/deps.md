@@ -21,11 +21,12 @@ Small pieces near cryptography are written in melt, not imported: zeroize-on-dro
 
 ## Current dependencies
 
-Every `melt-*` crate is standard library only, except `melt-pg`.
+Melt crates avoid dependencies when a rewrite is cheap. They buy when a mature, widely used crate exists and the rewrite is not trivial (blueprint ARCH-D-002).
 
 | Crate | Used by | Reason |
 |---|---|---|
 | `sha2`, `hmac`, `pbkdf2` | `melt-pg` | SCRAM-SHA-256 auth. Crypto exceptions listed above. |
+| `serde_json` (with `serde`, `itoa`, `ryu`, `memchr`) | `melt-data` | JSON. Buy: mature, ubiquitous, and named by the blueprint (IMPL-ARCH-RS-016). Not worth rebuilding. |
 
 `examples/wham-demo` imports wham, a sibling superfield repo at `../wham`. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.
 
