@@ -1,3 +1,6 @@
-//! Encrypted secret store with leases and audit. Replaces Vault and Bitwarden.
+//! Credentials and keys. Blueprint domains: DATA, AUTH, WORKER.
 //!
-//! Scaffold only: no behavior is implemented yet.
+//! Built so far: `kms`, envelope encryption with per-key derivation, versions, rotation, and a short key cache.
+//! Not built yet: leases, revocation, audit log, Shamir splits, the local socket, Vault and Bitwarden import.
+
+pub mod kms;

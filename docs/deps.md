@@ -26,6 +26,7 @@ Melt crates avoid dependencies when a rewrite is cheap. They buy when a mature, 
 | Crate | Used by | Reason |
 |---|---|---|
 | `sha2`, `hmac`, `pbkdf2` | `melt-pg` | SCRAM-SHA-256 auth. Crypto exceptions listed above. |
+| `aes-gcm`, `hkdf`, `sha2`, `zeroize`, `getrandom`, `base64` | `melt-cred` | Field encryption envelope, per-key derivation, key wiping, OS randomness, envelope encoding. Crypto crates are named exceptions above. `zeroize`, `getrandom`, and `base64` are small, mature, and ubiquitous, so they are bought. |
 | `serde_json` (with `serde`, `itoa`, `ryu`, `memchr`) | `melt-data` | JSON. Buy: mature, ubiquitous, and named by the blueprint (IMPL-ARCH-RS-016). Not worth rebuilding. |
 
 `examples/wham-demo` imports wham, a sibling superfield repo at `../wham`. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.

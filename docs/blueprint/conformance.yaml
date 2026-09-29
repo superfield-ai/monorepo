@@ -182,7 +182,7 @@ rules:
 - {hash: 2148c73bfc28, id: DATA-P-004, kind: principle, status: pending, note: ""}
 - {hash: 24b0de7f78fe, id: DATA-P-005, kind: principle, status: pending, note: ""}
 - {hash: 20f68dd7d339, id: DATA-P-006, kind: principle, status: pending, note: ""}
-- {hash: ed6163ae0eaf, id: DATA-P-007, kind: principle, status: pending, note: ""}
+- {hash: ed6163ae0eaf, id: DATA-P-007, kind: principle, status: framework, note: "data keys cached in memory only, five minute cap enforced, zeroized on drop; cache expiry tested"}
 - {hash: c9d640683d0c, id: DATA-P-008, kind: principle, status: pending, note: ""}
 - {hash: d4f39216240f, id: DATA-P-009, kind: principle, status: pending, note: ""}
 - {hash: f37fd58f94b8, id: DATA-P-010, kind: principle, status: pending, note: ""}
@@ -193,7 +193,7 @@ rules:
 - {hash: e35f0e3a69ab, id: DATA-T-004, kind: threat, status: pending, note: ""}
 - {hash: e929ac34c20d, id: DATA-T-005, kind: threat, status: pending, note: ""}
 - {hash: 7bf0c58e9812, id: DATA-T-006, kind: threat, status: pending, note: ""}
-- {hash: 79671d91bc6e, id: DATA-T-007, kind: threat, status: pending, note: ""}
+- {hash: 79671d91bc6e, id: DATA-T-007, kind: threat, status: framework, note: "per-type data keys derived with HKDF from the master key; cross-type decrypt tested to fail"}
 - {hash: 943721d22c4f, id: DATA-T-008, kind: threat, status: pending, note: ""}
 - {hash: 1d7c346efcf4, id: DATA-T-009, kind: threat, status: pending, note: ""}
 - {hash: 80a03d11a7eb, id: DATA-T-010, kind: threat, status: pending, note: ""}
@@ -204,7 +204,7 @@ rules:
 - {hash: 74b0d37b402a, id: DATA-X-004, kind: antipattern, status: pending, note: ""}
 - {hash: 338f28f21935, id: DATA-X-005, kind: antipattern, status: pending, note: ""}
 - {hash: 3f2840ae0508, id: DATA-X-006, kind: antipattern, status: pending, note: ""}
-- {hash: 3b4888fcb503, id: DATA-X-007, kind: antipattern, status: pending, note: ""}
+- {hash: 3b4888fcb503, id: DATA-X-007, kind: antipattern, status: framework, note: "per-type data keys derived with HKDF from the master key; cross-type decrypt tested to fail"}
 - {hash: 845a26aaeb89, id: DATA-X-008, kind: antipattern, status: pending, note: ""}
 - {hash: eaf52669c958, id: DATA-X-009, kind: antipattern, status: pending, note: ""}
 - {hash: 895b04319399, id: DATA-X-010, kind: antipattern, status: framework, note: "layer two DDL is CREATE IF NOT EXISTS only; unit test bans ALTER, DROP, backfill"}
@@ -642,10 +642,10 @@ rules:
 - {hash: f69637a4b3bf, id: IMPL-DATA-RS-007, kind: implementation, status: pending, note: ""}
 - {hash: bf33a1923c6a, id: IMPL-DATA-RS-008, kind: implementation, status: framework, note: "melt-data::registry validates every entity write against its type schema before insert; real-Postgres tests"}
 - {hash: a94a87852ed4, id: IMPL-DATA-RS-009, kind: implementation, status: framework, note: "melt-data::registry validates every entity write against its type schema before insert; real-Postgres tests"}
-- {hash: 2258f7313992, id: IMPL-DATA-RS-010, kind: implementation, status: pending, note: ""}
-- {hash: 9528f0741fe4, id: IMPL-DATA-RS-011, kind: implementation, status: pending, note: ""}
+- {hash: 2258f7313992, id: IMPL-DATA-RS-010, kind: implementation, status: framework, note: "melt-cred::kms envelope base64url(version 4B, nonce 12B, ciphertext+tag) with AES-256-GCM; known-answer test verified against Python cryptography"}
+- {hash: 9528f0741fe4, id: IMPL-DATA-RS-011, kind: implementation, status: framework, note: "per-type data keys derived with HKDF from the master key; cross-type decrypt tested to fail"}
 - {hash: c3e75ce07e45, id: IMPL-DATA-RS-012, kind: implementation, status: pending, note: ""}
-- {hash: 988967d1f090, id: IMPL-DATA-RS-013, kind: implementation, status: pending, note: ""}
+- {hash: 988967d1f090, id: IMPL-DATA-RS-013, kind: implementation, status: framework, note: "melt-cred::kms envelope base64url(version 4B, nonce 12B, ciphertext+tag) with AES-256-GCM; known-answer test verified against Python cryptography"}
 - {hash: c93d947af148, id: IMPL-DATA-RS-014, kind: implementation, status: pending, note: ""}
 - {hash: 3ad2be4db439, id: IMPL-DATA-RS-015, kind: implementation, status: pending, note: ""}
 - {hash: c7af07749421, id: IMPL-DATA-RS-016, kind: implementation, status: pending, note: ""}
@@ -660,20 +660,20 @@ rules:
 - {hash: a11a0af8e0d1, id: IMPL-DATA-RS-025, kind: implementation, status: pending, note: ""}
 - {hash: 69af1334b5a6, id: IMPL-DATA-RS-026, kind: implementation, status: pending, note: ""}
 - {hash: 38b2031f52e1, id: IMPL-DATA-RS-027, kind: implementation, status: pending, note: ""}
-- {hash: 9189824d4770, id: IMPL-DATA-RS-028, kind: implementation, status: pending, note: ""}
+- {hash: 9189824d4770, id: IMPL-DATA-RS-028, kind: implementation, status: framework, note: "melt-cred::kms envelope base64url(version 4B, nonce 12B, ciphertext+tag) with AES-256-GCM; known-answer test verified against Python cryptography"}
 - {hash: a73194e417f1, id: IMPL-DATA-RS-029, kind: implementation, status: pending, note: ""}
 - {hash: 5ffeab9ba4bb, id: IMPL-DATA-RS-030, kind: implementation, status: pending, note: ""}
-- {hash: c59e72b452e9, id: IMPL-DATA-RS-031, kind: implementation, status: pending, note: ""}
+- {hash: c59e72b452e9, id: IMPL-DATA-RS-031, kind: implementation, status: framework, note: "melt-cred::kms envelope base64url(version 4B, nonce 12B, ciphertext+tag) with AES-256-GCM; known-answer test verified against Python cryptography"}
 - {hash: 601626b0fec1, id: IMPL-DATA-RS-032, kind: implementation, status: pending, note: ""}
 - {hash: d92e7f85056f, id: IMPL-DATA-RS-033, kind: implementation, status: pending, note: ""}
 - {hash: 47cdc26e0cf2, id: IMPL-DATA-RS-034, kind: implementation, status: pending, note: ""}
-- {hash: b61e975a81af, id: IMPL-DATA-RS-035, kind: implementation, status: pending, note: ""}
+- {hash: b61e975a81af, id: IMPL-DATA-RS-035, kind: implementation, status: framework, note: "master and data keys live in Redacted<Zeroizing> types; Debug never prints them"}
 - {hash: 6a9073137a49, id: IMPL-DATA-RS-036, kind: implementation, status: pending, note: ""}
 - {hash: 28a85c71d9af, id: IMPL-DATA-RS-037, kind: implementation, status: pending, note: ""}
 - {hash: f618111cbf7b, id: IMPL-DATA-RS-038, kind: implementation, status: pending, note: ""}
 - {hash: 12da1fd3b1aa, id: IMPL-DATA-RS-039, kind: implementation, status: framework, note: "audit_w gets INSERT only via default privileges; UPDATE, DELETE, TRUNCATE, SELECT, DDL denied in tests/init.rs"}
-- {hash: 010678a66327, id: IMPL-DATA-RS-040, kind: implementation, status: pending, note: ""}
-- {hash: 78443b9829d0, id: IMPL-DATA-RS-041, kind: implementation, status: pending, note: ""}
+- {hash: 010678a66327, id: IMPL-DATA-RS-040, kind: implementation, status: framework, note: "random 12 byte nonce per encryption from the OS; 5000 encryptions produced no repeat"}
+- {hash: 78443b9829d0, id: IMPL-DATA-RS-041, kind: implementation, status: framework, note: "ciphertext carries a key version; rotation keeps old data readable and new writes use the new key; tested"}
 - {hash: 41ea0553bbe1, id: IMPL-DEPLOY-001, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: 7faa287bdafc, id: IMPL-DEPLOY-002, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: 9ebb0e4c384e, id: IMPL-DEPLOY-003, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
