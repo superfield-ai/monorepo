@@ -43,6 +43,7 @@ The full list with blueprint domains is in the engineering plan. In short:
 - `melt-etl`: journaled resumable ingestion with an IMAP adapter.
 - `melt-ui`: server-driven UI, HTML renderer, UX governance gates.
 - `melt-runtime`: OCI launcher, ephemeral test Postgres, distroless image assembly.
+- `melt-runbook`: upgrade runbooks as workctl flows. A validator, the fixed step catalog, sealed receipts and attestations, and the engine behind `melt runbook step`, `gate`, and `attest`.
 - `melt-flow`: graph runner speaking the flowd wire protocol.
 - `melt-test`: conformance suites, fixture recorder, harnesses.
 - `melt-cli`: `new`, `doctor`, `check`, `migrate`, `deploy`, `prune report`, `conformance`.

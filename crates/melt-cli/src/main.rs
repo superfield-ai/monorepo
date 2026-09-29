@@ -1,5 +1,6 @@
-//! `melt` command line. Today: `melt new`, `melt check`, `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, and `melt fixtures check`.
+//! `melt` command line. Today: `melt new`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, and `melt fixtures check`.
 
+mod arch;
 mod doctor;
 mod ledger;
 mod new;
@@ -44,9 +45,13 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("check") => {
             let strict = args.iter().any(|a| a == "--strict");
+            let findings = arch::check_all(Path::new("."));
+            for f in &findings {
+                eprintln!("error: {f}");
+            }
             match check(Path::new("."), strict) {
-                Ok(true) => ExitCode::SUCCESS,
-                Ok(false) => ExitCode::from(1),
+                Ok(true) if findings.is_empty() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::from(1),
                 Err(m) => {
                     eprintln!("error: {m}");
                     ExitCode::from(2)

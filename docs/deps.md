@@ -55,3 +55,5 @@ Crates that arrive through wham are wham's to justify. melt lists them so the lo
 | `tracing`, `tracing-subscriber` (`registry`, `std` only) | `melt-telemetry` | The standard Rust API for spans and events. Bought. The bridge to OTLP-shaped rows is written in melt. |
 | `getrandom` | `melt-telemetry` | Trace and span ids. Already bought for `melt-cred` and `melt-auth`. |
 | `argon2` (`alloc`), `sha2`, `zeroize` | `melt-auth` recovery | Argon2id for the recovery shard key. The BIP-39 checksum. Wiping the phrase and entropy. Crypto exceptions listed above. |
+| `serde-saphyr` (with `serde`) | `melt-runbook`, `melt-cli` | YAML for runbooks and `melt doctor`. It is the parser workctl itself uses, so a runbook that parses here parses there. A general-purpose parser, so bought. |
+| `glob` | `melt-runbook` | `MELT_DEPENDS_ON` patterns that decide when a receipt is stale. Small, mature, and ubiquitous, so bought. |

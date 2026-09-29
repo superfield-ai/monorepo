@@ -8,10 +8,10 @@ rules:
 - {hash: 85f102d48938, id: ARCH-A-002, kind: architecture, status: pending, note: ""}
 - {hash: aee6949d8880, id: ARCH-A-003, kind: architecture, status: pending, note: ""}
 - {hash: 58725d4652cf, id: ARCH-C-001, kind: checklist, status: pending, note: ""}
-- {hash: 8d18897f8122, id: ARCH-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 1cdb71e31e9a, id: ARCH-C-003, kind: checklist, status: pending, note: ""}
+- {hash: 8d18897f8122, id: ARCH-C-002, kind: checklist, status: lint, note: "melt check fails if crates/web depends on a server, db, or worker crate, or crates/server on a browser crate; a generated app passes"}
+- {hash: 1cdb71e31e9a, id: ARCH-C-003, kind: checklist, status: lint, note: "melt check fails if crates/web depends on a server, db, or worker crate, or crates/server on a browser crate; a generated app passes"}
 - {hash: f48df2f913de, id: ARCH-C-004, kind: checklist, status: pending, note: ""}
-- {hash: 501ae96cc4e8, id: ARCH-C-005, kind: checklist, status: pending, note: ""}
+- {hash: 501ae96cc4e8, id: ARCH-C-005, kind: checklist, status: lint, note: "melt check compares every direct dependency of every workspace crate with the dependency document (docs/dependencies.md or docs/deps.md); a missing line fails the gate"}
 - {hash: 2dd37c9fba71, id: ARCH-C-006, kind: checklist, status: pending, note: ""}
 - {hash: 5ec68c5406d8, id: ARCH-C-007, kind: checklist, status: pending, note: ""}
 - {hash: 572528a673b8, id: ARCH-C-008, kind: checklist, status: pending, note: ""}
@@ -20,13 +20,13 @@ rules:
 - {hash: 7b451943ac8b, id: ARCH-C-011, kind: checklist, status: pending, note: ""}
 - {hash: 9a1f10130d10, id: ARCH-C-012, kind: checklist, status: pending, note: ""}
 - {hash: d399f03c5890, id: ARCH-C-013, kind: checklist, status: pending, note: ""}
-- {hash: f45a8f67907d, id: ARCH-C-014, kind: checklist, status: pending, note: ""}
+- {hash: f45a8f67907d, id: ARCH-C-014, kind: checklist, status: lint, note: "melt check compares every direct dependency of every workspace crate with the dependency document (docs/dependencies.md or docs/deps.md); a missing line fails the gate"}
 - {hash: 67d85f32d0db, id: ARCH-C-015, kind: checklist, status: pending, note: ""}
 - {hash: 63daab32362c, id: ARCH-C-016, kind: checklist, status: pending, note: ""}
-- {hash: 81c88052bc06, id: ARCH-C-017, kind: checklist, status: pending, note: ""}
+- {hash: 81c88052bc06, id: ARCH-C-017, kind: checklist, status: lint, note: "melt check requires every crate directory to be named in docs/architecture.md and the crate list there to name only crates that exist"}
 - {hash: 4938d7d9ae1a, id: ARCH-C-018, kind: checklist, status: pending, note: ""}
 - {hash: d0faeb455f4e, id: ARCH-C-019, kind: checklist, status: pending, note: ""}
-- {hash: 606403ab9c33, id: ARCH-C-020, kind: checklist, status: pending, note: ""}
+- {hash: 606403ab9c33, id: ARCH-C-020, kind: checklist, status: lint, note: "melt check requires every crate directory to be named in docs/architecture.md and the crate list there to name only crates that exist"}
 - {hash: 39e42948f441, id: ARCH-D-001, kind: design_pattern, status: pending, note: ""}
 - {hash: 19ba825434e1, id: ARCH-D-002, kind: design_pattern, status: pending, note: ""}
 - {hash: b5c27e8e1ed7, id: ARCH-D-003, kind: design_pattern, status: pending, note: ""}
