@@ -72,6 +72,7 @@ pub trait StepRunner: Send + Sync {
         sandbox: &SandboxConfig,
         env: &[(String, String)],
         label: &str,
+        max_output_bytes: u64,
     ) -> Result<StepRun, String>;
 }
 
@@ -98,6 +99,7 @@ impl StepRunner for ConfinedStepRunner {
         sandbox: &SandboxConfig,
         env: &[(String, String)],
         label: &str,
+        max_output_bytes: u64,
     ) -> Result<StepRun, String> {
         let request = forge_core::bound::wire::RunStepRequest {
             protocol: 1,
@@ -118,7 +120,8 @@ impl StepRunner for ConfinedStepRunner {
             dry_run: false,
             session_token: None,
         };
-        let result = crate::spawn::run_step_commands(&request, sandbox, workspace, label)?;
+        let result =
+            crate::spawn::run_step_commands(&request, sandbox, workspace, label, max_output_bytes)?;
         Ok(StepRun {
             exit_code: result.exit_code,
             stdout: result.stdout,
@@ -409,9 +412,6 @@ impl AttemptEngine {
             }
             let mut state = self.state.lock().unwrap();
             if let Some(existing) = state.reservations.get(&record.project_id) {
-                // Two live attempts for one project slot: the older one
-                // keeps the slot, the later one is abandoned — a duplicate
-                // that cannot pass.
                 if *existing != record.execution_id {
                     record.status = AttemptStatus::Abandoned;
                     record.failure_reason = Some(format!(
@@ -776,9 +776,6 @@ impl AttemptEngine {
                 oid, result.stderr
             )));
         }
-        // Candidate hooks never run with the authority's identity: the
-        // worktree's hooks are pointed at /dev/null regardless of what the
-        // candidate's tree or the clone's config carries.
         let hooks = forge_git::run_in(
             "git",
             &[
@@ -795,9 +792,6 @@ impl AttemptEngine {
                 "cannot disable candidate hooks in the attempt workspace".to_string(),
             ));
         }
-        // Submodules are dependency fetching inside the authority's
-        // checkout; refused unless the execution policy explicitly allows
-        // them.
         if workspace.join(".gitmodules").exists() && !project.allow_submodules {
             let _ = forge_git::git_worktree_remove_in(
                 clone.to_str().unwrap_or_default(),
@@ -814,9 +808,6 @@ impl AttemptEngine {
     }
 
     fn remove_workspace(&self, project_id: &str, execution_id: OperationId) -> Result<(), String> {
-        // Derive both paths from authority-owned identifiers. A caller-owned
-        // developer workspace is never a cleanup target, even if its string
-        // happens to share a prefix with run_root.
         let workspace = self
             .run_root
             .join("attempts")
@@ -1243,9 +1234,14 @@ impl AttemptEngine {
                 now,
             )
             .map_err(ProtocolError::ExecutionFailed)?;
-        let run = self
-            .step_runner
-            .run(&command, Path::new(workspace), &sandbox, &[], &label);
+        let run = self.step_runner.run(
+            &command,
+            Path::new(workspace),
+            &sandbox,
+            &[],
+            &label,
+            self.max_output_bytes,
+        );
         let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
         let run = run.map_err(ProtocolError::ExecutionFailed)?;
         let digest_line = run
@@ -1632,6 +1628,7 @@ impl ExecutionBackend for AttemptEngine {
             &sandbox,
             &env,
             &label,
+            self.max_output_bytes,
         );
 
         let _ = self.watchdog_manager.disarm(&wd.watchdog_id);

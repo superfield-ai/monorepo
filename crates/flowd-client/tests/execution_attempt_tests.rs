@@ -58,6 +58,7 @@ impl StepRunner for LocalRunner {
         _sandbox: &forge_core::SandboxConfig,
         env: &[(String, String)],
         _label: &str,
+        _max_output_bytes: u64,
     ) -> Result<StepRun, String> {
         *self.calls.lock().unwrap() += 1;
         let out = Command::new("sh")

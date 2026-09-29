@@ -37,6 +37,7 @@ impl forge_flowd::execution::StepRunner for LocalRunner {
         _sandbox: &forge_core::SandboxConfig,
         env: &[(String, String)],
         _label: &str,
+        _max_output_bytes: u64,
     ) -> Result<forge_flowd::execution::StepRun, String> {
         *self.calls.lock().unwrap() += 1;
         let out = std::process::Command::new("sh")

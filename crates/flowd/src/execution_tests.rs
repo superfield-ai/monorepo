@@ -162,6 +162,7 @@ impl StepRunner for ScriptStepRunner {
         sandbox: &SandboxConfig,
         env: &[(String, String)],
         _label: &str,
+        _max_output_bytes: u64,
     ) -> Result<StepRun, String> {
         self.calls
             .lock()
@@ -674,6 +675,7 @@ fn cancellation_waits_for_a_running_step_before_releasing_its_workspace_and_slot
             _sandbox: &SandboxConfig,
             _env: &[(String, String)],
             _label: &str,
+            _max_output_bytes: u64,
         ) -> Result<StepRun, String> {
             self.started.send(()).unwrap();
             self.release.lock().unwrap().recv().unwrap();

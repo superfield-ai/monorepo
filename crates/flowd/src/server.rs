@@ -652,7 +652,13 @@ fn resolve_run_step(
     }
 
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
-    let spawned = crate::spawn::run_step_commands(&request, &sandbox, workdir, &label);
+    let spawned = crate::spawn::run_step_commands(
+        &request,
+        &sandbox,
+        workdir,
+        &label,
+        crate::output::DEFAULT_MAX_OUTPUT_BYTES,
+    );
     let _ = std::fs::remove_dir_all(&run_dir);
 
     let spawned = match spawned {

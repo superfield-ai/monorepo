@@ -49,6 +49,7 @@ impl StepRunner for TestRunner {
         _sandbox: &forge_core::SandboxConfig,
         env: &[(String, String)],
         _label: &str,
+        _max_output_bytes: u64,
     ) -> Result<StepRun, String> {
         *self.last_command.lock().unwrap() = Some(command.to_string());
         let out = Command::new("sh")
