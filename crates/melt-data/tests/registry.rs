@@ -5,7 +5,7 @@ use melt_data::init::{default_roles, run, InitPlan};
 use melt_data::registry::{DataError, Registry};
 use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start_or_skip, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use serde_json::{from_str as parse, json, Value};
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ const CUSTOMER: &str = r#"{"type":"object","required":["name"],"properties":{"na
 
 #[test]
 fn validated_create_get_update() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let reg = registry(&pg);
     reg.register_type("customer", &parse::<Value>(CUSTOMER).unwrap(), &[], None)
         .unwrap();
@@ -117,7 +117,7 @@ fn validated_create_get_update() {
 
 #[test]
 fn schemas_melt_cannot_enforce_are_never_stored() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let reg = registry(&pg);
     let e = reg
         .register_type(
@@ -136,7 +136,7 @@ fn schemas_melt_cannot_enforce_are_never_stored() {
 
 #[test]
 fn sensitive_types_are_refused_until_encryption_exists() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let reg = registry(&pg);
     reg.register_type(
         "person",
@@ -184,7 +184,7 @@ fn sensitive_types_are_refused_until_encryption_exists() {
 
 #[test]
 fn hostile_strings_are_data() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let reg = registry(&pg);
     reg.register_type(
         "note",

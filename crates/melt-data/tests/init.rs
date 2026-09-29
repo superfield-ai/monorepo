@@ -3,7 +3,7 @@
 use melt_core::Redacted;
 use melt_data::init::{default_roles, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{start_or_skip, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use std::time::Duration;
 
 fn opts(pg: &TestPg, user: &str, password: &str, db: &str) -> ConnectOptions {
@@ -35,7 +35,7 @@ fn login(pg: &TestPg, user: &str, pw: &str, db: &str) -> Result<Connection, melt
 
 #[test]
 fn init_creates_separated_roles_and_is_idempotent() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     run(&plan(&pg, ["app-pw", "an-pw", "au-pw"])).unwrap();
     run(&plan(&pg, ["app-pw", "an-pw", "au-pw"])).expect("second run is a no-op");
 
@@ -79,7 +79,7 @@ fn init_creates_separated_roles_and_is_idempotent() {
 
 #[test]
 fn audit_role_can_only_insert() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     run(&plan(&pg, ["a", "b", "c"])).unwrap();
 
     // Layer two creates tables as admin. Default privileges then give audit_w INSERT only.
@@ -156,7 +156,7 @@ fn audit_role_can_only_insert() {
 
 #[test]
 fn rerun_rotates_passwords() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     run(&plan(&pg, ["old", "old", "old"])).unwrap();
     run(&plan(&pg, ["new", "new", "new"])).unwrap();
     assert!(login(&pg, "app_rw", "old", "superfield_app").is_err());

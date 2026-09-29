@@ -4,7 +4,7 @@ use melt_core::Redacted;
 use melt_data::init::{default_roles, run, InitPlan};
 use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{start_or_skip, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use std::time::Duration;
 
 fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
@@ -36,7 +36,7 @@ fn setup(pg: &TestPg) -> (Connection, Connection) {
 
 #[test]
 fn graph_tables_work_for_the_app_role_and_rerun_is_safe() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let (mut admin, mut app) = setup(&pg);
     apply_app(&mut admin).expect("second apply is a no-op");
 
@@ -146,7 +146,7 @@ fn graph_tables_work_for_the_app_role_and_rerun_is_safe() {
 
 #[test]
 fn other_roles_cannot_touch_the_graph() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let _ = setup(&pg);
     // analytics_w and audit_w cannot even connect to the app database.
     for (u, _) in [("analytics_w", ()), ("audit_w", ())] {

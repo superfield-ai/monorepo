@@ -99,9 +99,7 @@ fn postgres_tests_use_the_container_helper() {
 /// The server the tests talk to really is inside a running, labelled container, published on loopback only.
 #[test]
 fn the_server_is_a_loopback_only_labelled_container() {
-    let Some(pg) = melt_runtime::testpg::start_or_skip() else {
-        return;
-    };
+    let pg = melt_runtime::testpg::start();
     let ps = Command::new("docker")
         .args([
             "ps",

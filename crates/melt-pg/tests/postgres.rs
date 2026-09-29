@@ -1,12 +1,12 @@
 //! Runs against a real Postgres in a throwaway container on a random port (blueprint TEST-P-001, ENV-P-005).
 //! The container comes from `melt_runtime::testpg`.
-//! A missing Docker fails the run. `MELT_ALLOW_NO_DOCKER=1` skips locally only.
+//! A missing Docker fails the run loudly. These tests cannot be skipped.
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection, PgError};
 use std::time::Duration;
 
-use melt_runtime::testpg::{start_or_skip, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
 
 fn options(pg: &TestPg, password: &str) -> ConnectOptions {
     ConnectOptions {
@@ -19,13 +19,13 @@ fn options(pg: &TestPg, password: &str) -> ConnectOptions {
     }
 }
 
-fn pg() -> Option<TestPg> {
-    start_or_skip()
+fn pg() -> TestPg {
+    melt_runtime::testpg::start()
 }
 
 #[test]
 fn postgres_behaviour() {
-    let Some(pg) = pg() else { return };
+    let pg = pg();
     let mut c = Connection::connect(&options(&pg, &pg.password)).expect("connect");
 
     // Parameters: text, integer cast, NULL, and a value that would break naive SQL formatting.
@@ -88,7 +88,7 @@ fn postgres_behaviour() {
 
 #[test]
 fn wrong_password_is_rejected() {
-    let Some(pg) = pg() else { return };
+    let pg = pg();
     let e = Connection::connect(&options(&pg, "not-the-password"))
         .err()
         .expect("must fail");
@@ -97,7 +97,7 @@ fn wrong_password_is_rejected() {
 
 #[test]
 fn listen_notify_delivers_across_connections() {
-    let Some(pg) = pg() else { return };
+    let pg = pg();
     let mut listener = Connection::connect(&options(&pg, &pg.password)).unwrap();
     let mut sender = Connection::connect(&options(&pg, &pg.password)).unwrap();
     listener.batch_execute("listen task_queue_coder").unwrap();

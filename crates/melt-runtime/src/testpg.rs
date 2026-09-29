@@ -170,23 +170,15 @@ pub fn sweep_orphans() -> usize {
         .count()
 }
 
-/// Set to any value to let tests skip when Docker is missing, for example on a laptop that only
-/// runs unit tests. Never set it in CI.
-pub const ALLOW_SKIP_VAR: &str = "MELT_ALLOW_NO_DOCKER";
-
-/// Start a `TestPg`. Postgres tests run in a container or not at all. There is no host-Postgres
-/// fallback and no connection-string override. Missing Docker is a test failure unless
-/// `MELT_ALLOW_NO_DOCKER` is set, so a test run can never pass vacuously by accident.
-pub fn start_or_skip() -> Option<TestPg> {
+/// Start a `TestPg`, or fail the test loudly. Postgres tests run in a container or not at all.
+/// There is no host-Postgres fallback, no connection-string override, and no way to skip: a missing
+/// Docker is a test failure with a clear message, so a run can never pass without a real database.
+pub fn start() -> TestPg {
     match TestPg::start() {
-        Ok(pg) => Some(pg),
-        Err(StartError::Unavailable(m)) if std::env::var_os(ALLOW_SKIP_VAR).is_some() => {
-            eprintln!("SKIPPED ({ALLOW_SKIP_VAR} is set): {m}");
-            None
-        }
-        Err(e) => {
-            panic!("{e}. Postgres tests need Docker. Set {ALLOW_SKIP_VAR}=1 to skip them locally.")
-        }
+        Ok(pg) => pg,
+        Err(e) => panic!(
+            "\n\nPostgres tests require Docker and it is not usable.\n  cause: {e}\n  fix: install Docker, start the daemon, and make sure this user can run `docker ps`.\n  These tests cannot be skipped.\n"
+        ),
     }
 }
 

@@ -1,4 +1,4 @@
-use melt_runtime::testpg::{start_or_skip, sweep_orphans, LABEL};
+use melt_runtime::testpg::{sweep_orphans, LABEL};
 use std::process::Command;
 
 fn count_labelled() -> usize {
@@ -14,7 +14,7 @@ fn count_labelled() -> usize {
 #[test]
 fn starts_answers_and_cleans_up() {
     let before = count_labelled();
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     assert_eq!(pg.psql("select 1+1").unwrap(), "2");
     assert!(pg.port > 1024);
     assert_eq!(count_labelled(), before + 1);

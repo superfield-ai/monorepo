@@ -2,7 +2,7 @@
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Pool, Pools};
-use melt_runtime::testpg::{start_or_skip, TestPg};
+use melt_runtime::testpg::TestPg;
 use std::time::Duration;
 
 fn opts(pg: &TestPg, user: &str, password: &str, db: &str) -> ConnectOptions {
@@ -18,7 +18,7 @@ fn opts(pg: &TestPg, user: &str, password: &str, db: &str) -> ConnectOptions {
 
 #[test]
 fn pool_reuses_limits_and_drops_broken_connections() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 2);
     let wait = Duration::from_millis(300);
 
@@ -57,7 +57,7 @@ fn pool_reuses_limits_and_drops_broken_connections() {
 
 #[test]
 fn waiting_checkout_wakes_when_a_connection_returns() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
     let held = pool.get(Duration::from_secs(5)).unwrap();
     let p2 = pool.clone();
@@ -69,7 +69,7 @@ fn waiting_checkout_wakes_when_a_connection_returns() {
 
 #[test]
 fn three_roles_on_three_databases() {
-    let Some(pg) = start_or_skip() else { return };
+    let pg = melt_runtime::testpg::start();
     pg.psql("create role app_rw login password 'a'; create role analytics_w login password 'b'; create role audit_w login password 'c'").unwrap();
     for (db, owner) in [
         ("superfield_app", "app_rw"),
