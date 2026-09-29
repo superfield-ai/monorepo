@@ -49,9 +49,9 @@ fn workctl() -> PathBuf {
     path.set_file_name(format!("workctl{}", std::env::consts::EXE_SUFFIX));
 
     if !path.exists() {
-        let is_release = forgectl.to_string_lossy().contains("/release/") 
+        let is_release = forgectl.to_string_lossy().contains("/release/")
             || forgectl.to_string_lossy().contains("\\release\\");
-            
+
         let mut args = vec!["build", "-p", "workctl", "--bin", "workctl"];
         if is_release {
             args.push("--release");
@@ -61,11 +61,7 @@ fn workctl() -> PathBuf {
             .args(&args)
             .status()
             .expect("failed to run cargo build");
-        assert!(
-            status.success(),
-            "cargo {:?} failed",
-            args
-        );
+        assert!(status.success(), "cargo {:?} failed", args);
     }
 
     assert!(
