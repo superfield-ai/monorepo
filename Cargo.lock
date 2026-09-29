@@ -103,6 +103,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "melt-cli"
+version = "0.1.0"
+dependencies = [
+ "melt-core",
+]
+
+[[package]]
 name = "melt-core"
 version = "0.1.0"
 

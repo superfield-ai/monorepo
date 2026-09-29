@@ -1,0 +1,14 @@
+[package]
+name = "melt-cli"
+description = "The melt command: new, doctor, check, conformance."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "melt"
+path = "src/main.rs"
+
+[dependencies]
+melt-core = { path = "../melt-core" }

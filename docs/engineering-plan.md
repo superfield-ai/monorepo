@@ -266,3 +266,7 @@ Each lint names the rules it enforces in `conformance.yaml`.
 - The UX domain has 118 rules and needs a semantic tree from both renderers. wham's accessibility mirror is the hook for its side. If that mirror lacks bounding boxes, gates on the wham renderer degrade to warnings until wham exposes them.
 - Differential privacy and Shamir splitting are small in code and large in consequence. Both get property tests and a written review before M11.
 - The process domain assumes an orchestrator. melt ships `melt-cli` for scaffold and doctor. The orchestrator loop itself stays in `melt-flow` driven by workctl, and is the last thing built.
+
+## 10. Progress
+
+- M0, 29 September 2026: `docs/blueprint/conformance.yaml` holds all 1372 rules (250 TypeScript implementation rules marked `n/a`, 1122 `pending`). `melt-core` has config with fail-fast and forbidden keys, errors, lifecycle state, `ActorType` and `Capability`, and the redacting wrapper. `melt-cli` has `melt new` and `melt check [--strict]`. A generated app passes `cargo check` and `melt check`. Still open from M0: `melt-core` shared types `AuditEntry`, `AnalyticsEvent`, and `TokenPayload` wait for M1 and M4, where their fields get decided.
