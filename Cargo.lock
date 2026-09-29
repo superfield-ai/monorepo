@@ -489,6 +489,14 @@ version = "0.1.0"
 [[package]]
 name = "melt-queue"
 version = "0.1.0"
+dependencies = [
+ "melt-core",
+ "melt-cred",
+ "melt-data",
+ "melt-pg",
+ "melt-runtime",
+ "serde_json",
+]
 
 [[package]]
 name = "melt-runbook"

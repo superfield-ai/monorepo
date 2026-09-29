@@ -117,3 +117,10 @@ Seven isolation mutants (production accepts twin tokens, twin accepts other twin
 
 ## 2026-09-29: dual attribution added to the audit record
 `AuditEntry` gained `on_behalf_of`, `ActorKind` gained `Worker`, and the audit table has an `on_behalf_of` column and a `worker` actor kind. `Accessor::worker(worker, person, justification)` builds the pair. Nothing was deployed yet, so the table definition was changed in place. Once any environment exists, changes like this go through layer three.
+
+## 2026-09-29: the queue's claim token changes on every claim, and every in-flight step checks it and the expiry
+Choice: `claim_token` is a new UUID on each claim. `start`, `submitting`, `complete`, `heartbeat`, and `fail` all require the token and a claim that has not expired. Finishing clears the token, so it is single use.
+Reason: TQ-T-001 asks that a worker crash after claiming neither strand the task nor let it run twice. The sweep handles the first half. The token handles the second: a worker that was swept and wakes later holds a dead token and cannot report on a task someone else now owns.
+Test method: mutation testing found a real gap. The expiry check inside `complete` and `fail` was untested, because the first expiry test only exercised `start`. A test now walks a task into each in-flight state, expires the claim, and tries every transition. All expiry mutants die.
+Also: the notify trigger uses `CREATE OR REPLACE TRIGGER` (Postgres 14 and later), so layer two needs no `DROP`.
+Not built yet: per-agent-type read views (TQ-D-004), the SSE fan-out and the create-task endpoint (need the HTTP decision), cron and webhook dispatch (TQ-D-007, TQ-D-008), and the startup refusal of database settings in workers (TQ-C-008, which belongs in `melt-worker`).

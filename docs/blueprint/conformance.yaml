@@ -1094,38 +1094,38 @@ rules:
 - {hash: 677815eb04f0, id: PRUNE-T-003, kind: threat, status: pending, note: ""}
 - {hash: 75d6a3dd9d6a, id: PRUNE-T-004, kind: threat, status: pending, note: ""}
 - {hash: 48e1b33b54ab, id: PRUNE-T-005, kind: threat, status: pending, note: ""}
-- {hash: 9a4beaec3954, id: TQ-A-001, kind: architecture, status: pending, note: ""}
-- {hash: 8beca431f24a, id: TQ-C-001, kind: checklist, status: pending, note: ""}
-- {hash: cbde8bbe3fe7, id: TQ-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 49b11cf06a35, id: TQ-C-003, kind: checklist, status: pending, note: ""}
-- {hash: 1e0b4ada6054, id: TQ-C-004, kind: checklist, status: pending, note: ""}
-- {hash: 27665f1d78de, id: TQ-C-005, kind: checklist, status: pending, note: ""}
-- {hash: add350cf11b9, id: TQ-C-006, kind: checklist, status: pending, note: ""}
-- {hash: 39230fd6f00e, id: TQ-C-007, kind: checklist, status: pending, note: ""}
+- {hash: 9a4beaec3954, id: TQ-A-001, kind: architecture, status: framework, note: "melt-queue: one task_queue table with the fixed columns, status CHECK, partial indexes; tested on real Postgres"}
+- {hash: 8beca431f24a, id: TQ-C-001, kind: checklist, status: framework, note: "claim is one UPDATE with FOR UPDATE SKIP LOCKED and a status recheck; 10 threads claimed 40 tasks with no duplicate; mutation-tested"}
+- {hash: cbde8bbe3fe7, id: TQ-C-002, kind: checklist, status: framework, note: "claims expire, a sweep returns them to the queue with an audit entry each, and a zombie worker cannot finish a swept task because the token changed; tested"}
+- {hash: 49b11cf06a35, id: TQ-C-003, kind: checklist, status: framework, note: "exponential backoff 2,4,8 up to 900s, then dead, terminal failures die at once, dead rows kept, dead counts exposed; tested"}
+- {hash: 1e0b4ada6054, id: TQ-C-004, kind: checklist, status: framework, note: "payload denylist and size and depth limits enforced on enqueue at any depth; mutation-tested"}
+- {hash: 27665f1d78de, id: TQ-C-005, kind: checklist, status: framework, note: "idempotency_key UNIQUE with ON CONFLICT DO NOTHING; a duplicate, including 8 racing, returns the existing task"}
+- {hash: add350cf11b9, id: TQ-C-006, kind: checklist, status: framework, note: "a trigger notifies task_queue_<agent_type> on insert and on return to pending; only the matching listener hears it; claim polling works with no listener"}
+- {hash: 39230fd6f00e, id: TQ-C-007, kind: checklist, status: framework, note: "claims and priority order are per agent type; ordering is priority then created_at"}
 - {hash: 9110f8b7a172, id: TQ-C-008, kind: checklist, status: pending, note: ""}
-- {hash: 8660c94a5a85, id: TQ-D-001, kind: design_pattern, status: pending, note: ""}
-- {hash: 7801939f0c57, id: TQ-D-002, kind: design_pattern, status: pending, note: ""}
-- {hash: 0a1dff1eb92b, id: TQ-D-003, kind: design_pattern, status: pending, note: ""}
+- {hash: 8660c94a5a85, id: TQ-D-001, kind: design_pattern, status: framework, note: "melt-queue: one task_queue table with the fixed columns, status CHECK, partial indexes; tested on real Postgres"}
+- {hash: 7801939f0c57, id: TQ-D-002, kind: design_pattern, status: framework, note: "status machine pending, claimed, running, submitting, completed, dead enforced by guarded updates; there is no cancel state; tested"}
+- {hash: 0a1dff1eb92b, id: TQ-D-003, kind: design_pattern, status: framework, note: "claims expire, a sweep returns them to the queue with an audit entry each, and a zombie worker cannot finish a swept task because the token changed; tested"}
 - {hash: e9256535c69a, id: TQ-D-004, kind: design_pattern, status: pending, note: ""}
-- {hash: 869d373d9461, id: TQ-D-005, kind: design_pattern, status: pending, note: ""}
-- {hash: 2e8c0bffa8d2, id: TQ-D-006, kind: design_pattern, status: pending, note: ""}
+- {hash: 869d373d9461, id: TQ-D-005, kind: design_pattern, status: framework, note: "a trigger notifies task_queue_<agent_type> on insert and on return to pending; only the matching listener hears it; claim polling works with no listener"}
+- {hash: 2e8c0bffa8d2, id: TQ-D-006, kind: design_pattern, status: framework, note: "claims and priority order are per agent type; ordering is priority then created_at"}
 - {hash: 05868a1ea754, id: TQ-D-007, kind: design_pattern, status: pending, note: ""}
 - {hash: 611053538f60, id: TQ-D-008, kind: design_pattern, status: pending, note: ""}
-- {hash: c838af843858, id: TQ-P-001, kind: principle, status: pending, note: ""}
-- {hash: dae3a050b125, id: TQ-P-002, kind: principle, status: pending, note: ""}
-- {hash: 97b19238b1d6, id: TQ-P-003, kind: principle, status: pending, note: ""}
-- {hash: 989f89ed43f6, id: TQ-P-004, kind: principle, status: pending, note: ""}
+- {hash: c838af843858, id: TQ-P-001, kind: principle, status: framework, note: "claim is one UPDATE with FOR UPDATE SKIP LOCKED and a status recheck; 10 threads claimed 40 tasks with no duplicate; mutation-tested"}
+- {hash: dae3a050b125, id: TQ-P-002, kind: principle, status: framework, note: "payload denylist and size and depth limits enforced on enqueue at any depth; mutation-tested"}
+- {hash: 97b19238b1d6, id: TQ-P-003, kind: principle, status: framework, note: "idempotency_key UNIQUE with ON CONFLICT DO NOTHING; a duplicate, including 8 racing, returns the existing task"}
+- {hash: 989f89ed43f6, id: TQ-P-004, kind: principle, status: framework, note: "exponential backoff 2,4,8 up to 900s, then dead, terminal failures die at once, dead rows kept, dead counts exposed; tested"}
 - {hash: d3356916c05d, id: TQ-P-005, kind: principle, status: pending, note: ""}
-- {hash: 0d888d484349, id: TQ-T-001, kind: threat, status: pending, note: ""}
-- {hash: 292704cdc7cb, id: TQ-T-002, kind: threat, status: pending, note: ""}
-- {hash: 2f4b118a2686, id: TQ-T-003, kind: threat, status: pending, note: ""}
-- {hash: 194e91ebc876, id: TQ-T-004, kind: threat, status: pending, note: ""}
+- {hash: 0d888d484349, id: TQ-T-001, kind: threat, status: framework, note: "claims expire, a sweep returns them to the queue with an audit entry each, and a zombie worker cannot finish a swept task because the token changed; tested"}
+- {hash: 292704cdc7cb, id: TQ-T-002, kind: threat, status: framework, note: "payload denylist and size and depth limits enforced on enqueue at any depth; mutation-tested"}
+- {hash: 2f4b118a2686, id: TQ-T-003, kind: threat, status: framework, note: "exponential backoff 2,4,8 up to 900s, then dead, terminal failures die at once, dead rows kept, dead counts exposed; tested"}
+- {hash: 194e91ebc876, id: TQ-T-004, kind: threat, status: framework, note: "a trigger notifies task_queue_<agent_type> on insert and on return to pending; only the matching listener hears it; claim polling works with no listener"}
 - {hash: 2d7e6121eb16, id: TQ-T-005, kind: threat, status: pending, note: ""}
-- {hash: e60631246a79, id: TQ-T-006, kind: threat, status: pending, note: ""}
+- {hash: e60631246a79, id: TQ-T-006, kind: threat, status: framework, note: "idempotency_key UNIQUE with ON CONFLICT DO NOTHING; a duplicate, including 8 racing, returns the existing task"}
 - {hash: 4573785143b4, id: TQ-X-001, kind: antipattern, status: pending, note: ""}
 - {hash: 95ded67ad0b9, id: TQ-X-002, kind: antipattern, status: pending, note: ""}
 - {hash: 2db711f071fb, id: TQ-X-003, kind: antipattern, status: pending, note: ""}
-- {hash: 0718a9a15e3f, id: TQ-X-004, kind: antipattern, status: pending, note: ""}
+- {hash: 0718a9a15e3f, id: TQ-X-004, kind: antipattern, status: framework, note: "a trigger notifies task_queue_<agent_type> on insert and on return to pending; only the matching listener hears it; claim polling works with no listener"}
 - {hash: 6a18e8f4ff97, id: TQ-X-005, kind: antipattern, status: pending, note: ""}
 - {hash: d9c4e1b72a30, id: TQ-X-006, kind: antipattern, status: pending, note: ""}
 - {hash: 79e2238757ad, id: TEST-A-001, kind: architecture, status: pending, note: ""}

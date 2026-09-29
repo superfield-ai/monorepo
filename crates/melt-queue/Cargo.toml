@@ -1,7 +1,17 @@
 [package]
 name = "melt-queue"
-description = "Task queue interface for melt services (blueprint: task-queue)."
+description = "Single-table Postgres task queue: atomic claim, idempotency keys, bounded retries, stale-claim sweep."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+melt-core = { path = "../melt-core" }
+melt-data = { path = "../melt-data" }
+melt-pg = { path = "../melt-pg" }
+serde_json = "1"
+
+[dev-dependencies]
+melt-cred = { path = "../melt-cred" }
+melt-runtime = { path = "../melt-runtime" }
