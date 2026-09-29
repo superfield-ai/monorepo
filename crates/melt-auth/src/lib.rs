@@ -6,12 +6,14 @@
 //! `agents` (registry and issuance path, human-only, audited, revoke-on-change), and
 //! `twins` (credentials good for one digital twin only, revoked at teardown).
 //! `mnemonic` (BIP-39 recovery phrases) and `recovery` (the shard: phrase plus second factor through Argon2id).
-//! Not built yet: passkeys, cookies, recovery storage and the re-enrollment flow, M-of-N.
+//! `recovery_flow` (storage, audited recovery, revoke and notify devices, single-use re-enrollment grant).
+//! Not built yet: passkeys, cookies, M-of-N support recovery.
 
 pub mod agents;
 pub mod authenticator;
 pub mod mnemonic;
 pub mod ratelimit;
 pub mod recovery;
+pub mod recovery_flow;
 pub mod token;
 pub mod twins;

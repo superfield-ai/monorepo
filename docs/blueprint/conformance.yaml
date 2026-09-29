@@ -68,7 +68,7 @@ rules:
 - {hash: be4504ccae63, id: AUTH-C-014, kind: checklist, status: pending, note: ""}
 - {hash: 0fe3d1d82901, id: AUTH-C-015, kind: checklist, status: pending, note: ""}
 - {hash: 57d0563b2774, id: AUTH-C-016, kind: checklist, status: pending, note: ""}
-- {hash: 92bdfe5b1bd8, id: AUTH-C-017, kind: checklist, status: pending, note: ""}
+- {hash: 92bdfe5b1bd8, id: AUTH-C-017, kind: checklist, status: framework, note: "recovery_flow notifies every enrolled device before the grant is filed, audits a device that cannot be reached, and rolls back if devices cannot be revoked; tested with a fake device store"}
 - {hash: fb3677b0b045, id: AUTH-C-018, kind: checklist, status: pending, note: ""}
 - {hash: 81b4e68a86cf, id: AUTH-C-019, kind: checklist, status: pending, note: ""}
 - {hash: 31e5409b6092, id: AUTH-C-020, kind: checklist, status: pending, note: ""}
@@ -90,7 +90,7 @@ rules:
 - {hash: f44eec767f47, id: AUTH-D-004, kind: design_pattern, status: framework, note: "Principal::attribution and Accessor::worker record the person and the worker; the audit log stores on_behalf_of and actor_kind worker; tested"}
 - {hash: bb7657f78351, id: AUTH-D-005, kind: design_pattern, status: framework, note: "twin credentials carry a twin claim; a production Authenticator refuses them and a twin Authenticator accepts only its own twin's; checked before any store lookup; mutation-tested"}
 - {hash: 9011fdadc942, id: AUTH-D-006, kind: design_pattern, status: pending, note: ""}
-- {hash: 583a1a04f43b, id: AUTH-D-007, kind: design_pattern, status: pending, note: ""}
+- {hash: 583a1a04f43b, id: AUTH-D-007, kind: design_pattern, status: framework, note: "melt-auth::recovery and recovery_flow: phrase plus second factor open a sealed shard the server cannot open; success spends it, revokes devices, and files a single-use grant; the passkey store plugs in through the Devices trait"}
 - {hash: e6c8393de085, id: AUTH-D-008, kind: design_pattern, status: pending, note: ""}
 - {hash: 61846075d02a, id: AUTH-D-009, kind: design_pattern, status: framework, note: "an unreachable revocation store denies the request; tested"}
 - {hash: 24cd299b632f, id: AUTH-P-001, kind: principle, status: pending, note: ""}
