@@ -146,6 +146,7 @@ pub struct AttemptEngine {
     /// this, cancellation could free a slot and delete a workspace while a
     /// submitted step was still running in it.
     attempt_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
+    cancel_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
     step_runner: Arc<dyn StepRunner>,
     docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -313,6 +314,7 @@ impl AttemptEngine {
             run_root,
             state: Mutex::new(EngineState::default()),
             attempt_locks: Mutex::new(HashMap::new()),
+            cancel_locks: Mutex::new(HashMap::new()),
             step_runner: Arc::new(ConfinedStepRunner),
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
@@ -447,7 +449,7 @@ impl AttemptEngine {
                     record.finished_at = Some(now);
                     record.updated_at = now;
                     let _ = self.durable.save_attempt(&record);
-                    self.cleanup_attempt(&record);
+                    self.cleanup_attempt(&mut record);
                     reconciled += 1;
                     continue;
                 }
@@ -481,7 +483,7 @@ impl AttemptEngine {
                 self.durable
                     .save_attempt(&record)
                     .map_err(|e| format!("cannot save reconciled attempt: {}", e))?;
-                self.cleanup_attempt(&record);
+                self.cleanup_attempt(&mut record);
             } else if record.status != AttemptStatus::Reconciling {
                 record.status = AttemptStatus::Reconciling;
                 record.updated_at = now;
@@ -502,6 +504,17 @@ impl AttemptEngine {
 
     fn attempt_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {
         let mut locks = self.attempt_locks.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&execution_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(execution_id, Arc::downgrade(&lock));
+        lock
+    }
+
+    fn cancel_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {
+        let mut locks = self.cancel_locks.lock().unwrap();
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(&execution_id).and_then(Weak::upgrade) {
             return lock;
@@ -800,7 +813,7 @@ impl AttemptEngine {
         Ok((workspace.display().to_string(), object_format))
     }
 
-    fn remove_workspace(&self, project_id: &str, execution_id: OperationId) {
+    fn remove_workspace(&self, project_id: &str, execution_id: OperationId) -> Result<(), String> {
         // Derive both paths from authority-owned identifiers. A caller-owned
         // developer workspace is never a cleanup target, even if its string
         // happens to share a prefix with run_root.
@@ -810,13 +823,20 @@ impl AttemptEngine {
             .join(execution_id.to_string());
         let clone = self.clone_path(project_id);
         if workspace.join(".git").exists() {
-            let _ = forge_git::git_worktree_remove_in(
+            let res = forge_git::git_worktree_remove_in(
                 clone.to_str().unwrap_or_default(),
                 workspace.to_str().unwrap_or_default(),
             );
+            if !res {
+                return Err("failed to remove git worktree".to_string());
+            }
             forge_git::git_worktree_prune_in(clone.to_str().unwrap_or_default());
         }
-        let _ = std::fs::remove_dir_all(workspace);
+        if workspace.exists() {
+            std::fs::remove_dir_all(&workspace)
+                .map_err(|e| format!("failed to remove workspace directory: {}", e))?;
+        }
+        Ok(())
     }
 
     /// The step image: the built image when preparation built one, else the
@@ -1257,9 +1277,13 @@ impl AttemptEngine {
 
     /// Finalize a terminal attempt: remove the flowd-owned workspace,
     /// release the project's one slot, and settle the operation journal.
-    fn cleanup_attempt(&self, record: &AttemptRecord) {
+    fn cleanup_attempt(&self, record: &mut AttemptRecord) {
         if record.manifest.gate_eligible {
-            self.remove_workspace(&record.project_id, record.execution_id);
+            if let Err(e) = self.remove_workspace(&record.project_id, record.execution_id) {
+                record.status = AttemptStatus::Unknown;
+                record.failure_reason = Some(format!("cleanup failed: {}", e));
+                let _ = self.save(record);
+            }
         }
         self.release_slot(&record.project_id, record.execution_id);
         match record.status {
@@ -1267,9 +1291,8 @@ impl AttemptEngine {
                 if let Some(rk) = &self.receipt_key {
                     let now = (self.clock)();
                     if let Ok(receipt) = rk.sign_attempt(record, now, true) {
-                        let mut updated = record.clone();
-                        updated.receipt = Some(receipt);
-                        let _ = self.save(&updated);
+                        record.receipt = Some(receipt);
+                        let _ = self.save(record);
                     }
                 }
                 self.transition_operation(
@@ -1281,6 +1304,12 @@ impl AttemptEngine {
                 self.transition_operation(
                     record.execution_id,
                     forge_flowd_protocol::OperationStatus::Cancelled,
+                );
+            }
+            AttemptStatus::Unknown => {
+                self.transition_operation(
+                    record.execution_id,
+                    forge_flowd_protocol::OperationStatus::Unknown,
                 );
             }
             _ => {
@@ -1448,7 +1477,7 @@ impl ExecutionBackend for AttemptEngine {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
                 if intent.workspace.is_none() {
-                    self.remove_workspace(&project.project_id, execution_id);
+                    let _ = self.remove_workspace(&project.project_id, execution_id);
                 }
                 self.release_slot(&project.project_id, execution_id);
                 self.transition_operation(
@@ -1494,7 +1523,7 @@ impl ExecutionBackend for AttemptEngine {
                     }
                 }
                 let _ = self.save(&record);
-                self.cleanup_attempt(&record);
+                self.cleanup_attempt(&mut record);
                 return Err(ProtocolError::StalePrecondition(
                     record.failure_reason.clone().unwrap_or_default(),
                 ));
@@ -1519,7 +1548,7 @@ impl ExecutionBackend for AttemptEngine {
                     }
                 }
                 let _ = self.save(&record);
-                self.cleanup_attempt(&record);
+                self.cleanup_attempt(&mut record);
                 return Err(ProtocolError::StalePrecondition(
                     record.failure_reason.clone().unwrap_or_default(),
                 ));
@@ -1569,7 +1598,7 @@ impl ExecutionBackend for AttemptEngine {
                 record.finished_at = Some(now);
                 record.updated_at = now;
                 let _ = self.save(&record);
-                self.cleanup_attempt(&record);
+                self.cleanup_attempt(&mut record);
                 return Err(ProtocolError::ExecutionFailed(why));
             }
         };
@@ -1648,7 +1677,7 @@ impl ExecutionBackend for AttemptEngine {
             record.finished_at = Some(now);
             record.updated_at = now;
             let _ = self.save(&record);
-            self.cleanup_attempt(&record);
+            self.cleanup_attempt(&mut record);
             return Err(ProtocolError::ExecutionFailed(msg));
         }
 
@@ -1712,7 +1741,7 @@ impl ExecutionBackend for AttemptEngine {
 
         let terminal = record.status.is_terminal();
         if terminal {
-            self.cleanup_attempt(&record);
+            self.cleanup_attempt(&mut record);
         }
         // A terminal attempt has nothing left to submit; a live one names
         // the steps that still stand between it and a passing result.
@@ -1740,8 +1769,8 @@ impl ExecutionBackend for AttemptEngine {
     }
 
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError> {
-        let attempt_lock = self.attempt_lock(execution_id);
-        let _attempt_guard = attempt_lock.lock().unwrap();
+        let cancel_lock = self.cancel_lock(execution_id);
+        let _cancel_guard = cancel_lock.lock().unwrap();
         let now = (self.clock)();
         let mut record = self.load(execution_id)?;
         if record.status.is_terminal() {
@@ -1798,8 +1827,8 @@ impl ExecutionBackend for AttemptEngine {
             }
         }
         self.save(&record)?;
-        self.cleanup_attempt(&record);
-        Ok(AttemptStatus::Cancelled)
+        self.cleanup_attempt(&mut record);
+        Ok(record.status)
     }
 
     fn verify_candidate(
