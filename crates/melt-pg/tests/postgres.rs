@@ -1,102 +1,32 @@
 //! Runs against a real Postgres in a throwaway container on a random port (blueprint TEST-P-001, ENV-P-005).
-//! This helper moves to `melt-runtime` when that crate can launch containers itself.
+//! The container comes from `melt_runtime::testpg`.
 //! Set `MELT_REQUIRE_DOCKER=1` in CI so a missing Docker fails the run instead of skipping.
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection, PgError};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const PASSWORD: &str = "melt-test-password";
+use melt_runtime::testpg::{start_or_skip, TestPg, DATABASE, USER};
 
-struct TestPg {
-    id: String,
-    port: u16,
-}
-
-impl TestPg {
-    fn start() -> Option<TestPg> {
-        let run = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--rm",
-                "-e",
-                &format!("POSTGRES_PASSWORD={PASSWORD}"),
-                "-p",
-                "127.0.0.1::5432",
-                "postgres:16",
-            ])
-            .output()
-            .ok()?;
-        if !run.status.success() {
-            eprintln!(
-                "docker run failed: {}",
-                String::from_utf8_lossy(&run.stderr)
-            );
-            return None;
-        }
-        let id = String::from_utf8_lossy(&run.stdout).trim().to_string();
-        let mapped = Command::new("docker")
-            .args(["port", &id, "5432/tcp"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&mapped.stdout);
-        let port: u16 = text
-            .lines()
-            .next()?
-            .rsplit(':')
-            .next()?
-            .trim()
-            .parse()
-            .ok()?;
-        let pg = TestPg { id, port };
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if Connection::connect(&pg.options("postgres", PASSWORD)).is_ok() {
-                return Some(pg);
-            }
-            if Instant::now() > deadline {
-                panic!("postgres did not become ready");
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-    }
-
-    fn options(&self, user: &str, password: &str) -> ConnectOptions {
-        ConnectOptions {
-            host: "127.0.0.1".into(),
-            port: self.port,
-            user: user.into(),
-            password: Redacted::new(password.into()),
-            database: "postgres".into(),
-            timeout: Some(Duration::from_secs(10)),
-        }
-    }
-}
-
-impl Drop for TestPg {
-    fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", &self.id]).output();
+fn options(pg: &TestPg, password: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: Redacted::new(password.into()),
+        database: DATABASE.into(),
+        timeout: Some(Duration::from_secs(10)),
     }
 }
 
 fn pg() -> Option<TestPg> {
-    let started = TestPg::start();
-    if started.is_none() {
-        assert!(
-            std::env::var("MELT_REQUIRE_DOCKER").is_err(),
-            "docker is required but unavailable"
-        );
-        eprintln!("SKIPPED: docker unavailable");
-    }
-    started
+    start_or_skip()
 }
 
 #[test]
 fn postgres_behaviour() {
     let Some(pg) = pg() else { return };
-    let mut c = Connection::connect(&pg.options("postgres", PASSWORD)).expect("connect");
+    let mut c = Connection::connect(&options(&pg, &pg.password)).expect("connect");
 
     // Parameters: text, integer cast, NULL, and a value that would break naive SQL formatting.
     let hostile = "x'); drop table t; --";
@@ -159,7 +89,7 @@ fn postgres_behaviour() {
 #[test]
 fn wrong_password_is_rejected() {
     let Some(pg) = pg() else { return };
-    let e = Connection::connect(&pg.options("postgres", "not-the-password"))
+    let e = Connection::connect(&options(&pg, "not-the-password"))
         .err()
         .expect("must fail");
     assert_eq!(e.sqlstate(), Some("28P01"), "{e}");
@@ -168,8 +98,8 @@ fn wrong_password_is_rejected() {
 #[test]
 fn listen_notify_delivers_across_connections() {
     let Some(pg) = pg() else { return };
-    let mut listener = Connection::connect(&pg.options("postgres", PASSWORD)).unwrap();
-    let mut sender = Connection::connect(&pg.options("postgres", PASSWORD)).unwrap();
+    let mut listener = Connection::connect(&options(&pg, &pg.password)).unwrap();
+    let mut sender = Connection::connect(&options(&pg, &pg.password)).unwrap();
     listener.batch_execute("listen task_queue_coder").unwrap();
 
     assert_eq!(

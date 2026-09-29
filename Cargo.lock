@@ -227,6 +227,7 @@ version = "0.1.0"
 dependencies = [
  "hmac",
  "melt-core",
+ "melt-runtime",
  "pbkdf2",
  "sha2",
 ]
