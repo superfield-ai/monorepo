@@ -143,7 +143,7 @@ rules:
 - {hash: 95ffe3fd6a11, id: DATA-C-017, kind: checklist, status: pending, note: ""}
 - {hash: 37bcb53d30b5, id: DATA-C-018, kind: checklist, status: pending, note: ""}
 - {hash: 5530e7aa04c0, id: DATA-C-019, kind: checklist, status: pending, note: ""}
-- {hash: 3b73081ac738, id: DATA-C-020, kind: checklist, status: pending, note: ""}
+- {hash: 3b73081ac738, id: DATA-C-020, kind: checklist, status: framework, note: "failed post-check and failed statements roll back with nothing recorded; retry after a fix succeeds; tested"}
 - {hash: 0ee540d1f066, id: DATA-C-021, kind: checklist, status: pending, note: ""}
 - {hash: 83c607c6aff9, id: DATA-C-022, kind: checklist, status: framework, note: "audit_w gets INSERT only via default privileges; UPDATE, DELETE, TRUNCATE, SELECT, DDL denied in tests/init.rs"}
 - {hash: 022223e5985e, id: DATA-C-023, kind: checklist, status: pending, note: ""}
@@ -173,7 +173,7 @@ rules:
 - {hash: 2c8d69220e89, id: DATA-D-011, kind: design_pattern, status: pending, note: ""}
 - {hash: ca5f8232e396, id: DATA-D-012, kind: design_pattern, status: pending, note: ""}
 - {hash: c5e9baf55574, id: DATA-D-013, kind: design_pattern, status: deviation, note: "layer two runs in the admin db-init job, not at app startup; see docs/decisions.md 2026-09-29"}
-- {hash: 4527709a85b6, id: DATA-D-014, kind: design_pattern, status: pending, note: ""}
+- {hash: 4527709a85b6, id: DATA-D-014, kind: design_pattern, status: framework, note: "melt-data::migrate: NNN_description ids, five compatibility boxes plus rollback note enforced before any database work, pre-check, idempotent up, post-check, record only after post-check; tests on real Postgres"}
 - {hash: 4fc0f92e5f53, id: DATA-D-015, kind: design_pattern, status: pending, note: ""}
 - {hash: a2724a897352, id: DATA-D-016, kind: design_pattern, status: pending, note: ""}
 - {hash: d7eca61da7e1, id: DATA-P-001, kind: principle, status: framework, note: "melt-pg::Pools requires distinct roles and databases; tested against real Postgres"}
@@ -275,7 +275,7 @@ rules:
 - {hash: 7c658e789c07, id: DEPLOY-P-007, kind: principle, status: pending, note: ""}
 - {hash: 4913a0616eea, id: DEPLOY-P-008, kind: principle, status: pending, note: ""}
 - {hash: 584e64645b8f, id: DEPLOY-P-009, kind: principle, status: pending, note: ""}
-- {hash: b2c3d4e5f6a1, id: DEPLOY-P-010, kind: principle, status: pending, note: ""}
+- {hash: b2c3d4e5f6a1, id: DEPLOY-P-010, kind: principle, status: framework, note: "migrations are forward-only; the runner has no down path; failure rolls the transaction back"}
 - {hash: c3d4e5f6a1b2, id: DEPLOY-P-011, kind: principle, status: pending, note: ""}
 - {hash: d4e5f6a1b2c3, id: DEPLOY-P-012, kind: principle, status: pending, note: ""}
 - {hash: e5f6a1b2c3d4, id: DEPLOY-P-013, kind: principle, status: pending, note: ""}

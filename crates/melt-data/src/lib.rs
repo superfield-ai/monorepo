@@ -5,5 +5,6 @@
 pub mod audit;
 pub mod init;
 pub mod jsonschema;
+pub mod migrate;
 pub mod registry;
 pub mod schema;

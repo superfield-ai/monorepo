@@ -58,3 +58,11 @@ Open: `melt-data` builds the `audit_w` pool from caller-supplied options, so IMP
 ## 2026-09-29: test containers start one at a time per test binary, with a 240 second readiness limit
 Choice: `testpg` takes a process-wide lock while a container initialises, and waits up to 240 seconds.
 Reason: on a shared, loaded host (load average above 30 today) eight tests starting Postgres at once starved each other and hit the old 60 second limit. Serialising startup keeps the load flat. Tests still run their bodies in parallel.
+
+## 2026-09-29: each migration runs in one transaction by default
+Choice: `melt_data::migrate` wraps a migration's `up` statements, post-check, and record in one transaction. `transactional: false` opts out for statements like `CREATE INDEX CONCURRENTLY`.
+Alternatives: the blueprint's plain sequence (pre-check, up, post-check, record) with no transaction.
+Reason: a failed post-check then leaves nothing behind instead of a half-applied migration that must be retried by idempotence alone. The blueprint's outcome (not recorded, retry after fix) still holds. Also: the runner refuses a database that has applied a migration it does not know, so an older migrator cannot run against a newer schema. It takes a session advisory lock so two migrators cannot race.
+
+## 2026-09-29: a test helper bug hid false passes, and the fix added a positive control
+While writing the migrator tests, `table_exists` compared Postgres's boolean text (`t` or `f`) to `"true"`. Every negative assertion (`!table_exists(...)`) passed for free. Three positive assertions caught it. The helper now casts to text properly and a test proves it can answer both yes and no. Rule for the loop: any helper behind a negative assertion needs a test showing it can also return the positive answer.
