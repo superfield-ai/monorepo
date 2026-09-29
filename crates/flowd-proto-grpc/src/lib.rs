@@ -1076,7 +1076,7 @@ mod tests {
             digest,
             FlowdService::intent_canonical_digest(
                 &spec,
-                "/mutable/workspace",
+                "workspace-123",
                 "refs/heads/main",
                 "refs/heads/staging/one",
                 &"a".repeat(40),

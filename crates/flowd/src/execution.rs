@@ -1854,7 +1854,18 @@ impl AttemptEngine {
         // what keeps it out of gate evidence.
         let gate_eligible = intent.workspace.is_none();
         let (workspace, object_format) = match &intent.workspace {
-            Some(path) => (path.clone(), "developer-workspace".to_string()),
+            Some(path) => {
+                let p = Path::new(path);
+                let is_isolated = p.starts_with(&self.run_root);
+                let is_handle = p.iter().count() == 1 && !path.contains('/') && !path.contains('\\');
+                if !is_isolated && !is_handle {
+                    return Err(ProtocolError::InvalidRequest(format!(
+                        "workspace must be an authority-issued handle or strictly isolated root, got: {}",
+                        path
+                    )));
+                }
+                (path.clone(), "developer-workspace".to_string())
+            }
             None => {
                 let _ = self.resolve_source(project, &spec.source_oid)?;
                 self.create_workspace(project, execution_id, &spec.source_oid)?
