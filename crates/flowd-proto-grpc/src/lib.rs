@@ -639,9 +639,79 @@ impl Flowd for FlowdService {
 
     async fn submit_run(
         &self,
-        _request: TonicRequest<SubmitRunRequest>,
+        request: TonicRequest<SubmitRunRequest>,
     ) -> Result<TonicResponse<SubmitRunResponse>, Status> {
-        Err(Status::unimplemented("unsupported"))
+        let token = Self::extract_bearer_token(&request)?;
+        let inner = request.into_inner();
+        let spec: ExecutionSpec = inner
+            .spec
+            .ok_or_else(|| Status::invalid_argument("missing execution spec"))?
+            .into();
+        let idempotency_key = inner.idempotency_key;
+
+        let canonical_digest = {
+            let json = serde_json::to_string(&spec).unwrap_or_default();
+            session::hex_encode(&session::sha256_digest(json.as_bytes()))
+        };
+
+        if let Some(execution_id_pb) = inner.execution_id {
+            let execution_id: OperationId = execution_id_pb.into();
+            let step_id = inner.step_id;
+            let backend = self.execution_backend_required()?.clone();
+
+            let (op_id, recovered, session_id) = self.session_store.admit_operation(
+                &token,
+                "run.submit",
+                Some(&spec.project_id),
+                &format!("{}:step:{}", idempotency_key, step_id),
+                &canonical_digest,
+                false,
+            )?;
+            if recovered {
+                let backend_clone = backend.clone();
+                let record = tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
+                    .await
+                    .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                    .map_err(Self::status_from_protocol_error)?;
+                
+                let step = record.steps.into_iter().find(|s| s.step_id == step_id);
+                let exit_code = step.and_then(|s| s.exit_code).unwrap_or(-1);
+                
+                return Ok(TonicResponse::new(SubmitRunResponse {
+                    operation_id: Some(op_id.into()),
+                    error: None,
+                    step_exit_code: exit_code,
+                    attempt_terminal: record.status.is_terminal(),
+                    attempt_status: record.status.as_str().to_string(),
+                    remaining_step_ids: record.manifest.required_step_ids,
+                }));
+            }
+            let intent = forge_flowd_protocol::SubmitStepIntent {
+                execution_id,
+                step_id,
+                session_id,
+                now: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                operation_id: Some(op_id),
+            };
+            let backend_clone = backend.clone();
+            let outcome = tokio::task::spawn_blocking(move || backend_clone.submit_step(&intent))
+                .await
+                .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                .map_err(Self::status_from_protocol_error)?;
+            return Ok(TonicResponse::new(SubmitRunResponse {
+                operation_id: Some(op_id.into()),
+                error: None,
+                step_exit_code: outcome.exit_code.unwrap_or(-1),
+                attempt_terminal: outcome.attempt_status.is_terminal(),
+                attempt_status: outcome.attempt_status.as_str().to_string(),
+                remaining_step_ids: outcome.remaining_step_ids,
+            }));
+        }
+
+        Err(Status::unimplemented("submit_run without execution_id is no longer supported in v2"))
     }
 
     async fn perform_gate(

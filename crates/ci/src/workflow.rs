@@ -421,6 +421,7 @@ fn ci_exec_workflow_v2(
         let mut overall_exit_code = Some(0);
         let mut step_outcomes = Vec::new();
         let mut failed_step = None;
+        let mut final_terminal = false;
         let start_time = now_secs();
 
         for step in request.steps {
@@ -449,12 +450,19 @@ fn ci_exec_workflow_v2(
                 "success": success,
             }));
 
+            final_terminal = sub.attempt_terminal;
+
             if !success {
                 overall_success = false;
                 overall_exit_code = sub.exit_code;
                 failed_step = Some(step.name.clone());
                 break;
             }
+        }
+
+        if overall_success && !final_terminal {
+            overall_success = false;
+            overall_exit_code = Some(-1);
         }
 
         let ended_all = now_secs();
