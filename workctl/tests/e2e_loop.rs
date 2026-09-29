@@ -54,30 +54,8 @@ use std::time::{Duration, Instant};
 /// it — it sits beside this test binary in the target directory, exactly as
 /// `merge_contract.rs`'s own copy of this function documents.
 fn forgectl() -> PathBuf {
-    let workctl = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
-    let mut path = workctl.clone();
+    let mut path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_workctl"));
     path.set_file_name(format!("forgectl{}", std::env::consts::EXE_SUFFIX));
-
-    if !path.exists() {
-        let is_release = workctl.to_string_lossy().contains("/release/") 
-            || workctl.to_string_lossy().contains("\\release\\");
-            
-        let mut args = vec!["build", "-p", "forgectl", "--bin", "forgectl"];
-        if is_release {
-            args.push("--release");
-        }
-
-        let status = Command::new(env!("CARGO"))
-            .args(&args)
-            .status()
-            .expect("failed to run cargo build");
-        assert!(
-            status.success(),
-            "cargo {:?} failed",
-            args
-        );
-    }
-
     assert!(
         path.exists(),
         "forgectl not found at {} — build the workspace first",
