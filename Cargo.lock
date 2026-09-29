@@ -231,6 +231,10 @@ name = "melt-http"
 version = "0.1.0"
 
 [[package]]
+name = "melt-json"
+version = "0.1.0"
+
+[[package]]
 name = "melt-pg"
 version = "0.1.0"
 dependencies = [

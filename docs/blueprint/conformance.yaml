@@ -507,7 +507,7 @@ rules:
 - {hash: 615ec2ed7698, id: IMPL-ARCH-RS-013, kind: implementation, status: pending, note: ""}
 - {hash: 2c3cda54781e, id: IMPL-ARCH-RS-014, kind: implementation, status: pending, note: ""}
 - {hash: b4804925a566, id: IMPL-ARCH-RS-015, kind: implementation, status: pending, note: ""}
-- {hash: 9ceb4dd1e041, id: IMPL-ARCH-RS-016, kind: implementation, status: pending, note: ""}
+- {hash: 9ceb4dd1e041, id: IMPL-ARCH-RS-016, kind: implementation, status: deviation, note: "melt-json replaces serde and serde_json: strict RFC 8259 parser, canonical output; see docs/decisions.md"}
 - {hash: 835b5da75146, id: IMPL-ARCH-RS-017, kind: implementation, status: pending, note: ""}
 - {hash: 8d088273a850, id: IMPL-ARCH-RS-018, kind: implementation, status: pending, note: ""}
 - {hash: 412c1d9096ba, id: IMPL-ARCH-RS-019, kind: implementation, status: pending, note: ""}

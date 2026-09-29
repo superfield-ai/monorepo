@@ -26,3 +26,8 @@ Reason: matches the owner's request to use flowd, and follows robotmoney's findi
 Choice: YAML for compatibility with robotmoney and flowd tooling, parsed by a small in-house parser that refuses anchors, tags, merge keys, and flow style.
 Alternatives: a `serde_yaml` dependency; a line format like the conformance ledger.
 Reason: keeps the dependency list empty and the accepted grammar small enough to review.
+
+## 2026-09-29: melt-json replaces serde and serde_json
+Choice: a std-only strict JSON crate, added to the plan as `melt-json`. Objects are `BTreeMap`, so output is canonical. Duplicate keys are an error.
+Alternatives: depend on `serde` and `serde_json` (the rs blueprint files and wham use them).
+Reason: JSON arrives from clients, workers, and probes, so the accepted grammar must be small and strict. Canonical output helps hashing and signing. There is no derive macro, so types convert by hand. That cost is accepted for an empty dependency list. wham still brings serde into the demo only.
