@@ -241,3 +241,8 @@ Two choices came from the tests. A name such as `MELT_SECRETS_DIR` or `DB_PASSWO
 The rules are about what a manifest says. Whether a cluster enforces them is checked again against the live cluster by the deploy step. The ledger notes say "manifest level" so nobody reads them as live proof.
 A plain NetworkPolicy cannot limit egress to named hosts, so WORKER-C-024 needs a CNI with FQDN policy and stays pending.
 Mutation testing: 9 of 42 mutants survived or did not match first. Tests were added for two equal probe paths that hold no banned word, a default-deny that carries an egress rule, a frontend selector qualified by a namespace or an IP block, and the exact digest and image-name shapes.
+
+## 2026-09-29: jobs are their own component, not a kind of frontend
+The scheduler and the queue sweep need the database, and the worker may not have it. Labelling job pods as the frontend would have given them database access, but it would also have put them behind the frontend Service, so a request could land on a job. Jobs are a third component with their own label. The database policy admits the frontend and jobs by name, and the checker accepts exactly those two selectors, so a worker added later is still refused.
+Each job has its own service account and Secret, like every other workload, and the checker holds it to the same rules. Probes do not apply to a run-to-completion pod, and `concurrencyPolicy: Forbid` stops a slow sweep from overlapping the next one.
+Mutation testing: 16 of 18 job mutants died at once, and the two that the formatter hid were run again and died.

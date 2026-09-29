@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 
 pub const DB_PORT: u16 = 5432;
 pub const COMPONENTS: [&str; 3] = ["frontend", "worker", "db"];
+/// Scheduled jobs the app runs from its own image. Each is a CronJob with its own service account and Secret.
+pub const JOBS: [(&str, &str); 2] = [("flags-flip", "0 * * * *"), ("queue-sweep", "* * * * *")];
 const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 
 pub struct Spec {
@@ -135,6 +137,66 @@ fn workload(
     w
 }
 
+fn cronjob(app: &str, job: &str, schedule: &str, image: &str) -> Value {
+    let mut c = container(app, "job", image, 0);
+    let obj = c.as_object_mut().expect("container is an object");
+    for k in ["ports", "livenessProbe", "readinessProbe", "__secret"] {
+        obj.remove(k);
+    }
+    obj.insert("name".into(), json!(job));
+    obj.insert("args".into(), json!(["job", job]));
+    json!({
+        "apiVersion": "batch/v1",
+        "kind": "CronJob",
+        "metadata": {"name": format!("{app}-job-{job}"), "namespace": app, "labels": labels(app, "job")},
+        "spec": {
+            "schedule": schedule,
+            "concurrencyPolicy": "Forbid",
+            "successfulJobsHistoryLimit": 1,
+            "failedJobsHistoryLimit": 3,
+            "jobTemplate": {"spec": {"backoffLimit": 2, "template": {
+                "metadata": {"labels": labels(app, "job")},
+                "spec": {
+                    "restartPolicy": "OnFailure",
+                    "automountServiceAccountToken": false,
+                    "serviceAccountName": format!("{app}-job-{job}"),
+                    "securityContext": {"runAsNonRoot": true, "runAsUser": 10001, "seccompProfile": {"type": "RuntimeDefault"}},
+                    "containers": [c],
+                    "volumes": [{"name": "secrets", "secret": {"secretName": format!("{app}-job-{job}-secrets"), "defaultMode": 0o400}}],
+                },
+            }}},
+        },
+    })
+}
+
+/// The scheduled jobs: a service account and a CronJob each, database access for the job pods only through the
+/// same policy that admits the frontend, and no other door.
+fn add_jobs(app: &str, image: &str, docs: &mut Vec<Value>) {
+    for (job, schedule) in JOBS {
+        docs.push(json!({
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": {"name": format!("{app}-job-{job}"), "namespace": app},
+            "automountServiceAccountToken": false,
+        }));
+        docs.push(cronjob(app, job, schedule, image));
+    }
+    for d in docs.iter_mut() {
+        if kind(d) == "NetworkPolicy" && name(d) == "db-ingress-from-app-only" {
+            if let Some(from) = d
+                .pointer_mut("/spec/ingress/0/from")
+                .and_then(Value::as_array_mut)
+            {
+                from.push(json!({"podSelector": selector(app, "job")}));
+            }
+        }
+    }
+    docs.push(policy(app, "job-to-db-and-dns", json!({
+        "podSelector": selector(app, "job"),
+        "policyTypes": ["Egress"],
+        "egress": [{"to": [{"podSelector": selector(app, "db")}], "ports": [{"protocol": "TCP", "port": DB_PORT}]}, dns()],
+    })));
+}
+
 fn policy(app: &str, name: &str, spec: Value) -> Value {
     json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": name, "namespace": app}, "spec": spec})
 }
@@ -223,7 +285,7 @@ pub fn generate(spec: &Spec) -> Result<Vec<Value>, String> {
         "default-deny",
         json!({"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}),
     ));
-    docs.push(policy(app, "db-ingress-from-frontend-only", json!({
+    docs.push(policy(app, "db-ingress-from-app-only", json!({
         "podSelector": selector(app, "db"),
         "policyTypes": ["Ingress"],
         "ingress": [{"from": [{"podSelector": selector(app, "frontend")}], "ports": [{"protocol": "TCP", "port": DB_PORT}]}],
@@ -247,6 +309,7 @@ pub fn generate(spec: &Spec) -> Result<Vec<Value>, String> {
         "policyTypes": ["Egress"],
         "egress": [{"to": [{"podSelector": selector(app, "frontend")}], "ports": [{"protocol": "TCP", "port": spec.api_port}]}, dns()],
     })));
+    add_jobs(app, &spec.frontend_image, &mut docs);
     Ok(docs)
 }
 
@@ -282,11 +345,20 @@ fn component(d: &Value) -> Option<String> {
 }
 
 fn is_workload(d: &Value) -> bool {
-    matches!(kind(d), "Deployment" | "StatefulSet")
+    matches!(kind(d), "Deployment" | "StatefulSet" | "CronJob")
+}
+
+/// Where the pod template lives: directly under a Deployment or StatefulSet, and under the job template of a CronJob.
+fn tpl(d: &Value) -> &'static str {
+    if kind(d) == "CronJob" {
+        "/spec/jobTemplate/spec/template"
+    } else {
+        "/spec/template"
+    }
 }
 
 fn containers(d: &Value) -> Vec<&Value> {
-    d.pointer("/spec/template/spec/containers")
+    d.pointer(&format!("{}/spec/containers", tpl(d)))
         .and_then(Value::as_array)
         .map(|a| a.iter().collect())
         .unwrap_or_default()
@@ -295,7 +367,7 @@ fn containers(d: &Value) -> Vec<&Value> {
 fn secret_names(d: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(vols) = d
-        .pointer("/spec/template/spec/volumes")
+        .pointer(&format!("{}/spec/volumes", tpl(d)))
         .and_then(Value::as_array)
     {
         for v in vols {
@@ -434,10 +506,11 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                 probe_path(c, "livenessProbe"),
                 probe_path(c, "readinessProbe"),
             );
-            if c.get("livenessProbe").is_none() {
+            let is_job = kind(w) == "CronJob";
+            if !is_job && c.get("livenessProbe").is_none() {
                 out.push(format!("{at}: no liveness probe"));
             }
-            if c.get("readinessProbe").is_none() {
+            if !is_job && c.get("readinessProbe").is_none() {
                 out.push(format!("{at}: no readiness probe"));
             }
             if let (Some(l), Some(r)) = (&live, &ready) {
@@ -474,11 +547,11 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                 out.push(format!("{at}: capabilities must drop ALL and add none"));
             }
             let non_root = flag("runAsNonRoot", true)
-                || w.pointer("/spec/template/spec/securityContext/runAsNonRoot")
+                || w.pointer(&format!("{}/spec/securityContext/runAsNonRoot", tpl(w)))
                     .and_then(Value::as_bool)
                     == Some(true);
             let root_user = sc.and_then(|s| s.get("runAsUser")).and_then(Value::as_u64) == Some(0)
-                || w.pointer("/spec/template/spec/securityContext/runAsUser")
+                || w.pointer(&format!("{}/spec/securityContext/runAsUser", tpl(w)))
                     .and_then(Value::as_u64)
                     == Some(0);
             if !non_root || root_user {
@@ -503,11 +576,31 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                 }
             }
         }
-        if w.pointer("/spec/template/spec/automountServiceAccountToken")
+        if w.pointer(&format!("{}/spec/automountServiceAccountToken", tpl(w)))
             .and_then(Value::as_bool)
             != Some(false)
         {
             out.push(format!("{id}: automountServiceAccountToken must be false"));
+        }
+        if kind(w) == "CronJob" {
+            if w.pointer("/spec/concurrencyPolicy").and_then(Value::as_str) != Some("Forbid") {
+                out.push(format!(
+                    "{id}: concurrencyPolicy must be Forbid, so two runs never overlap"
+                ));
+            }
+            let restart = w
+                .pointer(&format!("{}/spec/restartPolicy", tpl(w)))
+                .and_then(Value::as_str);
+            if !matches!(restart, Some("OnFailure" | "Never")) {
+                out.push(format!("{id}: restartPolicy must be OnFailure or Never"));
+            }
+            let fields = w
+                .pointer("/spec/schedule")
+                .and_then(Value::as_str)
+                .map(|t| t.split_whitespace().count());
+            if fields != Some(5) {
+                out.push(format!("{id}: the schedule must have five fields"));
+            }
         }
         let secrets = secret_names(w);
         if secrets.len() > 1 {
@@ -598,14 +691,14 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                 let only_frontend = from.is_some_and(|f| {
                     !f.is_empty()
                         && f.iter().all(|s| {
-                            s.get("podSelector")
-                                .is_some_and(|ps| matches_component(ps, "frontend"))
-                                && s.get("namespaceSelector").is_none()
+                            s.get("podSelector").is_some_and(|ps| {
+                                matches_component(ps, "frontend") || matches_component(ps, "job")
+                            }) && s.get("namespaceSelector").is_none()
                                 && s.get("ipBlock").is_none()
                         })
                 });
                 if !only_frontend {
-                    out.push(format!("NetworkPolicy {} lets something other than the frontend reach the database", name(p)));
+                    out.push(format!("NetworkPolicy {} lets something other than the frontend and its own jobs reach the database", name(p)));
                 }
             }
         }
@@ -834,7 +927,9 @@ mod tests {
             [
                 "acme-frontend-secrets",
                 "acme-worker-secrets",
-                "acme-db-secrets"
+                "acme-db-secrets",
+                "acme-job-flags-flip-secrets",
+                "acme-job-queue-sweep-secrets"
             ]
         );
     }
@@ -1143,7 +1238,7 @@ mod tests {
         breaks(
             "db from frontend in any namespace",
             |d| {
-                find(d, "NetworkPolicy", "db-ingress-from-frontend-only")["spec"]["ingress"][0]
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]
                     ["from"][0]["namespaceSelector"] = json!({});
             },
             "other than the frontend",
@@ -1151,20 +1246,20 @@ mod tests {
         breaks(
             "db from frontend pods and an ip block",
             |d| {
-                find(d, "NetworkPolicy", "db-ingress-from-frontend-only")["spec"]["ingress"][0]
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]
                     ["from"][0]["ipBlock"] = json!({"cidr": "10.0.0.0/8"});
             },
             "other than the frontend",
         );
         breaks(
             "db policy gone",
-            |d| d.retain(|x| name(x) != "db-ingress-from-frontend-only"),
+            |d| d.retain(|x| name(x) != "db-ingress-from-app-only"),
             "who may reach the database",
         );
         breaks(
             "db from worker",
             |d| {
-                find(d, "NetworkPolicy", "db-ingress-from-frontend-only")["spec"]["ingress"][0]
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]
                     ["from"][0]["podSelector"]["matchLabels"][COMPONENT_LABEL] = json!("worker");
             },
             "other than the frontend",
@@ -1172,7 +1267,7 @@ mod tests {
         breaks(
             "db from anywhere",
             |d| {
-                find(d, "NetworkPolicy", "db-ingress-from-frontend-only")["spec"]["ingress"][0]
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]
                     .as_object_mut()
                     .unwrap()
                     .remove("from");
@@ -1182,7 +1277,7 @@ mod tests {
         breaks(
             "db from a namespace",
             |d| {
-                find(d, "NetworkPolicy", "db-ingress-from-frontend-only")["spec"]["ingress"][0]
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]
                     ["from"] = json!([{"namespaceSelector": {}}]);
             },
             "other than the frontend",
@@ -1190,7 +1285,7 @@ mod tests {
         breaks(
             "db from a cidr",
             |d| {
-                find(d, "NetworkPolicy", "db-ingress-from-frontend-only")["spec"]["ingress"][0]
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]
                     ["from"] = json!([{"ipBlock": {"cidr": "0.0.0.0/0"}}]);
             },
             "other than the frontend",
@@ -1198,8 +1293,7 @@ mod tests {
         breaks(
             "db from frontend and worker",
             |d| {
-                find(d, "NetworkPolicy", "db-ingress-from-frontend-only")["spec"]["ingress"][0]
-                    ["from"]
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]["from"]
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"podSelector": {"matchLabels": {COMPONENT_LABEL: "worker"}}}));
@@ -1288,6 +1382,195 @@ mod tests {
             assert!(secret_like(bad), "{bad}");
         }
         assert!(!secret_like("LOG_LEVEL") && !secret_like("PORT"));
+    }
+
+    fn job<'a>(d: &'a mut [Value], n: &str) -> &'a mut Value {
+        find(d, "CronJob", &format!("acme-job-{n}"))
+    }
+
+    #[test]
+    fn the_scheduled_jobs_are_generated_with_their_own_identity_and_no_probes() {
+        let mut d = docs();
+        for (name, schedule) in JOBS {
+            let j = job(&mut d, name);
+            assert_eq!(j["spec"]["schedule"], schedule);
+            assert_eq!(j["spec"]["concurrencyPolicy"], "Forbid");
+            let c = &j["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0];
+            assert_eq!(c["args"], json!(["job", name]));
+            assert!(
+                c.get("livenessProbe").is_none() && c.get("readinessProbe").is_none(),
+                "a job has no probes"
+            );
+            assert_eq!(c["image"], D1, "jobs run the app image, pinned by digest");
+        }
+        let sa: Vec<String> = d
+            .iter()
+            .filter(|x| kind(x) == "ServiceAccount")
+            .map(name)
+            .collect();
+        assert!(
+            sa.contains(&"acme-job-flags-flip".to_string())
+                && sa.contains(&"acme-job-queue-sweep".to_string())
+        );
+    }
+
+    #[test]
+    fn a_job_is_held_to_the_same_hardening_secret_and_digest_rules() {
+        fn tpl_of(d: &mut [Value]) -> &mut Value {
+            &mut job(d, "flags-flip")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        }
+        breaks(
+            "job tag",
+            |d| tpl_of(d)["containers"][0]["image"] = json!("reg.io/a:latest"),
+            "not an immutable digest",
+        );
+        breaks(
+            "job privileged",
+            |d| tpl_of(d)["containers"][0]["securityContext"]["privileged"] = json!(true),
+            "privileged",
+        );
+        breaks(
+            "job writable fs",
+            |d| {
+                tpl_of(d)["containers"][0]["securityContext"]["readOnlyRootFilesystem"] =
+                    json!(false)
+            },
+            "readOnlyRootFilesystem",
+        );
+        breaks(
+            "job root",
+            |d| tpl_of(d)["securityContext"]["runAsUser"] = json!(0),
+            "non-root",
+        );
+        breaks(
+            "job no cpu limit",
+            |d| {
+                tpl_of(d)["containers"][0]["resources"]["limits"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cpu");
+            },
+            "no cpu limit",
+        );
+        breaks(
+            "job token",
+            |d| tpl_of(d)["automountServiceAccountToken"] = json!(true),
+            "automountServiceAccountToken",
+        );
+        breaks(
+            "job shares a secret",
+            |d| tpl_of(d)["volumes"][0]["secret"]["secretName"] = json!("acme-frontend-secrets"),
+            "share the Secret acme-frontend-secrets",
+        );
+        breaks(
+            "job inline secret",
+            |d| {
+                tpl_of(d)["containers"][0]["env"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "API_TOKEN", "value": "x"}))
+            },
+            "holds a secret value",
+        );
+    }
+
+    #[test]
+    fn a_job_may_not_overlap_itself_restart_forever_or_run_on_a_broken_schedule() {
+        breaks(
+            "allow overlap",
+            |d| job(d, "flags-flip")["spec"]["concurrencyPolicy"] = json!("Allow"),
+            "concurrencyPolicy",
+        );
+        breaks(
+            "replace overlap",
+            |d| job(d, "flags-flip")["spec"]["concurrencyPolicy"] = json!("Replace"),
+            "concurrencyPolicy",
+        );
+        breaks(
+            "no policy",
+            |d| {
+                job(d, "flags-flip")["spec"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("concurrencyPolicy");
+            },
+            "concurrencyPolicy",
+        );
+        breaks(
+            "always restart",
+            |d| {
+                job(d, "flags-flip")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+                    ["restartPolicy"] = json!("Always")
+            },
+            "restartPolicy",
+        );
+        breaks(
+            "no restart policy",
+            |d| {
+                job(d, "flags-flip")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("restartPolicy");
+            },
+            "restartPolicy",
+        );
+        breaks(
+            "bad schedule",
+            |d| job(d, "flags-flip")["spec"]["schedule"] = json!("every hour"),
+            "five fields",
+        );
+        breaks(
+            "six fields",
+            |d| job(d, "flags-flip")["spec"]["schedule"] = json!("0 0 * * * *"),
+            "five fields",
+        );
+        breaks(
+            "no schedule",
+            |d| {
+                job(d, "flags-flip")["spec"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("schedule");
+            },
+            "five fields",
+        );
+        // Never is accepted as well as OnFailure.
+        let mut d = docs();
+        job(&mut d, "flags-flip")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+            ["restartPolicy"] = json!("Never");
+        assert_eq!(check(&d), Vec::<String>::new());
+    }
+
+    #[test]
+    fn job_pods_reach_the_database_and_nothing_routes_traffic_to_them() {
+        let d = docs();
+        let policy = d
+            .iter()
+            .find(|x| name(x) == "db-ingress-from-app-only")
+            .unwrap();
+        let from = policy["spec"]["ingress"][0]["from"].as_array().unwrap();
+        assert_eq!(from.len(), 2, "the frontend and the jobs, and nobody else");
+        assert!(d.iter().any(|x| name(x) == "job-to-db-and-dns"));
+        // No Service selects job pods, so a request can never land on one.
+        for svc in d.iter().filter(|x| kind(x) == "Service") {
+            assert_ne!(
+                svc["spec"]["selector"][COMPONENT_LABEL],
+                "job",
+                "{}",
+                name(svc)
+            );
+        }
+        // A worker entry next to the jobs is still refused.
+        breaks(
+            "worker joins the db policy",
+            |d| {
+                find(d, "NetworkPolicy", "db-ingress-from-app-only")["spec"]["ingress"][0]["from"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"podSelector": {"matchLabels": {COMPONENT_LABEL: "worker"}}}));
+            },
+            "other than the frontend and its own jobs",
+        );
     }
 
     #[test]
