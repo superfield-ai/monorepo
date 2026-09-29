@@ -251,3 +251,7 @@ Mutation testing: 16 of 18 job mutants died at once, and the two that the format
 A real unused-dependency tool needs a compiler pass. The lint asks a simpler question: does the crate's own source ever name the dependency? Run on melt, it found only the wham demo shell, which is wired for its future adapter. That low noise is why a text search is enough for now. The cost is a false negative when a dependency is named only in a comment, and a false positive when a dependency is used only through a macro that hides its name. Both are rare, and an exemption with a reason handles the second.
 The exemption lives in the manifest, next to the dependency, so a reader sees why it stays.
 Mutation testing: 2 of 10 mutants survived first: an empty exemption list and the lint being left out of `check_all`. Tests were added for both.
+
+## 2026-09-29: the prune report command stops on a malformed annotation
+The report exists to protect features from wrongful removal. An annotation that the scanner cannot read is the exact case that would let a protected feature appear as a candidate, so the command fails with the file and line instead of skipping it. The password comes from standard input like every other melt secret input.
+Mutation testing: 5 of 15 mutants survived first, one of them equivalent (`Vec::new()` against `vec![]`). Tests were added for the file limit at its boundary, the trimming of comma lists, and the word "never" for a surface with no real use.

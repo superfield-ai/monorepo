@@ -6,6 +6,7 @@ mod init_host;
 mod ledger;
 mod manifests;
 mod new;
+mod prune_cmd;
 mod runbook;
 mod runbook_run;
 
@@ -130,6 +131,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("prune") if args.get(1).map(String::as_str) == Some("report") => {
+            use std::io::Read;
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_err() {
+                eprintln!("error: could not read standard input");
+                return ExitCode::from(2);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            done(prune_cmd::cli(&args[2..], &input, now), |text| {
+                print!("{text}")
+            })
+        }
         Some("doctor") => {
             let root = args.get(1).map(String::as_str).unwrap_or(".");
             let found = doctor::check(Path::new(root), &doctor::path_dirs());
@@ -181,7 +197,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
     );
     ExitCode::from(2)
 }
