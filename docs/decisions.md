@@ -187,3 +187,8 @@ Mutation testing found three weak spots the first tests missed: the audit-first 
 The API reads status and pending counts through `task_queue_view_<type>`. Claiming still updates the base table, because a view cannot carry the claim's row lock and token. The blueprint asks that workers never see sensitive columns, and the view is one of two layers: the API decides what a response holds, and the view keeps sensitive columns out of the query results that feed it.
 A type with no view is refused rather than falling back to the table. Adding a type is then a deliberate step, as the blueprint intends.
 Mutation testing: 9 of 10 died first. The survivor was the `GRANT`, because default privileges already give the app role access. A test now uses a fresh role that has only the view grant, and proves it reads the view and is denied the base table.
+
+## 2026-09-29: flags keep times as unix seconds and enforce the 30 day rules twice
+The blueprint asks for a scheduled disable date as a database field. Times are stored as unix seconds, so tests inject a clock and hit the exact boundary second. Both 30 day rules are checked in the code, for a useful message, and by table constraints, so a direct insert cannot break them.
+Archiving, re-enabling, and the scheduler flip each run as one update whose WHERE clause names the state it expects, inside a transaction with its event. Two schedulers or two archivers cannot both win.
+Mutation testing: 4 of 23 mutants survived first. Two were hidden by the table constraint returning the same error class, so tests now assert the message from the code check. One was the boundary second of a complaint. One was a race that needed a slow update trigger to open the window.
