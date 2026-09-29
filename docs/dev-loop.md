@@ -1,0 +1,54 @@
+# melt dev loop
+
+Instructions for an autonomous agent working through `docs/engineering-plan.md`. Each iteration does one slice of work and commits it. The loop never stops to ask a question.
+
+## One iteration
+
+1. Read `docs/engineering-plan.md` section 10 (progress), `docs/blockers.md`, and `git log --oneline -10`.
+2. Pick the next slice. Follow the milestone order in section 5 of the plan. Inside a milestone, take the first exit-criteria rule that is not yet met. A slice is one crate feature that fits in one commit, such as "role pools" or "graph tables migration".
+3. Write the design note first if the crate has none: `docs/design/<crate>.md`, one page, enough for another agent to rewrite the crate.
+4. Write tests before or with the code. Use real dependencies. Postgres tests use the throwaway container helper. No mocks.
+5. Implement. Standard library first. A new external crate needs a line in `docs/deps.md` and must be on the named exception list. Otherwise write it.
+6. Run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. All must pass. Set `MELT_REQUIRE_DOCKER=1` for tests that need Docker.
+7. Update `docs/blueprint/conformance.yaml` for every rule the slice satisfies. Set `framework`, `scaffold`, `lint`, `app`, `deviation`, or `n/a`. A `deviation` or `n/a` entry needs a note. Run `cargo run -p melt-cli -- check`.
+8. Append one line to section 10 of the plan. Update the README status line.
+9. Commit with a message that says what and why. End it with the attribution line from the session. Do not push.
+10. Schedule the next iteration.
+
+## Deciding without asking
+
+- The plan's stated default wins. If the plan is silent, choose the option that keeps the dependency list shortest and satisfies the blueprint domain rule.
+- Record every non-obvious choice in `docs/decisions.md`: date, choice, alternatives, reason. Do this in the same commit.
+- If a blueprint rule conflicts with the plan, use the reading in plan section 8. If that table is silent, add a row.
+- Never wait on a human. Never ask a question.
+
+## Blockers
+
+A blocker is something the loop cannot finish alone: a missing credential, an external account, hardware, or a choice that only the owner can make and that changes the direction of the project.
+
+- Write it to `docs/blockers.md` with the slice, what was tried, and what is needed.
+- Skip that slice and take the next one.
+- If a slice fails three iterations in a row, treat it as a blocker.
+- If every remaining slice is blocked, stop the loop and say so in one message.
+
+## Limits
+
+- Work only inside `/drive2/home/lucas/superfield/melt`.
+- Do not modify sibling repos: ccsd, anomaly, fastenv, ctl, blueprint, wham. Read them as patterns.
+- Do not push, force anything, delete branches, or rewrite history.
+- Never rewrite cryptography, TLS, or the kernel. Use the exception crates.
+- Never put a secret in a file, a log, argv, or a commit.
+- Clean up every container the tests start.
+- Docker use is limited to throwaway test containers with a random port on 127.0.0.1.
+- Stop the loop when all milestones M0 to M11 have met their exit criteria and `melt check --strict` passes.
+
+## Order of work
+
+Follows section 5 of the plan. Current queue, in order:
+
+1. M1: TLS for `melt-pg`, role pools, `melt-runtime` ephemeral Postgres, `melt-data` (graph tables, registry, JSON Schema validation, migrator, audit-first reads).
+2. M3 and M2 in parallel order: `melt-http`, `melt-telemetry`, then `melt-cred`.
+3. M4: `melt-auth`.
+4. M5, M6, M8 in any order.
+5. M7, then M9, then M10.
+6. M11: close the ledger.
