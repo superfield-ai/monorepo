@@ -1,5 +1,6 @@
 //! Data layer. Blueprint domains: DATA, PRUNE.
 //!
-//! Built so far: `init`, the admin init job (layer one of the three schema layers, DATA-D-013).
+//! Built so far: `init` (layer one, databases and roles) and `schema` (layer two, the property graph tables).
 
 pub mod init;
+pub mod schema;

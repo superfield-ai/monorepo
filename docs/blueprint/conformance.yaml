@@ -126,7 +126,7 @@ rules:
 - {hash: 77279ebf396f, id: DATA-A-003, kind: architecture, status: pending, note: ""}
 - {hash: 38d305fb7362, id: DATA-C-001, kind: checklist, status: framework, note: "melt-data::init creates three databases; tested against real Postgres"}
 - {hash: 127078d82e9d, id: DATA-C-002, kind: checklist, status: framework, note: "melt-data::init roles app_rw, analytics_w, audit_w with least rights; tested"}
-- {hash: 90cf3db02e62, id: DATA-C-003, kind: checklist, status: pending, note: ""}
+- {hash: 90cf3db02e62, id: DATA-C-003, kind: checklist, status: framework, note: "melt-data::schema creates entities, relations, entity_types; tested as app_rw on real Postgres"}
 - {hash: 6452802894f9, id: DATA-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 03eb3c217c19, id: DATA-C-005, kind: checklist, status: pending, note: ""}
 - {hash: d3654bc07931, id: DATA-C-006, kind: checklist, status: pending, note: ""}
@@ -207,7 +207,7 @@ rules:
 - {hash: 3b4888fcb503, id: DATA-X-007, kind: antipattern, status: pending, note: ""}
 - {hash: 845a26aaeb89, id: DATA-X-008, kind: antipattern, status: pending, note: ""}
 - {hash: eaf52669c958, id: DATA-X-009, kind: antipattern, status: pending, note: ""}
-- {hash: 895b04319399, id: DATA-X-010, kind: antipattern, status: pending, note: ""}
+- {hash: 895b04319399, id: DATA-X-010, kind: antipattern, status: framework, note: "layer two DDL is CREATE IF NOT EXISTS only; unit test bans ALTER, DROP, backfill"}
 - {hash: 89b9897e5bfc, id: DEPLOY-A-001, kind: architecture, status: pending, note: ""}
 - {hash: e889c6c25ede, id: DEPLOY-A-002, kind: architecture, status: pending, note: ""}
 - {hash: 765231ae4d6c, id: DEPLOY-A-003, kind: architecture, status: pending, note: ""}
@@ -633,8 +633,8 @@ rules:
 - {hash: 75374235f658, id: IMPL-DATA-044, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: 1ae6562a8ad6, id: IMPL-DATA-045, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
 - {hash: 3e058f79586d, id: IMPL-DATA-046, kind: implementation, status: n/a, note: "typescript implementation, melt is Rust"}
-- {hash: 53eb269377bc, id: IMPL-DATA-RS-001, kind: implementation, status: pending, note: ""}
-- {hash: d19ee121795d, id: IMPL-DATA-RS-002, kind: implementation, status: pending, note: ""}
+- {hash: 53eb269377bc, id: IMPL-DATA-RS-001, kind: implementation, status: framework, note: "melt-data::schema creates entities, relations, entity_types; tested as app_rw on real Postgres"}
+- {hash: d19ee121795d, id: IMPL-DATA-RS-002, kind: implementation, status: framework, note: "melt-data::schema creates entities, relations, entity_types; tested as app_rw on real Postgres"}
 - {hash: 609e756a8b8e, id: IMPL-DATA-RS-003, kind: implementation, status: framework, note: "melt-data::init roles app_rw, analytics_w, audit_w with least rights; tested"}
 - {hash: 2d1c367cb973, id: IMPL-DATA-RS-004, kind: implementation, status: framework, note: "melt-pg::Pools requires distinct roles and databases; tested against real Postgres"}
 - {hash: 333c6bd7817c, id: IMPL-DATA-RS-005, kind: implementation, status: pending, note: ""}

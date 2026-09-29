@@ -11,3 +11,8 @@ Reason: every later milestone needs real-Postgres tests today. The `TestPg` API 
 Choice: the admin role owns every database and table. Runtime roles get grants only. Layer two (idempotent DDL and seeds) runs in the same admin job as layer one, not at app startup.
 Alternatives: run layer two at startup as the app role (DATA-D-013 wording); make each role own its database.
 Reason: `audit_w` can only be insert-only if it owns nothing. ENV-D-008 also says the admin credential lives only in the db-init job, so an app-startup DDL step would need that credential in the app. Deviation from the DATA-D-013 wording is recorded here and in the ledger note for DATA-D-013.
+
+## 2026-09-29: relations cascade on entity delete
+Choice: `relations.source_id` and `target_id` reference `entities(id) ON DELETE CASCADE`.
+Alternatives: RESTRICT, or no foreign key.
+Reason: the blueprint is silent. A dangling relation is worse than a removed one, and the business journal (a later slice) records consequential deletes.
