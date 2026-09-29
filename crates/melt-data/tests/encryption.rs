@@ -118,7 +118,7 @@ fn sensitive_fields_are_ciphertext_at_rest_and_plaintext_through_the_registry() 
     assert_eq!(raw["name"], "Ada", "non-sensitive fields stay readable");
     let dump = raw.to_string();
     assert!(
-        !dump.contains("123-45-6789") && !dump.contains("36"),
+        !dump.contains("123-45-6789") && raw["age"] != 36 && raw["age"].is_object(),
         "no plaintext at rest: {dump}"
     );
     assert!(raw["ssn"]["$enc"].is_string() && raw["age"]["$enc"].is_string());
