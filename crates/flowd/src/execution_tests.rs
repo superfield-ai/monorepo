@@ -1784,3 +1784,97 @@ fn attempt_succeeded_signs_and_attaches_execution_receipt() {
         .expect("signed receipt must pass gate verification");
 }
 
+
+#[test]
+fn test_restart_retains_reservation_and_reaps_expired_leases() {
+    let root = scratch_root("restart-reaper");
+    let (repo, oid) = init_repo(&root, "repo");
+    let p = project("ctl", repo.to_str().unwrap(), vec![manifest_step("build", "true")]);
+    let mut projects = HashMap::new();
+    projects.insert(p.project_id.clone(), p.clone());
+    
+    let durable = Arc::new(DurableStore::new_in_memory("installation-1", forge_flowd_proto_grpc::durable::types::DurableConfig::default()).unwrap());
+    
+    let now = Arc::new(AtomicU64::new(1000));
+    let clock = {
+        let n = Arc::clone(&now);
+        Arc::new(move || n.load(Ordering::SeqCst))
+    };
+    
+    // First daemon starts up, begins execution
+    let engine1 = AttemptEngine::new(projects.clone(), Arc::clone(&durable), root.join("repos"), root.join("runs"))
+        .with_clock(Arc::clone(&clock) as Arc<dyn Fn() -> u64 + Send + Sync>)
+        .with_step_runner(Arc::new(ScriptStepRunner::new()));
+    
+    let intent = BeginExecutionIntent {
+        session_id: "s1".to_string(),
+        workspace: None,
+        spec: forge_flowd_protocol::ExecutionSpec {
+            project_id: p.project_id.clone(),
+            source_oid: oid.clone(),
+            parameters: Default::default(),
+        },
+        destination_ref: None,
+        staging_ref: None,
+        candidate_oid: None,
+        operation_id: None,
+    };
+    
+    let eid = forge_flowd_protocol::OperationId::new();
+    let prep_id = forge_flowd_protocol::OperationId::new();
+    
+    let _ = engine1.begin(intent, eid.clone(), prep_id.clone()).unwrap();
+    
+    // Wait... then drop engine1 to simulate crash
+    drop(engine1);
+    
+    // Second daemon starts up
+    let engine2 = Arc::new(AttemptEngine::new(projects, Arc::clone(&durable), root.join("repos"), root.join("runs"))
+        .with_clock(Arc::clone(&clock) as Arc<dyn Fn() -> u64 + Send + Sync>)
+        .with_step_runner(Arc::new(ScriptStepRunner::new())));
+        
+    engine2.reconcile().unwrap();
+    
+    // Verify slot is reserved (begin should fail)
+    let intent2 = BeginExecutionIntent {
+        session_id: "s2".to_string(),
+        workspace: None,
+        spec: forge_flowd_protocol::ExecutionSpec {
+            project_id: p.project_id.clone(),
+            source_oid: oid.clone(),
+            parameters: Default::default(),
+        },
+        destination_ref: None,
+        staging_ref: None,
+        candidate_oid: None,
+        operation_id: None,
+    };
+    let e2 = engine2.begin(intent2, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
+    assert!(e2.is_err());
+    
+    // Start reaper
+    engine2.start_reaper();
+    
+    // Fast forward clock past lease_until
+    now.store(2000, Ordering::SeqCst);
+    
+    // Wait for background reaper to run
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    
+    // Now the slot should be freed, so we can begin a new attempt
+    let intent3 = BeginExecutionIntent {
+        session_id: "s3".to_string(),
+        workspace: None,
+        spec: forge_flowd_protocol::ExecutionSpec {
+            project_id: p.project_id.clone(),
+            source_oid: oid.clone(),
+            parameters: Default::default(),
+        },
+        destination_ref: None,
+        staging_ref: None,
+        candidate_oid: None,
+        operation_id: None,
+    };
+    let e3 = engine2.begin(intent3, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
+    assert!(e3.is_ok(), "Slot should be freed after lease expiry");
+}
