@@ -255,7 +255,7 @@ rules:
 - {hash: a79b45957f80, id: DEPLOY-C-042, kind: checklist, status: pending, note: ""}
 - {hash: 508835566e5e, id: DEPLOY-C-043, kind: checklist, status: pending, note: ""}
 - {hash: 2da56c9625cb, id: DEPLOY-C-044, kind: checklist, status: pending, note: ""}
-- {hash: 11c0e2d55a91, id: DEPLOY-C-045, kind: checklist, status: pending, note: ""}
+- {hash: 11c0e2d55a91, id: DEPLOY-C-045, kind: checklist, status: framework, note: "a runbook without prod:rollback-eager, prod:backup-snapshot, and the migration review does not validate"}
 - {hash: a4e0e22eb533, id: DEPLOY-C-046, kind: checklist, status: pending, note: ""}
 - {hash: cebbff0e956c, id: DEPLOY-D-001, kind: design_pattern, status: pending, note: ""}
 - {hash: 4b71998780a6, id: DEPLOY-D-002, kind: design_pattern, status: pending, note: ""}
@@ -277,7 +277,7 @@ rules:
 - {hash: 584e64645b8f, id: DEPLOY-P-009, kind: principle, status: pending, note: ""}
 - {hash: b2c3d4e5f6a1, id: DEPLOY-P-010, kind: principle, status: framework, note: "migrations are forward-only; the runner has no down path; failure rolls the transaction back"}
 - {hash: c3d4e5f6a1b2, id: DEPLOY-P-011, kind: principle, status: pending, note: ""}
-- {hash: d4e5f6a1b2c3, id: DEPLOY-P-012, kind: principle, status: pending, note: ""}
+- {hash: d4e5f6a1b2c3, id: DEPLOY-P-012, kind: principle, status: framework, note: "melt-runbook::validate refuses a runbook whose stage steps do not follow every ci step or whose prod steps do not follow every stage step, including added steps; mutation-tested"}
 - {hash: e5f6a1b2c3d4, id: DEPLOY-P-013, kind: principle, status: pending, note: ""}
 - {hash: f6a1b2c3d4e5, id: DEPLOY-P-014, kind: principle, status: pending, note: ""}
 - {hash: 9074d442cfb5, id: DEPLOY-P-015, kind: principle, status: pending, note: ""}
@@ -286,7 +286,7 @@ rules:
 - {hash: 4d5e6f1a2b3c, id: DEPLOY-P-018, kind: principle, status: pending, note: ""}
 - {hash: f28913ace8fa, id: DEPLOY-P-019, kind: principle, status: pending, note: ""}
 - {hash: d26fa22ea001, id: DEPLOY-P-020, kind: principle, status: pending, note: ""}
-- {hash: 75a275739d63, id: DEPLOY-P-021, kind: principle, status: pending, note: ""}
+- {hash: 75a275739d63, id: DEPLOY-P-021, kind: principle, status: framework, note: "prod:authorize-cutover is a gate on role:cutover; a runbook cannot validate without it or with it moved out of prod"}
 - {hash: 95e47760b8bd, id: DEPLOY-T-001, kind: threat, status: pending, note: ""}
 - {hash: 6e3e5055d803, id: DEPLOY-T-002, kind: threat, status: pending, note: ""}
 - {hash: c4bfd726ae7b, id: DEPLOY-T-003, kind: threat, status: pending, note: ""}

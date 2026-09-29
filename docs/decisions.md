@@ -145,3 +145,9 @@ Not built: a sink in another store. That needs a two-phase order (persist to the
 1. The SQL guard that stops the committed cursor moving backward was redundant with a check in Rust, so removing it changed nothing any test saw. It exists for the case the Rust check cannot see: another writer moving the cursor between a batch's writes and its cursor update. A test now makes exactly that happen from a second connection and requires the runner to fail and roll back rather than rewind.
 2. No test ever produced a batch wholly behind the committed cursor, so skipping the update for such batches was untested. A test now uses an overlap larger than the batch size.
 Two other mutants first reported "pattern not found" because rustfmt had reflowed the source. A mutation script that reports "not found" is a script bug, not a pass, so all four were re-run against the reformatted text and killed.
+
+## 2026-09-29: melt-runbook parses YAML with serde-saphyr, superseding the in-house parser decision
+Choice: `serde` and `serde-saphyr`. serde-saphyr is the parser workctl itself uses, so a file that parses here parses there.
+Supersedes the 2026-09-29 entry that planned a restricted-subset YAML parser inside melt. That plan predates the buy-versus-build ruling. A YAML parser is a general-purpose library with a mature crate, so it is bought.
+Step ids are now `<env>:<name>`, so the two steps that appear in both stage and prod (baseline and preflight) have distinct ids, and the id itself carries the environment the validator checks against `runs-on`.
+Mutation testing: 19 of 20 rule mutants died on the first pass. The survivor was a redundant condition in the code (two checks that caught the same cases), so the code was simplified and the mutant then died.

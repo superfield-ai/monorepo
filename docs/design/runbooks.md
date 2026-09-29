@@ -38,30 +38,32 @@ The artifact is named by image digest, not tag (DEPLOY-C-016). A receipt binds t
 
 ## Steps every upgrade runbook contains
 
-Step ids are fixed. Lanes and section numbers do not change between releases. This is the exemplar. A runbook may add steps and may never remove one.
+Step ids are `<env>:<name>`, and the prefix must match the step's `env:` label. The catalog is fixed. A runbook may add steps and may never remove one, move one, or change its kind. `melt runbook validate` enforces all of it, and the same list lives in `crates/melt-runbook/src/catalog.rs`.
 
-| Env | Step id | Kind | What it proves | Blueprint |
+| Step id | Kind | Runs on | What it proves | Blueprint |
 |---|---|---|---|---|
-| ci | `gate:code-readiness` | check | a release candidate tag points at HEAD, quality gate and all suites are green on that digest | DEPLOY-C-013, PROCESS-P-009 |
-| ci | `gate:image-provenance` | check | the digest is signed and the admission policy accepts it, no shell in the image, no build tools | DEPLOY-P-018, WORKER-C-001, ENV-C-014 |
-| ci | `gate:migration-review` | check | every pending migration has all five compatibility boxes checked, is expand-only for this release, and was read in full | DATA-C-036, DEPLOY-C-046, DEPLOY-P-010 |
-| ci | `gate:compat-fixtures` | receipt | new code works against the old schema and old code works against the new schema, using recorded fixtures | DEPLOY-P-007, DEPLOY-C-029 |
-| ci | `rehearse:ephemeral` | receipt | the upgrade runs on a throwaway Postgres seeded from fixtures, migrations apply, postflight passes | TEST-P-001, ENV-P-005 |
-| stage | `baseline:pre-upgrade` | receipt, ttl 2h | records what stage runs now: digests, schema version, health, row counts | DEPLOY-D-006 |
-| stage | `backup:restore-proof` | receipt, ttl 48h | a labeled snapshot restores to a twin and passes checks | DEPLOY-P-017, DEPLOY-C-034, DATA-C-018 |
-| stage | `preflight:live` | receipt, ttl 2h | this database is safe to migrate: no long locks, free disk, replica lag, no failed migrations, pending queue depth | DEPLOY-C-046, DEPLOY-C-032 |
-| stage | `rehearse:twin` | receipt, ttl 48h | the digest migrates a restored copy of stage data and postflight passes | DATA-P-011, DEPLOY-P-008 |
-| stage | `rehearse:rollback` | receipt, ttl 48h | rolling back to the prior digest works on the twin, with no down-migration | DEPLOY-C-045, DEPLOY-C-037 |
-| stage | `report:stage-rehearsal` | operator gate | a human reviewed the rehearsal and filed the report | PROCESS-D-004 |
-| prod | `baseline:pre-upgrade` | receipt, ttl 2h | same as stage, on prod | DEPLOY-D-006 |
-| prod | `backup:snapshot` | check | a fresh labeled snapshot exists and is verified | DEPLOY-P-017 |
-| prod | `preflight:live` | receipt, ttl 2h | same probes as stage, on prod | DEPLOY-C-046 |
-| prod | `authorize:cutover` | operator gate | a human with the cutover scope approves this digest for prod. CI can never do this | DEPLOY-P-012, DEPLOY-P-021, DEPLOY-C-027 |
-| prod | `execute:migrate` | run | migration job, waits, aborts on failure | DEPLOY-D-009, DEPLOY-X-009 |
-| prod | `execute:rollout` | run | rollout in order: migrations, frontend, worker, static web. Each phase health-gated | DEPLOY-P-008, DEPLOY-C-033 |
-| prod | `verify:postflight` | check | liveness, readiness, deep health, smoke suite, one trace end to end | DEPLOY-P-015, DEPLOY-C-033 |
-| prod | `rollback:eager` | always-on guard | on any health failure after cutover, restore the prior digest at once, then park in `blocked` | DEPLOY-P-016, DEPLOY-X-007 |
-| prod | `report:production-rollout` | operator gate | a human files the rollout report | PROCESS-D-004 |
+| `ci:code-readiness` | check | ci | a release candidate tag points at HEAD, quality gate and all suites are green on that digest | DEPLOY-C-013, PROCESS-P-009 |
+| `ci:image-provenance` | check | ci | the digest is signed and the admission policy accepts it, no shell in the image, no build tools | DEPLOY-P-018, WORKER-C-001, ENV-C-014 |
+| `ci:migration-review` | check | ci | every pending migration has all five compatibility boxes checked, is expand-only for this release, and was read in full | DATA-C-036, DEPLOY-C-046, DEPLOY-P-010 |
+| `ci:compat-fixtures` | receipt | ci | new code works against the old schema and old code works against the new schema, using recorded fixtures | DEPLOY-P-007, DEPLOY-C-029 |
+| `ci:rehearse` | receipt | ci | the upgrade runs on a throwaway Postgres seeded from fixtures, migrations apply, postflight passes | TEST-P-001, ENV-P-005 |
+| `stage:baseline` | receipt, 2h | stage | records what stage runs now: digests, schema version, health, row counts | DEPLOY-D-006 |
+| `stage:backup-restore-proof` | receipt, 48h | stage | a labeled snapshot restores to a twin and passes checks | DEPLOY-P-017, DEPLOY-C-034, DATA-C-018 |
+| `stage:preflight-live` | receipt, 2h | stage | this database is safe to migrate: no long locks, free disk, replica lag, no failed migrations, queue depth | DEPLOY-C-046, DEPLOY-C-032 |
+| `stage:rehearse-twin` | receipt, 48h | stage | the digest migrates a restored copy of stage data and postflight passes | DATA-P-011, DEPLOY-P-008 |
+| `stage:rehearse-rollback` | receipt, 48h | stage | rolling back to the prior digest works on the twin, with no down-migration | DEPLOY-C-045, DEPLOY-C-037 |
+| `stage:report` | gate | stage | a human reviewed the rehearsal and filed the report | PROCESS-D-004 |
+| `prod:baseline` | receipt, 2h | prod | same as stage, on prod | DEPLOY-D-006 |
+| `prod:backup-snapshot` | check | prod | a fresh labeled snapshot exists and is verified | DEPLOY-P-017 |
+| `prod:preflight-live` | receipt, 2h | prod | same probes as stage, on prod | DEPLOY-C-046 |
+| `prod:authorize-cutover` | gate | prod, `role:cutover` | a human with the cutover scope approves this digest for prod. CI can never do this | DEPLOY-P-012, DEPLOY-P-021, DEPLOY-C-027 |
+| `prod:execute-migrate` | run | prod, `role:cutover` | migration job, waits, aborts on failure | DEPLOY-D-009, DEPLOY-X-009 |
+| `prod:execute-rollout` | run | prod, `role:cutover` | rollout in order: migrations, frontend, worker, static web. Each phase health-gated | DEPLOY-P-008, DEPLOY-C-033 |
+| `prod:verify-postflight` | check | prod | liveness, readiness, deep health, smoke suite, one trace end to end | DEPLOY-P-015, DEPLOY-C-033 |
+| `prod:rollback-eager` | run, `if: failure()` | prod, `role:cutover` | on any health failure after cutover, restore the prior digest at once, then park in `blocked` | DEPLOY-P-016, DEPLOY-X-007 |
+| `prod:report` | gate | prod | a human files the rollout report | PROCESS-D-004 |
+
+Ordering the validator enforces: inside each environment the `after` edges in the catalog (for example a migration cannot run before a human authorizes it, and the stage report needs the rollback rehearsal). Across environments, every step of `stage` must come after every `ci` step, and every step of `prod` after every `stage` step, including steps an author adds.
 
 Every step writes an audit record (timestamp, operator, tag, environment, phase, outcome, duration, digest) to `deployments.jsonl` and `episodes` (DEPLOY-D-006, DEPLOY-C-035).
 
@@ -72,16 +74,16 @@ A runbook is a workctl flow. This is a complete, valid one-file excerpt:
 ```yaml
 name: app-upgrade-v1.4.x-to-v1.5.x
 steps:
-  - id: gate:code-readiness
+  - id: ci:code-readiness
     runs-on: [env:ci]
-    run: ["melt runbook step gate:code-readiness"]
+    run: ["melt runbook step ci:code-readiness"]
     env:
       MELT_STEP_KIND: check
-      MELT_CMD: 'test -n "$(git tag --points-at HEAD -l "$TARGET_TAG")"'
-  - id: backup:restore-proof
+      MELT_CMD: melt check release-candidate-tag
+  - id: stage:backup-restore-proof
     runs-on: [env:stage]
-    needs: [gate:code-readiness]
-    run: ["melt runbook step backup:restore-proof"]
+    needs: [ci:code-readiness]
+    run: ["melt runbook step stage:backup-restore-proof"]
     timeout_minutes: 30
     env:
       MELT_STEP_KIND: receipt
@@ -89,15 +91,15 @@ steps:
       MELT_DEPENDS_ON: "repo:crates/db/** repo:crates/melt-cli/src/restore.rs"
       MELT_TTL_HOURS: "48"
       MELT_ARTIFACTS: "$BACKUP_DIR/preupgrade-<STAMP>.dump.enc"
-  - id: authorize:cutover
+  - id: prod:authorize-cutover
     runs-on: [env:prod, role:cutover]
-    needs: [report:stage-rehearsal]
-    run: ["melt runbook gate authorize:cutover"]
+    needs: [stage:report]
+    run: ["melt runbook gate prod:authorize-cutover"]
     secrets: [cutover-token]
     capabilities: [cutover]
 ```
 
-Fields used: `id`, `run`, `needs`, `runs-on`, `env`, `timeout_minutes`, `capabilities`, `secrets`, `if`. Nothing else. `prompt` is empty on every step. The metadata melt needs rides in `env`:
+Fields used: `id`, `run`, `needs`, `runs-on`, `env`, `timeout_minutes`, `capabilities`, `secrets`, `if`. Nothing else. `if` is used once, as `failure()` on `prod:rollback-eager`, which is the form workctl's own flows use. `prompt` is empty on every step. The metadata melt needs rides in `env`:
 
 | Env key | Meaning |
 |---|---|
@@ -120,8 +122,7 @@ It reads the same file workctl reads, with melt's own restricted YAML parser.
 - a `runs-on` label that names a host
 - `MELT_STEP_KIND: receipt` without `MELT_DEPENDS_ON` and `MELT_TTL_HOURS`
 - `MELT_RETRY` on anything but a `check`
-- a step with `env:prod` whose `needs` chain does not pass through every `env:stage` step of the catalog
-- a step with `env:stage` whose `needs` chain does not pass through every `env:ci` step of the catalog
+- a step with `env:prod` that does not come after every `env:stage` step in the file, and a step with `env:stage` that does not come after every `env:ci` step, including steps an author added
 - a missing catalog step
 - a secret value inline in `env`
 - a cycle in `needs`
@@ -136,7 +137,7 @@ workctl calls these. Each is a `melt` subcommand and exits 0 for success and non
 
 1. `check`: run `MELT_CMD` every time. Retry up to `MELT_RETRY`. Passing is the step's success. No receipt.
 2. `receipt`: look for a receipt bound to `(runbook, step, artifact digest, depends_on hash)`. If it is valid (within TTL, artifacts present), skip with exit 0. Otherwise run `MELT_CMD` and write the receipt on success.
-3. `run`: run `MELT_CMD`. On failure in any `env:prod` step after `execute:migrate`, first run the eager rollback, then exit non-zero.
+3. `run`: run `MELT_CMD`. On failure in any `env:prod` step after `prod:execute-migrate`, first run the eager rollback, then exit non-zero.
 4. Before any of the above on an `env:stage` or `env:prod` step, check the promotion rule at run time: every step of the earlier environment must hold a valid receipt for this digest. This repeats the parse-time check, because workctl does not know about it.
 5. Append events for every outcome: `exec:start`, `step:start`, `step:end`, `gate`, `exec:end`. The same vocabulary anomaly and Control Tower read. Append the audit record to `deployments.jsonl` and `episodes`.
 
@@ -146,11 +147,11 @@ A flow run is resumable and idempotent. Re-running with the same digest picks up
 
 ## Rollback
 
-`rollback:eager` is two things. Every `env:prod` step after `execute:migrate` runs the rollback itself on failure (step command, point 3). The flow also contains a `rollback:eager` step with `if:` set to the failure of `verify:postflight`, as a second net. Rollback restores the prior digest, never runs a down-migration, then parks the flow in a blocked state (DEPLOY-P-016, DEPLOY-C-045).
+`prod:rollback-eager` is two things. Every `env:prod` step after `prod:execute-migrate` runs the rollback itself on failure (step command, point 3). The flow also contains a `prod:rollback-eager` step with `if:` set to the failure of `prod:verify-postflight`, as a second net. Rollback restores the prior digest, never runs a down-migration, then parks the flow in a blocked state (DEPLOY-P-016, DEPLOY-C-045).
 
 ## Attestation
 
-`melt runbook attest <file> <step-id> --detail "..."` records a human decision for an `actor: operator` step. The record carries the operator's identity from `melt-auth`, the digest, and a timestamp, and is written through the audit-first path. `authorize:cutover` requires the `cutover` scope. An agent token can never attest it (AUTH-P-003, DEPLOY-P-012). Attestation of a step expires with the digest it named.
+`melt runbook attest <file> <step-id> --detail "..."` records a human decision for an `actor: operator` step. The record carries the operator's identity from `melt-auth`, the digest, and a timestamp, and is written through the audit-first path. `prod:authorize-cutover` requires the `cutover` scope. An agent token can never attest it (AUTH-P-003, DEPLOY-P-012). Attestation of a step expires with the digest it named.
 
 ## Commands
 
@@ -187,3 +188,7 @@ The environment is not a flag. It is the node label workctl matches, so `env:pro
 - Choosing a single orchestrator for containers. `melt-runtime` and the manifest emitter cover it.
 - Any change to ctl. This design needs none, so nothing is sent to it.
 - Runtime detection of API and DB version skew. The compatibility rules and fixtures cover it for now.
+
+## Implementation status
+
+`crates/melt-runbook` has the model, the fixed catalog, `validate`, and the exemplar. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`. The `melt runbook step` and `gate` commands, receipts, attestations, and the event log are not built yet.
