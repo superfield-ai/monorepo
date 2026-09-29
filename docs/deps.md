@@ -32,7 +32,7 @@ Melt crates avoid dependencies when a rewrite is cheap. They buy when a mature, 
 | `uuid` (v4) | `melt-data` | Entity ids generated client-side so the id can be authenticated context for field encryption. Buy: ubiquitous. |
 | `serde_json` (with `serde`, `itoa`, `ryu`, `memchr`) | `melt-data` | JSON. Buy: mature, ubiquitous, and named by the blueprint (IMPL-ARCH-RS-016). Not worth rebuilding. |
 
-`examples/wham-demo` imports wham, a sibling superfield repo at `../wham`. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.
+`examples/wham-demo` is outside the workspace until wham is a git dependency, because a path to `../wham` breaks a clone of melt alone. It imports wham, a sibling superfield repo at `../wham`. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.
 
 | Crate | Used by | Reason |
 |---|---|---|
