@@ -15,3 +15,5 @@ melt-core = { path = "../melt-core" }
 melt-runbook = { path = "../melt-runbook" }
 melt-cred = { path = "../melt-cred" }
 melt-worker = { path = "../melt-worker" }
+serde_json = "1"
+serde-saphyr = "1.3.0"

@@ -570,6 +570,8 @@ dependencies = [
  "melt-cred",
  "melt-runbook",
  "melt-worker",
+ "serde-saphyr",
+ "serde_json",
 ]
 
 [[package]]

@@ -6,6 +6,63 @@ use std::io;
 use std::path::Path;
 
 const LEDGER: &str = include_str!("../../../docs/blueprint/conformance.yaml");
+/// Workflow files written to `.github/workflows`, in the same order as `doctor::CHECKS` plus the merge queue.
+const WORKFLOWS: [(&str, &str); 13] = [
+    (
+        "rust-build.yml",
+        include_str!("../templates/workflows/rust-build.yml"),
+    ),
+    (
+        "rust-lint.yml",
+        include_str!("../templates/workflows/rust-lint.yml"),
+    ),
+    (
+        "rust-format.yml",
+        include_str!("../templates/workflows/rust-format.yml"),
+    ),
+    (
+        "rust-unit.yml",
+        include_str!("../templates/workflows/rust-unit.yml"),
+    ),
+    (
+        "rust-integration.yml",
+        include_str!("../templates/workflows/rust-integration.yml"),
+    ),
+    (
+        "rust-e2e.yml",
+        include_str!("../templates/workflows/rust-e2e.yml"),
+    ),
+    (
+        "rust-coverage.yml",
+        include_str!("../templates/workflows/rust-coverage.yml"),
+    ),
+    (
+        "pr-checklist.yml",
+        include_str!("../templates/workflows/pr-checklist.yml"),
+    ),
+    (
+        "pr-depends-on.yml",
+        include_str!("../templates/workflows/pr-depends-on.yml"),
+    ),
+    (
+        "pr-issue-checklist.yml",
+        include_str!("../templates/workflows/pr-issue-checklist.yml"),
+    ),
+    (
+        "pr-conflicts.yml",
+        include_str!("../templates/workflows/pr-conflicts.yml"),
+    ),
+    (
+        "pr-single-issue.yml",
+        include_str!("../templates/workflows/pr-single-issue.yml"),
+    ),
+    (
+        "merge-queue.yml",
+        include_str!("../templates/workflows/merge-queue.yml"),
+    ),
+];
+const RULESET: &str = include_str!("../templates/ruleset.json");
+const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
 const CRATES: [(&str, &str, &str); 5] = [
     (
         "core",
@@ -116,6 +173,11 @@ pub fn generate(root: &Path, name: &str) -> io::Result<()> {
     write(root, "docs/dependencies.md", "# Dependencies\n\nEvery crate in `Cargo.lock` needs a line: name, used by, and why a rewrite is not worth it.\n\nNone yet.\n")?;
     write(root, "docs/blueprint/conformance.yaml", LEDGER)?;
     write(root, ".superfield/.gitkeep", "")?;
+    for (file, text) in WORKFLOWS {
+        write(root, &format!(".github/workflows/{file}"), text)?;
+    }
+    write(root, ".github/ruleset.json", RULESET)?;
+    write(root, ".github/PULL_REQUEST_TEMPLATE.md", PR_TEMPLATE)?;
     let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
     write(root, "runbooks/upgrade.yaml", &starter)?;
     Ok(())
@@ -152,6 +214,11 @@ mod tests {
             "docs/blueprint/conformance.yaml",
             "rust-toolchain.toml",
             "runbooks/upgrade.yaml",
+            ".github/ruleset.json",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/workflows/rust-build.yml",
+            ".github/workflows/pr-conflicts.yml",
+            ".github/workflows/merge-queue.yml",
         ] {
             assert!(root.join(p).exists(), "{p}");
         }

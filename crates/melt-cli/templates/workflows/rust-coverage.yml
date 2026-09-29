@@ -1,0 +1,18 @@
+name: Rust coverage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+jobs:
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      # PLACEHOLDER: this check name exists so the ruleset can require it. Replace the step with the real suite.
+      - name: Rust coverage (placeholder)
+        run: echo "placeholder for the coverage suite"

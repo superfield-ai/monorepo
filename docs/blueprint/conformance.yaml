@@ -989,9 +989,9 @@ rules:
 - {hash: 7429d9d42df4, id: PROCESS-A-003, kind: architecture, status: pending, note: ""}
 - {hash: f2a41812c656, id: PROCESS-C-001, kind: checklist, status: pending, note: ""}
 - {hash: 2110600d43f2, id: PROCESS-C-002, kind: checklist, status: pending, note: ""}
-- {hash: c1980c686fd4, id: PROCESS-C-003, kind: checklist, status: pending, note: ""}
+- {hash: c1980c686fd4, id: PROCESS-C-003, kind: checklist, status: lint, note: "melt doctor refuses a hook that names next-prompt or a plan file, and a next-prompt.md that git tracks or that .gitignore does not list"}
 - {hash: 607b8479a54b, id: PROCESS-C-004, kind: checklist, status: pending, note: ""}
-- {hash: 888ece3bbd9f, id: PROCESS-C-005, kind: checklist, status: pending, note: ""}
+- {hash: 888ece3bbd9f, id: PROCESS-C-005, kind: checklist, status: lint, note: "melt doctor refuses a hook that names next-prompt or a plan file, and a next-prompt.md that git tracks or that .gitignore does not list"}
 - {hash: d38caa99ef55, id: PROCESS-C-006, kind: checklist, status: pending, note: ""}
 - {hash: 814c80af43f4, id: PROCESS-C-007, kind: checklist, status: pending, note: ""}
 - {hash: 166925371982, id: PROCESS-C-008, kind: checklist, status: pending, note: ""}
@@ -1006,18 +1006,18 @@ rules:
 - {hash: 09a906b4832b, id: PROCESS-C-017, kind: checklist, status: pending, note: ""}
 - {hash: e4582b706eba, id: PROCESS-C-018, kind: checklist, status: pending, note: ""}
 - {hash: 5905ce32b15f, id: PROCESS-C-019, kind: checklist, status: pending, note: ""}
-- {hash: f9b2c5a7e16d, id: PROCESS-C-020, kind: checklist, status: pending, note: ""}
-- {hash: c3e8d4b0f925, id: PROCESS-C-021, kind: checklist, status: pending, note: ""}
+- {hash: f9b2c5a7e16d, id: PROCESS-C-020, kind: checklist, status: scaffold, note: "melt new writes .github/ruleset.json with bypass_actors [], ~DEFAULT_BRANCH, twelve required checks, and a HEADGREEN merge queue; melt doctor fails on any drift"}
+- {hash: c3e8d4b0f925, id: PROCESS-C-021, kind: checklist, status: scaffold, note: "melt new writes the workflow file; melt doctor checks the job name, the pull_request and merge_group triggers, and the schedule"}
 - {hash: d7a1f6e39b04, id: PROCESS-C-022, kind: checklist, status: pending, note: ""}
-- {hash: 7f3b1d9e2c56, id: PROCESS-C-023, kind: checklist, status: pending, note: ""}
+- {hash: 7f3b1d9e2c56, id: PROCESS-C-023, kind: checklist, status: scaffold, note: "melt new writes the workflow file; melt doctor checks the job name, the pull_request and merge_group triggers, and the schedule"}
 - {hash: a8f2b4c1e703, id: PROCESS-C-024, kind: checklist, status: pending, note: ""}
 - {hash: b9e3d5f2c814, id: PROCESS-C-025, kind: checklist, status: pending, note: ""}
 - {hash: c0d4e6a3f925, id: PROCESS-C-026, kind: checklist, status: pending, note: ""}
 - {hash: d1e5f7b2a038, id: PROCESS-C-027, kind: checklist, status: pending, note: ""}
-- {hash: f4b1d9e20c73, id: PROCESS-C-028, kind: checklist, status: pending, note: ""}
-- {hash: b7e3a0f18d52, id: PROCESS-C-029, kind: checklist, status: pending, note: ""}
-- {hash: d5c2e9a14f86, id: PROCESS-C-030, kind: checklist, status: pending, note: ""}
-- {hash: a8d4f1e903b6, id: PROCESS-C-031, kind: checklist, status: pending, note: ""}
+- {hash: f4b1d9e20c73, id: PROCESS-C-028, kind: checklist, status: scaffold, note: "melt new writes the workflow file; melt doctor checks the job name, the pull_request and merge_group triggers, and the schedule"}
+- {hash: b7e3a0f18d52, id: PROCESS-C-029, kind: checklist, status: scaffold, note: "melt new writes the workflow file; melt doctor checks the job name, the pull_request and merge_group triggers, and the schedule"}
+- {hash: d5c2e9a14f86, id: PROCESS-C-030, kind: checklist, status: scaffold, note: "melt new writes the workflow file; melt doctor checks the job name, the pull_request and merge_group triggers, and the schedule"}
+- {hash: a8d4f1e903b6, id: PROCESS-C-031, kind: checklist, status: scaffold, note: "melt new writes .github/ruleset.json with bypass_actors [], ~DEFAULT_BRANCH, twelve required checks, and a HEADGREEN merge queue; melt doctor fails on any drift"}
 - {hash: e1b7d5f290a4, id: PROCESS-C-032, kind: checklist, status: pending, note: ""}
 - {hash: ce4b1e4f537f, id: PROCESS-D-001, kind: design_pattern, status: pending, note: ""}
 - {hash: 7adecf113ceb, id: PROCESS-D-002, kind: design_pattern, status: pending, note: ""}

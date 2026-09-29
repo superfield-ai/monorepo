@@ -1,5 +1,6 @@
-//! `melt` command line. Today: `melt new`, `melt check`, `melt runbook validate|emit`, and `melt new-upgrade`.
+//! `melt` command line. Today: `melt new`, `melt check`, `melt runbook validate|emit`, `melt new-upgrade`, and `melt doctor`.
 
+mod doctor;
 mod ledger;
 mod new;
 mod runbook;
@@ -68,6 +69,26 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("doctor") => {
+            let root = args.get(1).map(String::as_str).unwrap_or(".");
+            let found = doctor::check(Path::new(root), &doctor::path_dirs());
+            let mut failed = false;
+            for f in &found {
+                match f.level {
+                    doctor::Level::Error => {
+                        failed = true;
+                        eprintln!("error: {}", f.message)
+                    }
+                    doctor::Level::Warn => eprintln!("warn: {}", f.message),
+                }
+            }
+            if failed {
+                ExitCode::from(1)
+            } else {
+                println!("doctor: no errors");
+                ExitCode::SUCCESS
+            }
+        }
         Some("new-upgrade") => match args.get(1) {
             Some(name) => done(runbook::new_upgrade(Path::new("."), name), |()| {
                 println!("created runbooks/{name}.yaml")
@@ -99,7 +120,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
+        "usage: melt new <name> | melt check [--strict] | melt doctor [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
     );
     ExitCode::from(2)
 }
