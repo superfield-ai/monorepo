@@ -135,3 +135,13 @@ Guard: a test reads `Cargo.toml` and the source and fails if the worker gains a 
 2. The environment test dumped the whole environment through a 1 KiB output cap. On a host with a large environment a leak fell past the cap and went unseen, so removing `env_clear` survived. The test now asks for single variables with `printenv NAME`, whose exit status cannot be truncated.
 3. Nothing showed that a worker which lost its claim avoids submitting at all, because the queue's token check rejected the stale submit and hid the difference. A counting API now proves zero submit calls.
 Rule for the loop: a test that waits must have a deadline, and a test that inspects captured output must not depend on a cap it can exceed.
+
+## 2026-09-29: melt-etl persists and commits in one transaction because the sink is Postgres
+Choice: the runner writes a batch's rows, its manifest, and the new committed cursor in one transaction. The blueprint's "commit is the last write" (ETL-D-010) holds trivially for a same-database sink. A `Hooks::before_commit` extension point runs after the writes and before the cursor update, and refusing there rolls everything back. That is how the crash test reproduces "killed after persist, before commit".
+Not built: a sink in another store. That needs a two-phase order (persist to the other store idempotently, then commit the journal last) and a test where the crash lands between the two. ETL-C-008 (cross-store crash recovery) stays pending for that reason.
+`VecSource` ships in the crate as a reference adapter and the test source. It implements the same `Source` trait a real adapter does.
+
+## 2026-09-29: ETL mutation testing found two gaps in cursor tests, both closed
+1. The SQL guard that stops the committed cursor moving backward was redundant with a check in Rust, so removing it changed nothing any test saw. It exists for the case the Rust check cannot see: another writer moving the cursor between a batch's writes and its cursor update. A test now makes exactly that happen from a second connection and requires the runner to fail and roll back rather than rewind.
+2. No test ever produced a batch wholly behind the committed cursor, so skipping the update for such batches was untested. A test now uses an overlap larger than the batch size.
+Two other mutants first reported "pattern not found" because rustfmt had reflowed the source. A mutation script that reports "not found" is a script bug, not a pass, so all four were re-run against the reformatted text and killed.

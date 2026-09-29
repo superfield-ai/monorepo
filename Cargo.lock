@@ -452,6 +452,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "melt-etl"
+version = "0.1.0"
+dependencies = [
+ "melt-core",
+ "melt-cred",
+ "melt-data",
+ "melt-pg",
+ "melt-runtime",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
 name = "melt-example-agent-graph"
 version = "0.1.0"
 

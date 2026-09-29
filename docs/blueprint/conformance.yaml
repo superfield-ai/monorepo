@@ -378,53 +378,53 @@ rules:
 - {hash: f205bcd79559, id: ENV-X-011, kind: antipattern, status: pending, note: ""}
 - {hash: dfbf242b9326, id: ENV-X-012, kind: antipattern, status: pending, note: ""}
 - {hash: aef50bdb942c, id: ENV-X-013, kind: antipattern, status: pending, note: ""}
-- {hash: 8c9d0e1f2a3b, id: ETL-A-001, kind: architecture, status: pending, note: ""}
-- {hash: 9d0e1f2a3b4c, id: ETL-A-002, kind: architecture, status: pending, note: ""}
-- {hash: 0e1f2a3b4c5d, id: ETL-C-001, kind: checklist, status: pending, note: ""}
-- {hash: 1f2a3b4c5d6e, id: ETL-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 2a3b4c5d6e7f, id: ETL-C-003, kind: checklist, status: pending, note: ""}
-- {hash: 3b4c5d6e7f8a, id: ETL-C-004, kind: checklist, status: pending, note: ""}
-- {hash: 4c5d6e7f8a9b, id: ETL-C-005, kind: checklist, status: pending, note: ""}
-- {hash: 5d6e7f8a9b0c, id: ETL-C-006, kind: checklist, status: pending, note: ""}
-- {hash: 6e7f8a9b0c1d, id: ETL-C-007, kind: checklist, status: pending, note: ""}
+- {hash: 8c9d0e1f2a3b, id: ETL-A-001, kind: architecture, status: framework, note: "Source trait with identity, fetch_after, and enumerate_after; cursors are position and tie, never page numbers; the runner refuses a source that breaks ordering"}
+- {hash: 9d0e1f2a3b4c, id: ETL-A-002, kind: architecture, status: framework, note: "the runner loop follows the mandated order: lock, load, identity, reset check, fetch, persist, commit, repeat until drained or budget"}
+- {hash: 0e1f2a3b4c5d, id: ETL-C-001, kind: checklist, status: framework, note: "the committed cursor is guarded in SQL to move strictly forward and only to the last persisted item; tested across runs, overlaps, and replays"}
+- {hash: 1f2a3b4c5d6e, id: ETL-C-002, kind: checklist, status: framework, note: "melt-etl::runner persists the batch and commits the cursor in one transaction; a refused commit rolls both back; tested by a simulated crash between persist and commit"}
+- {hash: 2a3b4c5d6e7f, id: ETL-C-003, kind: checklist, status: framework, note: "the raw sink is unique on (source_key, epoch, item_id) with ON CONFLICT DO NOTHING; replays and overlap re-reads leave one copy"}
+- {hash: 3b4c5d6e7f8a, id: ETL-C-004, kind: checklist, status: framework, note: "the runner compares the source identity with the journal epoch on every run and opens a new epoch, keeping old data; tested"}
+- {hash: 4c5d6e7f8a9b, id: ETL-C-005, kind: checklist, status: framework, note: "run ledger, journal history, epochs, item lineage on every sink row, and batch manifests; tested"}
+- {hash: 5d6e7f8a9b0c, id: ETL-C-006, kind: checklist, status: framework, note: "reconciliation level one (ledger counts), two (manifest ids against the sink), and three (source enumeration); a deleted sink row is found; tested"}
+- {hash: 6e7f8a9b0c1d, id: ETL-C-007, kind: checklist, status: framework, note: "poison policy per source: quarantine and continue, or halt with the cursor before the item; quarantine is visible, decryptable, and marked reprocessed once; tested"}
 - {hash: 8f9a0b1c2d3e, id: ETL-C-008, kind: checklist, status: pending, note: ""}
-- {hash: 9a0b1c2d3e4f, id: ETL-C-009, kind: checklist, status: pending, note: ""}
-- {hash: 0b1c2d3e4f5a, id: ETL-C-010, kind: checklist, status: pending, note: ""}
-- {hash: 1a2b3c4d5e6f, id: ETL-D-001, kind: design_pattern, status: pending, note: ""}
-- {hash: 2b3c4d5e6f7a, id: ETL-D-002, kind: design_pattern, status: pending, note: ""}
-- {hash: 3c4d5e6f7a8b, id: ETL-D-003, kind: design_pattern, status: pending, note: ""}
-- {hash: 4d5e6f7a8b9c, id: ETL-D-004, kind: design_pattern, status: pending, note: ""}
-- {hash: 5e6f7a8b9c0d, id: ETL-D-005, kind: design_pattern, status: pending, note: ""}
-- {hash: 6a7b8c9d0e1f, id: ETL-D-006, kind: design_pattern, status: pending, note: ""}
-- {hash: 7b8c9d0e1f2a, id: ETL-D-007, kind: design_pattern, status: pending, note: ""}
-- {hash: 3f4a5b6c7d8e, id: ETL-D-008, kind: design_pattern, status: pending, note: ""}
-- {hash: 4a5b6c7d8e9f, id: ETL-D-009, kind: design_pattern, status: pending, note: ""}
-- {hash: 5b6c7d8e9f0a, id: ETL-D-010, kind: design_pattern, status: pending, note: ""}
+- {hash: 9a0b1c2d3e4f, id: ETL-C-009, kind: checklist, status: framework, note: "max_items, max_duration, and max_bytes budgets end a run cleanly after a commit; a 100 item source drains in about ten runs of ten; tested"}
+- {hash: 0b1c2d3e4f5a, id: ETL-C-010, kind: checklist, status: framework, note: "landed payloads are encrypted with the KMS, bound to source, epoch, and item; no plaintext at rest; a swapped payload fails to decrypt; tested"}
+- {hash: 1a2b3c4d5e6f, id: ETL-D-001, kind: design_pattern, status: framework, note: "run ledger, journal history, epochs, item lineage on every sink row, and batch manifests; tested"}
+- {hash: 2b3c4d5e6f7a, id: ETL-D-002, kind: design_pattern, status: framework, note: "run ledger, journal history, epochs, item lineage on every sink row, and batch manifests; tested"}
+- {hash: 3c4d5e6f7a8b, id: ETL-D-003, kind: design_pattern, status: framework, note: "run ledger, journal history, epochs, item lineage on every sink row, and batch manifests; tested"}
+- {hash: 4d5e6f7a8b9c, id: ETL-D-004, kind: design_pattern, status: framework, note: "run ledger, journal history, epochs, item lineage on every sink row, and batch manifests; tested"}
+- {hash: 5e6f7a8b9c0d, id: ETL-D-005, kind: design_pattern, status: framework, note: "overlap re-read behind the cursor with the committed cursor still forward only; tested"}
+- {hash: 6a7b8c9d0e1f, id: ETL-D-006, kind: design_pattern, status: framework, note: "poison policy per source: quarantine and continue, or halt with the cursor before the item; quarantine is visible, decryptable, and marked reprocessed once; tested"}
+- {hash: 7b8c9d0e1f2a, id: ETL-D-007, kind: design_pattern, status: framework, note: "Source trait with identity, fetch_after, and enumerate_after; cursors are position and tie, never page numbers; the runner refuses a source that breaks ordering"}
+- {hash: 3f4a5b6c7d8e, id: ETL-D-008, kind: design_pattern, status: framework, note: "reconciliation level one (ledger counts), two (manifest ids against the sink), and three (source enumeration); a deleted sink row is found; tested"}
+- {hash: 4a5b6c7d8e9f, id: ETL-D-009, kind: design_pattern, status: framework, note: "one runner per stream through an advisory lock; other streams are not blocked; tested"}
+- {hash: 5b6c7d8e9f0a, id: ETL-D-010, kind: design_pattern, status: framework, note: "melt-etl::runner persists the batch and commits the cursor in one transaction; a refused commit rolls both back; tested by a simulated crash between persist and commit"}
 - {hash: 6c7d8e9f0a1b, id: ETL-D-011, kind: design_pattern, status: pending, note: ""}
-- {hash: 7d8e9f0a1b2c, id: ETL-D-012, kind: design_pattern, status: pending, note: ""}
-- {hash: f1e2d3c4b5a6, id: ETL-P-001, kind: principle, status: pending, note: ""}
-- {hash: c2d3e4f5a6b7, id: ETL-P-002, kind: principle, status: pending, note: ""}
-- {hash: e5f6a7b8c9d0, id: ETL-P-003, kind: principle, status: pending, note: ""}
-- {hash: d4e5f6a7b8c9, id: ETL-P-004, kind: principle, status: pending, note: ""}
-- {hash: 5f6a7b8c9d0e, id: ETL-P-005, kind: principle, status: pending, note: ""}
-- {hash: a6b7c8d9e0f1, id: ETL-P-006, kind: principle, status: pending, note: ""}
-- {hash: b7c8d9e0f1a2, id: ETL-P-007, kind: principle, status: pending, note: ""}
-- {hash: a1b2c3d4e5f6, id: ETL-T-001, kind: threat, status: pending, note: ""}
-- {hash: b2c3d4e5f6a7, id: ETL-T-002, kind: threat, status: pending, note: ""}
-- {hash: c3d4e5f6a7b8, id: ETL-T-003, kind: threat, status: pending, note: ""}
-- {hash: d4e5f6a7b8c0, id: ETL-T-004, kind: threat, status: pending, note: ""}
-- {hash: e5f6a7b8c9d1, id: ETL-T-005, kind: threat, status: pending, note: ""}
+- {hash: 7d8e9f0a1b2c, id: ETL-D-012, kind: design_pattern, status: framework, note: "max_items, max_duration, and max_bytes budgets end a run cleanly after a commit; a 100 item source drains in about ten runs of ten; tested"}
+- {hash: f1e2d3c4b5a6, id: ETL-P-001, kind: principle, status: framework, note: "melt-etl::runner persists the batch and commits the cursor in one transaction; a refused commit rolls both back; tested by a simulated crash between persist and commit"}
+- {hash: c2d3e4f5a6b7, id: ETL-P-002, kind: principle, status: framework, note: "the committed cursor is guarded in SQL to move strictly forward and only to the last persisted item; tested across runs, overlaps, and replays"}
+- {hash: e5f6a7b8c9d0, id: ETL-P-003, kind: principle, status: framework, note: "the raw sink is unique on (source_key, epoch, item_id) with ON CONFLICT DO NOTHING; replays and overlap re-reads leave one copy"}
+- {hash: d4e5f6a7b8c9, id: ETL-P-004, kind: principle, status: framework, note: "the runner compares the source identity with the journal epoch on every run and opens a new epoch, keeping old data; tested"}
+- {hash: 5f6a7b8c9d0e, id: ETL-P-005, kind: principle, status: framework, note: "the raw sink is unique on (source_key, epoch, item_id) with ON CONFLICT DO NOTHING; replays and overlap re-reads leave one copy"}
+- {hash: a6b7c8d9e0f1, id: ETL-P-006, kind: principle, status: framework, note: "Source trait with identity, fetch_after, and enumerate_after; cursors are position and tie, never page numbers; the runner refuses a source that breaks ordering"}
+- {hash: b7c8d9e0f1a2, id: ETL-P-007, kind: principle, status: framework, note: "melt-etl::runner persists the batch and commits the cursor in one transaction; a refused commit rolls both back; tested by a simulated crash between persist and commit"}
+- {hash: a1b2c3d4e5f6, id: ETL-T-001, kind: threat, status: framework, note: "melt-etl::runner persists the batch and commits the cursor in one transaction; a refused commit rolls both back; tested by a simulated crash between persist and commit"}
+- {hash: b2c3d4e5f6a7, id: ETL-T-002, kind: threat, status: framework, note: "the runner compares the source identity with the journal epoch on every run and opens a new epoch, keeping old data; tested"}
+- {hash: c3d4e5f6a7b8, id: ETL-T-003, kind: threat, status: framework, note: "reconciliation level one (ledger counts), two (manifest ids against the sink), and three (source enumeration); a deleted sink row is found; tested"}
+- {hash: d4e5f6a7b8c0, id: ETL-T-004, kind: threat, status: framework, note: "poison policy per source: quarantine and continue, or halt with the cursor before the item; quarantine is visible, decryptable, and marked reprocessed once; tested"}
+- {hash: e5f6a7b8c9d1, id: ETL-T-005, kind: threat, status: framework, note: "the raw sink is unique on (source_key, epoch, item_id) with ON CONFLICT DO NOTHING; replays and overlap re-reads leave one copy"}
 - {hash: f6a7b8c9d0e2, id: ETL-T-006, kind: threat, status: pending, note: ""}
-- {hash: a2b3c4d5e6f7, id: ETL-T-007, kind: threat, status: pending, note: ""}
-- {hash: b3c4d5e6f7a8, id: ETL-T-008, kind: threat, status: pending, note: ""}
-- {hash: c4d5e6f7a8b9, id: ETL-T-009, kind: threat, status: pending, note: ""}
+- {hash: a2b3c4d5e6f7, id: ETL-T-007, kind: threat, status: framework, note: "the committed cursor is guarded in SQL to move strictly forward and only to the last persisted item; tested across runs, overlaps, and replays"}
+- {hash: b3c4d5e6f7a8, id: ETL-T-008, kind: threat, status: framework, note: "max_items, max_duration, and max_bytes budgets end a run cleanly after a commit; a 100 item source drains in about ten runs of ten; tested"}
+- {hash: c4d5e6f7a8b9, id: ETL-T-009, kind: threat, status: framework, note: "landed payloads are encrypted with the KMS, bound to source, epoch, and item; no plaintext at rest; a swapped payload fails to decrypt; tested"}
 - {hash: 7f8a9b0c1d2e, id: ETL-X-001, kind: antipattern, status: pending, note: ""}
 - {hash: 8a9b0c1d2e3f, id: ETL-X-002, kind: antipattern, status: pending, note: ""}
-- {hash: 9b0c1d2e3f4a, id: ETL-X-003, kind: antipattern, status: pending, note: ""}
-- {hash: 0c1d2e3f4a5b, id: ETL-X-004, kind: antipattern, status: pending, note: ""}
+- {hash: 9b0c1d2e3f4a, id: ETL-X-003, kind: antipattern, status: framework, note: "the raw sink is unique on (source_key, epoch, item_id) with ON CONFLICT DO NOTHING; replays and overlap re-reads leave one copy"}
+- {hash: 0c1d2e3f4a5b, id: ETL-X-004, kind: antipattern, status: framework, note: "the runner compares the source identity with the journal epoch on every run and opens a new epoch, keeping old data; tested"}
 - {hash: 1d2e3f4a5b6c, id: ETL-X-005, kind: antipattern, status: pending, note: ""}
-- {hash: 2e3f4a5b6c7d, id: ETL-X-006, kind: antipattern, status: pending, note: ""}
-- {hash: 3f4a5b6c7d8f, id: ETL-X-007, kind: antipattern, status: pending, note: ""}
+- {hash: 2e3f4a5b6c7d, id: ETL-X-006, kind: antipattern, status: framework, note: "Source trait with identity, fetch_after, and enumerate_after; cursors are position and tie, never page numbers; the runner refuses a source that breaks ordering"}
+- {hash: 3f4a5b6c7d8f, id: ETL-X-007, kind: antipattern, status: framework, note: "max_items, max_duration, and max_bytes budgets end a run cleanly after a commit; a 100 item source drains in about ten runs of ten; tested"}
 - {hash: bb33cc44dd55, id: IMAP-A-001, kind: architecture, status: pending, note: ""}
 - {hash: cc44dd55ee66, id: IMAP-C-001, kind: checklist, status: pending, note: ""}
 - {hash: dd55ee66ff77, id: IMAP-C-002, kind: checklist, status: pending, note: ""}
