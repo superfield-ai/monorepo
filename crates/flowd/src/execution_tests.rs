@@ -1812,18 +1812,19 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
         spec: forge_flowd_protocol::ExecutionSpec {
             project_id: p.project_id.clone(),
             source_oid: oid.clone(),
-            parameters: Default::default(),
+            ..Default::default()
         },
         destination_ref: None,
         staging_ref: None,
         candidate_oid: None,
-        operation_id: None,
+        idempotency_key: "key-s1".to_string(),
+        now: 0,
     };
     
     let eid = forge_flowd_protocol::OperationId::new();
     let prep_id = forge_flowd_protocol::OperationId::new();
     
-    let _ = engine1.begin(intent, eid.clone(), prep_id.clone()).unwrap();
+    let _ = engine1.begin(&intent, eid.clone(), prep_id.clone()).unwrap();
     
     // Wait... then drop engine1 to simulate crash
     drop(engine1);
@@ -1842,7 +1843,7 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
         spec: forge_flowd_protocol::ExecutionSpec {
             project_id: p.project_id.clone(),
             source_oid: oid.clone(),
-            parameters: Default::default(),
+            ..Default::default()
         },
         destination_ref: None,
         staging_ref: None,
@@ -1869,7 +1870,7 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
         spec: forge_flowd_protocol::ExecutionSpec {
             project_id: p.project_id.clone(),
             source_oid: oid.clone(),
-            parameters: Default::default(),
+            ..Default::default()
         },
         destination_ref: None,
         staging_ref: None,
