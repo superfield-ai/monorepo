@@ -8,8 +8,8 @@ use melt_etl::reconcile::{
 };
 use melt_etl::store::apply;
 use melt_etl::{
-    Budget, Config, Cursor, EtlError, Fetched, Hooks, Item, NoHooks, PoisonPolicy, Runner, Status,
-    VecSource,
+    Budget, Config, Cursor, EtlError, Fetched, Hooks, Item, NoHooks, PoisonPolicy, Runner, Source,
+    SourceError, Status, VecSource,
 };
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
@@ -347,6 +347,49 @@ fn every_run_is_in_the_ledger_with_start_end_counts_status_and_errors() {
         got,
         ["completed", "0", "12", "12", "12", "0", "0", "true", "-"]
     );
+}
+
+#[test]
+fn identity_failure_is_recorded_before_an_epoch_is_known() {
+    struct Unavailable;
+    impl Source for Unavailable {
+        fn key(&self) -> String {
+            "offline-mailbox".into()
+        }
+        fn identity(&mut self) -> Result<String, SourceError> {
+            Err(SourceError::Unavailable("connection refused".into()))
+        }
+        fn fetch_after(&mut self, _: Cursor, _: usize) -> Result<Vec<Fetched>, SourceError> {
+            panic!("fetch must not run after identity fails")
+        }
+        fn enumerate_after(
+            &mut self,
+            _: Cursor,
+            _: usize,
+        ) -> Result<Vec<(String, Cursor)>, SourceError> {
+            panic!("enumeration must not run after identity fails")
+        }
+    }
+    let env = Env::new();
+    let mut conn = env.app();
+    let error = Runner::new(&mut conn, env.kms.clone(), cfg_batch(5))
+        .run(&mut Unavailable, &mut NoHooks)
+        .unwrap_err();
+    assert!(matches!(error, EtlError::Source(_)));
+    let row = env
+        .admin()
+        .query(
+            "select source_key, epoch, status, (ended_at is not null)::text, error from etl_runs",
+            &[],
+        )
+        .unwrap()
+        .rows[0]
+        .clone();
+    assert_eq!(row[0].as_deref(), Some("offline-mailbox"));
+    assert_eq!(row[1].as_deref(), Some(""));
+    assert_eq!(row[2].as_deref(), Some("failed"));
+    assert_eq!(row[3].as_deref(), Some("true"));
+    assert!(row[4].as_deref().unwrap().contains("connection refused"));
 }
 
 #[test]

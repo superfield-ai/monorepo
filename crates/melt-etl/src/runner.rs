@@ -309,14 +309,34 @@ impl<'a> Runner<'a> {
         hooks: &mut dyn Hooks,
     ) -> Result<Report, EtlError> {
         let started = Instant::now();
-        let identity = source.identity()?;
-        let (journal, rolled) = self.settle_epoch(key, &identity)?;
         let run_id = uuid::Uuid::new_v4().to_string();
-        let start = journal.cursor;
+        // The epoch is unknown until identity() succeeds. An empty value in a failed run means
+        // the source could not be identified; it is never used as a journal epoch.
         self.conn.query(
-            "insert into etl_runs (run_id, source_key, epoch, start_pos, start_tie, status) values ($1::uuid, $2, $3, $4::bigint, $5::bigint, 'running')",
-            &[Some(&run_id), Some(key), Some(&journal.epoch), Some(&start.position.to_string()), Some(&start.tie.to_string())],
+            "insert into etl_runs (run_id, source_key, epoch, start_pos, start_tie, status) values ($1::uuid, $2, '', 0, 0, 'running')",
+            &[Some(&run_id), Some(key)],
         )?;
+        let setup = (|| -> Result<(Journal, bool), EtlError> {
+            let identity = source.identity()?;
+            let (journal, rolled) = self.settle_epoch(key, &identity)?;
+            self.conn.query(
+                "update etl_runs set epoch = $2, start_pos = $3::bigint, start_tie = $4::bigint where run_id = $1::uuid",
+                &[Some(&run_id), Some(&journal.epoch), Some(&journal.cursor.position.to_string()), Some(&journal.cursor.tie.to_string())],
+            )?;
+            Ok((journal, rolled))
+        })();
+        let (journal, rolled) = match setup {
+            Ok(result) => result,
+            Err(e) => {
+                let _ = self.conn.batch_execute("rollback");
+                let _ = self.conn.query(
+                    "update etl_runs set status = 'failed', ended_at = now(), error = $2 where run_id = $1::uuid",
+                    &[Some(&run_id), Some(&e.to_string())],
+                );
+                return Err(e);
+            }
+        };
+        let start = journal.cursor;
         let mut report = Report {
             run_id: run_id.clone(),
             epoch: journal.epoch.clone(),
