@@ -657,6 +657,21 @@ fn the_halt_policy_stops_at_the_poison_item_and_leaves_the_cursor_before_it() {
     );
     assert_eq!(env.cursor_of("s1"), (4, 0));
     assert_eq!(
+        r.halt_reason.as_deref(),
+        Some("item m5: unparseable header")
+    );
+    assert_eq!(
+        env.admin()
+            .query(
+                "select error from etl_runs where run_id = $1::uuid",
+                &[Some(&r.run_id)]
+            )
+            .unwrap()
+            .rows[0][0]
+            .as_deref(),
+        Some("item m5: unparseable header")
+    );
+    assert_eq!(
         env.scalar("select count(*)::text from etl_quarantine"),
         "0",
         "halting does not quarantine, the operator decides"
@@ -692,6 +707,7 @@ fn the_halt_policy_stops_at_the_poison_item_and_leaves_the_cursor_before_it() {
         (r.status, r.batches, r.ended_at),
         (Status::Halted, 0, Cursor::START)
     );
+    assert_eq!(r.halt_reason.as_deref(), Some("item x: bad"));
 }
 
 #[test]

@@ -142,6 +142,8 @@ pub struct Report {
     pub batches: u32,
     pub bytes: u64,
     pub status: Status,
+    /// The item and source reason that stopped a Halt-policy run.
+    pub halt_reason: Option<String>,
     /// True if this run found a new source identity and opened a new epoch.
     pub epoch_rolled_over: bool,
 }
@@ -349,11 +351,17 @@ impl<'a> Runner<'a> {
             batches: 0,
             bytes: 0,
             status: Status::Completed,
+            halt_reason: None,
             epoch_rolled_over: rolled,
         };
         let outcome = self.loop_batches(source, key, &journal, &mut report, started, hooks);
         match &outcome {
-            Ok(()) => self.finish_run(&run_id, &report, report.status.as_str(), None)?,
+            Ok(()) => self.finish_run(
+                &run_id,
+                &report,
+                report.status.as_str(),
+                report.halt_reason.as_deref(),
+            )?,
             Err(e) => {
                 let _ = self.conn.batch_execute("rollback");
                 let _ = self.finish_run(&run_id, &report, "failed", Some(&e.to_string()));
@@ -420,6 +428,10 @@ impl<'a> Runner<'a> {
             let mut halted = false;
             if self.cfg.poison == PoisonPolicy::Halt {
                 if let Some(bad) = items.iter().position(|f| matches!(f, Fetched::Bad { .. })) {
+                    if let Fetched::Bad { id, reason, .. } = &items[bad] {
+                        report.halt_reason =
+                            Some(format!("item {id}: {reason}").chars().take(2000).collect());
+                    }
                     items.truncate(bad);
                     halted = true;
                 }
