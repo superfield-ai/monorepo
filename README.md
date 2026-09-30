@@ -1,5 +1,7 @@
 # Superfield Platform
 
+**Engineering direction:** [Platform is Melt's first customer](engineering-strategy.md). Agents should read [AGENTS.md](AGENTS.md) before making changes.
+
 `platform` is the hosted Superfield entry point. A customer can push a repository to a Superfield Git remote and then choose independent services: code audit, CI, an on-demand agent task, or application hosting. The customer's existing Git host can remain the primary remote.
 
 The primary user is a **local coding agent** acting for a person or company. The human-facing control panel is generated for that company from a bounded, server-driven UI contract. The intended first-user flow starts at `app.superfield.co`, where the page directs the human to point their agent at it; see [agent onboarding](docs/onboarding.md) and the [UI contract](docs/ui-scheme.md).
