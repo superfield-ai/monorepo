@@ -2,7 +2,9 @@
 
 `platform` is the hosted Superfield entry point. A customer can push a repository to a Superfield Git remote and then choose independent services: code audit, CI, an on-demand agent task, or application hosting. The customer's existing Git host can remain the primary remote.
 
-This repository begins with a **local development Git forge**. It creates bare repositories and serves Git smart HTTP with a single bearer token. It does not yet implement customer identity, multi-tenant isolation, CI, audits, task execution, deployment, or a production network service. See [product requirements](docs/prd.md), [architecture](docs/architecture.md), and [delivery plan](docs/plan.md).
+The primary user is a **local coding agent** acting for a person or company. The human-facing control panel is generated for that company from a bounded, server-driven UI contract. The intended first-user flow starts at `app.superfield.co`, where the page directs the human to point their agent at it; see [agent onboarding](docs/onboarding.md) and the [UI contract](docs/ui-scheme.md).
+
+This repository begins with a **local development Git forge**. It creates bare repositories and serves Git smart HTTP with a single bearer token. It does not yet implement agent onboarding, CCSD identity, customer isolation, CI, audits, task execution, deployment, or a production network service. See [product requirements](docs/prd.md), [architecture](docs/architecture.md), and [delivery plan](docs/plan.md).
 
 ## Try the Git remote locally
 
@@ -41,6 +43,9 @@ For a greenfield project, create the repository through `/v1/repos` first, then 
 | `blueprint` | Versioned architecture rules and audit evidence |
 | `ccsd` | Credential brokerage and storage |
 | `melt` | First-class Rust application framework and deployment contract |
+| `studio/chord` | Versioned server-driven UI protocol and component/capability registry |
+| `studio/vamp` | Conformance and executed UI evaluation before publication |
+| `wham` | Optional Rust/Wasm forms renderer with its own accessibility model |
 | `anomaly` | Intended telemetry interface; currently implemented first in `melt-telemetry` and `melt-probe` |
 
 `platform` integrates these products through explicit contracts. It does not copy their internal state machines into the hosted API.

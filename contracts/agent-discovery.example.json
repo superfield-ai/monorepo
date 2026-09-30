@@ -1,0 +1,33 @@
+{
+  "protocol": "superfield-agent-onboarding",
+  "protocol_version": "1",
+  "pairing": {
+    "url": "https://app.superfield.co/<fingerprint>",
+    "fingerprint_kind": "sha256-browser-installation-public-key",
+    "status": "unclaimed",
+    "expires_at": "<RFC3339 timestamp>"
+  },
+  "cli": {
+    "release_manifest_url": "https://app.superfield.co/v1/cli/releases/stable",
+    "verification_required": true,
+    "min_protocol_version": "1"
+  },
+  "claim": {
+    "challenge_url": "https://app.superfield.co/v1/claims/challenges",
+    "submit_url": "https://app.superfield.co/v1/claims",
+    "key_provider": "ccsd",
+    "proof": "signed-fresh-challenge"
+  },
+  "after_claim": {
+    "principal_url": "https://app.superfield.co/v1/me",
+    "catalog_url": "https://app.superfield.co/v1/catalog",
+    "choices": [
+      "blueprint-code-review",
+      "fastenv-microvm",
+      "new-melt-app",
+      "deploy-existing-app",
+      "ci-only"
+    ]
+  },
+  "documentation_url": "https://app.superfield.co/docs/agent-onboarding"
+}
