@@ -5,7 +5,7 @@
 //! Columns in a view: id, agent_type, job_type, status, payload, priority, attempts, max_attempts, run_after, created_at.
 //! Left out: claim_token, claimed_by, claimed_at, claim_expires_at, last_error, idempotency_key.
 
-use crate::{valid_agent_type, Queue, QueueError};
+use crate::{require_uuid, valid_agent_type, Queue, QueueError};
 use melt_pg::escape::{quote_ident, quote_literal};
 use melt_pg::Connection;
 use serde_json::Value;
@@ -82,6 +82,7 @@ impl Queue {
 
     /// One task as its agent type may see it. A task of another type is not found, whatever its id.
     pub fn task_view(&self, agent_type: &str, id: &str) -> Result<Option<TaskView>, QueueError> {
+        require_uuid(id)?;
         let view = self.require_view(agent_type)?;
         let r = self.pool.get(self.wait)?.query(
             &format!("select id::text, job_type, status, payload::text, priority::text, attempts::text, max_attempts::text from {view} where id = $1::uuid"),

@@ -195,6 +195,25 @@ fn valid_idempotency_key(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= 256
 }
 
+fn require_uuid(s: &str) -> Result<(), QueueError> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        Ok(())
+    } else {
+        Err(QueueError::Invalid(
+            "id and claim token must be UUIDs".into(),
+        ))
+    }
+}
+
 /// The LISTEN channel for an agent type. One channel per type keeps a worker of one type from hearing another's work (TQ-C-006).
 pub fn channel_for(agent_type: &str) -> Result<String, QueueError> {
     if !valid_agent_type(agent_type) {
@@ -411,6 +430,8 @@ impl Queue {
         to: &str,
         done: bool,
     ) -> Result<(), QueueError> {
+        require_uuid(id)?;
+        require_uuid(token)?;
         let mut c = self.pool.get(self.wait)?;
         let sql = if done {
             "update task_queue set status = $4, claim_token = null, claim_expires_at = null, completed_at = now(), updated_at = now() where id = $1::uuid and claim_token = $2::uuid and status = $3 and claim_expires_at > now()"
@@ -442,6 +463,8 @@ impl Queue {
 
     /// Push a live claim's expiry out for a long task. Only the holder of the token can.
     pub fn heartbeat(&self, id: &str, token: &str, extend_secs: u32) -> Result<(), QueueError> {
+        require_uuid(id)?;
+        require_uuid(token)?;
         if extend_secs == 0 || extend_secs > 3600 {
             return Err(QueueError::Invalid(
                 "extension must be 1 to 3600 seconds".into(),
@@ -471,6 +494,8 @@ impl Queue {
         error: &str,
         terminal: bool,
     ) -> Result<bool, QueueError> {
+        require_uuid(id)?;
+        require_uuid(token)?;
         let terminal = terminal.to_string();
         let error: String = error.chars().filter(|c| *c != '\0').take(2000).collect();
         let r = self.pool.get(self.wait)?.query(
@@ -573,6 +598,14 @@ mod tests {
         assert!(valid_idempotency_key(&"é".repeat(256)));
         assert!(!valid_idempotency_key(&"é".repeat(257)));
         assert!(!valid_idempotency_key(""));
+    }
+
+    #[test]
+    fn malformed_claim_identifiers_are_rejected_before_sql() {
+        assert!(require_uuid("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        for bad in ["", "not-a-uuid", "550e8400-e29b-41d4-a716-44665544000g"] {
+            assert!(matches!(require_uuid(bad), Err(QueueError::Invalid(_))));
+        }
     }
 
     #[test]
