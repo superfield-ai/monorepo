@@ -9,7 +9,7 @@ The existing rule catalog is source content for two related tracks:
 
 The YAML rules are the current source of truth. They are not yet a finished training dataset, and this repository does not yet contain a trained model.
 
-The planned runtime will expose a tested OpenAI-compatible API so message-based clients can send prompts to the Blueprint agent. The [scope](docs/scope.md#agent-runtime-and-api) and [plan](docs/plan.md#5-build-the-agent-runtime) define the initial compatibility target and delivery steps.
+The planned runtime will serve OpenCode through an OpenAI-compatible Chat Completions adapter and Claude Code through an Anthropic Messages adapter. Both feed one versioned agent core. The [client compatibility contract](docs/client-compatibility.md) records the required endpoints and the tests still needed before either client is supported.
 
 ## Start here
 
@@ -18,6 +18,7 @@ The planned runtime will expose a tested OpenAI-compatible API so message-based 
 - [Research program](docs/research-program.md): ranked model architectures and the experiments that will compare them.
 - [Source inventory](docs/source-inventory.md): current catalog, provenance, and data-use gaps.
 - [Task contracts](docs/task-contracts.md): initial labeled tasks for guidance and typed decisions.
+- [Client compatibility](docs/client-compatibility.md): OpenCode and Claude Code protocols, configuration, and conformance gates.
 - [Rule source export format](docs/dataset-format.md): reproducible rule records and provenance manifest.
 - [`rules/blueprints/`](rules/blueprints/): general principles, patterns, threats, and checks.
 - [`rules/implementations/`](rules/implementations/): language specific implementations of blueprint rules.

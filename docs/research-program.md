@@ -67,19 +67,20 @@ Use `rules/graph.yaml` links to expand relevant dependencies and detect obvious 
 
 ## Serving architecture
 
-The ranked approaches above all need a runtime that harnesses and CLIs can call. The preferred shape is one service with a versioned OpenAI-compatible HTTP facade and replaceable internal components:
+The ranked approaches above all need a runtime that harnesses and CLIs can call. The preferred shape is one service with two protocol adapters and replaceable internal components:
 
 ```text
-Harness or CLI -> API adapter -> agent coordinator -> rule retrieval -> LLM generation
-                                      |-> typed decision model
-                                      |-> exact policy checks
+OpenCode ----> OpenAI Chat adapter ---\
+                                   agent coordinator -> rule retrieval -> LLM generation
+Claude Code -> Anthropic adapter ----/                     |-> typed decision model
+                                                          |-> exact policy checks
 ```
 
-The API adapter normalizes requests and owns authentication, streaming, errors, and usage fields. The coordinator assembles context, calls the pinned model and rule versions, and records provenance. A decision-only checkpoint should not be exposed as a free-text model; if a client asks it for prose, the runtime must use the LLM path or reject the request clearly.
+Each adapter normalizes requests and owns its protocol's authentication, streaming, errors, and usage fields. The coordinator assembles context, calls the pinned model and rule versions, and records provenance. A decision-only checkpoint should not be exposed as a free-text model; if a client asks it for prose, the runtime must use the LLM path or reject the request clearly.
 
-**Compatibility order:** implement the text and message subset of `/v1/chat/completions` and `/v1/models` first for target CLIs, then add `/v1/responses` where a harness requires typed items or tool calls. [OpenAI's API migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses) describes the different message/item and streaming contracts and recommends Responses for new integrations. The order here is a proposed compatibility strategy, contingent on the client inventory; it is not a claim that either endpoint alone supports every harness.
+**Compatibility order:** implement OpenCode's proposed `@ai-sdk/openai-compatible` path through `/v1/chat/completions`, then Claude Code's Anthropic Messages path through `/v1/messages`; both must support tool turns before they are useful coding agents. Expose `/v1/models` for model discovery where clients use it. Add `/v1/responses` only if a client actually requires it. [OpenCode's provider guide](https://opencode.ai/docs/providers/) and [Claude Code's gateway protocol guide](https://code.claude.com/docs/en/llm-gateway-protocol) define the initial targets; [Client compatibility](client-compatibility.md) holds the concrete matrix.
 
-**Conformance experiment:** select two actual clients, run their unmodified text, streaming, multi-turn, and tool-call flows against the runtime, and record supported and rejected fields in a capability matrix. Test model IDs, cancellation, request size limits, auth failures, malformed inputs, timeouts, and restart behavior. Benchmark end-to-end latency separately from model inference so retrieval and adapter overhead remain visible.
+**Conformance experiment:** run unmodified OpenCode and Claude Code text, streaming, multi-turn, and tool-call flows against the runtime, and record supported and rejected fields in a capability matrix. Test model IDs, cancellation, request size limits, auth failures, malformed inputs, timeouts, and restart behavior. Benchmark end-to-end latency separately from model inference so retrieval and adapter overhead remain visible.
 
 ## Shared experiment design
 
@@ -95,7 +96,7 @@ Define at least one task per output shape before model selection. Initial candid
 
 Each reviewed example should store a scenario family ID, source revision, applicable and inapplicable rule IDs, label rationale, reviewer status, and split assignment. Include negative examples, near misses, conflicting rules, stale or superseded rules, and insufficient context. Keep all variants of one scenario family in one split. Hold out some domains or rule families as a separate transfer test, while keeping an in-domain held out set for the primary comparison. Generated examples may expand training data, but the final test set needs independent review and must not contain template copies.
 
-The immediate data engineering task is to make rule parsing and validation repository relative. `validate_rules.py` currently points to a path outside this checkout, so its reported result cannot be treated as a dataset quality gate until fixed.
+The rule validator is now repository relative and the source exporter writes deterministic records and a manifest. The next data engineering task is reviewed scenario labeling, with provenance and family-based splits; source records alone are not decision labels.
 
 ### Metrics and gates
 
@@ -109,9 +110,9 @@ Set numerical thresholds from a reviewed pilot set and consumer needs before tun
 
 ## Recommended sequence
 
-1. Define task contracts, inventory target harnesses and their API needs, and label a small, representative pilot set. Audit source rights and fix rule validation before dataset export.
+1. Define task contracts and the two client protocols, label a small representative pilot set, and audit source rights. Rule validation and source export now provide a starting corpus.
 2. Build versioned rule records, scenario records, split manifests, and a reproducible evaluator. Freeze an initial held out set.
 3. Evaluate an existing decision checkpoint (rank 2), direct option-logit scoring (rank 3), and a generated decision (rank 4) on the same pilot set. Record model revisions and question formats.
 4. Train the rank 1 dynamic head only after the baseline comparisons expose what it needs to improve. Add exact graph checks where rule predicates are unambiguous.
-5. Build the API adapter and agent coordinator against the selected models; test with real harnesses and publish a capability matrix.
+5. Build the two API adapters and agent coordinator against the selected models; test with OpenCode and Claude Code and publish a capability matrix.
 6. Test LLM tuning (rank 5) only against specific explanation failures. Re-rank using evidence; pursue pretraining from scratch (rank 6) only if the data and measured constraints justify it.

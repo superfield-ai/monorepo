@@ -6,7 +6,7 @@ This is the working plan for expanding Blueprint from a rule catalog into a sour
 
 - Inventory rule files, examples, identifiers, relationships, and existing validation gaps.
 - Define initial LLM tasks and bounded decision tasks from real Superfield use cases. Specify inputs, allowed outputs, abstention or review outcomes, and how each result will be checked.
-- Inventory the harnesses and CLIs that should call the agent. Record which OpenAI-compatible endpoints and features each actually uses, including streaming, tool calls, and conversation handling.
+- Inventory the target clients, OpenCode and Claude Code. Record each wire protocol and the features their real workflows use, including streaming, tool calls, and conversation handling.
 - Record data rights and usage constraints for every source; decide whether any outside content can enter the training set.
 - Agree on initial success measures, including correctness, rule grounding, calibration for decision outputs, latency, and cost where relevant.
 
@@ -40,12 +40,13 @@ This is the working plan for expanding Blueprint from a rule catalog into a sour
 ## 5. Build the agent runtime
 
 - Define a stable internal request contract separating prompt handling, rule retrieval, LLM generation, typed decisions, and exact policy checks. Pin the rule corpus, dataset, and model versions used for each response.
-- Serve a tested OpenAI-compatible subset of `/v1/chat/completions` and `/v1/models` for message-based clients. Support non-streaming and streaming text responses, model selection, usage fields, authentication, and clear errors for unsupported request fields.
-- Add `/v1/responses` for harnesses that require its item, state, or tool-call behavior. Implement and test its response and streaming shapes independently from Chat Completions.
+- Serve OpenCode through a tested OpenAI-compatible subset of `/v1/chat/completions` and `/v1/models`. Support non-streaming and streaming text, model selection, usage fields, authentication, and clear errors for unsupported request fields.
+- Serve Claude Code through an Anthropic Messages adapter at `/v1/messages`, including message content blocks, tool-use round trips, and Anthropic SSE events. Decide whether to add optional `/v1/messages/count_tokens` from observed client behavior.
+- Add `/v1/responses` only for a client that needs it, with independent request, response, and streaming tests.
 - Define the decision model's typed internal contract and a separate endpoint only when a direct decision consumer requires it. Keep decisions and rule citations visible in runtime traces.
 - Test real requests from at least two target harnesses or CLIs, including a multi-turn prompt and any tool-call workflow those clients require. Measure cold start, p95 latency, throughput, memory, and failure recovery.
 
-**Done when:** a target client can point its API base URL at the runtime, select a pinned Blueprint model, complete its documented prompt workflow, and receive a valid response without client-specific patches.
+**Done when:** both OpenCode and Claude Code can point their respective base URLs at the runtime, select a pinned Blueprint model, complete their documented prompt and tool workflows, and receive valid responses without client patches. Record the tested CLI versions and capability matrix.
 
 ## 6. Prepare for use
 
@@ -58,4 +59,4 @@ This is the working plan for expanding Blueprint from a rule catalog into a sour
 
 ## Immediate next work
 
-The [source inventory](source-inventory.md) and [draft task contracts](task-contracts.md) now define the initial corpus and labeling targets. Next, review source rights, label a representative pilot set, choose two target harnesses or CLIs, and set numerical acceptance thresholds from that evidence. Model architecture and training infrastructure follow from those decisions.
+The [source inventory](source-inventory.md), [draft task contracts](task-contracts.md), and [client compatibility contract](client-compatibility.md) define the initial corpus, labeling targets, and two target CLIs. Next, review source rights, label a representative pilot set, establish a callable LLM baseline, and run both CLIs against protocol adapters. Set numerical acceptance thresholds from that evidence. Model architecture and training infrastructure follow from those decisions.

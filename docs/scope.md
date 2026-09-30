@@ -21,13 +21,13 @@ The decision model direction is inspired by [Jev AI's description of typed decis
 - Keep training, validation, and held out evaluation data separate. Check for duplicates and leakage across splits, especially examples derived from the same rule or scenario.
 - Develop, compare, and evaluate candidate LLM and decision models against reproducible baselines. Record data versions, model versions, metrics, and observed failures.
 - Define output contracts and evaluation criteria for consumers before integrating either model into product workflows.
-- Build and operate a versioned agent runtime that accepts prompts, retrieves applicable rules, invokes the appropriate model components, and returns grounded answers through an OpenAI-compatible HTTP API.
+- Build and operate a versioned agent runtime that accepts prompts, retrieves applicable rules, invokes the appropriate model components, and returns grounded answers through OpenAI-compatible and Anthropic Messages HTTP adapters.
 
 ## Agent runtime and API
 
-The runtime is the integration boundary for harnesses and CLIs. It should expose a stable model name, accept system/developer/user messages and conversation history, and return text answers that cite rule IDs. It should also support streaming, usage reporting, authentication, request tracing, model and dataset version reporting, and explicit errors for unsupported features. Tool calls need an end-to-end compatibility test with the target harness before being advertised.
+The runtime is the integration boundary for OpenCode and Claude Code. A shared agent core should accept normalized conversation turns, retrieve rules, and call the appropriate model components. Protocol adapters should preserve each client's message roles, content blocks, tool turns, streaming events, usage fields, authentication, errors, and cancellation behavior. The service should expose a stable, versioned model ID and record model, dataset, and rule-corpus versions in traces.
 
-Start with a documented subset of `/v1/chat/completions` and `/v1/models` for clients that use message-based prompts. Add `/v1/responses` for clients that require its item and tool-call semantics. The two APIs have different request, response, and streaming shapes, so compatibility must be tested per endpoint rather than claimed for the whole OpenAI API. [Official OpenAI documentation](https://developers.openai.com/api/docs/guides/migrate-to-responses) recommends Responses for new integrations while confirming that Chat Completions remains supported.
+For OpenCode, start with a documented subset of OpenAI-style `POST /v1/chat/completions` and `GET /v1/models`. Its [custom provider guide](https://opencode.ai/docs/providers/) maps `@ai-sdk/openai-compatible` to Chat Completions. For Claude Code, implement Anthropic-style `POST /v1/messages`, including its content-block and streaming contract; token counting is optional in its [gateway protocol guide](https://code.claude.com/docs/en/llm-gateway-protocol). Add OpenAI `POST /v1/responses` only when a target client needs it. These are distinct wire protocols and require separate conformance tests. See [Client compatibility](client-compatibility.md).
 
 The prompt endpoint serves the **agent or LLM path**. The decision model's typed choice, score, and probability outputs also need a first-class internal contract and may receive a separate public endpoint when a consumer needs them. A decision-only model cannot fulfill arbitrary text-generation prompts by itself.
 
@@ -37,4 +37,4 @@ The repository contains blueprint and implementation rules in `rules/`, a relati
 
 ## Boundaries and open decisions
 
-Product applications may consume the runtime, but their workflow integrations and user interfaces belong with those applications. Dataset licensing and permissions, target model families, training method, deployment environment, latency and cost targets, decision confidence policy, and the exact API features required by target harnesses need explicit choices before implementation. The plan begins with those choices and measurable baselines rather than assuming them here.
+Product applications may consume the runtime, but their workflow integrations and user interfaces belong with those applications. Dataset licensing and permissions, target model families, training method, deployment environment, latency and cost targets, decision confidence policy, and the exact protocol features accepted by each target client need explicit choices and tests before support is claimed.

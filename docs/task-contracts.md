@@ -52,4 +52,4 @@ Numerical acceptance thresholds require a pilot set and a target consumer's risk
 
 ## Initial client inventory
 
-The first two clients are **OpenCode** and **Claude Code**. Before finalizing the serving API, test both clients against the runtime and record their required endpoints, streaming formats, tool-call behavior, model-list behavior, authentication, and multi-turn semantics. The initial compatibility proposal is in [Scope](scope.md#agent-runtime-and-api); it is not yet a conformance claim. Until those tests pass, document support as experimental.
+The first two clients are **OpenCode** and **Claude Code**. Their [compatibility contract](client-compatibility.md) identifies different required protocols: OpenAI-style Chat Completions for the proposed OpenCode provider, and Anthropic Messages for Claude Code. Test both real clients against the runtime and record endpoints, streaming, tool calls, model selection, authentication, and multi-turn behavior. Until those tests pass, support is planned rather than verified.
