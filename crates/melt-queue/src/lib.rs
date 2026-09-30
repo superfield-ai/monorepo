@@ -307,11 +307,6 @@ impl TryFrom<&str> for SweepOutcome {
     }
 }
 
-/// Seconds to wait before retry number `attempt` (1 for the first retry): 2, 4, 8, ... capped at 15 minutes.
-pub fn backoff_secs(attempt: u32) -> u64 {
-    2u64.saturating_pow(attempt.min(20)).min(900)
-}
-
 pub struct Queue {
     pool: Pool,
     wait: Duration,
@@ -664,16 +659,6 @@ mod tests {
         for bad in ["", "Coder", "a-b", "a b", "x\"; drop", &"a".repeat(41)] {
             assert!(channel_for(bad).is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn backoff_doubles_and_is_capped() {
-        assert_eq!(
-            (1..=5).map(backoff_secs).collect::<Vec<_>>(),
-            [2, 4, 8, 16, 32]
-        );
-        assert_eq!(backoff_secs(10), 900);
-        assert_eq!(backoff_secs(u32::MAX), 900);
     }
 
     #[test]
