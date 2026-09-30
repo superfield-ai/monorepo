@@ -9,9 +9,9 @@ use crate::tls::{Stream, TlsConfig};
 use melt_core::Redacted;
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum PgError {
@@ -375,7 +375,13 @@ impl Connection {
     pub fn batch_execute(&mut self, sql: &str) -> Result<Rows, PgError> {
         no_nul(sql)?;
         self.send(&proto::query(sql))?;
-        self.collect(true)
+        let result = self.collect(true)?;
+        if sql.trim().eq_ignore_ascii_case("commit") && result.tag == "ROLLBACK" {
+            return Err(PgError::Protocol(
+                "the transaction was rolled back instead of committed".into(),
+            ));
+        }
+        Ok(result)
     }
 
     /// Read until ReadyForQuery. After an error the stream is drained so the connection stays usable.
@@ -433,15 +439,12 @@ impl Connection {
             return Ok(Some(n));
         }
         let old = self.stream.read_timeout()?;
-        self.stream
-            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        let deadline = Instant::now()
+            .checked_add(wait)
+            .unwrap_or_else(Instant::now);
         let result = loop {
-            match proto::read_message(&mut self.stream) {
-                Ok(m) if m.tag == b'A' => {
-                    self.stash_notification(&m.body);
-                    break Ok(self.notifications.pop_front());
-                }
-                Ok(_) => continue,
+            let mut tag = [0u8; 1];
+            match read_until(&mut self.stream, &mut tag, deadline) {
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -450,12 +453,69 @@ impl Connection {
                 {
                     break Ok(None)
                 }
-                Err(e) => break Err(e.into()),
+                Err(e) => {
+                    self.broken = true;
+                    break Err(e.into());
+                }
+                Ok(()) => {}
+            }
+            let message = (|| -> io::Result<Message> {
+                let mut length = [0u8; 4];
+                read_until(&mut self.stream, &mut length, deadline)?;
+                let len = i32::from_be_bytes(length);
+                if len < 4 || len as usize - 4 > proto::MAX_MESSAGE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "bad message length",
+                    ));
+                }
+                let mut body = vec![0u8; len as usize - 4];
+                read_until(&mut self.stream, &mut body, deadline)?;
+                Ok(Message { tag: tag[0], body })
+            })();
+            match message {
+                Ok(m) if m.tag == b'A' => {
+                    self.stash_notification(&m.body);
+                    break Ok(self.notifications.pop_front());
+                }
+                Ok(_) => continue,
+                Err(e) => {
+                    self.broken = true;
+                    break Err(e.into());
+                }
             }
         };
-        self.stream.set_read_timeout(old)?;
+        if let Err(e) = self.stream.set_read_timeout(old) {
+            self.broken = true;
+            return Err(e.into());
+        }
         result
     }
+}
+
+fn read_until(stream: &mut Stream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "notification wait expired",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed",
+                ))
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Connection {
@@ -511,6 +571,27 @@ mod tests {
             },
             server,
         )
+    }
+
+    #[test]
+    fn notification_timeout_before_a_frame_keeps_connection_usable() {
+        let (mut client, _server) = fake_connection();
+        assert!(client
+            .wait_notification(Duration::from_millis(20))
+            .unwrap()
+            .is_none());
+        assert!(!client.is_broken());
+    }
+
+    #[test]
+    fn notification_timeout_mid_frame_breaks_connection() {
+        let (mut client, mut server) = fake_connection();
+        server.write_all(&[b'A', 0, 0]).unwrap();
+        assert!(matches!(
+            client.wait_notification(Duration::from_millis(20)),
+            Err(PgError::Io(_))
+        ));
+        assert!(client.is_broken());
     }
 
     #[test]

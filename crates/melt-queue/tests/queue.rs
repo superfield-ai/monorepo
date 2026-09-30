@@ -144,6 +144,40 @@ fn enqueue_is_idempotent_on_the_key() {
 }
 
 #[test]
+fn identical_keys_for_different_agent_types_create_distinct_tasks() {
+    let env = Env::new();
+    let q = env.queue();
+    let coder = q
+        .enqueue(&NewTask::new(
+            "coder",
+            "work",
+            &json!({"doc_id": "a"}),
+            "shared-key",
+        ))
+        .unwrap();
+    let analyst = q
+        .enqueue(&NewTask::new(
+            "analyst",
+            "work",
+            &json!({"doc_id": "b"}),
+            "shared-key",
+        ))
+        .unwrap();
+    assert!(coder.created && analyst.created);
+    assert_ne!(coder.id, analyst.id);
+    let repeat = q
+        .enqueue(&NewTask::new(
+            "analyst",
+            "work",
+            &json!({"doc_id": "b"}),
+            "shared-key",
+        ))
+        .unwrap();
+    assert!(!repeat.created);
+    assert_eq!(repeat.id, analyst.id);
+}
+
+#[test]
 fn personal_data_and_bad_shapes_never_reach_the_table() {
     let env = Env::new();
     let q = env.queue();

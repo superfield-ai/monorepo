@@ -79,6 +79,10 @@ fn main() -> ExitCode {
         },
         Some("lint-tests") => {
             let root = args.get(1).map(String::as_str).unwrap_or(".");
+            if !Path::new(root).is_dir() {
+                eprintln!("error: lint-tests directory does not exist: {root}");
+                return ExitCode::from(2);
+            }
             let found = melt_test::lint::scan(Path::new(root));
             for f in &found {
                 eprintln!("error: test code holds a double: {f}");

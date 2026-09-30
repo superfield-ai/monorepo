@@ -269,6 +269,28 @@ fn a_database_ahead_of_the_migrator_is_refused() {
 }
 
 #[test]
+fn a_new_migration_cannot_be_inserted_before_an_applied_one() {
+    let pg = start();
+    let mut c = conn(&pg);
+    run(
+        &mut c,
+        &[m("001_a", &["select 1"]), m("003_c", &["select 1"])],
+    )
+    .unwrap();
+    let list = [
+        m("001_a", &["select 1"]),
+        m("002_late", &["create table should_not_exist (id int)"]),
+        m("003_c", &["select 1"]),
+    ];
+    assert!(matches!(
+        pending(&mut c, &list),
+        Err(MigrateError::Invalid(_))
+    ));
+    assert!(matches!(run(&mut c, &list), Err(MigrateError::Invalid(_))));
+    assert!(!table_exists("should_not_exist", &mut c));
+}
+
+#[test]
 fn only_one_migrator_runs_at_a_time() {
     let pg = start();
     let mut holder = conn(&pg);

@@ -61,7 +61,7 @@ fn waiting_checkout_wakes_when_a_connection_returns() {
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
     let held = pool.get(Duration::from_secs(5)).unwrap();
     let p2 = pool.clone();
-    let waiter = std::thread::spawn(move || p2.get(Duration::from_secs(10)).map(|_| ()));
+    let waiter = std::thread::spawn(move || p2.get(Duration::MAX).map(|_| ()));
     std::thread::sleep(Duration::from_millis(200));
     drop(held);
     assert!(waiter.join().unwrap().is_ok());

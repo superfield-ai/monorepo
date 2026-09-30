@@ -4,7 +4,7 @@ Scope: a sampled read of about 2,500 of the 44,000 lines added since the first p
 
 WIP remediation tracking for the findings in this document is maintained in the checklist at the end of `docs/code-review/2026-09-29-full-review.md`; unchecked items remain open.
 
-Status of every finding below: open. None is fixed.
+Status when reviewed: open. The remediation checklist in the full review tracks subsequent fixes.
 
 ## Medium
 

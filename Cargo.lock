@@ -738,6 +738,7 @@ version = "0.1.0"
 name = "melt-worker"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "melt-core",
  "melt-cred",
  "melt-data",

@@ -135,6 +135,15 @@ fn an_instrumented_feature_unused_everywhere_for_the_window_is_a_candidate() {
 }
 
 #[test]
+fn zero_day_window_never_proposes_a_candidate() {
+    let env = Env::new();
+    instrumented_unused(&env, "export");
+    let r = report(&env.reader(), NOW, 0, &[], &[], &[]).unwrap();
+    assert!(r.candidates.is_empty());
+    assert_eq!(r.blocked[0].0, "export");
+}
+
+#[test]
 fn real_use_on_any_one_surface_makes_the_feature_active() {
     let env = Env::new();
     instrumented_unused(&env, "export");

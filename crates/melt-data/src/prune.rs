@@ -363,6 +363,11 @@ pub fn report(
             out.in_pipeline.push(feature);
             continue;
         }
+        if lookback_days == 0 {
+            out.blocked
+                .push((feature, "lookback window must be at least one day".into()));
+            continue;
+        }
         if !all_seen {
             out.blocked.push((
                 feature,

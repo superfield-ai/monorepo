@@ -200,3 +200,8 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] `cli-1`, `cli-2`, `cli-3`, `cli-4`, `cli-5`, `cli-6`, `cli-11`, `cli-13`, `cli-14`, `cli-17`
 - [x] `new-runbook-1`, `new-runbook-2`, `new-etl-1`
 - [x] Engineering handbook guidance added for replacing fixed domain string comparisons with enums.
+- [x] Sampled review: queue idempotency scope, spawn timeout and launcher checks, rate limiter saturation, backward clock, and Unicode key cap.
+- [x] `pg-4`, `cli-7`, `worker-2`, `worker-9`.
+- [x] `data-3`, `data-5`, `data-8`, `data-11`, `etl-10`, `cli-16`.
+- [x] Sampled review: queue sweep audits only changed rows.
+- [x] Follow-up review: `new-pg-2`, `new-pg-5`.

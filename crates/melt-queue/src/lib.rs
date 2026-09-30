@@ -29,7 +29,7 @@ pub const QUEUE_DDL: &[&str] = &[
         agent_type       TEXT NOT NULL CHECK (agent_type ~ '^[a-z0-9_]{1,40}$'),
         job_type         TEXT NOT NULL CHECK (job_type ~ '^[a-z0-9_.-]{1,64}$'),
         payload          JSONB NOT NULL DEFAULT '{}',
-        idempotency_key  TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) BETWEEN 1 AND 256),
+        idempotency_key  TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 256),
         status           TEXT NOT NULL DEFAULT 'pending'
                          CHECK (status IN ('pending', 'claimed', 'running', 'submitting', 'completed', 'failed', 'dead')),
         priority         SMALLINT NOT NULL DEFAULT 100 CHECK (priority BETWEEN 0 AND 1000),
@@ -45,6 +45,8 @@ pub const QUEUE_DDL: &[&str] = &[
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
         completed_at     TIMESTAMPTZ
     )",
+    "ALTER TABLE task_queue DROP CONSTRAINT IF EXISTS task_queue_idempotency_key_key",
+    "CREATE UNIQUE INDEX IF NOT EXISTS task_queue_agent_idempotency ON task_queue (agent_type, idempotency_key)",
     "CREATE INDEX IF NOT EXISTS task_queue_pending ON task_queue (agent_type, priority, created_at) WHERE status = 'pending'",
     "CREATE INDEX IF NOT EXISTS task_queue_claimed ON task_queue (claim_expires_at) WHERE status IN ('claimed', 'running', 'submitting')",
     "CREATE INDEX IF NOT EXISTS task_queue_dead ON task_queue (agent_type, job_type) WHERE status = 'dead'",
@@ -263,6 +265,23 @@ pub struct SweepReport {
     pub dead: usize,
 }
 
+enum SweepOutcome {
+    Requeued,
+    Dead,
+}
+
+impl TryFrom<&str> for SweepOutcome {
+    type Error = PgError;
+
+    fn try_from(status: &str) -> Result<Self, Self::Error> {
+        match status {
+            "pending" => Ok(Self::Requeued),
+            "dead" => Ok(Self::Dead),
+            _ => Err(PgError::Protocol("unexpected task sweep status".into())),
+        }
+    }
+}
+
 /// Seconds to wait before retry number `attempt` (1 for the first retry): 2, 4, 8, ... capped at 15 minutes.
 pub fn backoff_secs(attempt: u32) -> u64 {
     2u64.saturating_pow(attempt.min(20)).min(900)
@@ -308,15 +327,15 @@ impl Queue {
         let (priority, max) = (t.priority.to_string(), t.max_attempts.to_string());
         let mut c = self.pool.get(self.wait)?;
         let r = c.query(
-            "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (idempotency_key) do nothing returning id::text",
+            "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (agent_type, idempotency_key) do nothing returning id::text",
             &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max)],
         )?;
         if let Some(id) = r.rows.first().and_then(|row| row[0].clone()) {
             return Ok(Enqueued { id, created: true });
         }
         let existing = c.query(
-            "select id::text from task_queue where idempotency_key = $1",
-            &[Some(t.idempotency_key)],
+            "select id::text from task_queue where agent_type = $1 and idempotency_key = $2",
+            &[Some(t.agent_type), Some(t.idempotency_key)],
         )?;
         let id = existing
             .rows
@@ -468,50 +487,57 @@ impl Queue {
         }
     }
 
-    /// Return expired claims to the queue. One audit entry per task, written before the reset; if the audit
-    /// store is down nothing is reset (TQ-D-003).
+    /// Return expired claims to the queue. Each guarded reset is audited before its transaction commits;
+    /// if the audit store is down, the reset rolls back (TQ-D-003).
     pub fn sweep(&self, audit: &AuditLog) -> Result<SweepReport, QueueError> {
         let mut c = self.pool.get(self.wait)?;
-        let stale = c.query("select id::text, (attempts >= max_attempts)::text from task_queue where status in ('claimed', 'running', 'submitting') and claim_expires_at < now() order by claim_expires_at limit 500", &[])?;
+        let stale = c.query("select id::text from task_queue where status in ('claimed', 'running', 'submitting') and claim_expires_at < now() order by claim_expires_at limit 500", &[])?;
         drop(c);
         let mut report = SweepReport::default();
         for row in &stale.rows {
-            let (Some(id), Some(exhausted)) = (row[0].clone(), row[1].clone()) else {
+            let Some(id) = row[0].clone() else {
                 continue;
             };
-            let dead = exhausted == "true";
-            audit
-                .record(&AuditEntry {
-                    action: if dead {
-                        "task.sweep_dead"
-                    } else {
-                        "task.sweep_requeue"
-                    }
-                    .into(),
-                    actor_id: "queue-sweeper".into(),
-                    actor_kind: ActorKind::System,
-                    resource_type: "task".into(),
-                    resource_id: id.clone(),
-                    result: AuditResult::Allowed,
-                    justification: None,
-                    on_behalf_of: None,
-                })
-                .map_err(QueueError::AuditUnavailable)?;
-            // Re-check the expiry in the update, so a task that was finished or heartbeated meanwhile is left alone.
-            let r = self.pool.get(self.wait)?.query(
+            let mut c = self.pool.get(self.wait)?;
+            c.batch_execute("begin")?;
+            // The guarded update is the source of truth: a heartbeat or completion that won the race changes no row.
+            let changed = c.query(
                 "update task_queue set
                      status = case when attempts >= max_attempts then 'dead' else 'pending' end,
                      run_after = case when attempts >= max_attempts then run_after else now() + make_interval(secs => least(power(2, attempts), 900)::int) end,
                      last_error = 'claim expired', claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
-                 where id = $1::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at < now()",
+                 where id = $1::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at < now()
+                 returning status",
                 &[Some(&id)],
             )?;
-            if r.affected() == Some(1) {
-                if dead {
-                    report.dead += 1;
+            let Some(status) = changed.rows.first().and_then(|r| r[0].as_deref()) else {
+                c.batch_execute("rollback")?;
+                continue;
+            };
+            let outcome = SweepOutcome::try_from(status)?;
+            if let Err(e) = audit.record(&AuditEntry {
+                action: if matches!(outcome, SweepOutcome::Dead) {
+                    "task.sweep_dead"
                 } else {
-                    report.requeued += 1;
+                    "task.sweep_requeue"
                 }
+                .into(),
+                actor_id: "queue-sweeper".into(),
+                actor_kind: ActorKind::System,
+                resource_type: "task".into(),
+                resource_id: id,
+                result: AuditResult::Allowed,
+                justification: None,
+                on_behalf_of: None,
+            }) {
+                c.batch_execute("rollback")?;
+                return Err(QueueError::AuditUnavailable(e));
+            }
+            c.batch_execute("commit")?;
+            if matches!(outcome, SweepOutcome::Dead) {
+                report.dead += 1;
+            } else {
+                report.requeued += 1;
             }
         }
         Ok(report)
@@ -611,6 +637,7 @@ mod tests {
             assert!(
                 u.contains("IF NOT EXISTS")
                     || u.contains("OR REPLACE")
+                    || u.contains("DROP CONSTRAINT IF EXISTS")
                     || u.contains("DROP TRIGGER IF EXISTS")
                     || u.contains("CREATE TRIGGER"),
                 "{sql}"

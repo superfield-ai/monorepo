@@ -102,7 +102,7 @@ fn write_secret(path: &Path, body: &str) -> Result<(), InitHostError> {
         .map_err(|e| InitHostError::Io(e.to_string()))
 }
 
-fn prepare_out_dir(dir: &Path) -> Result<(), InitHostError> {
+fn check_out_dir(dir: &Path) -> Result<(), InitHostError> {
     match fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_symlink() => {
             return Err(InitHostError::OutDir(
@@ -123,6 +123,11 @@ fn prepare_out_dir(dir: &Path) -> Result<(), InitHostError> {
         }
         Err(_) => {}
     }
+    Ok(())
+}
+
+fn prepare_out_dir(dir: &Path) -> Result<(), InitHostError> {
+    check_out_dir(dir)?;
     for sub in ["", "db", "kms"] {
         let path = dir.join(sub);
         if !path.exists() {
@@ -200,7 +205,7 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
         return Err(InitHostError::Epoch);
     }
     let entropy = mnemonic::parse(phrase).map_err(InitHostError::Phrase)?;
-    prepare_out_dir(&cfg.out_dir)?;
+    check_out_dir(&cfg.out_dir)?;
     let specs = default_roles();
     let passwords: Vec<Zeroizing<String>> = specs
         .iter()
@@ -232,6 +237,7 @@ pub fn run(cfg: &InitHost, phrase: &str) -> Result<Report, InitHostError> {
         .map_err(|e| InitHostError::Verify(format!("{}: {e}", spec.role)))?;
     }
 
+    prepare_out_dir(&cfg.out_dir)?;
     let files = write_files(cfg, &specs, &passwords, &entropy, usize::MAX)?;
     Ok(Report {
         roles: specs.iter().map(|s| s.role.clone()).collect(),
@@ -646,6 +652,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(e, InitHostError::Init(_)), "{e}");
+        assert!(
+            !out.exists(),
+            "a database failure leaves no output directory"
+        );
         let files: Vec<_> = walk(&out);
         assert!(files.is_empty(), "no secret files: {files:?}");
         let _ = fs::remove_dir_all(&out);
@@ -889,6 +899,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(e, InitHostError::Verify(_)), "{e}");
+        assert!(
+            !out.exists(),
+            "verification failure leaves no output directory"
+        );
         assert_eq!(
             walk(&out),
             Vec::<PathBuf>::new(),

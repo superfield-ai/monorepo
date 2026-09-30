@@ -5,6 +5,7 @@
 //! is how injection happens. Every run has a timeout that kills the child, and output is capped.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,7 +20,24 @@ const SHELLS: &[&str] = &[
     "csh",
     "tcsh",
     "fish",
+    "rbash",
+    "ksh93",
+    "mksh",
+    "yash",
+    "posh",
+    "sh.exe",
+    "bash.exe",
     "busybox",
+    "env",
+    "xargs",
+    "nohup",
+    "timeout",
+    "find",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "node",
     "cmd",
     "cmd.exe",
     "powershell",
@@ -106,6 +124,26 @@ fn read_capped(
     })
 }
 
+fn join_before(
+    reader: std::thread::JoinHandle<(Vec<u8>, bool)>,
+    deadline: Instant,
+) -> (Vec<u8>, bool) {
+    while !reader.is_finished() {
+        if Instant::now() >= deadline {
+            return (Vec::new(), true);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    reader.join().unwrap_or_default()
+}
+
+fn kill_group(pid: u32) {
+    if let Ok(group) = i32::try_from(pid) {
+        // The child starts a new process group, so a negative id reaches descendants still holding its pipes.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
 /// Run `program args...` with `stdin`, killing it if it outlives the timeout. The environment is cleared
 /// except for the variables named in `env`, so a worker's own secrets do not leak into a child.
 pub fn run(
@@ -121,6 +159,7 @@ pub fn run(
     }
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .process_group(0)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -138,20 +177,26 @@ pub fn run(
     }
     let out = read_capped(child.stdout.take().expect("piped"), limits.max_output);
     let err = read_capped(child.stderr.take().expect("piped"), limits.max_output);
-    let deadline = Instant::now() + limits.timeout;
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(limits.timeout)
+        .unwrap_or(started + Duration::from_secs(365 * 86_400));
     let (status, timed_out) = loop {
         match child.try_wait().map_err(SpawnError::Io)? {
             Some(s) => break (s.code(), false),
             None if Instant::now() >= deadline => {
-                let _ = child.kill();
+                kill_group(child.id());
                 let _ = child.wait();
                 break (None, true);
             }
             None => std::thread::sleep(Duration::from_millis(10)),
         }
     };
-    let (stdout, t1) = out.join().unwrap_or_default();
-    let (stderr, t2) = err.join().unwrap_or_default();
+    if !out.is_finished() || !err.is_finished() {
+        kill_group(child.id());
+    }
+    let (stdout, t1) = join_before(out, deadline);
+    let (stderr, t2) = join_before(err, deadline);
     Ok(Output {
         status,
         timed_out,
@@ -209,6 +254,14 @@ mod tests {
             "./sh",
             "powershell",
             "cmd.exe",
+            "env",
+            "xargs",
+            "nohup",
+            "timeout",
+            "find",
+            "rbash",
+            "mksh",
+            "python3",
         ] {
             assert!(
                 matches!(
@@ -253,6 +306,41 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "the kill was prompt"
         );
+    }
+
+    #[test]
+    fn a_descendant_holding_output_pipes_cannot_extend_the_timeout() {
+        let start = Instant::now();
+        let executable = std::env::current_exe().unwrap();
+        let output = run(
+            executable.to_str().unwrap(),
+            &[
+                "--exact",
+                "spawn::tests::descendant_pipe_holder_helper",
+                "--nocapture",
+            ],
+            &[("MELT_SPAWN_DESCENDANT_HELPER", "1")],
+            b"",
+            &Limits {
+                timeout: Duration::from_millis(100),
+                max_output: 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(output.status, Some(0));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn descendant_pipe_holder_helper() {
+        if std::env::var_os("MELT_SPAWN_DESCENDANT_HELPER").is_some() {
+            Command::new("/bin/sleep")
+                .arg("2")
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap();
+        }
     }
 
     #[test]

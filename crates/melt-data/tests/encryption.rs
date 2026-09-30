@@ -95,8 +95,45 @@ fn who() -> Accessor {
 
 fn person(reg: &Registry) {
     let schema = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"ssn":{"type":"string"},"age":{"type":"integer"}}});
-    reg.register_type("person", &schema, &["ssn", "age"], Some("key-person"))
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "person",
+        &schema,
+        &["ssn", "age"],
+        Some("key-person"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn registered_encryption_policy_cannot_be_downgraded_or_rekeyed_implicitly() {
+    let env = Env::new();
+    let reg = env.registry(Some(env.kms.clone()));
+    person(&reg);
+    let id = reg
+        .create(&who(), "person", &json!({"name":"Ada","ssn":"123"}), None)
         .unwrap();
+    let schema = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string"},"ssn":{"type":"string"},"age":{"type":"integer"}}});
+    for (sensitive, key) in [(&[][..], None), (&["ssn", "age"][..], Some("new-key"))] {
+        assert!(matches!(
+            reg.register_type(&who(), "person", &schema, sensitive, key),
+            Err(DataError::BadInput(_))
+        ));
+    }
+    assert!(matches!(
+        reg.register_type(
+            &who(),
+            "person",
+            &json!({"type":"object"}),
+            &["ssn", "age"],
+            Some("key-person")
+        ),
+        Err(DataError::BadInput(_))
+    ));
+    assert_eq!(
+        reg.get(&who(), &id).unwrap().unwrap().properties["ssn"],
+        "123"
+    );
 }
 
 #[test]
@@ -244,10 +281,22 @@ fn without_a_kms_sensitive_types_are_refused_for_read_and_write() {
         Err(DataError::EncryptionRequired(_))
     ));
     // A sensitive type with no key id cannot be written even with a KMS.
-    with.register_type("keyless", &json!({"type":"object"}), &[], None)
-        .unwrap();
+    with.register_type(
+        &Accessor::system("schema-test"),
+        "keyless",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
     let e = with
-        .register_type("bad", &json!({"type":"object"}), &["s"], None)
+        .register_type(
+            &Accessor::system("schema-test"),
+            "bad",
+            &json!({"type":"object"}),
+            &["s"],
+            None,
+        )
         .unwrap_err();
     assert!(
         matches!(e, DataError::Pg(_)),
@@ -369,8 +418,14 @@ fn rotation_reads_old_rows_and_reencrypt_stale_moves_them_to_the_new_key() {
 fn reencrypt_skips_types_without_sensitive_properties() {
     let env = Env::new();
     let reg = env.registry(Some(env.kms.clone()));
-    reg.register_type("note", &json!({"type":"object"}), &[], None)
-        .unwrap();
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
     reg.create(&who(), "note", &json!({"t":"x"}), None).unwrap();
     assert_eq!(reg.reencrypt_stale(&who(), "note").unwrap(), 0);
 }
