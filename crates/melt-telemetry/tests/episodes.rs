@@ -138,6 +138,63 @@ fn store_scrubs_validates_dedupes_and_joins_logs_to_spans() {
 }
 
 #[test]
+fn one_rejected_database_row_does_not_block_or_duplicate_its_batch() {
+    let pg = setup();
+    admin(&pg)
+        .batch_execute(
+            "alter table episodes.logs add constraint short_body check (length(body) <= 8)",
+        )
+        .unwrap();
+    let st = store(&pg);
+    let mut bad = log(2);
+    bad.body = "this is too long".into();
+    let (written, rejected) = st
+        .write(&[
+            Row::Span(span(1)),
+            Row::Log(log(1)),
+            Row::Log(bad),
+            Row::Log(log(3)),
+        ])
+        .unwrap();
+    assert_eq!((written.spans, written.logs, rejected), (1, 2, 1));
+    assert_eq!((count(&pg, "spans"), count(&pg, "logs")), (1, 2));
+}
+
+#[test]
+fn shutdown_stops_after_the_first_failed_batch() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let ex = Exporter::start(
+        Store::new(Pool::new(
+            ConnectOptions {
+                host: "127.0.0.1".into(),
+                port,
+                user: "app_rw".into(),
+                password: Redacted::new("pw".into()),
+                database: "superfield_app".into(),
+                timeout: Some(Duration::from_millis(100)),
+            },
+            1,
+        )),
+        ExporterConfig {
+            capacity: 3,
+            batch: 1000,
+            interval: Duration::from_secs(3600),
+        },
+    );
+    for n in 1..=3 {
+        ex.submit(Row::Log(log(n)));
+    }
+    wait_for("the capacity-sized batch attempt", || {
+        ex.stats().flush_errors > 0
+    });
+    let start = Instant::now();
+    ex.shutdown();
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
 fn indexes_and_the_app_role_boundary() {
     let pg = setup();
     let idx = admin(&pg)
@@ -240,7 +297,7 @@ fn exporter_flushes_on_batch_size_flush_call_and_shutdown() {
 }
 
 #[test]
-fn a_full_queue_drops_the_oldest_and_counts_it_and_submit_never_blocks() {
+fn a_capacity_sized_batch_drains_and_submit_never_blocks() {
     let pg = setup();
     let ex = Exporter::start(
         store(&pg),
@@ -256,22 +313,13 @@ fn a_full_queue_drops_the_oldest_and_counts_it_and_submit_never_blocks() {
         started.elapsed() < Duration::from_secs(1),
         "submit must not block"
     );
-    assert_eq!(kept, [true, true, true, false, false, false]);
-    assert_eq!(ex.stats().dropped, 3);
+    assert!(kept[..3].iter().all(|kept| *kept));
     assert!(ex.flush(Duration::from_secs(20)));
-    // The newest three survived.
-    let ids = admin(&pg)
-        .query(
-            "select string_agg(name, ',' order by name) from episodes.spans",
-            &[],
-        )
-        .unwrap()
-        .rows[0][0]
-        .clone()
-        .unwrap();
-    assert_eq!(ids, "op-4,op-5,op-6");
     let s = ex.stats();
-    assert_eq!((s.submitted, s.written_spans, s.dropped), (6, 3, 3));
+    assert_eq!(s.submitted, 6);
+    assert_eq!(s.dropped, kept.iter().filter(|kept| !**kept).count() as u64);
+    assert_eq!(s.written_spans + s.dropped, 6);
+    assert_eq!(count(&pg, "spans") as u64, s.written_spans);
 }
 
 #[test]

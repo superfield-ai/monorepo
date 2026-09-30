@@ -280,10 +280,8 @@ impl Connection {
         if self.broken {
             return false;
         }
-        if self.tx_status != b'I' {
-            if self.batch_execute("ROLLBACK").is_err() {
-                return false;
-            }
+        if self.tx_status != b'I' && self.batch_execute("ROLLBACK").is_err() {
+            return false;
         }
         !self.broken && self.tx_status == b'I'
     }
@@ -431,14 +429,12 @@ impl Connection {
                     if keep_last {
                         rows = Rows::default();
                     }
-                    rows.columns = parse_columns(&m.body).map_err(|e| {
+                    rows.columns = parse_columns(&m.body).inspect_err(|_| {
                         self.broken = true;
-                        e
                     })?;
                 }
-                b'D' => rows.rows.push(parse_row(&m.body).map_err(|e| {
+                b'D' => rows.rows.push(parse_row(&m.body).inspect_err(|_| {
                     self.broken = true;
-                    e
                 })?),
                 b'C' => {
                     if keep_last && !rows.tag.is_empty() {
@@ -654,7 +650,7 @@ mod tests {
 
     #[test]
     fn malformed_rows_and_copy_poison_the_connection() {
-        for tag in [b'T', b'D', b'G'] {
+        for tag in *b"TDG" {
             let (mut client, mut server) = fake_connection();
             server
                 .write_all(&proto::Builder::new(tag).finish())

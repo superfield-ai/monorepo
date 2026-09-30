@@ -84,9 +84,10 @@ pub struct Exporter {
 
 impl Exporter {
     pub fn start(store: Store, cfg: ExporterConfig) -> Exporter {
+        let capacity = cfg.capacity.max(1);
         let cfg = ExporterConfig {
-            capacity: cfg.capacity.max(1),
-            batch: cfg.batch.clamp(1, crate::store::MAX_BATCH),
+            capacity,
+            batch: cfg.batch.clamp(1, crate::store::MAX_BATCH).min(capacity),
             ..cfg
         };
         let shared = Arc::new(Shared {
@@ -270,17 +271,20 @@ fn run(sh: &Shared, store: &Store) {
                 sh.counters.flush_errors.fetch_add(1, Ordering::Relaxed);
                 failures_in_a_row += 1;
                 if st.shutdown {
-                    // Give up on shutdown rather than hang. These rows are lost and counted.
+                    // An unavailable store cannot drain the rest of the queue during shutdown.
                     sh.counters
                         .dropped
-                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        .fetch_add((batch.len() + st.queue.len()) as u64, Ordering::Relaxed);
+                    st.queue.clear();
+                    sh.drained.notify_all();
+                    return;
                 } else {
-                    // Requeue at the front, then trim from the back if that overfills the queue.
+                    // Requeue at the front, then drop the oldest rows if that overfills the queue.
                     for row in batch.into_iter().rev() {
                         st.queue.push_front(row);
                     }
                     while st.queue.len() > sh.cfg.capacity {
-                        st.queue.pop_back();
+                        st.queue.pop_front();
                         sh.counters.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }

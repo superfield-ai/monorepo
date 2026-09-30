@@ -3,7 +3,7 @@
 //! Tables use OTLP column names. Rows are scrubbed before they are written. Span inserts are idempotent
 //! on `(trace_id, span_id)`, so a retried batch cannot duplicate spans.
 
-use crate::model::Row;
+use crate::model::{LogRow, Row, SpanRow};
 use crate::scrub::scrub_row;
 use melt_pg::escape::quote_ident;
 use melt_pg::{Connection, PgError, Pool};
@@ -129,79 +129,61 @@ impl Store {
                 Row::Log(l) => logs.push(l),
             }
         }
-        let mut written = Written::default();
         let mut c = self.pool.get(self.wait)?;
-        for chunk in spans.chunks(MAX_BATCH) {
-            let mut params: Vec<Option<String>> = Vec::with_capacity(chunk.len() * SPAN_COLS);
-            for s in chunk {
-                params.extend([
-                    Some(s.trace_id.clone()),
-                    Some(s.span_id.clone()),
-                    s.parent_span_id.clone(),
-                    Some(s.name.clone()),
-                    Some(s.kind.to_string()),
-                    Some(s.start_unix_nano.to_string()),
-                    Some(s.end_unix_nano.to_string()),
-                    Some(s.status_code.to_string()),
-                    s.status_message.clone(),
-                    Some(s.attributes.to_string()),
-                    Some(s.resource.to_string()),
-                    Some(s.events.to_string()),
-                ]);
+        c.batch_execute("begin")?;
+        match write_rows(&mut c, &spans, &logs) {
+            Ok(written) => {
+                c.batch_execute("commit")?;
+                Ok((written, rejected))
             }
-            let refs: Vec<Option<&str>> = params.iter().map(|p| p.as_deref()).collect();
-            let casts = [
-                "",
-                "",
-                "",
-                "",
-                "::smallint",
-                "::bigint",
-                "::bigint",
-                "::smallint",
-                "",
-                "::jsonb",
-                "::jsonb",
-                "::jsonb",
-            ];
-            let sql = format!(
-                "insert into episodes.spans (trace_id, span_id, parent_span_id, name, kind, start_unix_nano, end_unix_nano, status_code, status_message, attributes, resource, events) values {} on conflict (trace_id, span_id) do nothing",
-                placeholders(chunk.len(), SPAN_COLS, &casts)
-            );
-            written.spans += c.query(&sql, &refs)?.affected().unwrap_or(0) as usize;
-        }
-        for chunk in logs.chunks(MAX_BATCH) {
-            let mut params: Vec<Option<String>> = Vec::with_capacity(chunk.len() * LOG_COLS);
-            for l in chunk {
-                params.extend([
-                    Some(l.time_unix_nano.to_string()),
-                    Some(l.severity_number.to_string()),
-                    Some(l.severity_text.clone()),
-                    Some(l.body.clone()),
-                    l.trace_id.clone(),
-                    l.span_id.clone(),
-                    Some(l.attributes.to_string()),
-                    Some(l.resource.to_string()),
-                ]);
+            Err(error) if is_data_error(&error) => {
+                c.batch_execute("rollback")?;
+                c.batch_execute("begin")?;
+                let mut written = Written::default();
+                for row in &spans {
+                    c.batch_execute("savepoint telemetry_row")?;
+                    match write_rows(&mut c, std::slice::from_ref(row), &[]) {
+                        Ok(count) => {
+                            written.spans += count.spans;
+                            c.batch_execute("release savepoint telemetry_row")?;
+                        }
+                        Err(error) if is_data_error(&error) => {
+                            c.batch_execute("rollback to savepoint telemetry_row")?;
+                            c.batch_execute("release savepoint telemetry_row")?;
+                            rejected += 1;
+                        }
+                        Err(error) => {
+                            let _ = c.batch_execute("rollback");
+                            return Err(error);
+                        }
+                    }
+                }
+                for row in &logs {
+                    c.batch_execute("savepoint telemetry_row")?;
+                    match write_rows(&mut c, &[], std::slice::from_ref(row)) {
+                        Ok(count) => {
+                            written.logs += count.logs;
+                            c.batch_execute("release savepoint telemetry_row")?;
+                        }
+                        Err(error) if is_data_error(&error) => {
+                            c.batch_execute("rollback to savepoint telemetry_row")?;
+                            c.batch_execute("release savepoint telemetry_row")?;
+                            rejected += 1;
+                        }
+                        Err(error) => {
+                            let _ = c.batch_execute("rollback");
+                            return Err(error);
+                        }
+                    }
+                }
+                c.batch_execute("commit")?;
+                Ok((written, rejected))
             }
-            let refs: Vec<Option<&str>> = params.iter().map(|p| p.as_deref()).collect();
-            let casts = [
-                "::bigint",
-                "::smallint",
-                "",
-                "",
-                "",
-                "",
-                "::jsonb",
-                "::jsonb",
-            ];
-            let sql = format!(
-                "insert into episodes.logs (time_unix_nano, severity_number, severity_text, body, trace_id, span_id, attributes, resource) values {}",
-                placeholders(chunk.len(), LOG_COLS, &casts)
-            );
-            written.logs += c.query(&sql, &refs)?.affected().unwrap_or(0) as usize;
+            Err(error) => {
+                let _ = c.batch_execute("rollback");
+                Err(error)
+            }
         }
-        Ok((written, rejected))
     }
 
     /// Delete telemetry older than `before_unix_nano`. Returns spans and logs removed (OBS-T-007).
@@ -224,6 +206,87 @@ impl Store {
             .unwrap_or(0) as usize;
         Ok(Written { spans, logs })
     }
+}
+
+fn is_data_error(error: &PgError) -> bool {
+    error
+        .sqlstate()
+        .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
+}
+
+fn write_rows(c: &mut Connection, spans: &[SpanRow], logs: &[LogRow]) -> Result<Written, PgError> {
+    let mut written = Written::default();
+    for chunk in spans.chunks(MAX_BATCH) {
+        let mut params: Vec<Option<String>> = Vec::with_capacity(chunk.len() * SPAN_COLS);
+        for s in chunk {
+            params.extend([
+                Some(s.trace_id.clone()),
+                Some(s.span_id.clone()),
+                s.parent_span_id.clone(),
+                Some(s.name.clone()),
+                Some(s.kind.to_string()),
+                Some(s.start_unix_nano.to_string()),
+                Some(s.end_unix_nano.to_string()),
+                Some(s.status_code.to_string()),
+                s.status_message.clone(),
+                Some(s.attributes.to_string()),
+                Some(s.resource.to_string()),
+                Some(s.events.to_string()),
+            ]);
+        }
+        let refs: Vec<Option<&str>> = params.iter().map(|p| p.as_deref()).collect();
+        let casts = [
+            "",
+            "",
+            "",
+            "",
+            "::smallint",
+            "::bigint",
+            "::bigint",
+            "::smallint",
+            "",
+            "::jsonb",
+            "::jsonb",
+            "::jsonb",
+        ];
+        let sql = format!(
+                "insert into episodes.spans (trace_id, span_id, parent_span_id, name, kind, start_unix_nano, end_unix_nano, status_code, status_message, attributes, resource, events) values {} on conflict (trace_id, span_id) do nothing",
+                placeholders(chunk.len(), SPAN_COLS, &casts)
+            );
+        written.spans += c.query(&sql, &refs)?.affected().unwrap_or(0) as usize;
+    }
+    for chunk in logs.chunks(MAX_BATCH) {
+        let mut params: Vec<Option<String>> = Vec::with_capacity(chunk.len() * LOG_COLS);
+        for l in chunk {
+            params.extend([
+                Some(l.time_unix_nano.to_string()),
+                Some(l.severity_number.to_string()),
+                Some(l.severity_text.clone()),
+                Some(l.body.clone()),
+                l.trace_id.clone(),
+                l.span_id.clone(),
+                Some(l.attributes.to_string()),
+                Some(l.resource.to_string()),
+            ]);
+        }
+        let refs: Vec<Option<&str>> = params.iter().map(|p| p.as_deref()).collect();
+        let casts = [
+            "::bigint",
+            "::smallint",
+            "",
+            "",
+            "",
+            "",
+            "::jsonb",
+            "::jsonb",
+        ];
+        let sql = format!(
+                "insert into episodes.logs (time_unix_nano, severity_number, severity_text, body, trace_id, span_id, attributes, resource) values {}",
+                placeholders(chunk.len(), LOG_COLS, &casts)
+            );
+        written.logs += c.query(&sql, &refs)?.affected().unwrap_or(0) as usize;
+    }
+    Ok(written)
 }
 
 #[cfg(test)]

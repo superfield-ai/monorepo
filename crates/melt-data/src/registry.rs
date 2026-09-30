@@ -248,8 +248,10 @@ impl Registry {
                     .ok_or(DataError::Corrupt("null sensitive list"))?,
             )
             .map_err(|_| DataError::Corrupt("sensitive list is not JSON"))?;
+            let expected_sensitive: Value = serde_json::from_str(&sensitive_text)
+                .map_err(|_| DataError::Corrupt("sensitive list is not JSON"))?;
             if stored_schema != *schema
-                || stored_sensitive.to_string() != sensitive_text
+                || stored_sensitive != expected_sensitive
                 || row[2].as_deref() != kms_key_id
             {
                 return Err(DataError::BadInput(
