@@ -8,7 +8,7 @@ The primary user is a **local coding agent** acting for a person or company. The
 
 Pricing is [pay as you go](docs/billing.md), with no subscriptions. Eligible agents may offer a $10 usage advance that the customer pays later.
 
-This repository begins with a **local development Git forge**. It creates bare repositories and serves Git smart HTTP with a single bearer token. It does not yet implement agent onboarding, CCSD identity, customer isolation, CI, audits, task execution, deployment, or a production network service. See [product requirements](docs/prd.md), [architecture](docs/architecture.md), and [delivery plan](docs/plan.md).
+This repository begins with a **local development Git forge**. It creates bare repositories and serves Git smart HTTP with a single bearer token. It does not yet implement agent onboarding, CCSD identity, customer isolation, CI, audits, task execution, deployment, or a production network service. See [product requirements](docs/prd.md), [architecture](docs/architecture.md), and [delivery plan](../docs/engineering-strategy.md#appendix-customer-milestones).
 
 ## Try the Git remote locally
 
