@@ -165,6 +165,7 @@ pub fn pending<'a>(
     ensure_table(c)?;
     let done = applied_ids(c)?;
     check_known(&done, migrations)?;
+    check_pending_order(&done, migrations)?;
     Ok(migrations
         .iter()
         .filter(|m| !done.iter().any(|d| d == m.id))
@@ -184,6 +185,23 @@ fn check_known(done: &[String], migrations: &[Migration]) -> Result<(), MigrateE
         Some(unknown) => Err(MigrateError::UnknownApplied(unknown.clone())),
         None => Ok(()),
     }
+}
+
+fn check_pending_order(done: &[String], migrations: &[Migration]) -> Result<(), MigrateError> {
+    let highest = done.iter().filter_map(|id| id_number(id)).max();
+    if let Some(highest) = highest {
+        for migration in migrations {
+            if !done.iter().any(|id| id == migration.id)
+                && id_number(migration.id).is_some_and(|number| number <= highest)
+            {
+                return Err(MigrateError::Invalid(format!(
+                    "{} is not after the highest applied migration number {highest}",
+                    migration.id
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn step_failed(m: &Migration, step: &'static str, reason: String) -> MigrateError {
@@ -237,6 +255,7 @@ pub fn run(c: &mut Connection, migrations: &[Migration]) -> Result<Report, Migra
     let result = (|| {
         let done = applied_ids(c)?;
         check_known(&done, migrations)?;
+        check_pending_order(&done, migrations)?;
         let mut applied = Vec::new();
         for m in migrations
             .iter()

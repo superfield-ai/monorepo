@@ -9,9 +9,9 @@ use crate::tls::{Stream, TlsConfig};
 use melt_core::Redacted;
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum PgError {
@@ -115,6 +115,7 @@ pub struct Connection {
     stream: Stream,
     notifications: VecDeque<Notification>,
     broken: bool,
+    tx_status: u8,
 }
 
 fn random_nonce() -> io::Result<String> {
@@ -168,7 +169,37 @@ impl Connection {
     fn connect_with(o: &ConnectOptions, tls: Option<&TlsConfig>) -> Result<Connection, PgError> {
         no_nul(&o.user)?;
         no_nul(&o.database)?;
-        let mut sock = TcpStream::connect((o.host.as_str(), o.port))?;
+        let mut sock = match o.timeout {
+            Some(timeout) => {
+                let deadline = Instant::now().checked_add(timeout);
+                let mut last_error = None;
+                let mut connected = None;
+                for address in (o.host.as_str(), o.port).to_socket_addrs()? {
+                    let remaining = deadline
+                        .map(|end| end.saturating_duration_since(Instant::now()))
+                        .unwrap_or(timeout);
+                    if remaining.is_zero() {
+                        return Err(PgError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Postgres connect deadline expired",
+                        )));
+                    }
+                    match TcpStream::connect_timeout(&address, remaining) {
+                        Ok(socket) => {
+                            connected = Some(socket);
+                            break;
+                        }
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                connected.ok_or_else(|| {
+                    PgError::Io(last_error.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::AddrNotAvailable, "no Postgres address")
+                    }))
+                })?
+            }
+            None => TcpStream::connect((o.host.as_str(), o.port))?,
+        };
         sock.set_nodelay(true)?;
         sock.set_read_timeout(o.timeout)?;
         sock.set_write_timeout(o.timeout)?;
@@ -204,6 +235,7 @@ impl Connection {
             stream,
             notifications: VecDeque::new(),
             broken: false,
+            tx_status: b'I',
         };
         c.send(&proto::startup(&o.user, &o.database))?;
         c.authenticate(o.password.expose())?;
@@ -231,8 +263,32 @@ impl Connection {
         self.broken
     }
 
+    pub(crate) fn idle_peer_closed(&self) -> bool {
+        self.stream.peer_closed()
+    }
+
+    fn ready_status(&mut self, body: &[u8]) -> Result<(), PgError> {
+        if body.len() != 1 || !matches!(body[0], b'I' | b'T' | b'E') {
+            self.broken = true;
+            return Err(PgError::Protocol("bad ReadyForQuery status".into()));
+        }
+        self.tx_status = body[0];
+        Ok(())
+    }
+
+    pub(crate) fn ready_for_reuse(&mut self) -> bool {
+        if self.broken {
+            return false;
+        }
+        if self.tx_status != b'I' && self.batch_execute("ROLLBACK").is_err() {
+            return false;
+        }
+        !self.broken && self.tx_status == b'I'
+    }
+
     fn authenticate(&mut self, password: &str) -> Result<(), PgError> {
         let mut scram_client: Option<scram::Client> = None;
+        let mut server_final_verified = false;
         loop {
             let m = self.read()?;
             match m.tag {
@@ -243,7 +299,10 @@ impl Connection {
                         .i32()
                         .ok_or_else(|| PgError::Protocol("short auth message".into()))?
                     {
-                        0 => return Ok(()),
+                        0 if server_final_verified => return Ok(()),
+                        0 => {
+                            return Err(PgError::Auth("SCRAM server proof was not verified".into()))
+                        }
                         10 => {
                             let mut offered = Vec::new();
                             while let Some(name) = r.cstr() {
@@ -282,6 +341,7 @@ impl Connection {
                                 .map_err(|_| PgError::Protocol("bad SASL data".into()))?;
                             c.verify_server(server_final)
                                 .map_err(|e| PgError::Auth(format!("{e:?}")))?;
+                            server_final_verified = true;
                         }
                         3 | 5 => {
                             return Err(PgError::Auth(
@@ -307,7 +367,10 @@ impl Connection {
         loop {
             let m = self.read()?;
             match m.tag {
-                b'Z' => return Ok(()),
+                b'Z' => {
+                    self.ready_status(&m.body)?;
+                    return Ok(());
+                }
                 b'E' => return Err(parse_error(&m.body)),
                 b'A' => self.stash_notification(&m.body),
                 _ => {}
@@ -340,7 +403,13 @@ impl Connection {
     pub fn batch_execute(&mut self, sql: &str) -> Result<Rows, PgError> {
         no_nul(sql)?;
         self.send(&proto::query(sql))?;
-        self.collect(true)
+        let result = self.collect(true)?;
+        if sql.trim().eq_ignore_ascii_case("commit") && result.tag == "ROLLBACK" {
+            return Err(PgError::Protocol(
+                "the transaction was rolled back instead of committed".into(),
+            ));
+        }
+        Ok(result)
     }
 
     /// Read until ReadyForQuery. After an error the stream is drained so the connection stays usable.
@@ -350,19 +419,35 @@ impl Connection {
         loop {
             let m = self.read()?;
             match m.tag {
-                b'Z' => return failure.map_or(Ok(rows), Err),
+                b'Z' => {
+                    self.ready_status(&m.body)?;
+                    return failure.map_or(Ok(rows), Err);
+                }
                 b'E' if failure.is_none() => failure = Some(parse_error(&m.body)),
                 b'A' => self.stash_notification(&m.body),
                 b'T' => {
                     if keep_last {
                         rows = Rows::default();
                     }
-                    rows.columns = parse_columns(&m.body)?;
+                    rows.columns = parse_columns(&m.body).inspect_err(|_| {
+                        self.broken = true;
+                    })?;
                 }
-                b'D' => rows.rows.push(parse_row(&m.body)?),
+                b'D' => rows.rows.push(parse_row(&m.body).inspect_err(|_| {
+                    self.broken = true;
+                })?),
                 b'C' => {
+                    if keep_last && !rows.tag.is_empty() {
+                        rows = Rows::default();
+                    }
                     let mut r = Reader::new(&m.body);
                     rows.tag = r.cstr().unwrap_or("").to_string();
+                }
+                b'G' | b'H' | b'W' => {
+                    self.broken = true;
+                    return Err(PgError::Protocol(
+                        "COPY is not supported by this client".into(),
+                    ));
                 }
                 _ => {}
             }
@@ -380,15 +465,12 @@ impl Connection {
             return Ok(Some(n));
         }
         let old = self.stream.read_timeout()?;
-        self.stream
-            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        let deadline = Instant::now()
+            .checked_add(wait)
+            .unwrap_or_else(Instant::now);
         let result = loop {
-            match proto::read_message(&mut self.stream) {
-                Ok(m) if m.tag == b'A' => {
-                    self.stash_notification(&m.body);
-                    break Ok(self.notifications.pop_front());
-                }
-                Ok(_) => continue,
+            let mut tag = [0u8; 1];
+            match read_until(&mut self.stream, &mut tag, deadline) {
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -397,12 +479,69 @@ impl Connection {
                 {
                     break Ok(None)
                 }
-                Err(e) => break Err(e.into()),
+                Err(e) => {
+                    self.broken = true;
+                    break Err(e.into());
+                }
+                Ok(()) => {}
+            }
+            let message = (|| -> io::Result<Message> {
+                let mut length = [0u8; 4];
+                read_until(&mut self.stream, &mut length, deadline)?;
+                let len = i32::from_be_bytes(length);
+                if len < 4 || len as usize - 4 > proto::MAX_MESSAGE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "bad message length",
+                    ));
+                }
+                let mut body = vec![0u8; len as usize - 4];
+                read_until(&mut self.stream, &mut body, deadline)?;
+                Ok(Message { tag: tag[0], body })
+            })();
+            match message {
+                Ok(m) if m.tag == b'A' => {
+                    self.stash_notification(&m.body);
+                    break Ok(self.notifications.pop_front());
+                }
+                Ok(_) => continue,
+                Err(e) => {
+                    self.broken = true;
+                    break Err(e.into());
+                }
             }
         };
-        self.stream.set_read_timeout(old)?;
+        if let Err(e) = self.stream.set_read_timeout(old) {
+            self.broken = true;
+            return Err(e.into());
+        }
         result
     }
+}
+
+fn read_until(stream: &mut Stream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "notification wait expired",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed",
+                ))
+            }
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl Drop for Connection {
@@ -443,6 +582,104 @@ fn parse_row(body: &[u8]) -> Result<Vec<Option<String>>, PgError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn fake_connection() -> (Connection, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (
+            Connection {
+                stream: Stream::Plain(client),
+                notifications: VecDeque::new(),
+                broken: false,
+                tx_status: b'I',
+            },
+            server,
+        )
+    }
+
+    #[test]
+    fn connect_respects_zero_deadline() {
+        let options = ConnectOptions {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: Redacted::new(String::new()),
+            database: "postgres".into(),
+            timeout: Some(Duration::ZERO),
+        };
+        assert!(matches!(
+            Connection::connect(&options),
+            Err(PgError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn notification_timeout_before_a_frame_keeps_connection_usable() {
+        let (mut client, _server) = fake_connection();
+        assert!(client
+            .wait_notification(Duration::from_millis(20))
+            .unwrap()
+            .is_none());
+        assert!(!client.is_broken());
+    }
+
+    #[test]
+    fn notification_timeout_mid_frame_breaks_connection() {
+        let (mut client, mut server) = fake_connection();
+        server.write_all(&[b'A', 0, 0]).unwrap();
+        assert!(matches!(
+            client.wait_notification(Duration::from_millis(20)),
+            Err(PgError::Io(_))
+        ));
+        assert!(client.is_broken());
+    }
+
+    #[test]
+    fn authentication_ok_without_scram_proof_is_refused() {
+        let (mut client, mut server) = fake_connection();
+        server
+            .write_all(&proto::Builder::new(b'R').i32(0).finish())
+            .unwrap();
+        assert!(matches!(
+            client.authenticate("password"),
+            Err(PgError::Auth(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_rows_and_copy_poison_the_connection() {
+        for tag in *b"TDG" {
+            let (mut client, mut server) = fake_connection();
+            server
+                .write_all(&proto::Builder::new(tag).finish())
+                .unwrap();
+            assert!(client.collect(false).is_err());
+            assert!(client.is_broken(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn batch_execute_returns_only_the_last_statement_result() {
+        let (mut client, mut server) = fake_connection();
+        for message in [
+            proto::Builder::new(b'T')
+                .i16(1)
+                .cstr("n")
+                .bytes(&[0; 18])
+                .finish(),
+            proto::Builder::new(b'D').i16(1).i32(1).bytes(b"1").finish(),
+            proto::Builder::new(b'C').cstr("SELECT 1").finish(),
+            proto::Builder::new(b'C').cstr("INSERT 0 1").finish(),
+            proto::Builder::new(b'Z').byte(b'I').finish(),
+        ] {
+            server.write_all(&message).unwrap();
+        }
+        let result = client.collect(true).unwrap();
+        assert_eq!(result.tag, "INSERT 0 1");
+        assert!(result.columns.is_empty() && result.rows.is_empty());
+    }
 
     #[test]
     fn error_fields_parse() {

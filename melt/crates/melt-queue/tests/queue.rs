@@ -144,6 +144,40 @@ fn enqueue_is_idempotent_on_the_key() {
 }
 
 #[test]
+fn identical_keys_for_different_agent_types_create_distinct_tasks() {
+    let env = Env::new();
+    let q = env.queue();
+    let coder = q
+        .enqueue(&NewTask::new(
+            "coder",
+            "work",
+            &json!({"doc_id": "a"}),
+            "shared-key",
+        ))
+        .unwrap();
+    let analyst = q
+        .enqueue(&NewTask::new(
+            "analyst",
+            "work",
+            &json!({"doc_id": "b"}),
+            "shared-key",
+        ))
+        .unwrap();
+    assert!(coder.created && analyst.created);
+    assert_ne!(coder.id, analyst.id);
+    let repeat = q
+        .enqueue(&NewTask::new(
+            "analyst",
+            "work",
+            &json!({"doc_id": "b"}),
+            "shared-key",
+        ))
+        .unwrap();
+    assert!(!repeat.created);
+    assert_eq!(repeat.id, analyst.id);
+}
+
+#[test]
 fn personal_data_and_bad_shapes_never_reach_the_table() {
     let env = Env::new();
     let q = env.queue();
@@ -587,13 +621,43 @@ fn new_work_notifies_only_the_channel_for_its_type() {
         "the other type hears nothing"
     );
 
-    // A retry that puts a task back to pending notifies again.
+    // A delayed retry does not notify early; polling picks it up once it is ready.
     let c = q.claim("coder", "w", 60).unwrap().unwrap();
     q.fail(&id, &c.token, "again", false).unwrap();
     assert!(coder
-        .wait_notification(Duration::from_secs(10))
+        .wait_notification(Duration::from_millis(500))
         .unwrap()
-        .is_some());
+        .is_none());
+    assert!(q.claim("coder", "w", 60).unwrap().is_none());
+    env.sql(&format!(
+        "update task_queue set run_after = now() - interval '1 second' where id = '{id}'"
+    ));
+    assert_eq!(q.claim("coder", "w", 60).unwrap().unwrap().id, id);
+}
+
+#[test]
+fn both_retry_paths_cap_the_actual_sql_backoff_at_fifteen_minutes() {
+    let env = Env::new();
+    let q = env.queue();
+    let id = add(&q, "coder", "failed-high-attempt");
+    let claim = q.claim("coder", "w", 60).unwrap().unwrap();
+    env.sql(&format!(
+        "update task_queue set attempts = 10, max_attempts = 20 where id = '{id}'"
+    ));
+    assert!(!q.fail(&id, &claim.token, "again", false).unwrap());
+    let wait = |id: &str| -> f64 {
+        env.admin().query(
+            "select extract(epoch from run_after - now())::float8::text from task_queue where id = $1::uuid",
+            &[Some(id)],
+        ).unwrap().rows[0][0].as_ref().unwrap().parse().unwrap()
+    };
+    assert!((895.0..=900.0).contains(&wait(&id)));
+
+    let swept = add(&q, "coder", "swept-high-attempt");
+    q.claim("coder", "w", 60).unwrap().unwrap();
+    env.sql(&format!("update task_queue set attempts = 10, max_attempts = 20, claim_expires_at = now() - interval '1 second' where id = '{swept}'"));
+    assert_eq!(q.sweep(&env.audit()).unwrap().requeued, 1);
+    assert!((895.0..=900.0).contains(&wait(&swept)));
 }
 
 #[test]

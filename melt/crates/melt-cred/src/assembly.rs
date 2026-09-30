@@ -84,13 +84,14 @@ pub struct Assembly {
 pub struct AssembledKey {
     key: Zeroizing<Vec<u8>>,
     valid_until: u64,
+    clock: Clock,
 }
 
 impl AssembledKey {
     /// Run `f` with the key and then wipe it. Fails if the key's short life is over. It takes `self`, so a key
     /// cannot be used twice.
-    pub fn use_once<T>(self, now: u64, f: impl FnOnce(&[u8]) -> T) -> Result<T, AssemblyError> {
-        if now >= self.valid_until {
+    pub fn use_once<T>(self, f: impl FnOnce(&[u8]) -> T) -> Result<T, AssemblyError> {
+        if (self.clock)() >= self.valid_until {
             return Err(AssemblyError::KeyExpired);
         }
         Ok(f(&self.key))
@@ -115,6 +116,10 @@ fn valid_operator(o: &str) -> bool {
     !o.trim().is_empty() && o.len() <= 128 && !o.chars().any(char::is_control)
 }
 
+fn holder_id(operator: &str) -> String {
+    operator.trim().to_lowercase()
+}
+
 impl Assembly {
     /// Open a session for `purpose`. It accepts shares for `session_secs`, and the key it yields lives `key_secs`.
     pub fn open(
@@ -125,7 +130,10 @@ impl Assembly {
         notice: Arc<dyn HolderNotice>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Assembly, AssemblyError> {
-        if purpose.trim().is_empty() || purpose.len() > 200 {
+        if purpose.trim().is_empty()
+            || purpose.chars().count() > 200
+            || purpose.chars().any(char::is_control)
+        {
             return Err(AssemblyError::Refused(
                 "a session needs a purpose of up to 200 characters",
             ));
@@ -185,7 +193,13 @@ impl Assembly {
                 return Err(AssemblyError::Shamir(ShamirError::Mixed));
             }
         }
-        if self.shares.contains_key(operator) {
+        let holder = holder_id(operator);
+        if holder.len() > 128 {
+            return Err(AssemblyError::Refused(
+                "holder name is too long after normalization",
+            ));
+        }
+        if self.shares.contains_key(&holder) {
             return Err(AssemblyError::Refused(
                 "this holder has already submitted a share",
             ));
@@ -201,7 +215,7 @@ impl Assembly {
         self.set = Some(parsed.set.clone());
         self.threshold = Some(parsed.threshold);
         self.shares.insert(
-            operator.to_string(),
+            holder,
             (parsed.index, Zeroizing::new(share.trim().to_string())),
         );
         self.notice.notify(&format!(
@@ -224,7 +238,20 @@ impl Assembly {
             }));
         }
         let texts: Vec<&str> = self.shares.values().map(|(_, s)| s.as_str()).collect();
-        let key = recover(&texts).map_err(AssemblyError::Shamir)?;
+        self.audit
+            .record("assembly.attempted", "system", &self.purpose)
+            .map_err(AssemblyError::Audit)?;
+        let key = match recover(&texts) {
+            Ok(key) => key,
+            Err(error) => {
+                self.audit
+                    .record("assembly.failed", "system", &self.purpose)
+                    .map_err(AssemblyError::Audit)?;
+                self.notice
+                    .notify(&format!("The key assembly failed for: {}", self.purpose));
+                return Err(AssemblyError::Shamir(error));
+            }
+        };
         // Recorded before the key leaves this function, so no key is handed out without a record.
         self.audit
             .record("assembly.assembled", "system", &self.purpose)
@@ -236,6 +263,7 @@ impl Assembly {
         Ok(AssembledKey {
             key,
             valid_until: (self.clock)() + self.key_ttl,
+            clock: self.clock.clone(),
         })
     }
 }
@@ -334,7 +362,7 @@ mod tests {
         assert_eq!(a.submit("cy", &r.shares[4]).unwrap().have, 3);
         let key = a.assemble().unwrap();
         assert_eq!(key.valid_until(), T0 + 60);
-        let out = key.use_once(T0 + 59, |k| k.to_vec()).unwrap();
+        let out = key.use_once(|k| k.to_vec()).unwrap();
         assert_eq!(out, r.secret);
         // The session is spent.
         assert!(matches!(a.assemble(), Err(AssemblyError::Refused(_))));
@@ -349,20 +377,37 @@ mod tests {
                 "assembly.opened:system",
                 "assembly.share_submitted:ana",
                 "assembly.share_submitted:ben",
+                "assembly.attempted:system",
+                "assembly.failed:system",
                 "assembly.share_submitted:cy",
+                "assembly.attempted:system",
                 "assembly.assembled:system"
             ]
         );
         let notes = r.notes.0.lock().unwrap().clone();
         assert_eq!(
             notes.len(),
-            5,
-            "opened, three submissions, assembled: {notes:?}"
+            6,
+            "opened, three submissions, failed attempt, assembled: {notes:?}"
         );
         assert!(
             notes.iter().all(|n| !n.contains(r.shares[0].as_str())),
             "no notice carries a share"
         );
+    }
+
+    #[test]
+    fn holder_names_are_normalized_before_counting() {
+        let r = rig();
+        let mut a = session(&r);
+        a.submit("ana", &r.shares[0]).unwrap();
+        for alias in ["ana ", "ANA", " Ana "] {
+            assert!(matches!(
+                a.submit(alias, &r.shares[1]),
+                Err(AssemblyError::Refused(_))
+            ));
+        }
+        assert_eq!(a.submit("ben", &r.shares[1]).unwrap().have, 2);
     }
 
     #[test]
@@ -373,17 +418,20 @@ mod tests {
             a.submit(name, &r.shares[i]).unwrap();
         }
         let key = a.assemble().unwrap();
+        r.clock.store(T0 + 60, Ordering::SeqCst);
         assert_eq!(
-            key.use_once(T0 + 60, |k| k.len()),
+            key.use_once(|k| k.len()),
             Err(AssemblyError::KeyExpired),
             "at the deadline it is gone"
         );
         let mut b = session(&r);
+        r.clock.store(T0, Ordering::SeqCst);
         for (i, name) in ["a", "b", "c"].iter().enumerate() {
             b.submit(name, &r.shares[i]).unwrap();
         }
+        r.clock.store(T0 + 59, Ordering::SeqCst);
         assert!(
-            b.assemble().unwrap().use_once(T0 + 59, |k| k.len()).is_ok(),
+            b.assemble().unwrap().use_once(|k| k.len()).is_ok(),
             "a second before it is fine"
         );
     }
@@ -510,6 +558,16 @@ mod tests {
             a.assemble().unwrap_err(),
             AssemblyError::Shamir(ShamirError::WrongSecret)
         );
+        let events = r.log.events.lock().unwrap().clone();
+        assert!(events.iter().any(|e| e == "assembly.attempted:system"));
+        assert!(events.iter().any(|e| e == "assembly.failed:system"));
+        assert!(r
+            .notes
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("failed")));
         assert!(
             !r.log
                 .events
@@ -585,10 +643,15 @@ mod tests {
             )
         };
         assert!(open("ok", 60, 60).is_ok());
+        assert!(open(&"é".repeat(200), 60, 60).is_ok());
         for (label, res) in [
             ("empty purpose", open("", 60, 60)),
             ("blank purpose", open("  ", 60, 60)),
             ("long purpose", open(&"x".repeat(201), 60, 60)),
+            (
+                "control in purpose",
+                open("ticket\nforged log line", 60, 60),
+            ),
             ("zero session", open("p", 0, 60)),
             ("day and a second", open("p", MAX_SESSION_SECS + 1, 60)),
             ("zero key life", open("p", 60, 0)),

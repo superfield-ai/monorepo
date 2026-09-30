@@ -79,6 +79,10 @@ fn main() -> ExitCode {
         },
         Some("lint-tests") => {
             let root = args.get(1).map(String::as_str).unwrap_or(".");
+            if !Path::new(root).is_dir() {
+                eprintln!("error: lint-tests directory does not exist: {root}");
+                return ExitCode::from(2);
+            }
             let found = melt_test::lint::scan(Path::new(root));
             for f in &found {
                 eprintln!("error: test code holds a double: {f}");
@@ -186,6 +190,10 @@ fn main() -> ExitCode {
                 }
             },
             (Some("emit"), Some(name)) => done(runbook::emit(name), |text| print!("{text}")),
+            (Some("todo"), Some(id)) if args.len() == 3 => {
+                eprintln!("runbook step {id} is a placeholder; set its MELT_CMD before running it");
+                ExitCode::from(1)
+            }
             (Some(sub @ ("step" | "gate" | "attest" | "status")), _) => {
                 run_runbook(sub, &args[2..])
             }
@@ -197,7 +205,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status"
     );
     ExitCode::from(2)
 }

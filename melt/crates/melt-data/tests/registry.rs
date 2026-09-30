@@ -58,10 +58,22 @@ const CUSTOMER: &str = r#"{"type":"object","required":["name"],"properties":{"na
 fn validated_create_get_update() {
     let pg = melt_runtime::testpg::start();
     let reg = registry(&pg);
-    reg.register_type("customer", &parse::<Value>(CUSTOMER).unwrap(), &[], None)
-        .unwrap();
-    reg.register_type("customer", &parse::<Value>(CUSTOMER).unwrap(), &[], None)
-        .expect("re-register replaces");
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "customer",
+        &parse::<Value>(CUSTOMER).unwrap(),
+        &[],
+        None,
+    )
+    .unwrap();
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "customer",
+        &parse::<Value>(CUSTOMER).unwrap(),
+        &[],
+        None,
+    )
+    .expect("re-register replaces");
 
     let id = reg
         .create(
@@ -149,6 +161,7 @@ fn schemas_melt_cannot_enforce_are_never_stored() {
     let reg = registry(&pg);
     let e = reg
         .register_type(
+            &Accessor::system("schema-test"),
             "x",
             &parse::<Value>(r#"{"pattern":"^a"}"#).unwrap(),
             &[],
@@ -167,6 +180,7 @@ fn sensitive_types_are_refused_until_encryption_exists() {
     let pg = melt_runtime::testpg::start();
     let reg = registry(&pg);
     reg.register_type(
+        &Accessor::system("schema-test"),
         "person",
         &parse::<Value>(r#"{"type":"object"}"#).unwrap(),
         &["ssn"],
@@ -185,6 +199,7 @@ fn sensitive_types_are_refused_until_encryption_exists() {
     // A sensitive list without a key is refused by the database.
     let e = reg
         .register_type(
+            &Accessor::system("schema-test"),
             "bad",
             &parse::<Value>(r#"{"type":"object"}"#).unwrap(),
             &["ssn"],
@@ -216,6 +231,7 @@ fn hostile_strings_are_data() {
     let pg = melt_runtime::testpg::start();
     let reg = registry(&pg);
     reg.register_type(
+        &Accessor::system("schema-test"),
         "note",
         &parse::<Value>(r#"{"type":"object"}"#).unwrap(),
         &[],
@@ -237,6 +253,7 @@ fn hostile_strings_are_data() {
     );
     assert!(reg
         .register_type(
+            &Accessor::system("schema-test"),
             "t'); drop table entity_types; --",
             &parse::<Value>(r#"{"type":"object"}"#).unwrap(),
             &[],

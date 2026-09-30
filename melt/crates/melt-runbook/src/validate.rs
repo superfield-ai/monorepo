@@ -4,7 +4,8 @@
 //! ci, then stage, then prod promotion chain a rule instead of a habit live here: a runbook that skips an
 //! environment, names a host, carries an inline secret, or drops a catalog step does not validate.
 
-use crate::catalog::{self, CATALOG};
+use crate::catalog::{self, ControlStep, CATALOG};
+use crate::cmd::split_command;
 use crate::model::{Env, Flow, Kind, Step};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -98,7 +99,33 @@ fn looks_like_a_secret(key: &str, value: &str) -> bool {
         || value.starts_with("github_pat_")
         || value.starts_with("sk-")
         || (value.starts_with("AKIA") && value.len() == 20);
-    (named && !value.is_empty()) || shaped
+    (named && !value.is_empty())
+        || shaped
+        || (key == "MELT_CMD" && command_has_inline_secret(value))
+}
+
+fn command_has_inline_secret(command: &str) -> bool {
+    let Ok(words) = split_command(command) else {
+        return false;
+    };
+    words.iter().any(|word| {
+        let lower = word.to_ascii_lowercase();
+        [
+            "password",
+            "passwd",
+            "token",
+            "secret",
+            "credential",
+            "api-key",
+            "api_key",
+        ]
+        .iter()
+        .any(|name| {
+            lower == format!("--{name}")
+                || lower.starts_with(&format!("--{name}="))
+                || lower.starts_with(&format!("{name}="))
+        })
+    })
 }
 
 fn valid_repo_glob(entry: &str) -> bool {
@@ -201,7 +228,19 @@ fn check_meta(ctx: &mut Ctx<'_>, step: &Step) -> Option<Kind> {
         }
         _ => {}
     }
+    if kind != Kind::Gate && !cmd.trim().is_empty() {
+        if let Err(error) = split_command(cmd) {
+            ctx.bad(format!("MELT_CMD is invalid: {}", error.0));
+        }
+    }
     if kind == Kind::Receipt {
+        if step
+            .env
+            .get("MELT_ARTIFACTS")
+            .is_some_and(|paths| paths.chars().any(|c| matches!(c, '$' | '<' | '>')))
+        {
+            ctx.bad("MELT_ARTIFACTS must contain concrete paths, not variable or angle-bracket placeholders");
+        }
         match step.env.get("MELT_DEPENDS_ON") {
             Some(d) if !d.trim().is_empty() && d.split_whitespace().all(valid_repo_glob) => {}
             _ => ctx.bad("a receipt step needs MELT_DEPENDS_ON: space-separated repo:glob entries with no absolute paths and no .."),
@@ -435,6 +474,20 @@ pub fn validate(flow: &Flow) -> Vec<Violation> {
         });
         return all;
     };
+
+    // Every added production step runs after the fixed human cutover gate.
+    // Otherwise a custom run step can bypass the catalog's ordering rules.
+    for step in &flow.steps {
+        if step_env.get(step.id.as_str()) == Some(&Env::Prod)
+            && catalog::find(&step.id).is_none()
+            && !closure[&step.id].contains(ControlStep::AuthorizeCutover.id())
+        {
+            all.push(Violation {
+                step: Some(step.id.clone()),
+                message: "added production steps must come after prod:authorize-cutover".into(),
+            });
+        }
+    }
 
     // Catalog ordering inside an environment.
     for c in CATALOG {

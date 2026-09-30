@@ -142,6 +142,8 @@ pub struct Report {
     pub batches: u32,
     pub bytes: u64,
     pub status: Status,
+    /// The item and source reason that stopped a Halt-policy run.
+    pub halt_reason: Option<String>,
     /// True if this run found a new source identity and opened a new epoch.
     pub epoch_rolled_over: bool,
 }
@@ -167,8 +169,21 @@ fn lock_key(source_key: &str) -> i64 {
     h as i64
 }
 
+pub(crate) fn escape_component(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('|', "%7C")
+}
+
 pub(crate) fn context(source_key: &str, epoch: &str, item_id: &str) -> String {
-    format!("{source_key}|{epoch}|{item_id}")
+    let escape = |value: &str| value.replace('%', "%25").replace('|', "%7C");
+    format!(
+        "{}|{}|{}",
+        escape(source_key),
+        escape(epoch),
+        escape(item_id)
+    )
 }
 
 fn digest_of(ids: &[String]) -> String {
@@ -296,14 +311,34 @@ impl<'a> Runner<'a> {
         hooks: &mut dyn Hooks,
     ) -> Result<Report, EtlError> {
         let started = Instant::now();
-        let identity = source.identity()?;
-        let (journal, rolled) = self.settle_epoch(key, &identity)?;
         let run_id = uuid::Uuid::new_v4().to_string();
-        let start = journal.cursor;
+        // The epoch is unknown until identity() succeeds. An empty value in a failed run means
+        // the source could not be identified; it is never used as a journal epoch.
         self.conn.query(
-            "insert into etl_runs (run_id, source_key, epoch, start_pos, start_tie, status) values ($1::uuid, $2, $3, $4::bigint, $5::bigint, 'running')",
-            &[Some(&run_id), Some(key), Some(&journal.epoch), Some(&start.position.to_string()), Some(&start.tie.to_string())],
+            "insert into etl_runs (run_id, source_key, epoch, start_pos, start_tie, status) values ($1::uuid, $2, '', 0, 0, 'running')",
+            &[Some(&run_id), Some(key)],
         )?;
+        let setup = (|| -> Result<(Journal, bool), EtlError> {
+            let identity = source.identity()?;
+            let (journal, rolled) = self.settle_epoch(key, &identity)?;
+            self.conn.query(
+                "update etl_runs set epoch = $2, start_pos = $3::bigint, start_tie = $4::bigint where run_id = $1::uuid",
+                &[Some(&run_id), Some(&journal.epoch), Some(&journal.cursor.position.to_string()), Some(&journal.cursor.tie.to_string())],
+            )?;
+            Ok((journal, rolled))
+        })();
+        let (journal, rolled) = match setup {
+            Ok(result) => result,
+            Err(e) => {
+                let _ = self.conn.batch_execute("rollback");
+                let _ = self.conn.query(
+                    "update etl_runs set status = 'failed', ended_at = now(), error = $2 where run_id = $1::uuid",
+                    &[Some(&run_id), Some(&e.to_string())],
+                );
+                return Err(e);
+            }
+        };
+        let start = journal.cursor;
         let mut report = Report {
             run_id: run_id.clone(),
             epoch: journal.epoch.clone(),
@@ -316,11 +351,17 @@ impl<'a> Runner<'a> {
             batches: 0,
             bytes: 0,
             status: Status::Completed,
+            halt_reason: None,
             epoch_rolled_over: rolled,
         };
         let outcome = self.loop_batches(source, key, &journal, &mut report, started, hooks);
         match &outcome {
-            Ok(()) => self.finish_run(&run_id, &report, report.status.as_str(), None)?,
+            Ok(()) => self.finish_run(
+                &run_id,
+                &report,
+                report.status.as_str(),
+                report.halt_reason.as_deref(),
+            )?,
             Err(e) => {
                 let _ = self.conn.batch_execute("rollback");
                 let _ = self.finish_run(&run_id, &report, "failed", Some(&e.to_string()));
@@ -353,15 +394,13 @@ impl<'a> Runner<'a> {
         hooks: &mut dyn Hooks,
     ) -> Result<(), EtlError> {
         let mut committed = journal.cursor;
+        let mut fresh_items = 0u64;
+        let mut fresh_bytes = 0u64;
         // Where reading resumes. The overlap puts it behind the commit point, and never past it.
         let mut read = committed.back(self.cfg.overlap);
         loop {
-            if self
-                .cfg
-                .budget
-                .max_items
-                .is_some_and(|m| report.fetched >= m)
-                || self.cfg.budget.max_bytes.is_some_and(|m| report.bytes >= m)
+            if self.cfg.budget.max_items.is_some_and(|m| fresh_items >= m)
+                || self.cfg.budget.max_bytes.is_some_and(|m| fresh_bytes >= m)
                 || self
                     .cfg
                     .budget
@@ -375,7 +414,7 @@ impl<'a> Runner<'a> {
                 .cfg
                 .budget
                 .max_items
-                .map_or(u64::MAX, |m| m - report.fetched);
+                .map_or(u64::MAX, |m| m - fresh_items);
             let limit = self
                 .cfg
                 .batch
@@ -389,6 +428,10 @@ impl<'a> Runner<'a> {
             let mut halted = false;
             if self.cfg.poison == PoisonPolicy::Halt {
                 if let Some(bad) = items.iter().position(|f| matches!(f, Fetched::Bad { .. })) {
+                    if let Fetched::Bad { id, reason, .. } = &items[bad] {
+                        report.halt_reason =
+                            Some(format!("item {id}: {reason}").chars().take(2000).collect());
+                    }
                     items.truncate(bad);
                     halted = true;
                 }
@@ -396,6 +439,15 @@ impl<'a> Runner<'a> {
             if !items.is_empty() {
                 report.batches += 1;
                 let last = items.last().map(Fetched::cursor).unwrap_or(read);
+                let newly_read = items.iter().filter(|f| f.cursor() > committed).count() as u64;
+                let newly_read_bytes: u64 = items
+                    .iter()
+                    .filter(|f| f.cursor() > committed)
+                    .map(|f| match f {
+                        Fetched::Ok(i) => i.payload.len() as u64,
+                        Fetched::Bad { .. } => 0,
+                    })
+                    .sum();
                 let counts = self.commit_batch(
                     key,
                     journal,
@@ -407,6 +459,8 @@ impl<'a> Runner<'a> {
                     hooks,
                 )?;
                 report.fetched += items.len() as u64;
+                fresh_items += newly_read;
+                fresh_bytes += newly_read_bytes;
                 report.persisted += counts.persisted;
                 report.duplicates += counts.duplicates;
                 report.quarantined += counts.quarantined;
@@ -491,10 +545,14 @@ impl<'a> Runner<'a> {
                         "insert into etl_raw (source_key, epoch, item_id, cursor_pos, cursor_tie, run_id, payload) values ($1, $2, $3, $4::bigint, $5::bigint, $6::uuid, $7) on conflict (source_key, epoch, item_id) do nothing",
                         &[Some(key), Some(&journal.epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(&sealed)],
                     )?;
-                    if r.affected() == Some(1) {
-                        counts.persisted += 1;
-                    } else {
-                        counts.duplicates += 1;
+                    match r.affected() {
+                        Some(1) => counts.persisted += 1,
+                        Some(0) => counts.duplicates += 1,
+                        other => {
+                            return Err(EtlError::Invariant(format!(
+                                "batch {batch_no}: unexpected raw insert count {other:?}"
+                            )))
+                        }
                     }
                     ids.push(id.clone());
                 }
@@ -516,10 +574,14 @@ impl<'a> Runner<'a> {
                         "insert into etl_quarantine (source_key, epoch, item_id, cursor_pos, cursor_tie, run_id, reason, raw) values ($1, $2, $3, $4::bigint, $5::bigint, $6::uuid, $7, $8) on conflict (source_key, epoch, item_id) do nothing",
                         &[Some(key), Some(&journal.epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(reason), sealed.as_deref()],
                     )?;
-                    if r.affected() == Some(1) {
-                        counts.quarantined += 1;
-                    } else {
-                        counts.duplicates += 1;
+                    match r.affected() {
+                        Some(1) => counts.quarantined += 1,
+                        Some(0) => counts.duplicates += 1,
+                        other => {
+                            return Err(EtlError::Invariant(format!(
+                                "batch {batch_no}: unexpected quarantine insert count {other:?}"
+                            )))
+                        }
                     }
                 }
             }
@@ -616,6 +678,13 @@ mod tests {
     fn lock_keys_differ_per_stream_and_are_stable() {
         assert_eq!(lock_key("imap:a"), lock_key("imap:a"));
         assert_ne!(lock_key("imap:a"), lock_key("imap:b"));
+    }
+
+    #[test]
+    fn kms_context_components_cannot_collide_at_delimiters() {
+        assert_ne!(context("a|b", "c", "d"), context("a", "b|c", "d"));
+        assert_ne!(context("a", "b|c", "d"), context("a", "b", "c|d"));
+        assert_ne!(context("a%7Cb", "c", "d"), context("a|b", "c", "d"));
     }
 
     #[test]

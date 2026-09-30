@@ -10,6 +10,7 @@ repository.workspace = true
 melt-core = { path = "../melt-core" }
 serde_json = "1"
 sha2 = "0.11.0"
+libc = "0.2"
 
 [dev-dependencies]
 melt-cred = { path = "../melt-cred" }

@@ -29,6 +29,23 @@ fn the_exemplar_is_valid_and_has_twenty_steps() {
 }
 
 #[test]
+fn receipt_artifacts_reject_unexpanded_placeholders() {
+    for artifact in [
+        "$BACKUP_DIR/preupgrade.dump.enc",
+        "backup/preupgrade-<STAMP>.dump.enc",
+    ] {
+        let mut flow = ok_flow();
+        step(&mut flow, "stage:backup-restore-proof")
+            .env
+            .insert("MELT_ARTIFACTS".into(), artifact.into());
+        assert!(
+            has(&flow, "MELT_ARTIFACTS must contain concrete paths"),
+            "{artifact}"
+        );
+    }
+}
+
+#[test]
 fn the_exemplar_round_trips_through_yaml_and_still_validates() {
     let f = ok_flow();
     let yaml = to_yaml(&f).unwrap();
@@ -127,6 +144,20 @@ fn every_stage_and_prod_step_must_follow_the_previous_environment_not_just_the_f
     extra.needs.clear();
     f.steps.push(extra);
     assert!(has(&f, "stage:extra-check: skips ci"));
+}
+
+#[test]
+fn an_added_production_step_must_follow_the_cutover_gate() {
+    let mut flow = ok_flow();
+    let mut hotfix = step(&mut flow, "prod:execute-rollout").clone();
+    hotfix.id = "prod:hotfix".into();
+    hotfix.run = vec!["melt runbook step prod:hotfix".into()];
+    hotfix.needs = vec!["stage:report".into()];
+    flow.steps.push(hotfix);
+    assert!(has(
+        &flow,
+        "prod:hotfix: added production steps must come after prod:authorize-cutover"
+    ));
 }
 
 #[test]
@@ -255,6 +286,9 @@ fn inline_secrets_are_refused_by_key_name_and_by_shape() {
         ("HEADER", "Authorization: Bearer abc.def"),
         ("GH", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
         ("AWS", "AKIAABCDEFGHIJKLMNOP"),
+        ("MELT_CMD", "deploy --password hunter2"),
+        ("MELT_CMD", "deploy --token=abc"),
+        ("MELT_CMD", "deploy api_key=abc"),
     ] {
         let mut f = ok_flow();
         step(&mut f, "ci:code-readiness")
@@ -306,6 +340,13 @@ fn melt_settings_are_checked_per_kind() {
                 s.env.insert("MELT_CMD".into(), "  ".into());
             }),
             "needs MELT_CMD",
+        ),
+        (
+            "command has an unterminated quote",
+            Box::new(|s| {
+                s.env.insert("MELT_CMD".into(), "echo \"open".into());
+            }),
+            "MELT_CMD is invalid: unterminated quote",
         ),
         (
             "unknown setting",

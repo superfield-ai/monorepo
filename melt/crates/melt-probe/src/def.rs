@@ -63,8 +63,11 @@ impl ProbeDef {
             .url
             .strip_prefix("https://")
             .or_else(|| self.url.strip_prefix("http://"));
-        if rest.is_none_or(|r| r.is_empty() || r.starts_with('/'))
-            || !no_line_breaks(&self.url)
+        if rest.is_none_or(|r| {
+            let authority = r.split(['/', '?', '#']).next().unwrap_or("");
+            let host = authority.rsplit('@').next().unwrap_or("");
+            host.is_empty() || host.starts_with(':')
+        }) || !no_line_breaks(&self.url)
             || self.url.contains(' ')
         {
             out.push(
@@ -86,6 +89,12 @@ impl ProbeDef {
         }
         if self.checks.is_empty() {
             out.push("a probe with no checks proves nothing, so it needs at least one".into());
+        } else if self
+            .checks
+            .iter()
+            .all(|check| matches!(check, Check::MaxLatency(_)))
+        {
+            out.push("a probe needs a check of the response status, body, or headers".into());
         }
         for c in &self.checks {
             match c {
@@ -139,6 +148,10 @@ mod tests {
             ("method", Box::new(|d| d.method = "TRACE".into())),
             ("scheme", Box::new(|d| d.url = "ftp://x".into())),
             ("no host", Box::new(|d| d.url = "https:///path".into())),
+            (
+                "query without host",
+                Box::new(|d| d.url = "https://?x=1".into()),
+            ),
             ("url space", Box::new(|d| d.url = "https://a b".into())),
             (
                 "url newline",
@@ -162,6 +175,10 @@ mod tests {
                 Box::new(|d| d.timeout = Duration::from_secs(301)),
             ),
             ("no checks", Box::new(|d| d.checks.clear())),
+            (
+                "latency only",
+                Box::new(|d| d.checks = vec![Check::MaxLatency(Duration::from_secs(1))]),
+            ),
             (
                 "empty status",
                 Box::new(|d| d.checks = vec![Check::Status(vec![])]),

@@ -14,6 +14,7 @@ use melt_data::init::{default_roles, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
 use std::sync::Arc;
+use std::sync::Barrier;
 use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
@@ -162,11 +163,58 @@ fn a_human_registers_an_agent_and_it_is_recorded_and_audited() {
 }
 
 #[test]
+fn issuing_raced_with_disable_cannot_leave_a_live_token() {
+    let env = Env::new();
+    let who = env.admin_human();
+    let id = env
+        .registry()
+        .register(&who, "racing-agent", &["orders:read"])
+        .unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let (issued, disabled) = std::thread::scope(|scope| {
+        let first = env.registry();
+        let gate = barrier.clone();
+        let issuer_who = who.clone();
+        let issuer_id = id.clone();
+        let issuer = scope.spawn(move || {
+            gate.wait();
+            first.issue_token(&issuer_who, &issuer_id, 3600)
+        });
+        let second = env.registry();
+        let gate = barrier.clone();
+        let disabler = scope.spawn(move || {
+            gate.wait();
+            second.disable(&who, &id)
+        });
+        (issuer.join().unwrap(), disabler.join().unwrap())
+    });
+    disabled.unwrap();
+    match issued {
+        Ok((token, _)) => assert!(matches!(
+            env.authenticator().authenticate(&token),
+            Err(AuthError::Revoked)
+        )),
+        Err(AgentError::Disabled) => {}
+        Err(other) => panic!("unexpected issue result: {other:?}"),
+    }
+}
+
+#[test]
 fn agents_and_other_non_humans_cannot_manage_agents() {
     let env = Env::new();
     let reg = env.registry();
     let alice = env.admin_human();
     let id = reg.register(&alice, "bot", &["reports:read"]).unwrap();
+    let mut twin = alice.clone();
+    twin.twin = Some("sandbox".into());
+    assert!(matches!(
+        reg.register(&twin, "child", &["reports:read"]),
+        Err(AgentError::Forbidden(_))
+    ));
+    assert!(matches!(
+        reg.issue_token(&twin, &id, 60),
+        Err(AgentError::Forbidden(_))
+    ));
     // An agent that somehow holds the registry scopes still cannot use them.
     for kind in [TokenKind::Agent, TokenKind::Worker] {
         let p = env.principal(

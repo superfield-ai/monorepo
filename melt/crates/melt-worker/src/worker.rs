@@ -36,6 +36,12 @@ pub enum ApiError {
     Rejected(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureDisposition {
+    RetryScheduled,
+    Dead,
+}
+
 /// One audit record sent to the API. Hashes only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
@@ -59,8 +65,13 @@ pub trait Api: Send + Sync {
     fn heartbeat(&self, task_id: &str, token: &str, extend_secs: u32) -> Result<(), ApiError>;
     fn submitting(&self, task_id: &str, token: &str) -> Result<(), ApiError>;
     fn complete(&self, task_id: &str, token: &str) -> Result<(), ApiError>;
-    fn fail(&self, task_id: &str, token: &str, error: &str, terminal: bool)
-        -> Result<(), ApiError>;
+    fn fail(
+        &self,
+        task_id: &str,
+        token: &str,
+        error: &str,
+        terminal: bool,
+    ) -> Result<FailureDisposition, ApiError>;
     fn audit(&self, record: &AuditRecord) -> Result<(), ApiError>;
 }
 
@@ -226,9 +237,13 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                             Processed::Completed => r.completed += 1,
                             Processed::Retried => r.retried += 1,
                             Processed::Dead => r.dead_by_worker += 1,
-                            Processed::Panicked => {
+                            Processed::Panicked(disposition) => {
                                 r.panicked += 1;
-                                r.retried += 1;
+                                match disposition {
+                                    Some(FailureDisposition::RetryScheduled) => r.retried += 1,
+                                    Some(FailureDisposition::Dead) => r.dead_by_worker += 1,
+                                    None => r.lost_claims += 1,
+                                }
                             }
                             Processed::LostClaim => r.lost_claims += 1,
                         }
@@ -255,7 +270,7 @@ enum Processed {
     Completed,
     Retried,
     Dead,
-    Panicked,
+    Panicked(Option<FailureDisposition>),
     LostClaim,
 }
 
@@ -268,17 +283,19 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
     let beat_every = Duration::from_millis((u64::from(cfg.claim_secs) * 1000 / 3).max(50));
     let outcome = std::thread::scope(|s| {
         s.spawn(|| {
-            let mut last = Instant::now();
+            let mut next_beat = Instant::now() + beat_every;
             while !finished.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
-                if last.elapsed() >= beat_every {
-                    last = Instant::now();
-                    if let Err(ApiError::Rejected(_)) =
-                        api.heartbeat(&task.id, &task.token, cfg.claim_secs)
-                    {
-                        lost.store(true, Ordering::SeqCst);
-                        return;
-                    }
+                if Instant::now() >= next_beat {
+                    let delay = match api.heartbeat(&task.id, &task.token, cfg.claim_secs) {
+                        Ok(()) => beat_every,
+                        Err(ApiError::Transient(_)) => heartbeat_retry_delay(beat_every),
+                        Err(ApiError::Rejected(_)) => {
+                            lost.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    };
+                    next_beat = Instant::now() + delay;
                 }
             }
         });
@@ -304,9 +321,19 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
     }
     match outcome {
         Err(_) => {
-            let _ = api.fail(&task.id, &task.token, "handler panicked", false);
-            audit("run", b"", "panicked");
-            Processed::Panicked
+            let disposition = api
+                .fail(&task.id, &task.token, "handler panicked", false)
+                .ok();
+            audit(
+                "run",
+                b"",
+                match disposition {
+                    Some(FailureDisposition::RetryScheduled) => "panicked_retry",
+                    Some(FailureDisposition::Dead) => "panicked_dead",
+                    None => "panicked_unreported",
+                },
+            );
+            Processed::Panicked(disposition)
         }
         Ok(Outcome::Done(output)) => {
             let sent = api
@@ -323,17 +350,39 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
                 }
             }
         }
-        Ok(Outcome::Retry(why)) => {
-            let _ = api.fail(&task.id, &task.token, &why, false);
-            audit("run", b"", "retry");
-            Processed::Retried
-        }
-        Ok(Outcome::Terminal(why)) => {
-            let _ = api.fail(&task.id, &task.token, &why, true);
-            audit("run", b"", "dead");
-            Processed::Dead
-        }
+        Ok(Outcome::Retry(why)) => match api.fail(&task.id, &task.token, &why, false) {
+            Ok(FailureDisposition::RetryScheduled) => {
+                audit("run", b"", "retry");
+                Processed::Retried
+            }
+            Ok(FailureDisposition::Dead) => {
+                audit("run", b"", "dead");
+                Processed::Dead
+            }
+            Err(_) => {
+                audit("run", b"", "fail_report_failed");
+                Processed::LostClaim
+            }
+        },
+        Ok(Outcome::Terminal(why)) => match api.fail(&task.id, &task.token, &why, true) {
+            Ok(FailureDisposition::RetryScheduled) => {
+                audit("run", b"", "retry");
+                Processed::Retried
+            }
+            Ok(FailureDisposition::Dead) => {
+                audit("run", b"", "dead");
+                Processed::Dead
+            }
+            Err(_) => {
+                audit("run", b"", "fail_report_failed");
+                Processed::LostClaim
+            }
+        },
     }
+}
+
+fn heartbeat_retry_delay(interval: Duration) -> Duration {
+    (interval / 4).clamp(Duration::from_millis(50), Duration::from_millis(250))
 }
 
 #[cfg(test)]
@@ -347,6 +396,78 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(hash_hex(b"").len(), 64);
+    }
+
+    #[test]
+    fn transient_heartbeat_errors_retry_quickly() {
+        let interval = Duration::from_secs(5) / 3;
+        assert_eq!(heartbeat_retry_delay(interval), Duration::from_millis(250));
+        assert!(heartbeat_retry_delay(interval) < interval);
+    }
+
+    #[test]
+    fn a_transient_heartbeat_failure_gets_another_attempt_while_handler_runs() {
+        use std::sync::atomic::AtomicUsize;
+        struct TransientOnce(AtomicUsize);
+        impl Api for TransientOnce {
+            fn claim(&self, _: &str, _: &str, _: u32) -> Result<Option<Task>, ApiError> {
+                Ok(None)
+            }
+            fn start(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn heartbeat(&self, _: &str, _: &str, _: u32) -> Result<(), ApiError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ApiError::Transient("brief outage".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            fn submitting(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn complete(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn fail(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<FailureDisposition, ApiError> {
+                Ok(FailureDisposition::RetryScheduled)
+            }
+            fn audit(&self, _: &AuditRecord) -> Result<(), ApiError> {
+                Ok(())
+            }
+        }
+        let api = TransientOnce(AtomicUsize::new(0));
+        let cfg = WorkerConfig {
+            agent_type: "test".into(),
+            worker_id: "w".into(),
+            max_concurrent: 1,
+            claim_secs: 5,
+            drain_secs: 1,
+            poll_ms: 50,
+        };
+        let task = Task {
+            id: "id".into(),
+            job_type: "work".into(),
+            payload: Value::Null,
+            attempt: 1,
+            max_attempts: 2,
+            token: "token".into(),
+        };
+        let handler = |_: &Task| {
+            std::thread::sleep(Duration::from_millis(2300));
+            Outcome::Done(vec![])
+        };
+        assert!(matches!(
+            process(&api, &handler, &cfg, &task),
+            Processed::Completed
+        ));
+        assert!(api.0.load(Ordering::SeqCst) >= 2);
     }
 
     #[test]

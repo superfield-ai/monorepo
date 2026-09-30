@@ -4,21 +4,39 @@
 //! source enumerates is in the sink or in quarantine. Also reading landed payloads back, and the quarantine list.
 
 use crate::runner::{context, EtlError};
-use crate::source::{Cursor, Source};
+use crate::source::{Cursor, Source, SourceError};
 use melt_cred::kms::Kms;
 use melt_pg::Connection;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RunCheck {
-    /// Level 1: `expected == persisted + duplicates + quarantined`.
+    /// Level 1: ledger counts add up and match the rows this run actually wrote.
     pub counts_add_up: bool,
     pub manifest_ids: usize,
     /// Level 2: manifest ids that are not in the sink.
     pub missing: Vec<String>,
 }
 
+fn validate_page(after: Cursor, page: &[(String, Cursor)]) -> Result<(), EtlError> {
+    if page.first().is_some_and(|item| item.1 <= after)
+        || page.windows(2).any(|pair| pair[0].1 >= pair[1].1)
+    {
+        return Err(EtlError::Source(SourceError::Contract(format!(
+            "enumeration did not advance after {after}"
+        ))));
+    }
+    Ok(())
+}
+
 pub fn check_run(conn: &mut Connection, run_id: &str) -> Result<RunCheck, EtlError> {
-    let r = conn.query("select (expected = persisted + duplicates + quarantined)::text, source_key, epoch from etl_runs where run_id = $1::uuid", &[Some(run_id)])?;
+    let r = conn.query(
+        "select (
+        expected = persisted + duplicates + quarantined
+        and persisted = (select count(*) from etl_raw where run_id = $1::uuid)
+        and quarantined = (select count(*) from etl_quarantine where run_id = $1::uuid)
+    )::text, source_key, epoch from etl_runs where run_id = $1::uuid",
+        &[Some(run_id)],
+    )?;
     let row = r
         .rows
         .first()
@@ -41,6 +59,7 @@ pub fn check_run(conn: &mut Connection, run_id: &str) -> Result<RunCheck, EtlErr
             "select m.id from etl_manifest mf, unnest(mf.item_ids) as m(id)
              where mf.run_id = $1::uuid
                and not exists (select 1 from etl_raw r where r.source_key = $2 and r.epoch = $3 and r.item_id = m.id)
+               and not exists (select 1 from etl_quarantine q where q.source_key = $2 and q.epoch = $3 and q.item_id = m.id)
              order by m.id",
             &[Some(run_id), Some(&key), Some(&epoch)],
         )?
@@ -70,6 +89,7 @@ pub fn check_against_source(
         let Some((_, last)) = page.last().cloned() else {
             break;
         };
+        validate_page(after, &page)?;
         for (id, _) in &page {
             let r = conn.query(
                 "select 1 from etl_raw where source_key = $1 and epoch = $2 and item_id = $3 union all select 1 from etl_quarantine where source_key = $1 and epoch = $2 and item_id = $3",
@@ -82,6 +102,27 @@ pub fn check_against_source(
         after = last;
     }
     Ok(missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_enumeration_must_advance() {
+        let after = Cursor::new(2, 0);
+        assert!(validate_page(after, &[("stuck".into(), after)]).is_err());
+        assert!(validate_page(after, &[("back".into(), Cursor::new(1, 0))]).is_err());
+        assert!(validate_page(
+            after,
+            &[
+                ("first".into(), Cursor::new(4, 0)),
+                ("second".into(), Cursor::new(3, 0))
+            ]
+        )
+        .is_err());
+        assert!(validate_page(after, &[("next".into(), Cursor::new(3, 0))]).is_ok());
+    }
 }
 
 /// Decrypt a landed payload.

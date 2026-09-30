@@ -142,6 +142,10 @@ fn notice_and_silence_periods_are_at_least_thirty_days() {
     let env = Env::new();
     let f = env.flags();
     let p = person();
+    assert!(matches!(
+        f.create_deprecation(&p, "backdated", "o", T0 - 1, T0 + 30 * DAY, 30),
+        Err(FlagError::Invalid(m)) if m.contains("past")
+    ));
     // 29 days 23 h 59 m 59 s is too soon. Exactly 30 days is fine.
     let e = f
         .create_deprecation(&p, "soon", "o", T0, T0 + 30 * DAY - 1, 30)

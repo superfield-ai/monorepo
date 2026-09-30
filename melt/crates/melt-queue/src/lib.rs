@@ -29,7 +29,7 @@ pub const QUEUE_DDL: &[&str] = &[
         agent_type       TEXT NOT NULL CHECK (agent_type ~ '^[a-z0-9_]{1,40}$'),
         job_type         TEXT NOT NULL CHECK (job_type ~ '^[a-z0-9_.-]{1,64}$'),
         payload          JSONB NOT NULL DEFAULT '{}',
-        idempotency_key  TEXT NOT NULL UNIQUE CHECK (length(idempotency_key) BETWEEN 1 AND 256),
+        idempotency_key  TEXT NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 256),
         status           TEXT NOT NULL DEFAULT 'pending'
                          CHECK (status IN ('pending', 'claimed', 'running', 'submitting', 'completed', 'failed', 'dead')),
         priority         SMALLINT NOT NULL DEFAULT 100 CHECK (priority BETWEEN 0 AND 1000),
@@ -45,12 +45,16 @@ pub const QUEUE_DDL: &[&str] = &[
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
         completed_at     TIMESTAMPTZ
     )",
+    "ALTER TABLE task_queue DROP CONSTRAINT IF EXISTS task_queue_idempotency_key_key",
+    "CREATE UNIQUE INDEX IF NOT EXISTS task_queue_agent_idempotency ON task_queue (agent_type, idempotency_key)",
     "CREATE INDEX IF NOT EXISTS task_queue_pending ON task_queue (agent_type, priority, created_at) WHERE status = 'pending'",
     "CREATE INDEX IF NOT EXISTS task_queue_claimed ON task_queue (claim_expires_at) WHERE status IN ('claimed', 'running', 'submitting')",
     "CREATE INDEX IF NOT EXISTS task_queue_dead ON task_queue (agent_type, job_type) WHERE status = 'dead'",
+    // A delayed retry gets no immediate wakeup. Workers poll for it when run_after arrives;
+    // Postgres has no trigger at the future timestamp.
     "CREATE OR REPLACE FUNCTION task_queue_notify() RETURNS trigger AS $$
      BEGIN
-       IF NEW.status = 'pending' THEN
+       IF NEW.status = 'pending' AND NEW.run_after <= now() THEN
          PERFORM pg_notify('task_queue_' || NEW.agent_type, NEW.id::text);
        END IF;
        RETURN NEW;
@@ -67,10 +71,21 @@ pub fn apply(admin: &mut Connection) -> Result<(), PgError> {
     Ok(())
 }
 
-/// Keys that must never appear in a task payload, at any depth (TQ-C-004). Matched on the whole lowercased key.
+/// Sensitive field names forbidden in task payloads, at any depth (TQ-C-004).
 pub const PAYLOAD_DENYLIST: &[&str] = &[
-    "email", "name", "address", "phone", "ssn", "content", "body", "message", "password", "token",
+    "email",
+    "name",
+    "address",
+    "phone",
+    "ssn",
+    "content",
+    "body",
+    "message",
+    "password",
+    "token",
     "secret",
+    "apikey",
+    "authorization",
 ];
 pub const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 const MAX_DEPTH: usize = 16;
@@ -113,7 +128,7 @@ fn find_denied_key(v: &Value, depth: usize) -> Result<Option<String>, QueueError
     match v {
         Value::Object(m) => {
             for (k, val) in m {
-                if PAYLOAD_DENYLIST.contains(&k.to_ascii_lowercase().as_str()) {
+                if denied_payload_key(k) {
                     return Ok(Some(k.clone()));
                 }
                 if let Some(bad) = find_denied_key(val, depth + 1)? {
@@ -132,6 +147,17 @@ fn find_denied_key(v: &Value, depth: usize) -> Result<Option<String>, QueueError
         }
         _ => Ok(None),
     }
+}
+
+fn denied_payload_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let parts: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let joined = parts.concat();
+    PAYLOAD_DENYLIST.contains(&joined.as_str())
+        || parts.iter().any(|part| PAYLOAD_DENYLIST.contains(part))
 }
 
 /// Check a payload before it is stored. Opaque ids and routing data only.
@@ -165,6 +191,29 @@ fn valid_job_type(s: &str) -> bool {
         && s.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
         })
+}
+
+fn valid_idempotency_key(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 256
+}
+
+fn require_uuid(s: &str) -> Result<(), QueueError> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        Ok(())
+    } else {
+        Err(QueueError::Invalid(
+            "id and claim token must be UUIDs".into(),
+        ))
+    }
 }
 
 /// The LISTEN channel for an agent type. One channel per type keeps a worker of one type from hearing another's work (TQ-C-006).
@@ -241,9 +290,21 @@ pub struct SweepReport {
     pub dead: usize,
 }
 
-/// Seconds to wait before retry number `attempt` (1 for the first retry): 2, 4, 8, ... capped at 15 minutes.
-pub fn backoff_secs(attempt: u32) -> u64 {
-    2u64.saturating_pow(attempt.min(20)).min(900)
+enum SweepOutcome {
+    Requeued,
+    Dead,
+}
+
+impl TryFrom<&str> for SweepOutcome {
+    type Error = PgError;
+
+    fn try_from(status: &str) -> Result<Self, Self::Error> {
+        match status {
+            "pending" => Ok(Self::Requeued),
+            "dead" => Ok(Self::Dead),
+            _ => Err(PgError::Protocol("unexpected task sweep status".into())),
+        }
+    }
 }
 
 pub struct Queue {
@@ -271,7 +332,7 @@ impl Queue {
                 "job type must be 1 to 64 characters of a-z, 0-9, _, ., and -".into(),
             ));
         }
-        if t.idempotency_key.is_empty() || t.idempotency_key.len() > 256 {
+        if !valid_idempotency_key(t.idempotency_key) {
             return Err(QueueError::Invalid(
                 "idempotency key must be 1 to 256 characters".into(),
             ));
@@ -286,15 +347,15 @@ impl Queue {
         let (priority, max) = (t.priority.to_string(), t.max_attempts.to_string());
         let mut c = self.pool.get(self.wait)?;
         let r = c.query(
-            "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (idempotency_key) do nothing returning id::text",
+            "insert into task_queue (agent_type, job_type, payload, idempotency_key, priority, max_attempts) values ($1, $2, $3::jsonb, $4, $5::smallint, $6::int) on conflict (agent_type, idempotency_key) do nothing returning id::text",
             &[Some(t.agent_type), Some(t.job_type), Some(&payload), Some(t.idempotency_key), Some(&priority), Some(&max)],
         )?;
         if let Some(id) = r.rows.first().and_then(|row| row[0].clone()) {
             return Ok(Enqueued { id, created: true });
         }
         let existing = c.query(
-            "select id::text from task_queue where idempotency_key = $1",
-            &[Some(t.idempotency_key)],
+            "select id::text from task_queue where agent_type = $1 and idempotency_key = $2",
+            &[Some(t.agent_type), Some(t.idempotency_key)],
         )?;
         let id = existing
             .rows
@@ -366,6 +427,8 @@ impl Queue {
         to: &str,
         done: bool,
     ) -> Result<(), QueueError> {
+        require_uuid(id)?;
+        require_uuid(token)?;
         let mut c = self.pool.get(self.wait)?;
         let sql = if done {
             "update task_queue set status = $4, claim_token = null, claim_expires_at = null, completed_at = now(), updated_at = now() where id = $1::uuid and claim_token = $2::uuid and status = $3 and claim_expires_at > now()"
@@ -397,6 +460,8 @@ impl Queue {
 
     /// Push a live claim's expiry out for a long task. Only the holder of the token can.
     pub fn heartbeat(&self, id: &str, token: &str, extend_secs: u32) -> Result<(), QueueError> {
+        require_uuid(id)?;
+        require_uuid(token)?;
         if extend_secs == 0 || extend_secs > 3600 {
             return Err(QueueError::Invalid(
                 "extension must be 1 to 3600 seconds".into(),
@@ -426,8 +491,10 @@ impl Queue {
         error: &str,
         terminal: bool,
     ) -> Result<bool, QueueError> {
+        require_uuid(id)?;
+        require_uuid(token)?;
         let terminal = terminal.to_string();
-        let error: String = error.chars().take(2000).collect();
+        let error: String = error.chars().filter(|c| *c != '\0').take(2000).collect();
         let r = self.pool.get(self.wait)?.query(
             "update task_queue set
                  status = case when $4::boolean or attempts >= max_attempts then 'dead' else 'pending' end,
@@ -446,50 +513,57 @@ impl Queue {
         }
     }
 
-    /// Return expired claims to the queue. One audit entry per task, written before the reset; if the audit
-    /// store is down nothing is reset (TQ-D-003).
+    /// Return expired claims to the queue. Each guarded reset is audited before its transaction commits;
+    /// if the audit store is down, the reset rolls back (TQ-D-003).
     pub fn sweep(&self, audit: &AuditLog) -> Result<SweepReport, QueueError> {
         let mut c = self.pool.get(self.wait)?;
-        let stale = c.query("select id::text, (attempts >= max_attempts)::text from task_queue where status in ('claimed', 'running', 'submitting') and claim_expires_at < now() order by claim_expires_at limit 500", &[])?;
+        let stale = c.query("select id::text from task_queue where status in ('claimed', 'running', 'submitting') and claim_expires_at < now() order by claim_expires_at limit 500", &[])?;
         drop(c);
         let mut report = SweepReport::default();
         for row in &stale.rows {
-            let (Some(id), Some(exhausted)) = (row[0].clone(), row[1].clone()) else {
+            let Some(id) = row[0].clone() else {
                 continue;
             };
-            let dead = exhausted == "true";
-            audit
-                .record(&AuditEntry {
-                    action: if dead {
-                        "task.sweep_dead"
-                    } else {
-                        "task.sweep_requeue"
-                    }
-                    .into(),
-                    actor_id: "queue-sweeper".into(),
-                    actor_kind: ActorKind::System,
-                    resource_type: "task".into(),
-                    resource_id: id.clone(),
-                    result: AuditResult::Allowed,
-                    justification: None,
-                    on_behalf_of: None,
-                })
-                .map_err(QueueError::AuditUnavailable)?;
-            // Re-check the expiry in the update, so a task that was finished or heartbeated meanwhile is left alone.
-            let r = self.pool.get(self.wait)?.query(
+            let mut c = self.pool.get(self.wait)?;
+            c.batch_execute("begin")?;
+            // The guarded update is the source of truth: a heartbeat or completion that won the race changes no row.
+            let changed = c.query(
                 "update task_queue set
                      status = case when attempts >= max_attempts then 'dead' else 'pending' end,
                      run_after = case when attempts >= max_attempts then run_after else now() + make_interval(secs => least(power(2, attempts), 900)::int) end,
                      last_error = 'claim expired', claim_token = null, claim_expires_at = null, claimed_by = null, updated_at = now()
-                 where id = $1::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at < now()",
+                 where id = $1::uuid and status in ('claimed', 'running', 'submitting') and claim_expires_at < now()
+                 returning status",
                 &[Some(&id)],
             )?;
-            if r.affected() == Some(1) {
-                if dead {
-                    report.dead += 1;
+            let Some(status) = changed.rows.first().and_then(|r| r[0].as_deref()) else {
+                c.batch_execute("rollback")?;
+                continue;
+            };
+            let outcome = SweepOutcome::try_from(status)?;
+            if let Err(e) = audit.record(&AuditEntry {
+                action: if matches!(outcome, SweepOutcome::Dead) {
+                    "task.sweep_dead"
                 } else {
-                    report.requeued += 1;
+                    "task.sweep_requeue"
                 }
+                .into(),
+                actor_id: "queue-sweeper".into(),
+                actor_kind: ActorKind::System,
+                resource_type: "task".into(),
+                resource_id: id,
+                result: AuditResult::Allowed,
+                justification: None,
+                on_behalf_of: None,
+            }) {
+                c.batch_execute("rollback")?;
+                return Err(QueueError::AuditUnavailable(e));
+            }
+            c.batch_execute("commit")?;
+            if matches!(outcome, SweepOutcome::Dead) {
+                report.dead += 1;
+            } else {
+                report.requeued += 1;
             }
         }
         Ok(report)
@@ -517,6 +591,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn idempotency_key_limit_matches_postgres_character_length() {
+        assert!(valid_idempotency_key(&"é".repeat(256)));
+        assert!(!valid_idempotency_key(&"é".repeat(257)));
+        assert!(!valid_idempotency_key(""));
+    }
+
+    #[test]
+    fn malformed_claim_identifiers_are_rejected_before_sql() {
+        assert!(require_uuid("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        for bad in ["", "not-a-uuid", "550e8400-e29b-41d4-a716-44665544000g"] {
+            assert!(matches!(require_uuid(bad), Err(QueueError::Invalid(_))));
+        }
+    }
+
+    #[test]
     fn payloads_hold_ids_not_personal_data() {
         assert!(validate_payload(&json!({"document_id": "d-1", "tenant": "t-9"})).is_ok());
         for bad in [
@@ -532,7 +621,16 @@ mod tests {
                 "{bad}"
             );
         }
-        // Whole-key match: harmless keys that merely contain a denied word are fine.
+        for key in [
+            "user_email",
+            "e-mail",
+            "first_name",
+            "api_key",
+            "authorization",
+        ] {
+            assert!(validate_payload(&json!({(key): "x"})).is_err(), "{key}");
+        }
+        // Similar but unrelated field names remain valid.
         assert!(validate_payload(
             &json!({"filename_id": "f", "renamed": true, "messages_count": 3})
         )
@@ -564,22 +662,13 @@ mod tests {
     }
 
     #[test]
-    fn backoff_doubles_and_is_capped() {
-        assert_eq!(
-            (1..=5).map(backoff_secs).collect::<Vec<_>>(),
-            [2, 4, 8, 16, 32]
-        );
-        assert_eq!(backoff_secs(10), 900);
-        assert_eq!(backoff_secs(u32::MAX), 900);
-    }
-
-    #[test]
     fn ddl_is_idempotent() {
         for sql in QUEUE_DDL {
             let u = sql.to_uppercase();
             assert!(
                 u.contains("IF NOT EXISTS")
                     || u.contains("OR REPLACE")
+                    || u.contains("DROP CONSTRAINT IF EXISTS")
                     || u.contains("DROP TRIGGER IF EXISTS")
                     || u.contains("CREATE TRIGGER"),
                 "{sql}"

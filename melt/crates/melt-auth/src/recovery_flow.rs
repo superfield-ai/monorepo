@@ -203,7 +203,7 @@ impl RecoveryService {
         user_id: &str,
         second_factor: &str,
     ) -> Result<Zeroizing<String>, FlowError> {
-        if who.kind != TokenKind::User || who.sub != user_id {
+        if who.kind != TokenKind::User || who.twin.is_some() || who.sub != user_id {
             return Err(FlowError::Forbidden(
                 "only a person may set up their own recovery",
             ));
@@ -293,7 +293,7 @@ impl RecoveryService {
             Some(format!("from {ip}")),
         )?;
         let grant = self.complete(user_id, &shard_text)?;
-        self.guard.record_success(ip, user_id);
+        self.guard.record_account_success(user_id);
         Ok(grant)
     }
 

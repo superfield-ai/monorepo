@@ -616,6 +616,7 @@ dependencies = [
  "blahaj",
  "getrandom 0.4.3",
  "hkdf",
+ "libc",
  "melt-core",
  "sha2",
  "zeroize",
@@ -737,6 +738,7 @@ version = "0.1.0"
 name = "melt-worker"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "melt-core",
  "melt-cred",
  "melt-data",

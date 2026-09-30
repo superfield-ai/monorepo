@@ -8,8 +8,8 @@ use melt_etl::reconcile::{
 };
 use melt_etl::store::apply;
 use melt_etl::{
-    Budget, Config, Cursor, EtlError, Fetched, Hooks, Item, NoHooks, PoisonPolicy, Runner, Status,
-    VecSource,
+    Budget, Config, Cursor, EtlError, Fetched, Hooks, Item, NoHooks, PoisonPolicy, Runner, Source,
+    SourceError, Status, VecSource,
 };
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
@@ -267,6 +267,36 @@ fn an_overlap_rereads_behind_the_cursor_without_moving_it_backward() {
 }
 
 #[test]
+fn overlap_replays_do_not_exhaust_the_new_item_budget() {
+    let env = Env::new();
+    let mut src = VecSource::numbered("budget-overlap", "e", 50);
+    env.run(&mut src);
+    src.items.extend((51..=60).map(|i| {
+        Fetched::Ok(Item {
+            id: format!("m{i}"),
+            cursor: Cursor::new(i, 0),
+            payload: b"new".to_vec(),
+        })
+    }));
+    let report = env
+        .run_with(
+            &mut src,
+            Config {
+                overlap: 50,
+                budget: Budget {
+                    max_items: Some(10),
+                    ..Budget::default()
+                },
+                ..cfg_batch(10)
+            },
+            &mut NoHooks,
+        )
+        .unwrap();
+    assert_eq!(report.persisted, 10);
+    assert_eq!(env.cursor_of("budget-overlap"), (60, 0));
+}
+
+#[test]
 fn a_source_reset_opens_a_new_epoch_and_keeps_the_old_data() {
     let env = Env::new();
     let mut before = VecSource::numbered("s1", "uidvalidity-100", 5);
@@ -317,6 +347,49 @@ fn every_run_is_in_the_ledger_with_start_end_counts_status_and_errors() {
         got,
         ["completed", "0", "12", "12", "12", "0", "0", "true", "-"]
     );
+}
+
+#[test]
+fn identity_failure_is_recorded_before_an_epoch_is_known() {
+    struct Unavailable;
+    impl Source for Unavailable {
+        fn key(&self) -> String {
+            "offline-mailbox".into()
+        }
+        fn identity(&mut self) -> Result<String, SourceError> {
+            Err(SourceError::Unavailable("connection refused".into()))
+        }
+        fn fetch_after(&mut self, _: Cursor, _: usize) -> Result<Vec<Fetched>, SourceError> {
+            panic!("fetch must not run after identity fails")
+        }
+        fn enumerate_after(
+            &mut self,
+            _: Cursor,
+            _: usize,
+        ) -> Result<Vec<(String, Cursor)>, SourceError> {
+            panic!("enumeration must not run after identity fails")
+        }
+    }
+    let env = Env::new();
+    let mut conn = env.app();
+    let error = Runner::new(&mut conn, env.kms.clone(), cfg_batch(5))
+        .run(&mut Unavailable, &mut NoHooks)
+        .unwrap_err();
+    assert!(matches!(error, EtlError::Source(_)));
+    let row = env
+        .admin()
+        .query(
+            "select source_key, epoch, status, (ended_at is not null)::text, error from etl_runs",
+            &[],
+        )
+        .unwrap()
+        .rows[0]
+        .clone();
+    assert_eq!(row[0].as_deref(), Some("offline-mailbox"));
+    assert_eq!(row[1].as_deref(), Some(""));
+    assert_eq!(row[2].as_deref(), Some("failed"));
+    assert_eq!(row[3].as_deref(), Some("true"));
+    assert!(row[4].as_deref().unwrap().contains("connection refused"));
 }
 
 #[test]
@@ -478,6 +551,27 @@ fn reconciliation_detects_a_row_deleted_from_the_sink() {
     );
 }
 
+#[test]
+fn reconciliation_checks_ledger_counts_against_written_rows() {
+    let env = Env::new();
+    let mut source = VecSource::numbered("s1", "e", 3);
+    let run = env
+        .run_with(&mut source, cfg_batch(10), &mut NoHooks)
+        .unwrap();
+    let mut conn = env.app();
+    assert!(check_run(&mut conn, &run.run_id).unwrap().counts_add_up);
+    env.admin()
+        .query(
+            "update etl_runs set persisted = persisted - 1, duplicates = duplicates + 1 where run_id = $1::uuid",
+            &[Some(&run.run_id)],
+        )
+        .unwrap();
+    assert!(
+        !check_run(&mut conn, &run.run_id).unwrap().counts_add_up,
+        "the ledger still adds up, but its persisted count no longer matches the sink"
+    );
+}
+
 fn with_poison() -> VecSource {
     let mut items: Vec<Fetched> = (1..=10)
         .map(|i| {
@@ -563,6 +657,21 @@ fn the_halt_policy_stops_at_the_poison_item_and_leaves_the_cursor_before_it() {
     );
     assert_eq!(env.cursor_of("s1"), (4, 0));
     assert_eq!(
+        r.halt_reason.as_deref(),
+        Some("item m5: unparseable header")
+    );
+    assert_eq!(
+        env.admin()
+            .query(
+                "select error from etl_runs where run_id = $1::uuid",
+                &[Some(&r.run_id)]
+            )
+            .unwrap()
+            .rows[0][0]
+            .as_deref(),
+        Some("item m5: unparseable header")
+    );
+    assert_eq!(
         env.scalar("select count(*)::text from etl_quarantine"),
         "0",
         "halting does not quarantine, the operator decides"
@@ -598,6 +707,7 @@ fn the_halt_policy_stops_at_the_poison_item_and_leaves_the_cursor_before_it() {
         (r.status, r.batches, r.ended_at),
         (Status::Halted, 0, Cursor::START)
     );
+    assert_eq!(r.halt_reason.as_deref(), Some("item x: bad"));
 }
 
 #[test]

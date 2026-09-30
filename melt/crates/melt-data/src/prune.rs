@@ -317,7 +317,8 @@ pub fn report(
         "select s.feature, s.surface, s.surface_type, s.declared_at::text,
                 count(e.id) filter (where not e.synthetic and e.at >= {window_start} and e.at <= {now})::text,
                 max(e.at) filter (where not e.synthetic)::text,
-                count(e.id)::text
+                count(e.id)::text,
+                min(e.at)::text
          from usage_surfaces s left join usage_events e on e.feature = s.feature and e.surface = s.surface
          group by s.feature, s.surface, s.surface_type, s.declared_at order by s.feature, s.surface"
     );
@@ -335,7 +336,8 @@ pub fn report(
         let feature = rows[i][0].clone().unwrap_or_default();
         let mut j = i;
         let mut surfaces = Vec::new();
-        let (mut all_seen, mut youngest_declared, mut unseen) = (true, 0u64, None);
+        let (mut all_seen, mut youngest_declared, mut youngest_first_event, mut unseen) =
+            (true, 0u64, 0u64, None);
         while j < rows.len() && rows[j][0].as_deref() == Some(feature.as_str()) {
             let r = &rows[j];
             let text = |k: usize| r[k].clone().unwrap_or_default();
@@ -346,6 +348,7 @@ pub fn report(
                 unseen.get_or_insert(text(1));
             }
             youngest_declared = youngest_declared.max(num(3).unwrap_or(0));
+            youngest_first_event = youngest_first_event.max(num(7).unwrap_or(0));
             surfaces.push(SurfaceUsage {
                 surface: text(1),
                 kind: SurfaceKind::parse(&text(2)).unwrap_or(SurfaceKind::Ui),
@@ -361,6 +364,11 @@ pub fn report(
         };
         if in_pipeline.contains(&feature) {
             out.in_pipeline.push(feature);
+            continue;
+        }
+        if lookback_days == 0 {
+            out.blocked
+                .push((feature, "lookback window must be at least one day".into()));
             continue;
         }
         if !all_seen {
@@ -381,26 +389,30 @@ pub fn report(
             ));
             continue;
         }
-        if youngest_declared > window_start {
-            out.blocked.push((feature, "a surface was declared inside the lookback window, so the window is not fully observed".into()));
+        if youngest_declared > window_start || youngest_first_event > window_start {
+            out.blocked.push((feature, "a surface was declared or first observed inside the lookback window, so the window is not fully observed".into()));
             continue;
         }
         if entry.surfaces.iter().any(|s| s.count > 0) {
             out.active.push(feature);
             continue;
         }
-        let note = annotations
+        let notes: Vec<_> = annotations
             .iter()
-            .find(|a| a.feature == feature && !shipped.contains(&a.depends_on));
-        match note {
-            Some(a) if today - a.reviewed_day <= REVIEW_DAYS && a.reviewed_day <= today => {
-                out.dormant.push(entry)
-            }
-            Some(_) => out.blocked.push((
+            .filter(|a| a.feature == feature && !shipped.contains(&a.depends_on))
+            .collect();
+        if notes.is_empty() {
+            out.candidates.push(entry);
+        } else if notes
+            .iter()
+            .any(|a| a.reviewed_day <= today && today - a.reviewed_day <= REVIEW_DAYS)
+        {
+            out.dormant.push(entry);
+        } else {
+            out.blocked.push((
                 feature,
                 "its dormant-by-design annotation has not been reviewed in 180 days".into(),
-            )),
-            None => out.candidates.push(entry),
+            ));
         }
     }
     Ok(out)

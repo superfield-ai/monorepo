@@ -95,8 +95,14 @@ fn broken_audit(env: &Env) -> Arc<AuditLog> {
 fn every_access_is_recorded_before_it_returns() {
     let env = Env::new();
     let reg = env.registry(env.audit.clone());
-    reg.register_type("note", &json!({"type":"object"}), &[], None)
-        .unwrap();
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
     let id = reg
         .create(&analyst(), "note", &json!({"t":"x"}), None)
         .unwrap();
@@ -121,7 +127,7 @@ fn every_access_is_recorded_before_it_returns() {
         })
         .collect();
     assert_eq!(
-        summary[..3],
+        summary[1..4],
         [
             (
                 "create".into(),
@@ -147,20 +153,26 @@ fn every_access_is_recorded_before_it_returns() {
         ]
     );
     assert_eq!(
-        rows[0][5].as_deref(),
+        rows[1][5].as_deref(),
         Some(id.as_str()),
         "the entry names the resource"
     );
     // reencrypt_stale on a type with nothing sensitive does no work and writes no entry.
-    assert_eq!(summary.len(), 3);
+    assert_eq!(summary.len(), 4);
 }
 
 #[test]
 fn justifications_are_encrypted_in_the_audit_store() {
     let env = Env::new();
     let reg = env.registry(env.audit.clone());
-    reg.register_type("note", &json!({"type":"object"}), &[], None)
-        .unwrap();
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
     let id = reg.create(&analyst(), "note", &json!({}), None).unwrap();
     reg.get(&analyst(), &id).unwrap();
 
@@ -198,8 +210,14 @@ fn justifications_are_encrypted_in_the_audit_store() {
 fn if_the_audit_store_is_down_access_is_refused_and_nothing_happens() {
     let env = Env::new();
     let good = env.registry(env.audit.clone());
-    good.register_type("note", &json!({"type":"object"}), &[], None)
-        .unwrap();
+    good.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
     let id = good
         .create(&analyst(), "note", &json!({"t":"original"}), None)
         .unwrap();
@@ -271,6 +289,7 @@ fn the_entry_exists_even_when_the_read_itself_then_fails() {
     let kms = Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap());
     let reg = env.registry(env.audit.clone()).with_kms(kms);
     reg.register_type(
+        &Accessor::system("schema-test"),
         "person",
         &json!({"type":"object"}),
         &["ssn"],
@@ -297,8 +316,14 @@ fn the_entry_exists_even_when_the_read_itself_then_fails() {
 fn the_audit_role_cannot_read_edit_or_erase_its_own_log() {
     let env = Env::new();
     let reg = env.registry(env.audit.clone());
-    reg.register_type("note", &json!({"type":"object"}), &[], None)
-        .unwrap();
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
     reg.create(&analyst(), "note", &json!({}), None).unwrap();
     let mut w = Connection::connect(&opts(&env.pg, "audit_w", "pw", "superfield_audit")).unwrap();
     for sql in [
@@ -314,15 +339,21 @@ fn the_audit_role_cannot_read_edit_or_erase_its_own_log() {
             "{sql}"
         );
     }
-    assert_eq!(env.audit_rows().len(), 1, "the log is intact");
+    assert_eq!(env.audit_rows().len(), 2, "the log is intact");
 }
 
 #[test]
 fn a_worker_acting_for_a_person_records_both() {
     let env = Env::new();
     let reg = env.registry(env.audit.clone());
-    reg.register_type("note", &json!({"type":"object"}), &[], None)
-        .unwrap();
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
     let worker = Accessor::worker("worker-3", "user-9", Some("nightly export"));
     let id = reg.create(&worker, "note", &json!({}), None).unwrap();
     reg.get(&worker, &id).unwrap();
@@ -342,10 +373,10 @@ fn a_worker_acting_for_a_person_records_both() {
             .map(|c| c.clone().unwrap_or_else(|| "-".into()))
             .collect()
     };
-    assert_eq!(text(&rows[0]), ["create", "worker-3", "worker", "user-9"]);
-    assert_eq!(text(&rows[1]), ["read", "worker-3", "worker", "user-9"]);
+    assert_eq!(text(&rows[1]), ["create", "worker-3", "worker", "user-9"]);
+    assert_eq!(text(&rows[2]), ["read", "worker-3", "worker", "user-9"]);
     assert_eq!(
-        text(&rows[2]),
+        text(&rows[3]),
         ["read", "user-9", "user", "-"],
         "a person acting for themselves has no on_behalf_of"
     );

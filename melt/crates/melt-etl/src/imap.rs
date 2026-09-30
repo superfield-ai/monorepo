@@ -25,7 +25,8 @@ use std::time::Duration;
 const MAX_LINE: usize = 64 * 1024;
 const MAX_UNTAGGED: usize = 100_000;
 /// The widest a search window may grow, and the largest UIDNEXT accepted.
-const MAX_WINDOW_WIDTH: u64 = 1 << 24;
+// A dense SEARCH response must fit inside MAX_LINE even at ten digit UIDs.
+const MAX_WINDOW_WIDTH: u64 = 4_096;
 const MAX_UIDNEXT: u64 = 1 << 32;
 
 pub struct ImapConfig {
@@ -161,14 +162,20 @@ impl Session {
     /// Read one untagged response starting from its first line, following any literals.
     fn read_untagged(&mut self, first: Vec<u8>) -> Result<Untagged, ImapError> {
         let mut out = Untagged::default();
+        let is_fetch = String::from_utf8_lossy(&first)
+            .to_ascii_uppercase()
+            .contains(" FETCH ");
         let mut line = first;
         loop {
             let text = String::from_utf8_lossy(&line).into_owned();
-            let literal = text.strip_suffix('}').and_then(|t| {
-                let open = t.rfind('{')?;
-                let digits = t[open + 1..].trim_end_matches('+');
-                Some((open, digits.parse::<usize>().ok()?))
-            });
+            let literal = is_fetch
+                .then_some(text.as_str())
+                .and_then(|text| text.strip_suffix('}'))
+                .and_then(|t| {
+                    let open = t.rfind('{')?;
+                    let digits = t[open + 1..].trim_end_matches('+');
+                    Some((open, digits.parse::<usize>().ok()?))
+                });
             match literal {
                 Some((open, n)) => {
                     out.text.push_str(&text[..open]);
@@ -204,10 +211,12 @@ impl Session {
         }
         self.tag += 1;
         let tag = format!("m{}", self.tag);
-        self.log
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(log_as.unwrap_or(cmd).to_string());
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if log.len() == 256 {
+            log.remove(0);
+        }
+        log.push(log_as.unwrap_or(cmd).to_string());
+        drop(log);
         self.writer
             .write_all(format!("{tag} {cmd}\r\n").as_bytes())?;
         let mut untagged = Vec::new();
@@ -236,11 +245,33 @@ impl Session {
     }
 
     fn connect(cfg: &ImapConfig, log: Arc<Mutex<Vec<String>>>) -> Result<Session, ImapError> {
-        let addr = (cfg.host.as_str(), cfg.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| ImapError::Io("the host has no address".into()))?;
-        let stream = TcpStream::connect_timeout(&addr, cfg.timeout)?;
+        let addrs: Vec<_> = (cfg.host.as_str(), cfg.port).to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(ImapError::Io("the host has no address".into()));
+        }
+        if addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(ImapError::Protocol(
+                "the resolved address is not loopback".into(),
+            ));
+        }
+        let mut last_error = None;
+        let mut stream = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, cfg.timeout) {
+                Ok(connected) => {
+                    stream = Some(connected);
+                    break;
+                }
+                Err(e) => last_error = Some(e),
+            }
+        }
+        let stream = stream.ok_or_else(|| {
+            ImapError::Io(
+                last_error
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no loopback address connected".into()),
+            )
+        })?;
         stream.set_read_timeout(Some(cfg.timeout))?;
         stream.set_write_timeout(Some(cfg.timeout))?;
         let mut s = Session {
@@ -253,7 +284,12 @@ impl Session {
             uidnext: 0,
         };
         let greeting = s.read_line()?;
-        if !greeting.starts_with(b"* OK") && !greeting.starts_with(b"* PREAUTH") {
+        if greeting.starts_with(b"* PREAUTH") {
+            return Err(ImapError::Protocol(
+                "the server's PREAUTH greeting is unsupported".into(),
+            ));
+        }
+        if !greeting.starts_with(b"* OK") {
             return Err(ImapError::Protocol(
                 "the server did not greet with OK".into(),
             ));
@@ -328,10 +364,10 @@ impl Session {
     fn uids_after(&mut self, after: u64, limit: usize) -> Result<Vec<u64>, ImapError> {
         let top = self.uidnext.saturating_sub(1);
         let mut lo = after.saturating_add(1);
-        let mut width = (limit as u64).max(1);
+        let mut width = (limit as u64).clamp(1, MAX_WINDOW_WIDTH);
         let mut found = Vec::new();
-        // Each window that finds something moves toward `limit`, and each empty one doubles the width, so this ends
-        // in at most `limit` plus about twenty-four rounds, however sparse the mailbox is.
+        // Each nonempty window adds at least one UID. Empty windows grow to MAX_WINDOW_WIDTH;
+        // traversing the entire sparse 32-bit UID space can still take about a million searches.
         loop {
             if lo > top || found.len() >= limit {
                 return Ok(truncated(found, limit));
@@ -349,13 +385,65 @@ impl Session {
     /// The raw bytes of one message, `Ok(None)` if the server has none for that UID (expunged since the search).
     fn fetch(&mut self, uid: u64) -> Result<Option<Untagged>, ImapError> {
         let responses = self.command(&format!("UID FETCH {uid} (BODY.PEEK[])"), None)?;
+        let mut saw_uid = false;
         for r in responses {
             if r.text.contains("FETCH") && number_after(&r.text, "UID ") == Some(uid) {
-                return Ok(Some(r));
+                saw_uid = true;
+                if r.text.contains("BODY[]") {
+                    return Ok(Some(r));
+                }
             }
         }
-        Ok(None)
+        if saw_uid {
+            Err(ImapError::Protocol(
+                "FETCH omitted the requested body".into(),
+            ))
+        } else {
+            Ok(None)
+        }
     }
+}
+
+fn fetch_body(response: Untagged, max_message: usize) -> Result<Vec<u8>, ImapError> {
+    if let Some(bytes) = response.literals.into_iter().next() {
+        return Ok(bytes);
+    }
+    let tail = response
+        .text
+        .split_once("BODY[]")
+        .ok_or_else(|| ImapError::Protocol("FETCH omitted BODY[]".into()))?
+        .1
+        .trim_start();
+    if tail.starts_with("NIL") {
+        return Err(ImapError::Protocol(
+            "FETCH returned NIL for the requested body".into(),
+        ));
+    }
+    let bytes = tail.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return Err(ImapError::Protocol(
+            "FETCH body is not an IMAP nstring".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Ok(out),
+            b'\\' if i + 1 < bytes.len() => {
+                i += 1;
+                out.push(bytes[i]);
+            }
+            byte => out.push(byte),
+        }
+        if out.len() > max_message {
+            return Err(ImapError::Protocol(
+                "quoted FETCH body exceeds the configured limit".into(),
+            ));
+        }
+        i += 1;
+    }
+    Err(ImapError::Protocol("unterminated quoted FETCH body".into()))
 }
 
 fn truncated(mut v: Vec<u64>, limit: usize) -> Vec<u64> {
@@ -420,7 +508,11 @@ impl ImapSource {
 
 impl Source for ImapSource {
     fn key(&self) -> String {
-        format!("imap:{}:{}", self.cfg.account, self.cfg.mailbox)
+        format!(
+            "imap:{}:{}",
+            crate::runner::escape_component(&self.cfg.account),
+            crate::runner::escape_component(&self.cfg.mailbox)
+        )
     }
 
     fn identity(&mut self) -> Result<String, SourceError> {
@@ -468,19 +560,14 @@ impl Source for ImapSource {
                         ),
                         raw: None,
                     }),
-                    Some(r) => match r.literals.into_iter().next() {
-                        Some(payload) => out.push(Fetched::Ok(Item {
+                    Some(r) => {
+                        let payload = fetch_body(r, s.max_message)?;
+                        out.push(Fetched::Ok(Item {
                             id,
                             cursor,
                             payload,
-                        })),
-                        None => out.push(Fetched::Bad {
-                            id,
-                            cursor,
-                            reason: "the server sent no message body".into(),
-                            raw: None,
-                        }),
-                    },
+                        }));
+                    }
                 }
             }
             Ok(out)
@@ -509,6 +596,20 @@ impl Source for ImapSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fetch_nstrings_keep_quoted_bytes_and_refuse_nil() {
+        let quoted = Untagged {
+            text: "* 1 FETCH (UID 9 BODY[] \"a\\\"b\\\\c\")".into(),
+            ..Untagged::default()
+        };
+        assert_eq!(fetch_body(quoted, 100).unwrap(), b"a\"b\\c");
+        let nil = Untagged {
+            text: "* 1 FETCH (UID 9 BODY[] NIL)".into(),
+            ..Untagged::default()
+        };
+        assert!(fetch_body(nil, 100).is_err());
+    }
 
     fn cfg() -> ImapConfig {
         ImapConfig {
@@ -602,5 +703,15 @@ mod tests {
             Err(SourceError::Unavailable(_))
         ));
         assert_eq!(s.key(), "imap:acct:INBOX");
+        let mut first = cfg();
+        first.account = "a:b".into();
+        first.mailbox = "c".into();
+        let mut second = cfg();
+        second.account = "a".into();
+        second.mailbox = "b:c".into();
+        assert_ne!(
+            ImapSource::new(first).unwrap().key(),
+            ImapSource::new(second).unwrap().key()
+        );
     }
 }

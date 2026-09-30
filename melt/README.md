@@ -2,7 +2,7 @@
 
 A reference implementation of a business application that owns its whole stack, in Rust.
 
-**Status, 29 September 2026:** M0 done. M1 started: `melt-pg` talks to Postgres 16 (SCRAM-SHA-256, parameterized queries, LISTEN/NOTIFY). `melt-core` and `melt-cli` (`new`, `check`) work. The conformance ledger lists all 1372 blueprint rules, 1122 still pending. Other crates are empty shells.
+**Status, 30 September 2026:** M0 is complete and later milestones are in progress. The conformance ledger lists 1,372 blueprint rules: 253 framework, 7 scaffold, 11 lint, 2 deviation, 250 not applicable, and 849 pending. `melt-pg`, `melt-cred`, `melt-auth`, `melt-data`, `melt-queue`, `melt-worker`, `melt-etl`, `melt-telemetry`, `melt-runbook`, and `melt-cli` have working implementations; `melt-http`, `melt-ui`, and `melt-flow` remain stubs. See the [engineering plan](docs/engineering-plan.md) for milestone scope.
 
 ## Why
 
@@ -25,5 +25,6 @@ Agents make software cheap to write. A vendor dependency now costs more than it 
 
 - [Architecture](docs/architecture.md): principles, pattern sources, crates.
 - [Engineering plan](docs/engineering-plan.md): every crate, every milestone, and how melt satisfies the superfield blueprint.
+- [Engineering handbook](docs/engineering-handbook.md): coding rules and bad patterns.
 - [Plan](docs/plan.md): premise, rules, and the vendor replacement table.
 - [Dependencies](docs/deps.md): the budget and the named exceptions.

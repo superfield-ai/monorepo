@@ -65,11 +65,11 @@ impl Pool {
 
     /// Check out a connection, waiting up to `wait` if all `max` are in use.
     pub fn get(&self, wait: Duration) -> Result<Pooled, PgError> {
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now().checked_add(wait);
         let mut st = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             while let Some(c) = st.idle.pop_front() {
-                if !c.is_broken() {
+                if !c.is_broken() && !c.idle_peer_closed() {
                     return Ok(Pooled {
                         conn: Some(c),
                         pool: self.0.clone(),
@@ -97,18 +97,22 @@ impl Pool {
                     }
                 };
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(PgError::Protocol(
-                    "timed out waiting for a pooled connection".into(),
-                ));
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(PgError::Protocol(
+                        "timed out waiting for a pooled connection".into(),
+                    ));
+                }
+                st = self
+                    .0
+                    .freed
+                    .wait_timeout(st, left)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+            } else {
+                st = self.0.freed.wait(st).unwrap_or_else(|p| p.into_inner());
             }
-            st = self
-                .0
-                .freed
-                .wait_timeout(st, left)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
         }
     }
 
@@ -133,9 +137,12 @@ impl DerefMut for Pooled {
 
 impl Drop for Pooled {
     fn drop(&mut self) {
-        let Some(c) = self.conn.take() else { return };
+        let Some(mut c) = self.conn.take() else {
+            return;
+        };
+        let reusable = c.ready_for_reuse();
         let mut st = self.pool.state.lock().unwrap_or_else(|p| p.into_inner());
-        if c.is_broken() {
+        if !reusable {
             st.open -= 1;
         } else {
             st.idle.push_back(c);

@@ -28,11 +28,14 @@ jobs:
             const closingMatches = [...body.matchAll(closingPattern)];
             const closingIssues = closingMatches.map(m => parseInt(m[1], 10));
 
-            // Also detect any bare issue references (#N) that are NOT closing keywords,
-            // so we can give a precise error when someone writes "related to #N" etc.
+            // A dependency names a PR, not a second issue closed by this PR.
+            const dependencyPattern = /^Depends-on:\s*#(\d+)\s*$/gim;
+            const dependencies = [...body.matchAll(dependencyPattern)].map(m => parseInt(m[1], 10));
+
+            // Also detect bare references outside closing and dependency lines.
             const anyRefPattern = /#(\d+)/g;
             const allRefs = [...body.matchAll(anyRefPattern)].map(m => parseInt(m[1], 10));
-            const nonClosingRefs = allRefs.filter(n => !closingIssues.includes(n));
+            const nonClosingRefs = allRefs.filter(n => !closingIssues.includes(n) && !dependencies.includes(n));
 
             if (closingIssues.length === 0) {
               core.setFailed(
@@ -58,7 +61,7 @@ jobs:
             if (nonClosingRefs.length > 0) {
               core.setFailed(
                 `PR description references ${nonClosingRefs.map(n => '#' + n).join(', ')} without a closing keyword.\n\n` +
-                `A PR may only reference issues it closes. Remove non-closing references, or ` +
+                `Remove unsupported references, or ` +
                 `confirm this PR closes #${closingIssues[0]} and nothing else.\n\n` +
                 `If you need to note a related issue, put that in a comment on the issue itself, ` +
                 `not in the PR description.`

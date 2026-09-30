@@ -38,11 +38,37 @@ pub struct RunResult {
 /// The URL without credentials, query, or fragment. A probe's telemetry must never carry a secret from its address.
 pub fn safe_url(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, tail)| tail);
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     let rest = &rest[..end];
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    format!("{scheme}://{host}{path}")
+    format!("{scheme}://{authority}{path}")
+}
+
+fn same_json_value(got: &Value, want: &Value) -> bool {
+    match (got, want) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
+            const EXACT_INTEGER: u64 = 1 << 53;
+            let exactly_representable = |n: &serde_json::Number| {
+                n.is_f64()
+                    || n.as_i64()
+                        .is_some_and(|i| i.unsigned_abs() <= EXACT_INTEGER)
+                    || n.as_u64().is_some_and(|u| u <= EXACT_INTEGER)
+            };
+            exactly_representable(a) && exactly_representable(b) && a.as_f64() == b.as_f64()
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_json_value(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|other| same_json_value(value, other))
+                })
+        }
+        _ => got == want,
+    }
 }
 
 fn judge(check: &Check, resp: &Response, latency: Duration) -> Option<String> {
@@ -57,7 +83,7 @@ fn judge(check: &Check, resp: &Response, latency: Duration) -> Option<String> {
             Err(_) => Some("body is not JSON".into()),
             Ok(v) => match v.pointer(pointer) {
                 None => Some(format!("no value at {pointer:?}")),
-                Some(got) if got != want => {
+                Some(got) if !same_json_value(got, want) => {
                     Some(format!("value at {pointer:?} is not the expected one"))
                 }
                 Some(_) => None,
@@ -113,8 +139,8 @@ pub fn run(
             }
             Some(resp.status)
         }
-        Err(e) => {
-            failures.push(format!("transport: {e}"));
+        Err(_) => {
+            failures.push("transport failed".into());
             None
         }
     };
@@ -331,7 +357,7 @@ mod tests {
             Check::MaxLatency(Duration::from_millis(5)),
         ] {
             let mut d = sample();
-            d.checks = vec![check.clone()];
+            d.checks = vec![Check::Status(vec![200]), check.clone()];
             let (good, _) = go(&d, &Fake::ok(200, json), 1);
             assert!(good.ok, "{check:?} should pass: {good:?}");
         }
@@ -340,7 +366,10 @@ mod tests {
     #[test]
     fn a_slow_answer_fails_the_latency_budget_and_a_run_past_the_timeout_fails() {
         let mut d = sample();
-        d.checks = vec![Check::MaxLatency(Duration::from_millis(100))];
+        d.checks = vec![
+            Check::Status(vec![200]),
+            Check::MaxLatency(Duration::from_millis(100)),
+        ];
         assert!(
             go(&d, &Fake::ok(200, ""), 100).0.ok,
             "exactly on budget passes"
@@ -400,7 +429,7 @@ mod tests {
         let (r, rows) = go(&sample(), &f, 1);
         assert!(!r.ok);
         assert_eq!(r.status, None);
-        assert!(r.failures[0].contains("connection refused"));
+        assert_eq!(r.failures[0], "transport failed");
         assert_eq!(rows.len(), 2);
     }
 
@@ -445,5 +474,29 @@ mod tests {
         assert_eq!(safe_url("http://a:b@h:81/p/q?x=1#f"), "http://h:81/p/q");
         assert_eq!(safe_url("https://h?x=1"), "https://h");
         assert_eq!(safe_url("https://h/p"), "https://h/p");
+        assert_eq!(safe_url("https://user:p#ss@host/x"), "https://host/x");
+        assert_eq!(safe_url("https://user:pa/ss@host/x"), "https://host/x");
+    }
+
+    #[test]
+    fn json_numbers_compare_by_value_without_losing_large_integer_precision() {
+        assert!(same_json_value(&json!(1), &json!(1.0)));
+        assert!(same_json_value(&json!({"n": [1]}), &json!({"n": [1.0]})));
+        assert!(!same_json_value(
+            &json!(9007199254740993_u64),
+            &json!(9007199254740992.0)
+        ));
+    }
+
+    #[test]
+    fn transport_error_text_cannot_reach_probe_telemetry() {
+        let fake = Fake {
+            reply: Err("https://user:hunter2@host/path?token=secret failed".into()),
+            seen: RefCell::new(Vec::new()),
+        };
+        let (result, rows) = go(&sample(), &fake, 1);
+        assert!(!result.ok);
+        let dump = format!("{result:?} {rows:?}");
+        assert!(!dump.contains("hunter2") && !dump.contains("token=secret"));
     }
 }

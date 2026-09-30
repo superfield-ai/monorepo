@@ -87,6 +87,18 @@ fn postgres_behaviour() {
 }
 
 #[test]
+fn commit_reports_an_aborted_transaction_as_failure() {
+    let pg = pg();
+    let mut c = Connection::connect(&options(&pg, &pg.password)).unwrap();
+    c.batch_execute("begin").unwrap();
+    assert!(c.query("select * from no_such_table", &[]).is_err());
+    assert!(
+        matches!(c.batch_execute("commit"), Err(PgError::Protocol(message)) if message.contains("rolled back"))
+    );
+    assert!(c.query("select 1", &[]).is_ok());
+}
+
+#[test]
 fn wrong_password_is_rejected() {
     let pg = pg();
     let e = Connection::connect(&options(&pg, "not-the-password"))

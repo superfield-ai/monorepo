@@ -192,9 +192,10 @@ impl Registry {
         self
     }
 
-    /// Create or replace a type. The schema is compiled first, so a schema melt cannot enforce is never stored.
+    /// Register an immutable type definition. Changing its schema or encryption policy requires an explicit migration.
     pub fn register_type(
         &self,
+        who: &Accessor,
         name: &str,
         schema: &Value,
         sensitive: &[&str],
@@ -212,14 +213,53 @@ impl Registry {
                 .collect(),
         )
         .to_string();
+        self.audit_first(
+            who,
+            "entity_type.register",
+            "entity_type",
+            name,
+            AuditResult::Allowed,
+        )?;
         let mut c = self.pool.get(self.wait)?;
-        c.query(
+        c.batch_execute("begin")?;
+        let inserted = c.query(
             "insert into entity_types (type, schema, sensitive, kms_key_id)
              values ($1, $2::jsonb, array(select jsonb_array_elements_text($3::jsonb)), $4)
-             on conflict (type) do update
-               set schema = excluded.schema, sensitive = excluded.sensitive, kms_key_id = excluded.kms_key_id",
-            &[Some(name), Some(&schema_text), Some(&sensitive_text), kms_key_id],
+             on conflict (type) do nothing returning type",
+            &[
+                Some(name),
+                Some(&schema_text),
+                Some(&sensitive_text),
+                kms_key_id,
+            ],
         )?;
+        if inserted.rows.is_empty() {
+            let existing = c.query("select schema::text, to_jsonb(sensitive)::text, kms_key_id from entity_types where type = $1", &[Some(name)])?;
+            let row = existing
+                .rows
+                .first()
+                .ok_or(DataError::Corrupt("registered type vanished"))?;
+            let stored_schema: Value =
+                serde_json::from_str(row[0].as_deref().ok_or(DataError::Corrupt("null schema"))?)
+                    .map_err(|_| DataError::Corrupt("schema is not JSON"))?;
+            let stored_sensitive: Value = serde_json::from_str(
+                row[1]
+                    .as_deref()
+                    .ok_or(DataError::Corrupt("null sensitive list"))?,
+            )
+            .map_err(|_| DataError::Corrupt("sensitive list is not JSON"))?;
+            let expected_sensitive: Value = serde_json::from_str(&sensitive_text)
+                .map_err(|_| DataError::Corrupt("sensitive list is not JSON"))?;
+            if stored_schema != *schema
+                || stored_sensitive != expected_sensitive
+                || row[2].as_deref() != kms_key_id
+            {
+                return Err(DataError::BadInput(
+                    "type definition is already registered; use an explicit migration",
+                ));
+            }
+        }
+        c.batch_execute("commit")?;
         Ok(())
     }
 
@@ -353,6 +393,10 @@ impl Registry {
         properties: &Value,
         expected_version: i64,
     ) -> Result<bool, DataError> {
+        let canonical_id = uuid::Uuid::parse_str(id)
+            .map_err(|_| DataError::BadInput("entity id must be a UUID"))?
+            .to_string();
+        let id = canonical_id.as_str();
         let entity_type = self.entity_type_of(id)?;
         let ty = self.load_type(&entity_type)?;
         let crypto = self.crypto(&ty, &entity_type)?;

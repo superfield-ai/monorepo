@@ -25,10 +25,13 @@ struct Mailbox {
     /// Make SEARCH answer with a UID outside the requested range.
     search_lies: bool,
     login_disabled: bool,
+    status_looks_like_literal: bool,
     uid_after_body: bool,
     long_line: bool,
     search_unsorted: bool,
     stray_fetch: bool,
+    same_uid_flags: bool,
+    quoted_fetch: bool,
     flood: bool,
     no_uidnext: bool,
     uidnext_override: Option<u64>,
@@ -56,6 +59,7 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
         .unwrap_or_else(|| "* OK fake IMAP ready".into());
     let _ = out.write_all(format!("{greeting}\r\n").as_bytes());
     let mut authed = false;
+    let mut selected = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -77,6 +81,9 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
         st.log.push(logged.trim().to_string());
         match cmd.as_str() {
             "CAPABILITY" => {
+                if st.status_looks_like_literal {
+                    let _ = out.write_all(b"* OK status ends with {7}\r\n");
+                }
                 let extra = if st.login_disabled {
                     " LOGINDISABLED"
                 } else {
@@ -96,7 +103,8 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     let _ = write!(out, "{tag} NO [AUTHENTICATIONFAILED] bad credentials\r\n");
                 }
             }
-            "EXAMINE" if authed => {
+            "EXAMINE" if authed && rest == "\"INBOX\"" => {
+                selected = true;
                 if st.flood {
                     for _ in 0..100_001 {
                         let _ = out.write_all(b"* OK note\r\n");
@@ -117,7 +125,7 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     st.uidvalidity,
                 );
             }
-            "UID" if authed => {
+            "UID" if authed && selected => {
                 let mut sub = rest.splitn(2, ' ');
                 let (verb, args) = (
                     sub.next().unwrap_or("").to_ascii_uppercase(),
@@ -159,8 +167,18 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     if st.stray_fetch {
                         let _ = out.write_all(b"* 9 FETCH (UID 999 FLAGS (\\Seen))\r\n");
                     }
+                    if st.same_uid_flags {
+                        let _ = write!(out, "* 1 FETCH (UID {uid} FLAGS (\\Seen))\r\n");
+                    }
                     if !st.vanished.contains(&uid) {
                         if let Some((_, raw)) = st.messages.iter().find(|(u, _)| *u == uid) {
+                            if st.quoted_fetch {
+                                let quoted = String::from_utf8_lossy(raw)
+                                    .replace('\\', "\\\\")
+                                    .replace('"', "\\\"");
+                                let _ = write!(out, "* 1 FETCH (UID {uid} BODY[] \"{quoted}\")\r\n{tag} OK done\r\n");
+                                continue;
+                            }
                             let head = if st.uid_after_body {
                                 "* 1 FETCH (BODY[] "
                             } else {
@@ -267,6 +285,41 @@ fn identity_is_uidvalidity_and_the_stream_key_names_account_and_mailbox() {
     let mut s = fake.source();
     assert_eq!(s.identity().unwrap(), "3857529045");
     assert_eq!(s.key(), "imap:acct-7:INBOX");
+}
+
+#[test]
+fn the_fake_requires_the_requested_mailbox_to_be_examined() {
+    let fake = Fake::start(7, msgs(&[1]));
+    let mut wrong = ImapSource::new(ImapConfig {
+        account: "acct-7".into(),
+        host: "127.0.0.1".into(),
+        port: fake.port,
+        user: USER.into(),
+        password: Redacted::new(PASS.into()),
+        mailbox: "OTHER".into(),
+        timeout: Duration::from_secs(10),
+        max_message_bytes: 1024,
+    })
+    .unwrap();
+    assert!(wrong.identity().is_err());
+
+    let mut stream = TcpStream::connect(("127.0.0.1", fake.port)).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    write!(
+        stream,
+        "m1 LOGIN \"{USER}\" \"{}\"\r\n",
+        PASS.replace('\\', "\\\\").replace('"', "\\\"")
+    )
+    .unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("m1 OK"), "{line}");
+    stream.write_all(b"m2 UID SEARCH UID 1:1\r\n").unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("m2 BAD"), "{line}");
 }
 
 #[test]
@@ -408,7 +461,7 @@ fn a_sparse_mailbox_is_crossed_by_doubling_windows_and_never_stops_at_a_gap() {
 }
 
 #[test]
-fn one_far_message_behind_a_million_expunged_uids_is_still_found_in_few_requests() {
+fn one_far_message_behind_a_million_expunged_uids_is_still_found() {
     let fake = Fake::start(7, msgs(&[1_000_000]));
     let mut s = fake.source();
     s.identity().unwrap();
@@ -419,11 +472,21 @@ fn one_far_message_behind_a_million_expunged_uids_is_still_found_in_few_requests
     );
     let log = fake.with(|m| m.log.clone());
     let searches: Vec<&String> = log.iter().filter(|c| c.starts_with("UID SEARCH")).collect();
-    assert!(searches.len() <= 25, "{}", searches.len());
+    assert!(searches.len() <= 300, "{}", searches.len());
     assert!(
         searches.iter().all(|c| !c.contains(":*")),
         "an open-ended search was sent"
     );
+}
+
+#[test]
+fn a_dense_search_after_a_long_gap_stays_under_the_line_limit() {
+    let uids: Vec<u64> = (12_700..=20_000).collect();
+    let fake = Fake::start(7, msgs(&uids));
+    let mut source = fake.source();
+    source.identity().unwrap();
+    let got = source.fetch_after(Cursor::START, 1).unwrap();
+    assert_eq!(got[0].cursor().position, 12_700);
 }
 
 #[test]
@@ -578,6 +641,14 @@ fn a_server_that_disables_login_is_refused() {
 }
 
 #[test]
+fn status_text_ending_in_braces_is_not_read_as_a_literal() {
+    let fake = Fake::start(7, msgs(&[1]));
+    fake.with(|m| m.status_looks_like_literal = true);
+    let mut source = fake.source();
+    assert_eq!(source.identity().unwrap(), "7");
+}
+
+#[test]
 fn a_response_line_without_an_end_is_cut_off_at_the_limit() {
     let fake = Fake::start(7, msgs(&[1]));
     let mut s = fake.source();
@@ -679,6 +750,27 @@ fn a_fetch_response_for_another_uid_is_ignored() {
 }
 
 #[test]
+fn a_flags_update_for_the_requested_uid_does_not_hide_the_body() {
+    let fake = Fake::start(7, msgs(&[1]));
+    fake.with(|m| m.same_uid_flags = true);
+    let mut source = fake.source();
+    source.identity().unwrap();
+    let fetched = source.fetch_after(Cursor::START, 1).unwrap();
+    assert_eq!(ok(&fetched[0]).2, b"Subject: m1\r\n\r\nbody 1\r\n");
+}
+
+#[test]
+fn a_quoted_body_is_ingested() {
+    let raw = b"quoted \"mail\" \\ text".to_vec();
+    let fake = Fake::start(7, vec![(1, raw.clone())]);
+    fake.with(|m| m.quoted_fetch = true);
+    let mut source = fake.source();
+    source.identity().unwrap();
+    let fetched = source.fetch_after(Cursor::START, 1).unwrap();
+    assert_eq!(ok(&fetched[0]).2, raw.as_slice());
+}
+
+#[test]
 fn identity_always_opens_a_fresh_connection_so_the_epoch_is_read_at_the_start_of_a_run() {
     let fake = Fake::start(7, msgs(&[1]));
     let mut s = fake.source();
@@ -709,7 +801,12 @@ fn any_failed_batch_drops_the_connection_even_when_it_was_a_protocol_error_not_a
 
 #[test]
 fn a_greeting_that_is_not_ok_is_refused() {
-    for greeting in ["* NO server busy", "* BYE go away", "garbage"] {
+    for greeting in [
+        "* NO server busy",
+        "* BYE go away",
+        "* PREAUTH ready",
+        "garbage",
+    ] {
         let fake = Fake::start(7, msgs(&[1]));
         fake.with(|m| m.greeting = Some(greeting.into()));
         let mut s = fake.source();

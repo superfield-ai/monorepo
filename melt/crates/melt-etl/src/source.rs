@@ -28,8 +28,11 @@ impl Cursor {
 
     /// This cursor moved back by `overlap` positions, never below the start. Used to re-read behind the cursor.
     pub fn back(self, overlap: i64) -> Cursor {
+        if overlap == 0 {
+            return self;
+        }
         Cursor {
-            position: (self.position - overlap).max(0),
+            position: self.position.saturating_sub(overlap).max(0),
             tie: 0,
         }
     }
@@ -229,7 +232,7 @@ mod tests {
     fn going_back_never_goes_below_the_start_and_resets_the_tie() {
         assert_eq!(Cursor::new(100, 5).back(50), Cursor::new(50, 0));
         assert_eq!(Cursor::new(10, 5).back(50), Cursor::START);
-        assert_eq!(Cursor::new(10, 5).back(0), Cursor::new(10, 0));
+        assert_eq!(Cursor::new(10, 5).back(0), Cursor::new(10, 5));
     }
 
     #[test]

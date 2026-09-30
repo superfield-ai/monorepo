@@ -3,6 +3,36 @@
 
 use crate::model::{Env, Kind};
 
+/// Catalog steps with special execution rules in the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlStep {
+    AuthorizeCutover,
+    ExecuteMigrate,
+    VerifyPostflight,
+    RollbackEager,
+}
+
+impl ControlStep {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::AuthorizeCutover => "prod:authorize-cutover",
+            Self::ExecuteMigrate => "prod:execute-migrate",
+            Self::VerifyPostflight => "prod:verify-postflight",
+            Self::RollbackEager => "prod:rollback-eager",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "prod:authorize-cutover" => Some(Self::AuthorizeCutover),
+            "prod:execute-migrate" => Some(Self::ExecuteMigrate),
+            "prod:verify-postflight" => Some(Self::VerifyPostflight),
+            "prod:rollback-eager" => Some(Self::RollbackEager),
+            _ => None,
+        }
+    }
+}
+
 pub struct CatalogStep {
     pub id: &'static str,
     pub env: Env,

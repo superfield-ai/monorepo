@@ -19,11 +19,14 @@ const MAX_KEY_LEN: usize = 256;
 
 /// Lowercase, trim, and cap a key so hostile input cannot bloat the tables.
 pub fn normalize_key(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .take(MAX_KEY_LEN)
-        .flat_map(char::to_lowercase)
-        .collect()
+    let mut out = String::with_capacity(MAX_KEY_LEN);
+    for c in raw.trim().chars().flat_map(char::to_lowercase) {
+        if out.len() + c.len_utf8() > MAX_KEY_LEN {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +50,7 @@ pub struct BucketConfig {
     pub capacity: u32,
     /// Sustained rate: tokens added per second.
     pub refill_per_sec: f64,
-    /// Most keys held in memory. Past this, the key idle longest is dropped.
+    /// Most distinct keys held in memory. Additional keys share a bounded overflow bucket.
     pub max_keys: usize,
 }
 
@@ -60,6 +63,7 @@ struct Bucket {
 pub struct RateLimiter {
     cfg: BucketConfig,
     buckets: Mutex<HashMap<String, Bucket>>,
+    overflow: Mutex<Option<Bucket>>,
 }
 
 impl RateLimiter {
@@ -71,30 +75,15 @@ impl RateLimiter {
         RateLimiter {
             cfg,
             buckets: Mutex::new(HashMap::new()),
+            overflow: Mutex::new(None),
         }
     }
 
-    /// Take one token for `key`, or say how long until one is available.
-    pub fn check(&self, key: &str, now: Instant) -> Decision {
-        let key = normalize_key(key);
-        let mut map = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
-        if !map.contains_key(&key) && map.len() >= self.cfg.max_keys {
-            if let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, b)| b.last)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
-            }
-        }
+    fn take(&self, b: &mut Bucket, now: Instant) -> Decision {
         let cap = f64::from(self.cfg.capacity);
-        let b = map.entry(key).or_insert(Bucket {
-            tokens: cap,
-            last: now,
-        });
         let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
         b.tokens = (b.tokens + elapsed * self.cfg.refill_per_sec).min(cap);
-        b.last = now;
+        b.last = b.last.max(now);
         if b.tokens >= 1.0 {
             b.tokens -= 1.0;
             Decision::Allowed
@@ -104,6 +93,27 @@ impl RateLimiter {
                 retry_after: Duration::from_secs_f64(wait),
             }
         }
+    }
+
+    /// Take one token for `key`, or say how long until one is available.
+    pub fn check(&self, key: &str, now: Instant) -> Decision {
+        let key = normalize_key(key);
+        let mut map = self.buckets.lock().unwrap_or_else(|p| p.into_inner());
+        if !map.contains_key(&key) && map.len() >= self.cfg.max_keys {
+            drop(map);
+            let mut overflow = self.overflow.lock().unwrap_or_else(|p| p.into_inner());
+            let b = overflow.get_or_insert(Bucket {
+                tokens: f64::from(self.cfg.capacity),
+                last: now,
+            });
+            return self.take(b, now);
+        }
+        let cap = f64::from(self.cfg.capacity);
+        let b = map.entry(key).or_insert(Bucket {
+            tokens: cap,
+            last: now,
+        });
+        self.take(b, now)
     }
 
     pub fn tracked_keys(&self) -> usize {
@@ -145,6 +155,7 @@ struct Failures {
 pub struct FailureTracker {
     cfg: DelayConfig,
     map: Mutex<HashMap<String, Failures>>,
+    overflow: Mutex<Option<Failures>>,
 }
 
 impl FailureTracker {
@@ -156,6 +167,21 @@ impl FailureTracker {
         FailureTracker {
             cfg,
             map: Mutex::new(HashMap::new()),
+            overflow: Mutex::new(None),
+        }
+    }
+
+    fn decision(&self, f: &Failures, now: Instant) -> Decision {
+        if now.saturating_duration_since(f.last) >= self.cfg.reset_after {
+            return Decision::Allowed;
+        }
+        let ready_at = f.last + self.delay_after(f.count);
+        if now >= ready_at {
+            Decision::Allowed
+        } else {
+            Decision::Denied {
+                retry_after: ready_at - now,
+            }
         }
     }
 
@@ -175,19 +201,18 @@ impl FailureTracker {
         let key = normalize_key(key);
         let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         let Some(f) = map.get(&key) else {
-            return Decision::Allowed;
-        };
-        if now.saturating_duration_since(f.last) >= self.cfg.reset_after {
-            return Decision::Allowed;
-        }
-        let ready_at = f.last + self.delay_after(f.count);
-        if now >= ready_at {
-            Decision::Allowed
-        } else {
-            Decision::Denied {
-                retry_after: ready_at - now,
+            if map.len() < self.cfg.max_keys {
+                return Decision::Allowed;
             }
-        }
+            drop(map);
+            return self
+                .overflow
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map_or(Decision::Allowed, |f| self.decision(f, now));
+        };
+        self.decision(f, now)
     }
 
     /// Record a failed attempt. Returns the new failure count.
@@ -195,17 +220,18 @@ impl FailureTracker {
         let key = normalize_key(key);
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         if !map.contains_key(&key) && map.len() >= self.cfg.max_keys {
-            // Drop expired entries first, then the oldest, so a flood of new keys cannot grow memory.
-            map.retain(|_, f| now.saturating_duration_since(f.last) < self.cfg.reset_after);
-            if map.len() >= self.cfg.max_keys {
-                if let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, f)| f.last)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest);
-                }
+            drop(map);
+            let mut overflow = self.overflow.lock().unwrap_or_else(|p| p.into_inner());
+            let f = overflow.get_or_insert(Failures {
+                count: 0,
+                last: now,
+            });
+            if now.saturating_duration_since(f.last) >= self.cfg.reset_after {
+                f.count = 0;
             }
+            f.count = f.count.saturating_add(1);
+            f.last = f.last.max(now);
+            return f.count;
         }
         let f = map.entry(key).or_insert(Failures {
             count: 0,
@@ -215,7 +241,7 @@ impl FailureTracker {
             f.count = 0;
         }
         f.count = f.count.saturating_add(1);
-        f.last = now;
+        f.last = f.last.max(now);
         f.count
     }
 
@@ -273,29 +299,28 @@ impl LoginGuard {
         )
     }
 
-    /// Ask before doing any work for a sign-in attempt, including looking the account up. Every attempt costs
-    /// a token whether or not the account exists, so the answer does not reveal which accounts are real.
+    /// Ask before looking the account up. Attempts allowed past the delay consume bucket tokens
+    /// whether or not the account exists; delayed attempts consume none.
     pub fn check(&self, ip: &str, account: &str, now: Instant) -> Decision {
-        let checks = [
+        let delays = [
             self.ip_failures.check(ip, now),
             self.account_failures.check(account, now),
-            self.by_ip.check(ip, now),
-            self.by_account.check(account, now),
         ];
-        let worst = checks
+        if let Some(retry_after) = delays
             .iter()
-            .filter_map(|d| {
-                if let Decision::Denied { retry_after } = d {
-                    Some(*retry_after)
-                } else {
-                    None
-                }
+            .filter_map(|d| match d {
+                Decision::Denied { retry_after } => Some(*retry_after),
+                Decision::Allowed => None,
             })
-            .max();
-        match worst {
-            Some(retry_after) => Decision::Denied { retry_after },
-            None => Decision::Allowed,
+            .max()
+        {
+            return Decision::Denied { retry_after };
         }
+        let ip_rate = self.by_ip.check(ip, now);
+        if !ip_rate.is_allowed() {
+            return ip_rate;
+        }
+        self.by_account.check(account, now)
     }
 
     pub fn record_failure(&self, ip: &str, account: &str, now: Instant) {
@@ -305,6 +330,11 @@ impl LoginGuard {
 
     pub fn record_success(&self, ip: &str, account: &str) {
         self.ip_failures.record_success(ip);
+        self.account_failures.record_success(account);
+    }
+
+    /// Recovery proves control of an account, not of the source address shared with other callers.
+    pub fn record_account_success(&self, account: &str) {
         self.account_failures.record_success(account);
     }
 }
@@ -396,6 +426,17 @@ mod tests {
             l.check("k", t0 - Duration::from_secs(50)),
             Decision::Denied { .. }
         ));
+        assert!(matches!(
+            l.check("k", t0 + Duration::from_millis(500)),
+            Decision::Denied { .. }
+        ));
+    }
+
+    #[test]
+    fn normalized_keys_stay_within_the_byte_cap_after_lowercasing() {
+        let key = normalize_key(&"İ".repeat(256));
+        assert!(key.len() <= MAX_KEY_LEN);
+        assert_eq!(normalize_key(" ADA "), "ada");
     }
 
     #[test]
@@ -410,6 +451,21 @@ mod tests {
             l.check(&format!("key-{i}"), t0 + Duration::from_millis(i));
         }
         assert!(l.tracked_keys() <= 50, "{}", l.tracked_keys());
+    }
+
+    #[test]
+    fn new_keys_cannot_evict_an_exhausted_bucket() {
+        let t0 = Instant::now();
+        let l = RateLimiter::new(BucketConfig {
+            capacity: 1,
+            refill_per_sec: 0.001,
+            max_keys: 1,
+        });
+        assert!(l.check("victim", t0).is_allowed());
+        assert!(l.check("new-1", t0).is_allowed());
+        assert!(!l.check("new-2", t0).is_allowed());
+        assert!(!l.check("victim", t0).is_allowed());
+        assert_eq!(l.tracked_keys(), 1);
     }
 
     #[test]
@@ -539,6 +595,23 @@ mod tests {
         assert!(t.tracked_keys() <= 100);
     }
 
+    #[test]
+    fn new_keys_cannot_evict_a_penalized_failure_count() {
+        let t0 = Instant::now();
+        let t = FailureTracker::new(DelayConfig {
+            max_keys: 1,
+            ..DelayConfig::default()
+        });
+        for _ in 0..4 {
+            t.record_failure("victim", t0);
+        }
+        for i in 0..100 {
+            t.record_failure(&format!("new-{i}"), t0);
+        }
+        assert!(!t.check("victim", t0).is_allowed());
+        assert_eq!(t.tracked_keys(), 1);
+    }
+
     fn guard() -> LoginGuard {
         LoginGuard::new(
             BucketConfig {
@@ -602,6 +675,65 @@ mod tests {
             .map(|_| g.check("2.2.2.2", "no-such-account", t0).is_allowed())
             .collect();
         assert_eq!(real, ghost);
+    }
+
+    #[test]
+    fn delayed_attempts_do_not_empty_the_victims_bucket() {
+        let t0 = Instant::now();
+        let g = LoginGuard::new(
+            BucketConfig {
+                capacity: 10,
+                refill_per_sec: 0.001,
+                max_keys: 100,
+            },
+            BucketConfig {
+                capacity: 1,
+                refill_per_sec: 0.001,
+                max_keys: 100,
+            },
+            DelayConfig {
+                free_failures: 0,
+                ..DelayConfig::default()
+            },
+            DelayConfig {
+                free_failures: 100,
+                ..DelayConfig::default()
+            },
+        );
+        g.record_failure("attacker", "victim", t0);
+        for _ in 0..10 {
+            assert!(!g.check("attacker", "victim", t0).is_allowed());
+        }
+        assert!(g.check("different-ip", "victim", t0).is_allowed());
+    }
+
+    #[test]
+    fn account_recovery_does_not_clear_address_failure_history() {
+        let t0 = Instant::now();
+        let g = LoginGuard::new(
+            BucketConfig {
+                capacity: 10,
+                refill_per_sec: 1.0,
+                max_keys: 100,
+            },
+            BucketConfig {
+                capacity: 10,
+                refill_per_sec: 1.0,
+                max_keys: 100,
+            },
+            DelayConfig {
+                free_failures: 0,
+                ..DelayConfig::default()
+            },
+            DelayConfig {
+                free_failures: 0,
+                ..DelayConfig::default()
+            },
+        );
+        g.record_failure("shared-address", "attacker", t0);
+        g.record_account_success("attacker");
+        assert!(!g.check("shared-address", "victim", t0).is_allowed());
+        assert!(g.check("other-address", "attacker", t0).is_allowed());
     }
 
     #[test]

@@ -169,13 +169,15 @@ impl Kms {
         hk.expand(format!("{INFO_PREFIX}{key_id}").as_bytes(), out.as_mut())
             .map_err(|_| KmsError::Random)?;
         drop(masters);
-        self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
-            (key_id.to_string(), version),
-            Cached {
-                key: out.clone(),
-                fetched: now,
-            },
-        );
+        if !self.ttl.is_zero() {
+            self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                (key_id.to_string(), version),
+                Cached {
+                    key: out.clone(),
+                    fetched: now,
+                },
+            );
+        }
         Ok(out)
     }
 
@@ -433,6 +435,13 @@ mod tests {
             MAX_CACHE_TTL,
             "ttl is clamped to five minutes"
         );
+    }
+
+    #[test]
+    fn zero_cache_lifetime_keeps_no_derived_keys() {
+        let k = kms().with_cache_ttl(Duration::ZERO);
+        k.encrypt("a", "c", b"x").unwrap();
+        assert_eq!(k.cached_keys(), 0);
     }
 
     #[test]

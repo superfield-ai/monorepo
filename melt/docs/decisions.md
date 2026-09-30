@@ -67,10 +67,11 @@ Reason: a failed post-check then leaves nothing behind instead of a half-applied
 ## 2026-09-29: a test helper bug hid false passes, and the fix added a positive control
 While writing the migrator tests, `table_exists` compared Postgres's boolean text (`t` or `f`) to `"true"`. Every negative assertion (`!table_exists(...)`) passed for free. Three positive assertions caught it. The helper now casts to text properly and a test proves it can answer both yes and no. Rule for the loop: any helper behind a negative assertion needs a test showing it can also return the positive answer.
 
-## 2026-09-29: telemetry is built in two stages, storage first, then the tracing and OpenTelemetry bridge
+## 2026-09-29: telemetry is built in two stages, storage first, then the tracing and OpenTelemetry bridge (superseded)
 Choice: this stage builds the OTLP-shaped rows, scrubber, `episodes` store, and exporter. The bridge from `tracing` and the `opentelemetry` crates into the exporter comes next. The blueprint's OBS-P-001 names `opentelemetry`, `tracing-opentelemetry`, and `opentelemetry-sdk`. Under the buy-first rule those are bought for the bridge, not rewritten. OBS-D-001 stays pending until the bridge exists.
 Alternatives: build the bridge first.
 Reason: storage, scrubbing, and back-pressure need no SDK and are the parts most likely to be wrong. The tracing bridge is thin once they exist.
+Superseded by the implemented direct `tracing` layer in `melt-telemetry::bridge`. It emits OTLP-shaped rows to the exporter without the OpenTelemetry crates. The store uses PostgreSQL; this crate has no OTLP receiver or on-disk store.
 
 ## 2026-09-29: card detection needs a network prefix and a Luhn checksum
 The first scrubber redacted every 13 to 19 digit run, which turned millisecond timestamps into `[redacted]`. Telemetry is full of timestamps. Detection now needs a first digit of 3 to 6 and a valid Luhn checksum. Known gaps, stated in the module docs: non-ASCII email addresses and Luhn-invalid card typos are not matched.

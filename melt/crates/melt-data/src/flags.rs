@@ -219,6 +219,9 @@ impl Flags {
             return Err(FlagError::Invalid("the silence period is at least 30 days"));
         }
         let now = (self.clock)();
+        if notice_at < now {
+            return Err(FlagError::Invalid("notice date cannot be in the past"));
+        }
         self.tx(|c| {
             let r = c.query(
                 "insert into feature_flags (name, state, owner, created_at, notice_at, scheduled_disable_at, silence_days) values ($1, 'enabled', $2, $3::bigint, $4::bigint, $5::bigint, $6::int) on conflict (name) do nothing",
@@ -304,11 +307,17 @@ impl Flags {
                 "an escalation needs a description of up to 2000 characters",
             ));
         }
-        if self.get(name)?.is_none() {
-            return Err(FlagError::NotFound);
-        }
         let now = (self.clock)();
-        self.tx(|c| Self::event(c, name, "escalation", &who.id, now, Some(detail)))
+        self.tx(|c| {
+            let row = c.query(
+                "select name from feature_flags where name = $1 for update",
+                &[Some(name)],
+            )?;
+            if row.rows.is_empty() {
+                return Err(FlagError::NotFound);
+            }
+            Self::event(c, name, "escalation", &who.id, now, Some(detail))
+        })
     }
 
     /// Stage four gate: may the code behind this flag be removed now?
@@ -341,10 +350,30 @@ impl Flags {
     /// Stage four, done: the removal PR merged. The row stays as `archived` so the history keeps its subject.
     pub fn archive(&self, who: &Approver, name: &str) -> Result<(), FlagError> {
         require(who)?;
-        let flag = self.get(name)?.ok_or(FlagError::NotFound)?;
-        self.removal_verdict(&flag)?;
         let now = (self.clock)();
         self.tx(|c| {
+            let current = c.query(
+                "select state, disabled_at::text, removal_eligible_at::text from feature_flags where name = $1 for update",
+                &[Some(name)],
+            )?;
+            let row = current.rows.first().ok_or(FlagError::NotFound)?;
+            if row[0].as_deref() != Some("disabled") {
+                return Err(FlagError::RemovalBlocked(RemovalBlock::NotDisabled));
+            }
+            let disabled_at = row[1].as_deref().and_then(|n| n.parse::<u64>().ok())
+                .ok_or(FlagError::RemovalBlocked(RemovalBlock::NotDisabled))?;
+            let eligible = row[2].as_deref().and_then(|n| n.parse::<u64>().ok())
+                .ok_or(FlagError::RemovalBlocked(RemovalBlock::NotDisabled))?;
+            if now < eligible {
+                return Err(FlagError::RemovalBlocked(RemovalBlock::SilenceRunning));
+            }
+            let complaints = c.query(
+                "select 1 from feature_flag_events where name = $1 and action = 'escalation' and at >= $2::bigint limit 1",
+                &[Some(name), Some(&disabled_at.to_string())],
+            )?;
+            if !complaints.rows.is_empty() {
+                return Err(FlagError::RemovalBlocked(RemovalBlock::Escalated));
+            }
             let r = c.query(
                 "update feature_flags set state = 'archived' where name = $1 and state = 'disabled'",
                 &[Some(name)],

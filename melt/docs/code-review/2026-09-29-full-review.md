@@ -184,3 +184,53 @@ Not found: defects in `examples/*` or `scripts/verify.sh`. Also none in `escape.
 ## Totals
 
 About 130 findings. High: 13 (`cred-1`, `etl-1`, `telemetry-1`, `telemetry-2`, `runbook-1`, `runbook-2`, `cli-1` to `cli-6`). Medium: about 45. The rest are low or weak tests.
+
+## Remediation status (WIP)
+
+Checked items below were implemented and covered by focused regression tests in this worktree. Unchecked findings remain open; this list deliberately does not imply that the review is fully closed.
+
+- [x] `cred-1`, `cred-2`, `cred-4`, `cred-5`
+- [x] `pg-1`, `pg-2`, `pg-3`, `pg-6`, `pg-7`
+- [x] `auth-2`, `auth-3`, `auth-4`, `auth-5`
+- [x] `data-1`, `data-2`
+- [x] `worker-7`, `worker-8`
+- [x] `etl-1`, `etl-2`, `etl-3`, `etl-4`, `etl-5`
+- [x] `telemetry-1`, `telemetry-2`, `telemetry-3`, `telemetry-4`, `telemetry-5`, `telemetry-7`
+- [x] `runbook-1`, `runbook-2`, `runbook-3`, `runbook-4`, `runbook-6`, `runbook-9`, `runbook-11`, `runbook-12`
+- [x] `cli-1`, `cli-2`, `cli-3`, `cli-4`, `cli-5`, `cli-6`, `cli-11`, `cli-13`, `cli-14`, `cli-17`
+- [x] `new-runbook-1`, `new-runbook-2`, `new-etl-1`
+- [x] Engineering handbook guidance added for replacing fixed domain string comparisons with enums.
+- [x] Sampled review: queue idempotency scope, spawn timeout and launcher checks, rate limiter saturation, backward clock, and Unicode key cap.
+- [x] `pg-4`, `cli-7`, `worker-2`, `worker-9`.
+- [x] `data-3`, `data-5`, `data-8`, `data-11`, `etl-10`, `cli-16`.
+- [x] Sampled review: queue sweep audits only changed rows.
+- [x] Follow-up review: `new-pg-2`, `new-pg-5`.
+- [x] `pg-5`, `cred-9`.
+- [x] Follow-up review: `new-cred-4`, `new-cred-8`.
+- [x] `runbook-10`.
+- [x] Follow-up review: `new-data-3`, `new-data-5`.
+- [x] Follow-up review: `new-test-2`.
+- [x] Coherence review: `coh-1`, `coh-2`, `coh-4`.
+- [x] Follow-up review: `new-telemetry-1`, `new-telemetry-2`, `new-telemetry-3`, `new-telemetry-4`, `new-telemetry-10`.
+- [x] `telemetry-8`, `telemetry-9`, `telemetry-10`, `telemetry-11`.
+- [x] Follow-up review: `new-probe-1`, `new-probe-2`, `new-probe-3`, `new-probe-4`, `new-test-6`.
+- [x] Follow-up review: `new-etl-2`, `new-etl-3`.
+- [x] Follow-up review: `new-etl-5`, `new-telemetry-5`, `new-telemetry-6`.
+- [x] Follow-up review: `new-test-1`, `new-test-3`, `new-test-4`, `new-test-5`.
+- [x] Follow-up review: `new-cred-2`.
+- [x] Follow-up review: `new-runbook-4`, `new-runbook-5`, `new-runbook-6`, `new-runbook-8`.
+- [x] Follow-up review: `new-telemetry-7`, `new-telemetry-8`, `new-telemetry-9`, `new-telemetry-12`.
+- [x] Follow-up review: `new-test-7`.
+- [x] Follow-up review: `new-etl-7`, `new-etl-8`, `new-etl-9`, `new-etl-10`.
+- [x] Follow-up review: `new-worker-4`, `new-worker-5`, `new-queue-5`.
+- [x] Follow-up review: `new-queue-4`.
+- [x] Follow-up review: `new-worker-2`.
+- [x] Follow-up review: `new-queue-3`, `new-test-8`.
+- [x] Follow-up review: `new-runbook-14`.
+- [x] Follow-up review: `new-worker-3`.
+- [x] Follow-up review: `new-etl-4`.
+- [x] Follow-up review: `new-etl-6`.
+- [x] Follow-up review: `new-runbook-13`.
+- [x] Follow-up review: `new-queue-2`.
+- [x] Follow-up review: `new-runbook-10`.
+- [x] Follow-up review: `new-auth-1`, `new-auth-7`.

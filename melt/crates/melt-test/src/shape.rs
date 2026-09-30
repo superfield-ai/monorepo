@@ -18,6 +18,13 @@ fn kind(v: &Value) -> &'static str {
     }
 }
 
+fn escape_key(key: &str) -> String {
+    key.replace('%', "%25")
+        .replace('.', "%2E")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+}
+
 fn walk(v: &Value, path: &str, out: &mut Shape) {
     out.entry(path.to_string())
         .or_default()
@@ -25,7 +32,7 @@ fn walk(v: &Value, path: &str, out: &mut Shape) {
     match v {
         Value::Object(m) => {
             for (k, child) in m {
-                walk(child, &format!("{path}.{k}"), out);
+                walk(child, &format!("{path}.{}", escape_key(k)), out);
             }
         }
         Value::Array(a) => {
@@ -70,7 +77,8 @@ pub fn drift(recorded: &Shape, live: &Shape) -> Vec<Drift> {
     let mut out = Vec::new();
     for (path, was) in recorded {
         match live.get(path) {
-            None => out.push(Drift::Removed(path.clone())),
+            None if !hidden_by_empty_array(path, live) => out.push(Drift::Removed(path.clone())),
+            None => {}
             Some(now) if now != was => out.push(Drift::TypeChanged {
                 path: path.clone(),
                 was: was.iter().cloned().collect(),
@@ -83,6 +91,16 @@ pub fn drift(recorded: &Shape, live: &Shape) -> Vec<Drift> {
         out.push(Drift::Added(path.clone()));
     }
     out
+}
+
+fn hidden_by_empty_array(path: &str, live: &Shape) -> bool {
+    path.match_indices("[]").any(|(index, _)| {
+        let parent = &path[..index];
+        let item = &path[..index + 2];
+        live.get(parent)
+            .is_some_and(|types| types.contains("array"))
+            && !live.contains_key(item)
+    })
 }
 
 #[cfg(test)]
@@ -159,5 +177,32 @@ mod tests {
             &shape_of(&json!([{"a": "x"}, {"a": null}])),
         );
         assert!(matches!(&d[0], Drift::TypeChanged { path, .. } if path == "$[].a"));
+    }
+
+    #[test]
+    fn empty_live_array_does_not_claim_its_item_shape_was_removed() {
+        let recorded = shape_of(&json!({"items": [{"id": 1, "tags": ["x"]}]}));
+        let empty_items = shape_of(&json!({"items": []}));
+        assert!(drift(&recorded, &empty_items).is_empty());
+        let empty_nested = shape_of(&json!({"items": [{"id": 1, "tags": []}]}));
+        assert!(drift(&recorded, &empty_nested).is_empty());
+        let removed_field = shape_of(&json!({"items": [{"tags": ["x"]}]}));
+        assert!(drift(&recorded, &removed_field).contains(&Drift::Removed("$.items[].id".into())));
+    }
+
+    #[test]
+    fn object_key_delimiters_cannot_collide_with_nested_paths() {
+        let shape = shape_of(&json!({
+            "a.b": 1,
+            "a": {"b": true},
+            "tags[]": "literal",
+            "tags": ["item"],
+            "a%2Eb": null
+        }));
+        assert_eq!(types(&shape, "$.a%2Eb"), ["number"]);
+        assert_eq!(types(&shape, "$.a.b"), ["bool"]);
+        assert_eq!(types(&shape, "$.tags%5B%5D"), ["string"]);
+        assert_eq!(types(&shape, "$.tags[]"), ["string"]);
+        assert_eq!(types(&shape, "$.a%252Eb"), ["null"]);
     }
 }

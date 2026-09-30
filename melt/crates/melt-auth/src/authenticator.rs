@@ -298,7 +298,9 @@ impl Authenticator {
             ));
         }
         // Only user tokens may skip the store, and only for a moment. Everything else asks every time.
-        let cacheable = claims.kind == TokenKind::User && !self.cache_ttl.is_zero();
+        // Twin teardown must take effect immediately, even for user credentials.
+        let cacheable =
+            claims.kind == TokenKind::User && claims.twin.is_none() && !self.cache_ttl.is_zero();
         if !(cacheable && self.recently_clear(&claims.jti)) {
             if self.store.is_revoked(&claims.jti)? {
                 return Err(AuthError::Revoked);
