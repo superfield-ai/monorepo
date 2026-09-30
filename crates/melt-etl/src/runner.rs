@@ -513,10 +513,14 @@ impl<'a> Runner<'a> {
                         "insert into etl_raw (source_key, epoch, item_id, cursor_pos, cursor_tie, run_id, payload) values ($1, $2, $3, $4::bigint, $5::bigint, $6::uuid, $7) on conflict (source_key, epoch, item_id) do nothing",
                         &[Some(key), Some(&journal.epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(&sealed)],
                     )?;
-                    if r.affected() == Some(1) {
-                        counts.persisted += 1;
-                    } else {
-                        counts.duplicates += 1;
+                    match r.affected() {
+                        Some(1) => counts.persisted += 1,
+                        Some(0) => counts.duplicates += 1,
+                        other => {
+                            return Err(EtlError::Invariant(format!(
+                                "batch {batch_no}: unexpected raw insert count {other:?}"
+                            )))
+                        }
                     }
                     ids.push(id.clone());
                 }
@@ -538,10 +542,14 @@ impl<'a> Runner<'a> {
                         "insert into etl_quarantine (source_key, epoch, item_id, cursor_pos, cursor_tie, run_id, reason, raw) values ($1, $2, $3, $4::bigint, $5::bigint, $6::uuid, $7, $8) on conflict (source_key, epoch, item_id) do nothing",
                         &[Some(key), Some(&journal.epoch), Some(id), Some(&cursor.position.to_string()), Some(&cursor.tie.to_string()), Some(run_id), Some(reason), sealed.as_deref()],
                     )?;
-                    if r.affected() == Some(1) {
-                        counts.quarantined += 1;
-                    } else {
-                        counts.duplicates += 1;
+                    match r.affected() {
+                        Some(1) => counts.quarantined += 1,
+                        Some(0) => counts.duplicates += 1,
+                        other => {
+                            return Err(EtlError::Invariant(format!(
+                                "batch {batch_no}: unexpected quarantine insert count {other:?}"
+                            )))
+                        }
                     }
                 }
             }

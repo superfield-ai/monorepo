@@ -10,7 +10,7 @@ use melt_pg::Connection;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RunCheck {
-    /// Level 1: `expected == persisted + duplicates + quarantined`.
+    /// Level 1: ledger counts add up and match the rows this run actually wrote.
     pub counts_add_up: bool,
     pub manifest_ids: usize,
     /// Level 2: manifest ids that are not in the sink.
@@ -29,7 +29,14 @@ fn validate_page(after: Cursor, page: &[(String, Cursor)]) -> Result<(), EtlErro
 }
 
 pub fn check_run(conn: &mut Connection, run_id: &str) -> Result<RunCheck, EtlError> {
-    let r = conn.query("select (expected = persisted + duplicates + quarantined)::text, source_key, epoch from etl_runs where run_id = $1::uuid", &[Some(run_id)])?;
+    let r = conn.query(
+        "select (
+        expected = persisted + duplicates + quarantined
+        and persisted = (select count(*) from etl_raw where run_id = $1::uuid)
+        and quarantined = (select count(*) from etl_quarantine where run_id = $1::uuid)
+    )::text, source_key, epoch from etl_runs where run_id = $1::uuid",
+        &[Some(run_id)],
+    )?;
     let row = r
         .rows
         .first()
@@ -52,6 +59,7 @@ pub fn check_run(conn: &mut Connection, run_id: &str) -> Result<RunCheck, EtlErr
             "select m.id from etl_manifest mf, unnest(mf.item_ids) as m(id)
              where mf.run_id = $1::uuid
                and not exists (select 1 from etl_raw r where r.source_key = $2 and r.epoch = $3 and r.item_id = m.id)
+               and not exists (select 1 from etl_quarantine q where q.source_key = $2 and q.epoch = $3 and q.item_id = m.id)
              order by m.id",
             &[Some(run_id), Some(&key), Some(&epoch)],
         )?

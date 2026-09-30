@@ -508,6 +508,27 @@ fn reconciliation_detects_a_row_deleted_from_the_sink() {
     );
 }
 
+#[test]
+fn reconciliation_checks_ledger_counts_against_written_rows() {
+    let env = Env::new();
+    let mut source = VecSource::numbered("s1", "e", 3);
+    let run = env
+        .run_with(&mut source, cfg_batch(10), &mut NoHooks)
+        .unwrap();
+    let mut conn = env.app();
+    assert!(check_run(&mut conn, &run.run_id).unwrap().counts_add_up);
+    env.admin()
+        .query(
+            "update etl_runs set persisted = persisted - 1, duplicates = duplicates + 1 where run_id = $1::uuid",
+            &[Some(&run.run_id)],
+        )
+        .unwrap();
+    assert!(
+        !check_run(&mut conn, &run.run_id).unwrap().counts_add_up,
+        "the ledger still adds up, but its persisted count no longer matches the sink"
+    );
+}
+
 fn with_poison() -> VecSource {
     let mut items: Vec<Fetched> = (1..=10)
         .map(|i| {

@@ -40,6 +40,7 @@ struct SpanData {
     trace_id: String,
     span_id: String,
     parent_span_id: Option<String>,
+    sampled: bool,
     name: String,
     kind: i16,
     start: i64,
@@ -106,6 +107,11 @@ fn kind_number(name: &str) -> i16 {
     }
 }
 
+fn field_text(value: Value) -> Option<String> {
+    let text = value.as_str()?;
+    Some(serde_json::from_str::<String>(text).unwrap_or_else(|_| text.to_string()))
+}
+
 /// OTLP severity numbers for the five `tracing` levels.
 fn severity(level: &Level) -> (i16, &'static str) {
     match *level {
@@ -142,7 +148,7 @@ pub fn context_of(span: &tracing::Span) -> Option<TraceContext> {
         ext.get::<SpanData>().map(|d| TraceContext {
             trace_id: d.trace_id.clone(),
             span_id: d.span_id.clone(),
-            sampled: true,
+            sampled: d.sampled,
         })
     })
     .flatten()
@@ -160,17 +166,18 @@ where
         let local_parent = span.parent().and_then(|p| {
             p.extensions()
                 .get::<SpanData>()
-                .map(|d| (d.trace_id.clone(), d.span_id.clone()))
+                .map(|d| (d.trace_id.clone(), d.span_id.clone(), d.sampled))
         });
         let remote = fields
             .map
             .remove("traceparent")
-            .and_then(|v| v.as_str().and_then(TraceContext::parse));
-        let (trace_id, parent_span_id) = match (local_parent, remote) {
-            (Some((t, s)), _) => (t, Some(s)),
-            (None, Some(r)) => (r.trace_id, Some(r.span_id)),
+            .and_then(field_text)
+            .and_then(|v| TraceContext::parse(&v));
+        let (trace_id, parent_span_id, sampled) = match (local_parent, remote) {
+            (Some((t, s, sampled)), _) => (t, Some(s), sampled),
+            (None, Some(r)) => (r.trace_id, Some(r.span_id), r.sampled),
             (None, None) => match random_hex(16) {
-                Some(t) => (t, None),
+                Some(t) => (t, None, true),
                 None => return,
             },
         };
@@ -178,12 +185,14 @@ where
         let kind = fields
             .map
             .remove("otel.kind")
-            .and_then(|v| v.as_str().map(kind_number))
+            .and_then(field_text)
+            .map(|v| kind_number(&v))
             .unwrap_or(1);
         span.extensions_mut().insert(SpanData {
             trace_id,
             span_id,
             parent_span_id,
+            sampled,
             name: attrs.metadata().name().to_string(),
             kind,
             start: now_nanos(),
@@ -196,8 +205,25 @@ where
         let Some(span) = ctx.span(id) else { return };
         let mut fields = Fields::default();
         values.record(&mut fields);
+        let remote = fields
+            .map
+            .remove("traceparent")
+            .and_then(field_text)
+            .and_then(|v| TraceContext::parse(&v));
+        let kind = fields.map.remove("otel.kind").and_then(field_text);
+        let is_root = span.parent().is_none();
         let mut ext = span.extensions_mut();
         if let Some(d) = ext.get_mut::<SpanData>() {
+            if is_root && d.parent_span_id.is_none() {
+                if let Some(remote) = remote {
+                    d.trace_id = remote.trace_id;
+                    d.parent_span_id = Some(remote.span_id);
+                    d.sampled = remote.sampled;
+                }
+            }
+            if let Some(kind) = kind {
+                d.kind = kind_number(&kind);
+            }
             d.attrs.extend(fields.map);
         }
     }
@@ -458,6 +484,40 @@ mod tests {
         assert!(header.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
         // Without a layer there is no context.
         assert_eq!(context_of(&tracing::Span::none()), None);
+    }
+
+    #[test]
+    fn an_unsampled_remote_parent_stays_unsampled_in_child_context() {
+        const UNSAMPLED: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+        let ((root, child), _) = with_layer(|| {
+            let root = info_span!("root", traceparent = UNSAMPLED);
+            let _entered = root.enter();
+            let child = info_span!("child");
+            (
+                context_of(&root).unwrap().to_header(),
+                context_of(&child).unwrap().to_header(),
+            )
+        });
+        assert!(root.ends_with("-00"));
+        assert!(child.ends_with("-00"));
+    }
+
+    #[test]
+    fn late_traceparent_and_debug_kind_update_span_context() {
+        let ((header, kind), sink) = with_layer(|| {
+            let span = info_span!(
+                "late",
+                traceparent = tracing::field::Empty,
+                otel.kind = tracing::field::Empty
+            );
+            span.record("traceparent", REMOTE);
+            span.record("otel.kind", tracing::field::debug("client"));
+            let header = context_of(&span).unwrap().to_header();
+            drop(span);
+            (header, 3)
+        });
+        assert!(header.contains("4bf92f3577b34da6a3ce929d0e0e4736"));
+        assert_eq!(sink.spans()[0].kind, kind);
     }
 
     #[test]
