@@ -1,0 +1,12 @@
+# Allowed cross-product path dependencies, read by scripts/check-product-deps.py.
+#
+# A product is a top-level directory, except that every crate under crates/ belongs
+# to the product named "core". A path dependency that leaves its own product must
+# be listed here. The default is that products link nothing from each other.
+#
+# Melt owns its runtime stack and speaks sibling protocols instead of linking
+# sibling crates. Wham is the one named exception, for the example renderer.
+# See docs/engineering-strategy.md, section 3.
+
+[allow]
+melt = ["wham"]

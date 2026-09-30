@@ -46,6 +46,10 @@ jobs:
               || pip3 install --quiet tomli \
               || pip install --quiet tomli
           fi
+      - name: Enforce product dependency boundaries
+        run: |
+          python3 scripts/check-product-deps.py --selftest
+          python3 scripts/check-product-deps.py
       - name: Validate executed-coverage truth table
         run: scripts/check-coverage-truth.sh
       - name: Self-test the coverage-truth validator

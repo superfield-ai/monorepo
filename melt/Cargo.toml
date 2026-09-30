@@ -1,7 +1,5 @@
 [workspace]
-members = ["crates/*", "examples/agent-graph"]
-# wham-demo depends on ../wham by path, so a clone of melt alone could not build. Add it back once wham is a git dependency.
-exclude = ["examples/wham-demo"]
+members = ["crates/*", "examples/agent-graph", "examples/wham-demo"]
 resolver = "2"
 
 [workspace.package]
