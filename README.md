@@ -1,1 +1,26 @@
-# superfield-blueprint
+# Superfield Blueprint
+
+Superfield Blueprint is the home for the rules, examples, datasets, evaluations, models, and agent runtime that teach AI systems how to make sound software engineering decisions and serve those capabilities to harnesses and CLIs.
+
+The existing rule catalog is source content for two related tracks:
+
+- **LLM training:** prepare the rules and examples as training and evaluation data for a model that can understand, explain, and apply the blueprints in context.
+- **Decision model:** prepare bounded questions and labeled outcomes for a model that returns structured decisions software can consume, in the style of [Jev AI](https://github.com/jev-ai). This is a product direction, not a commitment to Jev's implementation or API.
+
+The YAML rules are the current source of truth. They are not yet a finished training dataset, and this repository does not yet contain a trained model.
+
+The planned runtime will expose a tested OpenAI-compatible API so message-based clients can send prompts to the Blueprint agent. The [scope](docs/scope.md#agent-runtime-and-api) and [plan](docs/plan.md#5-build-the-agent-runtime) define the initial compatibility target and delivery steps.
+
+## Start here
+
+- [Scope](docs/scope.md): purpose, deliverables, boundaries, and open decisions.
+- [Plan](docs/plan.md): sequenced work and completion criteria.
+- [Research program](docs/research-program.md): ranked model architectures and the experiments that will compare them.
+- [`rules/blueprints/`](rules/blueprints/): general principles, patterns, threats, and checks.
+- [`rules/implementations/`](rules/implementations/): language specific implementations of blueprint rules.
+- [`rules/graph.yaml`](rules/graph.yaml): generated index of rule relationships.
+- [`examples/`](examples/): reference workflows and templates.
+
+## Existing tools
+
+`generate_graph.py`, `generate_changelog.py`, and `validate_rules.py` support the current rule catalog. The `web/` directory contains a rule graph viewer. Dataset, model, and agent runtime workflows will be added as the plan progresses.
