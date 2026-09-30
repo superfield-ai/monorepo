@@ -1,0 +1,10 @@
+{
+  "name": "verdict-wrong-version",
+  "runtimeVersion": "2",
+  "entities": [
+    { "name": "Doc", "fields": [{ "name": "id", "type": "id" }] }
+  ],
+  "surfaces": {
+    "desktop": { "component": "text", "props": { "text": "hello" } }
+  }
+}

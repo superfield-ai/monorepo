@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://superfield.studio/spec/schema.json",
+  "title": "Superfield Domain Spec",
+  "description": "Strict JSON Schema for the Superfield domain spec. A spec is a DOMAIN MODEL (entities/views/surfaces/actions/roles), never a UI tree (C1). No control flow, expressions, or scripts anywhere (C1/C2). Surface nodes compose only whitelisted primitives (C3) and bind to real data, never inline values (C4). additionalProperties is false wherever sensible so the deterministic validator can reject malformed specs.",
+  "type": "object",
+  "required": ["name", "runtimeVersion", "entities", "surfaces"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "minLength": 1 },
+    "runtimeVersion": { "type": "string", "enum": ["1"] },
+    "entities": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/entity" }
+    },
+    "session": { "$ref": "#/$defs/session" },
+    "views": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/view" }
+    },
+    "surfaces": {
+      "type": "object",
+      "required": ["desktop"],
+      "additionalProperties": false,
+      "properties": {
+        "desktop": { "$ref": "#/$defs/node" },
+        "mobile": { "$ref": "#/$defs/node" }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/action" }
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "fieldType": {
+      "type": "string",
+      "enum": ["id", "text", "markdown", "number", "date", "enum", "list"]
+    },
+    "componentName": {
+      "type": "string",
+      "enum": [
+        "container",
+        "stack",
+        "grid",
+        "text",
+        "heading",
+        "badge",
+        "key-value",
+        "list",
+        "data-table",
+        "form",
+        "field",
+        "markdown-editor",
+        "markdown-preview",
+        "outline",
+        "tree",
+        "timeline",
+        "chart",
+        "action",
+        "placeholder"
+      ]
+    },
+    "capability": {
+      "type": "string",
+      "pattern": "^[a-z][a-zA-Z0-9]*\\.[a-z][a-zA-Z0-9]*$"
+    },
+    "bindPath": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+    },
+    "actionRef": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "safeKey": {
+      "type": "string",
+      "not": {
+        "enum": [
+          "if", "cond", "condition", "loop", "for", "each", "while",
+          "when", "then", "else", "switch", "case",
+          "expr", "expression", "script", "eval", "compute", "fn", "exec"
+        ]
+      }
+    },
+    "field": {
+      "type": "object",
+      "required": ["name", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "type": { "$ref": "#/$defs/fieldType" },
+        "required": { "type": "boolean" },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "of": { "$ref": "#/$defs/fieldType" }
+      }
+    },
+    "entity": {
+      "type": "object",
+      "required": ["name", "fields"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/field" }
+        }
+      }
+    },
+    "session": {
+      "type": "object",
+      "required": ["shared", "model"],
+      "additionalProperties": false,
+      "properties": {
+        "shared": { "type": "boolean" },
+        "model": { "type": "string", "enum": ["document"] }
+      }
+    },
+    "view": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["editor", "list", "detail", "form", "preview"]
+        },
+        "entity": { "$ref": "#/$defs/identifier" },
+        "fields": { "type": "array", "items": { "type": "string" } },
+        "columns": { "type": "array", "items": { "type": "string" } },
+        "rowAction": { "$ref": "#/$defs/actionRef" }
+      }
+    },
+    "action": {
+      "type": "object",
+      "required": ["name", "capability"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "capability": { "$ref": "#/$defs/capability" },
+        "entity": { "$ref": "#/$defs/identifier" }
+      }
+    },
+    "props": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/safeKey" },
+      "additionalProperties": {
+        "anyOf": [
+          { "type": "string" },
+          { "type": "number" },
+          { "type": "boolean" },
+          {
+            "type": "array",
+            "items": { "type": ["string", "number", "boolean"] }
+          }
+        ]
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": ["component"],
+      "additionalProperties": false,
+      "properties": {
+        "component": { "$ref": "#/$defs/componentName" },
+        "props": { "$ref": "#/$defs/props" },
+        "bind": { "$ref": "#/$defs/bindPath" },
+        "action": { "$ref": "#/$defs/actionRef" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/node" }
+        }
+      },
+      "not": {
+        "anyOf": [
+          { "required": ["if"] },
+          { "required": ["cond"] },
+          { "required": ["condition"] },
+          { "required": ["loop"] },
+          { "required": ["for"] },
+          { "required": ["each"] },
+          { "required": ["while"] },
+          { "required": ["when"] },
+          { "required": ["then"] },
+          { "required": ["else"] },
+          { "required": ["switch"] },
+          { "required": ["case"] },
+          { "required": ["expr"] },
+          { "required": ["expression"] },
+          { "required": ["script"] },
+          { "required": ["eval"] },
+          { "required": ["compute"] },
+          { "required": ["fn"] },
+          { "required": ["exec"] }
+        ]
+      }
+    }
+  }
+}

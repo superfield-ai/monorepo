@@ -1,0 +1,47 @@
+{
+  "documents": [
+    {
+      "id": "d1",
+      "title": "Project Charter",
+      "body": "# Project Charter\n\n## Overview\nSuperfield Studio renders a declarative domain spec into a working, on-design business application.\n\n## Goals\n- Generate applications from intent\n- Grade quality and completeness separately\n\n## Risks\nLogic creeping into the spec; unbounded component vocabulary.\n",
+      "headings": [
+        { "id": "h1", "text": "Project Charter", "level": 1 },
+        { "id": "h2", "text": "Overview", "level": 2 },
+        { "id": "h3", "text": "Goals", "level": 2 },
+        { "id": "h4", "text": "Risks", "level": 2 }
+      ]
+    },
+    {
+      "id": "d2",
+      "title": "Meeting Notes",
+      "body": "# Meeting Notes\n\n## Attendees\nAlice and Bob.\n\n## Decisions\nFreeze the integration contracts before parallel work begins.\n\n## Action Items\n- Author the spec schema\n- Seed deterministic documents\n",
+      "headings": [
+        { "id": "h5", "text": "Meeting Notes", "level": 1 },
+        { "id": "h6", "text": "Attendees", "level": 2 },
+        { "id": "h7", "text": "Decisions", "level": 2 },
+        { "id": "h8", "text": "Action Items", "level": 2 }
+      ]
+    }
+  ],
+  "nav": { "docId": "d1", "headingId": null },
+  "tasks": [
+    { "id": "t1", "title": "Add document navigation", "status": "graded" }
+  ],
+  "variants": [
+    { "id": "v1", "name": "outline-sidebar", "quality": 0.91, "completeness": 1.0, "status": "retained" },
+    { "id": "v2", "name": "top-tabs", "quality": 0.74, "completeness": 1.0, "status": "observed" },
+    { "id": "v3", "name": "flat-list", "quality": 0.62, "completeness": 0.83, "status": "dropped" }
+  ],
+  "grades": [
+    { "id": "g1", "variantId": "v1", "axis": "quality", "score": 0.91, "evidence": "a11y tree complete; 0 console errors; layout sanity passed" },
+    { "id": "g2", "variantId": "v1", "axis": "completeness", "score": 1.0, "evidence": "all 6 cross-actor journeys passed" },
+    { "id": "g3", "variantId": "v3", "axis": "completeness", "score": 0.83, "evidence": "propagates-back journey failed" }
+  ],
+  "summary": {
+    "tasks": 1,
+    "variants": 3,
+    "topVariant": "outline-sidebar",
+    "topQuality": 0.91,
+    "topCompleteness": 1.0
+  }
+}

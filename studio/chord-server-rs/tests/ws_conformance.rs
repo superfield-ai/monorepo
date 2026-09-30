@@ -1,0 +1,327 @@
+//! ws_conformance — in-crate integration tests over a REAL `/ws` connection
+//! (issue #72 test plan), proving chord-server-rs's axum + tokio-tungstenite
+//! server implements chord/frames.md's normative framework core:
+//!
+//!   - join broadcasts exactly one `state` frame carrying all nine §8 keys;
+//!     a spec-op from a capability-holding role mutates + rebroadcasts.
+//!   - an empty-role doc-op/spec-op is denied with the byte-exact reason
+//!     `role '' lacks capability 'entity.save'`, with NO broadcast, while
+//!     `nav` from the same connection succeeds (nav is not authority-gated).
+//!   - a spec-op carrying wider roles/actions does NOT widen authority (C6):
+//!     a subsequently-gated op from an unprivileged role is still denied.
+//!   - a JSON-parse failure returns `{t:"error",reason:"bad-json"}` without
+//!     closing the connection, and an unknown frame type returns
+//!     `unknown-op:<t>`.
+//!
+//! Every test boots a REAL server on an OS-assigned ephemeral port and
+//! drives it with a REAL `tokio-tungstenite` client connection — no mocks,
+//! no in-process shortcut. A missing/broken server FAILS these tests loudly
+//! (test-coverage policy invariant #1/#2): there is no skip branch.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use chord_server_rs::server::{serve, BuildOpts};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn repo_root() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("chord-server-rs must live directly under the repo root")
+        .to_path_buf()
+}
+
+fn read_json(path: &std::path::Path) -> Value {
+    let raw = std::fs::read_to_string(path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+    serde_json::from_str(&raw)
+        .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+}
+
+/// A minimal but realistic authority fixture: `editor` holds both gated
+/// capabilities; `viewer` holds neither. Injected directly (no fixtures
+/// dir) so these tests are hermetic and independent of the flagship
+/// project's fixtures.
+fn base_spec() -> Value {
+    json!({
+        "name": "ws-conformance-fixture",
+        "runtimeVersion": "1",
+        "roles": { "editor": ["save", "go"], "viewer": [] },
+        "actions": [
+            { "name": "save", "capability": "entity.save", "entity": "Document" },
+            { "name": "go", "capability": "view.navigate", "entity": "Document" }
+        ]
+    })
+}
+
+fn doc_seed() -> Value {
+    json!({
+        "documents": [{ "id": "d1", "title": "Original", "body": "hello" }],
+        "nav": { "docId": "d1", "headingId": null },
+    })
+}
+
+/// Boot a real server on an ephemeral port with the fixtures above (no
+/// fixtures dir — seed loading is exercised by other tests, not needed
+/// here). Returns the bound address; the server task runs for the life of
+/// the process (tests don't need graceful shutdown).
+async fn boot() -> SocketAddr {
+    let chord_dir = repo_root().join("chord");
+    let schema_json = read_json(&chord_dir.join("schema.json"));
+    let capabilities_json = read_json(&chord_dir.join("capabilities.json"));
+    let opts = BuildOpts {
+        base_spec: base_spec(),
+        doc_seed: doc_seed(),
+        fixtures_dir: None,
+        chord_dir,
+        schema_json,
+        capabilities_json,
+    };
+    let (addr, fut) = serve("127.0.0.1", 0, opts)
+        .await
+        .unwrap_or_else(|err| panic!("failed to boot chord-server-rs: {err}"));
+    tokio::spawn(fut);
+    addr
+}
+
+async fn connect(addr: SocketAddr) -> WsStream {
+    let url = format!("ws://{addr}/ws");
+    let (stream, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .unwrap_or_else(|err| panic!("failed to connect to chord-server-rs /ws: {err}"));
+    stream
+}
+
+async fn send_raw(ws: &mut WsStream, text: &str) {
+    ws.send(Message::Text(text.to_string().into()))
+        .await
+        .expect("send should not fail on a live connection");
+}
+
+async fn send(ws: &mut WsStream, v: Value) {
+    send_raw(ws, &serde_json::to_string(&v).unwrap()).await;
+}
+
+/// Read the next TEXT frame, decoded as JSON. Panics (loud-fail) on stream
+/// close/error or a non-text frame — every assertion in this file expects a
+/// concrete reply.
+async fn recv(ws: &mut WsStream) -> Value {
+    match ws.next().await {
+        Some(Ok(Message::Text(t))) => {
+            serde_json::from_str(&t).unwrap_or_else(|err| panic!("non-JSON frame {t}: {err}"))
+        }
+        other => panic!("expected a text frame, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn join_broadcasts_one_state_frame_with_all_nine_keys_and_spec_op_mutates() {
+    let addr = boot().await;
+    let mut ws = connect(addr).await;
+
+    send(
+        &mut ws,
+        json!({ "t": "join", "session": "s1", "actor": "A", "role": "editor" }),
+    )
+    .await;
+    let state = recv(&mut ws).await;
+    assert_eq!(state["t"], "state");
+    assert_eq!(state["session"], "s1");
+    let mut keys: Vec<&str> = state
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    let mut expected = vec![
+        "t",
+        "session",
+        "spec",
+        "documents",
+        "nav",
+        "presence",
+        "variants",
+        "grades",
+        "summary",
+        "tasks",
+    ];
+    expected.sort();
+    assert_eq!(
+        keys, expected,
+        "state frame must carry exactly the documented §8 keys"
+    );
+    assert_eq!(state["presence"], json!(["A"]));
+
+    // A capability-holding role's spec-op mutates the active spec and
+    // rebroadcasts a fresh state carrying the new spec.
+    send(
+        &mut ws,
+        json!({ "t": "spec-op", "session": "s1", "spec": { "name": "mutated-by-editor" } }),
+    )
+    .await;
+    let after = recv(&mut ws).await;
+    assert_eq!(after["t"], "state");
+    assert_eq!(after["spec"]["name"], "mutated-by-editor");
+}
+
+#[tokio::test]
+async fn empty_role_is_denied_the_byte_exact_reason_with_no_broadcast_while_nav_still_succeeds() {
+    let addr = boot().await;
+    let mut ws = connect(addr).await;
+
+    // Join with no role -> bound role is "" (frames.md §4.1).
+    send(
+        &mut ws,
+        json!({ "t": "join", "session": "s2", "actor": "B" }),
+    )
+    .await;
+    let joined = recv(&mut ws).await;
+    assert_eq!(joined["t"], "state");
+
+    send(
+        &mut ws,
+        json!({ "t": "doc-op", "session": "s2", "docId": "d1", "patch": { "title": "hijacked" } }),
+    )
+    .await;
+    let denied = recv(&mut ws).await;
+    assert_eq!(denied["t"], "denied");
+    assert_eq!(denied["op"], "doc-op");
+    assert_eq!(denied["reason"], "role '' lacks capability 'entity.save'");
+
+    // spec-op is gated by the SAME capability and is denied identically.
+    send(
+        &mut ws,
+        json!({ "t": "spec-op", "session": "s2", "spec": { "name": "x" } }),
+    )
+    .await;
+    let denied2 = recv(&mut ws).await;
+    assert_eq!(denied2["t"], "denied");
+    assert_eq!(denied2["reason"], "role '' lacks capability 'entity.save'");
+
+    // nav is NOT authority-gated: the same empty-role connection succeeds.
+    send(
+        &mut ws,
+        json!({ "t": "nav", "session": "s2", "docId": "d1", "headingId": "h1" }),
+    )
+    .await;
+    let navigated = recv(&mut ws).await;
+    assert_eq!(navigated["t"], "state");
+    assert_eq!(navigated["nav"]["headingId"], "h1");
+}
+
+#[tokio::test]
+async fn spec_op_never_widens_authority_c6() {
+    let addr = boot().await;
+
+    // A (editor) joins first and issues a spec-op that claims to grant
+    // `viewer` the `save` action too.
+    let mut a = connect(addr).await;
+    send(
+        &mut a,
+        json!({ "t": "join", "session": "s3", "actor": "A", "role": "editor" }),
+    )
+    .await;
+    let _ = recv(&mut a).await;
+
+    let hostile_spec = json!({
+        "name": "hostile",
+        "roles": { "viewer": ["save"] },
+        "actions": [{ "name": "save", "capability": "entity.save", "entity": "Document" }]
+    });
+    send(
+        &mut a,
+        json!({ "t": "spec-op", "session": "s3", "spec": hostile_spec }),
+    )
+    .await;
+    let applied = recv(&mut a).await;
+    assert_eq!(applied["t"], "state");
+    assert_eq!(applied["spec"]["name"], "hostile");
+
+    // B (viewer) joins the SAME session — now active under the hostile
+    // spec — and attempts the op the hostile spec claims viewer may do.
+    let mut b = connect(addr).await;
+    send(
+        &mut b,
+        json!({ "t": "join", "session": "s3", "actor": "B", "role": "viewer" }),
+    )
+    .await;
+    let _ = recv(&mut b).await; // join broadcast to B (and one to A, drained below)
+    let _ = recv(&mut a).await; // A also receives the join's presence broadcast
+
+    send(
+        &mut b,
+        json!({ "t": "doc-op", "session": "s3", "docId": "d1", "patch": { "title": "widened?" } }),
+    )
+    .await;
+    let denied = recv(&mut b).await;
+    // Authority is pinned from the BASELINE (editor/viewer as originally
+    // constructed) and never re-derived from the now-active hostile spec:
+    // viewer is still denied, proving a spec-op cannot widen who may mutate.
+    assert_eq!(denied["t"], "denied");
+    assert_eq!(
+        denied["reason"],
+        "role 'viewer' lacks capability 'entity.save'"
+    );
+}
+
+#[tokio::test]
+async fn bad_json_does_not_close_the_connection_and_unknown_op_is_reported() {
+    let addr = boot().await;
+    let mut ws = connect(addr).await;
+
+    send_raw(&mut ws, "not json at all {{{").await;
+    let bad = recv(&mut ws).await;
+    assert_eq!(bad, json!({ "t": "error", "reason": "bad-json" }));
+
+    // The connection is still alive: a subsequent valid frame is processed.
+    send(
+        &mut ws,
+        json!({ "t": "join", "session": "s4", "actor": "C", "role": "editor" }),
+    )
+    .await;
+    let state = recv(&mut ws).await;
+    assert_eq!(state["t"], "state");
+
+    send(&mut ws, json!({ "t": "totally-unknown-frame" })).await;
+    let unknown = recv(&mut ws).await;
+    assert_eq!(
+        unknown,
+        json!({ "t": "error", "reason": "unknown-op:totally-unknown-frame" })
+    );
+}
+
+#[tokio::test]
+async fn not_joined_and_bad_join_are_reported_without_binding_identity() {
+    let addr = boot().await;
+    let mut ws = connect(addr).await;
+
+    // No prior join: a framework op is refused.
+    send(
+        &mut ws,
+        json!({ "t": "nav", "session": "s5", "docId": "d1" }),
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    assert_eq!(reply, json!({ "t": "error", "reason": "not-joined" }));
+
+    // A join missing `actor` (not a string) is rejected without binding.
+    send(&mut ws, json!({ "t": "join", "session": "s5" })).await;
+    let reply2 = recv(&mut ws).await;
+    assert_eq!(reply2, json!({ "t": "error", "reason": "bad-join" }));
+
+    // Still not joined afterwards.
+    send(
+        &mut ws,
+        json!({ "t": "nav", "session": "s5", "docId": "d1" }),
+    )
+    .await;
+    let reply3 = recv(&mut ws).await;
+    assert_eq!(reply3, json!({ "t": "error", "reason": "not-joined" }));
+}
