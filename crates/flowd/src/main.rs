@@ -480,6 +480,12 @@ fn main() -> ExitCode {
             config.repos_root.clone(),
             config.run_root.clone(),
         ));
+
+        if let Err(e) = engine.reconcile() {
+            eprintln!("flowd: failed to reconcile attempts: {}", e);
+        }
+        engine.start_reaper();
+
         let session_store_instance = shared_session_store
             .clone()
             .unwrap_or_else(|| forge_flowd_proto_grpc::SessionStore::new(&installation));

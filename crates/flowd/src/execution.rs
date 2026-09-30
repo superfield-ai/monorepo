@@ -366,6 +366,39 @@ impl AttemptEngine {
         Ok(reconciled)
     }
 
+    pub fn start_reaper(self: &std::sync::Arc<Self>) {
+        let engine = std::sync::Arc::clone(self);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let now = (engine.clock)();
+            if let Ok(attempts) = engine.durable.list_attempts() {
+                for mut record in attempts {
+                    if record.status.is_terminal() {
+                        continue;
+                    }
+                    if let Some(until) = record.lease_until {
+                        if now > until {
+                            record.status = forge_flowd_protocol::AttemptStatus::Abandoned;
+                            record.failure_reason = Some(format!(
+                                "abandoned: lease expired at {}; a retry must start a fresh complete attempt",
+                                until
+                            ));
+                            record.finished_at = Some(now);
+                            record.updated_at = now;
+                            for step in &mut record.steps {
+                                if !step.status.is_terminal() {
+                                    step.status = forge_flowd_protocol::AttemptStepStatus::Skipped;
+                                }
+                            }
+                            let _ = engine.save(&record);
+                            engine.cleanup_attempt(&mut record);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
         self.projects.get(project_id).ok_or_else(|| {
             ProtocolError::PolicyDenied(format!("project not registered: {}", project_id))
