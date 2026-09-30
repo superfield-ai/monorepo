@@ -30,7 +30,7 @@ These operation names describe the intended agent-visible catalog; they are **no
 | Apps and deployments | `GET /v1/apps`, `/v1/deployments`, `/v1/health` | app creation, deploy, rollback, route update |
 | Data and secrets | `GET /v1/databases`, secret metadata only | provision database, request CCSD grant/rotation |
 | Telemetry | traces, metrics, logs, anomaly findings | alert and retention policy proposals |
-| Usage and billing | usage, limits, invoices, payment state | plan/payment changes through separately authorized flow |
+| Usage and billing | metered usage, price version, deferred-credit balance, amount owed, invoices, payment state | payment authorization and credit acceptance through separately authorized flow |
 | UI surfaces | `GET /v1/catalog`, `/v1/surfaces`, preview evidence | create spec version, preview, publish, revoke |
 
 The generated page receives only the subset of operations and data that its audience may use. Billing actions, secret grants, deployment promotion, and agent revocation require authority beyond merely rendering a button. The catalog carries schema and capability versions so an agent can generate a surface against a stable contract and revalidate it before publication.

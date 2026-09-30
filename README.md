@@ -4,6 +4,8 @@
 
 The primary user is a **local coding agent** acting for a person or company. The human-facing control panel is generated for that company from a bounded, server-driven UI contract. The intended first-user flow starts at `app.superfield.co`, where the page directs the human to point their agent at it; see [agent onboarding](docs/onboarding.md) and the [UI contract](docs/ui-scheme.md).
 
+Pricing is [pay as you go](docs/billing.md), with no subscriptions. Eligible agents may offer a $10 usage advance that the customer pays later.
+
 This repository begins with a **local development Git forge**. It creates bare repositories and serves Git smart HTTP with a single bearer token. It does not yet implement agent onboarding, CCSD identity, customer isolation, CI, audits, task execution, deployment, or a production network service. See [product requirements](docs/prd.md), [architecture](docs/architecture.md), and [delivery plan](docs/plan.md).
 
 ## Try the Git remote locally

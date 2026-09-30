@@ -39,6 +39,8 @@ Possession of the pairing URL enables a first-claim race until the invitation ex
 
 The catalog may also offer standalone CI. Selecting any choice is a request, not a grant: service-specific policy, quota, payment, and runtime admission still apply.
 
+After identity enrollment, the agent may check eligibility for the optional [$10 deferred-use credit](billing.md). Fingerprint quality determines only whether this payment option is offered. It never substitutes for claim proof, service authorization, or customer acceptance of the amount owed later.
+
 ## 4. Claim and recovery states
 
 ```text
