@@ -83,13 +83,7 @@ assert_set "pure .md diff -> all required contexts reported" \
 #    'Coverage truth' lives in build.yml (same path-ignore), so it is part of the
 #    build family reported here (issue #790).
 WF_EXPECTED="$(printf '%s\n' \
-  'Compile and build container image' \
-  'Coverage truth' \
-  'Format' \
-  'Integration (API) tests' \
-  'Lint' \
-  'Typecheck' \
-  'Unit tests' | LC_ALL=C sort)"
+  'Coverage truth' | LC_ALL=C sort)"
 assert_set "workflow-only diff -> build-family contexts reported, Rust/embedder NOT" \
   "$(run wf $'.github/workflows/foo.yml')" \
   "$WF_EXPECTED"

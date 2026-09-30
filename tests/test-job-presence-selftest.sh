@@ -76,13 +76,13 @@ awk '
 reject_case "executed-unit-with-no-job" "$T1" "$REQUIRED"
 
 # ── Tamper 2: an executed subsystem run only by a NON-required workflow ────────
-# packages/cli is executed by test-unit.yml/test-integration.yml (required).
-# Repoint it at test-e2e.yml only (context "E2E deploy (k3d)" is NOT required) —
-# the subsystem then has a test job but not in the required checks.
+# crates/superfield is executed by rust.yml (required). Repoint it at
+# eval-todo-app.yml only (its job context is NOT required) — the subsystem then
+# has a test job but not in the required checks.
 T2="$TMPDIR/non-required-job.toml"
 awk '
-  /^path = "packages\/cli"/ { incli=1 }
-  incli && /^executed_by = / { sub(/= ".*"/, "= \"test-e2e.yml\""); incli=0 }
+  /^path = "crates\/superfield"/ { incli=1 }
+  incli && /^executed_by = / { sub(/= ".*"/, "= \"eval-todo-app.yml\""); incli=0 }
   { print }
 ' "$MANIFEST" > "$T2"
 reject_case "executed-unit-non-required-job" "$T2" "$REQUIRED"
@@ -96,32 +96,21 @@ awk '
 ' "$MANIFEST" > "$T3"
 reject_case "executed-unit-unknown-workflow" "$T3" "$REQUIRED"
 
-# ── Synthetic-context audits: Rust + TS must each appear in the given list ─────
-# A list with ONLY the required executing contexts for both languages -> pass.
-BOTH="$TMPDIR/contexts-both.txt"
+# ── Synthetic-context audit: Rust must appear in the given list ───────────────
+# A list with the required Rust executing contexts -> pass.
+BOTH="$TMPDIR/contexts-rust.txt"
 {
   echo "nexum embedder coverage (pgvector + governed weights)"
   echo "Rust workspace tests (nextest, no-tests=fail)"
-  echo "Unit tests"
-  echo "Integration (API) tests"
 } > "$BOTH"
-pass_case "synthetic-both-languages" "$MANIFEST" "$BOTH"
+pass_case "synthetic-rust-language" "$MANIFEST" "$BOTH"
 
 # A list MISSING every Rust executing context -> Rust language audit must fire.
 NO_RUST="$TMPDIR/contexts-no-rust.txt"
 {
-  echo "Unit tests"
-  echo "Integration (API) tests"
+  echo "Coverage truth"
 } > "$NO_RUST"
 reject_case "synthetic-missing-rust" "$MANIFEST" "$NO_RUST"
-
-# A list MISSING every TS executing context -> TS language audit must fire.
-NO_TS="$TMPDIR/contexts-no-ts.txt"
-{
-  echo "nexum embedder coverage (pgvector + governed weights)"
-  echo "Rust workspace tests (nextest, no-tests=fail)"
-} > "$NO_TS"
-reject_case "synthetic-missing-ts" "$MANIFEST" "$NO_TS"
 
 # ── Sanity: confirm each manifest tamper actually differs from the original ───
 for f in "$T1" "$T2" "$T3"; do

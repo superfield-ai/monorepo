@@ -92,7 +92,7 @@ jobs:
       # to with bash's /dev/tcp. The service-level `pg_isready` health-check (in
       # the service `options` above) already gates job start on DB readiness;
       # this step is a portable, in-container reachability assertion on the
-      # exact DATABASE_URL host. `bun packages/db/migrate.ts up` below is the
+      # exact DATABASE_URL host. `superfield migrate` below is the
       # full connect-and-write proof.
       - name: Probe pgvector Postgres reachability
         run: |
@@ -134,11 +134,8 @@ jobs:
 
       # ── Apply the nexum migration set (shared migrator: public -> auth ->
       #    nexum -> sharp). This creates blocks.embedding vector(384) etc. ──────
-      - name: Install bun deps
-        run: bun install --frozen-lockfile
-
       - name: Apply migrations (migrate up)
-        run: bun packages/db/migrate.ts up
+        run: cargo run --quiet -p superfield -- migrate
 
       # ── Make the governed weights present OFFLINE (Mechanism A) ─────────────
       # Restores the hf-hub cache tree keyed on models/embedding.lock, or on a

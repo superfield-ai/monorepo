@@ -24,12 +24,6 @@
 # are ignored. Trailing/leading whitespace is trimmed.
 #
 # Source of each name (workflow:job):
-#   build.yml:typecheck                  -> Typecheck
-#   build.yml:lint                       -> Lint
-#   build.yml:format                     -> Format
-#   test-unit.yml:test-unit              -> Unit tests
-#   test-integration.yml:test-integration-> Integration (API) tests
-#   container-build.yml / build          -> Compile and build container image
 #   embedder-coverage.yml:embedder-coverage -> nexum embedder coverage (...)
 #   rust.yml:rust-test                   -> Rust workspace tests (nextest, no-tests=fail)
 #   rust.yml:sharp-merge-guarantee       -> Sharp merge-guarantee (compile-gate refusal + scenarios)
@@ -37,12 +31,6 @@
 #   build.yml:coverage-truth             -> Coverage truth
 #   manifest-lint.yml:manifest-lint      -> Manifest gate (lint-manifest)
 
-Typecheck
-Lint
-Format
-Unit tests
-Integration (API) tests
-Compile and build container image
 nexum embedder coverage (pgvector + governed weights)
 Rust workspace tests (nextest, no-tests=fail)
 Sharp merge-guarantee (compile-gate refusal + scenarios)

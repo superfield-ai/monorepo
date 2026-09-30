@@ -1,7 +1,0 @@
-{
-  "name": "@superfield/control",
-  "private": true,
-  "type": "module",
-  "version": "0.0.0",
-  "description": "Studio control-plane browser UI (assets only — served by the Rust sf-serve binary)"
-}

@@ -19,7 +19,7 @@ Superfield ships as a self-contained **appliance**: a single `superfield` binary
 | **Company brain**  | One PostgreSQL store unifying the knowledge base, embeddings, project graph, and transactional record; its knowledge-graph component is **Nexum** (`crates/nexum`). Knowledge pages (`prd`, `architecture`, `plan`, `strategy`, `technical`, `project`) are read with `superfield page <name>`. |
 | **fastenv**        | The appliance's own execution environment (`crates/fastenv`) for isolated workloads — no Kubernetes, Docker daemon, or k3s in the target state (`docs/prd.md` §9).                                                                                                                              |
 
-> **Retired prototype.** An earlier TypeScript/Bun orchestrator drove the loop over GitHub issues/PRs and deployed via k3s. It was scaffolding to prove the loop and is **not** part of the appliance; GitHub is never required. Its internals remain only in git history and the `packages/*` tree, and are not documented as appliance architecture (`docs/architecture.md`).
+> **Retired prototype.** An earlier TypeScript/Bun orchestrator drove the loop over GitHub issues/PRs and deployed via k3s. It was scaffolding to prove the loop and is **not** part of the appliance; GitHub is never required. Its internals remain only in git history, and are not documented as appliance architecture (`docs/architecture.md`).
 
 ## Phase 2 — Self-Improving App Platforms _(R&D)_
 
