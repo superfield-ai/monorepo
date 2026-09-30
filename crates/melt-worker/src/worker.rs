@@ -268,17 +268,19 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
     let beat_every = Duration::from_millis((u64::from(cfg.claim_secs) * 1000 / 3).max(50));
     let outcome = std::thread::scope(|s| {
         s.spawn(|| {
-            let mut last = Instant::now();
+            let mut next_beat = Instant::now() + beat_every;
             while !finished.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
-                if last.elapsed() >= beat_every {
-                    last = Instant::now();
-                    if let Err(ApiError::Rejected(_)) =
-                        api.heartbeat(&task.id, &task.token, cfg.claim_secs)
-                    {
-                        lost.store(true, Ordering::SeqCst);
-                        return;
-                    }
+                if Instant::now() >= next_beat {
+                    let delay = match api.heartbeat(&task.id, &task.token, cfg.claim_secs) {
+                        Ok(()) => beat_every,
+                        Err(ApiError::Transient(_)) => heartbeat_retry_delay(beat_every),
+                        Err(ApiError::Rejected(_)) => {
+                            lost.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    };
+                    next_beat = Instant::now() + delay;
                 }
             }
         });
@@ -336,6 +338,10 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
     }
 }
 
+fn heartbeat_retry_delay(interval: Duration) -> Duration {
+    (interval / 4).clamp(Duration::from_millis(50), Duration::from_millis(250))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +353,72 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(hash_hex(b"").len(), 64);
+    }
+
+    #[test]
+    fn transient_heartbeat_errors_retry_quickly() {
+        let interval = Duration::from_secs(5) / 3;
+        assert_eq!(heartbeat_retry_delay(interval), Duration::from_millis(250));
+        assert!(heartbeat_retry_delay(interval) < interval);
+    }
+
+    #[test]
+    fn a_transient_heartbeat_failure_gets_another_attempt_while_handler_runs() {
+        use std::sync::atomic::AtomicUsize;
+        struct TransientOnce(AtomicUsize);
+        impl Api for TransientOnce {
+            fn claim(&self, _: &str, _: &str, _: u32) -> Result<Option<Task>, ApiError> {
+                Ok(None)
+            }
+            fn start(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn heartbeat(&self, _: &str, _: &str, _: u32) -> Result<(), ApiError> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ApiError::Transient("brief outage".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            fn submitting(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn complete(&self, _: &str, _: &str) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn fail(&self, _: &str, _: &str, _: &str, _: bool) -> Result<(), ApiError> {
+                Ok(())
+            }
+            fn audit(&self, _: &AuditRecord) -> Result<(), ApiError> {
+                Ok(())
+            }
+        }
+        let api = TransientOnce(AtomicUsize::new(0));
+        let cfg = WorkerConfig {
+            agent_type: "test".into(),
+            worker_id: "w".into(),
+            max_concurrent: 1,
+            claim_secs: 5,
+            drain_secs: 1,
+            poll_ms: 50,
+        };
+        let task = Task {
+            id: "id".into(),
+            job_type: "work".into(),
+            payload: Value::Null,
+            attempt: 1,
+            max_attempts: 2,
+            token: "token".into(),
+        };
+        let handler = |_: &Task| {
+            std::thread::sleep(Duration::from_millis(2300));
+            Outcome::Done(vec![])
+        };
+        assert!(matches!(
+            process(&api, &handler, &cfg, &task),
+            Processed::Completed
+        ));
+        assert!(api.0.load(Ordering::SeqCst) >= 2);
     }
 
     #[test]
