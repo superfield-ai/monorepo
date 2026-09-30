@@ -607,8 +607,16 @@ impl DurableStore {
         raw_token: &str,
         now: u64,
     ) -> Result<(StoredSession, StoredCredentialVersion), Status> {
-        let presented_verifier = sha256_digest(raw_token.as_bytes());
         let inner = self.inner.read().unwrap();
+        Self::resolve_token_locked(&inner, raw_token, now)
+    }
+
+    fn resolve_token_locked(
+        inner: &DurableStoreInner,
+        raw_token: &str,
+        now: u64,
+    ) -> Result<(StoredSession, StoredCredentialVersion), Status> {
+        let presented_verifier = sha256_digest(raw_token.as_bytes());
 
         let mut matched = None;
         for session in inner.sessions.values() {
@@ -643,6 +651,15 @@ impl DurableStore {
 
     /// Check if session or any ancestor is expired or revoked.
     pub fn check_hierarchy(&self, session: &StoredSession, now: u64) -> Result<(), Status> {
+        let inner = self.inner.read().unwrap();
+        Self::check_hierarchy_locked(&inner, session, now)
+    }
+
+    fn check_hierarchy_locked(
+        inner: &DurableStoreInner,
+        session: &StoredSession,
+        now: u64,
+    ) -> Result<(), Status> {
         if session.revoked_at.is_some() {
             return Err(Status::permission_denied("session has been revoked"));
         }
@@ -650,7 +667,6 @@ impl DurableStore {
             return Err(Status::permission_denied("session has expired"));
         }
 
-        let inner = self.inner.read().unwrap();
         let mut curr_parent_id = session.parent_session_id.clone();
 
         while let Some(parent_id) = curr_parent_id {
@@ -1245,15 +1261,19 @@ impl DurableStore {
             .as_secs();
 
         self.check_clock(now)?;
-        let (session, _) = self.resolve_token(token, now)?;
-        self.check_hierarchy(&session, now)?;
+
+        // A single write lock covers live authorization, idempotency lookup,
+        // one-action consumption, and the idempotency insert, so concurrent
+        // admissions linearize.
+        let mut inner = self.inner.write().unwrap();
+        let (session, _) = Self::resolve_token_locked(&inner, token, now)?;
+        Self::check_hierarchy_locked(&inner, &session, now)?;
 
         let session_id = session.session_id.clone();
         let parent_session_id = session.parent_session_id.clone();
 
         // 1. Check idempotency association BEFORE re-evaluating preconditions or consuming one-action
         {
-            let inner = self.inner.read().unwrap();
             let key = (session_id.clone(), idempotency_key.to_string());
             if let Some(record) = inner.idempotency.get(&key) {
                 if record.canonical_intent_digest == canonical_request_digest {
@@ -1313,8 +1333,6 @@ impl DurableStore {
         let retention_until = session
             .expires_at
             .max(now + self.config.result_retention_seconds);
-
-        let mut inner = self.inner.write().unwrap();
 
         // Check deduplication record limit
         if inner.idempotency.len() >= self.config.max_idempotency_records {
