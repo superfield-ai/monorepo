@@ -1,0 +1,61 @@
+# Dependency budget
+
+Every crate in `Cargo.lock` needs one line here. A crate with no line gets rewritten or removed.
+
+## Named exceptions
+
+These are never rewritten in melt. Not as a milestone, not as an experiment. Each has a reason.
+
+| Dependency | Reason |
+|---|---|
+| Linux kernel | namespaces, cgroups, overlayfs. Not software melt writes. |
+| Chromium | browser probes. No credible rewrite exists. |
+| PostgreSQL | the blueprint puts the graph, queue, telemetry, audit, and journal in Postgres. It is infrastructure. melt rewrites the client (`melt-pg`), not the server. |
+| `rustls` | TLS. One mistake leaks every secret. |
+| `aes-gcm`, `hkdf`, `hmac`, `sha2` | field encryption envelope, key derivation, event signatures, SCRAM auth to Postgres. |
+| `p256`, `ecdsa` | ES256 JWT signatures and WebAuthn assertion verification. |
+| `pbkdf2` | SCRAM-SHA-256 key derivation for Postgres auth (`melt-pg`). Also a reviewed construction, so not hand-written. |
+| `argon2` | recovery backup code hashing. |
+
+Small pieces near cryptography are written in melt, not imported: zeroize-on-drop, base64url, BIP-39 wordlist and checksum, Laplace noise, token buckets, JWT encoding.
+
+## Current dependencies
+
+Melt crates avoid dependencies when a rewrite is cheap. They buy when a mature, widely used crate exists and the rewrite is not trivial (blueprint ARCH-D-002).
+
+| Crate | Used by | Reason |
+|---|---|---|
+| `sha2`, `hmac`, `pbkdf2` | `melt-pg` | SCRAM-SHA-256 auth. Crypto exceptions listed above. |
+| `aes-gcm`, `hkdf`, `sha2`, `zeroize`, `getrandom`, `base64` | `melt-cred` | Field encryption envelope, per-key derivation, key wiping, OS randomness, envelope encoding. Crypto crates are named exceptions above. `zeroize`, `getrandom`, and `base64` are small, mature, and ubiquitous, so they are bought. |
+| `p256` (ecdsa) | `melt-auth` | ES256 signing and verification. A named crypto exception. The token format around it is written in melt because the blueprint forbids a general JWT library. |
+| `base64`, `getrandom`, `uuid`, `serde_json` | `melt-auth` | Token encoding, key generation, token ids, claims. Bought. |
+| `uuid` (v4) | `melt-data` | Entity ids generated client-side so the id can be authenticated context for field encryption. Buy: ubiquitous. |
+| `serde_json` (with `serde`, `itoa`, `ryu`, `memchr`) | `melt-data` | JSON. Buy: mature, ubiquitous, and named by the blueprint (IMPL-ARCH-RS-016). Not worth rebuilding. |
+
+`examples/wham-demo` is outside the workspace until wham is a git dependency, because a path to `../wham` breaks a clone of melt alone. It imports wham, a sibling superfield repo at `../wham`. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.
+
+| Crate | Used by | Reason |
+|---|---|---|
+| `ui-core` (wham) | `wham-demo` | wham's host-side form model and widgets. The point of the demo. |
+| `ui-wasm` (wham) | `wham-demo`, `wasm32` only | wham's WebGL2 renderer and wasm-bindgen glue. |
+| `serde`, `serde_json` | via wham | wham's form model serialization. wham's decision. |
+| `regex` | via wham | wham's validation rules. wham's decision. |
+| `unicode-segmentation` | via wham | wham's text editing. wham's decision. |
+| `thiserror`, `once_cell` | via wham | wham's error and lazy-static helpers. wham's decision. |
+| `wasm-bindgen`, `js-sys`, `web-sys` | via wham, `wasm32` only | the only way to reach WebGL2 from wasm. |
+
+Crates that arrive through wham are wham's to justify. melt lists them so the lockfile stays readable.
+
+## Rules for adding a line
+
+- Name the crate and the melt crate that uses it.
+- Give one sentence on why a rewrite is not worth it.
+- Prefer a crate with no dependencies of its own.
+
+| `tracing`, `tracing-subscriber` (`registry`, `std` only) | `melt-telemetry` | The standard Rust API for spans and events. Bought. The bridge to OTLP-shaped rows is written in melt. |
+| `getrandom` | `melt-telemetry` | Trace and span ids. Already bought for `melt-cred` and `melt-auth`. |
+| `argon2` (`alloc`), `sha2`, `zeroize` | `melt-auth` recovery | Argon2id for the recovery shard key. The BIP-39 checksum. Wiping the phrase and entropy. Crypto exceptions listed above. |
+| `serde-saphyr` (with `serde`) | `melt-runbook`, `melt-cli` | YAML for runbooks and `melt doctor`. It is the parser workctl itself uses, so a runbook that parses here parses there. A general-purpose parser, so bought. |
+| `glob` | `melt-runbook` | `MELT_DEPENDS_ON` patterns that decide when a receipt is stale. Small, mature, and ubiquitous, so bought. |
+| `blahaj` (with `rand`, `hashbrown`, `zeroize`) | `melt-cred` | Shamir secret sharing over GF(256). Secret sharing is cryptography-adjacent, so melt buys it and does not write the arithmetic. It is the maintained fork of `sharks` that fixed a coefficient bias in the original. Melt wraps it for checksummed shares, a verifier, and safe limits, and its field arithmetic is checked in a test against an independent Python computation. |
+| `rustls` (`ring` provider, `std`, `tls12`) | `melt-pg` | TLS for the Postgres connection. A named exception above: melt does not write TLS. The `ring` provider avoids a C toolchain. Trust is an explicit certificate authority given as PEM, with no system roots and no way to turn verification off. |

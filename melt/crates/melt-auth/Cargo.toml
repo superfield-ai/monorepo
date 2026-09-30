@@ -1,0 +1,24 @@
+[package]
+name = "melt-auth"
+description = "Passkeys, ES256 tokens with a pinned algorithm, revocation, agent and delegated tokens, recovery."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc"] }
+base64 = "0.23.1"
+getrandom = "0.4.3"
+melt-core = { path = "../melt-core" }
+melt-cred = { path = "../melt-cred" }
+melt-data = { path = "../melt-data" }
+melt-pg = { path = "../melt-pg" }
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+serde_json = "1"
+sha2 = "0.11.0"
+uuid = { version = "1.26.1", features = ["v4"] }
+zeroize = "1.9.0"
+
+[dev-dependencies]
+melt-runtime = { path = "../melt-runtime" }

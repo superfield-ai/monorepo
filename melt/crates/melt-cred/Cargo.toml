@@ -1,0 +1,17 @@
+[package]
+name = "melt-cred"
+description = "Encrypted secret store with leases and audit. Replaces Vault and Bitwarden."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
+getrandom = "0.4.3"
+hkdf = "0.13.0"
+melt-core = { version = "0.1.0", path = "../melt-core" }
+sha2 = "0.11.0"
+zeroize = "1.9.0"
+blahaj = "0.6.0"

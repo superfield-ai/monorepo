@@ -1,0 +1,240 @@
+//! `melt new <name>`: writes the blueprint layout for a new app (ARCH-A-001, IMPL-ARCH-RS-011).
+//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI, rulesets, and k8s arrive in M9 and M10.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+const LEDGER: &str = include_str!("../../../docs/blueprint/conformance.yaml");
+/// Workflow files written to `.github/workflows`, in the same order as `doctor::CHECKS` plus the merge queue.
+const WORKFLOWS: [(&str, &str); 13] = [
+    (
+        "rust-build.yml",
+        include_str!("../templates/workflows/rust-build.yml"),
+    ),
+    (
+        "rust-lint.yml",
+        include_str!("../templates/workflows/rust-lint.yml"),
+    ),
+    (
+        "rust-format.yml",
+        include_str!("../templates/workflows/rust-format.yml"),
+    ),
+    (
+        "rust-unit.yml",
+        include_str!("../templates/workflows/rust-unit.yml"),
+    ),
+    (
+        "rust-integration.yml",
+        include_str!("../templates/workflows/rust-integration.yml"),
+    ),
+    (
+        "rust-e2e.yml",
+        include_str!("../templates/workflows/rust-e2e.yml"),
+    ),
+    (
+        "rust-coverage.yml",
+        include_str!("../templates/workflows/rust-coverage.yml"),
+    ),
+    (
+        "pr-checklist.yml",
+        include_str!("../templates/workflows/pr-checklist.yml"),
+    ),
+    (
+        "pr-depends-on.yml",
+        include_str!("../templates/workflows/pr-depends-on.yml"),
+    ),
+    (
+        "pr-issue-checklist.yml",
+        include_str!("../templates/workflows/pr-issue-checklist.yml"),
+    ),
+    (
+        "pr-conflicts.yml",
+        include_str!("../templates/workflows/pr-conflicts.yml"),
+    ),
+    (
+        "pr-single-issue.yml",
+        include_str!("../templates/workflows/pr-single-issue.yml"),
+    ),
+    (
+        "merge-queue.yml",
+        include_str!("../templates/workflows/merge-queue.yml"),
+    ),
+];
+const RULESET: &str = include_str!("../templates/ruleset.json");
+const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
+const CRATES: [(&str, &str, &str); 5] = [
+    (
+        "core",
+        "Shared types and contracts. Both server and web import this. Nothing else is shared.",
+        "any",
+    ),
+    (
+        "server",
+        "Native only. HTTP API, auth, and agent routes.",
+        "native",
+    ),
+    (
+        "web",
+        "Builds for wasm32 only. No server dependency may resolve.",
+        "wasm",
+    ),
+    (
+        "db",
+        "Pools, migrations, and queries. Never a dependency of the worker.",
+        "native",
+    ),
+    (
+        "worker",
+        "API-only worker. No database crate, no database env vars.",
+        "native",
+    ),
+];
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn write(root: &Path, rel: &str, body: &str) -> io::Result<()> {
+    let p = root.join(rel);
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(p, body)
+}
+
+pub fn generate(root: &Path, name: &str) -> io::Result<()> {
+    if root.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", root.display()),
+        ));
+    }
+    let members: Vec<String> = CRATES
+        .iter()
+        .map(|(c, _, _)| format!("\"crates/{c}\""))
+        .collect();
+    write(
+        root,
+        "Cargo.toml",
+        &format!(
+            "[workspace]\nmembers = [{}]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\nversion = \"0.1.0\"\n\n[profile.release]\nlto = true\ncodegen-units = 1\n",
+            members.join(", ")
+        ),
+    )?;
+    write(root, "rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\ncomponents = [\"rustfmt\", \"clippy\"]\ntargets = [\"wasm32-unknown-unknown\"]\n")?;
+    write(
+        root,
+        ".gitignore",
+        "/target\nnext-prompt.md\n.env\n.env.*\n",
+    )?;
+
+    for (c, purpose, target) in CRATES {
+        let pkg = format!("{name}-{c}");
+        write(
+            root,
+            &format!("crates/{c}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\n"
+            ),
+        )?;
+        let guard = match target {
+            "native" => "#![cfg(not(target_arch = \"wasm32\"))]\n",
+            "wasm" => "#![cfg(target_arch = \"wasm32\")]\n",
+            _ => "",
+        };
+        write(
+            root,
+            &format!("crates/{c}/src/lib.rs"),
+            &format!("//! {purpose}\n{guard}"),
+        )?;
+    }
+
+    for dir in ["unit", "integration", "e2e", "smoke", "fixtures"] {
+        write(root, &format!("tests/{dir}/.gitkeep"), "")?;
+    }
+    write(root, "docs/prd.md", &format!("# {name} product requirements\n\nFill in from the product-owner interview. Each requirement needs a testable acceptance criterion.\n\n## Users and roles\n\n## Workflows\n\n## Integrations\n"))?;
+    write(
+        root,
+        "docs/architecture.md",
+        &format!(
+            "# {name} architecture\n\nMatches the tree. Update with any change to `crates/`.\n\n{}",
+            CRATES
+                .iter()
+                .map(|(c, p, _)| format!("- `crates/{c}`: {p}\n"))
+                .collect::<String>()
+        ),
+    )?;
+    write(root, "docs/dependencies.md", "# Dependencies\n\nEvery crate in `Cargo.lock` needs a line: name, used by, and why a rewrite is not worth it.\n\nNone yet.\n")?;
+    write(root, "docs/blueprint/conformance.yaml", LEDGER)?;
+    write(root, ".superfield/.gitkeep", "")?;
+    for (file, text) in WORKFLOWS {
+        write(root, &format!(".github/workflows/{file}"), text)?;
+    }
+    write(root, ".github/ruleset.json", RULESET)?;
+    write(root, ".github/PULL_REQUEST_TEMPLATE.md", PR_TEMPLATE)?;
+    let starter = crate::runbook::emit("upgrade").map_err(io::Error::other)?;
+    write(root, "runbooks/upgrade.yaml", &starter)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("melt-new-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn names_are_checked() {
+        assert!(valid_name("acme-billing"));
+        for bad in ["", "Acme", "1app", "a b", "a/b", "../x"] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn generates_layout_and_ledger() {
+        let root = scratch("layout").join("demo");
+        generate(&root, "demo").unwrap();
+        for p in [
+            "Cargo.toml",
+            "crates/core/src/lib.rs",
+            "crates/worker/Cargo.toml",
+            "tests/e2e/.gitkeep",
+            "docs/prd.md",
+            "docs/blueprint/conformance.yaml",
+            "rust-toolchain.toml",
+            "runbooks/upgrade.yaml",
+            ".github/ruleset.json",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/workflows/rust-build.yml",
+            ".github/workflows/pr-conflicts.yml",
+            ".github/workflows/merge-queue.yml",
+        ] {
+            assert!(root.join(p).exists(), "{p}");
+        }
+        let web = fs::read_to_string(root.join("crates/web/src/lib.rs")).unwrap();
+        assert!(web.contains("wasm32"));
+        let ledger = fs::read_to_string(root.join("docs/blueprint/conformance.yaml")).unwrap();
+        assert_eq!(crate::ledger::parse(&ledger).unwrap().len(), 1372);
+        crate::runbook::validate_file(&root.join("runbooks/upgrade.yaml")).unwrap();
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn refuses_to_overwrite() {
+        let root = scratch("exists");
+        fs::create_dir_all(&root).unwrap();
+        assert!(generate(&root, "demo").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+}

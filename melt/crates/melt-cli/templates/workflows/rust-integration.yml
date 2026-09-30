@@ -1,0 +1,19 @@
+name: Rust integration tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+jobs:
+  integration:
+    name: integration
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Rust integration tests
+        run: cargo test --workspace --tests --locked

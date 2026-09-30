@@ -1,0 +1,241 @@
+//! `melt` command line. Today: `melt new`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, and `melt fixtures check`.
+
+mod arch;
+mod doctor;
+mod init_host;
+mod ledger;
+mod manifests;
+mod new;
+mod prune_cmd;
+mod runbook;
+mod runbook_run;
+
+use ledger::{counts, parse, problems, Status};
+use std::path::Path;
+use std::process::ExitCode;
+
+const LEDGER: &str = "docs/blueprint/conformance.yaml";
+
+fn check(root: &Path, strict: bool) -> Result<bool, String> {
+    let path = root.join(LEDGER);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let entries = parse(&text).map_err(|e| format!("{LEDGER}:{}: {}", e.line, e.message))?;
+
+    let mut ok = true;
+    for p in problems(&entries) {
+        eprintln!("error: {p}");
+        ok = false;
+    }
+
+    println!("{} rules", entries.len());
+    for (status, n) in counts(&entries) {
+        println!("  {:<10} {n}", status.name());
+    }
+    let pending = entries
+        .iter()
+        .filter(|e| e.status == Status::Pending)
+        .count();
+    if pending > 0 && strict {
+        eprintln!("error: {pending} rules are still pending");
+        ok = false;
+    }
+    Ok(ok)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("check") => {
+            let strict = args.iter().any(|a| a == "--strict");
+            let findings = arch::check_all(Path::new("."));
+            for f in &findings {
+                eprintln!("error: {f}");
+            }
+            match check(Path::new("."), strict) {
+                Ok(true) if findings.is_empty() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::from(1),
+                Err(m) => {
+                    eprintln!("error: {m}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Some("new") => match args.get(1) {
+            Some(name) if new::valid_name(name) => match new::generate(Path::new(name), name) {
+                Ok(()) => {
+                    println!("created {name}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(2)
+                }
+            },
+            _ => {
+                eprintln!("error: name must be lowercase letters, digits, and dashes, starting with a letter");
+                ExitCode::from(2)
+            }
+        },
+        Some("lint-tests") => {
+            let root = args.get(1).map(String::as_str).unwrap_or(".");
+            let found = melt_test::lint::scan(Path::new(root));
+            for f in &found {
+                eprintln!("error: test code holds a double: {f}");
+            }
+            if found.is_empty() {
+                println!("lint-tests: no doubles");
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("fixtures") if args.get(1).map(String::as_str) == Some("check") => {
+            let dir = args.get(2).map(String::as_str).unwrap_or("tests/fixtures");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let problems =
+                melt_test::check_dir(Path::new(dir), now, melt_test::fixtures::MAX_AGE_DAYS);
+            for p in &problems {
+                eprintln!("error: {p}");
+            }
+            if problems.is_empty() {
+                println!("fixtures: all current");
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("init-host") => {
+            use std::io::Read;
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_err() {
+                eprintln!("error: could not read standard input");
+                return ExitCode::from(2);
+            }
+            done(init_host::cli(&args[1..], &input), |text| print!("{text}"))
+        }
+        Some("manifests") => {
+            let read =
+                |p: &str| std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"));
+            match manifests::cli(&args[1..], &read) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err((code, msg)) => {
+                    eprintln!("{msg}");
+                    ExitCode::from(code as u8)
+                }
+            }
+        }
+        Some("prune") if args.get(1).map(String::as_str) == Some("report") => {
+            use std::io::Read;
+            let mut input = String::new();
+            if std::io::stdin().read_to_string(&mut input).is_err() {
+                eprintln!("error: could not read standard input");
+                return ExitCode::from(2);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            done(prune_cmd::cli(&args[2..], &input, now), |text| {
+                print!("{text}")
+            })
+        }
+        Some("doctor") => {
+            let root = args.get(1).map(String::as_str).unwrap_or(".");
+            let found = doctor::check(Path::new(root), &doctor::path_dirs());
+            let mut failed = false;
+            for f in &found {
+                match f.level {
+                    doctor::Level::Error => {
+                        failed = true;
+                        eprintln!("error: {}", f.message)
+                    }
+                    doctor::Level::Warn => eprintln!("warn: {}", f.message),
+                }
+            }
+            if failed {
+                ExitCode::from(1)
+            } else {
+                println!("doctor: no errors");
+                ExitCode::SUCCESS
+            }
+        }
+        Some("new-upgrade") => match args.get(1) {
+            Some(name) => done(runbook::new_upgrade(Path::new("."), name), |()| {
+                println!("created runbooks/{name}.yaml")
+            }),
+            None => usage(),
+        },
+        Some("runbook") => match (args.get(1).map(String::as_str), args.get(2)) {
+            (Some("validate"), Some(file)) => match runbook::validate_file(Path::new(file)) {
+                Ok(()) => {
+                    println!("{file}: valid");
+                    ExitCode::SUCCESS
+                }
+                Err(problems) => {
+                    for p in problems {
+                        eprintln!("error: {p}");
+                    }
+                    ExitCode::from(1)
+                }
+            },
+            (Some("emit"), Some(name)) => done(runbook::emit(name), |text| print!("{text}")),
+            (Some(sub @ ("step" | "gate" | "attest" | "status")), _) => {
+                run_runbook(sub, &args[2..])
+            }
+            _ => usage(),
+        },
+        _ => usage(),
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
+    );
+    ExitCode::from(2)
+}
+
+/// Exit 0 after `ok` on success. Exit 2 with the error otherwise.
+fn done<T>(r: Result<T, String>, ok: impl FnOnce(T)) -> ExitCode {
+    match r {
+        Ok(v) => {
+            ok(v);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `step`, `gate`, `attest`, `status`. Exit codes come from the engine: 0 done, 1 failed, 2 blocked, 3 refused, 75 parked.
+fn run_runbook(sub: &str, rest: &[String]) -> ExitCode {
+    use std::io::IsTerminal;
+    let mut args = vec![sub.to_string()];
+    args.extend_from_slice(rest);
+    let operator = runbook_run::Operator {
+        id: std::env::var("MELT_OPERATOR").unwrap_or_default(),
+        scopes: std::env::var("MELT_OPERATOR_SCOPES")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        human: std::io::stdin().is_terminal(),
+    };
+    match runbook_run::execute(&args, &|k| std::env::var(k).ok(), &operator) {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
+}

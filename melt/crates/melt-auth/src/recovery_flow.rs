@@ -1,0 +1,361 @@
+//! Account recovery for a passkey-only system (blueprint AUTH-D-007, AUTH-C-016, AUTH-C-017).
+//!
+//! The person proves the recovery phrase and the second factor. Success spends the shard, so a phrase works once.
+//! It revokes every enrolled device, tells each of them, and hands back a single-use grant that lets the person
+//! enroll one new passkey. It never restores an old one. Recovery is self-initiated: there is no support path here.
+//!
+//! Order of work in `recover`: rate limit, audit the attempt, verify, audit the success, then one database transaction
+//! that spends the shard, revokes and notifies devices, and files the grant. If any step in it fails the transaction
+//! rolls back, so the shard survives and no grant exists. An audit that cannot be written refuses the step.
+
+use crate::authenticator::Principal;
+use crate::ratelimit::{Decision, LoginGuard};
+use crate::recovery::{enroll, verify, KdfParams, RecoveryError, Shard};
+use crate::token::TokenKind;
+use melt_core::{ActorKind, AuditEntry, AuditResult};
+use melt_data::audit::{AuditError, AuditLog};
+use melt_pg::{PgError, Pool};
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+pub const GRANT_LIFETIME_SECS: u64 = 600;
+
+pub const RECOVERY_DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS recovery_shards (
+        user_id     TEXT PRIMARY KEY,
+        shard       TEXT NOT NULL,
+        enrolled_at BIGINT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS recovery_grants (
+        id         UUID PRIMARY KEY,
+        user_id    TEXT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        used       BOOLEAN NOT NULL DEFAULT false
+    )",
+];
+
+pub fn apply(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
+    for sql in RECOVERY_DDL {
+        admin.batch_execute(sql)?;
+    }
+    Ok(())
+}
+
+/// The passkey side of recovery. The real implementation arrives with passkeys.
+pub trait Devices: Send + Sync {
+    /// Every device currently enrolled for the user.
+    fn enrolled(&self, user_id: &str) -> Result<Vec<String>, String>;
+    /// Remove every enrolled passkey and end every session. Must be all or nothing.
+    fn revoke_all(&self, user_id: &str) -> Result<(), String>;
+    /// Send an out-of-band message to one device.
+    fn notify(&self, device: &str, message: &str) -> Result<(), String>;
+}
+
+#[derive(Debug)]
+pub enum FlowError {
+    /// Wrong phrase, wrong second factor, unknown user, or a lost race. Never says which.
+    Refused,
+    RateLimited(Duration),
+    Forbidden(&'static str),
+    Weak(&'static str),
+    /// The audit entry could not be written, so nothing was done.
+    AuditUnavailable(AuditError),
+    Pg(PgError),
+    /// Revoking devices failed. Nothing changed.
+    Devices(String),
+}
+
+impl fmt::Display for FlowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FlowError::Refused => f.write_str("recovery refused"),
+            FlowError::RateLimited(d) => {
+                write!(f, "too many attempts, retry in {} s", d.as_secs() + 1)
+            }
+            FlowError::Forbidden(_) => f.write_str("forbidden"),
+            FlowError::Weak(m) => f.write_str(m),
+            FlowError::AuditUnavailable(e) => {
+                write!(f, "refused because it could not be audited: {e}")
+            }
+            FlowError::Pg(e) => write!(f, "{e}"),
+            FlowError::Devices(e) => write!(f, "could not revoke devices: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for FlowError {}
+
+impl From<PgError> for FlowError {
+    fn from(e: PgError) -> Self {
+        FlowError::Pg(e)
+    }
+}
+
+/// What a successful recovery yields: the right to enroll one new passkey before `expires_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub id: String,
+    pub user_id: String,
+    pub expires_at: u64,
+}
+
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// File a single-use grant for `user_id`, valid for ten minutes from `now`. Used by every path that ends in a recovery.
+pub(crate) fn file_grant(
+    c: &mut melt_pg::Connection,
+    user_id: &str,
+    now: u64,
+) -> Result<Grant, FlowError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let expires_at = now + GRANT_LIFETIME_SECS;
+    c.query(
+        "insert into recovery_grants (id, user_id, expires_at) values ($1::uuid, $2, $3::bigint)",
+        &[Some(&id), Some(user_id), Some(&expires_at.to_string())],
+    )?;
+    Ok(Grant {
+        id,
+        user_id: user_id.into(),
+        expires_at,
+    })
+}
+
+pub struct RecoveryService {
+    pool: Pool,
+    audit: Arc<AuditLog>,
+    guard: LoginGuard,
+    devices: Arc<dyn Devices>,
+    params: KdfParams,
+    /// Verified against when the user has no shard, so an unknown user costs the same as a known one.
+    decoy: Shard,
+    clock: Clock,
+    wait: Duration,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+const CLAIMANT: &str = "recovery-claimant";
+
+impl RecoveryService {
+    pub fn new(
+        pool: Pool,
+        audit: Arc<AuditLog>,
+        devices: Arc<dyn Devices>,
+        guard: LoginGuard,
+        params: KdfParams,
+    ) -> Result<RecoveryService, FlowError> {
+        let (decoy, _) = enroll("decoy", "decoy second factor", params)
+            .map_err(|_| FlowError::Weak("bad key cost"))?;
+        Ok(RecoveryService {
+            pool,
+            audit,
+            guard,
+            devices,
+            params,
+            decoy,
+            clock: Arc::new(now_secs),
+            wait: Duration::from_secs(5),
+        })
+    }
+
+    pub fn with_clock(
+        mut self,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> RecoveryService {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    fn audit_entry(
+        &self,
+        action: &str,
+        actor: &str,
+        kind: ActorKind,
+        user_id: &str,
+        result: AuditResult,
+        note: Option<String>,
+    ) -> Result<(), FlowError> {
+        self.audit
+            .record(&AuditEntry {
+                action: action.into(),
+                actor_id: actor.into(),
+                actor_kind: kind,
+                resource_type: "recovery".into(),
+                resource_id: user_id.into(),
+                result,
+                justification: note,
+                on_behalf_of: None,
+            })
+            .map_err(FlowError::AuditUnavailable)
+    }
+
+    /// The signed-in person sets up, or replaces, their own recovery shard. Returns the phrase to show once.
+    pub fn enroll(
+        &self,
+        who: &Principal,
+        user_id: &str,
+        second_factor: &str,
+    ) -> Result<Zeroizing<String>, FlowError> {
+        if who.kind != TokenKind::User || who.sub != user_id {
+            return Err(FlowError::Forbidden(
+                "only a person may set up their own recovery",
+            ));
+        }
+        let (shard, phrase) = enroll(user_id, second_factor, self.params).map_err(|e| match e {
+            RecoveryError::Weak(m) => FlowError::Weak(m),
+            _ => FlowError::Refused,
+        })?;
+        self.audit_entry(
+            "recovery.enroll",
+            &who.sub,
+            ActorKind::User,
+            user_id,
+            AuditResult::Allowed,
+            None,
+        )?;
+        let now = (self.clock)().to_string();
+        self.pool.get(self.wait)?.query(
+            "insert into recovery_shards (user_id, shard, enrolled_at) values ($1, $2, $3::bigint) on conflict (user_id) do update set shard = excluded.shard, enrolled_at = excluded.enrolled_at",
+            &[Some(user_id), Some(&shard.encode()), Some(&now)],
+        )?;
+        Ok(phrase)
+    }
+
+    pub fn has_shard(&self, user_id: &str) -> Result<bool, FlowError> {
+        let r = self.pool.get(self.wait)?.query(
+            "select 1 from recovery_shards where user_id = $1",
+            &[Some(user_id)],
+        )?;
+        Ok(!r.rows.is_empty())
+    }
+
+    /// Complete a recovery. `ip` is the caller's address, for rate limiting and the audit note.
+    pub fn recover(
+        &self,
+        ip: &str,
+        user_id: &str,
+        phrase: &str,
+        second_factor: &str,
+    ) -> Result<Grant, FlowError> {
+        if let Decision::Denied { retry_after } = self.guard.check(ip, user_id, Instant::now()) {
+            return Err(FlowError::RateLimited(retry_after));
+        }
+        self.audit_entry(
+            "recovery.attempt",
+            CLAIMANT,
+            ActorKind::System,
+            user_id,
+            AuditResult::Allowed,
+            Some(format!("from {ip}")),
+        )?;
+        let stored = self.pool.get(self.wait)?.query(
+            "select shard from recovery_shards where user_id = $1",
+            &[Some(user_id)],
+        )?;
+        let shard = stored
+            .rows
+            .first()
+            .and_then(|r| r[0].as_deref())
+            .and_then(Shard::decode);
+        let checked = match &shard {
+            Some(s) => verify(user_id, phrase, second_factor, s),
+            None => {
+                let _ = verify("decoy", phrase, second_factor, &self.decoy);
+                Err(RecoveryError::Refused)
+            }
+        };
+        if checked.is_err() {
+            self.guard.record_failure(ip, user_id, Instant::now());
+            let _ = self.audit_entry(
+                "recovery.failed",
+                CLAIMANT,
+                ActorKind::System,
+                user_id,
+                AuditResult::Denied,
+                Some(format!("from {ip}")),
+            );
+            return Err(FlowError::Refused);
+        }
+        let shard_text = shard.map(|s| s.encode()).unwrap_or_default();
+        self.audit_entry(
+            "recovery.succeeded",
+            CLAIMANT,
+            ActorKind::System,
+            user_id,
+            AuditResult::Allowed,
+            Some(format!("from {ip}")),
+        )?;
+        let grant = self.complete(user_id, &shard_text)?;
+        self.guard.record_success(ip, user_id);
+        Ok(grant)
+    }
+
+    /// Spend the shard, revoke and notify devices, and file the grant, all or nothing.
+    fn complete(&self, user_id: &str, shard_text: &str) -> Result<Grant, FlowError> {
+        let mut c = self.pool.get(self.wait)?;
+        c.batch_execute("begin")?;
+        let outcome = (|| -> Result<Grant, FlowError> {
+            let spent = c.query(
+                "delete from recovery_shards where user_id = $1 and shard = $2",
+                &[Some(user_id), Some(shard_text)],
+            )?;
+            if spent.affected() != Some(1) {
+                // Someone else spent it first, or it was replaced while we verified.
+                return Err(FlowError::Refused);
+            }
+            let devices = self.devices.enrolled(user_id).map_err(FlowError::Devices)?;
+            self.devices
+                .revoke_all(user_id)
+                .map_err(FlowError::Devices)?;
+            for d in &devices {
+                if self
+                    .devices
+                    .notify(
+                        d,
+                        "Recovery was completed on your account and all devices were removed. If this was not you, contact your administrator now.",
+                    )
+                    .is_err()
+                {
+                    let _ = self.audit_entry(
+                        "recovery.notify_failed",
+                        CLAIMANT,
+                        ActorKind::System,
+                        user_id,
+                        AuditResult::Denied,
+                        Some(format!("device {d}")),
+                    );
+                }
+            }
+            file_grant(&mut c, user_id, (self.clock)())
+        })();
+        match &outcome {
+            Ok(_) => {
+                if let Err(e) = c.batch_execute("commit") {
+                    let _ = c.batch_execute("rollback");
+                    return Err(e.into());
+                }
+            }
+            Err(_) => {
+                let _ = c.batch_execute("rollback");
+            }
+        }
+        outcome
+    }
+
+    /// Use a grant to enroll a new passkey. True for exactly one caller, once, before it expires, for its own user.
+    pub fn consume_grant(&self, grant_id: &str, user_id: &str) -> Result<bool, FlowError> {
+        let now = (self.clock)().to_string();
+        let r = self.pool.get(self.wait)?.query(
+            "update recovery_grants set used = true where id = $1::uuid and user_id = $2 and not used and expires_at > $3::bigint",
+            &[Some(grant_id), Some(user_id), Some(&now)],
+        )?;
+        Ok(r.affected() == Some(1))
+    }
+}

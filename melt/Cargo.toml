@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/*", "examples/agent-graph"]
+# wham-demo depends on ../wham by path, so a clone of melt alone could not build. Add it back once wham is a git dependency.
+exclude = ["examples/wham-demo"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/superfield-ai/melt"

@@ -1,0 +1,624 @@
+//! PII scrubbing at the telemetry sink (blueprint DATA-D-012, DATA-C-012, DATA-C-034, DATA-T-010).
+//!
+//! Telemetry must never persist personal data. Two layers run on every attribute, body, and event:
+//! keys whose name looks sensitive have their value replaced, and string values are searched for
+//! patterns that look like an email address, a US social security number, a payment card number,
+//! or a bearer token. Scrubbing is conservative: it prefers to over-redact.
+//! The adversarial suite in `tests/pii_adversarial.rs` holds the hostile forms: encoded addresses, JSON inside text,
+//! names with values in error text, credential shapes, and card numbers stored as numbers.
+
+use crate::model::{LogRow, Row, SpanRow};
+use serde_json::Value;
+
+pub const REDACTED: &str = "[redacted]";
+
+/// A key is sensitive if its name, lowercased and with `-`, `_`, `.`, and spaces removed, contains any of these.
+/// `X-Auth-Token`, `api_key`, and `apiKey` all reduce to forms this list matches.
+const SENSITIVE_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "passcode",
+    "secret",
+    "token",
+    "authorization",
+    "cookie",
+    "apikey",
+    "privatekey",
+    "credential",
+    "ssn",
+    "email",
+    "phone",
+    "address",
+    "dob",
+    "birth",
+    "passport",
+    "license",
+    "card",
+    "cvv",
+    "iban",
+    "accountnumber",
+    "firstname",
+    "lastname",
+    "fullname",
+    "sessionid",
+    "authkey",
+];
+
+/// Short names that would match too much inside other words, so they match only as the whole key.
+const EXACT_KEYS: &[&str] = &["pwd", "pin", "otp", "sid", "auth", "jwt"];
+
+fn normalized_key(k: &str) -> String {
+    k.chars()
+        .filter(|c| !matches!(c, '-' | '_' | '.' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn sensitive_key(k: &str) -> bool {
+    let n = normalized_key(k);
+    EXACT_KEYS.contains(&n.as_str()) || SENSITIVE_KEYS.iter().any(|s| n.contains(s))
+}
+
+fn is_email_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+/// True if the digits in `run` look like a payment card: a major-network first digit and a valid Luhn checksum.
+/// Millisecond and nanosecond timestamps also have 13 to 19 digits, and many of them are not cards.
+fn card_like(run: &str) -> bool {
+    let digits: Vec<u32> = run.chars().filter_map(|c| c.to_digit(10)).collect();
+    if !matches!(digits.first(), Some(3..=6)) {
+        return false;
+    }
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &d)| {
+            if i % 2 == 1 {
+                let x = d * 2;
+                if x > 9 {
+                    x - 9
+                } else {
+                    x
+                }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+/// The longest digit run worth looking at: 19 card digits and up to 18 separators.
+const MAX_RUN: usize = 40;
+
+fn push_str(out: &mut Vec<char>, s: &str) {
+    out.extend(s.chars());
+}
+
+/// The pattern layer: emails, SSNs, cards, and bearer or basic credentials. Linear in the length of the text.
+fn scrub_patterns(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        // Email: local@domain.tld. Find '@', then extend both directions over email characters.
+        if chars[i] == '@' {
+            let mut start = out.len();
+            while start > 0 && is_email_char(out[start - 1]) {
+                start -= 1;
+            }
+            let mut end = i + 1;
+            while end < chars.len() && is_email_char(chars[end]) {
+                end += 1;
+            }
+            // Punctuation at the end belongs to the sentence, not the address: "write to ada@example.com."
+            while end > i + 1 && matches!(chars[end - 1], '.' | '-' | '_' | '%' | '+') {
+                end -= 1;
+            }
+            let domain = &chars[i + 1..end];
+            if start < out.len() && domain.contains(&'.') && domain.first() != Some(&'.') {
+                out.truncate(start);
+                push_str(&mut out, REDACTED);
+                i = end;
+                continue;
+            }
+        }
+        // Bearer or basic credentials: the scheme word, a space, and a token.
+        let scheme = if (chars[i] == 'B' || chars[i] == 'b')
+            && (i == 0 || !chars[i - 1].is_alphanumeric())
+        {
+            let head: String = chars[i..].iter().take(7).collect();
+            if head.eq_ignore_ascii_case("bearer ") {
+                Some("Bearer ")
+            } else if head[..head.len().min(6)].eq_ignore_ascii_case("basic ") {
+                Some("Basic ")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(scheme) = scheme {
+            let start = i + scheme.len();
+            let mut end = start;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric()
+                    || matches!(chars[end], '-' | '_' | '.' | '=' | '+' | '/'))
+            {
+                end += 1;
+            }
+            if end > start {
+                push_str(&mut out, scheme);
+                push_str(&mut out, REDACTED);
+                i = end;
+                continue;
+            }
+        }
+        // Digit runs: SSN (3-2-4) and cards (13 to 19 digits with optional spaces, dashes, or dots).
+        if chars[i].is_ascii_digit() && (i == 0 || !chars[i - 1].is_ascii_alphanumeric()) {
+            let limit = (i + MAX_RUN).min(chars.len());
+            let mut end = i;
+            let mut digits = 0;
+            while end < limit
+                && (chars[end].is_ascii_digit()
+                    || ((chars[end] == '-' || chars[end] == ' ' || chars[end] == '.')
+                        && end + 1 < chars.len()
+                        && chars[end + 1].is_ascii_digit()))
+            {
+                if chars[end].is_ascii_digit() {
+                    digits += 1;
+                }
+                end += 1;
+            }
+            let run: String = chars[i..end].iter().collect();
+            let ssn = digits == 9
+                && run.len() == 11
+                && matches!(run.as_bytes()[3], b'-' | b' ')
+                && matches!(run.as_bytes()[6], b'-' | b' ');
+            let card = (13..=19).contains(&digits) && card_like(&run);
+            let at_boundary = end == chars.len() || !chars[end].is_ascii_alphanumeric();
+            // A run that reaches the limit holds at least 20 digits, which is longer than any card.
+            if (ssn || card) && at_boundary {
+                push_str(&mut out, REDACTED);
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// Words that mark a secret or a person in free text. Followed by `=` or `:` and a value, the value is removed.
+/// Long words match anywhere in a name (`access_token`, `userPassword`). Short ones must start a name.
+const TEXT_KEYS_LONG: &[&str] = &[
+    "password",
+    "passwd",
+    "passcode",
+    "secret",
+    "token",
+    "authorization",
+    "cookie",
+    "apikey",
+    "api_key",
+    "api-key",
+    "private_key",
+    "credential",
+    "email",
+    "phone",
+    "session_id",
+    "sessionid",
+];
+const TEXT_KEYS_SHORT: &[&str] = &["ssn", "pwd", "sid", "otp", "pin", "dob"];
+/// Header-style names whose value runs to the end of the line, because it holds a scheme and a token or many cookies.
+const LINE_KEYS: &[&str] = &["authorization", "cookie"];
+
+fn is_short(word: &str) -> bool {
+    TEXT_KEYS_SHORT.contains(&word)
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Remove the value after a sensitive name in free text: `password=hunter2`, `"token": "abc"`,
+/// `Login { password: "hunter2" }`, `Cookie: sid=1; theme=dark`. Names are matched without regard to case.
+fn redact_pairs(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    // One lowercase character per character, so positions line up even for letters whose lowercase form is longer.
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let words: Vec<(Vec<char>, bool)> = TEXT_KEYS_LONG
+        .iter()
+        .map(|w| (w.chars().collect(), false))
+        .chain(TEXT_KEYS_SHORT.iter().map(|w| (w.chars().collect(), true)))
+        .collect();
+    let redacted: Vec<char> = REDACTED.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let hit = words
+            .iter()
+            .find(|(w, short)| {
+                lower[i..].starts_with(&w[..])
+                    && (!*short || i == 0 || !chars[i - 1].is_alphanumeric())
+            })
+            .map(|(w, _)| w.iter().collect::<String>());
+        let hit = hit.as_deref();
+        let Some(word) = hit else {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        };
+        // The rest of the name, an optional closing quote, spaces, then `=`, `:`, or `=>`.
+        let mut j = i + word.chars().count();
+        // A long word may continue into a longer name (`access_token`). A short one must be the whole name.
+        while !is_short(word) && j < chars.len() && is_name_char(chars[j]) {
+            j += 1;
+        }
+        if j < chars.len() && matches!(chars[j], '"' | '\'') {
+            j += 1;
+        }
+        while j < chars.len() && chars[j] == ' ' {
+            j += 1;
+        }
+        let sep = if j < chars.len() && chars[j] == '=' {
+            j += 1;
+            if j < chars.len() && chars[j] == '>' {
+                j += 1;
+            }
+            true
+        } else if j < chars.len() && chars[j] == ':' {
+            j += 1;
+            true
+        } else {
+            false
+        };
+        if !sep {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        while j < chars.len() && chars[j] == ' ' {
+            j += 1;
+        }
+        // Copy the name and separator as they were.
+        out.extend(&chars[i..j]);
+        let line_value = LINE_KEYS.contains(&word);
+        let end = if j < chars.len() && matches!(chars[j], '"' | '\'') {
+            // Quoted value: up to the matching quote, skipping escaped ones. An unclosed quote runs to the end.
+            let q = chars[j];
+            out.push(q);
+            let mut k = j + 1;
+            while k < chars.len() && chars[k] != q {
+                k += if chars[k] == '\\' && k + 1 < chars.len() {
+                    2
+                } else {
+                    1
+                };
+            }
+            let end = k.min(chars.len());
+            out.push_str(REDACTED);
+            if end < chars.len() {
+                out.push(q);
+                end + 1
+            } else {
+                end
+            }
+        } else if chars[j..].starts_with(&redacted) {
+            // Already scrubbed, so scrubbing again changes nothing.
+            out.push_str(REDACTED);
+            j + redacted.len()
+        } else {
+            let mut k = j;
+            while k < chars.len()
+                && if line_value {
+                    chars[k] != '\n' && chars[k] != '\r'
+                } else {
+                    !chars[k].is_whitespace()
+                        && !matches!(chars[k], ',' | ';' | '&' | ')' | '}' | ']' | '"' | '\'')
+                }
+            {
+                k += 1;
+            }
+            if k > j {
+                out.push_str(REDACTED);
+            }
+            k
+        };
+        i = end.max(j);
+    }
+    out
+}
+
+/// Prefixes of credentials that are recognisable without a name in front of them.
+const SECRET_PREFIXES: &[&str] = &[
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "pk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxs-",
+];
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '=')
+}
+
+fn secret_word(w: &str) -> bool {
+    let jwt =
+        w.starts_with("eyJ") && w.split('.').count() == 3 && w.split('.').all(|p| p.len() >= 4);
+    let prefixed = SECRET_PREFIXES
+        .iter()
+        .any(|p| w.starts_with(p) && w.len() >= p.len() + 8);
+    let aws = w.len() == 20
+        && w.starts_with("AKIA")
+        && w.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let google = w.len() == 39 && w.starts_with("AIza");
+    jwt || prefixed || aws || google
+}
+
+/// Remove credentials that carry their own tell: JWTs, well-known key prefixes, and private key blocks.
+fn redact_secrets(s: &str) -> String {
+    // Private key blocks first, since they span lines.
+    let mut text = s.to_string();
+    let mut blocks = 0;
+    while let Some(start) = text.find("-----BEGIN ") {
+        blocks += 1;
+        if blocks > 64 {
+            // Far more key blocks than any real message holds. Drop the rest rather than scan it.
+            text.replace_range(start.., REDACTED);
+            break;
+        }
+        let after = &text[start..];
+        let label_end = after[11..].find("-----").map(|n| n + 11);
+        let is_private = label_end.is_some_and(|e| after[..e].contains("PRIVATE KEY"));
+        if !is_private {
+            break;
+        }
+        let end = match after.find("-----END ") {
+            Some(e) => after[e + 9..]
+                .find("-----")
+                .map(|n| start + e + 9 + n + 5)
+                .unwrap_or(text.len()),
+            None => text.len(),
+        };
+        text.replace_range(start..end, REDACTED);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if is_token_char(chars[i]) {
+            let mut j = i;
+            while j < chars.len() && is_token_char(chars[j]) {
+                j += 1;
+            }
+            let word: String = chars[i..j].iter().collect();
+            if secret_word(&word) {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(&word);
+            }
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Replace encoded forms of `@` so an address written as `ada%40example.com` is seen for what it is.
+fn decode_at_signs(s: &str) -> String {
+    let mut t = s.to_string();
+    for enc in [
+        "%2540", "%40", "\\u0040", "&#64;", "&#x40;", "&commat;", "＠",
+    ] {
+        if t.to_ascii_lowercase().contains(&enc.to_ascii_lowercase()) {
+            let lower = t.to_ascii_lowercase();
+            let needle = enc.to_ascii_lowercase();
+            let mut rebuilt = String::with_capacity(t.len());
+            let mut at = 0;
+            while let Some(pos) = lower[at..].find(&needle) {
+                rebuilt.push_str(&t[at..at + pos]);
+                rebuilt.push('@');
+                at += pos + needle.len();
+            }
+            rebuilt.push_str(&t[at..]);
+            t = rebuilt;
+        }
+    }
+    t
+}
+
+/// A string that holds a JSON object or array, parsed, so keys inside it are judged as keys.
+fn embedded_json(s: &str) -> Option<Value> {
+    let t = s.trim();
+    if t.len() > 64 * 1024 || !(t.starts_with('{') || t.starts_with('[')) {
+        return None;
+    }
+    serde_json::from_str::<Value>(t).ok()
+}
+
+/// Scrub free text: embedded JSON, names with values, credentials, and the pattern layer, then encoded `@` signs.
+pub fn scrub_str(s: &str) -> String {
+    if let Some(v) = embedded_json(s) {
+        return scrub_value(&v).to_string();
+    }
+    let out = scrub_patterns(&redact_secrets(&redact_pairs(s)));
+    let decoded = decode_at_signs(&out);
+    if decoded != out {
+        let again = scrub_patterns(&decoded);
+        if again != decoded {
+            return again;
+        }
+    }
+    out
+}
+
+/// Scrub a JSON value in place of a copy. Sensitive keys lose their whole value. Keys are scrubbed too, because a
+/// map keyed by email address leaks as surely as a value. A number that is a card number becomes text.
+pub fn scrub_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(scrub_str(s)),
+        Value::Array(a) => Value::Array(a.iter().map(scrub_value).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, val)| {
+                    (
+                        scrub_str(k),
+                        if sensitive_key(k) {
+                            Value::String(REDACTED.into())
+                        } else {
+                            scrub_value(val)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        Value::Number(n) => {
+            let text = n.to_string();
+            let digits = text.chars().filter(char::is_ascii_digit).count();
+            if !text.contains(['.', 'e', 'E']) && (13..=19).contains(&digits) && card_like(&text) {
+                Value::String(REDACTED.into())
+            } else {
+                v.clone()
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Scrub every field of a telemetry row that can hold text.
+pub fn scrub_row(row: &Row) -> Row {
+    match row {
+        Row::Span(sp) => Row::Span(SpanRow {
+            name: scrub_str(&sp.name),
+            status_message: sp.status_message.as_deref().map(scrub_str),
+            attributes: scrub_value(&sp.attributes),
+            resource: scrub_value(&sp.resource),
+            events: scrub_value(&sp.events),
+            ..sp.clone()
+        }),
+        Row::Log(l) => Row::Log(LogRow {
+            body: scrub_str(&l.body),
+            attributes: scrub_value(&l.attributes),
+            resource: scrub_value(&l.resource),
+            ..l.clone()
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sensitive_keys_lose_their_values_at_any_depth() {
+        let v = json!({"user": {"Email": "a@b.co", "id": 7, "profile": {"phone_number": "555"}}, "Authorization": "Bearer abc", "list": [{"password": "x"}], "ok": "fine"});
+        let s = scrub_value(&v);
+        assert_eq!(s["user"]["Email"], REDACTED);
+        assert_eq!(s["user"]["id"], 7);
+        assert_eq!(s["user"]["profile"]["phone_number"], REDACTED);
+        assert_eq!(s["Authorization"], REDACTED);
+        assert_eq!(s["list"][0]["password"], REDACTED);
+        assert_eq!(s["ok"], "fine");
+    }
+
+    #[test]
+    fn emails_are_found_in_free_text() {
+        for (input, expect) in [
+            ("contact ada@example.com now", "contact [redacted] now"),
+            ("a.b+tag@sub.example.co.uk", "[redacted]"),
+            ("mail:ada@example.com;", "mail:[redacted];"),
+            (
+                "two a@b.io and c@d.io here",
+                "two [redacted] and [redacted] here",
+            ),
+        ] {
+            assert_eq!(scrub_str(input), expect, "{input}");
+        }
+        for untouched in [
+            "user@localhost",
+            "@handle",
+            "email me @ noon",
+            "a@.com",
+            "price @ 5.00",
+        ] {
+            assert_eq!(scrub_str(untouched), untouched, "{untouched}");
+        }
+    }
+
+    #[test]
+    fn ssns_and_cards_are_found() {
+        assert_eq!(scrub_str("ssn 123-45-6789 ok"), "ssn [redacted] ok");
+        assert_eq!(scrub_str("card 4111 1111 1111 1111."), "card [redacted].");
+        assert_eq!(scrub_str("card 4111-1111-1111-1111"), "card [redacted]");
+        assert_eq!(scrub_str("4111111111111111"), "[redacted]");
+        for untouched in [
+            "order 12345",
+            "version 1.2.3",
+            "id abc123456789def",
+            "phone-less 123-456",
+            "ts 1700000000000",
+        ] {
+            assert_eq!(scrub_str(untouched), untouched, "{untouched}");
+        }
+    }
+
+    #[test]
+    fn bearer_tokens_are_found() {
+        // A header line loses its whole value, scheme included. Free text keeps the scheme word.
+        assert_eq!(
+            scrub_str("Authorization: Bearer eyJhbGciOi.abc.def"),
+            "Authorization: [redacted]"
+        );
+        assert_eq!(
+            scrub_str("sent Bearer eyJhbGciOi.abc.def today"),
+            "sent Bearer [redacted] today"
+        );
+        assert_eq!(scrub_str("bearer  "), "bearer  ");
+    }
+
+    #[test]
+    fn unicode_and_empty_are_safe() {
+        assert_eq!(scrub_str(""), "");
+        assert_eq!(scrub_str("héllo wörld ✓ 😀"), "héllo wörld ✓ 😀");
+        assert_eq!(
+            scrub_str("é@é.é"),
+            REDACTED,
+            "non-ascii addresses are matched"
+        );
+        assert_eq!(scrub_str("ädä@example.com"), REDACTED);
+    }
+
+    #[test]
+    fn scrubbing_is_idempotent() {
+        let v = json!({"a": "mail ada@example.com, ssn 123-45-6789", "token": "x"});
+        let once = scrub_value(&v);
+        assert_eq!(scrub_value(&once), once);
+    }
+
+    #[test]
+    fn scalars_pass_through() {
+        assert_eq!(scrub_value(&json!(42)), json!(42));
+        assert_eq!(scrub_value(&json!(true)), json!(true));
+        assert_eq!(scrub_value(&json!(null)), json!(null));
+    }
+}

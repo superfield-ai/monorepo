@@ -1,0 +1,18 @@
+name: Rust end-to-end tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+jobs:
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      # PLACEHOLDER: this check name exists so the ruleset can require it. Replace the step with the real suite.
+      - name: Rust end-to-end tests (placeholder)
+        run: echo "placeholder for the e2e suite"

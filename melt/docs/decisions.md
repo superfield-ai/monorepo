@@ -1,0 +1,276 @@
+# Decisions
+
+One entry per non-obvious choice: date, choice, alternatives, reason.
+
+## 2026-09-29: testpg uses the docker CLI for now
+Choice: `melt-runtime::testpg` shells out to `docker` until the native OCI launcher exists (M9).
+Alternatives: build the native launcher first; use a locally installed Postgres server (none is installed here).
+Reason: every later milestone needs real-Postgres tests today. The `TestPg` API does not expose Docker, so the backend swaps without touching callers.
+
+## 2026-09-29: admin owns all tables; layer two runs in the db-init job
+Choice: the admin role owns every database and table. Runtime roles get grants only. Layer two (idempotent DDL and seeds) runs in the same admin job as layer one, not at app startup.
+Alternatives: run layer two at startup as the app role (DATA-D-013 wording); make each role own its database.
+Reason: `audit_w` can only be insert-only if it owns nothing. ENV-D-008 also says the admin credential lives only in the db-init job, so an app-startup DDL step would need that credential in the app. Deviation from the DATA-D-013 wording is recorded here and in the ledger note for DATA-D-013.
+
+## 2026-09-29: relations cascade on entity delete
+Choice: `relations.source_id` and `target_id` reference `entities(id) ON DELETE CASCADE`.
+Alternatives: RESTRICT, or no foreign key.
+Reason: the blueprint is silent. A dangling relation is worse than a removed one, and the business journal (a later slice) records consequential deletes.
+
+## 2026-09-29: runbooks use flowd for execution and melt-runbook for orchestration (SUPERSEDED, see next entry)
+Choice: flowd runs each step confined. `melt-runbook` owns the DAG, `check`/`receipt` idempotency, operator gates, attestation, and the ci to stage to prod promotion rule.
+Alternatives: run runbooks through `workctl flow` (robotmoney found it lacks check, receipt, actor, and stable execution logs); fork the shape and skip flowd entirely (loses confined execution and its audit line).
+Reason: matches the owner's request to use flowd, and follows robotmoney's finding about what flowd is. Runbooks are not valid `workctl flow register` input, on purpose.
+
+## 2026-09-29: runbooks are YAML, parsed by a restricted subset parser in melt-runbook
+Choice: YAML for compatibility with robotmoney and flowd tooling, parsed by a small in-house parser that refuses anchors, tags, merge keys, and flow style.
+Alternatives: a `serde_yaml` dependency; a line format like the conformance ledger.
+Reason: keeps the dependency list empty and the accepted grammar small enough to review.
+
+## 2026-09-29: melt-json replaces serde and serde_json (SUPERSEDED, see next entry)
+Choice: a std-only strict JSON crate, added to the plan as `melt-json`. Objects are `BTreeMap`, so output is canonical. Duplicate keys are an error.
+Alternatives: depend on `serde` and `serde_json` (the rs blueprint files and wham use them).
+Reason: JSON arrives from clients, workers, and probes, so the accepted grammar must be small and strict. Canonical output helps hashing and signing. There is no derive macro, so types convert by hand. That cost is accepted for an empty dependency list. wham still brings serde into the demo only.
+
+## 2026-09-29: runbooks run inside workctl as valid flows (supersedes the flowd-only entry)
+Choice: a melt runbook is a valid workctl flow with no extra keys. workctl schedules it and routes steps by `env:` labels. flowd confines each step. Check, receipt, gate, and promotion semantics live in `melt runbook step` and `gate`, configured through `env`.
+Alternatives: my earlier reading, where `melt-runbook` was its own DAG interpreter and only borrowed flowd; forking the schema as robotmoney did; changing workctl (rejected: no changes to sibling repos).
+Reason: the owner said runbooks run inside workctl. The schema's `env`, `runs-on`, `needs`, `secrets`, and `capabilities` fields are enough to carry everything, so no ctl change is needed. Cost: metadata rides in `env` strings, and the run-time promotion check is repeated in the step command because workctl does not know about it.
+
+## 2026-09-29: buy serde_json, remove melt-json (supersedes the melt-json entry)
+Choice: JSON uses `serde_json`. The `melt-json` crate is deleted. melt-data was ported and all tests pass.
+Alternatives: keep the hand-written parser.
+Reason: the owner said rewriting a JSON parser crossed the buy-versus-build line. serde_json is mature, ubiquitous, and named by the blueprint (IMPL-ARCH-RS-016). ARCH-D-002 says build only when a rewrite is feasible AND the library is not mature. What was lost: strict duplicate-key refusal (serde_json keeps the last key) and my canonical output guarantee beyond serde_json's sorted-map default. Both are minor and noted in `jsonschema.rs`.
+Rule going forward: own-the-stack targets vendor products, services, and sibling patterns. It does not target general-purpose libraries such as JSON, HTTP protocol stacks, async runtimes, or TLS, where a mature crate exists. Apply the ARCH-D-002 test and record the answer before writing any crate that reimplements one.
+
+## 2026-09-29: Postgres tests run only in containers, following the superfield house pattern
+Choice: `melt_runtime::testpg` is the only way tests get Postgres. It is the same DIY docker-CLI pattern as `monorepo/packages/db/pg-container.ts` (`docker run -d --rm`, random published port, readiness poll, removal). Differences from the house helper, all deliberate: it publishes on 127.0.0.1 only (the TypeScript helper publishes on every interface), it runs `pg_isready` inside the container so the host needs no Postgres client, it labels containers for an orphan sweep, and it uses a random password. There is no connection-string override and no host-Postgres fallback (the sharp harness's `SHARP_TEST_PG_DSN` override is not copied).
+Missing Docker fails the test run loudly, with a message that names the cause and the fix. There is no environment variable, flag, or fallback that skips these tests (an earlier draft had `MELT_ALLOW_NO_DOCKER`. The owner removed it). `crates/melt-runtime/tests/no_docker.rs` empties PATH and asserts the failure and its message.
+Guards in `crates/melt-runtime/tests/containers_only.rs`: no source file may hard-code a Postgres port, URL, or libpq variable. Every test that opens a connection must use `testpg`. The server must be a labelled `postgres:16` container published on loopback only.
+Alternatives: the `testcontainers` crate, which the blueprint names (IMPL-TEST-RS-013). Adding it as an optional dependency failed to resolve against the workspace and would add a large async tree. The superfield repos use the DIY helper, so melt follows them. This supersedes the earlier "testpg uses the docker CLI for now" entry: the native launcher replaces the backend in M9, but the docker helper is now the house way, not a stopgap.
+
+## 2026-09-29: there is no unaudited registry
+Choice: `Registry::new` takes an `AuditLog`, and `get`, `create`, `update`, and `reencrypt_stale` all take an `Accessor`. Each writes its audit entry before touching data and refuses the access if the entry cannot be written. A lookup for a missing id is audited as denied, so id probing leaves a trace.
+Alternatives: optional audit; audit only reads of sensitive types.
+Reason: DATA-P-008 says audit failure denies the read, and DATA-C-008 says all entity reads. Making audit optional would let a caller skip it by omission. Writes are audited too, which goes beyond the blueprint's minimum and costs one insert per write.
+Open: `melt-data` builds the `audit_w` pool from caller-supplied options, so IMPL-DATA-RS-024 (only the audit writer sees `audit_w` credentials) is not enforced by visibility yet.
+
+## 2026-09-29: test containers start one at a time per test binary, with a 240 second readiness limit
+Choice: `testpg` takes a process-wide lock while a container initialises, and waits up to 240 seconds.
+Reason: on a shared, loaded host (load average above 30 today) eight tests starting Postgres at once starved each other and hit the old 60 second limit. Serialising startup keeps the load flat. Tests still run their bodies in parallel.
+
+## 2026-09-29: each migration runs in one transaction by default
+Choice: `melt_data::migrate` wraps a migration's `up` statements, post-check, and record in one transaction. `transactional: false` opts out for statements like `CREATE INDEX CONCURRENTLY`.
+Alternatives: the blueprint's plain sequence (pre-check, up, post-check, record) with no transaction.
+Reason: a failed post-check then leaves nothing behind instead of a half-applied migration that must be retried by idempotence alone. The blueprint's outcome (not recorded, retry after fix) still holds. Also: the runner refuses a database that has applied a migration it does not know, so an older migrator cannot run against a newer schema. It takes a session advisory lock so two migrators cannot race.
+
+## 2026-09-29: a test helper bug hid false passes, and the fix added a positive control
+While writing the migrator tests, `table_exists` compared Postgres's boolean text (`t` or `f`) to `"true"`. Every negative assertion (`!table_exists(...)`) passed for free. Three positive assertions caught it. The helper now casts to text properly and a test proves it can answer both yes and no. Rule for the loop: any helper behind a negative assertion needs a test showing it can also return the positive answer.
+
+## 2026-09-29: telemetry is built in two stages, storage first, then the tracing and OpenTelemetry bridge
+Choice: this stage builds the OTLP-shaped rows, scrubber, `episodes` store, and exporter. The bridge from `tracing` and the `opentelemetry` crates into the exporter comes next. The blueprint's OBS-P-001 names `opentelemetry`, `tracing-opentelemetry`, and `opentelemetry-sdk`. Under the buy-first rule those are bought for the bridge, not rewritten. OBS-D-001 stays pending until the bridge exists.
+Alternatives: build the bridge first.
+Reason: storage, scrubbing, and back-pressure need no SDK and are the parts most likely to be wrong. The tracing bridge is thin once they exist.
+
+## 2026-09-29: card detection needs a network prefix and a Luhn checksum
+The first scrubber redacted every 13 to 19 digit run, which turned millisecond timestamps into `[redacted]`. Telemetry is full of timestamps. Detection now needs a first digit of 3 to 6 and a valid Luhn checksum. Known gaps, stated in the module docs: non-ASCII email addresses and Luhn-invalid card typos are not matched.
+
+## 2026-09-29: the token module is hand-written, the one JWT-shaped thing melt writes
+Choice: `melt-auth::token` is about 200 lines on `p256`. It is not a general JWT library.
+Why this is not the JSON mistake again: the blueprint forbids a general JWT library by name (IMPL-AUTH-RS-005, AUTH-X-002) because such libraries read the algorithm from the token and have shipped `alg: none` and key-confusion bugs. The buy-versus-build test (ARCH-D-002) is about maturity, and the blueprint's own answer here is to build the thin, pinned layer over the reviewed primitive.
+Hardening beyond the blueprint: unknown header fields (`jku`, `jwk`, `x5u`, `crit`) and unknown claims are refused, and the verifier re-checks the per-class lifetime cap so a compromised issuer cannot mint a long-lived agent token that verifies.
+Verification of the tests: every security check was mutated (removed or inverted) and the suite failed for each one, apart from a signature-length check that `Signature::from_slice` already duplicates.
+
+## 2026-09-29: scripts/verify.sh is the only gate before a commit
+Two commits went out past a failing clippy run because the check was piped through `grep` and `tail`, whose exit status is what the shell saw. The second time it also hid a workspace test failure (the container guard flagged the word `localhost` in a scrubber test) because only per-crate tests had been run.
+Choice: `scripts/verify.sh` runs format check, clippy, the ledger check, and the full workspace suite under `set -euo pipefail`. The dev loop commits only after it prints `verify: OK`. `cargo fmt` runs without `--all`, because `--all` also reformats path dependencies, including the sibling wham repo.
+Also: `melt-auth::token::Issuer::issue` now takes an `IssueRequest` struct. Clippy flagged eight positional arguments. Two adjacent `Option<&str>` arguments (task id and principal) are exactly what gets swapped by mistake in security code, so the struct is better than an allow attribute.
+
+## 2026-09-29: only user tokens are cached, and delegated tokens are consumed by an insert
+Choice: the authenticator caches "not revoked" for user tokens only, for at most 60 seconds. Agent, worker, and delegated tokens ask the store on every request. A delegated token is used once: the first use inserts its jti into the revocation table with `ON CONFLICT DO NOTHING` and only the caller whose insert affected a row succeeds.
+Alternatives: the blueprint's 60 second cache for every token class with an explicit bypass for critical revocations.
+Reason: a bypass list needs every process to learn which tokens are critical, which is the same distribution problem revocation is meant to solve. Restricting the cache by class makes the rule local and testable: AUTH-C-026 (revocation is immediate) holds for every credential that can act without a human watching.
+Cost: one indexed primary-key lookup per agent or worker request.
+
+## 2026-09-29: test timeouts are 30 seconds
+An auth test failed once on a 5 second query timeout while the shared host had a load average above 30. All integration test connection timeouts are now 30 seconds. Two consecutive runs of the auth suite passed. TEST-C-021 says zero flaky tests, so a failure that does not reproduce is treated as a flake to fix, not to rerun past.
+
+## 2026-09-29: progressive delay with a cap, not lockout, and per-process limits
+Choice: after three free failures the wait doubles from one second up to a five minute cap, per client address and per account. Success clears it. Ten idle minutes forgive it.
+Reason: a hard lockout lets anyone lock a victim out by failing on purpose (AUTH-T-006 is about stuffing, but lockout is its own denial of service). A capped, growing delay slows a guesser to about 12 tries an hour and costs a victim at most five minutes.
+Known limit: counters live in each process. Behind N servers the effective ceiling is N times higher until a shared limiter exists. The blueprint's version has the same limit. Listed in the plan as open work.
+Test method: the limiter was mutation-tested. Twelve of fourteen mutants died on the first pass. The two survivors exposed real gaps (the reset window at check time and which of two waits the guard reports), so two tests were added and every mutant now dies.
+
+## 2026-09-29: agents are managed by humans only, and never gain scopes their manager lacks
+Choice: `AgentRegistry` requires a `User` principal with `agent-registry:write` to register, rescope, or disable an agent and `agent-registry:issue` to mint a token. It also refuses any scope the human does not hold, at registration, at rescoping, and again at issue. A disabled agent stays disabled: a new registration is the only way back.
+Alternatives: let a scope holder of any class manage agents; allow re-enabling.
+Reason: AUTH-D-003 says only humans register agents and no self-escalation. Without the subset rule, registering an agent would be a way around any permission the registering human lacks. Without a human-only rule, a compromised agent holding the registry scope could spawn more.
+Not built: how an agent proves who it is to ask for a token. Today a human mints it. Daily re-authentication (AUTH-C-027) waits on a credential for agents from `melt-cred` leases.
+Mutation testing: six authorization mutants (skip the human check, skip the scope check, skip the subset check, skip the disabled check, skip revoke on rescope, skip revoke on disable), all killed.
+
+## 2026-09-29: twin isolation is a property of the process environment, not of a scope
+Choice: a twin credential carries a `twin` claim. Each process runs in an `Environment`: production refuses any token with a twin claim, and a twin process accepts only tokens for exactly that twin and refuses production tokens. The check runs in `verify`, before any store lookup, so a token in the wrong environment is neither consumed nor cached.
+Alternatives: mark twin access with a scope such as `twin:t1` and let handlers check it. Earlier planning said "twin is a scope on any class".
+Reason: a scope has to be checked by every handler, and one forgotten check reaches production. An environment check at the authentication boundary is a single place. So the plan's earlier wording is superseded: twin is a claim enforced at the boundary, on any credential class.
+Also: twin credentials are capped at one hour, cannot be delegated tokens, cannot mint further twin credentials, and cannot mint scopes the requester lacks.
+Seven isolation mutants (production accepts twin tokens, twin accepts other twins, twin accepts production tokens, check after the store, no one-hour cap, twin mints twins, no subset rule) all killed.
+
+## 2026-09-29: dual attribution added to the audit record
+`AuditEntry` gained `on_behalf_of`, `ActorKind` gained `Worker`, and the audit table has an `on_behalf_of` column and a `worker` actor kind. `Accessor::worker(worker, person, justification)` builds the pair. Nothing was deployed yet, so the table definition was changed in place. Once any environment exists, changes like this go through layer three.
+
+## 2026-09-29: the queue's claim token changes on every claim, and every in-flight step checks it and the expiry
+Choice: `claim_token` is a new UUID on each claim. `start`, `submitting`, `complete`, `heartbeat`, and `fail` all require the token and a claim that has not expired. Finishing clears the token, so it is single use.
+Reason: TQ-T-001 asks that a worker crash after claiming neither strand the task nor let it run twice. The sweep handles the first half. The token handles the second: a worker that was swept and wakes later holds a dead token and cannot report on a task someone else now owns.
+Test method: mutation testing found a real gap. The expiry check inside `complete` and `fail` was untested, because the first expiry test only exercised `start`. A test now walks a task into each in-flight state, expires the claim, and tries every transition. All expiry mutants die.
+Also: the notify trigger uses `CREATE OR REPLACE TRIGGER` (Postgres 14 and later), so layer two needs no `DROP`.
+Not built yet: per-agent-type read views (TQ-D-004), the SSE fan-out and the create-task endpoint (need the HTTP decision), cron and webhook dispatch (TQ-D-007, TQ-D-008), and the startup refusal of database settings in workers (TQ-C-008, which belongs in `melt-worker`).
+
+## 2026-09-29: the worker talks to an `Api` trait, and no runtime signal handling is in the crate
+Choice: `melt-worker` defines an `Api` trait (claim, start, heartbeat, submitting, complete, fail, audit) and a blocking loop with threads and a permit count. It has no HTTP client and no signal handler yet. The API server side and the HTTP client wait on the buy-versus-build decision listed in `docs/blockers.md`. `Shutdown::trigger` is what a signal handler will call.
+Tests use a thin adapter from `Api` to the real queue on real Postgres, standing in for the API server. That is the boundary where the real system splits, so the adapter is not a mock of anything the worker depends on internally.
+Guard: a test reads `Cargo.toml` and the source and fails if the worker gains a database crate or names one, which is WORKER-X-001 as a lint.
+
+## 2026-09-29: mutation testing of the worker found three test defects, all fixed
+1. Two tests watched for a condition in a loop with no deadline. A regression turned a failure into an endless hang, and one did. Every watcher now uses `stop_when`, which triggers shutdown after 90 seconds and reports what it was waiting for.
+2. The environment test dumped the whole environment through a 1 KiB output cap. On a host with a large environment a leak fell past the cap and went unseen, so removing `env_clear` survived. The test now asks for single variables with `printenv NAME`, whose exit status cannot be truncated.
+3. Nothing showed that a worker which lost its claim avoids submitting at all, because the queue's token check rejected the stale submit and hid the difference. A counting API now proves zero submit calls.
+Rule for the loop: a test that waits must have a deadline, and a test that inspects captured output must not depend on a cap it can exceed.
+
+## 2026-09-29: melt-etl persists and commits in one transaction because the sink is Postgres
+Choice: the runner writes a batch's rows, its manifest, and the new committed cursor in one transaction. The blueprint's "commit is the last write" (ETL-D-010) holds trivially for a same-database sink. A `Hooks::before_commit` extension point runs after the writes and before the cursor update, and refusing there rolls everything back. That is how the crash test reproduces "killed after persist, before commit".
+Not built: a sink in another store. That needs a two-phase order (persist to the other store idempotently, then commit the journal last) and a test where the crash lands between the two. ETL-C-008 (cross-store crash recovery) stays pending for that reason.
+`VecSource` ships in the crate as a reference adapter and the test source. It implements the same `Source` trait a real adapter does.
+
+## 2026-09-29: ETL mutation testing found two gaps in cursor tests, both closed
+1. The SQL guard that stops the committed cursor moving backward was redundant with a check in Rust, so removing it changed nothing any test saw. It exists for the case the Rust check cannot see: another writer moving the cursor between a batch's writes and its cursor update. A test now makes exactly that happen from a second connection and requires the runner to fail and roll back rather than rewind.
+2. No test ever produced a batch wholly behind the committed cursor, so skipping the update for such batches was untested. A test now uses an overlap larger than the batch size.
+Two other mutants first reported "pattern not found" because rustfmt had reflowed the source. A mutation script that reports "not found" is a script bug, not a pass, so all four were re-run against the reformatted text and killed.
+
+## 2026-09-29: melt-runbook parses YAML with serde-saphyr, superseding the in-house parser decision
+Choice: `serde` and `serde-saphyr`. serde-saphyr is the parser workctl itself uses, so a file that parses here parses there.
+Supersedes the 2026-09-29 entry that planned a restricted-subset YAML parser inside melt. That plan predates the buy-versus-build ruling. A YAML parser is a general-purpose library with a mature crate, so it is bought.
+Step ids are now `<env>:<name>`, so the two steps that appear in both stage and prod (baseline and preflight) have distinct ids, and the id itself carries the environment the validator checks against `runs-on`.
+Mutation testing: 19 of 20 rule mutants died on the first pass. The survivor was a redundant condition in the code (two checks that caught the same cases), so the code was simplified and the mutant then died.
+
+## 2026-09-29: the runbook engine checks promotion twice, on purpose
+The parse-time validator proves a runbook is shaped correctly. It cannot prove a migration is authorized for this digest. The engine therefore checks the chain again at run time from sealed records, because a scheduler can skip a step and a file can be edited.
+Records are sealed with the KMS and bound to kind, runbook, digest, and step, so moving or editing one makes it refuse to open. The body is also checked against its filed name. A test now forges a body under the right key and context to prove that check.
+Mutation testing: 3 of 16 mutants survived the first pass. One test could not tell the promotion check from the needs check, so it now asserts the message names the stage step. One condition was dead code (a step is not in its own closure), so it was removed. One check had no test, so a forgery test was added.
+
+## 2026-09-29: the runbook CLI treats "human" as "has a terminal"
+`melt runbook attest` only counts as a human when stdin is a terminal. An agent or a script has no terminal, so it cannot attest a gate. The operator name and scopes come from `MELT_OPERATOR` and `MELT_OPERATOR_SCOPES`, which anyone with shell access can set. That is a known gap, not a security claim. The fix is to verify a user token through melt-auth, which waits for the HTTP layer.
+Mutation testing: 2 of 4 mutants survived first. The empty-setting rule and the scope pass-through had no test, so an empty-setting case and a full walk to the production cutover gate were added. Both mutants now die.
+
+## 2026-09-29: telemetry uses the tracing crate and no OpenTelemetry crate
+App code emits spans and events through `tracing`, which is the ubiquitous Rust API. It is bought, with `tracing-subscriber` limited to its `registry` feature. The bridge to `episodes` rows is written in melt, about 300 lines, because melt's rows are already the OTLP data model. The `opentelemetry` crates would add a large tree for no gain.
+W3C `traceparent` parsing is written in melt. It is 60 lines, strict about lowercase hex and non-zero ids, and its output is safe inside a SQL comment.
+Mutation testing: 11 of 13 mutants died first. The survivors were the version-character check and the clock-step guard on span end. The guard became a small function with its own test.
+
+## 2026-09-29: the probe core is built before its HTTP transport
+The `melt-http` decision is open, so the probe core takes a `Transport` trait and tests against a fake. The core holds everything that matters for safety: input validation, trace start, judging, and what may reach telemetry. The HTTP transport becomes one small implementation of the trait later.
+A probe holds real credentials, so its rows carry only the method, the URL without credentials, query, or fragment, the status, and the timing. Failure messages never echo a body.
+Mutation testing: 17 of 19 mutants died first. One survivor was a backward clock step, which now has a test. The other was an equivalent mutant (`threshold.max(1)`), so the redundant code was removed.
+
+## 2026-09-29: recovery uses Argon2id over phrase and second factor, sealed by the melt-cred envelope
+The blueprint says to buy the `bip39` crate. The phrase format is 60 lines plus the word list, and the deps budget already listed the BIP-39 wordlist and checksum as written in melt. The word list is data taken from the `@scure/bip39` package on this machine, and a test pins its SHA-256 to the standard list. Official test vectors pass.
+The sibling smart-crm code derives its key with PBKDF2 over an Argon2 string with the entropy as salt. Melt uses one Argon2id call with a random stored salt instead, because a salt derived from the secret gives every user with the same inputs the same key. Argon2 is a named exception crate, so it is bought. The seal reuses the melt-cred envelope, so melt-auth adds no direct use of AES.
+The refusal is one opaque error for every failure, so the response cannot tell an attacker which input was wrong.
+Mutation testing: 5 of 22 mutants survived first. Three were redundant code (a lanes check that Argon2 repeats, a length guard with no cost effect) and were removed or tested through a new path. The rest needed a weak-cost shard built with the correct key, a forged sealed value, and a seven-character second factor.
+
+## 2026-09-29: recovery is one transaction with the audit written first
+The order is rate limit, audit the attempt, verify, audit the success, then a transaction. The audit writes come before the change, so a change never happens without a record. The transaction holds the spend, the device revoke, and the grant, so a device store that fails leaves the person able to try again with the same phrase.
+Devices are notified inside the transaction, before the commit. A commit failure after notification is possible and tells a person about a recovery that did not complete. That is the safer error than the reverse. A device that cannot be reached is audited and does not block recovery, because a lost phone is the reason people recover.
+A phrase is single-use: success deletes the shard, and the person enrolls a new one after re-enrolling a passkey.
+Mutation testing found three weak spots the first tests missed: the audit-first order for a wrong attempt, a failing success audit, and a shard replaced between verification and spending. The last two are tested with triggers in the audit database that refuse or stall one action. An unknown user's cost is tested by comparing timings with a factor of two, which passes with the decoy and fails without it.
+
+## 2026-09-29: per-type views are read paths, and a missing view means an unregistered type
+The API reads status and pending counts through `task_queue_view_<type>`. Claiming still updates the base table, because a view cannot carry the claim's row lock and token. The blueprint asks that workers never see sensitive columns, and the view is one of two layers: the API decides what a response holds, and the view keeps sensitive columns out of the query results that feed it.
+A type with no view is refused rather than falling back to the table. Adding a type is then a deliberate step, as the blueprint intends.
+Mutation testing: 9 of 10 died first. The survivor was the `GRANT`, because default privileges already give the app role access. A test now uses a fresh role that has only the view grant, and proves it reads the view and is denied the base table.
+
+## 2026-09-29: flags keep times as unix seconds and enforce the 30 day rules twice
+The blueprint asks for a scheduled disable date as a database field. Times are stored as unix seconds, so tests inject a clock and hit the exact boundary second. Both 30 day rules are checked in the code, for a useful message, and by table constraints, so a direct insert cannot break them.
+Archiving, re-enabling, and the scheduler flip each run as one update whose WHERE clause names the state it expects, inside a transaction with its event. Two schedulers or two archivers cannot both win.
+Mutation testing: 4 of 23 mutants survived first. Two were hidden by the table constraint returning the same error class, so tests now assert the message from the code check. One was the boundary second of a complaint. One was a race that needed a slow update trigger to open the window.
+
+## 2026-09-29: "untracked" is never "unused" in the prune report
+A surface that has never emitted an event blocks its feature. A feature seen on only one kind of surface blocks too, and so does one with a surface declared inside the lookback window. Each gives a reason in the report. This turns the blueprint's analytics blind spot (PRUNE-T-004) into a stop rather than a guess.
+Events carry only feature, surface, time, and a synthetic flag. There is no user column, so usage data cannot become personal data. A test pins the column list.
+The recorder role is insert-only from `init`, but default privileges let it insert into every table. A trigger on `usage_surfaces` refuses it there, since a re-run of `init` would undo a REVOKE and a trigger survives.
+Mutation testing killed all 25 mutants on the first pass. The tests were written with the mutation targets in mind: each window edge, each annotation age, and each block reason has its own case.
+
+## 2026-09-29: the blueprint's example workflows would hang the merge queue, and the ruleset names differ
+`melt doctor` was written to require `merge_group` triggers on every required check. Run against the blueprint's own example workflows, it found three that lack one (checklist, depends-on, conflicts). A required check that never runs in the merge queue holds the queue forever. The melt templates add the trigger and skip the pull-request-only logic in that context. The blueprint should get the same fix, but melt does not send changes to sibling repos, so this is recorded here only.
+The blueprint's ruleset example requires `clippy`, while its rule PROCESS-C-020 names `lint`, and the example leaves out `depends-on`, which PROCESS-C-023 requires. Melt follows the rules: twelve checks named build, lint, format, unit, integration, e2e, coverage, checklist, depends-on, issue-checklist, conflicts, and single-issue.
+The blueprint's Rust workflow examples are placeholders whose job is named `noop`, so no check would ever report `build`. Melt writes real commands for build, lint, format, unit, and integration, using the same cargo commands as `scripts/verify.sh`. E2e and coverage stay placeholders, and doctor warns about them each time.
+Mutation testing: 3 of 26 mutants survived first (the queue rule missing, the merge-queue workflow trigger, and one that needed a differently formatted pattern). Tests were added for each and all die.
+
+## 2026-09-29: the IMAP client is written in melt, plain-only for now, and a test found a real stall
+IMAP is a protocol client for one vendor-neutral protocol, in the same class as `melt-pg`, so it is written in melt. TLS is a named exception (`rustls`) and is not built. Until it is, a host that is not loopback is refused, so a password never crosses a network in the clear. This is the same rule the Postgres tests follow.
+The first sparse-mailbox test found a real defect: windows as wide as the batch and a cap on windows meant a mailbox with a long run of expunged UIDs returned an empty batch, and the runner would read that as "done" and stop for good. Windows now double when empty, and the loop cannot end at a gap. UIDNEXT above the 32 bit range is refused, which keeps that loop short.
+The sibling smart-crm Greenmail helper starts the server with `-Dgreenmail.auth.disabled=false`. In Greenmail the property's presence disables authentication, so every password was accepted. That test setup never tested a login failure. The melt helper leaves the property out and a test proves a wrong password is refused. This should be fixed in that repo, and melt does not send changes to siblings, so it is recorded here only.
+The helper also waits for a working login and not only for the banner, because the account appears a moment after the port opens.
+Mutation testing: 9 of 31 mutants survived the first pass, and 2 patterns did not match after formatting. Tests were added for stray FETCH responses, unsorted and repeated SEARCH results, a non-OK greeting, a flood of untagged lines, a missing or impossible UIDNEXT, a window that grows past the batch, a failed batch dropping the connection, and identity opening a fresh connection. One guard was unreachable once UIDNEXT was bounded, so it was replaced by the bound.
+
+## 2026-09-29: fixtures are recorded from live traffic with an allowlist, and the shape is taken before scrubbing
+A recorded response is only useful if it is safe to commit. Headers pass an allowlist (content-type, date, etag, cache-control, retry-after, link) instead of a denylist, so a credential header nobody thought of never reaches disk. The body goes through the same scrubber as telemetry. The shape is computed from the raw body before scrubbing, because a scrubbed number becomes text and would look like drift on every refresh.
+`melt lint-tests` is a text search like the blueprint's own grep, and it also fails on the banned word in a comment. Melt's own fake IMAP server is not a double in this sense: it is a server that speaks the protocol on a real socket, and the tests are named for that. The banned words are built from parts in the lint's own tests so the lint passes on itself, and the lint now runs in `scripts/verify.sh` so it holds for melt too.
+A test found a real defect: a fixture dated inside the clock-skew allowance made the age subtraction overflow. It now saturates.
+Mutation testing: 8 of 63 mutants survived or did not match after formatting. Tests were added for a body one byte over the limit, a status of 600, and the faux dev-dependency, and the rest were re-run against the formatted text.
+
+## 2026-09-29: the scrubber is judged by an adversarial suite, and over-redaction counts as a failure too
+The old scrubber matched four patterns and a key list. Writing hostile cases before touching it showed real gaps: a full stop after an address left the address in place (the domain "example.com." ended with a dot, so the match was refused), every encoded form of `@` passed through, a letter that lowercases to two characters made the name pass skip itself, a card stored as a JSON number was untouched, and an address used as a JSON key was kept. Two more defects were speed: repeated `@` and dashes made the pattern pass quadratic, so a 50 KB log line could hold a logging thread for half a minute. It is linear now, with a 40 character cap on a digit run.
+Header names such as Authorization and Cookie take the whole line as their value, because a scheme and token, or many cookies, follow. Other names take one value. Short names (`sid`, `pin`, `otp`, `pwd`, `ssn`, `dob`) match only as a whole name, so `sidebar=open` and `pinned=true` survive. A table of ordinary text must come through unchanged, so a change that redacts too much fails as surely as one that leaks.
+Embedded JSON is parsed and re-serialised, so its spacing may change. That is the price of judging keys as keys.
+Known survivors, all equivalent: trimming only some trailing punctuation from an address still redacts everything that matters, and the JSON guard that skips strings over 64 KiB or not starting with a bracket falls back to the name-value pass with the same result.
+
+## 2026-09-29: the dependency and architecture documents are enforced by `melt check`
+A document that no tool reads drifts. The lints read each workspace manifest line by line, and they fail the gate when a direct dependency has no line in the dependency document or a crate is missing from the architecture document. On its first run against melt itself it found four gaps: `glob`, `serde-saphyr` (in two crates), and `melt-runbook`. Those had been added over many iterations without a matching line.
+Only direct dependencies are required to have a line, since transitive ones are covered by the crate that pulls them in. Names match as whole words, so `serde` is not satisfied by `serde_json`. The manifest reader does not resolve `workspace = true` inheritance. Melt uses none, and an app that does would still be held to naming each dependency.
+Mutation testing: 8 of 23 mutants survived the first round. They were the `path=` spelling, examples needing no architecture entry, the suffix and exact names on both sides of the web and server split, and a no-op mutant of my own. Tests were added for each and all die.
+
+## 2026-09-29: init-host derives everything from the phrase and never leaves it anywhere
+The blueprint's init-host is a shell script in the sibling repos, and the requirement is that the mnemonic reaches no child process and is unset afterwards. Written as one Rust process that starts no children, the requirement holds by construction, and a guard test reads the module source to keep it so. The phrase comes from standard input, because argv shows in process listings and the environment is inherited.
+Secrets are derived, not stored in a database: the only root is the phrase. HKDF binds each output to a purpose and an epoch, so a role password can never equal the master key or another role's password. The salt is a fixed label, since the entropy is already 256 bits of secret. A new epoch rotates the passwords in the database and the files in one run.
+The run proves each derived password by logging in before it writes a file, so a host is never left holding secret files that do not work. A write failure removes the files already written.
+Mutation testing: 6 of 21 mutants survived first. Tests were added for refusing to overwrite a secret, a role that cannot log in (made real with `connection limit 0`), cleanup after a write fails at each file, the key file's version equalling the epoch, and the master key being the derived one.
+
+## 2026-09-29: manifests are generated and also checked by rules that any manifest must meet
+A generator alone proves nothing about what a team later edits. The checker takes any manifest set, generated or not, and reports each rule it breaks by resource, and `emit` runs it on its own output as a self-test. Each rule has a test that breaks exactly that one thing and expects exactly one finding.
+Two choices came from the tests. A name such as `MELT_SECRETS_DIR` or `DB_PASSWORD_FILE` is a pointer to a mounted secret, which is the safe way to pass one, so names ending in `_DIR`, `_FILE`, or `_PATH` are exempt from the plain-secret rule. And a NetworkPolicy that lists no ports allows every port, so it counts as opening the database port.
+The rules are about what a manifest says. Whether a cluster enforces them is checked again against the live cluster by the deploy step. The ledger notes say "manifest level" so nobody reads them as live proof.
+A plain NetworkPolicy cannot limit egress to named hosts, so WORKER-C-024 needs a CNI with FQDN policy and stays pending.
+Mutation testing: 9 of 42 mutants survived or did not match first. Tests were added for two equal probe paths that hold no banned word, a default-deny that carries an egress rule, a frontend selector qualified by a namespace or an IP block, and the exact digest and image-name shapes.
+
+## 2026-09-29: jobs are their own component, not a kind of frontend
+The scheduler and the queue sweep need the database, and the worker may not have it. Labelling job pods as the frontend would have given them database access, but it would also have put them behind the frontend Service, so a request could land on a job. Jobs are a third component with their own label. The database policy admits the frontend and jobs by name, and the checker accepts exactly those two selectors, so a worker added later is still refused.
+Each job has its own service account and Secret, like every other workload, and the checker holds it to the same rules. Probes do not apply to a run-to-completion pod, and `concurrencyPolicy: Forbid` stops a slow sweep from overlapping the next one.
+Mutation testing: 16 of 18 job mutants died at once, and the two that the formatter hid were run again and died.
+
+## 2026-09-29: unused dependencies are found by name in the crate's own source, with a written exemption
+A real unused-dependency tool needs a compiler pass. The lint asks a simpler question: does the crate's own source ever name the dependency? Run on melt, it found only the wham demo shell, which is wired for its future adapter. That low noise is why a text search is enough for now. The cost is a false negative when a dependency is named only in a comment, and a false positive when a dependency is used only through a macro that hides its name. Both are rare, and an exemption with a reason handles the second.
+The exemption lives in the manifest, next to the dependency, so a reader sees why it stays.
+Mutation testing: 2 of 10 mutants survived first: an empty exemption list and the lint being left out of `check_all`. Tests were added for both.
+
+## 2026-09-29: the prune report command stops on a malformed annotation
+The report exists to protect features from wrongful removal. An annotation that the scanner cannot read is the exact case that would let a protected feature appear as a candidate, so the command fails with the file and line instead of skipping it. The password comes from standard input like every other melt secret input.
+Mutation testing: 5 of 15 mutants survived first, one of them equivalent (`Vec::new()` against `vec![]`). Tests were added for the file limit at its boundary, the trimming of comma lists, and the word "never" for a surface with no real use.
+
+## 2026-09-29: support recovery is approval plus a wait, and the person can always say no
+The blueprint's rule is that support-assisted recovery needs M-of-N operator approval. The flow enforces the two-person rule structurally: M is at least two, an operator approves once, the requester and the target cannot approve, and only a human with the scope counts. A waiting period follows the last approval, because the real owner is the only one who can tell a legitimate request from a takeover, and the wait is what gives their devices time to show the notice. Any enrolled person or any approver can cancel during it.
+Completion is the same transaction as self-recovery: claim the request, revoke every device, file one grant. It is audited first, and a device store that fails leaves the request open for a retry. A request lapses after its window so an old approval cannot be used months later.
+This is the approval form of M-of-N. AUTH-D-006 asks for the key itself to be split with a secret sharing scheme, which needs the KMS work and is a separate slice. AUTH-C-019 asks only for a tested M-of-N approval flow for one privileged operation, so it is marked, with the note.
+Mutation testing: 5 of 30 mutants survived first. Two were early exits whose only visible effect is an extra audit entry, so tests now count audit entries. One was a race guard, which needed a slow update trigger to open the window. One was a second cancel, which now checks that it says nothing. The rest did not match after formatting and were re-run.
+
+## 2026-09-29: Shamir sharing is bought and wrapped, and the wrapper adds what the crate leaves out
+The user's rule is that melt does not write cryptography. Secret sharing is a construction over a finite field, and the mature crate is `blahaj`, the maintained fork of `sharks` that fixed a bias in how the random polynomial was made. Melt buys it and wraps it. The crate rebuilds from whatever shares it is handed and returns garbage without complaint when one is wrong, so the wrapper adds a checksum to each share, the set and the parameters in each share's header, a verifier appended to the secret, and safe limits (M of at least 2, N of at least 3, per the blueprint's 2-of-3 minimum).
+The crate's field arithmetic is trusted only after a test that recovers a secret from shares computed independently in Python over the 0x11d field. It passed, so the crate does what it says.
+`use_once` takes the key by value, so a second use is a compile error rather than a rule someone must remember. The session is in one process. It cannot tell whether two holders sit on separate devices, and the module says so.
+Mutation testing: 13 of 55 mutants survived first. Tests were added for a threshold above the share count, shares that share a set but disagree on M, N, or length, the data length bounds, forged headers, and the index order of extra shares. Two dead guards were removed. Wiping the shares after a rebuild has no black-box effect, and one duplicate early exit has none either.
+
+## 2026-09-29: TLS trust is one explicit authority, and plain text is never the fallback
+`melt-pg` gained TLS through `rustls`, the named exception for TLS. The design removes the ways TLS usually goes wrong. Trust is one authority the caller passes as PEM, so there are no system roots to widen it and no `danger` switch. A server that answers `N` to the TLS request is an error, so an attacker who strips the answer cannot force a downgrade. A certificate for the wrong name, or from another authority, fails the handshake before the password is sent, because the startup message comes after the handshake.
+The plain `connect` stays for a trusted network and for the many existing call sites, and TLS is a separate constructor rather than a field on `ConnectOptions`, which avoids editing every struct literal in the workspace. The cost is that a caller has to choose it. A later slice can make the app's config always pick TLS.
+The `ring` provider is used because `aws-lc-rs` needs a C toolchain and cmake at build time.
+Testing first failed because `openssl req -x509` makes a leaf certificate that is also marked as a CA. rustls refuses that as its own trust anchor, which is correct. The test helper now builds a real authority and signs a server certificate with it, the shape a cluster's private CA has.
+Mutation testing: all 8 mutants died, and the one that looked like a survivor was a no-op mutation of my own.
