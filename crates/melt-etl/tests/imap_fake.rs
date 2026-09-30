@@ -25,6 +25,7 @@ struct Mailbox {
     /// Make SEARCH answer with a UID outside the requested range.
     search_lies: bool,
     login_disabled: bool,
+    status_looks_like_literal: bool,
     uid_after_body: bool,
     long_line: bool,
     search_unsorted: bool,
@@ -79,6 +80,9 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
         st.log.push(logged.trim().to_string());
         match cmd.as_str() {
             "CAPABILITY" => {
+                if st.status_looks_like_literal {
+                    let _ = out.write_all(b"* OK status ends with {7}\r\n");
+                }
                 let extra = if st.login_disabled {
                     " LOGINDISABLED"
                 } else {
@@ -600,6 +604,14 @@ fn a_server_that_disables_login_is_refused() {
 }
 
 #[test]
+fn status_text_ending_in_braces_is_not_read_as_a_literal() {
+    let fake = Fake::start(7, msgs(&[1]));
+    fake.with(|m| m.status_looks_like_literal = true);
+    let mut source = fake.source();
+    assert_eq!(source.identity().unwrap(), "7");
+}
+
+#[test]
 fn a_response_line_without_an_end_is_cut_off_at_the_limit() {
     let fake = Fake::start(7, msgs(&[1]));
     let mut s = fake.source();
@@ -752,7 +764,12 @@ fn any_failed_batch_drops_the_connection_even_when_it_was_a_protocol_error_not_a
 
 #[test]
 fn a_greeting_that_is_not_ok_is_refused() {
-    for greeting in ["* NO server busy", "* BYE go away", "garbage"] {
+    for greeting in [
+        "* NO server busy",
+        "* BYE go away",
+        "* PREAUTH ready",
+        "garbage",
+    ] {
         let fake = Fake::start(7, msgs(&[1]));
         fake.with(|m| m.greeting = Some(greeting.into()));
         let mut s = fake.source();

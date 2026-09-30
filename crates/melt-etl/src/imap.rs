@@ -162,14 +162,20 @@ impl Session {
     /// Read one untagged response starting from its first line, following any literals.
     fn read_untagged(&mut self, first: Vec<u8>) -> Result<Untagged, ImapError> {
         let mut out = Untagged::default();
+        let is_fetch = String::from_utf8_lossy(&first)
+            .to_ascii_uppercase()
+            .contains(" FETCH ");
         let mut line = first;
         loop {
             let text = String::from_utf8_lossy(&line).into_owned();
-            let literal = text.strip_suffix('}').and_then(|t| {
-                let open = t.rfind('{')?;
-                let digits = t[open + 1..].trim_end_matches('+');
-                Some((open, digits.parse::<usize>().ok()?))
-            });
+            let literal = is_fetch
+                .then_some(text.as_str())
+                .and_then(|text| text.strip_suffix('}'))
+                .and_then(|t| {
+                    let open = t.rfind('{')?;
+                    let digits = t[open + 1..].trim_end_matches('+');
+                    Some((open, digits.parse::<usize>().ok()?))
+                });
             match literal {
                 Some((open, n)) => {
                     out.text.push_str(&text[..open]);
@@ -278,7 +284,12 @@ impl Session {
             uidnext: 0,
         };
         let greeting = s.read_line()?;
-        if !greeting.starts_with(b"* OK") && !greeting.starts_with(b"* PREAUTH") {
+        if greeting.starts_with(b"* PREAUTH") {
+            return Err(ImapError::Protocol(
+                "the server's PREAUTH greeting is unsupported".into(),
+            ));
+        }
+        if !greeting.starts_with(b"* OK") {
             return Err(ImapError::Protocol(
                 "the server did not greet with OK".into(),
             ));
