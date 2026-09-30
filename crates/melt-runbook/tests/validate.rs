@@ -269,6 +269,9 @@ fn inline_secrets_are_refused_by_key_name_and_by_shape() {
         ("HEADER", "Authorization: Bearer abc.def"),
         ("GH", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
         ("AWS", "AKIAABCDEFGHIJKLMNOP"),
+        ("MELT_CMD", "deploy --password hunter2"),
+        ("MELT_CMD", "deploy --token=abc"),
+        ("MELT_CMD", "deploy api_key=abc"),
     ] {
         let mut f = ok_flow();
         step(&mut f, "ci:code-readiness")

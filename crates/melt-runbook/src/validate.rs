@@ -99,7 +99,33 @@ fn looks_like_a_secret(key: &str, value: &str) -> bool {
         || value.starts_with("github_pat_")
         || value.starts_with("sk-")
         || (value.starts_with("AKIA") && value.len() == 20);
-    (named && !value.is_empty()) || shaped
+    (named && !value.is_empty())
+        || shaped
+        || (key == "MELT_CMD" && command_has_inline_secret(value))
+}
+
+fn command_has_inline_secret(command: &str) -> bool {
+    let Ok(words) = split_command(command) else {
+        return false;
+    };
+    words.iter().any(|word| {
+        let lower = word.to_ascii_lowercase();
+        [
+            "password",
+            "passwd",
+            "token",
+            "secret",
+            "credential",
+            "api-key",
+            "api_key",
+        ]
+        .iter()
+        .any(|name| {
+            lower == format!("--{name}")
+                || lower.starts_with(&format!("--{name}="))
+                || lower.starts_with(&format!("{name}="))
+        })
+    })
 }
 
 fn valid_repo_glob(entry: &str) -> bool {

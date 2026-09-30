@@ -144,6 +144,20 @@ fn zero_day_window_never_proposes_a_candidate() {
 }
 
 #[test]
+fn backdated_declaration_cannot_hide_recent_first_instrumentation() {
+    let env = Env::new();
+    env.declare("export", &TWO);
+    for (surface, _) in TWO {
+        env.recorder()
+            .record("export", surface, NOW - DAY, true)
+            .unwrap();
+    }
+    let result = env.report(&[], &[], &[]);
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.blocked[0].0, "export");
+}
+
+#[test]
 fn real_use_on_any_one_surface_makes_the_feature_active() {
     let env = Env::new();
     instrumented_unused(&env, "export");
@@ -274,10 +288,10 @@ fn a_surface_declared_inside_the_window_means_the_window_was_not_fully_observed(
         "{:?}",
         r.blocked
     );
-    // Declared exactly at the window start is fully observed.
+    // Declared and first observed exactly at the window start is fully observed.
     env.declare_at("exact", &TWO, start);
     for (s, _) in TWO {
-        env.recorder().record("exact", s, NOW - DAY, true).unwrap();
+        env.recorder().record("exact", s, start, true).unwrap();
     }
     assert_eq!(names(&env.report(&[], &[], &[]).candidates), vec!["exact"]);
 }
@@ -296,6 +310,22 @@ fn a_current_dormant_annotation_protects_a_feature_until_its_dependency_ships() 
     // A note about a different feature protects nothing.
     let r = env.report(&[note("other", "x", 1)], &[], &[]);
     assert_eq!(names(&r.candidates), vec!["export"]);
+}
+
+#[test]
+fn a_current_annotation_wins_regardless_of_scan_order() {
+    let env = Env::new();
+    instrumented_unused(&env, "export");
+    let stale = note("export", "old-dependency", 181);
+    let current = note("export", "new-dependency", 1);
+    for notes in [
+        [stale.clone(), current.clone()],
+        [current.clone(), stale.clone()],
+    ] {
+        let result = env.report(&notes, &[], &[]);
+        assert_eq!(names(&result.dormant), vec!["export"]);
+        assert!(result.blocked.is_empty());
+    }
 }
 
 #[test]
