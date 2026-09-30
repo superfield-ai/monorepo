@@ -59,6 +59,7 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
         .unwrap_or_else(|| "* OK fake IMAP ready".into());
     let _ = out.write_all(format!("{greeting}\r\n").as_bytes());
     let mut authed = false;
+    let mut selected = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -102,7 +103,8 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     let _ = write!(out, "{tag} NO [AUTHENTICATIONFAILED] bad credentials\r\n");
                 }
             }
-            "EXAMINE" if authed => {
+            "EXAMINE" if authed && rest == "\"INBOX\"" => {
+                selected = true;
                 if st.flood {
                     for _ in 0..100_001 {
                         let _ = out.write_all(b"* OK note\r\n");
@@ -123,7 +125,7 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     st.uidvalidity,
                 );
             }
-            "UID" if authed => {
+            "UID" if authed && selected => {
                 let mut sub = rest.splitn(2, ' ');
                 let (verb, args) = (
                     sub.next().unwrap_or("").to_ascii_uppercase(),
@@ -283,6 +285,41 @@ fn identity_is_uidvalidity_and_the_stream_key_names_account_and_mailbox() {
     let mut s = fake.source();
     assert_eq!(s.identity().unwrap(), "3857529045");
     assert_eq!(s.key(), "imap:acct-7:INBOX");
+}
+
+#[test]
+fn the_fake_requires_the_requested_mailbox_to_be_examined() {
+    let fake = Fake::start(7, msgs(&[1]));
+    let mut wrong = ImapSource::new(ImapConfig {
+        account: "acct-7".into(),
+        host: "127.0.0.1".into(),
+        port: fake.port,
+        user: USER.into(),
+        password: Redacted::new(PASS.into()),
+        mailbox: "OTHER".into(),
+        timeout: Duration::from_secs(10),
+        max_message_bytes: 1024,
+    })
+    .unwrap();
+    assert!(wrong.identity().is_err());
+
+    let mut stream = TcpStream::connect(("127.0.0.1", fake.port)).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    write!(
+        stream,
+        "m1 LOGIN \"{USER}\" \"{}\"\r\n",
+        PASS.replace('\\', "\\\\").replace('"', "\\\"")
+    )
+    .unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("m1 OK"), "{line}");
+    stream.write_all(b"m2 UID SEARCH UID 1:1\r\n").unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("m2 BAD"), "{line}");
 }
 
 #[test]

@@ -366,8 +366,8 @@ impl Session {
         let mut lo = after.saturating_add(1);
         let mut width = (limit as u64).clamp(1, MAX_WINDOW_WIDTH);
         let mut found = Vec::new();
-        // Each window that finds something moves toward `limit`, and each empty one doubles the width, so this ends
-        // in at most `limit` plus about twenty-four rounds, however sparse the mailbox is.
+        // Each nonempty window adds at least one UID. Empty windows grow to MAX_WINDOW_WIDTH;
+        // traversing the entire sparse 32-bit UID space can still take about a million searches.
         loop {
             if lo > top || found.len() >= limit {
                 return Ok(truncated(found, limit));
