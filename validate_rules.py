@@ -6,7 +6,7 @@ import os
 import sys
 from collections import defaultdict
 
-RULES_DIR = "/home/lucas/calypso-blueprint/rules"
+RULES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules")
 passed = []
 failed = []
 
@@ -24,6 +24,8 @@ all_files = sorted(
     glob.glob(os.path.join(RULES_DIR, "blueprints", "*.yaml")) +
     glob.glob(os.path.join(RULES_DIR, "implementations", "**", "*.yaml"), recursive=True)
 )
+if not all_files:
+    fail(f"No rule files found under {RULES_DIR}")
 file_data = {}
 parse_errors = []
 for f in all_files:

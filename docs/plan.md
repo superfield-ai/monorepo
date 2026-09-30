@@ -58,4 +58,4 @@ This is the working plan for expanding Blueprint from a rule catalog into a sour
 
 ## Immediate next work
 
-Start with the source inventory and task contracts. Those determine what examples need labels and what either model must learn to do; model architecture and training infrastructure follow from that evidence.
+The [source inventory](source-inventory.md) and [draft task contracts](task-contracts.md) now define the initial corpus and labeling targets. Next, review source rights, label a representative pilot set, choose two target harnesses or CLIs, and set numerical acceptance thresholds from that evidence. Model architecture and training infrastructure follow from those decisions.

@@ -16,6 +16,9 @@ The planned runtime will expose a tested OpenAI-compatible API so message-based 
 - [Scope](docs/scope.md): purpose, deliverables, boundaries, and open decisions.
 - [Plan](docs/plan.md): sequenced work and completion criteria.
 - [Research program](docs/research-program.md): ranked model architectures and the experiments that will compare them.
+- [Source inventory](docs/source-inventory.md): current catalog, provenance, and data-use gaps.
+- [Task contracts](docs/task-contracts.md): initial labeled tasks for guidance and typed decisions.
+- [Rule source export format](docs/dataset-format.md): reproducible rule records and provenance manifest.
 - [`rules/blueprints/`](rules/blueprints/): general principles, patterns, threats, and checks.
 - [`rules/implementations/`](rules/implementations/): language specific implementations of blueprint rules.
 - [`rules/graph.yaml`](rules/graph.yaml): generated index of rule relationships.
@@ -23,4 +26,4 @@ The planned runtime will expose a tested OpenAI-compatible API so message-based 
 
 ## Existing tools
 
-`generate_graph.py`, `generate_changelog.py`, and `validate_rules.py` support the current rule catalog. The `web/` directory contains a rule graph viewer. Dataset, model, and agent runtime workflows will be added as the plan progresses.
+`generate_graph.py`, `generate_changelog.py`, `validate_rules.py`, and `export_rule_records.py` support the current rule catalog and its source export. The `web/` directory contains a rule graph viewer. Labeled dataset, model, and agent runtime workflows will be added as the plan progresses.
