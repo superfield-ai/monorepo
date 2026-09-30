@@ -295,11 +295,14 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
 
     // 4. SubmitRun (submit_step)
     let step_key = "idemp-key-step-1".to_string();
-    let err = client
+    let res = client
         .submit_step(spec.clone(), step_key.clone(), exec_id, "step1".to_string())
         .await
-        .expect_err("expected an error");
-    assert!(err.to_string().contains("unsupported"));
+        .expect("SubmitRun");
+    assert_eq!(
+        res.attempt_status,
+        Some(forge_flowd_protocol::AttemptStatus::Ready)
+    );
 
     // 5. GetExecution
     let exec_state = client.get_execution(exec_id).await.expect("GetExecution");
@@ -398,8 +401,8 @@ async fn test_sequential_workflow_holds_slot_and_opaque_ci_commands() {
         other => panic!("expected ResourceExhausted, got {:?}", other),
     }
 
-    // Step 1 runs and fails as unsupported
-    let err = client
+    // Step 1 runs successfully now
+    client
         .submit_step(
             spec.clone(),
             "step1-key".to_string(),
@@ -407,8 +410,7 @@ async fn test_sequential_workflow_holds_slot_and_opaque_ci_commands() {
             "step1".to_string(),
         )
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("unsupported"));
+        .expect("submit_step");
 }
 
 #[tokio::test]
