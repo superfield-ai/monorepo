@@ -130,7 +130,10 @@ impl Assembly {
         notice: Arc<dyn HolderNotice>,
         clock: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Result<Assembly, AssemblyError> {
-        if purpose.trim().is_empty() || purpose.len() > 200 {
+        if purpose.trim().is_empty()
+            || purpose.chars().count() > 200
+            || purpose.chars().any(char::is_control)
+        {
             return Err(AssemblyError::Refused(
                 "a session needs a purpose of up to 200 characters",
             ));
@@ -614,10 +617,15 @@ mod tests {
             )
         };
         assert!(open("ok", 60, 60).is_ok());
+        assert!(open(&"é".repeat(200), 60, 60).is_ok());
         for (label, res) in [
             ("empty purpose", open("", 60, 60)),
             ("blank purpose", open("  ", 60, 60)),
             ("long purpose", open(&"x".repeat(201), 60, 60)),
+            (
+                "control in purpose",
+                open("ticket\nforged log line", 60, 60),
+            ),
             ("zero session", open("p", 0, 60)),
             ("day and a second", open("p", MAX_SESSION_SECS + 1, 60)),
             ("zero key life", open("p", 60, 0)),

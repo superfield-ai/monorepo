@@ -148,7 +148,14 @@ pub(crate) fn parse_share(text: &str) -> Option<Parsed> {
     }
     let (threshold, shares, index): (u8, u8, u8) =
         (f[2].parse().ok()?, f[3].parse().ok()?, f[4].parse().ok()?);
-    if threshold < 2 || shares < threshold || index == 0 {
+    if threshold < 2
+        || shares < threshold
+        || index == 0
+        || index > shares
+        || threshold.to_string() != f[2]
+        || shares.to_string() != f[3]
+        || index.to_string() != f[4]
+    {
         return None;
     }
     let data = URL_SAFE_NO_PAD.decode(f[5]).ok()?;
@@ -529,9 +536,12 @@ mod tests {
         ] {
             assert!(parse_share(junk).is_none(), "{junk}");
         }
-        // Index zero, threshold one, and shares below the threshold are not valid headers even with a good checksum.
+        // Header numbers must be canonical and describe a possible share index.
         for header in [
             "0011223344556677:2:3:0",
+            "0011223344556677:2:3:4",
+            "0011223344556677:2:3:+2",
+            "0011223344556677:2:3:003",
             "0011223344556677:1:3:1",
             "0011223344556677:4:3:1",
             "00112233:2:3:1",

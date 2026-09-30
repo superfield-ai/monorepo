@@ -10,7 +10,7 @@ use melt_core::Redacted;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -169,7 +169,37 @@ impl Connection {
     fn connect_with(o: &ConnectOptions, tls: Option<&TlsConfig>) -> Result<Connection, PgError> {
         no_nul(&o.user)?;
         no_nul(&o.database)?;
-        let mut sock = TcpStream::connect((o.host.as_str(), o.port))?;
+        let mut sock = match o.timeout {
+            Some(timeout) => {
+                let deadline = Instant::now().checked_add(timeout);
+                let mut last_error = None;
+                let mut connected = None;
+                for address in (o.host.as_str(), o.port).to_socket_addrs()? {
+                    let remaining = deadline
+                        .map(|end| end.saturating_duration_since(Instant::now()))
+                        .unwrap_or(timeout);
+                    if remaining.is_zero() {
+                        return Err(PgError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Postgres connect deadline expired",
+                        )));
+                    }
+                    match TcpStream::connect_timeout(&address, remaining) {
+                        Ok(socket) => {
+                            connected = Some(socket);
+                            break;
+                        }
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                connected.ok_or_else(|| {
+                    PgError::Io(last_error.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::AddrNotAvailable, "no Postgres address")
+                    }))
+                })?
+            }
+            None => TcpStream::connect((o.host.as_str(), o.port))?,
+        };
         sock.set_nodelay(true)?;
         sock.set_read_timeout(o.timeout)?;
         sock.set_write_timeout(o.timeout)?;
@@ -571,6 +601,22 @@ mod tests {
             },
             server,
         )
+    }
+
+    #[test]
+    fn connect_respects_zero_deadline() {
+        let options = ConnectOptions {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "postgres".into(),
+            password: Redacted::new(String::new()),
+            database: "postgres".into(),
+            timeout: Some(Duration::ZERO),
+        };
+        assert!(matches!(
+            Connection::connect(&options),
+            Err(PgError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
     }
 
     #[test]

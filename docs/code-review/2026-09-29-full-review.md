@@ -205,3 +205,5 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] `data-3`, `data-5`, `data-8`, `data-11`, `etl-10`, `cli-16`.
 - [x] Sampled review: queue sweep audits only changed rows.
 - [x] Follow-up review: `new-pg-2`, `new-pg-5`.
+- [x] `pg-5`, `cred-9`.
+- [x] Follow-up review: `new-cred-4`, `new-cred-8`.
