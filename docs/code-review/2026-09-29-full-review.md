@@ -209,3 +209,4 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] Follow-up review: `new-cred-4`, `new-cred-8`.
 - [x] `runbook-10`.
 - [x] Follow-up review: `new-data-3`, `new-data-5`.
+- [x] Follow-up review: `new-test-2`.
