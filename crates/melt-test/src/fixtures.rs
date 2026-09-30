@@ -2,11 +2,10 @@
 //!
 //! Recording keeps only what a test needs. Headers pass an allowlist, so an `Authorization` or `Set-Cookie` header
 //! never reaches disk. The body passes the telemetry scrubber (emails, card and SSN patterns, bearer tokens, and
-//! sensitive keys). The URL loses its credentials, query, and fragment. The shape is taken from the body before
-//! scrubbing, so redaction does not look like drift.
+//! sensitive keys). The URL loses its credentials, query, and fragment. The shape is taken from the scrubbed body.
 
 use crate::shape::{drift, shape_of, Drift, Shape};
-use melt_telemetry::scrub::scrub_value;
+use melt_telemetry::scrub::{scrub_str, scrub_value};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -57,13 +56,11 @@ pub fn valid_name(name: &str) -> bool {
 /// The URL without credentials, query, or fragment.
 pub fn safe_url(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, tail)| tail);
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
     let rest = &rest[..end];
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    format!(
-        "{scheme}://{}{path}",
-        authority.rsplit('@').next().unwrap_or(authority)
-    )
+    format!("{scheme}://{authority}{path}")
 }
 
 fn parse_body(bytes: &[u8]) -> Result<Value, String> {
@@ -79,11 +76,12 @@ pub fn record(name: &str, source: &str, live: &Recorded, now: u64) -> Result<Fix
         return Err("the response body is over 1 MiB, which is too large for a fixture".into());
     }
     let raw = parse_body(&live.body)?;
+    let body = scrub_value(&raw);
     let headers = live
         .headers
         .iter()
         .filter(|(k, _)| HEADER_ALLOWLIST.contains(&k.to_ascii_lowercase().as_str()))
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .map(|(k, v)| (k.to_ascii_lowercase(), scrub_str(v)))
         .collect();
     Ok(Fixture {
         name: name.into(),
@@ -91,8 +89,8 @@ pub fn record(name: &str, source: &str, live: &Recorded, now: u64) -> Result<Fix
         recorded_at: now,
         status: live.status,
         headers,
-        body: scrub_value(&raw),
-        shape: shape_of(&raw),
+        shape: shape_of(&body),
+        body,
     })
 }
 
@@ -381,21 +379,28 @@ mod tests {
                     ("Set-Cookie", "sid=abc"),
                     ("ETag", "\"x\""),
                     ("X-Api-Key", "k"),
+                    (
+                        "Link",
+                        "<https://api.example.com/next?access_token=supersecret>; rel=next",
+                    ),
                 ],
                 "{}",
             ),
             NOW,
         )
         .unwrap();
-        assert_eq!(
-            f.headers,
-            vec![
-                ("content-type".to_string(), "application/json".to_string()),
-                ("etag".to_string(), "\"x\"".to_string())
-            ]
-        );
+        assert!(f
+            .headers
+            .contains(&("content-type".into(), "application/json".into())));
+        assert!(f.headers.contains(&("etag".into(), "\"x\"".into())));
         let dump = f.to_json().to_string();
-        for leak in ["s3cret", "sid=abc", "X-Api-Key", "authorization"] {
+        for leak in [
+            "s3cret",
+            "sid=abc",
+            "X-Api-Key",
+            "authorization",
+            "supersecret",
+        ] {
             assert!(
                 !dump
                     .to_ascii_lowercase()
@@ -417,14 +422,16 @@ mod tests {
         assert_eq!(f.source, "https://api.example.com/v1/x");
         assert_eq!(safe_url("http://h?x=1"), "http://h");
         assert_eq!(safe_url("http://h/p"), "http://h/p");
+        assert_eq!(safe_url("https://user:p#ss@host/x"), "https://host/x");
+        assert_eq!(safe_url("https://user:pa/ss@host/x"), "https://host/x");
     }
 
     #[test]
-    fn the_body_is_scrubbed_but_the_shape_comes_from_the_raw_body() {
+    fn the_body_and_shape_are_both_scrubbed() {
         let f = record(
             "u",
             "https://a/b",
-            &live(200, &[], r#"{"id":7,"email":"ada@example.com","note":"call ada@example.com","password":12345,"ok":true}"#),
+            &live(200, &[], r#"{"id":7,"email":"ada@example.com","note":"call ada@example.com","password":12345,"ok":true,"ada@example.com":"secret"}"#),
             NOW,
         )
         .unwrap();
@@ -433,8 +440,9 @@ mod tests {
             !dump.contains("ada@example.com") && !dump.contains("12345"),
             "{dump}"
         );
-        // The password was a number, and it is still a number in the shape even though the body now holds text.
-        assert_eq!(f.shape["$.password"].iter().collect::<Vec<_>>(), ["number"]);
+        assert!(!format!("{:?}", f.shape).contains("ada@example.com"));
+        assert_eq!(f.shape, shape_of(&f.body));
+        assert_eq!(f.shape["$.password"].iter().collect::<Vec<_>>(), ["string"]);
         assert_eq!(f.shape["$.id"].iter().collect::<Vec<_>>(), ["number"]);
     }
 
