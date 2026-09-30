@@ -50,9 +50,11 @@ pub const QUEUE_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS task_queue_pending ON task_queue (agent_type, priority, created_at) WHERE status = 'pending'",
     "CREATE INDEX IF NOT EXISTS task_queue_claimed ON task_queue (claim_expires_at) WHERE status IN ('claimed', 'running', 'submitting')",
     "CREATE INDEX IF NOT EXISTS task_queue_dead ON task_queue (agent_type, job_type) WHERE status = 'dead'",
+    // A delayed retry gets no immediate wakeup. Workers poll for it when run_after arrives;
+    // Postgres has no trigger at the future timestamp.
     "CREATE OR REPLACE FUNCTION task_queue_notify() RETURNS trigger AS $$
      BEGIN
-       IF NEW.status = 'pending' THEN
+       IF NEW.status = 'pending' AND NEW.run_after <= now() THEN
          PERFORM pg_notify('task_queue_' || NEW.agent_type, NEW.id::text);
        END IF;
        RETURN NEW;
