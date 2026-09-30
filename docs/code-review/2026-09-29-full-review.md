@@ -210,3 +210,4 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] `runbook-10`.
 - [x] Follow-up review: `new-data-3`, `new-data-5`.
 - [x] Follow-up review: `new-test-2`.
+- [x] Coherence review: `coh-1`, `coh-2`, `coh-4`.
