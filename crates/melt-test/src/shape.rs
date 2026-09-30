@@ -18,6 +18,13 @@ fn kind(v: &Value) -> &'static str {
     }
 }
 
+fn escape_key(key: &str) -> String {
+    key.replace('%', "%25")
+        .replace('.', "%2E")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+}
+
 fn walk(v: &Value, path: &str, out: &mut Shape) {
     out.entry(path.to_string())
         .or_default()
@@ -25,7 +32,7 @@ fn walk(v: &Value, path: &str, out: &mut Shape) {
     match v {
         Value::Object(m) => {
             for (k, child) in m {
-                walk(child, &format!("{path}.{k}"), out);
+                walk(child, &format!("{path}.{}", escape_key(k)), out);
             }
         }
         Value::Array(a) => {
@@ -181,5 +188,21 @@ mod tests {
         assert!(drift(&recorded, &empty_nested).is_empty());
         let removed_field = shape_of(&json!({"items": [{"tags": ["x"]}]}));
         assert!(drift(&recorded, &removed_field).contains(&Drift::Removed("$.items[].id".into())));
+    }
+
+    #[test]
+    fn object_key_delimiters_cannot_collide_with_nested_paths() {
+        let shape = shape_of(&json!({
+            "a.b": 1,
+            "a": {"b": true},
+            "tags[]": "literal",
+            "tags": ["item"],
+            "a%2Eb": null
+        }));
+        assert_eq!(types(&shape, "$.a%2Eb"), ["number"]);
+        assert_eq!(types(&shape, "$.a.b"), ["bool"]);
+        assert_eq!(types(&shape, "$.tags%5B%5D"), ["string"]);
+        assert_eq!(types(&shape, "$.tags[]"), ["string"]);
+        assert_eq!(types(&shape, "$.a%252Eb"), ["null"]);
     }
 }

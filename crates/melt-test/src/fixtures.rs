@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const FORMAT: u64 = 1;
+pub const FORMAT: u64 = 2;
 pub const MAX_BODY: usize = 1 << 20;
 pub const MAX_AGE_DAYS: u64 = 30;
 const DAY: u64 = 86_400;
@@ -63,6 +63,18 @@ pub fn safe_url(url: &str) -> String {
     format!("{scheme}://{authority}{path}")
 }
 
+fn scrub_stably(value: &Value) -> Result<Value, String> {
+    let mut current = value.clone();
+    for _ in 0..8 {
+        let next = scrub_value(&current);
+        if next == current {
+            return Ok(current);
+        }
+        current = next;
+    }
+    Err("the value could not be scrubbed to a stable form".into())
+}
+
 fn parse_body(bytes: &[u8]) -> Result<Value, String> {
     serde_json::from_slice(bytes).map_err(|_| "the response body is not JSON".to_string())
 }
@@ -76,13 +88,19 @@ pub fn record(name: &str, source: &str, live: &Recorded, now: u64) -> Result<Fix
         return Err("the response body is over 1 MiB, which is too large for a fixture".into());
     }
     let raw = parse_body(&live.body)?;
-    let body = scrub_value(&raw);
+    let body = scrub_stably(&raw)?;
     let headers = live
         .headers
         .iter()
         .filter(|(k, _)| HEADER_ALLOWLIST.contains(&k.to_ascii_lowercase().as_str()))
-        .map(|(k, v)| (k.to_ascii_lowercase(), scrub_str(v)))
-        .collect();
+        .map(|(k, v)| {
+            let value = scrub_stably(&Value::String(v.clone()))?;
+            Ok((
+                k.to_ascii_lowercase(),
+                value.as_str().unwrap_or("").to_string(),
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     Ok(Fixture {
         name: name.into(),
         source: safe_url(source),
@@ -96,11 +114,7 @@ pub fn record(name: &str, source: &str, live: &Recorded, now: u64) -> Result<Fix
 
 impl Fixture {
     pub fn to_json(&self) -> Value {
-        let headers: Map<String, Value> = self
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect();
+        let headers: Vec<Value> = self.headers.iter().map(|(k, v)| json!([k, v])).collect();
         let shape: Map<String, Value> = self
             .shape
             .iter()
@@ -118,7 +132,8 @@ impl Fixture {
     }
 
     pub fn from_json(v: &Value) -> Result<Fixture, String> {
-        if v.get("melt_fixture").and_then(Value::as_u64) != Some(FORMAT) {
+        let version = v.get("melt_fixture").and_then(Value::as_u64);
+        if !matches!(version, Some(1 | FORMAT)) {
             return Err("not a melt fixture of this format".into());
         }
         let text = |k: &str| {
@@ -136,17 +151,40 @@ impl Fixture {
             .and_then(Value::as_u64)
             .filter(|s| (100..=599).contains(s))
             .ok_or("bad status")? as u16;
-        let headers = v
-            .get("headers")
-            .and_then(Value::as_object)
-            .ok_or("missing headers")?
-            .iter()
-            .map(|(k, val)| {
-                val.as_str()
-                    .map(|s| (k.clone(), s.to_string()))
-                    .ok_or("a header value is not text")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let headers = if version == Some(1) {
+            v.get("headers")
+                .and_then(Value::as_object)
+                .ok_or("missing headers")?
+                .iter()
+                .map(|(k, val)| {
+                    val.as_str()
+                        .map(|s| (k.clone(), s.to_string()))
+                        .ok_or("a header value is not text")
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            v.get("headers")
+                .and_then(Value::as_array)
+                .ok_or("missing headers")?
+                .iter()
+                .map(|pair| {
+                    let fields = pair
+                        .as_array()
+                        .filter(|fields| fields.len() == 2)
+                        .ok_or("a header must be a name and value pair")?;
+                    Ok((
+                        fields[0]
+                            .as_str()
+                            .ok_or("a header name is not text")?
+                            .to_string(),
+                        fields[1]
+                            .as_str()
+                            .ok_or("a header value is not text")?
+                            .to_string(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, &str>>()?
+        };
         let mut shape = Shape::new();
         for (path, types) in v
             .get("shape")
@@ -280,9 +318,13 @@ pub fn check_dir(dir: &Path, now: u64, max_age_days: u64) -> Vec<Problem> {
         if fixture.recorded_at > now + 300 {
             bad("recorded in the future".into());
         } else if now.saturating_sub(fixture.recorded_at) > max_age_days * DAY {
+            let age = now
+                .saturating_sub(fixture.recorded_at)
+                .saturating_add(DAY - 1)
+                / DAY;
             bad(format!(
                 "recorded {} days ago, so it is stale (the limit is {max_age_days})",
-                fixture.age_days(now)
+                age
             ));
         }
         if scrub_value(&fixture.body) != fixture.body {
@@ -294,6 +336,9 @@ pub fn check_dir(dir: &Path, now: u64, max_age_days: u64) -> Vec<Problem> {
             .any(|(k, _)| !HEADER_ALLOWLIST.contains(&k.as_str()))
         {
             bad("a header outside the allowlist was recorded".into());
+        }
+        if fixture.headers.iter().any(|(_, v)| scrub_str(v) != *v) {
+            bad("a header holds data the scrubber removes".into());
         }
     }
     problems
@@ -488,6 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_headers_keep_their_order_and_values() {
+        let fixture = record(
+            "links",
+            "https://api.example.com",
+            &live(
+                200,
+                &[
+                    ("Link", "</first>; rel=next"),
+                    ("Link", "</second>; rel=last"),
+                ],
+                "{}",
+            ),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(Fixture::from_json(&fixture.to_json()).unwrap(), fixture);
+        assert_eq!(fixture.headers.len(), 2);
+        assert_eq!(fixture.headers[0].1, "</first>; rel=next");
+        assert_eq!(fixture.headers[1].1, "</second>; rel=last");
+    }
+
+    #[test]
     fn a_fixture_older_than_thirty_days_is_stale_and_exactly_thirty_is_not() {
         let dir = scratch("stale");
         sample("edge", NOW - 30 * DAY).write(&dir).unwrap();
@@ -500,6 +567,7 @@ mod tests {
         let p = check_dir(&dir, NOW, MAX_AGE_DAYS);
         assert_eq!(p.len(), 1);
         assert!(p[0].message.contains("stale"), "{p:?}");
+        assert!(p[0].message.contains("31 days"), "{p:?}");
         sample("edge", NOW - DAY).write(&dir).unwrap();
         assert_eq!(check_dir(&dir, NOW, MAX_AGE_DAYS), vec![]);
         let _ = fs::remove_dir_all(&dir);
@@ -522,7 +590,7 @@ mod tests {
         let dir = scratch("damage");
         sample("good", NOW).write(&dir).unwrap();
         fs::write(dir.join("broken.json"), "{").unwrap();
-        fs::write(dir.join("other.json"), r#"{"melt_fixture":2}"#).unwrap();
+        fs::write(dir.join("other.json"), r#"{"melt_fixture":3}"#).unwrap();
         // A fixture filed under the wrong name.
         let mut renamed = sample("real-name", NOW).to_json();
         renamed["name"] = json!("real-name");
@@ -530,7 +598,10 @@ mod tests {
         // A hand-edited fixture that reintroduced an email and a credential header.
         let mut dirty = sample("dirty", NOW).to_json();
         dirty["body"]["contact"] = json!("ada@example.com");
-        dirty["headers"]["authorization"] = json!("Bearer x");
+        dirty["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["authorization", "Bearer x"]));
         fs::write(dir.join("dirty.json"), dirty.to_string()).unwrap();
         fs::write(dir.join("notes.txt"), "not a fixture").unwrap();
         let p = check_dir(&dir, NOW, MAX_AGE_DAYS);
@@ -544,7 +615,7 @@ mod tests {
         assert!(by("other.json")[0].contains("not a melt fixture"));
         assert!(by("wrong-file.json")[0].contains("does not match the file name"));
         let dirty_problems = by("dirty.json");
-        assert_eq!(dirty_problems.len(), 2, "{dirty_problems:?}");
+        assert_eq!(dirty_problems.len(), 3, "{dirty_problems:?}");
         assert!(
             dirty_problems.iter().any(|m| m.contains("scrubber"))
                 && dirty_problems.iter().any(|m| m.contains("allowlist"))
