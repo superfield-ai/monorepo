@@ -1079,9 +1079,11 @@ fn if_the_event_log_cannot_be_written_the_step_does_not_run() {
         !Path::new(&lab.path("ran")).exists(),
         "audit first: no log, no action"
     );
-    let mut e = lab.engine(&flow, Env::Ci, DIGEST);
+    run_env(&lab, &flow, Env::Ci, DIGEST);
+    run_env(&lab, &flow, Env::Stage, DIGEST);
+    let mut e = lab.engine(&flow, Env::Stage, DIGEST);
     e.sink = Box::new(DeadSink);
-    assert!(matches!(e.run_gate("stage:report"), Outcome::Refused(_)));
+    assert!(matches!(e.run_gate("stage:report"), Outcome::Refused(m) if m.contains("event log")));
 }
 
 #[test]
