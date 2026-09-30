@@ -1,0 +1,46 @@
+# Superfield Platform
+
+`platform` is the hosted Superfield entry point. A customer can push a repository to a Superfield Git remote and then choose independent services: code audit, CI, an on-demand agent task, or application hosting. The customer's existing Git host can remain the primary remote.
+
+This repository begins with a **local development Git forge**. It creates bare repositories and serves Git smart HTTP with a single bearer token. It does not yet implement customer identity, multi-tenant isolation, CI, audits, task execution, deployment, or a production network service. See [product requirements](docs/prd.md), [architecture](docs/architecture.md), and [delivery plan](docs/plan.md).
+
+## Try the Git remote locally
+
+Requires Rust and Git with `git-http-backend` installed.
+
+```bash
+export PLATFORM_TOKEN="$(openssl rand -hex 32)"
+PLATFORM_BIND=127.0.0.1:8080 cargo run
+```
+
+In another terminal, with the same token:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8080/v1/repos \
+  -H "Authorization: Bearer $PLATFORM_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"owner":"acme","name":"app"}'
+
+git remote add superfield http://127.0.0.1:8080/git/acme/app.git
+git -c http.extraHeader="Authorization: Bearer $PLATFORM_TOKEN" push superfield HEAD:main
+git -c http.extraHeader="Authorization: Bearer $PLATFORM_TOKEN" clone \
+  http://127.0.0.1:8080/git/acme/app.git
+```
+
+The server binds to loopback only. `PLATFORM_DATA_DIR` defaults to `./data`. The token grants access to every repository in this development server; use a throwaway token and local data. The eventual `superfield.co` service needs TLS, per-user and per-repo authorization, quotas, repository admission controls, and protected push policy before accepting customer code.
+
+For a greenfield project, create the repository through `/v1/repos` first, then clone its empty Git URL and make the first commit there. For an existing local repository, add the Superfield remote as shown above. Both paths are exercised by `bash tests/git_roundtrip.sh`.
+
+## Repository boundaries
+
+| Component | Ownership |
+|---|---|
+| `platform` | Hosted tenant and project lifecycle, Git ingress, service requests, metering, public API and UI |
+| `ctl` | `forgectl` plan and CI gates, `workctl` agent loop, `flowd` protected execution |
+| `fastenv` | Isolated project and task execution |
+| `blueprint` | Versioned architecture rules and audit evidence |
+| `ccsd` | Credential brokerage and storage |
+| `melt` | First-class Rust application framework and deployment contract |
+| `anomaly` | Intended telemetry interface; currently implemented first in `melt-telemetry` and `melt-probe` |
+
+`platform` integrates these products through explicit contracts. It does not copy their internal state machines into the hosted API.
