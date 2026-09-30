@@ -1,6 +1,6 @@
 [package]
 name = "melt-auth"
-description = "Passkeys, ES256 tokens with a pinned algorithm, revocation, agent and delegated tokens, recovery."
+description = "ES256 tokens, revocation, agent and delegated tokens, and recovery."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

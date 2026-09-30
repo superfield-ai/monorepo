@@ -233,3 +233,4 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] Follow-up review: `new-runbook-13`.
 - [x] Follow-up review: `new-queue-2`.
 - [x] Follow-up review: `new-runbook-10`.
+- [x] Follow-up review: `new-auth-1`, `new-auth-7`.

@@ -197,7 +197,7 @@ fn teardown_revokes_every_credential_for_that_twin_and_only_that_twin() {
     let alice = env.person(TokenKind::User, &[SCOPE_ISSUE, "sim:run"]);
     let twins = env.twins();
     let t1: Vec<_> = (0..3)
-        .map(|i| {
+        .map(|_| {
             twins
                 .issue(
                     &alice,
