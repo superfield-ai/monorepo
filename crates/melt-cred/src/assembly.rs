@@ -238,7 +238,20 @@ impl Assembly {
             }));
         }
         let texts: Vec<&str> = self.shares.values().map(|(_, s)| s.as_str()).collect();
-        let key = recover(&texts).map_err(AssemblyError::Shamir)?;
+        self.audit
+            .record("assembly.attempted", "system", &self.purpose)
+            .map_err(AssemblyError::Audit)?;
+        let key = match recover(&texts) {
+            Ok(key) => key,
+            Err(error) => {
+                self.audit
+                    .record("assembly.failed", "system", &self.purpose)
+                    .map_err(AssemblyError::Audit)?;
+                self.notice
+                    .notify(&format!("The key assembly failed for: {}", self.purpose));
+                return Err(AssemblyError::Shamir(error));
+            }
+        };
         // Recorded before the key leaves this function, so no key is handed out without a record.
         self.audit
             .record("assembly.assembled", "system", &self.purpose)
@@ -364,15 +377,18 @@ mod tests {
                 "assembly.opened:system",
                 "assembly.share_submitted:ana",
                 "assembly.share_submitted:ben",
+                "assembly.attempted:system",
+                "assembly.failed:system",
                 "assembly.share_submitted:cy",
+                "assembly.attempted:system",
                 "assembly.assembled:system"
             ]
         );
         let notes = r.notes.0.lock().unwrap().clone();
         assert_eq!(
             notes.len(),
-            5,
-            "opened, three submissions, assembled: {notes:?}"
+            6,
+            "opened, three submissions, failed attempt, assembled: {notes:?}"
         );
         assert!(
             notes.iter().all(|n| !n.contains(r.shares[0].as_str())),
@@ -542,6 +558,16 @@ mod tests {
             a.assemble().unwrap_err(),
             AssemblyError::Shamir(ShamirError::WrongSecret)
         );
+        let events = r.log.events.lock().unwrap().clone();
+        assert!(events.iter().any(|e| e == "assembly.attempted:system"));
+        assert!(events.iter().any(|e| e == "assembly.failed:system"));
+        assert!(r
+            .notes
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.contains("failed")));
         assert!(
             !r.log
                 .events
