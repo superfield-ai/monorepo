@@ -191,6 +191,10 @@ fn valid_job_type(s: &str) -> bool {
         })
 }
 
+fn valid_idempotency_key(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 256
+}
+
 /// The LISTEN channel for an agent type. One channel per type keeps a worker of one type from hearing another's work (TQ-C-006).
 pub fn channel_for(agent_type: &str) -> Result<String, QueueError> {
     if !valid_agent_type(agent_type) {
@@ -312,7 +316,7 @@ impl Queue {
                 "job type must be 1 to 64 characters of a-z, 0-9, _, ., and -".into(),
             ));
         }
-        if t.idempotency_key.is_empty() || t.idempotency_key.len() > 256 {
+        if !valid_idempotency_key(t.idempotency_key) {
             return Err(QueueError::Invalid(
                 "idempotency key must be 1 to 256 characters".into(),
             ));
@@ -563,6 +567,13 @@ impl Queue {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn idempotency_key_limit_matches_postgres_character_length() {
+        assert!(valid_idempotency_key(&"é".repeat(256)));
+        assert!(!valid_idempotency_key(&"é".repeat(257)));
+        assert!(!valid_idempotency_key(""));
+    }
 
     #[test]
     fn payloads_hold_ids_not_personal_data() {

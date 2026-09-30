@@ -222,3 +222,4 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] Follow-up review: `new-telemetry-7`, `new-telemetry-8`, `new-telemetry-9`, `new-telemetry-12`.
 - [x] Follow-up review: `new-test-7`.
 - [x] Follow-up review: `new-etl-7`, `new-etl-8`, `new-etl-9`, `new-etl-10`.
+- [x] Follow-up review: `new-worker-4`, `new-worker-5`, `new-queue-5`.

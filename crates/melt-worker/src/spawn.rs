@@ -146,6 +146,8 @@ fn kill_group(pid: u32) {
 
 /// Run `program args...` with `stdin`, killing it if it outlives the timeout. The environment is cleared
 /// except for the variables named in `env`, so a worker's own secrets do not leak into a child.
+/// Use an absolute program path when the executable is not in the platform's default search path;
+/// a bare name is not looked up using the parent's `PATH` after `env_clear`.
 pub fn run(
     program: &str,
     args: &[&str],
@@ -182,14 +184,19 @@ pub fn run(
         .checked_add(limits.timeout)
         .unwrap_or(started + Duration::from_secs(365 * 86_400));
     let (status, timed_out) = loop {
-        match child.try_wait().map_err(SpawnError::Io)? {
-            Some(s) => break (s.code(), false),
-            None if Instant::now() >= deadline => {
+        match child.try_wait() {
+            Ok(Some(s)) => break (s.code(), false),
+            Ok(None) if Instant::now() >= deadline => {
                 kill_group(child.id());
                 let _ = child.wait();
                 break (None, true);
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                kill_group(child.id());
+                let _ = child.wait();
+                return Err(SpawnError::Io(e));
+            }
         }
     };
     if !out.is_finished() || !err.is_finished() {
@@ -332,6 +339,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::zombie_processes)] // The test needs a descendant that outlives its parent and keeps the pipe open.
     fn descendant_pipe_holder_helper() {
         if std::env::var_os("MELT_SPAWN_DESCENDANT_HELPER").is_some() {
             Command::new("/bin/sleep")
