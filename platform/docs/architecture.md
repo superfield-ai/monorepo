@@ -4,7 +4,7 @@
 
 `platform` owns agent onboarding, hosted identity, tenants, projects, Git ingress, service requests, public APIs, generated surface publication, and billing/quotas. Each downstream system retains its own authority: `forgectl` for work plans and gates, `flowd` for protected effects and evidence, FastEnv for execution isolation, CCSD for agent keys and secrets, Blueprint for audit rules, Melt for first-class application packaging, and Chord/Vamp for the generated UI contract and its evaluation.
 
-Platform's target implementation is a Melt application. Reusable application behavior is added to Melt through upstream PRs; lower-level Superfield capabilities are changed in their owning repositories and integrated through Melt. The [engineering strategy](../engineering-strategy.md) defines this development loop and the transition from the current prototype.
+Platform's target implementation is a Melt application. Reusable application behavior is added to Melt through upstream PRs; lower-level Superfield capabilities are changed in their owning repositories and integrated through Melt. The [engineering strategy](../docs/engineering-strategy.md) defines this development loop and the transition from the current prototype.
 
 ```text
 Human browser -> pairing page -> local agent + verified sf CLI + CCSD key

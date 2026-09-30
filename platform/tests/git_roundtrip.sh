@@ -3,6 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 cargo build --quiet
+target_dir=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 test_dir=$(mktemp -d)
 server_pid=""
 cleanup() {
@@ -17,7 +18,7 @@ trap cleanup EXIT
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 export PLATFORM_TOKEN=0123456789abcdef0123456789abcdef
 PLATFORM_BIND="127.0.0.1:$port" PLATFORM_DATA_DIR="$test_dir/data" \
-  target/debug/superfield-platform >"$test_dir/server.log" 2>&1 &
+  "$target_dir/debug/superfield-platform" >"$test_dir/server.log" 2>&1 &
 server_pid=$!
 base="http://127.0.0.1:$port"
 for _ in $(seq 1 50); do

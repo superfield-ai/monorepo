@@ -8,3 +8,5 @@ description = "Hosted entry point for Superfield repositories and workloads"
 axum = "0.7"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
+
+[workspace]
