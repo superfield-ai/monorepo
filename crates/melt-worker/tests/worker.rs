@@ -8,7 +8,9 @@ use melt_data::init::{default_roles, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_queue::{apply, NewTask, Queue, QueueError};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
-use melt_worker::{Api, ApiError, AuditRecord, Outcome, Shutdown, Task, Worker, WorkerConfig};
+use melt_worker::{
+    Api, ApiError, AuditRecord, FailureDisposition, Outcome, Shutdown, Task, Worker, WorkerConfig,
+};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -69,10 +71,22 @@ impl Api for QueueApi {
     fn complete(&self, id: &str, token: &str) -> Result<(), ApiError> {
         self.queue.complete(id, token).map_err(map)
     }
-    fn fail(&self, id: &str, token: &str, error: &str, terminal: bool) -> Result<(), ApiError> {
+    fn fail(
+        &self,
+        id: &str,
+        token: &str,
+        error: &str,
+        terminal: bool,
+    ) -> Result<FailureDisposition, ApiError> {
         self.queue
             .fail(id, token, error, terminal)
-            .map(|_| ())
+            .map(|dead| {
+                if dead {
+                    FailureDisposition::Dead
+                } else {
+                    FailureDisposition::RetryScheduled
+                }
+            })
             .map_err(map)
     }
     fn audit(&self, r: &AuditRecord) -> Result<(), ApiError> {
@@ -361,6 +375,52 @@ fn retries_terminal_failures_and_panics_are_handled_and_the_worker_survives() {
 }
 
 #[test]
+fn exhausted_attempts_are_reported_as_dead_even_after_a_retry_or_panic() {
+    let env = Env::new();
+    for (job, key) in [("retry", "retry-last"), ("panic", "panic-last")] {
+        let payload = json!({"k": key});
+        let mut task = NewTask::new("coder", job, &payload, key);
+        task.max_attempts = 1;
+        env.queue().enqueue(&task).unwrap();
+    }
+    let handler = Arc::new(|task: &Task| match task.job_type.as_str() {
+        "retry" => Outcome::Retry("still failing".into()),
+        _ => panic!("handler failed"),
+    });
+    let stop = Shutdown::new();
+    let worker = Worker::new(cfg(2), env.api(), handler);
+    let mut c =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let watcher = stop_when(&stop, "two dead tasks", move || {
+        count(
+            &mut c,
+            "select count(*)::text from task_queue where status = 'dead'",
+        ) == "2"
+    });
+    let report = worker.run(&stop);
+    assert_eq!(watcher.join().unwrap(), None);
+    assert_eq!(
+        (report.dead_by_worker, report.retried, report.panicked),
+        (2, 0, 1)
+    );
+    let rows = Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit"))
+        .unwrap()
+        .query("select justification from audit_log", &[])
+        .unwrap()
+        .rows;
+    let statuses: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            env.audit()
+                .open_justification(row[0].as_ref().unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert!(statuses.iter().any(|s| s.ends_with("status=dead")));
+    assert!(statuses.iter().any(|s| s.ends_with("status=panicked_dead")));
+}
+
+#[test]
 fn shutdown_stops_claiming_and_lets_in_flight_work_finish() {
     let env = Env::new();
     for i in 0..6 {
@@ -456,7 +516,13 @@ impl Api for CountingApi {
         self.complete_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.complete(id, t)
     }
-    fn fail(&self, id: &str, t: &str, e: &str, terminal: bool) -> Result<(), ApiError> {
+    fn fail(
+        &self,
+        id: &str,
+        t: &str,
+        e: &str,
+        terminal: bool,
+    ) -> Result<FailureDisposition, ApiError> {
         self.inner.fail(id, t, e, terminal)
     }
     fn audit(&self, r: &AuditRecord) -> Result<(), ApiError> {

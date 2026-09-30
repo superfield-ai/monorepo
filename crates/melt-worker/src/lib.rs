@@ -9,4 +9,6 @@ pub mod spawn;
 pub mod worker;
 
 pub use config::WorkerConfig;
-pub use worker::{Api, ApiError, AuditRecord, Handler, Outcome, Shutdown, Task, Worker};
+pub use worker::{
+    Api, ApiError, AuditRecord, FailureDisposition, Handler, Outcome, Shutdown, Task, Worker,
+};

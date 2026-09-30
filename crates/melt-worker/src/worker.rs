@@ -36,6 +36,12 @@ pub enum ApiError {
     Rejected(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureDisposition {
+    RetryScheduled,
+    Dead,
+}
+
 /// One audit record sent to the API. Hashes only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditRecord {
@@ -59,8 +65,13 @@ pub trait Api: Send + Sync {
     fn heartbeat(&self, task_id: &str, token: &str, extend_secs: u32) -> Result<(), ApiError>;
     fn submitting(&self, task_id: &str, token: &str) -> Result<(), ApiError>;
     fn complete(&self, task_id: &str, token: &str) -> Result<(), ApiError>;
-    fn fail(&self, task_id: &str, token: &str, error: &str, terminal: bool)
-        -> Result<(), ApiError>;
+    fn fail(
+        &self,
+        task_id: &str,
+        token: &str,
+        error: &str,
+        terminal: bool,
+    ) -> Result<FailureDisposition, ApiError>;
     fn audit(&self, record: &AuditRecord) -> Result<(), ApiError>;
 }
 
@@ -226,9 +237,13 @@ impl<A: Api + 'static, H: Handler + 'static> Worker<A, H> {
                             Processed::Completed => r.completed += 1,
                             Processed::Retried => r.retried += 1,
                             Processed::Dead => r.dead_by_worker += 1,
-                            Processed::Panicked => {
+                            Processed::Panicked(disposition) => {
                                 r.panicked += 1;
-                                r.retried += 1;
+                                match disposition {
+                                    Some(FailureDisposition::RetryScheduled) => r.retried += 1,
+                                    Some(FailureDisposition::Dead) => r.dead_by_worker += 1,
+                                    None => r.lost_claims += 1,
+                                }
                             }
                             Processed::LostClaim => r.lost_claims += 1,
                         }
@@ -255,7 +270,7 @@ enum Processed {
     Completed,
     Retried,
     Dead,
-    Panicked,
+    Panicked(Option<FailureDisposition>),
     LostClaim,
 }
 
@@ -306,9 +321,19 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
     }
     match outcome {
         Err(_) => {
-            let _ = api.fail(&task.id, &task.token, "handler panicked", false);
-            audit("run", b"", "panicked");
-            Processed::Panicked
+            let disposition = api
+                .fail(&task.id, &task.token, "handler panicked", false)
+                .ok();
+            audit(
+                "run",
+                b"",
+                match disposition {
+                    Some(FailureDisposition::RetryScheduled) => "panicked_retry",
+                    Some(FailureDisposition::Dead) => "panicked_dead",
+                    None => "panicked_unreported",
+                },
+            );
+            Processed::Panicked(disposition)
         }
         Ok(Outcome::Done(output)) => {
             let sent = api
@@ -325,16 +350,34 @@ fn process<A: Api, H: Handler>(api: &A, handler: &H, cfg: &WorkerConfig, task: &
                 }
             }
         }
-        Ok(Outcome::Retry(why)) => {
-            let _ = api.fail(&task.id, &task.token, &why, false);
-            audit("run", b"", "retry");
-            Processed::Retried
-        }
-        Ok(Outcome::Terminal(why)) => {
-            let _ = api.fail(&task.id, &task.token, &why, true);
-            audit("run", b"", "dead");
-            Processed::Dead
-        }
+        Ok(Outcome::Retry(why)) => match api.fail(&task.id, &task.token, &why, false) {
+            Ok(FailureDisposition::RetryScheduled) => {
+                audit("run", b"", "retry");
+                Processed::Retried
+            }
+            Ok(FailureDisposition::Dead) => {
+                audit("run", b"", "dead");
+                Processed::Dead
+            }
+            Err(_) => {
+                audit("run", b"", "fail_report_failed");
+                Processed::LostClaim
+            }
+        },
+        Ok(Outcome::Terminal(why)) => match api.fail(&task.id, &task.token, &why, true) {
+            Ok(FailureDisposition::RetryScheduled) => {
+                audit("run", b"", "retry");
+                Processed::Retried
+            }
+            Ok(FailureDisposition::Dead) => {
+                audit("run", b"", "dead");
+                Processed::Dead
+            }
+            Err(_) => {
+                audit("run", b"", "fail_report_failed");
+                Processed::LostClaim
+            }
+        },
     }
 }
 
@@ -386,8 +429,14 @@ mod tests {
             fn complete(&self, _: &str, _: &str) -> Result<(), ApiError> {
                 Ok(())
             }
-            fn fail(&self, _: &str, _: &str, _: &str, _: bool) -> Result<(), ApiError> {
-                Ok(())
+            fn fail(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: bool,
+            ) -> Result<FailureDisposition, ApiError> {
+                Ok(FailureDisposition::RetryScheduled)
             }
             fn audit(&self, _: &AuditRecord) -> Result<(), ApiError> {
                 Ok(())
