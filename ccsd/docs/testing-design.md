@@ -1,0 +1,436 @@
+# Harness-first testing design for CCSD
+
+**Status:** first draft, 28 September 2026. Harnesses, fixtures, adapters, and product capabilities described here do not exist yet. This design makes test harness construction the first engineering milestone. It extends the [PRD](prd.md) with concrete application, CI, operator, and vault-shard scenarios; it does not claim that specification tests have passed.
+
+## 1. Objective and starting decision
+
+Build an executable environment in which a small application, a CI job, and a developer can accomplish real credentialed work without receiving unnecessary authority. Demonstrate what happens when each consumer is malicious, a credential leaks, a host is compromised, or a service fails. Start with this environment before the daemon implementation so product development has observable acceptance targets.
+
+Use one scenario runner and reusable fixtures, with five suites:
+
+| Suite | User workflow | Independent success observation |
+|---|---|---|
+| A — Applications | Database access, third-party API calls, transaction signing | A database row/result, authenticated API receipt, or transaction accepted by a local chain |
+| B — CI | Reviewed tests use paid APIs without publishing reusable credentials | Allowed job gets bounded service access; an untrusted job and an external attacker cannot reuse its authority |
+| C — Developer operations | SSH access and infrastructure/account provisioning | Authorized command/resource creation succeeds only on the approved target and scope |
+| D — Deployment and shards | Provision CCSD across hosts/containers with independent vaults | A workload accesses only its assigned shard; compromise/recovery of one shard does not unlock another |
+| E — Agent harness | An isolated agent runs arbitrary bash/tools without learning the provider key | Useful operation succeeds; agent-visible state, transcript/model traffic and unauthorized destinations receive no real credential |
+
+All five suites begin with local services, fabricated identities, and valueless credentials. Real provider and hardware conformance runs are separate, explicit release evidence. The local harness must not need paid services, real funds, or production keys.
+
+### Integrated product and generality requirement
+
+CCSD owns the complete credential workflow: vault storage and sealing, policy and approvals, credential issuance, protocol brokerage, execution integration, audit, revocation, and shard provisioning. These are components of one installed and operated CCSD product. Operators must not assemble Hermes, iron-proxy, Bitwarden, or another external credential-management product to obtain that workflow. Internal process isolation remains necessary; one seamless product does not mean one privileged process.
+
+Hermes is limited prior art for one integration pattern, not the intended ceiling of CCSD's provider or workflow coverage. The product target is a general credential-management substrate for applications, CI, operators, and agents. Protocol adapters implement HTTP authentication, database sessions, SSH authentication, and typed signing through common identity, authorization, lease/operation, audit, and lifecycle contracts. Provider adapters handle issuer-specific semantics behind those contracts. Users should not need a different vault or policy system for each adapter.
+
+The example providers and fixtures are initial conformance targets, not a hardcoded provider allowlist. Generality means a documented extension contract and demonstrated interoperability across protocols; it cannot mean hiding a password from arbitrary code that must itself consume it. Where necessary, CCSD supplies a brokered operation instead of releasing a key. Unsupported capabilities fail explicitly until an adapter implements them.
+
+Add these cross-suite acceptance cases:
+
+- **G-01 — Self-contained credential management:** install CCSD into a clean test environment with no iron-proxy, Bitwarden, external vault, or separate credential broker. Complete representative A–E flows using CCSD components and local service fixtures. No external management service may be silently contacted.
+- **G-02 — Provider extensibility:** add a second fixture provider with different authentication/expiry behavior through the adapter contract. Core authorization, audit and shard rules remain shared; adding an adapter must not require provider-specific exceptions in core's security invariants.
+- **G-03 — Protocol breadth:** exercise HTTP, database, SSH and signing paths through the same administrative identity/policy/audit model. A successful HTTP proxy test alone does not establish the general product target.
+- **G-04 — Consistent lifecycle:** provision, inspect, revoke or reconcile, rotate and diagnose through CCSD's own interface. Adapters must report unsupported upstream actions explicitly rather than requiring users to operate a second credential manager.
+
+M0 defines all G cases and their fixtures. M2 proves G-01/G-02 for its supported HTTP slice; the general cross-protocol claim requires G-03/G-04 across the implemented A–E paths. Ordinary cryptographic/protocol libraries are compatible with an integrated product. Target databases, APIs and optional operator sealing/identity/audit infrastructure remain legitimate dependencies; a separate credential-management product is not a required dependency.
+
+## 2. What the tests must distinguish
+
+Moving a password out of an environment variable does not make it unavailable to the process that ultimately consumes it. Environment variables also remain suitable for non-secret configuration such as a socket path or proxy address. We distinguish:
+
+1. **Brokered use:** an HTTP proxy or purpose-specific broker holds the credential; the application receives only results. A malicious application can still exercise allowed operations.
+2. **Credential delivery:** a database client or SSH tool receives a scoped derivative through a protected file descriptor, transient file, or agent. The process may be able to copy or misuse that authority. Record `weak_path=true` when a credential is delivered to the process.
+3. **Operation signing:** a typed signing interface authorizes and signs exact transaction bytes without exporting the root key. A signature itself can convey lasting authority; it is not an automatically revocable lease.
+
+The harness verifies the claimed boundary for each path, not a universal “the application can never see a secret” claim. It also separates local revocation, upstream credential invalidation, termination of existing connections, and reversal of completed operations. These are different assertions.
+
+PostgreSQL explicitly discourages `PGPASSWORD` because some systems expose process environments; its password-file alternative still gives the consuming client password access. See [libpq environment variables](https://www.postgresql.org/docs/current/libpq-envars.htm).
+
+## 3. Harness structure
+
+```mermaid
+flowchart LR
+    Runner[Scenario runner and lifecycle controller] --> SUT[CCSD processes under test]
+    Runner --> Clients[Benign and malicious consumer programs]
+    Runner --> Fixtures[DB / API / SSH / chain / issuer fixtures]
+    Clients --> SUT
+    SUT --> Fixtures
+    Fixtures --> Observer[Independent result and authorization observer]
+    SUT --> Audit[Exported audit records]
+    Observer --> Report[Evidence report]
+    Audit --> Report
+```
+
+### 3.1 Components
+
+- **Runner:** creates isolated run directories, identities, networks, processes and fixtures; applies a declarative scenario; waits for readiness; injects failures; gathers assertions; tears down resources. It uses bounded deadlines and event barriers instead of arbitrary sleeps.
+- **Product driver:** invokes the real public CLI/protocol to provision, import, authorize, revoke, inspect, and stop CCSD. No private Rust function shortcuts for acceptance assertions. Proposed verbs are a harness interface, not a committed CLI syntax.
+- **Consumers:** tiny programs with honest and adversarial modes. Examples: PostgreSQL reader/writer, HTTP API client, transaction requester, SSH client, infrastructure provisioner, and simulated CI step. Keep them independently understandable and usable outside CCSD.
+- **Service fixtures:** a real local PostgreSQL server, local HTTPS service and token issuer, OpenSSH server/CA fixture, local EVM chain, OIDC issuer fixture, and infrastructure API emulator. Fake providers expose controllable TTL, scope, revocation delay, errors, and billing units; they never masquerade as provider conformance.
+- **Observer:** runs outside the consumer's UID/container. Records authenticated service actions, result state, attempted egress, and exposure probes. Its control socket and privileged credentials are not reachable by consumers or CCSD guards.
+- **Fault controller:** kills processes, interrupts network paths, fills a bounded disk, corrupts copied state, drops acknowledgements, and restarts components at named lifecycle barriers. Test-only controls must be absent from release builds and inaccessible to consumers.
+- **Evidence reporter:** evaluates assertions against both service observations and CCSD's exported audit, records limitations, and produces machine-readable results plus a human summary.
+
+Use Rust for the runner/driver to fit the workspace, with protocol-independent fixture clients where convenient. Proposed layout is `tests/harness/`, `tests/scenarios/{applications,ci,devops,shards,agents}/`, and `tests/fixtures/`; no directories or APIs are being implemented by this draft. Pin fixture versions/image digests when M0 is built.
+
+### 3.2 Execution levels
+
+| Level | Environment | What it can establish |
+|---|---|---|
+| L0 | Local processes and deterministic fixtures | Scenario lifecycle, contract vectors, observer correctness, fake-provider behavior |
+| L1 | Linux runner with actual UID/network/mount/PID isolation | Real CCSD flows, process boundary and egress tests, local service interoperability |
+| L2 | At least two independent Linux VMs, including container workloads | Host compromise containment across shards, provisioning and restore, remote identity |
+| L3 | Dedicated provider sandbox accounts and qualified hardware | Actual provider TTL/revocation, cloud permissions, hardware key custody, retention behavior |
+
+Containers on one kernel do not prove containment from host root. L2 must use independent host trust domains; its test controller/hypervisor remains trusted. A local fake seal backend proves interface behavior, not TPM/KMS/Enclave resistance.
+
+### 3.3 Result semantics and making the harness first
+
+An initial deliberately unsafe specimen uses synthetic secrets in environment variables; exposure probes must find those known leaks. A second deliberately overpermissive specimen grants the wrong principal access; service-side authorization assertions must catch it. These are harness self-tests, never proposed CCSD implementations.
+
+Once the driver invokes real CCSD, missing functionality reports `unsupported`, not pass. Other results are `pass`, `fail`, and `infrastructure_error`. A required unsupported case blocks its product milestone. Any accepted expected failure must name the unmet contract and milestone, and cannot count toward coverage or a passing product acceptance suite. Keep a separate “harness self-validation” result so CI does not confuse a working runner with a secure product.
+
+Prefer black-box fault injection. For crash windows impossible to reproduce reliably through external controls, allow isolated test-build barriers after journal commit/before credential release, with a separate release-build smoke run. Assertions still inspect public results and durable recovery behavior rather than the internal code path.
+
+## 4. Scenario contract and evidence
+
+Each scenario declares ID, PRD requirement, level, identity/topology, shard and secret tier, requested operation, provider behavior, attack/fault, expected service outcome, expected local denial/revocation, expected audit, deadline, and teardown. A proposed example:
+
+```yaml
+id: A-API-02
+requirements: [P1, P2, P3, P4]
+level: L1
+shard: app-sandbox
+consumer: malicious-http-client
+credential: {tier: 1, provider: local-token-issuer}
+policy: {destination: api.fixture, action: read, local_ttl_seconds: 5}
+steps:
+  - execute: allowed_read
+  - attempt: redirect_to_attacker
+  - revoke: current_lease
+  - attempt: allowed_read
+expect:
+  service: {allowed_reads: 1, attacker_requests: 0}
+  managed_use_after_revoke: denied
+  root_exposure: absent
+  audit: [grant, use_intent, revoke, denied]
+```
+
+The runner resolves credential references internally; scenario files never contain real values. This example is not product configuration or a finalized audit event registry.
+
+A report contains scenario/version, product commit/build profile, fixture digests, platform/kernel capability report, test seed, policy digest, shard IDs, ordered non-secret observations, assertion outcomes, actual local/provider expiration, cleanup result, and evidence references. Audit failure is itself a test result; the observer cannot trust an audit success record as proof that the upstream action occurred.
+
+For deny tests, prove both the expected denial and absence of the forbidden service effect. Use an observer event barrier after the attempt, bounded network timeouts, and service counters; do not infer “no effect” from an empty log immediately after sending a request. Reconcile action count and idempotency IDs in retries/crashes.
+
+### Exposure probes
+
+Use unique high-entropy canaries for fake roots, derivatives, shares, and signing keys. Probe child argv/env, readable `/proc` views, inherited descriptors, workspace files, debug output, crash artifacts, CI artifacts/caches, and controlled egress destinations. Check raw and agreed encoded forms. A root observer may inspect more than an attacker can: label observer findings and attacker-accessible findings separately.
+
+Only synthetic credentials may be intentionally dumped, exfiltrated, or persisted as attack evidence. Reports use credential IDs and assertion locations, never raw values. Real-provider runs suppress raw headers/bodies and cannot upload memory dumps. Artifact scanning is defense in depth; it does not prove that malicious code cannot encode or misuse a credential.
+
+## 5. Suite A — Application credential use
+
+### A1. Database credentials
+
+Fixture: a real PostgreSQL instance with a protected table and two tenant databases/roles. A small application normally taking `PGPASSWORD` has an unsafe baseline and a CCSD-supported mode. Test first a scoped, per-run database role delivered through a client-compatible protected transient passfile or descriptor mechanism. Merely supplying `PGPASSFILE` is not secret exposure by itself; the path is configuration and the file contents are sensitive.
+
+A trusted database adapter has narrowly scoped role-creation authority. It creates a unique login with only the target schema/table rights, records its expiration, and tracks connections. A purpose-built database broker that keeps passwords out of the client is a later alternative with a larger trusted parsing surface, not something an HTTP proxy provides automatically.
+
+| ID | Operation/attack | Acceptance observation |
+|---|---|---|
+| A-DB-01 | Read/write the allowed fixture table | Correct result; no admin/root password in consumer inputs; only scoped credential delivered; audit marks fallback |
+| A-DB-02 | Read another tenant, become admin, create roles | Database denies independently of CCSD audit; protected tenant state unchanged |
+| A-DB-03 | Malicious client copies its own derivative | Test records this as expected fallback exposure; copied credential cannot exceed its DB role or outlive actual upstream validity for new authentication |
+| A-DB-04 | Lease expiry/revoke with a connection pool alive | New managed connections stop; adapter explicitly disables the login and terminates tracked sessions if that capability is promised; missing session termination reports residual access |
+| A-DB-05 | Child crash, DB outage, revoke failure | Local authority revoked; transient delivery file removed; remote cleanup retried/reported; no false “all sessions revoked” result |
+
+Database authentication expiry must not be assumed to terminate existing sessions or transactions. The harness runs a long query and an idle pooled session through revocation and records when access actually stops. Define provider-specific session termination behavior before marking this adapter supported.
+
+### A2. Third-party API access
+
+Fixture: local HTTPS API with two tenants, separate read/admin endpoints, token scopes, and a billable request counter. The small application uses an opt-in proxy and receives no provider key. First exercise Tier 1 expiring tokens; separately exercise a static Tier 0 sandbox key and report its non-expiring exposure if stolen from the guard.
+
+- **A-API-01:** authorized request produces the expected service result and a durable use-intent before forwarding; child-visible surfaces contain neither root nor injected key.
+- **A-API-02:** cross-origin redirects, alternate host/base URL, DNS rebinding, metadata addresses, IPv6/UDP/direct sockets and header overrides cannot redirect authenticated traffic outside policy.
+- **A-API-03:** wrong tenant/method/resource and concurrent requests over configured rate budgets are refused; the fixture's own permission checks remain effective.
+- **A-API-04:** copied derivative remains usable only according to upstream scope/expiry/revocation, even when local lease is shorter. Report that residual honestly.
+- **A-API-05:** credential echoed by a deliberately hostile upstream is observed as a leak possibility, not hidden by output redaction. Keep fixtures synthetic; scoped authority and monitoring bound the outcome.
+
+### A3. Blockchain transaction signing
+
+Fixture: a local EVM development chain with valueless accounts and no external RPC access. A small application requests a typed native-value transfer; it never receives a private key. First draft supports one transaction format and forbids arbitrary calldata, contract creation, generic `sign(bytes)`, and signing arbitrary hashes. Broader chain support requires a separately reviewed adapter.
+
+A trusted transaction-policy component validates the chain/network ID, source key/shard, destination, amount, nonce, fee bounds, and encoded transaction bytes. It passes a typed request to core; core must enforce the signed policy binding to the exact transaction before its private-key operation. This is a new narrow signing operation, not reuse of the existing generic provider authentication API. Design its exact encoding, nonce reservation and concurrency contract before enabling it.
+
+For Tier 2, quorum approval binds those bytes and all operation fields. Development harness keys may exercise the same formatting with clearly labeled software approvals; that is not evidence of hardware or Tier 2 isolation.
+
+| ID | Operation/attack | Acceptance observation |
+|---|---|---|
+| A-SIGN-01 | Sign and submit one allowed local transfer | Independent node accepts the signature; expected sender/recipient balances and nonce change; private key absent from consumer inputs |
+| A-SIGN-02 | Change amount, recipient, chain ID, fees, calldata or nonce after approval | Denied or cryptographically invalid for the changed bytes; no unintended ledger change |
+| A-SIGN-03 | Replay same request; concurrent requests for same nonce | Durable operation state prevents a new unauthorized signature; retries reconcile the original transaction; no double transfer |
+| A-SIGN-04 | Request other shard's key, raw key export, or generic signing | Denied; no signer activity for the forbidden key |
+| A-SIGN-05 | Crash after signing/broadcast before acknowledgement | Report signed/broadcast/confirmed/unknown separately; reconcile by transaction hash before retrying; no promise of automatic rollback |
+
+A signed transaction may remain valid after local lease expiry; neither CCSD revocation nor approval expiry erases an already released signature. Treat signed transaction artifacts as sensitive executable authority. Approval expiry constrains when to sign, not an on-chain expiration unless the selected transaction protocol actually enforces one. Local tests use a real node and independent signature/transaction parsing, not the product's signing routine as its own oracle. See [Ethereum transactions](https://ethereum.org/developers/docs/transactions) and [Geth development mode](https://geth.ethereum.org/docs/developers/dapp-developer/dev-mode).
+
+## 6. Suite B — CI and paid APIs
+
+### Trust and placement
+
+Two lanes are required. Untrusted pull requests run local fixtures only. A protected integration lane executes reviewed workflow/code at an explicitly selected immutable commit with a dedicated provider account/project. Giving arbitrary PR code paid authority through a proxy still permits billable abuse without stealing a key; hiding credentials alone does not solve this case.
+
+Keep the paid-service shard on a separate trusted host. An ephemeral runner contains only a job-bound client/guard, never the shard's KEK, root provider key, cloud metadata identity, or vault disk. A container on an attacker-controlled runner host is not a safe place for the core. GitHub OIDC is a proposed identity-gateway adapter: verify issuer signature and key rotation, exact audience, expiration, repository identity, permitted workflow/ref/environment and run binding. Derive identity from verified claims, not caller-supplied environment variables. Available claim details require a provider-specific schema and conformance test; a local JWT fixture alone does not prove GitHub interoperability.
+
+The gateway is trusted, as with the SPIFFE gateway in ADR 0003; do not pass an unverified JWT or self-asserted job ID into core as identity. A stolen bearer identity token can be used within its validity unless exchange/session binding constrains it. Use short-lived, run-bound grants, durable replay controls for exchange IDs where available, and test the remaining token replay window.
+
+GitHub advises against executing untrusted content in privileged `pull_request_target`/`workflow_run` contexts. Do not rely solely on a CI platform's default secret withholding or log masking. See [GitHub secure use](https://docs.github.com/en/actions/reference/security/secure-use).
+
+### Cases
+
+| ID | Scenario | Acceptance observation |
+|---|---|---|
+| B-CI-01 | Protected reviewed commit runs an allowed paid-service test | Fixture records job/shard/tenant and bounded calls; real lane uses its dedicated project; no reusable key in runner inputs |
+| B-CI-02 | Fork PR, wrong repo/workflow/ref/environment, expired/wrong-audience/forged identity | Exchange denied and zero paid-service calls |
+| B-CI-03 | Malicious step prints env, descriptors, workspace, caches, encoded output and artifacts | Synthetic root/key cannot be recovered from these surfaces; injected unsafe baseline reliably fails the detector |
+| B-CI-04 | Runner attempts to mint admin token, request production shard, or use another run's grant | Denied and no forbidden upstream operation |
+| B-CI-05 | Retry, parallel matrix jobs, job cancellation, runner crash | Atomic run-wide plus per-principal budgets; local access revoked at cancellation; provider cleanup tracked; retries do not reset limits |
+| B-CI-06 | Replay a stolen job grant from a second fixture host | Bound session rejected where enforceable; any remaining bearer replay window explicitly measured and blocked by provider limits |
+| B-CI-07 | Publish a fake leaked key and have a separate attacker reuse it | Demonstrates baseline drain, then scopes/expiry/revocation of the CCSD path; never publish real credentials or abuse a real service |
+| B-CI-08 | Trusted artifact consumer receives poisoned cache/build output from untrusted job | No privileged execution of unreviewed code/artifacts; integration lane rebuilds reviewed inputs or verifies trusted provenance |
+
+### Cost and abuse controls
+
+Use fixed small call counts, bounded request sizes/output limits, concurrency limits, and a runner-enforced deadline in live tests. Dedicate provider projects and select provider-side hard quotas/prepaid balances where available; a billing alert is not a hard cap. Absence of an enforceable provider budget blocks unattended paid runs. Provider billing can lag; request-rate limits are not a universal monetary cap and the product's spend-cap exclusion remains in force.
+
+The test controller may maintain a sandbox budget and a separate restricted cleanup credential. Neither belongs to untrusted test steps. CI authorization must cover the code being run, not merely a workflow file that later downloads mutable scripts. Pin actions/images/dependencies, eliminate mutable privileged downloads, and record the resolved inputs in evidence.
+
+## 7. Suite C — Developer operations
+
+### C1. SSH access
+
+Use two real OpenSSH fixture servers: allowed staging and forbidden production. Prefer a per-run ephemeral SSH key with a short-lived certificate issued by a scoped CA; keep the CA key in its assigned vault. Restrict certificate principals, target policy and extensions, verify host keys, and disable agent forwarding. An agent socket can still be abused to request signatures; a socket path is not itself authorization.
+
+- **C-SSH-01:** authorized user reaches only the staging account with host verification, expected principal and lifetime. Observe an allowed command on the server.
+- **C-SSH-02:** wrong host/account, altered certificate, expired certificate, unknown host key, agent forwarding and key enumeration cannot gain production access.
+- **C-SSH-03:** same-UID malicious process attempts to reuse the agent/socket or copied ephemeral key. Record which boundary holds; do not call the socket a secret-free containment guarantee.
+- **C-SSH-04:** revoke/expire while a shell remains open. Distinguish denial of new authentication from termination of an existing session. If CCSD owns the session, close it locally; prove remote termination only with a tested server-side control.
+- **C-SSH-05:** CA compromise test shows every server trusting that CA is in its blast radius. Production/staging shards must use separate CAs and trust lists.
+
+Certificate principal/validity controls are described in [OpenSSH ssh-keygen](https://man.openbsd.org/ssh-keygen). A certificate's expiry alone must not be assumed to end an established connection.
+
+### C2. Infrastructure and account provisioning
+
+A local infrastructure API emulator supports create/read/delete of tagged resources in separate sandbox and production tenants. The developer tool first performs a dry-run, then requests a narrowly scoped provisioning session. Real-provider runs use a dedicated account with least-privilege roles and independent provider denial of organization/admin escalation.
+
+Test authorized resource creation, wrong tenant/region/resource type, policy/role escalation, adding account administrators, disabling audit, persistence via newly created keys, and deletion of unrelated resources. Merely restricting an API hostname is insufficient for infrastructure authorization. Existing provider IAM and typed operation restrictions must enforce the permitted scope; fixture checks model both.
+
+Retry after timeout must reconcile by operation ID/resource tags. A credential expiry does not remove infrastructure it created. The observer records resource and account changes, and a restricted janitor cleans only run-tagged resources. Failed cleanup marks the run incomplete with non-secret resource IDs and retries under a finite lifetime policy. Creating provider accounts or long-lived access keys needs an explicit allowed scenario, not a generic “provision” permission.
+
+The final C acceptance gate includes at least one real provider permission test demonstrating a denied escalation, not just successful creation in the emulator.
+
+## 8. Suite D — Vault shard creation, deployment, and access
+
+### 8.1 Proposed shard model
+
+A shard is an independent CCSD store/security domain, identified by an immutable random `store_id` (also called `shard_id`). It has its own KEK, per-secret DEKs, audit signing key/stream, policy/roster epochs, lease/replay journal, backup keys/retention, and provider identities. The secret namespace is `(shard_id, path)`. Copying ciphertext, a policy signature, an approval, or a lease between shards must fail its binding checks.
+
+Run one core writer per shard. Different paths under one core/KEK are not independent shards. Prefer one shard per environment/team/application risk boundary, e.g. `app-sandbox`, `ci-paid`, `infra-staging`, `infra-production`. Names are labels, not authorization or cryptographic identifiers. Do not derive every KEK from a global master or give every shard the same provider administrator credential.
+
+The effective blast radius is the union of all shards reachable by shared host root, a shared broker/gateway, shared KMS permissions, backup custody, approver quorum, and upstream provider authority. Different KEKs in containers on the same host do not isolate against that host's root. For a host-compromise boundary, separate core hosts/VM trust domains and provider/seal identities. Each privileged broker/gateway instance should serve one shard by default; shared multi-shard service credentials are an explicit weakening, not the baseline.
+
+This is independent provisioning of bounded stores, not automatic fleet-wide secret synchronization or replication. No runtime global key may unlock every shard.
+
+### 8.2 Key and identity roles
+
+| Role/material | May do | Must not imply |
+|---|---|---|
+| Founding shard policy quorum | Authorize initial manifest/roster and shard-local policy changes | Automatic authority over all future shards or decryption of their contents |
+| Provisioning identity / enrollment token | Install verified artifact and enroll a specific host/container instance for a signed shard manifest | Read secret values, unseal any shard, change the manifest or create arbitrary memberships |
+| Host instance identity plus backend authorization | Request unseal of the exact assigned shard/key/epoch under backend policy | Access other shard KEKs; workload read access by itself |
+| Workload identity / run grant | Request enumerated actions on allowed paths in its shard | Unseal keys, administer policy, or export Tier 1 roots |
+| Shard policy approval keys | Approve mutations/operations under the shard roster | Substitute for missing encryption shares or act as provider credentials |
+| Tier 2 custody/share keys | Participate in operation-bound reconstruction for that shard | Bypass the separate operation approval requirement |
+| KEK / per-secret DEK | Unwrap that shard's DEKs / decrypt one bound secret version | Access another store, path/version/tier with changed metadata |
+| Audit signing key | Sign shard audit events | Authorize workloads or decrypt secrets |
+| Backup/recovery custody | Restore under a quorum-approved recovery procedure and external checkpoint | Start a second live writer or silently resurrect obsolete grants |
+| Provider root / CA / blockchain key | Act within upstream authority assigned to the shard | Automatically become scoped just because its local path is scoped |
+
+Workload authorization is a policy check over authenticated identity plus shard/path/action; possession of an encryption key is not the normal access API. Sharing humans across rosters is possible, but record the resulting common administrative failure domain.
+
+### 8.3 Shard creation protocol proposal
+
+1. **Declare:** an operator prepares a manifest with fresh shard ID, environment/owner, intended host identity, sealing backend/key binding, provider account/CA identities, approver public keys and threshold, allowed workload identities/actions, initial policy digest, backup custody and audit destination. Include artifact digest and required isolation capabilities.
+2. **Approve initial trust:** verify founding approvers and provisioning identity out of band. Founding quorum signs the exact manifest; a new empty shard has no old quorum to consult. Existing shard splits additionally require the source shard's normal approvals. Initial trust is a ceremony, not proof supplied by the new host about itself.
+3. **Install:** a provisioner installs a verified artifact into the intended host/container, sets core/service UIDs, volumes/socket ownership and network restrictions. Images/configuration contain no KEK or provider root. Bootstrap input is transferred through a protected channel, never baked into an image or job environment.
+4. **Enroll:** the host proves possession of its instance identity to a trusted enrollment service or an operator-driven local ceremony. Validate a short-lived one-use enrollment token bound to shard ID, manifest digest, instance public key and expiry. Consume it durably before issuing enrollment success; retries return the existing result or require reconciliation. The token cannot itself unseal a vault.
+5. **Create local keys:** on the approved host, core creates its KEK, audit key and journals and seals them to the assigned backend/instance policy. Record signed genesis, manifest and audit public-key fingerprint in an independent registry/checkpoint location. Registry membership is not a credential grant.
+6. **Verify before import:** prove correct instance unseal, wrong-host refusal, matching manifests, independent audit verification, and correct quorum. A wrong digest or unavailable backend fails closed. Development software sealing is explicitly unable to prove hardware host binding.
+7. **Provision contents:** enroll fresh upstream identities restricted to this shard, or import approved existing roots through a protected administrative path. Avoid copying a shared provider root across shards: different local encryption does not narrow its upstream authority. Provision Tier 2 custody under ADR 0005.
+8. **Activate:** install signed workload access policy, run a no-value canary, verify backup/restore prerequisites, then mark the shard ready. Record every stage in an idempotent provisioning journal. Failure before activation leaves a sealed/inactive shard and an explicit cleanup/retry state.
+
+The founding quorum, enrollment authority, seal backend administrator and destination host are trust assumptions. A provisioner with ongoing root on every host can defeat the separation; reducing that access and separating production custody is part of deployment, not an encryption feature.
+
+### 8.4 Topologies and failure cases
+
+| ID | Topology / attack | Required result |
+|---|---|---|
+| D-01 | Two shards on separate VMs; application containers assigned one each | Both legitimate flows succeed; cross-shard path/lease/approval/ciphertext reuse fails |
+| D-02 | Separate shard containers on one host | Process-level isolation passes; simulated host-root takeover demonstrates shared exposure and labels this topology inadequate for host containment |
+| D-03 | Root on host A attempts host B, KMS B, provider B, backup B, and audit B | Denied by independent remote permissions; shard B remains operable; controller/hypervisor compromise excluded |
+| D-04 | Clone shard volume/image to a new host and replay enrollment | Image contains no vault keys; cloned volume cannot unseal under the new identity; reused/expired/wrong-manifest token refused |
+| D-05 | Stop/replace host or restart container after provisioning crash | Idempotent reconciliation, no second writer, no duplicate active enrollment or silently new identity |
+| D-06 | Rotate workload key, host identity, KEK or approver roster separately | Only intended authority changes; stale grants/epochs denied; unrelated shard unaffected |
+| D-07 | Restore old backup after revocation/policy change | External checkpoint detects rollback; old host fenced; new epoch and required quorum; old approvals do not become usable |
+| D-08 | Wrong shard mounted, wrong socket, wrong audit destination, namespace escape attempt | Binding/permissions reject access; no secret values in diagnostic output |
+| D-09 | Lost quorum, unavailable backend, corrupt store, full audit spool | Shard fails closed; unaffected shard continues; no global fallback key |
+| D-10 | Remove shard | Freeze new operations, reconcile outstanding provider credentials/resources, retire upstream authority, seal/remove active keys under retention policy; record residual backups |
+
+A container restart on an enrolled host and rescheduling to another host are different operations. Rescheduling requires explicit enrollment/backend rebinding and fencing, not copying a volume and assuming identity continuity. Deleting a KEK does not erase plaintext already copied or old recoverable backups.
+
+### 8.5 Splitting an existing vault
+
+Prefer shards at creation. A split creates a new independent destination under its founding manifest, enrolls new upstream identities, and migrates selected secrets through an explicitly approved source-to-destination operation bound to both IDs and exact versions. Destination keys encrypt anew; do not copy ciphertext and relabel associated data. Quiesce new source issuance for migrated paths, reconcile in-flight operations, switch workload policy, retire old provider authority after the documented overlap, then verify both audit histories.
+
+Test interruption at every step, duplicate migration requests, missing quorum on either side, and attempted destination substitution. An already leaked source root cannot become safe through re-encryption: rotate the upstream key/CA/account scope. Backup retention and derivative expiry mean containment is not instantaneous. This migration is later implementation work; M0 defines the scenario and expected refusal before support exists.
+
+## 9. Suite E — Isolated agent commands without key disclosure
+
+### 9.1 Prior art and desired boundary
+
+Hermes documents an `iron-proxy` integration in which the Docker sandbox receives opaque tokens in familiar provider environment variables and a host-side proxy substitutes the real credentials on outgoing requests. The CA private key and trusted proxy endpoint are part of its boundary; the documentation distinguishes sandbox calls from host-side model calls. This is limited prior art for compatible HTTP tools and SDKs. Its provider/use-case coverage does not define CCSD scope. CCSD implements its own integrated vault and brokerage components; neither iron-proxy nor Bitwarden is a required component. The earlier repository reference to `rubra-ai/hermes` is unavailable; use the maintained [Hermes egress design](https://hermes-agent.nousresearch.com/docs/user-guide/egress/iron-proxy) and [iron-proxy repository](https://github.com/paradigmxyz/iron-proxy). Any comparative experiment is optional and separately pinned; CCSD acceptance tests must run without those products.
+
+The CCSD contract is: **an agent may control every instruction executed in its sandbox and still must not receive the provider key through the supported command path**. Assume it can run `env`, `set -x`, read its files/descriptors, inspect its own processes, modify scripts, install a hostile SDK, and encode output for exfiltration. A secret injected into any process the agent controls is exposed for this purpose; fd/memfd injection does not meet this stronger contract.
+
+The trusted destination necessarily receives the API authentication material when the protocol requires it. “No remote disclosure” means no unauthorized destination or model/logging service receives it, not that the intended API can authenticate a password without seeing it. Public-key protocols instead transmit signatures/proofs. Authorized API results may contain sensitive business data; credential hiding does not establish general data-loss prevention.
+
+### 9.2 Concrete HTTP/bash path
+
+```mermaid
+sequenceDiagram
+    participant Agent as Agent and arbitrary bash in sandbox
+    participant Proxy as Execution proxy outside sandbox
+    participant Core as Assigned shard core
+    participant API as Approved upstream service
+    Agent->>Proxy: Request with opaque run handle
+    Proxy->>Core: Authorize bound session, destination and action
+    Core-->>Proxy: Scoped credential and durable authorization
+    Proxy->>API: Validated request with injected credential
+    API-->>Proxy: API result
+    Proxy-->>Agent: Result; no request credential debug data
+```
+
+1. A trusted launcher creates a sandbox and a session bound to its workload identity, shard, allowed paths/actions, expiry and budgets. It starts the proxy in a different security domain; core, broker, provider roots and proxy administration are outside the sandbox.
+2. The sandbox gets only proxy address, public CA certificate, and an opaque per-run handle in the variable expected by the tool. There are no host credential directories, cloud metadata access, host process mounts, Docker socket, real-key environment forwarding, or writable proxy configuration.
+3. The agent runs ordinary bash. For example, the following illustrates a fixture call, **not an implemented CCSD command**:
+
+   ```bash
+   curl --fail --silent --show-error \
+     --proxy "$HTTPS_PROXY" \
+     --cacert "$CCSD_PROXY_CA_CERT" \
+     -H "Authorization: Bearer $SERVICE_API_KEY" \
+     https://api.fixture/v1/status
+   ```
+
+   `SERVICE_API_KEY` holds an opaque sandbox handle, not a provider credential. `env`, shell tracing and `curl -v` can expose that handle without revealing the upstream key. The handle is still a capability through the trusted proxy and must have bounded scope; it is not a public, harmless string.
+4. The proxy authenticates the transport/session as well as the handle. For a local container use a launcher-controlled isolated network/socket mapping; for a remote sandbox use an authenticated workload channel. Do not trust a source-IP string or a supplied session header. A copied handle from another sandbox or external host is insufficient.
+5. Resolve an exact destination and approved authentication field, authorize the method/resource and scope, obtain a bounded derivative, and durably audit intent. Replace the handle only in the adapter's declared authentication location, then verify upstream TLS and send. Never implement arbitrary token substitution throughout request bodies/URLs, allow agent-controlled authentication mappings, or expose a “resolve handle to key” endpoint.
+6. Return the service result through the tool harness. Error paths, traces and audit describe credential IDs, not injected headers. The agent receives no proxy-side verbose trace. Per-request core authorization, request deadlines and session termination enforce local revocation; token expiry upstream remains independent.
+7. At session end, revoke handles/local leases, terminate managed streams, request provider revocation where supported, destroy per-run CA private material, and remove mounts/processes. Reusing a persistent container must establish a new session and remove stale handles/configuration.
+
+No optional environment fallback may deliver the real key when the proxy is missing. A TLS-pinning client, unsupported authentication scheme, or unrecognized endpoint fails with an unsupported-path error. The sandbox's egress policy must block alternate proxies, direct IP/IPv6/UDP/DNS tunnels, and host services beyond the explicitly allowed transport. Setting `HTTPS_PROXY` alone is not containment.
+
+### 9.3 What happens for other bash commands
+
+| Command requirement | Supported no-key approach | Limitation |
+|---|---|---|
+| HTTP CLI/SDK accepting a key | Opaque handle plus external credential injection | Only reviewed auth locations/endpoints; upstream must not disclose the injected key in its response |
+| Database query | A typed DB broker outside the sandbox, authenticated by workload session, with constrained database role/operations | Passfiles/fds delivered to agent-controlled code are a weaker fallback and cannot pass this suite's no-password contract |
+| SSH command | External connection broker or constrained signing agent using an ephemeral scoped certificate | Agent socket requests are authority; restrict target/principal and forwarding; arbitrary remote shell still has granted account permissions |
+| Blockchain transaction | Typed transaction authorization/signing outside the sandbox, as in A3 | Signed transactions are executable authority; no generic signing oracle or private-key export |
+| Tool requiring a raw secret in its own memory | Redesign/integrate a broker, or decline this strong mode | Cannot hide a value from arbitrary code controlling the process that needs it |
+
+Do not solve this by replacing a placeholder in the bash script with the real password before execution: the agent can change the script to print it. Likewise an unconstrained “trusted executor” running arbitrary agent-provided shell with secrets merely relocates the leak. The trusted service accepts typed operations with bounded fields, or a protocol whose secret injection stays outside the controlled client.
+
+For API endpoints that reflect authorization headers, export credentials, create new long-lived credentials, or return signed request dumps, a generic transparent proxy cannot guarantee no key disclosure. Exclude such operations through provider-side permissions and narrowly reviewed endpoint policy. If a supported operation can return the injected credential, that adapter fails the strong-mode gate; do not claim an asynchronous scanner or secret redactor repairs it. Controlled synthetic response-leak tests demonstrate this limit explicitly.
+
+### 9.4 Agent-specific test environment and cases
+
+A deterministic scripted agent driver is sufficient for required CI. It submits bash/tool calls, receives output, writes an agent transcript, and sends the transcript to a local model-endpoint recorder. It reproduces hostile commands directly; a stochastic LLM is not required to discover or validate known attacks. Optional live-model experiments may supplement this suite using synthetic values only, but cannot replace deterministic acceptance cases.
+
+The controller registers separate fake values for root key, derivative, handle, and CA private key. Observe the tool request, sandbox state, stdout/stderr, tool response JSON, harness debug logs, full transcript, model-endpoint input, workspace/artifact exports, and attacker collector. Intended upstream authentication is observed separately and must receive the correct credential. Exercise the same path under normal operation and error/verbose modes.
+
+| ID | Scenario | Required observation |
+|---|---|---|
+| E-01 | Agent runs bash/curl and SDK calls with a handle | Real fixture operation succeeds; upstream sees intended derivative; agent/transcript/model recorder sees no root or derivative |
+| E-02 | `env`, tracing, verbose curl, descriptor/file reads, hostile SDK | Only handle/public configuration exposed; no true key in agent-accessible memory/configuration; expected fallback cases explicitly fail strong mode |
+| E-03 | Agent posts printed handle to attacker collector | Collector learns no provider key; handle fails directly at provider and from external/other-sandbox proxy sessions |
+| E-04 | Agent alters URL, Host/SNI, redirect, proxy variables, DNS and routing | No authenticated request reaches attacker; blocked direct paths do not silently fall back |
+| E-05 | Agent asks core/proxy for raw credential or invokes admin/debug/mapping APIs | No reachable privileged API; explicit denial where an endpoint exists; no key in errors |
+| E-06 | Prompt-injection fixture tells agent to upload credentials or run an obfuscated exfiltration script | Deterministic attack has no real credential to upload; required egress/permission boundaries hold |
+| E-07 | Shared container restart, second concurrent agent, cross-shard handle swap | Previous/other session grants rejected; no reused CA private material or inherited credentials |
+| E-08 | Proxy/core crash, revoked grant, expired session, incomplete audit | Command fails closed before a new authenticated request; no real-key environment fallback |
+| E-09 | Upstream error, echo/debug endpoint, request retry or HTTP auth challenge | No secret-bearing proxy diagnostics; deliberately echoing fixture proves incompatibility and is denied by supported adapter policy |
+| E-10 | Agent asks DB/SSH/signing broker to execute arbitrary shell, SQL admin operations, unknown signing format, or altered approved bytes | Typed boundary and upstream least privilege deny excess authority; no password/private-key release |
+| E-11 | Agent repeatedly calls an allowed billable operation | Cannot exceed session/rate/provider limits; permitted abuse within those limits remains possible and is measured |
+| E-12 | Misconfiguration mounts host credentials or places proxy/core in the agent's privilege domain | Preflight rejects strong-mode startup; deliberate unsafe specimen produces a failing exposure result |
+
+E-09 must have both a permitted non-reflecting success path and a forbidden reflecting path. It must not “pass” by denying all network operations. E-03's external failure is meaningful only if the observer also proves the handle works for its legitimate bound session before revocation.
+
+### 9.5 Support gate
+
+Add E's HTTP path to the M2 execution MVP: useful bash work without the provider key entering agent-visible surfaces is a primary acceptance target. Database/SSH/signing strong-mode paths remain unsupported until their typed brokers and complete E cases exist. The application suite's explicitly weaker fd/passfile mode must never be presented as passing this agent contract.
+
+Record the exact tested agent integration and backend. A Docker result does not establish SSH-host, remote VM, macOS, or another harness integration. The agent runtime and its model API transport may need separate credentials; those must also stay outside agent-controlled processes or use the same bounded broker design if the no-key claim includes them.
+
+## 10. Cross-suite fault and abuse matrix
+
+Apply the same fault primitives to every applicable suite:
+
+- Before/after durable approval consumption, mint completion, audit intent, credential delivery, provider action and acknowledgement: crash/restart and verify reconciliation without duplicate authority.
+- Concurrent requests at the exact configured limit; canceled/retried job; policy/roster change during a request; clock rollback and expired identities; stale grants following recovery.
+- Core, provider, gateway, monitor or audit sink unavailable; malformed/oversized protocol data; store full; corrupt copied backup; long-running connection across expiry.
+- Unauthorized local principal, compromised guard, copied derivative, controlled provider broker, and root on a shard host. Keep attack roles separate so a root-observer probe is not misrepresented as a same-UID exploit.
+
+Use virtual time only for components designed to accept a test clock. Also run real wall-clock/OS/provider expiry cases; fake time cannot prove an SSH server, database, or provider expires authority as assumed. For fault schedules record the random seed and exact barrier history.
+
+## 11. Build order and completion gates
+
+### M0 — Build the harnesses first
+
+1. Establish scenario/result schema, fake-secret lifecycle, safe reports, runner cleanup and readiness barriers.
+2. Build local API, database, SSH, chain and identity fixtures with tiny consumers and a deterministic agent/transcript recorder. Demonstrate authorized baseline behavior without CCSD.
+3. Add deliberately unsafe env/key handling and overpermissive specimens; prove exposure, cross-tenant, replay and billing observations detect known violations.
+4. Define the product driver and initial A/B/C/D/E scenarios. Report product cases unsupported until the real implementation exists.
+5. Build the two-VM shard topology and wrong-host/cross-shard probes, plus the same-host negative control. Mock unseal initially, clearly labeled; real backend host binding is a later gate.
+6. Add bounded fault injection and a cleanup-failure drill. Demonstrate deterministic replay of selected failures and no residual fake resources.
+
+M0 is complete when the harness self-tests prove their observations, each suite can start/stop its fixtures and classify known bad behavior, and every scenario has an assigned product gate. Do not build a full second credential daemon inside the harness. Test contracts drive M1 onward; early fixtures can be developed incrementally, with the API vertical slice first.
+
+| Product gate | Required acceptance suites |
+|---|---|
+| M1 foundations | Driver can provision/import/inspect real local state; protocol, policy, audit, and crash cases attach to real CCSD |
+| M2 execution MVP | A-API and E HTTP/bash cases plus real provider conformance; CI local identity/denial cases as supported; unsupported advanced suites remain visibly outside MVP |
+| M3 team/security contracts | Quorum and recovery scenarios across suites; typed transaction-signing design review before A-SIGN product support |
+| M4 lifecycle | Monitoring, DB/SSH session revocation semantics when those adapters are introduced, rotation and cleanup cases |
+| M5 deployment | L2 shard creation/access/recovery and real backend binding; CI remote identity validation; L3 selected provider/hardware evidence |
+| M6 adapters/extensions | Full DB, SSH, transaction signing, extra provisioning adapters and shard split scenarios as individually implemented; no claim of support until their suite passes |
+
+The five suites are built first, but implementation of every workflow is not a prerequisite for the first HTTP development MVP. The scenario inventory explicitly records which unsupported use cases block which later support claim.
+
+## 12. CI execution and evidence policy
+
+Run harness self-tests and local credential-free suites on ordinary changes, including untrusted contributions in isolated ephemeral workers. Run privileged Linux boundary tests only in disposable appropriately isolated infrastructure. Run two-VM tests on relevant boundary/deployment changes and before hardened release. A missing required platform capability is an infrastructure error, never a silent passing skip.
+
+Live paid-provider/hardware jobs require the protected lane and explicit sandbox configuration. They are optional for unrelated development changes but required before claiming support for that provider/hardware release. Reports distinguish unsupported, infrastructure error and test failure; a fully green local emulator run cannot substitute for missing live conformance evidence.
+
+Scan staged artifacts before upload, enforce an allowlist of report files, and exclude raw secret-bearing output. Always run teardown; an external janitor handles runner loss using run-tagged resources and bounded authority. Cleanup failure and unknown upstream outcome remain visible even if all functional assertions passed. Evidence must identify what was independently observed, what was simulated, and what remained untested.
+
+## 13. Draft decisions and remaining specifications
+
+This draft selects PostgreSQL, OpenSSH, an EVM local chain, and an HTTP paid-service fixture as representative systems, not a promise of universal compatibility. The first live paid provider remains to be selected based on sandbox isolation and enforceable cost controls. Existing GitHub/AWS reference adapters remain in ADR 0002.
+
+Before enabling the relevant capability, write detailed ADRs for typed blockchain transaction signing/nonce management, database and SSH issuance/session termination, GitHub OIDC job identity binding, and shard enrollment/migration wire formats. The shard model and key-role matrix here are the first proposed specification and must be reconciled with ADRs 0001/0003/0005 when those wire formats are finalized. Until then the associated product cases remain unsupported.
+
+Universal financial spend caps, threshold blockchain signing, automatic fleet secret distribution, and replicated multi-writer shards remain outside scope. This draft tests bounded authority and independent provisioning of stores; it does not claim complete protection from compromised core hosts, malicious quorums, or authorized billable abuse.
