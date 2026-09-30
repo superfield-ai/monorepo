@@ -142,7 +142,7 @@ pub struct TsserverBridgeClientOptions {
     /// Path to the `tsserver-bridge.ts` (or compiled `.js`) script.
     ///
     /// Defaults to searching for the script relative to this crate's
-    /// `CARGO_MANIFEST_DIR` (i.e., `../../packages/sharp/tsserver-bridge.ts`),
+    /// `CARGO_MANIFEST_DIR` (i.e., `ts-bridge/tsserver-bridge.ts`),
     /// then falling back to `tsserver-bridge` on `PATH`.
     pub bridge_script: Option<PathBuf>,
 
@@ -426,16 +426,13 @@ impl TsserverBridgeClient {
     /// Locate the `tsserver-bridge.ts` script.
     ///
     /// Search order:
-    /// 1. `<CARGO_MANIFEST_DIR>/../../packages/sharp/tsserver-bridge.ts`
+    /// 1. `<CARGO_MANIFEST_DIR>/ts-bridge/tsserver-bridge.ts`
     ///    (works from the crate source tree in development)
     /// 2. A `tsserver-bridge` binary on `PATH`
     fn find_bridge_script() -> Result<PathBuf, SharpError> {
-        // In development: the crate lives at `crates/sharp`; the script lives at
-        // `packages/sharp/tsserver-bridge.ts`, two directories up.
+        // The script ships inside the crate at `ts-bridge/tsserver-bridge.ts`.
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let candidate = manifest_dir
-            .join("../..")
-            .join("packages/sharp/tsserver-bridge.ts");
+        let candidate = manifest_dir.join("ts-bridge/tsserver-bridge.ts");
 
         if let Ok(canonical) = candidate.canonicalize() {
             if canonical.exists() {
@@ -449,7 +446,7 @@ impl TsserverBridgeClient {
         }
 
         Err(SharpError::TsserverBridgeProcess(
-            "tsserver-bridge script not found; expected at packages/sharp/tsserver-bridge.ts \
+            "tsserver-bridge script not found; expected at crates/sharp/ts-bridge/tsserver-bridge.ts \
              relative to the repo root, or `tsserver-bridge` on PATH"
                 .into(),
         ))

@@ -38,6 +38,7 @@
 //! | `session`        | `sf_cli` operator commands  | Manage auth sessions                          |
 //! | `episode`        | `sf_cli` agent commands     | Manage agent episodes                         |
 //! | `deploy`         | [`sf_deploy`]               | Deploy a build to a target                    |
+//! | `migrate`        | [`sf_db::run_migrations`]   | Apply pending migrations to `DATABASE_URL`    |
 //! | `noop`           | (built-in)                  | Smoke-test — exits cleanly                    |
 
 use std::process;
@@ -53,6 +54,9 @@ superfield — unified CLI and HTTP serving backend
 Subcommands:
   serve [--bind <addr>] [--session-ttl <secs>]
                         Start the HTTP server (default bind: 0.0.0.0:7000)
+
+Database commands:
+  migrate                             Apply pending migrations to $DATABASE_URL
 
 Operator commands:
   repo init <name>                    Create or get a Sharp repo
@@ -171,6 +175,13 @@ async fn main() {
         process::exit(0);
     }
 
+    // `migrate` subcommand — apply every pending component migration to the
+    // database named by DATABASE_URL, then exit. Used by docker-compose.
+    if args.first().map(String::as_str) == Some("migrate") {
+        run_migrate().await;
+        return;
+    }
+
     // `serve` subcommand — start the HTTP serving layer.
     if args.first().map(String::as_str) == Some("serve") {
         run_serve(&args[1..]).await;
@@ -193,6 +204,46 @@ async fn main() {
     if let Err(e) = sf_cli::connect_and_run(cmd).await {
         eprintln!("superfield: {}", e);
         process::exit(1);
+    }
+}
+
+/// Apply every pending component migration to `DATABASE_URL` and exit.
+///
+/// Replaces the retired TypeScript migrator. Exits non-zero when the URL is
+/// missing, the connection fails, or a migration fails.
+async fn run_migrate() {
+    let url = match std::env::var("DATABASE_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            eprintln!("superfield migrate: DATABASE_URL is not set");
+            process::exit(1);
+        }
+    };
+    let cfg = match sf_db::DbConfig::from_url(&url) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("superfield migrate: {}", e);
+            process::exit(1);
+        }
+    };
+    let pool = match sf_db::connect(&cfg).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("superfield migrate: connect failed: {}", e);
+            process::exit(1);
+        }
+    };
+    match sf_db::run_migrations(&pool, &sf_db::repo_root()).await {
+        Ok(applied) if applied.is_empty() => println!("migrations: up to date"),
+        Ok(applied) => {
+            for id in &applied {
+                println!("applied {}", id);
+            }
+        }
+        Err(e) => {
+            eprintln!("superfield migrate: {}", e);
+            process::exit(1);
+        }
     }
 }
 
