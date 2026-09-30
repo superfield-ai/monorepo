@@ -800,7 +800,7 @@ pub fn check(docs: &[Value]) -> Vec<String> {
                         .into_iter()
                         .flatten()
                 })
-                .chain(d.pointer("/spec/defaultBackend").into_iter())
+                .chain(d.pointer("/spec/defaultBackend"))
                 .any(|path| {
                     path.pointer("/backend/service/name")
                         .or_else(|| path.pointer("/service/name"))

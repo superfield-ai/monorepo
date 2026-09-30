@@ -350,7 +350,15 @@ pub struct Replay {
 }
 
 impl Replay {
-    pub fn load(dir: &Path) -> Result<Replay, String> {
+    pub fn load(dir: &Path, now: u64) -> Result<Replay, String> {
+        let problems = check_dir(dir, now, MAX_AGE_DAYS);
+        if !problems.is_empty() {
+            return Err(problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
         let mut fixtures = Vec::new();
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
             if entry.path().extension().is_some_and(|x| x == "json") {
@@ -671,7 +679,7 @@ mod tests {
         let dir = scratch("replay");
         sample("users", NOW).write(&dir).unwrap();
         sample("orders", NOW).write(&dir).unwrap();
-        let r = Replay::load(&dir).unwrap();
+        let r = Replay::load(&dir, NOW).unwrap();
         assert_eq!(r.names(), ["orders", "users"]);
         assert_eq!(
             r.get("users").unwrap().body,
@@ -680,10 +688,27 @@ mod tests {
         assert!(r.get("nope").is_none());
         fs::write(dir.join("bad.json"), "{").unwrap();
         assert!(
-            Replay::load(&dir).is_err(),
+            Replay::load(&dir, NOW).is_err(),
             "a damaged fixture is loud, never skipped"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_refuses_stale_and_unscrubbed_fixtures() {
+        let dir = scratch("replay-policy");
+        sample("stale", NOW - (MAX_AGE_DAYS + 1) * DAY)
+            .write(&dir)
+            .unwrap();
+        assert!(Replay::load(&dir, NOW).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+
+        let dir = scratch("replay-pii");
+        let mut fixture = sample("pii", NOW);
+        fixture.body = json!({"email": "ada@example.com"});
+        fixture.write(&dir).unwrap();
+        assert!(Replay::load(&dir, NOW).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

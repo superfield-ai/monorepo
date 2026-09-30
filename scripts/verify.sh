@@ -14,6 +14,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "== ledger"
 cargo run -q -p melt-cli -- check >/dev/null
 cargo run -q -p melt-cli -- lint-tests .
+if [ -d tests/fixtures ]; then
+  cargo run -q -p melt-cli -- fixtures check tests/fixtures
+fi
 
 if [ "${1:-}" = "quick" ]; then
   echo "== unit tests (no Docker)"

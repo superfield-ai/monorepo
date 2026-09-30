@@ -8,7 +8,7 @@
 //! names with values in error text, credential shapes, and card numbers stored as numbers.
 
 use crate::model::{LogRow, Row, SpanRow};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub const REDACTED: &str = "[redacted]";
 
@@ -47,6 +47,9 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// Short names that would match too much inside other words, so they match only as the whole key.
 const EXACT_KEYS: &[&str] = &["pwd", "pin", "otp", "sid", "auth", "jwt"];
 
+/// Standard telemetry dimensions whose names contain a sensitive word but carry useful metadata.
+const SAFE_KEYS: &[&str] = &["server.address", "session.id", "cardinality"];
+
 fn normalized_key(k: &str) -> String {
     k.chars()
         .filter(|c| !matches!(c, '-' | '_' | '.' | ' '))
@@ -55,6 +58,9 @@ fn normalized_key(k: &str) -> String {
 }
 
 fn sensitive_key(k: &str) -> bool {
+    if SAFE_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
+        return false;
+    }
     let n = normalized_key(k);
     EXACT_KEYS.contains(&n.as_str()) || SENSITIVE_KEYS.iter().any(|s| n.contains(s))
 }
@@ -513,20 +519,27 @@ pub fn scrub_value(v: &Value) -> Value {
     match v {
         Value::String(s) => Value::String(scrub_str(s)),
         Value::Array(a) => Value::Array(a.iter().map(scrub_value).collect()),
-        Value::Object(m) => Value::Object(
-            m.iter()
-                .map(|(k, val)| {
-                    (
-                        scrub_str(k),
-                        if sensitive_key(k) {
-                            Value::String(REDACTED.into())
-                        } else {
-                            scrub_value(val)
-                        },
-                    )
-                })
-                .collect(),
-        ),
+        Value::Object(m) => {
+            let mut out = Map::new();
+            for (k, val) in m {
+                let base = scrub_str(k);
+                let mut key = base.clone();
+                let mut suffix = 2;
+                while out.contains_key(&key) || m.contains_key(&key) && key != *k {
+                    key = format!("{base}#{suffix}");
+                    suffix += 1;
+                }
+                out.insert(
+                    key,
+                    if sensitive_key(k) {
+                        Value::String(REDACTED.into())
+                    } else {
+                        scrub_value(val)
+                    },
+                );
+            }
+            Value::Object(out)
+        }
         Value::Number(n) => {
             let text = n.to_string();
             let digits = text.chars().filter(char::is_ascii_digit).count();
@@ -620,6 +633,28 @@ mod tests {
         assert_eq!(s["Authorization"], REDACTED);
         assert_eq!(s["list"][0]["password"], REDACTED);
         assert_eq!(s["ok"], "fine");
+    }
+
+    #[test]
+    fn scrubbed_keys_remain_distinct_and_stable() {
+        let value = json!({"a@example.com": 1, "b@example.com": 2, "[redacted]": 3});
+        let once = scrub_value(&value);
+        assert_eq!(once.as_object().unwrap().len(), 3);
+        assert!(once.as_object().unwrap().values().any(|v| v == 1));
+        assert!(once.as_object().unwrap().values().any(|v| v == 2));
+        assert!(once.as_object().unwrap().values().any(|v| v == 3));
+        assert_eq!(scrub_value(&once), once);
+    }
+
+    #[test]
+    fn standard_telemetry_dimensions_keep_non_sensitive_values() {
+        let value =
+            json!({"server.address": "localhost", "session.id": "opaque-123", "cardinality": 42});
+        assert_eq!(scrub_value(&value), value);
+        assert_eq!(
+            scrub_value(&json!({"server.address": "ada@example.com"}))["server.address"],
+            REDACTED
+        );
     }
 
     #[test]

@@ -980,6 +980,12 @@ fn a_failed_postflight_also_rolls_back() {
         Outcome::RolledBack(_)
     ));
     assert!(Path::new(&lab.path("rolled-back")).exists());
+    assert_eq!(
+        lab.engine(&flow, Env::Prod, DIGEST)
+            .run_step("prod:rollback-eager"),
+        Outcome::SkippedByReceipt,
+        "the on-failure step must not run rollback twice"
+    );
 }
 
 #[test]

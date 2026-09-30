@@ -80,7 +80,14 @@ impl Visit for Fields {
         self.map.insert(f.name().into(), v.into());
     }
     fn record_f64(&mut self, f: &Field, v: f64) {
-        self.map.insert(f.name().into(), json!(v));
+        self.map.insert(
+            f.name().into(),
+            if v.is_finite() {
+                json!(v)
+            } else {
+                Value::String(v.to_string())
+            },
+        );
     }
 }
 
@@ -331,6 +338,25 @@ mod tests {
     fn a_span_never_ends_before_it_starts() {
         assert_eq!(span_end(100, 50), 100);
         assert_eq!(span_end(100, 150), 150);
+    }
+
+    #[test]
+    fn non_finite_float_fields_keep_their_meaning() {
+        let (_, sink) = with_layer(|| {
+            let span = info_span!(
+                "measure",
+                nan = f64::NAN,
+                positive = f64::INFINITY,
+                negative = f64::NEG_INFINITY,
+                finite = 1.5f64
+            );
+            drop(span.enter());
+        });
+        let attrs = &sink.spans()[0].attributes;
+        assert_eq!(attrs["nan"], "NaN");
+        assert_eq!(attrs["positive"], "inf");
+        assert_eq!(attrs["negative"], "-inf");
+        assert_eq!(attrs["finite"], 1.5);
     }
 
     const REMOTE: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
