@@ -299,7 +299,10 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
         .submit_step(spec.clone(), step_key.clone(), exec_id, "step1".to_string())
         .await
         .expect("SubmitRun");
-    assert_eq!(res.attempt_status, Some(forge_flowd_protocol::AttemptStatus::Ready));
+    assert_eq!(
+        res.attempt_status,
+        Some(forge_flowd_protocol::AttemptStatus::Ready)
+    );
 
     // 5. GetExecution
     let exec_state = client.get_execution(exec_id).await.expect("GetExecution");
@@ -399,7 +402,7 @@ async fn test_sequential_workflow_holds_slot_and_opaque_ci_commands() {
     }
 
     // Step 1 runs successfully now
-    let res = client
+    client
         .submit_step(
             spec.clone(),
             "step1-key".to_string(),

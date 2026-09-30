@@ -669,14 +669,15 @@ impl Flowd for FlowdService {
             )?;
             if recovered {
                 let backend_clone = backend.clone();
-                let record = tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
-                    .await
-                    .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-                    .map_err(Self::status_from_protocol_error)?;
-                
+                let record =
+                    tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
+                        .await
+                        .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                        .map_err(Self::status_from_protocol_error)?;
+
                 let step = record.steps.into_iter().find(|s| s.step_id == step_id);
                 let exit_code = step.and_then(|s| s.exit_code).unwrap_or(-1);
-                
+
                 return Ok(TonicResponse::new(SubmitRunResponse {
                     operation_id: Some(op_id.into()),
                     error: None,
@@ -711,7 +712,9 @@ impl Flowd for FlowdService {
             }));
         }
 
-        Err(Status::unimplemented("submit_run without execution_id is no longer supported in v2"))
+        Err(Status::unimplemented(
+            "submit_run without execution_id is no longer supported in v2",
+        ))
     }
 
     async fn perform_gate(
