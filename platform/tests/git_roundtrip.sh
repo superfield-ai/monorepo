@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+cargo build --quiet
+test_dir=$(mktemp -d)
+server_pid=""
+cleanup() {
+  if [[ -n "$server_pid" ]]; then
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+  fi
+  rm -rf "$test_dir"
+}
+trap cleanup EXIT
+
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+export PLATFORM_TOKEN=0123456789abcdef0123456789abcdef
+PLATFORM_BIND="127.0.0.1:$port" PLATFORM_DATA_DIR="$test_dir/data" \
+  target/debug/superfield-platform >"$test_dir/server.log" 2>&1 &
+server_pid=$!
+base="http://127.0.0.1:$port"
+for _ in $(seq 1 50); do
+  if curl -fsS "$base/health" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+curl -fsS "$base/health" >/dev/null
+unauthorized=$(curl -s -o /dev/null -w '%{http_code}' "$base/git/acme/blank.git/info/refs?service=git-upload-pack")
+test "$unauthorized" = 401
+
+create_repo() {
+  curl -fsS -X POST "$base/v1/repos" \
+    -H "Authorization: Bearer $PLATFORM_TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "{\"owner\":\"acme\",\"name\":\"$1\"}" >/dev/null
+}
+git_auth() {
+  git -c "http.extraHeader=Authorization: Bearer $PLATFORM_TOKEN" "$@"
+}
+
+# Greenfield: the empty remote exists before the first checkout or commit.
+create_repo blank
+git_auth clone "$base/git/acme/blank.git" "$test_dir/blank" 2>"$test_dir/clone.log"
+git -C "$test_dir/blank" config user.email test@example.com
+git -C "$test_dir/blank" config user.name Test
+echo first >"$test_dir/blank/README.md"
+git -C "$test_dir/blank" add README.md
+git -C "$test_dir/blank" commit -qm first
+git_auth -C "$test_dir/blank" push origin HEAD:main
+git_auth clone "$base/git/acme/blank.git" "$test_dir/blank-copy" >/dev/null 2>&1
+test "$(cat "$test_dir/blank-copy/README.md")" = first
+
+# Existing source: add a second remote without removing the original one.
+git init -q -b main "$test_dir/existing"
+git -C "$test_dir/existing" config user.email test@example.com
+git -C "$test_dir/existing" config user.name Test
+echo existing >"$test_dir/existing/README.md"
+git -C "$test_dir/existing" add README.md
+git -C "$test_dir/existing" commit -qm existing
+create_repo existing
+git -C "$test_dir/existing" remote add superfield "$base/git/acme/existing.git"
+git_auth -C "$test_dir/existing" push superfield HEAD:main
+git_auth clone "$base/git/acme/existing.git" "$test_dir/existing-copy" >/dev/null 2>&1
+test "$(cat "$test_dir/existing-copy/README.md")" = existing
+
+echo 'Git round trip passed (greenfield and existing repo)'
