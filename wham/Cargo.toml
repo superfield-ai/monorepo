@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/wham-core",
+  "crates/wham-elements",
+  "crates/wham-ui",
+  "crates/ui-core",
+  "crates/ui-wasm",
+  "crates/cdp-runner",
+  "crates/wham-test",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
