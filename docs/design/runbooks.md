@@ -69,7 +69,7 @@ Every step writes an audit record (timestamp, operator, tag, environment, phase,
 
 ## File format
 
-A runbook is a workctl flow. This is a complete, valid one-file excerpt:
+A runbook is a workctl flow. This fragment illustrates the file format; generate a complete valid flow with `melt runbook emit <name>`:
 
 ```yaml
 name: app-upgrade-v1.4.x-to-v1.5.x
@@ -90,7 +90,7 @@ steps:
       MELT_CMD: "melt restore-proof"
       MELT_DEPENDS_ON: "repo:crates/db/** repo:crates/melt-cli/src/restore.rs"
       MELT_TTL_HOURS: "48"
-      MELT_ARTIFACTS: "$BACKUP_DIR/preupgrade-<STAMP>.dump.enc"
+      MELT_ARTIFACTS: "/var/lib/melt/backups/preupgrade.dump.enc"
   - id: prod:authorize-cutover
     runs-on: [env:prod, role:cutover]
     needs: [stage:report]

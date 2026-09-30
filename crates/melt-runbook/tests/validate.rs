@@ -29,6 +29,23 @@ fn the_exemplar_is_valid_and_has_twenty_steps() {
 }
 
 #[test]
+fn receipt_artifacts_reject_unexpanded_placeholders() {
+    for artifact in [
+        "$BACKUP_DIR/preupgrade.dump.enc",
+        "backup/preupgrade-<STAMP>.dump.enc",
+    ] {
+        let mut flow = ok_flow();
+        step(&mut flow, "stage:backup-restore-proof")
+            .env
+            .insert("MELT_ARTIFACTS".into(), artifact.into());
+        assert!(
+            has(&flow, "MELT_ARTIFACTS must contain concrete paths"),
+            "{artifact}"
+        );
+    }
+}
+
+#[test]
 fn the_exemplar_round_trips_through_yaml_and_still_validates() {
     let f = ok_flow();
     let yaml = to_yaml(&f).unwrap();

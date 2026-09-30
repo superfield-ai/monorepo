@@ -232,3 +232,4 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] Follow-up review: `new-etl-6`.
 - [x] Follow-up review: `new-runbook-13`.
 - [x] Follow-up review: `new-queue-2`.
+- [x] Follow-up review: `new-runbook-10`.

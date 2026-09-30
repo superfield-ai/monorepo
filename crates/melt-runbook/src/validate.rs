@@ -234,6 +234,13 @@ fn check_meta(ctx: &mut Ctx<'_>, step: &Step) -> Option<Kind> {
         }
     }
     if kind == Kind::Receipt {
+        if step
+            .env
+            .get("MELT_ARTIFACTS")
+            .is_some_and(|paths| paths.chars().any(|c| matches!(c, '$' | '<' | '>')))
+        {
+            ctx.bad("MELT_ARTIFACTS must contain concrete paths, not variable or angle-bracket placeholders");
+        }
         match step.env.get("MELT_DEPENDS_ON") {
             Some(d) if !d.trim().is_empty() && d.split_whitespace().all(valid_repo_glob) => {}
             _ => ctx.bad("a receipt step needs MELT_DEPENDS_ON: space-separated repo:glob entries with no absolute paths and no .."),
