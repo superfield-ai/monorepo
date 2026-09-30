@@ -190,6 +190,10 @@ fn main() -> ExitCode {
                 }
             },
             (Some("emit"), Some(name)) => done(runbook::emit(name), |text| print!("{text}")),
+            (Some("todo"), Some(id)) if args.len() == 3 => {
+                eprintln!("runbook step {id} is a placeholder; set its MELT_CMD before running it");
+                ExitCode::from(1)
+            }
             (Some(sub @ ("step" | "gate" | "attest" | "status")), _) => {
                 run_runbook(sub, &args[2..])
             }
@@ -201,7 +205,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook step|gate|attest|status"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status"
     );
     ExitCode::from(2)
 }
