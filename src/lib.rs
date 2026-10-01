@@ -559,6 +559,39 @@ pub enum Commands {
         id: String,
     },
 
+    // --- Milestone barriers (see forge_core::barrier) ---
+    /// Create a milestone barrier: a frozen set of prerequisite feature ids
+    /// with an all-complete condition. `--from-group` snapshots the group's
+    /// descendant features *now*; later group edits never change the barrier.
+    AddBarrier {
+        id: String,
+        #[arg(long)]
+        name: String,
+        /// Copy this group's current descendant feature ids as prerequisites.
+        #[arg(long)]
+        from_group: Option<String>,
+        /// A prerequisite feature id; repeatable, combinable with --from-group.
+        #[arg(long = "prerequisite")]
+        prerequisite: Vec<String>,
+    },
+    ShowBarrier {
+        id: String,
+    },
+    ListBarriers,
+    /// Make a feature wait on a barrier. Readiness then requires the barrier
+    /// to be complete, exactly like an open dependency. Cycles through the
+    /// barrier's prerequisites are refused.
+    SetFeatureBarrier {
+        feature: String,
+        #[arg(long)]
+        barrier: String,
+    },
+    RemoveFeatureBarrier {
+        feature: String,
+        #[arg(long)]
+        barrier: String,
+    },
+
     // --- Query commands ---
     ShowReady,
     ShowWaterfall,

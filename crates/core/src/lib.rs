@@ -1,4 +1,5 @@
 pub mod access;
+pub mod barrier;
 pub mod bound;
 pub mod cache;
 pub mod capability_names;
@@ -21,6 +22,7 @@ pub mod roster;
 pub mod step;
 mod types;
 
+pub use barrier::{Barrier, BarrierCondition, Gated, Gates};
 pub use cache::CacheMount;
 pub use conditions::*;
 pub use dag::*;

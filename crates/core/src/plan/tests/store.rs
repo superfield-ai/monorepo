@@ -143,7 +143,7 @@
     /// The project settings every fixture store carries. `trunk` rather than
     /// `main` so that a `plan.yaml` that was actually read is distinguishable
     /// from one that was not.
-    const PLAN_YAML: &str = "format_version: 3\n\
+    const PLAN_YAML: &str = "format_version: 4\n\
                              ci_command: 'cargo test --workspace'\n\
                              default_branch: 'trunk'\n";
 
@@ -172,7 +172,7 @@
     /// own writer could only ever prove the writer and the reader agree.
     fn feature_file(id: &str, extra: &str) -> String {
         format!(
-            "format_version: 3\n\
+            "format_version: 4\n\
              id: '{id}'\n\
              problem: 'the problem with {id}'\n\
              branch_name: 'feature/{id}'\n\
@@ -197,7 +197,7 @@
 
     fn group_file(id: &str) -> String {
         format!(
-            "format_version: 3\n\
+            "format_version: 4\n\
              id: '{id}'\n\
              name: 'Group {id}'\n\
              goal: 'the goal of {id}'\n\
@@ -390,7 +390,7 @@
             &store,
             "features/futuristic.yaml",
             &feature_file("futuristic", "blast_radius: 3\nowner: 'a later forgectl'\n")
-                .replace("format_version: 3", "format_version: 99"),
+                .replace("format_version: 4", "format_version: 99"),
         );
 
         let (db, state) = load(&store).expect("a newer file must load, never refuse");
@@ -472,7 +472,7 @@
         put(
             &store,
             "features/broken.yaml",
-            "format_version: 3\nid: 'broken'\nrisk: [1, 2\n",
+            "format_version: 4\nid: 'broken'\nrisk: [1, 2\n",
         );
 
         let err = load(&store).expect_err("damage must refuse the load");
@@ -515,6 +515,50 @@
         db.thaw_group("e1-core")
             .expect("the archived group must be readable on demand");
         assert_eq!(db.groups["e1-core"].goal, "the goal of e1-core");
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// Barriers load from `barriers/<id>.yaml`, a feature's `barriers` key
+    /// points at them, and the loaded database schedules accordingly: the
+    /// dependent is held until the prerequisite is done — here, archived.
+    #[test]
+    fn barriers_load_from_their_own_family_and_gate_the_ready_set() {
+        let store = scratch("barriers");
+        put(&store, "plan.yaml", PLAN_YAML);
+        put(&store, "features/a.yaml", &feature_file("a", ""));
+        put(
+            &store,
+            "features/z.yaml",
+            &feature_file("z", "barriers:\n- 'after-a'\n"),
+        );
+        put(
+            &store,
+            "barriers/after-a.yaml",
+            "format_version: 4\nid: 'after-a'\nname: 'after a'\nprerequisites:\n- 'a'\n\
+             condition: 'all-complete'\n",
+        );
+
+        let db = Database::load(&store).expect("the store must load");
+        assert_eq!(db.barriers.len(), 1);
+        assert_eq!(db.features["z"].barriers, vec!["after-a".to_string()]);
+        assert!(!db.barrier_complete("after-a"));
+        let ready = db.ready_features();
+        assert!(ready.contains(&"a".to_string()));
+        assert!(!ready.contains(&"z".to_string()), "{ready:?}");
+        assert_eq!(db.open_barriers("z"), vec!["after-a".to_string()]);
+
+        // Archive `a`: the barrier completes off the stub alone, with no
+        // archived file opened.
+        std::fs::remove_file(store.join("features/a.yaml")).unwrap();
+        put(
+            &store,
+            "archive/2026/08/features/a.yaml",
+            &feature_file("a", "outcome: 'merged'\ncompleted_at: 1755820800\n"),
+        );
+        let db = Database::load(&store).expect("the store must load");
+        assert!(db.barrier_complete("after-a"));
+        assert_eq!(db.ready_features(), vec!["z".to_string()]);
 
         let _ = std::fs::remove_dir_all(&store);
     }
@@ -744,6 +788,7 @@
             adhoc: false,
             bumped_now: false,
             priority_rank: 0,
+            barriers: Vec::new(),
             spec_quality: None,
             branch_sha: None,
             merge_commit: None,
@@ -1382,7 +1427,7 @@
 
         let path = store.join("features/a.yaml");
         let written = std::fs::read_to_string(&path).unwrap();
-        let newer = written.replace("format_version: 3", "format_version: 99");
+        let newer = written.replace("format_version: 4", "format_version: 99");
         std::fs::write(&path, &newer).unwrap();
 
         let mut db = Database::load(&store).expect("a newer file must still load");

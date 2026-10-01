@@ -110,6 +110,7 @@ pub(super) fn execute(
                 adhoc: false,
                 bumped_now: false,
                 priority_rank: 0,
+                barriers: Vec::new(),
                 claimed_by: None,
                 claimed_at: None,
                 ci_checks_green: false,
@@ -577,6 +578,21 @@ pub(super) fn execute(
                     println!("  Agent Handoff: {}", f.agent_handoff);
                     if !f.dependencies.is_empty() {
                         println!("  Dependencies: {}", f.dependencies.join(", "));
+                    }
+                    if !f.barriers.is_empty() {
+                        let open = db.open_barriers(&id);
+                        let listed: Vec<String> = f
+                            .barriers
+                            .iter()
+                            .map(|b| {
+                                if open.contains(b) {
+                                    format!("{} (open)", b)
+                                } else {
+                                    format!("{} (complete)", b)
+                                }
+                            })
+                            .collect();
+                        println!("  Barriers: {}", listed.join(", "));
                     }
                     println!(
                         "  Parallel safe: {} | Parallel group: {}",

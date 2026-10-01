@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::barrier::{self, Gates};
 use crate::model::FeatureStatus;
 use crate::rank::OrderingKey;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
@@ -136,18 +137,31 @@ pub fn group_complete(
         Some(g) => g,
         None => return false,
     };
-    let done_count = group
-        .children
+    // Distinct children: a feature listed twice under one group is one unit
+    // of work and counts once toward `done` and once toward the total, so a
+    // duplicate membership can neither double a rollup nor inflate an n-of-m
+    // denominator. The empty cases are explicit: `All` over nothing is
+    // vacuously complete, `Any` over nothing is incomplete, and an `NOfM`
+    // threshold of zero is not a rule anyone meant — the CLI refuses it, and
+    // a hand-edited file carrying one reads as incomplete rather than done.
+    let mut distinct: Vec<&GroupChild> = Vec::new();
+    for child in &group.children {
+        if !distinct.contains(&child) {
+            distinct.push(child);
+        }
+    }
+    let done_count = distinct
         .iter()
         .filter(|c| match c {
             GroupChild::Feature(fid) => features.get(fid).is_some_and(|f| f.status.is_done()),
             GroupChild::Group(gid) => group_complete(features, groups, gid),
         })
         .count();
-    let total = group.children.len();
+    let total = distinct.len();
     match group.completion {
         CompletionRule::AllChildrenDone => done_count == total,
         CompletionRule::AnyChildDone => done_count >= 1,
+        CompletionRule::NOfM(0) => false,
         CompletionRule::NOfM(n) => done_count >= n as usize,
     }
 }
@@ -236,10 +250,16 @@ fn group_deps_clear(
     }
 }
 
-pub fn ready_features(
-    features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
-) -> Vec<String> {
+/// [`group_deps_clear`] and every barrier the feature lists, together: the
+/// whole of what sits between a dependency-closed feature and eligibility.
+/// A bare group map carries no barriers and this is `group_deps_clear`
+/// exactly; `Database` passes a [`crate::barrier::Gated`] and both apply.
+fn gates_clear(features: &HashMap<String, Feature>, gates: &impl Gates, feature_id: &str) -> bool {
+    group_deps_clear(features, gates.groups(), feature_id)
+        && barrier::barriers_clear(features, gates, feature_id)
+}
+
+pub fn ready_features(features: &HashMap<String, Feature>, gates: &impl Gates) -> Vec<String> {
     let mut ready = Vec::new();
     for (id, feature) in features {
         if feature.status.is_done() {
@@ -248,7 +268,7 @@ pub fn ready_features(
         if !feature_deps_closed(features, id) {
             continue;
         }
-        if !group_deps_clear(features, groups, id) {
+        if !gates_clear(features, gates, id) {
             continue;
         }
         ready.push(id.clone());
@@ -267,11 +287,11 @@ pub fn ready_features(
 /// why the two are allowed to differ.
 pub fn ready_features_for(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     caller: Option<&str>,
     now: u64,
 ) -> Vec<String> {
-    ready_features(features, groups)
+    ready_features(features, gates)
         .into_iter()
         .filter(|id| {
             features
@@ -628,7 +648,7 @@ fn is_spinning(history: &[SelectRecord], feature_id: &str) -> bool {
 /// offered at any position, primary or speculative.
 fn selectable(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
@@ -639,7 +659,7 @@ fn selectable(
     };
     !f.status.is_done()
         && feature_deps_closed(features, feature_id)
-        && group_deps_clear(features, groups, feature_id)
+        && gates_clear(features, gates, feature_id)
         && !is_spinning(history, feature_id)
         && !is_claim_blocking(f, caller, now)
 }
@@ -659,12 +679,12 @@ fn selectable(
 #[cfg(test)]
 fn bumped_ready(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
 ) -> Vec<String> {
-    ordering_keys(features, groups, history, caller, now)
+    ordering_keys(features, gates, history, caller, now)
         .into_iter()
         .filter(|k| k.bumped)
         .map(|k| k.id)
@@ -711,21 +731,23 @@ fn plan_score(
 /// structural rather than a rule each selector remembers.
 pub fn ordering_keys(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
 ) -> Vec<OrderingKey> {
-    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, gates.groups());
     let mut keys: Vec<OrderingKey> = features
         .iter()
-        .filter(|(id, _)| selectable(features, groups, history, caller, now, id))
+        .filter(|(id, _)| selectable(features, gates, history, caller, now, id))
         .filter_map(|(id, f)| {
-            plan_score(features, groups, &sorted_leaf_ids, id).map(|plan_order| OrderingKey {
-                id: id.clone(),
-                bumped: f.bumped_now,
-                priority_rank: f.priority_rank,
-                plan_order,
+            plan_score(features, gates.groups(), &sorted_leaf_ids, id).map(|plan_order| {
+                OrderingKey {
+                    id: id.clone(),
+                    bumped: f.bumped_now,
+                    priority_rank: f.priority_rank,
+                    plan_order,
+                }
             })
         })
         .collect();
@@ -761,13 +783,13 @@ pub fn ordering_keys(
 /// exactly what a human needs to see.
 pub fn ready_ordered(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
 ) -> Vec<String> {
     // The ids of `ordering_keys`, and nothing more: one comparator, one order.
-    ordering_keys(features, groups, history, caller, now)
+    ordering_keys(features, gates, history, caller, now)
         .into_iter()
         .map(|k| k.id)
         .collect()
@@ -775,13 +797,13 @@ pub fn ready_ordered(
 
 pub fn select_next(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
 ) -> Option<String> {
     // The head of the ordering, by definition — not a second computation of it.
-    ready_ordered(features, groups, history, caller, now)
+    ready_ordered(features, gates, history, caller, now)
         .into_iter()
         .next()
 }
@@ -941,13 +963,13 @@ pub struct SelectedBatch {
 /// hands back the candidates touchpoints kept out.
 pub fn select_batch(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
     max_speculative: usize,
 ) -> Vec<String> {
-    select_batch_with_skips(features, groups, history, caller, now, max_speculative).picks
+    select_batch_with_skips(features, gates, history, caller, now, max_speculative).picks
 }
 
 /// [`select_batch`], plus why each eligible candidate lost its slot.
@@ -992,13 +1014,13 @@ pub fn select_batch(
 /// three is pairwise disjoint rather than merely disjoint from its head.
 pub fn select_batch_with_skips(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
     max_speculative: usize,
 ) -> SelectedBatch {
-    let ordered = ready_ordered(features, groups, history, caller, now);
+    let ordered = ready_ordered(features, gates, history, caller, now);
 
     // Immediately: every feature marked for immediate execution and eligible.
     // Otherwise the head of the plan. `ready_ordered` puts exactly the bumped
@@ -1018,7 +1040,7 @@ pub fn select_batch_with_skips(
 
     let primary_group = result
         .first()
-        .and_then(|fid| direct_parent(groups, fid))
+        .and_then(|fid| direct_parent(gates.groups(), fid))
         .map(|g| g.id.clone());
 
     // Speculative: parallel-safe work from a different group, in the same plan
@@ -1044,7 +1066,7 @@ pub fn select_batch_with_skips(
         // group's ordering said not to do. Ungrouped work has no such claim
         // on it and is always a candidate.
         if primary_group.is_some()
-            && direct_parent(groups, &id).map(|g| &g.id) == primary_group.as_ref()
+            && direct_parent(gates.groups(), &id).map(|g| &g.id) == primary_group.as_ref()
         {
             continue;
         }
@@ -1119,6 +1141,10 @@ pub enum ExplainReason {
     /// Every other test passed, but `max_speculative` picks were already
     /// filled by the time plan order reached this candidate.
     WaveFull,
+    /// A milestone barrier the feature lists is not complete, so it is not
+    /// dependency-ready at all. Named by barrier id; `show-barrier` says
+    /// which prerequisites are still open.
+    BarrierOpen { barrier: String },
 }
 
 impl ExplainReason {
@@ -1136,6 +1162,9 @@ impl ExplainReason {
             ExplainReason::Touchpoint(reason) => reason.explain(),
             ExplainReason::WaveFull => {
                 "max_speculative was already filled before plan order reached it".to_string()
+            }
+            ExplainReason::BarrierOpen { barrier } => {
+                format!("waiting on barrier {} (not complete)", barrier)
             }
         }
     }
@@ -1184,14 +1213,13 @@ pub struct BatchExplanation {
 /// it is reimplemented.
 pub fn select_batch_explain(
     features: &HashMap<String, Feature>,
-    groups: &HashMap<String, Group>,
+    gates: &impl Gates,
     history: &[SelectRecord],
     caller: Option<&str>,
     now: u64,
     max_speculative: usize,
 ) -> BatchExplanation {
-    let selection =
-        select_batch_with_skips(features, groups, history, caller, now, max_speculative);
+    let selection = select_batch_with_skips(features, gates, history, caller, now, max_speculative);
     let touchpoint: HashMap<&str, &SkipReason> = selection
         .skipped
         .iter()
@@ -1200,16 +1228,42 @@ pub fn select_batch_explain(
     let primary_group = selection
         .picks
         .first()
-        .and_then(|fid| direct_parent(groups, fid))
+        .and_then(|fid| direct_parent(gates.groups(), fid))
         .map(|g| g.id.clone());
 
-    let mut candidates: Vec<String> = ready_features(features, groups)
+    let mut candidates: Vec<String> = ready_features(features, gates)
         .into_iter()
         .filter(|id| !selection.picks.contains(id))
         .collect();
     candidates.sort();
 
     let mut skipped = Vec::new();
+    // Candidates a barrier alone holds back are not in `ready_features` —
+    // that is the point of a barrier — and are exactly what an operator
+    // asking "why is phase B not starting" needs named. Everything else about
+    // them is in order (not done, dependencies closed, group clear), so the
+    // open barrier is *the* reason and is reported as such.
+    let mut held: Vec<(String, String)> = features
+        .iter()
+        .filter(|(id, f)| {
+            !f.status.is_done()
+                && feature_deps_closed(features, id)
+                && group_deps_clear(features, gates.groups(), id)
+        })
+        .filter_map(|(id, _)| {
+            barrier::open_barriers(features, gates, id)
+                .into_iter()
+                .next()
+                .map(|barrier| (id.clone(), barrier))
+        })
+        .collect();
+    held.sort();
+    for (feature_id, barrier) in held {
+        skipped.push(ExplainedSkip {
+            feature_id,
+            reason: ExplainReason::BarrierOpen { barrier },
+        });
+    }
     for id in candidates {
         let Some(f) = features.get(&id) else {
             continue;
@@ -1225,7 +1279,7 @@ pub fn select_batch_explain(
         } else if !f.parallel_safe {
             ExplainReason::NotParallelSafe
         } else if primary_group.is_some()
-            && direct_parent(groups, &id).map(|g| &g.id) == primary_group.as_ref()
+            && direct_parent(gates.groups(), &id).map(|g| &g.id) == primary_group.as_ref()
         {
             ExplainReason::SameGroup {
                 primary: primary_group.clone().unwrap_or_default(),
@@ -1242,7 +1296,7 @@ pub fn select_batch_explain(
     BatchExplanation {
         picks: selection.picks,
         skipped,
-        ordering: ordering_keys(features, groups, history, caller, now),
+        ordering: ordering_keys(features, gates, history, caller, now),
     }
 }
 
@@ -1265,6 +1319,7 @@ pub fn dominant_skip_cause(skipped: &[ExplainedSkip]) -> Option<(String, usize)>
             ExplainReason::SameGroup { .. } => "same group as the primary",
             ExplainReason::Touchpoint(_) => "touchpoint conflicts",
             ExplainReason::WaveFull => "max_speculative already filled",
+            ExplainReason::BarrierOpen { .. } => "waiting on a barrier",
         };
         *counts.entry(label).or_insert(0) += 1;
     }

@@ -15,6 +15,7 @@ fn show_plan_feature_json(
         "priority_rank": feature.priority_rank,
         "problem": feature.problem,
         "depends_on": feature.dependencies,
+        "barriers": feature.barriers,
         "ready": ready,
         "claimed_by": feature.claimed_by,
         "claim_state": claim_state_label(&state),

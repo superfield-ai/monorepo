@@ -73,6 +73,12 @@ pub struct Feature {
     /// still imports at rank 0, the same reason `claimed_by` below gives.
     #[serde(default)]
     pub priority_rank: i64,
+    /// Milestone barriers this feature waits on, by id. Readiness requires
+    /// every one to be complete, exactly as it requires every `dependencies`
+    /// entry to be done. See [`crate::barrier`]: a barrier is a frozen set of
+    /// feature ids, never a group, so editing groups cannot change this gate.
+    #[serde(default)]
+    pub barriers: Vec<String>,
     pub expected_touchpoints: Vec<String>,
     pub test_surfaces: Vec<String>,
 
@@ -269,6 +275,7 @@ impl Feature {
             kind: FeatureKind::Feature,
             risk: 0,
             priority_rank: 0,
+            barriers: Vec::new(),
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,
