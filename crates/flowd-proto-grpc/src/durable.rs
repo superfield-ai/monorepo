@@ -26,12 +26,14 @@
 pub mod admission;
 pub mod attempts;
 pub mod pushes;
+pub mod recovery;
 pub mod sessions;
 pub mod types;
 pub use admission::{
     set_admission_crash_point, AdmissionCrashPoint, AdmissionRecord, ConsumedOneAction,
     ReservedResources,
 };
+pub use recovery::{RecoveryMarker, RecoveryResolution, RECOVERY_MARKER_FILE};
 pub use types::*;
 
 use forge_flowd_protocol::{
@@ -51,6 +53,9 @@ struct DurableStoreInner {
     idempotency: HashMap<(String, String), StoredIdempotencyRecord>,
     sessions: HashMap<String, StoredSession>,
     audit_records: Vec<AuditRecord>,
+    /// Set when an admission commit's outcome is ambiguous; refuses every
+    /// admission until the store is reopened and reconciled.
+    recovery: Option<recovery::RecoveryState>,
 }
 
 /// Atomic File-per-Object Checkpointing Store for flowd v2.
@@ -175,6 +180,10 @@ impl DurableStore {
 
         // Startup sweep of dangling *.tmp.* files across all storage directories
         let _ = sweep_temp_files(storage_dir);
+
+        // Resolve any ambiguous commit left by the previous process before
+        // indexes are rebuilt, so a surviving record is picked up as committed.
+        recovery::reconcile_on_open(storage_dir)?;
 
         let mut inner = DurableStoreInner::default();
 
@@ -464,6 +473,11 @@ impl DurableStore {
         // one-action consumption, and the idempotency insert, so concurrent
         // admissions linearize.
         let mut inner = self.inner.write().unwrap();
+
+        // 0. An ambiguous earlier commit refuses every admission, including
+        //    idempotent retries, until the store is reopened and reconciled.
+        recovery::check_locked(&inner).map_err(Status::from)?;
+
         let (session, _) = Self::resolve_token_locked(&inner, token, now)?;
         Self::check_hierarchy_locked(&inner, &session, now)?;
 
@@ -635,9 +649,23 @@ impl DurableStore {
 
         // 1. Commit point: one atomic write of the canonical admission record.
         admission::crash_check(AdmissionCrashPoint::BeforeCommit)?;
-        record
-            .commit(&self.storage_dir)
-            .map_err(|e| Status::internal(e.to_string()))?;
+        if let Err(e) = record.commit(&self.storage_dir) {
+            if e.renamed {
+                // Rename landed, directory sync did not: the record may or
+                // may not survive a crash. Refuse this and every later
+                // admission until a reopen reconciles the record. Nothing is
+                // published, so no effect is scheduled for it.
+                let err = recovery::enter_locked(
+                    &mut inner,
+                    &self.storage_dir,
+                    &record.path(&self.storage_dir),
+                    &e.to_string(),
+                );
+                return Err(Status::from(err));
+            }
+            // Failure before rename: nothing committed, retry allowed.
+            return Err(Status::internal(e.to_string()));
+        }
         admission::crash_check(AdmissionCrashPoint::AfterCommit)?;
 
         // 2. Publish to every in-memory index while still holding the lock.
