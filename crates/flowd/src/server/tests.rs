@@ -1312,6 +1312,51 @@ fn handle_connection_round_trips_a_refusal_over_a_real_socket() {
     handle.join().unwrap();
 }
 
+/// Send one `run_step` over a socket pair under the gate context the daemon
+/// would build from `config_yaml` at `now`, and return the response.
+fn run_step_under_config(config_yaml: &str, now: u64) -> RunStepResponse {
+    let config: crate::config::FlowdConfig = serde_saphyr::from_str(config_yaml).unwrap();
+    let ctx = GateContext {
+        legacy_listener_mode: Some(config.effective_legacy_listener_mode_at(now)),
+        ..GateContext::default()
+    };
+    let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
+    let roots = scratch_roots("uid-authority");
+    let handle = std::thread::spawn(move || {
+        handle_connection(server_side, &node_grants(vec![]), &roots, &ctx).unwrap();
+    });
+    let request = base_request("fetch", vec!["network".to_string()], None);
+    wire::write_frame(&mut client, &serde_json::to_vec(&request).unwrap()).unwrap();
+    let response: RunStepResponse =
+        serde_json::from_slice(&wire::read_frame(&mut client).unwrap()).unwrap();
+    handle.join().unwrap();
+    response
+}
+
+fn is_session_refusal(r: &RunStepResponse) -> bool {
+    matches!(r, RunStepResponse::Refused { reason, .. } if reason.contains("missing or invalid session token"))
+}
+
+/// `retire-v1-uid-authority` criteria 3 and 4: the unix transport needs a
+/// session once UID authority is retired (switch or expired migration), and
+/// the default config still lets a UID-only caller through to normal policy.
+#[test]
+fn unix_requests_need_a_session_once_uid_authority_is_retired() {
+    assert!(!is_session_refusal(&run_step_under_config("{}", u64::MAX)));
+    assert!(!is_session_refusal(&run_step_under_config(
+        "legacy_migration: {expires_at: 1000}\n",
+        999
+    )));
+    assert!(is_session_refusal(&run_step_under_config(
+        "legacy_migration: {expires_at: 1000}\n",
+        1000
+    )));
+    assert!(is_session_refusal(&run_step_under_config(
+        "uid_authority: retired\n",
+        0
+    )));
+}
+
 #[test]
 fn a_wrong_protocol_version_is_an_error_response() {
     let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();

@@ -53,6 +53,34 @@ impl LegacyListenerMode {
     }
 }
 
+/// Whether UID-derived authority (`SO_PEERCRED` keying `policy.yaml`) is
+/// still honoured on the legacy Unix listener (`retire-v1-uid-authority`).
+///
+/// The default is [`UidAuthority::Allowed`] on purpose: a deployment whose
+/// `policy.yaml` is keyed on the caller's uid keeps working until the
+/// operator opts in to [`UidAuthority::Retired`] once every client is
+/// qualified for session credentials (`docs/technical/daemon.md` §3, "Cutover").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UidAuthority {
+    /// UID-gated `legacy_uid` mode may stay in effect (subject to `legacy_migration`).
+    #[default]
+    Allowed,
+    /// UID alone never grants authority: a `legacy_uid` listener is forced to
+    /// `session_routed`, so every request needs a valid session token.
+    Retired,
+}
+
+/// The bounded migration period during which the UID-gated legacy listener
+/// may stay in effect. After `expires_at` it is `session_routed` regardless
+/// of what else is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyMigration {
+    /// Unix seconds at which UID-derived authority stops being honoured.
+    pub expires_at: u64,
+}
+
 fn default_socket() -> PathBuf {
     PathBuf::from("/run/flowd/flowd.sock")
 }
@@ -174,6 +202,15 @@ pub struct FlowdConfig {
     /// Legacy Unix socket listener mode (`disabled`, `session_routed`, `legacy_uid`).
     #[serde(default)]
     pub legacy_listener: Option<LegacyListenerMode>,
+    /// `legacy_migration: {expires_at: <unix secs>}` bounds how long
+    /// `legacy_uid` may stay in effect. Absent means unbounded (the
+    /// default, so existing deployments keep working until the operator opts in).
+    #[serde(default)]
+    pub legacy_migration: Option<LegacyMigration>,
+    /// `uid_authority: retired` turns UID-derived authority off. The default
+    /// is `allowed`. See [`UidAuthority`].
+    #[serde(default)]
+    pub uid_authority: UidAuthority,
     /// Deployment profile name (`developer`, `isolated_local`, `external_authority`).
     #[serde(default)]
     pub deployment_profile: Option<String>,
@@ -331,14 +368,49 @@ impl FlowdConfig {
         })
     }
 
-    /// Effective legacy listener mode.
+    /// Effective legacy listener mode right now.
     pub fn effective_legacy_listener_mode(&self) -> LegacyListenerMode {
-        self.legacy_listener.unwrap_or_else(|| {
+        self.effective_legacy_listener_mode_at(unix_now())
+    }
+
+    /// Effective legacy listener mode at `now` (unix seconds). The configured
+    /// or defaulted mode, except that `legacy_uid` becomes `session_routed`
+    /// once `uid_authority: retired` is set or the `legacy_migration` period
+    /// has expired. Evaluated per request, so an expiry takes effect without
+    /// a daemon restart.
+    pub fn effective_legacy_listener_mode_at(&self, now: u64) -> LegacyListenerMode {
+        let base = self.legacy_listener.unwrap_or_else(|| {
             if self.is_isolated_deployment() && self.endpoint.is_some() {
                 LegacyListenerMode::Disabled
             } else {
                 LegacyListenerMode::LegacyUid
             }
+        });
+        if base == LegacyListenerMode::LegacyUid && self.uid_authority_retired_at(now) {
+            LegacyListenerMode::SessionRouted
+        } else {
+            base
+        }
+    }
+
+    /// True when UID-derived authority must not be honoured at `now`.
+    pub fn uid_authority_retired_at(&self, now: u64) -> bool {
+        self.uid_authority == UidAuthority::Retired
+            || self.legacy_migration.is_some_and(|m| now >= m.expires_at)
+    }
+
+    /// One startup line naming the legacy-authority state, or `None` when
+    /// UID authority is not in play.
+    pub fn legacy_authority_diagnostic(&self, now: u64) -> Option<String> {
+        if self.effective_legacy_listener_mode_at(now) != LegacyListenerMode::LegacyUid {
+            return None;
+        }
+        Some(match self.legacy_migration {
+            Some(m) => format!(
+                "flowd: UID-derived authority is active until unix time {} (legacy_migration.expires_at); set uid_authority: retired once clients are qualified",
+                m.expires_at
+            ),
+            None => "flowd: UID-derived authority is active with no expiry; set legacy_migration.expires_at and uid_authority: retired to retire it".to_string(),
         })
     }
 }
@@ -492,8 +564,30 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
     Ok(config)
 }
 
+/// Current unix time in seconds.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Validate flowd configuration against deployment profile and security invariants.
 pub fn validate_flowd_config(config: &FlowdConfig, path: &Path) -> Result<(), String> {
+    if config.uid_authority == UidAuthority::Retired
+        && config.legacy_listener == Some(LegacyListenerMode::LegacyUid)
+    {
+        return Err(format!(
+            "{}: uid_authority: retired contradicts legacy_listener: legacy_uid (use session_routed or disabled)",
+            path.display()
+        ));
+    }
+    if config.legacy_migration.is_some_and(|m| m.expires_at == 0) {
+        return Err(format!(
+            "{}: legacy_migration.expires_at must be a non-zero unix time",
+            path.display()
+        ));
+    }
     if config.is_isolated_deployment()
         && config.legacy_listener == Some(LegacyListenerMode::LegacyUid)
     {
@@ -570,6 +664,79 @@ fn sweep_dead_scratch_dirs_35534773() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cfg(yaml: &str) -> FlowdConfig {
+        serde_saphyr::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn default_config_keeps_uid_authority_so_existing_deployments_work() {
+        let c = cfg("socket: /run/flowd/flowd.sock\n");
+        assert_eq!(c.uid_authority, UidAuthority::Allowed);
+        assert_eq!(
+            c.effective_legacy_listener_mode_at(u64::MAX),
+            LegacyListenerMode::LegacyUid
+        );
+    }
+
+    #[test]
+    fn migration_period_bounds_uid_authority() {
+        let c = cfg("legacy_migration: {expires_at: 1000}\n");
+        assert_eq!(
+            c.effective_legacy_listener_mode_at(999),
+            LegacyListenerMode::LegacyUid
+        );
+        assert_eq!(
+            c.effective_legacy_listener_mode_at(1000),
+            LegacyListenerMode::SessionRouted
+        );
+    }
+
+    #[test]
+    fn retired_switch_removes_uid_authority_immediately() {
+        let c = cfg("uid_authority: retired\n");
+        assert_eq!(
+            c.effective_legacy_listener_mode_at(0),
+            LegacyListenerMode::SessionRouted
+        );
+        // A disabled listener stays disabled.
+        let d = cfg("uid_authority: retired\nlegacy_listener: disabled\n");
+        assert_eq!(
+            d.effective_legacy_listener_mode_at(0),
+            LegacyListenerMode::Disabled
+        );
+    }
+
+    #[test]
+    fn retired_with_explicit_legacy_uid_is_refused_at_load() {
+        let dir = tempdir();
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "uid_authority: retired\nlegacy_listener: legacy_uid\n",
+        )
+        .unwrap();
+        let err = load_flowd_config(&path).unwrap_err();
+        assert!(err.contains("uid_authority: retired"), "{err}");
+        std::fs::write(&path, "legacy_migration: {expires_at: 0}\n").unwrap();
+        assert!(load_flowd_config(&path).unwrap_err().contains("expires_at"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diagnostic_names_unbounded_and_bounded_uid_authority() {
+        let c = cfg("{}");
+        assert!(c
+            .legacy_authority_diagnostic(0)
+            .unwrap()
+            .contains("no expiry"));
+        let c = cfg("legacy_migration: {expires_at: 50}\n");
+        assert!(c
+            .legacy_authority_diagnostic(0)
+            .unwrap()
+            .contains("until unix time 50"));
+        assert!(c.legacy_authority_diagnostic(50).is_none());
+    }
 
     /// `docs/technical/daemon.md` §5.1's own current example
     /// (`flowd-network-egress-self-provisioned`): `network_grants` writes

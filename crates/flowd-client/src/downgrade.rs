@@ -196,9 +196,79 @@ impl FallbackPolicy {
     }
 }
 
+/// Name carried by every refusal of an implicit v1 downgrade, so an operator
+/// or test can match on it.
+pub const IMPLICIT_DOWNGRADE_REFUSED: &str = "implicit_v1_downgrade_refused";
+
+/// The explicit, bounded migration period during which a client may choose
+/// the v1 (unix, UID-gated) transport on purpose. Mirrors the daemon's
+/// `legacy_migration.expires_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V1Migration {
+    /// Unix seconds at which v1 use stops being allowed.
+    pub expires_at: u64,
+}
+
+impl FallbackPolicy {
+    /// May this client use the v1 transport at `now`? Only when a migration
+    /// period was configured explicitly and has not expired. `failure` is the
+    /// v2 error that preceded the attempt, if any: a TLS or authentication
+    /// failure never makes v1 acceptable, migration period or not.
+    pub fn authorize_v1(
+        failure: Option<&ClientError>,
+        migration: Option<V1Migration>,
+        now: u64,
+    ) -> Result<(), ClientError> {
+        if let Some(err) = failure {
+            let scenario = DowngradeMatrix::classify_client_error(err)
+                .map(|s| s.as_str())
+                .unwrap_or("unclassified_failure");
+            return Err(ClientError::DowngradeRefused(format!(
+                "{IMPLICIT_DOWNGRADE_REFUSED}: v2 failed ({scenario}: {err}); falling back to v1 is refused"
+            )));
+        }
+        match migration {
+            None => Err(ClientError::DowngradeRefused(
+                "v1_not_permitted: no migration period is configured".to_string(),
+            )),
+            Some(m) if now >= m.expires_at => Err(ClientError::DowngradeRefused(format!(
+                "v1_migration_expired: the migration period ended at unix time {}",
+                m.expires_at
+            ))),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_requires_an_unexpired_configured_migration() {
+        let m = Some(V1Migration { expires_at: 100 });
+        assert!(FallbackPolicy::authorize_v1(None, m, 99).is_ok());
+        let e = FallbackPolicy::authorize_v1(None, m, 100).unwrap_err();
+        assert!(e.to_string().contains("v1_migration_expired"), "{e}");
+        let e = FallbackPolicy::authorize_v1(None, None, 0).unwrap_err();
+        assert!(e.to_string().contains("v1_not_permitted"), "{e}");
+    }
+
+    #[test]
+    fn tls_or_auth_failure_never_downgrades_even_inside_the_migration_period() {
+        let m = Some(V1Migration {
+            expires_at: u64::MAX,
+        });
+        for err in [
+            ClientError::Tls("bad certificate".into()),
+            ClientError::Protocol(ProtocolError::Unauthenticated("expired".into())),
+            ClientError::Transport("connection refused".into()),
+        ] {
+            let e = FallbackPolicy::authorize_v1(Some(&err), m, 0).unwrap_err();
+            assert!(matches!(e, ClientError::DowngradeRefused(_)));
+            assert!(e.to_string().contains(IMPLICIT_DOWNGRADE_REFUSED), "{e}");
+        }
+    }
 
     #[test]
     fn every_scenario_forbids_downgrade_and_fallback() {
