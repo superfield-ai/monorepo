@@ -5,10 +5,14 @@
 //! - Pure Rust: ZERO SQLite / C dependencies.
 //! - Atomic file-per-object checkpointing with fsync and directory sync.
 //! - Directory Layout:
-//!   - Operations: `<storage_dir>/operations/<operation_id>.json`
-//!   - Idempotency: `<storage_dir>/idempotency/<session_id>__<key>.json`
+//!   - Admissions (commit point): `<storage_dir>/admissions/<operation_id>.json`
+//!   - Operations (derived lifecycle): `<storage_dir>/operations/<operation_id>.json`
+//!   - Idempotency (legacy, read-only): `<storage_dir>/idempotency/<session_id>__<key>.json`
 //!   - Sessions: `<storage_dir>/sessions/<session_id>.json`
 //!   - Audit log: `<log_dir>/audit.jsonl` (or `<storage_dir>/audit.jsonl`)
+//! - One canonical admission record per operation (see `admission`); the
+//!   idempotency table, one-action consumption set and reservation state are
+//!   indexes rebuilt from committed records on open.
 //! - Startup sweep of leftover `*.tmp.*` files.
 //! - Crash reconciliation: Accepted/Running/Cancelling -> Reconciling with retained reservations.
 //! - Strict state machine transitions per docs/flowd-transports.md §8.2.
@@ -19,10 +23,15 @@
 //! - Detach semantics: Losing a client watch does NOT terminate admitted operations.
 //! - JSONL audit log projection from committed records without credentials.
 
+pub mod admission;
 pub mod attempts;
 pub mod pushes;
 pub mod sessions;
 pub mod types;
+pub use admission::{
+    set_admission_crash_point, AdmissionCrashPoint, AdmissionRecord, ConsumedOneAction,
+    ReservedResources,
+};
 pub use types::*;
 
 use forge_flowd_protocol::{
@@ -153,7 +162,11 @@ impl DurableStore {
         let sess_dir = storage_dir.join("sessions");
         let audit_path = storage_dir.join("audit.jsonl");
 
+        std::fs::create_dir_all(admission::admissions_dir(storage_dir))
+            .map_err(DurableError::Io)?;
         std::fs::create_dir_all(&ops_dir).map_err(DurableError::Io)?;
+        // Legacy directory: still created so older tooling and the temp-file
+        // sweep keep working; nothing new is written here.
         std::fs::create_dir_all(&idemp_dir).map_err(DurableError::Io)?;
         std::fs::create_dir_all(&sess_dir).map_err(DurableError::Io)?;
 
@@ -181,27 +194,6 @@ impl DurableStore {
             }
         }
 
-        // Load idempotency associations
-        if idemp_dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&idemp_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
-                        if let Ok(bytes) = std::fs::read(&path) {
-                            if let Ok(idemp) =
-                                serde_json::from_slice::<StoredIdempotencyRecord>(&bytes)
-                            {
-                                inner.idempotency.insert(
-                                    (idemp.session_id.clone(), idemp.idempotency_key.clone()),
-                                    idemp,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         // Load operations
         if ops_dir.exists() {
             if let Ok(entries) = std::fs::read_dir(&ops_dir) {
@@ -218,6 +210,10 @@ impl DurableStore {
                 }
             }
         }
+
+        // Rebuild the derived indexes (idempotency, one-action consumption,
+        // reservations) from committed admission records plus legacy files.
+        admission::rebuild_indexes(storage_dir, &mut inner, &config)?;
 
         // Load audit records from audit.jsonl if present
         if audit_path.exists() {
@@ -601,80 +597,68 @@ impl DurableStore {
             }
         }
 
-        // Create operation record with initial Accepted status
-        let initial_event = OperationEvent {
-            sequence: 1,
-            timestamp: now,
-            kind: EventKind::StateChange,
-            payload: serde_json::json!({ "state": "accepted" }),
-        };
-
-        let op_record = StoredOperationRecord {
+        // Build the canonical admission record. Its single atomic write below
+        // is the commit point; everything after it is a derived index or a
+        // derived file that `open()` can rebuild from this record.
+        let absolute_deadline = session
+            .constraints
+            .max_runtime_seconds
+            .map(|max| now + max)
+            .unwrap_or(session.absolute_not_after)
+            .min(session.absolute_not_after);
+        let record = AdmissionRecord {
+            format_version: admission::ADMISSION_FORMAT_VERSION,
             operation_id: op_id,
-            session_id: session_id.clone(),
-            method: method.to_string(),
-            project_id: project_id.map(String::from),
-            canonical_intent_digest: canonical_request_digest.to_string(),
-            request_spec_json: spec_json.to_string(),
-            status: OperationStatus::Accepted,
-            result: None,
-            events: vec![initial_event],
-            created_at: now,
-            started_at: None,
-            finished_at: None,
-            last_updated_at: now,
-            execution_lease_until: None,
-            capacity_reserved: is_run,
-            control_reserved: !is_run,
-        };
-
-        let idemp_record = StoredIdempotencyRecord {
+            attempt: 1,
             installation: self.installation.clone(),
             session_id: session_id.clone(),
             idempotency_key: idempotency_key.to_string(),
             method: method.to_string(),
             canonical_intent_digest: canonical_request_digest.to_string(),
-            operation_id: op_id,
-            created_at: now,
-            completed_at: None,
+            project_id: project_id.map(String::from),
+            request_spec_json: spec_json.to_string(),
+            consumed_one_action: session.one_action.as_ref().map(|oa| ConsumedOneAction {
+                session_id: session_id.clone(),
+                canonical_request_digest: oa.canonical_request_digest.clone(),
+            }),
+            policy_generation: self.policy_generation(),
+            reserved: ReservedResources {
+                capacity_slot: is_run,
+                control_slot: !is_run,
+            },
+            runtime_name: None,
+            absolute_deadline,
             retention_until,
+            admitted_at: now,
         };
+        let op_record = record.to_initial_operation_record();
 
-        // 1. Write operation record to <storage_dir>/operations/<op_id>.json
+        // 1. Commit point: one atomic write of the canonical admission record.
+        admission::crash_check(AdmissionCrashPoint::BeforeCommit)?;
+        record
+            .commit(&self.storage_dir)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        admission::crash_check(AdmissionCrashPoint::AfterCommit)?;
+
+        // 2. Publish to every in-memory index while still holding the lock.
+        //    From here on the admission is a fact; derived writes may only
+        //    lag behind and are repaired on restart.
+        admission::publish_locked(&mut inner, &record, op_record.clone(), &self.config);
+
+        // 3. Derived operation lifecycle file.
         let op_path = self
             .storage_dir
             .join("operations")
             .join(format!("{}.json", op_id));
-        let op_data =
-            serde_json::to_vec_pretty(&op_record).map_err(|e| Status::internal(e.to_string()))?;
-        write_atomic(&op_path, &op_data).map_err(|e| Status::internal(e.to_string()))?;
-
-        // 2. Write idempotency record to <storage_dir>/idempotency/<session_id>__<key>.json
-        let idemp_file = safe_idempotency_filename(&session_id, idempotency_key);
-        let idemp_path = self.storage_dir.join("idempotency").join(idemp_file);
-        let idemp_data = serde_json::to_vec_pretty(&idemp_record)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        write_atomic(&idemp_path, &idemp_data).map_err(|e| Status::internal(e.to_string()))?;
-
-        // 3. Atomically consume one-action delegation if applicable
-        if let Some(session_entry) = inner.sessions.get_mut(&session_id) {
-            if session_entry.one_action.is_some() {
-                // Persist the consumed binding before publishing it in memory,
-                // so a failed write leaves the binding unconsumed.
-                let mut updated = session_entry.clone();
-                if let Some(ref mut oa) = updated.one_action {
-                    oa.consumed_operation_id = Some(op_id);
-                }
-                let sess_path = self
-                    .storage_dir
-                    .join("sessions")
-                    .join(format!("{}.json", session_id));
-                let sess_data = serde_json::to_vec_pretty(&updated)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                write_atomic(&sess_path, &sess_data)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                *session_entry = updated;
-            }
+        let derived = serde_json::to_vec_pretty(&op_record)
+            .map_err(|e| DurableError::Serialization(e.to_string()))
+            .and_then(|data| write_atomic(&op_path, &data).map_err(DurableError::Io));
+        if let Err(e) = derived {
+            tracing::warn!(
+                operation_id = %op_id,
+                error = %e,
+                "derived operation record write failed after admission commit; will be repaired on restart"
+            );
         }
 
         // 4. Emit audit record to audit.jsonl
@@ -687,7 +671,7 @@ impl DurableStore {
             session_id: session_id.clone(),
             issuing_controller: parent_session_id,
             delegation_id: None,
-            policy_version: self.policy_generation(),
+            policy_version: record.policy_generation,
             request_digest: canonical_request_digest.to_string(),
             peer_identity: None,
             executor: self.installation.clone(),
@@ -696,15 +680,13 @@ impl DurableStore {
             outcome: outcome_str.to_string(),
             timestamp: now,
         };
-        self.append_audit_locked(&mut inner, audit)
-            .map_err(Status::from)?;
-
-        // Update in-memory state
-        inner.operations.insert(op_id, op_record);
-        inner.idempotency.insert(
-            (session_id.clone(), idempotency_key.to_string()),
-            idemp_record,
-        );
+        if let Err(e) = self.append_audit_locked(&mut inner, audit) {
+            tracing::warn!(
+                operation_id = %op_id,
+                error = %e,
+                "audit append failed after admission commit"
+            );
+        }
 
         drop(inner);
         Ok((op_id, false, session_id))
@@ -782,16 +764,13 @@ impl DurableStore {
             let method = record.method.clone();
             let digest = record.canonical_intent_digest.clone();
 
+            // The idempotency table is a derived index: terminal state is
+            // rebuilt from the operation record on open, so only the
+            // in-memory entry changes here.
             for idemp in inner.idempotency.values_mut() {
                 if idemp.operation_id == *op_id {
                     idemp.completed_at = Some(now);
                     idemp.retention_until = now + self.config.result_retention_seconds;
-                    let idemp_file =
-                        safe_idempotency_filename(&idemp.session_id, &idemp.idempotency_key);
-                    let idemp_path = self.storage_dir.join("idempotency").join(idemp_file);
-                    let idemp_data = serde_json::to_vec_pretty(&idemp)
-                        .map_err(|e| DurableError::Serialization(e.to_string()))?;
-                    write_atomic(&idemp_path, &idemp_data)?;
                 }
             }
 
