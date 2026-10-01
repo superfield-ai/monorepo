@@ -166,6 +166,13 @@ pub fn invoke(
     if let Some(dir) = &opts.cwd {
         command.current_dir(dir);
     }
+    // A vendor with a login profile runs on the CLI login, never an API key:
+    // the variables that would bypass it are removed from the child.
+    if let Some(profile) = presets::auth_profile(&vendor.id) {
+        for name in &profile.api_key_env {
+            command.env_remove(name);
+        }
+    }
     let mut child = command
         .args(&argv)
         .stdin(match vendor.prompt_delivery {
@@ -493,6 +500,42 @@ mod tests {
             .collect();
         let err = apply_sandbox(&wrapper, "claude", &[]).unwrap_err();
         assert!(err.contains("{cmd}"), "got: {}", err);
+    }
+
+    #[test]
+    fn a_vendor_with_a_login_profile_never_sees_an_api_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("forge-agent-scrub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-claude");
+        std::fs::write(&bin, "#!/bin/sh\necho \"key=[$ANTHROPIC_API_KEY]\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-should-not-leak");
+        let mut v = vendor(
+            bin.to_str().unwrap(),
+            &[],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        v.id = "claude".to_string();
+        let with_profile = invoke(&v, "", &InvokeOptions::default()).unwrap();
+        v.id = "no-profile-vendor".to_string();
+        let without = invoke(&v, "", &InvokeOptions::default()).unwrap();
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        assert_eq!(with_profile.reply, "key=[]");
+        assert!(without.reply.contains("sk-should-not-leak"));
+    }
+
+    #[test]
+    fn claude_declares_a_login_profile_with_file_paths_and_hosts() {
+        let p = presets::auth_profile("claude").unwrap();
+        assert!(p
+            .credential_paths
+            .iter()
+            .all(|c| c.contains('.') && !c.ends_with('/')));
+        assert!(p.api_key_env.contains(&"ANTHROPIC_API_KEY".to_string()));
+        assert!(p.egress_hosts.contains(&"api.anthropic.com".to_string()));
+        assert!(presets::auth_profile("codex").is_none());
     }
 
     #[test]

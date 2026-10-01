@@ -517,6 +517,34 @@
         );
     }
 
+    /// `sandboxed-cli-login`, wired: the claude vendor's sandbox gets the
+    /// login mounted read-only into a private HOME, a missing login fails
+    /// before work, and a vendor with no profile is untouched.
+    #[test]
+    fn the_claude_vendor_runs_under_its_cli_login_profile() {
+        let home = std::env::temp_dir().join(format!("workctl-login-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let config = docker_sandbox("agent:1");
+
+        let err = login_sandbox_config_in(&config, "claude", &home).unwrap_err();
+        assert!(err.contains("login not found"), "got: {}", err);
+        assert!(err.contains("/login"), "must say what to do: {}", err);
+
+        std::fs::write(
+            home.join(".claude/.credentials.json"),
+            r#"{"claudeAiOauth":{"expiresAt":99999999999999}}"#,
+        )
+        .unwrap();
+        let scoped = login_sandbox_config_in(&config, "claude", &home).unwrap();
+        let joined = scoped.docker_args.join(" ");
+        assert!(joined.contains(".credentials.json:ro"), "got: {}", joined);
+        assert!(joined.contains("HOME="), "got: {}", joined);
+
+        let untouched = login_sandbox_config_in(&config, "codex", &home).unwrap();
+        assert_eq!(untouched.docker_args, config.docker_args);
+    }
+
     /// A sandbox confines a directory, so there must be one to confine.
     #[test]
     fn a_configured_sandbox_needs_a_working_directory() {

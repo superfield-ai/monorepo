@@ -10,3 +10,5 @@ edition = "2021"
 # either binary depending on the other, so it sits at the same level as
 # `forge-git`, just above `forge-core`.
 forge-core = { path = "../core" }
+# For reading a login file's expiry (`sandboxed-cli-login`).
+serde_json = "1"

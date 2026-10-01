@@ -665,6 +665,210 @@ pub fn confine_retained(
     apply_sandbox(&wrapper, program, args)
 }
 
+// --- Vendor login profiles (`sandboxed-cli-login`) ---
+
+/// Where a login profile's private HOME sits inside the container.
+pub const LOGIN_HOME: &str = "/home/forge-login";
+
+/// What a vendor CLI needs from the developer's own login, and nothing more.
+///
+/// The owner decided that workctl uses the vendor CLI's login and never API
+/// tokens. A profile names the exact credential *files* (never directories)
+/// the CLI reads, the variables that would bypass the login, and the hosts the
+/// CLI talks to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthProfile {
+    /// Vendor id, for messages.
+    pub vendor: String,
+    /// Credential files, relative to the host HOME. They appear at the same
+    /// relative path under [`LOGIN_HOME`], read-only.
+    pub credential_paths: Vec<String>,
+    /// Variables that carry an API key. Never forwarded, and a run that sets
+    /// one is refused.
+    pub api_key_env: Vec<String>,
+    /// Hosts the CLI may reach. Docker cannot filter by host, so these are
+    /// handed to the egress policy as a label and an open network is refused.
+    pub egress_hosts: Vec<String>,
+    /// JSON key path in the first credential file holding its expiry
+    /// (epoch seconds or milliseconds). Empty means expiry is not checked.
+    pub expiry_json_path: Vec<String>,
+    /// What to tell the operator to do when the login is missing or expired.
+    pub login_hint: String,
+}
+
+/// Check the login is present and unexpired. Runs before any work starts.
+pub fn check_login(profile: &AuthProfile, host_home: &Path, now_secs: u64) -> Result<(), String> {
+    if profile.credential_paths.is_empty() {
+        return Err(format!(
+            "{}: auth profile names no credential file",
+            profile.vendor
+        ));
+    }
+    for rel in &profile.credential_paths {
+        validate_relative(rel)?;
+        let path = host_home.join(rel);
+        if !path.is_file() {
+            return Err(format!(
+                "{} login not found: {} is missing. {}",
+                profile.vendor,
+                path.display(),
+                profile.login_hint
+            ));
+        }
+    }
+    if !profile.expiry_json_path.is_empty() {
+        let path = host_home.join(&profile.credential_paths[0]);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+            format!(
+                "{} login file {} is not valid JSON. {}",
+                profile.vendor,
+                path.display(),
+                profile.login_hint
+            )
+        })?;
+        for key in &profile.expiry_json_path {
+            value = value
+                .get(key.as_str())
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+        }
+        if let Some(expiry) = value.as_u64() {
+            let expiry_secs = if expiry > 100_000_000_000 {
+                expiry / 1000
+            } else {
+                expiry
+            };
+            if expiry_secs <= now_secs {
+                return Err(format!(
+                    "{} login has expired. {}",
+                    profile.vendor, profile.login_hint
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative(rel: &str) -> Result<(), String> {
+    let p = Path::new(rel);
+    let bad = rel.is_empty()
+        || p.is_absolute()
+        || p.components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)));
+    if bad {
+        return Err(format!(
+            "credential path {:?} must be a plain path relative to HOME",
+            rel
+        ));
+    }
+    Ok(())
+}
+
+/// Turn a sandbox config into one that runs the vendor under its login.
+///
+/// Refuses before any work starts when the login is missing or expired, when an
+/// API key variable is set or forwarded, or when the network is open. The
+/// result mounts only the named credential files, read-only, into a private
+/// tmpfs HOME, so a token refresh cannot write back to the host and nothing
+/// else in the host HOME is visible.
+pub fn apply_login_profile(
+    config: &SandboxConfig,
+    profile: &AuthProfile,
+    host_home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    now_secs: u64,
+) -> Result<SandboxConfig, String> {
+    check_login(profile, host_home, now_secs)?;
+
+    for name in &profile.api_key_env {
+        let listed = config.env.iter().any(|e| e == name)
+            || config.docker_args.iter().any(|a| {
+                let a = a.strip_prefix("--env=").unwrap_or(a);
+                a == name || a.starts_with(&format!("{}=", name))
+            });
+        let set = env(name).map(|v| !v.is_empty()).unwrap_or(false);
+        if listed || set {
+            return Err(format!(
+                "{} runs on the CLI login, never an API key, and {} is set. Unset {} (and \
+                 remove it from the sandbox env list) before running.",
+                profile.vendor, name, name
+            ));
+        }
+    }
+    if config
+        .docker_args
+        .iter()
+        .any(|a| a == "--env-file" || a.starts_with("--env-file="))
+    {
+        return Err(format!(
+            "{} login profile refuses --env-file: it could carry an API key",
+            profile.vendor
+        ));
+    }
+    if config
+        .docker_args
+        .iter()
+        .any(|a| a.starts_with("HOME=") || a == "HOME" || a.starts_with("--tmpfs"))
+    {
+        return Err(format!(
+            "{} login profile owns HOME and its tmpfs mounts; remove them from the sandbox args",
+            profile.vendor
+        ));
+    }
+    let network = effective_network(config);
+    if !profile.egress_hosts.is_empty() && matches!(network.as_str(), "host" | "bridge" | "default")
+    {
+        return Err(format!(
+            "{} login profile limits egress to {}, so network {:?} is refused. Use `none` or a \
+             user-defined network enforced by the egress policy.",
+            profile.vendor,
+            profile.egress_hosts.join(", "),
+            network
+        ));
+    }
+
+    let mut out = config.clone();
+    out.env.retain(|e| !profile.api_key_env.contains(e));
+    out.docker_args.push("-e".into());
+    out.docker_args.push(format!("HOME={}", LOGIN_HOME));
+    out.docker_args.push("--tmpfs".into());
+    out.docker_args.push(format!("{}:rw,mode=1777", LOGIN_HOME));
+    let mut parents: Vec<String> = Vec::new();
+    for rel in &profile.credential_paths {
+        let mut parent = Path::new(rel).parent();
+        while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
+            let spec = format!("{}/{}:rw,mode=1777", LOGIN_HOME, dir.display());
+            if !parents.contains(&spec) {
+                parents.push(spec);
+            }
+            parent = dir.parent();
+        }
+    }
+    for spec in parents {
+        out.docker_args.push("--tmpfs".into());
+        out.docker_args.push(spec);
+    }
+    for rel in &profile.credential_paths {
+        out.docker_args.push("-v".into());
+        out.docker_args.push(format!(
+            "{}:{}/{}:ro",
+            host_home.join(rel).display(),
+            LOGIN_HOME,
+            rel
+        ));
+    }
+    if !profile.egress_hosts.is_empty() {
+        out.docker_args.push("--label".into());
+        out.docker_args.push(format!(
+            "forge.egress-allow={}",
+            profile.egress_hosts.join(",")
+        ));
+    }
+    Ok(out)
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_7dbc1fbf() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -706,6 +910,9 @@ fn sweep_dead_scratch_dirs_7dbc1fbf() {
         }
     }
 }
+
+#[cfg(test)]
+mod login_tests;
 
 #[cfg(test)]
 mod tests {

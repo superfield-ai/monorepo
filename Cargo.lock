@@ -614,6 +614,7 @@ name = "forge-sandbox"
 version = "0.1.0"
 dependencies = [
  "forge-core",
+ "serde_json",
 ]
 
 [[package]]

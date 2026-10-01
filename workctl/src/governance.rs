@@ -103,7 +103,7 @@ fn run_batch(
             None
         };
         // Resolved per feature: each agent is confined to its own worktree.
-        let sandbox = match sandbox_for(db, cwd.as_ref(), args.allow_unsandboxed) {
+        let sandbox = match sandbox_for_vendor(db, &args.vendor, cwd.as_ref(), args.allow_unsandboxed) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[batch] skipping {}: {}", id, e);
@@ -952,7 +952,7 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         None
     };
 
-    let sandbox = match sandbox_for(db, worktree.as_ref(), args.allow_unsandboxed) {
+    let sandbox = match sandbox_for_vendor(db, &args.vendor, worktree.as_ref(), args.allow_unsandboxed) {
         Ok(s) => {
             if let Some(ref w) = s {
                 println!(
