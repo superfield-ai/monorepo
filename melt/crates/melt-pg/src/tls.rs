@@ -116,7 +116,11 @@ impl Stream {
         }
         match result {
             Ok(0) => true,
-            Ok(_) => false,
+            // Data waiting on an idle connection is a server message nobody asked for. An
+            // ErrorResponse ('E') is the server saying goodbye, for example after
+            // pg_terminate_backend: it sends FATAL first and closes afterwards, so the socket
+            // can look open for a while. Notices and parameter status changes are harmless.
+            Ok(_) => byte[0] == b'E',
             Err(e)
                 if matches!(
                     e.kind(),

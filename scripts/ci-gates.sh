@@ -56,12 +56,9 @@ cargo check --workspace --all-targets
 if [ "$mode" = "full" ]; then
   # Known failing tests, skipped by name. Each skip is removed by the feature
   # named beside it. Do not add a skip without a feature in the plan.
-  #   melt-pg-test-failures:    the first two
-  #   wham-atlas-test-failures: the last three
+  #   wham-atlas-test-failures: all three
   step "cargo test (known failures skipped)"
   cargo test --workspace -- \
-    --skip checkout_replaces_a_connection_closed_while_idle \
-    --skip no_source_points_at_a_host_postgres \
     --skip atlas::tests::dirty_pages_tracks_modifications \
     --skip atlas::tests::filling_page_creates_new_page \
     --skip atlas::tests::lru_eviction_removes_least_recently_used
