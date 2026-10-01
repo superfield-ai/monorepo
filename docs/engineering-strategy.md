@@ -94,6 +94,24 @@ Melt's documents say the opposite of what Platform's previous strategy said. Mel
 
 Melt's `docs/plan.md`, `README.md`, and `docs/dev-loop.md` need one sentence added to reflect item 2. That is the first change the loop carries.
 
+## Database migration policy
+
+Decided 1 October 2026 and written into Blueprint as `DATA-P-012` through `DATA-P-014`, `DATA-D-017`, `DATA-D-018`, `DATA-X-011`, `DATA-X-012`, `DATA-C-037`, `DATA-C-038`, and `DATA-T-012`. Numbered migration chains mix concerns and make environments impossible to reproduce. Every Superfield application, including Platform, therefore follows this policy:
+
+- **One master seed.** The schema is one idempotent, convergent SQL program. It leaves any database in the same schema whenever it runs. A schema change is an edit to the seed, not a new numbered file. A second schema migration needs a written justification.
+- **Schema only.** The seed never reads or rewrites row data. It runs as the pre-rollout Job, never at application startup.
+- **Version in source.** The source declares one schema version. The seed records it in the same transaction. Every versioned operation refuses to run on a mismatch.
+- **Data moves are offline.** A background migration worker moves data in bounded keyset batches. It is versioned, journaled, resumable, throttled, and idempotent per batch. It holds a scoped, short-lived migration role. It is not an AI task worker, which still gets no database credentials.
+
+This repository does not follow the policy yet. The follow-up work, each a feature in the owning plan group:
+
+- `sf-db` applies numbered per-component migrations through `superfield migrate`. It needs a master seed per application and a schema version.
+- Melt's data layer has its own layered migrator and a migration ID scheme. Align it with the seed and the worker pattern before Platform builds on it.
+- Platform starts on the policy from its first table.
+- The Rust implementation rule now forbids a directory of numbered sqlx migrations. The monorepo's Rust crates still ship that shape.
+
+The Blueprint commit is local to the `blueprint` repository. Pushing it notifies a dependent repository in another organization, so it waits for the owner.
+
 ## 4. The loop
 
 ```text
