@@ -220,6 +220,11 @@ impl StepRunner for ScriptStepRunner {
 struct FakeSupervisor {
     probe: Mutex<crate::attempt_state::RuntimeProbe>,
     terminate: Mutex<crate::attempt_state::RuntimeProbe>,
+    /// The name-based answer (`runtime-name-reconcile`); `None` derives it
+    /// from `probe` like the trait default.
+    inspection: Mutex<Option<crate::runtime_identity::RuntimeInspection>>,
+    /// Every record `inspect` was asked about: (runtime_name, state).
+    inspected: Mutex<Vec<(Option<String>, AttemptState)>>,
 }
 
 impl FakeSupervisor {
@@ -227,12 +232,35 @@ impl FakeSupervisor {
         FakeSupervisor {
             probe: Mutex::new(crate::attempt_state::RuntimeProbe::Absent),
             terminate: Mutex::new(crate::attempt_state::RuntimeProbe::Absent),
+            inspection: Mutex::new(None),
+            inspected: Mutex::new(Vec::new()),
         }
     }
 
     fn answer(&self, probe: crate::attempt_state::RuntimeProbe) {
         *self.probe.lock().unwrap() = probe;
         *self.terminate.lock().unwrap() = probe;
+    }
+
+    /// Script the by-name inspection: `Exited` reads as `Found` for the
+    /// probe and `Absent` for termination (removing an exited container
+    /// always succeeds).
+    #[allow(dead_code)]
+    fn inspect_as(&self, inspection: crate::runtime_identity::RuntimeInspection) {
+        use crate::attempt_state::RuntimeProbe;
+        use crate::runtime_identity::RuntimeInspection;
+        *self.inspection.lock().unwrap() = Some(inspection);
+        *self.probe.lock().unwrap() = inspection.probe();
+        *self.terminate.lock().unwrap() = match inspection {
+            RuntimeInspection::Running => RuntimeProbe::Found,
+            RuntimeInspection::Exited(_) | RuntimeInspection::Absent => RuntimeProbe::Absent,
+            RuntimeInspection::Undeterminable => RuntimeProbe::Undeterminable,
+        };
+    }
+
+    #[allow(dead_code)]
+    fn inspected(&self) -> Vec<(Option<String>, AttemptState)> {
+        self.inspected.lock().unwrap().clone()
     }
 }
 
@@ -243,6 +271,27 @@ impl crate::attempt_state::RuntimeSupervisor for FakeSupervisor {
 
     fn terminate(&self, _record: &AttemptRecord) -> crate::attempt_state::RuntimeProbe {
         *self.terminate.lock().unwrap()
+    }
+
+    fn inspect(&self, record: &AttemptRecord) -> crate::runtime_identity::RuntimeInspection {
+        self.inspected
+            .lock()
+            .unwrap()
+            .push((record.runtime_name.clone(), record.state()));
+        match *self.inspection.lock().unwrap() {
+            Some(inspection) => inspection,
+            None => match self.probe(record) {
+                crate::attempt_state::RuntimeProbe::Found => {
+                    crate::runtime_identity::RuntimeInspection::Running
+                }
+                crate::attempt_state::RuntimeProbe::Absent => {
+                    crate::runtime_identity::RuntimeInspection::Absent
+                }
+                crate::attempt_state::RuntimeProbe::Undeterminable => {
+                    crate::runtime_identity::RuntimeInspection::Undeterminable
+                }
+            },
+        }
     }
 }
 

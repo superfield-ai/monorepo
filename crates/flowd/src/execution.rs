@@ -1025,6 +1025,17 @@ impl AttemptEngine {
         };
         let profile = self.profile_for(&project.execution_profile);
         crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
+        // Deterministically named and attempt-labeled like the step
+        // container, so the startup sweep can attribute it.
+        sandbox
+            .docker_args
+            .extend(crate::runtime_identity::docker_args(
+                &crate::runtime_identity::builder_name(
+                    crate::reconcile::instance_id(),
+                    execution_id,
+                ),
+                execution_id,
+            ));
         let command = format!(
             "docker build -f {} -t {} {} && docker inspect --format 'FLOWD_BUILD_DIGEST={{{{.Id}}}}' {}",
             dockerfile_path.display(),
@@ -1365,7 +1376,21 @@ impl ExecutionBackend for AttemptEngine {
 
         let profile = self.profile_for(&record.execution_profile);
         let output_budget = crate::profile_limits::output_budget(&profile, self.max_output_bytes);
-        let sandbox = self.step_sandbox(project, &record.manifest);
+        let mut sandbox = self.step_sandbox(project, &record.manifest);
+        // The container is created `--name <persisted runtime name>` with
+        // the attempt labels; a record from before names existed gets its
+        // name now, durable (with Running below) before the runtime is
+        // touched (`runtime-name-reconcile`).
+        let runtime_name = record
+            .runtime_name
+            .get_or_insert_with(|| crate::runtime_identity::runtime_name_here(record.execution_id))
+            .clone();
+        sandbox
+            .docker_args
+            .extend(crate::runtime_identity::docker_args(
+                &runtime_name,
+                record.execution_id,
+            ));
         let env = match self.secret_env(project, &record.manifest) {
             Ok(env) => env,
             Err(why) => {
@@ -1745,6 +1770,9 @@ impl AttemptEngine {
                 AttemptState::Preparing,
                 AttemptState::Ready { next_step: 0 },
             ],
+            // Persisted with Preparing → Ready, before any step container
+            // is created (`runtime-name-reconcile`).
+            runtime_name: Some(crate::runtime_identity::runtime_name_here(execution_id)),
         };
         self.save(&record)?;
 
@@ -1782,4 +1810,5 @@ mod tests {
     include!("execution_tests.rs");
     include!("attempt_state_tests.rs");
     include!("profile_limits_tests.rs");
+    include!("runtime_identity_tests.rs");
 }

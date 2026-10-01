@@ -29,6 +29,7 @@
 //! container proves the labels are what scope it, not merely that the two
 //! happen to agree in the common case (see this module's tests).
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -41,6 +42,10 @@ pub struct ReconcileReport {
     /// Container ids that matched but were left alone because they are the
     /// container this very process runs inside (the self-guard).
     pub skipped_self_containers: Vec<String>,
+    /// Container ids that matched but belong to a live attempt record
+    /// (`flowd.attempt` in the caller's keep set): left for attempt
+    /// reconciliation to adopt or settle by name.
+    pub kept_attempt_containers: Vec<String>,
     /// Entries removed from `run_root`.
     pub removed_run_entries: Vec<String>,
 }
@@ -162,13 +167,30 @@ pub fn is_own_container(candidate: &str, own: &str) -> bool {
 /// retried never — this mirrors `daemon.md`'s own framing of reconciliation
 /// as cleanup, not as a second self-check.
 pub fn reconcile_orphans(run_root: &Path) -> Result<ReconcileReport, String> {
-    reconcile_orphans_as(run_root, own_container_id().as_deref())
+    reconcile_orphans_keeping(run_root, &HashSet::new())
 }
 
-/// [`reconcile_orphans`] with the self-guard's "this process's own
+/// [`reconcile_orphans`] that leaves alone every container whose
+/// `flowd.attempt` label names a live attempt of this instance (`keep`:
+/// attempt ids, see [`crate::runtime_identity::live_attempt_ids`]) and the
+/// `attempts/<id>` workspace of each — those belong to the attempt
+/// reconciliation that follows, which adopts or settles them by name
+/// (`runtime-name-reconcile`), never to a blind sweep.
+pub fn reconcile_orphans_keeping(
+    run_root: &Path,
+    keep: &HashSet<String>,
+) -> Result<ReconcileReport, String> {
+    reconcile_orphans_as(run_root, own_container_id().as_deref(), keep)
+}
+
+/// [`reconcile_orphans_keeping`] with the self-guard's "this process's own
 /// container id" supplied by the caller instead of detected — what the
 /// guard's test uses to stand inside a container it created.
-pub fn reconcile_orphans_as(run_root: &Path, own: Option<&str>) -> Result<ReconcileReport, String> {
+pub fn reconcile_orphans_as(
+    run_root: &Path,
+    own: Option<&str>,
+    keep: &HashSet<String>,
+) -> Result<ReconcileReport, String> {
     let mut report = ReconcileReport::default();
 
     let ids = crate::spawn::containers_with_labels(&[RUN_LABEL_KEY, &instance_label()])?;
@@ -183,35 +205,75 @@ pub fn reconcile_orphans_as(run_root: &Path, own: Option<&str>) -> Result<Reconc
                 continue;
             }
         }
+        if !keep.is_empty() {
+            if let Some(attempt) = crate::runtime_identity::container_attempt(&id) {
+                if keep.contains(&attempt) {
+                    report.kept_attempt_containers.push(id);
+                    continue;
+                }
+            }
+        }
         if crate::spawn::remove_container(&id).is_ok() {
             report.removed_containers.push(id);
         }
     }
 
     if run_root.exists() {
-        let entries = std::fs::read_dir(run_root)
-            .map_err(|e| format!("cannot read {}: {}", run_root.display(), e))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot read {}: {}", run_root.display(), e))?;
-            let path = entry.path();
-            if path.file_name() == Some(std::ffi::OsStr::new("durable")) {
-                continue;
-            }
-            let removed = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if removed.is_ok() {
-                report.removed_run_entries.push(path.display().to_string());
-            }
-        }
+        sweep_dir(run_root, keep, &mut report)?;
     } else {
         std::fs::create_dir_all(run_root)
             .map_err(|e| format!("cannot create {}: {}", run_root.display(), e))?;
     }
 
     Ok(report)
+}
+
+/// Empty `run_root`, except `durable` and, inside `attempts/`, the
+/// workspace of every attempt in `keep`.
+fn sweep_dir(
+    run_root: &Path,
+    keep: &HashSet<String>,
+    report: &mut ReconcileReport,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(run_root)
+        .map_err(|e| format!("cannot read {}: {}", run_root.display(), e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {}", run_root.display(), e))?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "durable" {
+            continue;
+        }
+        if name == "attempts" && path.is_dir() && !keep.is_empty() {
+            let inner = std::fs::read_dir(&path)
+                .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+            for inner in inner.flatten() {
+                let ws = inner.path();
+                let id = ws.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if keep.contains(id) {
+                    continue;
+                }
+                let removed = if ws.is_dir() {
+                    std::fs::remove_dir_all(&ws)
+                } else {
+                    std::fs::remove_file(&ws)
+                };
+                if removed.is_ok() {
+                    report.removed_run_entries.push(ws.display().to_string());
+                }
+            }
+            continue;
+        }
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if removed.is_ok() {
+            report.removed_run_entries.push(path.display().to_string());
+        }
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -330,6 +392,7 @@ mod tests {
     /// there is nothing there yet at all.
     #[test]
     fn a_missing_run_root_is_created_not_refused() {
+        let _lock = lock_against_concurrent_real_flowd_starts();
         let dir = scratch_dir("missing-root");
         let run_root = dir.join("runs");
         assert!(!run_root.exists());
@@ -346,6 +409,7 @@ mod tests {
     /// there.
     #[test]
     fn a_leftover_run_directory_is_emptied() {
+        let _lock = lock_against_concurrent_real_flowd_starts();
         let dir = scratch_dir("leftover-rundir");
         let run_root = dir.join("runs");
         std::fs::create_dir_all(run_root.join("orphan-run-1")).unwrap();
@@ -598,7 +662,8 @@ mod tests {
         let sibling = run_sleeper(&[&run_label, &instance_label()]);
 
         let dir = scratch_dir("self-guard");
-        let report = reconcile_orphans_as(&dir.join("runs"), Some(&own[..12])).unwrap();
+        let report =
+            reconcile_orphans_as(&dir.join("runs"), Some(&own[..12]), &HashSet::new()).unwrap();
 
         let own_survived = container_exists(&own);
         let sibling_survived = container_exists(&sibling);
