@@ -99,7 +99,7 @@ Melt's `docs/plan.md`, `README.md`, and `docs/dev-loop.md` need one sentence add
 Decided 1 October 2026 and written into Blueprint as `DATA-P-012` through `DATA-P-014`, `DATA-D-017`, `DATA-D-018`, `DATA-X-011`, `DATA-X-012`, `DATA-C-037`, `DATA-C-038`, and `DATA-T-012`. Numbered migration chains mix concerns and make environments impossible to reproduce. Every Superfield application, including Platform, therefore follows this policy:
 
 - **One master seed.** The schema is one idempotent, convergent SQL program. It leaves any database in the same schema whenever it runs. A schema change is an edit to the seed, not a new numbered file. A second schema migration needs a written justification.
-- **Schema only.** The seed never reads or rewrites row data. It runs as the pre-rollout Job, never at application startup.
+- **Schema only.** The seed never reads or rewrites row data. It runs as the pre-rollout Job, never at application startup. A column or table is removed only when it is empty. The seed checks first and aborts the rollout if it is not.
 - **Version in source.** The source declares one schema version. The seed records it in the same transaction. Every versioned operation refuses to run on a mismatch.
 - **Data moves are offline.** A background migration worker moves data in bounded keyset batches. It is versioned, journaled, resumable, throttled, and idempotent per batch. It holds a scoped, short-lived migration role. It is not an AI task worker, which still gets no database credentials.
 
