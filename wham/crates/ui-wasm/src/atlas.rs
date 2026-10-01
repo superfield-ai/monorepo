@@ -558,14 +558,21 @@ mod tests {
         assert_eq!(atlas.page_count(), 1);
     }
 
+    /// A tiny atlas with a real font loaded. Without a font, `ensure_glyph` returns a placeholder
+    /// that points at the shared white texel and takes no atlas space, so it can neither fill a
+    /// page nor dirty one. Tests of paging and dirty tracking need glyphs that are rasterized.
+    fn atlas_with_font(width: u32, height: u32, max_pages: usize) -> TextAtlas {
+        let mut atlas = TextAtlas::with_config(width, height, max_pages);
+        atlas.set_font_bytes(include_bytes!("../../wham-test/assets/Fallback.ttf").to_vec());
+        assert_eq!(atlas.font_count(), 1, "the test font must load");
+        atlas
+    }
+
     #[test]
     fn filling_page_creates_new_page() {
-        // Use a tiny 16x16 page that can only hold a few glyphs.
-        let mut atlas = TextAtlas::with_config(16, 16, 4);
-        // Without a real font, fallback glyphs are 8x12 each.
-        // A 16x16 page can hold only 1 glyph (8+1 padding = 9, leaving 7,
-        // which is less than 8 for a second glyph on the same row; next row
-        // at y=1+12+1=14, then 14+12=26 > 16, so page is full after 1 glyph).
+        // A 16x16 page holds one 16px glyph: a second glyph fits neither on the first row
+        // nor below it, so it must start a new page.
+        let mut atlas = atlas_with_font(16, 16, 4);
         atlas.ensure_glyph('A', 16.0);
         assert_eq!(atlas.page_count(), 1);
 
@@ -577,7 +584,7 @@ mod tests {
     #[test]
     fn lru_eviction_removes_least_recently_used() {
         // Tiny atlas: 16x16 pages, max 2 pages.
-        let mut atlas = TextAtlas::with_config(16, 16, 2);
+        let mut atlas = atlas_with_font(16, 16, 2);
 
         // Frame 1: cache glyph A on page 0.
         atlas.begin_frame();
@@ -629,7 +636,7 @@ mod tests {
 
     #[test]
     fn dirty_pages_tracks_modifications() {
-        let mut atlas = TextAtlas::new(256, 256);
+        let mut atlas = atlas_with_font(256, 256, 4);
         // Fresh atlas has page 0 dirty.
         assert!(atlas.is_dirty());
         assert_eq!(atlas.dirty_pages().len(), 1);
