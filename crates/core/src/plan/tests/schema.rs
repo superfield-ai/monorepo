@@ -74,6 +74,7 @@
             parallel_group: Some("e2-storage".to_string()),
             kind: FeatureKind::DevScout,
             risk: 8,
+            priority_rank: -2,
             expected_touchpoints: vec![
                 "crates/core/src/db.rs".to_string(),
                 "crates/core/src/plan/".to_string(),
@@ -174,6 +175,7 @@
         assert_eq!(back.agent_handoff, feature.agent_handoff);
         assert_eq!(back.kind, feature.kind);
         assert_eq!(back.risk, feature.risk);
+        assert_eq!(back.priority_rank, feature.priority_rank);
         assert_eq!(back.spec_quality, feature.spec_quality);
         assert_eq!(back.adhoc, feature.adhoc);
         assert_eq!(back.bumped_now, feature.bumped_now);
@@ -437,7 +439,7 @@
         assert!(parsed.completion_guessed);
 
         let old = text
-            .replace("format_version: 2", "format_version: 1")
+            .replace("format_version: 3", "format_version: 1")
             .replace("completion_guessed: true\n", "");
         let upgraded = match read_feature_file(&old).unwrap() {
             FileRead::Upgraded(file) => file,
@@ -709,13 +711,13 @@
 
     /// The same guarantee for a file already at the *current* format
     /// version, which is the ordinary case right after upgrading to this
-    /// feature: every existing feature file has `format_version: 2` already
+    /// feature: every existing feature file has `format_version: 3` already
     /// and simply has never had a `checklist:` key written. `#[serde(default)]`
     /// on [`FeatureFileV1::checklist`] is what makes this parse as
     /// `FileRead::Current` rather than falling back to the v0 ancestor.
     #[test]
     fn a_current_version_file_with_no_checklist_key_still_reads_its_criteria() {
-        let text = "format_version: 2\n\
+        let text = "format_version: 3\n\
                     id: 'old-feature'\n\
                     problem: 'a feature that predates the checklist key'\n\
                     branch_name: 'feature/old-feature'\n\
@@ -753,7 +755,7 @@
         let mut text =
             yaml::emit(&FeatureFileV1::from_feature(&populated_feature(), None).unwrap())
                 .unwrap()
-                .replace("format_version: 2", "format_version: 99");
+                .replace("format_version: 3", "format_version: 99");
         text.push_str("owner: 'someone'\nblast_radius: 4\n");
 
         match read_feature_file(&text).unwrap() {
@@ -827,7 +829,7 @@
         // The same file at a version this build owns is corruption, and still
         // refuses. "Skip it" is a licence a newer version earns, not one that
         // bad syntax earns.
-        let ours = text.replace("format_version: 99", "format_version: 2");
+        let ours = text.replace("format_version: 99", "format_version: 3");
         assert!(
             read_feature_file(&ours).is_err(),
             "a merge key at our own version is corruption, not a skip"
@@ -839,7 +841,7 @@
     /// next save would write out as the truth.
     #[test]
     fn a_corrupt_file_at_our_own_version_is_an_error() {
-        let err = read_feature_file("format_version: 2\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
+        let err = read_feature_file("format_version: 3\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
         assert!(
             err.contains("-->") && err.contains('^'),
             "the caret diagnostic must survive verbatim:\n{}",
@@ -855,7 +857,7 @@
         let text = yaml::emit(&PlanFile::from_database(&db)).unwrap();
         assert_eq!(
             text,
-            "format_version: 2\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
+            "format_version: 3\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
         );
 
         let mut back = Database::new();
@@ -959,4 +961,94 @@
                 "'{bad}' must not be a usable id"
             );
         }
+    }
+
+    // --- priority_rank and the format version 2 -> 3 bump ---
+
+    /// Old -> new: a file written at format version 2 has no `priority_rank`
+    /// key. It reads through the ancestor, upgrades forward, and the feature
+    /// comes back at rank 0 — the rank every feature had before the key.
+    #[test]
+    fn a_v2_feature_file_upgrades_forward_at_rank_zero() {
+        let text = "format_version: 2\n\
+                    id: 'pre-rank'\n\
+                    problem: 'written before priority_rank existed'\n\
+                    branch_name: 'feature/pre-rank'\n\
+                    kind: 'feature'\n\
+                    risk: 4\n\
+                    spec_quality: null\n\
+                    adhoc: false\n\
+                    bumped_now: true\n\
+                    parallel_safe: false\n\
+                    parallel_group: null\n\
+                    dependencies: []\n\
+                    acceptance_criteria: []\n\
+                    test_plan: []\n\
+                    agent_handoff: ''\n\
+                    expected_touchpoints: []\n\
+                    test_surfaces: []\n";
+        let file = match read_feature_file(text).unwrap() {
+            FileRead::Upgraded(f) => f,
+            other => panic!("a v2 file must upgrade forward: {:?}", other),
+        };
+        assert_eq!(file.format_version, PLAN_FORMAT_VERSION);
+        assert_eq!(file.priority_rank, 0);
+        let feature = file.into_feature("pre-rank").unwrap();
+        assert_eq!(feature.priority_rank, 0);
+        assert_eq!(feature.risk, 4, "the keys that were there still read");
+        assert!(feature.bumped_now);
+    }
+
+    /// New -> old: a file from a *later* format version that carries a rank
+    /// still loads on this build, rank included, and a file at this build's
+    /// version written without the key loads as current at rank 0.
+    #[test]
+    fn a_newer_file_with_a_rank_loads_here_and_keeps_its_rank() {
+        let feature = Feature {
+            priority_rank: 7,
+            ..populated_feature()
+        };
+        let file = FeatureFileV1::from_feature(&feature, None).unwrap();
+        let text = yaml::emit(&file).unwrap();
+        assert!(text.contains("priority_rank: 7\n"), "{text}");
+
+        let newer = text
+            .replace("format_version: 3", "format_version: 99")
+            .replace("priority_rank: 7\n", "priority_rank: 7\nblast_radius: 2\n");
+        match read_feature_file(&newer).unwrap() {
+            FileRead::Newer {
+                file,
+                format_version,
+            } => {
+                assert_eq!(format_version, 99);
+                assert_eq!(file.priority_rank, 7);
+                assert_eq!(file.into_feature("plan-file-format").unwrap().priority_rank, 7);
+            }
+            other => panic!("a newer file must load: {:?}", other),
+        }
+
+        let without_key = text.replace("priority_rank: 7\n", "");
+        match read_feature_file(&without_key).unwrap() {
+            FileRead::Current(file) => assert_eq!(file.priority_rank, 0),
+            other => panic!("a current file without the key is current: {:?}", other),
+        }
+    }
+
+    /// A negative rank is a legal rank, and it round-trips byte-stably.
+    #[test]
+    fn a_negative_rank_round_trips_through_the_file() {
+        let feature = Feature {
+            priority_rank: -12,
+            ..populated_feature()
+        };
+        let file = FeatureFileV1::from_feature(&feature, None).unwrap();
+        let text = yaml::emit(&file).unwrap();
+        assert!(text.contains("priority_rank: -12\n"), "{text}");
+        let parsed = match read_feature_file(&text).unwrap() {
+            FileRead::Current(f) => f,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(parsed, file);
+        assert_eq!(yaml::emit(&parsed).unwrap(), text);
+        assert_eq!(parsed.into_feature("plan-file-format").unwrap().priority_rank, -12);
     }

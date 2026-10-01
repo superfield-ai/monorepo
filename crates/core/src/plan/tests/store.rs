@@ -143,7 +143,7 @@
     /// The project settings every fixture store carries. `trunk` rather than
     /// `main` so that a `plan.yaml` that was actually read is distinguishable
     /// from one that was not.
-    const PLAN_YAML: &str = "format_version: 2\n\
+    const PLAN_YAML: &str = "format_version: 3\n\
                              ci_command: 'cargo test --workspace'\n\
                              default_branch: 'trunk'\n";
 
@@ -172,7 +172,7 @@
     /// own writer could only ever prove the writer and the reader agree.
     fn feature_file(id: &str, extra: &str) -> String {
         format!(
-            "format_version: 2\n\
+            "format_version: 3\n\
              id: '{id}'\n\
              problem: 'the problem with {id}'\n\
              branch_name: 'feature/{id}'\n\
@@ -197,7 +197,7 @@
 
     fn group_file(id: &str) -> String {
         format!(
-            "format_version: 2\n\
+            "format_version: 3\n\
              id: '{id}'\n\
              name: 'Group {id}'\n\
              goal: 'the goal of {id}'\n\
@@ -390,7 +390,7 @@
             &store,
             "features/futuristic.yaml",
             &feature_file("futuristic", "blast_radius: 3\nowner: 'a later forgectl'\n")
-                .replace("format_version: 2", "format_version: 99"),
+                .replace("format_version: 3", "format_version: 99"),
         );
 
         let (db, state) = load(&store).expect("a newer file must load, never refuse");
@@ -472,7 +472,7 @@
         put(
             &store,
             "features/broken.yaml",
-            "format_version: 2\nid: 'broken'\nrisk: [1, 2\n",
+            "format_version: 3\nid: 'broken'\nrisk: [1, 2\n",
         );
 
         let err = load(&store).expect_err("damage must refuse the load");
@@ -743,6 +743,7 @@
             test_surfaces: Vec::new(),
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
             spec_quality: None,
             branch_sha: None,
             merge_commit: None,
@@ -1381,7 +1382,7 @@
 
         let path = store.join("features/a.yaml");
         let written = std::fs::read_to_string(&path).unwrap();
-        let newer = written.replace("format_version: 2", "format_version: 99");
+        let newer = written.replace("format_version: 3", "format_version: 99");
         std::fs::write(&path, &newer).unwrap();
 
         let mut db = Database::load(&store).expect("a newer file must still load");

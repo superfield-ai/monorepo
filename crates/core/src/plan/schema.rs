@@ -71,7 +71,12 @@ fn is_false(value: &bool) -> bool {
 /// version". This one is stamped into every plan file and is
 /// what [`read_feature_file`] dispatches on. Bumping it is an ordinary
 /// change: older files upgrade forward, newer files still load.
-pub const PLAN_FORMAT_VERSION: u32 = 2;
+///
+/// History: 2 added the archive keys; 3 added `priority_rank` to feature
+/// files. A v2 feature file has no `priority_rank` key and upgrades forward
+/// through [`FeatureFileV0`] at rank 0, which is the rank every feature had
+/// before the key existed.
+pub const PLAN_FORMAT_VERSION: u32 = 3;
 
 // --- plan.yaml ---
 
@@ -155,6 +160,11 @@ pub struct FeatureFileV1 {
     /// Rust variant name. A plan file is read by humans; `DevScout` is not.
     pub kind: String,
     pub risk: u8,
+    /// Explicit scheduling rank, lower first; see [`crate::rank`]. `#[serde(default)]`
+    /// is what lets a file written at format version 3 by a build that omits
+    /// the key — or a v2 file read through the ancestor — load at rank 0.
+    #[serde(default)]
+    pub priority_rank: i64,
     pub spec_quality: Option<String>,
     pub adhoc: bool,
     pub bumped_now: bool,
@@ -214,6 +224,10 @@ pub struct FeatureFileV0 {
     pub kind: Option<String>,
     #[serde(default)]
     pub risk: u8,
+    /// Absent from every file written before format version 3, and 0 is the
+    /// rank those files are read at.
+    #[serde(default)]
+    pub priority_rank: i64,
     #[serde(default)]
     pub spec_quality: Option<String>,
     #[serde(default)]
@@ -259,6 +273,7 @@ impl FeatureFileV0 {
                 .kind
                 .unwrap_or_else(|| FeatureKind::Feature.to_string()),
             risk: self.risk,
+            priority_rank: self.priority_rank,
             spec_quality: self.spec_quality,
             adhoc: self.adhoc,
             bumped_now: self.bumped_now,
@@ -323,6 +338,7 @@ impl FeatureFileV1 {
             branch_name: feature.branch_name.clone(),
             kind: feature.kind.to_string(),
             risk: feature.risk,
+            priority_rank: feature.priority_rank,
             spec_quality: feature.spec_quality.clone(),
             adhoc: feature.adhoc,
             bumped_now: feature.bumped_now,
@@ -416,6 +432,7 @@ impl FeatureFileV1 {
             parallel_group: self.parallel_group,
             kind,
             risk: self.risk,
+            priority_rank: self.priority_rank,
             expected_touchpoints: self.expected_touchpoints,
             test_surfaces: self.test_surfaces,
             adhoc: self.adhoc,

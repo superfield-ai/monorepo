@@ -1112,6 +1112,14 @@ pub enum Commands {
     ClearBumpNow {
         id: String,
     },
+    /// Set a feature's explicit scheduling rank: lower runs first, default 0.
+    /// Orders eligible work only — it never bypasses a dependency or a group
+    /// gate, and `bump-now` still comes ahead of every rank.
+    SetPriorityRank {
+        id: String,
+        #[arg(long, allow_hyphen_values = true)]
+        rank: i64,
+    },
 
     // --- Adhoc work ---
     /// Capture uncommitted trunk work as a feature branch.

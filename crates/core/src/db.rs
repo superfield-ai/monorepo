@@ -903,6 +903,18 @@ impl Database {
             .collect()
     }
 
+    /// The ready set with every ordering input, in pick order. See
+    /// `dag::ordering_keys`.
+    pub fn ordering_keys(&self, caller: Option<&str>, now: u64) -> Vec<crate::rank::OrderingKey> {
+        dag::ordering_keys(
+            &self.features,
+            &self.groups,
+            &self.select_history,
+            caller,
+            now,
+        )
+    }
+
     /// The ready set in pick order. See `dag::ready_ordered`.
     pub fn ready_ordered(&self, caller: Option<&str>, now: u64) -> Vec<String> {
         crate::dag::ready_ordered(
@@ -1111,6 +1123,22 @@ impl Database {
         }
     }
 
+    /// Set a feature's explicit scheduling rank. Lower runs first; see
+    /// [`crate::rank`]. Refused on a done feature, like `bump_now`, because
+    /// there is nothing left for the rank to order.
+    pub fn set_priority_rank(&mut self, feature_id: &str, rank: i64) -> Result<String, String> {
+        let f = self
+            .features
+            .get_mut(feature_id)
+            .ok_or_else(|| format!("feature {} not found", feature_id))?;
+        if f.status.is_done() {
+            return Err(format!("{}: already done", feature_id));
+        }
+        let was = f.priority_rank;
+        f.priority_rank = rank;
+        Ok(format!("{}: priority_rank {} -> {}", feature_id, was, rank))
+    }
+
     pub fn adhoc_start(&mut self, feature_id: &str, branch_name: &str) -> Result<String, String> {
         if self.features.contains_key(feature_id) {
             return Err(format!("feature {} already exists", feature_id));
@@ -1139,6 +1167,7 @@ impl Database {
             branch_behind: false,
             adhoc: true,
             bumped_now: false,
+            priority_rank: 0,
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,
