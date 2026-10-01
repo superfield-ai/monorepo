@@ -758,6 +758,12 @@ fn merge_feature(
             &theirs.risk,
             ctx,
         ),
+        priority_rank: resolve_scalar(
+            ancestor.as_ref().map(|a| &a.priority_rank),
+            &ours.priority_rank,
+            &theirs.priority_rank,
+            ctx,
+        ),
         spec_quality: resolve_scalar(
             ancestor.as_ref().map(|a| &a.spec_quality),
             &ours.spec_quality,

@@ -414,6 +414,13 @@ pub(super) fn execute(
                         println!("  {}", skip);
                     }
                 }
+                // The ordering inputs per eligible candidate, in the order
+                // the selector ranked them: bump first, then priority_rank,
+                // then the legacy plan order, then id. See `forge_core::rank`.
+                println!("ORDER (bump, then rank, then plan_order, then id)");
+                for key in &explanation.ordering {
+                    println!("  {}", key.explain());
+                }
             } else {
                 // When the wave narrowed all the way to one and more than one
                 // feature was actually ready, name the single most common

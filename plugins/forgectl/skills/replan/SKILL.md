@@ -39,7 +39,7 @@ The commands this command runs (every one is `replan` unless marked):
 | Group tree | `group-add-child <parent> <child>` (needs only `plan`) / `group-remove-child` |
 | Group ordering | `set-group-depends <group> --depends-on <dep>` / `remove-group-depends` |
 | Parallelism | `set-parallel-safe <id> --safe <bool>`, `set-parallel-group <id> --group <name>`, `set-group-parallel <group> --parallel <bool>`, `add-parallel-group` / `remove-parallel-group` |
-| Force ordering | `bump <id>` (earliest group whose deps are closed), `bump-now <id>` (bypass ordering entirely), `clear-bump-now <id>` |
+| Force ordering | `bump <id>` (earliest group whose deps are closed), `bump-now <id>` (bypass ordering entirely), `clear-bump-now <id>`, `set-priority-rank <id> --rank <n>` (explicit rank among eligible work: lower first, default 0, never bypasses a dependency or a group gate; `select-batch --explain` prints each candidate's bump, rank and tie-break) |
 | Land exploration | `adhoc-integrate <id> --group <group>` |
 | Scout | `set-group-scout-feature <group> <id>` |
 | Put dropped work back | `reopen <id>` (a `wontfix` decision undone) |

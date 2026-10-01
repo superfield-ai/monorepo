@@ -16,6 +16,7 @@ pub mod node;
 pub mod pairing;
 pub mod plan;
 pub mod protocol;
+pub mod rank;
 pub mod roster;
 pub mod step;
 mod types;
@@ -26,6 +27,7 @@ pub use dag::*;
 pub use db::*;
 pub use lease_batch::*;
 pub use model::*;
+pub use rank::OrderingKey;
 pub use step::{StepExecutor, StepRequest};
 pub use types::*;
 

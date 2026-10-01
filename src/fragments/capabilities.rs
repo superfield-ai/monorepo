@@ -222,6 +222,9 @@ capability_families! {
         Bump,
         BumpNow,
         ClearBumpNow,
+        // A rank reorders the plan the same way a bump does, so it is gated
+        // the same way.
+        SetPriorityRank,
         // `set-status` is safe to leave ungated because it is forward-only and
         // takes only `wontfix`: an agent may drop work from the plan, never put
         // it back. `reopen` is exactly that inverse — a decision a human made

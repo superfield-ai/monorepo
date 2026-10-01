@@ -12,6 +12,7 @@ fn show_plan_feature_json(
         "id": id,
         "status": feature.status.to_string(),
         "risk": feature.risk,
+        "priority_rank": feature.priority_rank,
         "problem": feature.problem,
         "depends_on": feature.dependencies,
         "ready": ready,
@@ -746,7 +747,10 @@ pub(super) fn execute(
                 for id in &ready {
                     let f = &db.features[id];
                     let mark = if f.bumped_now { "  (bumped)" } else { "" };
-                    println!("  {} [{}] risk={}{}", id, f.status, f.risk, mark);
+                    println!(
+                        "  {} [{}] rank={} risk={}{}",
+                        id, f.status, f.priority_rank, f.risk, mark
+                    );
                 }
             }
 

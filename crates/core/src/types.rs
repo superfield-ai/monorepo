@@ -63,6 +63,16 @@ pub struct Feature {
     pub parallel_group: Option<String>,
     pub kind: FeatureKind,
     pub risk: u8,
+    /// Explicit scheduling rank among eligible work: lower first, default 0,
+    /// ties broken by the legacy plan order and then by feature id. See
+    /// [`crate::rank`] for the comparator and what it does and does not
+    /// decide — in particular, a rank never bypasses an unsatisfied
+    /// dependency or a group gate, and `risk` stays risk.
+    ///
+    /// `#[serde(default)]` so a JSON export taken before this key existed
+    /// still imports at rank 0, the same reason `claimed_by` below gives.
+    #[serde(default)]
+    pub priority_rank: i64,
     pub expected_touchpoints: Vec<String>,
     pub test_surfaces: Vec<String>,
 
@@ -258,6 +268,7 @@ impl Feature {
             parallel_group: None,
             kind: FeatureKind::Feature,
             risk: 0,
+            priority_rank: 0,
             expected_touchpoints: Vec::new(),
             test_surfaces: Vec::new(),
             branch_sha: None,

@@ -152,6 +152,10 @@ fn caps_replan_commands_are_gated() {
         Commands::Bump { id: "a".into() },
         Commands::BumpNow { id: "a".into() },
         Commands::ClearBumpNow { id: "a".into() },
+        Commands::SetPriorityRank {
+            id: "a".into(),
+            rank: -1,
+        },
         Commands::AdhocIntegrate {
             id: "a".into(),
 

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::FeatureStatus;
+use crate::rank::OrderingKey;
 use crate::types::{CompletionRule, Feature, Group, GroupChild, SelectRecord};
 
 /// The general shape of [`has_cycle`]: would adding an edge `feature_id ->
@@ -653,7 +654,9 @@ fn selectable(
 ///
 /// A bump reorders eligible work; it has never been able to make ineligible
 /// work eligible, which is why the only thing this adds to `selectable` is
-/// the flag itself.
+/// the flag itself. Read off [`ordering_keys`], so it cannot disagree with
+/// the order the selectors use; the selectors themselves no longer call it.
+#[cfg(test)]
 fn bumped_ready(
     features: &HashMap<String, Feature>,
     groups: &HashMap<String, Group>,
@@ -661,16 +664,17 @@ fn bumped_ready(
     caller: Option<&str>,
     now: u64,
 ) -> Vec<String> {
-    let mut ids: Vec<String> = features
-        .iter()
-        .filter(|(id, f)| f.bumped_now && selectable(features, groups, history, caller, now, id))
-        .map(|(id, _)| id.clone())
-        .collect();
-    ids.sort();
-    ids
+    ordering_keys(features, groups, history, caller, now)
+        .into_iter()
+        .filter(|k| k.bumped)
+        .map(|k| k.id)
+        .collect()
 }
 
-/// Plan-order score: earlier group wins, risk breaks ties within a group.
+/// Legacy plan-order score: earlier group wins, risk breaks ties within a
+/// group. Since `priority_rank` exists this is the tie-break *beneath* an
+/// equal rank (see [`crate::rank`]), which is what keeps an unranked plan
+/// ordered exactly as before.
 ///
 /// `u32` rather than `u8`: at 26 leaf groups `order * 10` passes 255, so a
 /// `u8` saturated and every group from the 26th onward tied at the same score
@@ -698,8 +702,41 @@ fn plan_score(
     Some(group_order * 10 + f.risk as u32)
 }
 
+/// Every eligible candidate with the inputs the comparator reads, already in
+/// pick order. See [`crate::rank`] for the precedence: bump, then
+/// `priority_rank`, then the legacy plan score, then id.
+///
+/// Eligibility is `selectable`'s list and is applied *before* any ordering
+/// input is read, which is what makes "a rank never bypasses a dependency"
+/// structural rather than a rule each selector remembers.
+pub fn ordering_keys(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+    history: &[SelectRecord],
+    caller: Option<&str>,
+    now: u64,
+) -> Vec<OrderingKey> {
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
+    let mut keys: Vec<OrderingKey> = features
+        .iter()
+        .filter(|(id, _)| selectable(features, groups, history, caller, now, id))
+        .filter_map(|(id, f)| {
+            plan_score(features, groups, &sorted_leaf_ids, id).map(|plan_order| OrderingKey {
+                id: id.clone(),
+                bumped: f.bumped_now,
+                priority_rank: f.priority_rank,
+                plan_order,
+            })
+        })
+        .collect();
+    // The iteration above is over a `HashMap`; the comparator is total and
+    // ends on id, so the result is the same on every call.
+    crate::rank::sort_keys(&mut keys);
+    keys
+}
+
 /// The ready set in the order the forge would actually pick from it: bumped
-/// and eligible first, then plan score, tie-broken by id.
+/// and eligible first, then `priority_rank`, then plan score, tie-broken by id.
 ///
 /// This exists so "what comes next" has exactly one definition. It had two —
 /// `select_next` consulted bumps, while `show-plan`'s READY NOW walked the
@@ -729,26 +766,11 @@ pub fn ready_ordered(
     caller: Option<&str>,
     now: u64,
 ) -> Vec<String> {
-    let bumped = bumped_ready(features, groups, history, caller, now);
-    let bumped_set: HashSet<&str> = bumped.iter().map(|s| s.as_str()).collect();
-    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
-
-    let mut scored: Vec<(String, u32)> = features
-        .keys()
-        .filter(|id| !bumped_set.contains(id.as_str()))
-        .filter(|id| selectable(features, groups, history, caller, now, id))
-        .filter_map(|id| {
-            plan_score(features, groups, &sorted_leaf_ids, id).map(|s| (id.clone(), s))
-        })
-        .collect();
-    // Id breaks the tie, and it has to: the iteration above is over a
-    // `HashMap`, so two features with equal scores would otherwise come back
-    // in a different order on the next call within the same process.
-    scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut out = bumped;
-    out.extend(scored.into_iter().map(|(id, _)| id));
-    out
+    // The ids of `ordering_keys`, and nothing more: one comparator, one order.
+    ordering_keys(features, groups, history, caller, now)
+        .into_iter()
+        .map(|k| k.id)
+        .collect()
 }
 
 pub fn select_next(
@@ -1142,6 +1164,10 @@ pub struct BatchExplanation {
     /// not end up in `picks`, each with the full reason. Sorted by id, so two
     /// runs over the same store print the same order.
     pub skipped: Vec<ExplainedSkip>,
+    /// Every *eligible* candidate's ordering inputs — bump, rank, legacy plan
+    /// order, id — in the order the selector ranked them. Same call as
+    /// [`ordering_keys`], so what is printed is what was weighed.
+    pub ordering: Vec<OrderingKey>,
 }
 
 /// [`select_batch_with_skips`], plus the full reason for every ready
@@ -1216,6 +1242,7 @@ pub fn select_batch_explain(
     BatchExplanation {
         picks: selection.picks,
         skipped,
+        ordering: ordering_keys(features, groups, history, caller, now),
     }
 }
 

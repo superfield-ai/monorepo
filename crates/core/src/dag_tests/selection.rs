@@ -36,6 +36,7 @@
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,
@@ -1201,3 +1202,283 @@
         assert!(batch.skipped.is_empty(), "and nothing is refused");
     }
 
+
+    // --- priority_rank ---
+
+    fn ranked(id: &str, rank: i64) -> Feature {
+        let mut f = make_feature(id);
+        f.priority_rank = rank;
+        f
+    }
+
+    /// What `ready_ordered` did before `priority_rank` existed, written out
+    /// independently: bumped-and-eligible first by id, then plan score, then
+    /// id. The fixture here is what `two_group_fixture` and the risk tests
+    /// above describe, so a drift in either direction shows.
+    fn legacy_order(
+        features: &HashMap<String, Feature>,
+        groups: &HashMap<String, Group>,
+    ) -> Vec<String> {
+        let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
+        let mut bumped: Vec<String> = features
+            .iter()
+            .filter(|(id, f)| f.bumped_now && selectable(features, groups, &[], None, 0, id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        bumped.sort();
+        let mut scored: Vec<(String, u32)> = features
+            .keys()
+            .filter(|id| !bumped.contains(id))
+            .filter(|id| selectable(features, groups, &[], None, 0, id))
+            .filter_map(|id| {
+                plan_score(features, groups, &sorted_leaf_ids, id).map(|s| (id.clone(), s))
+            })
+            .collect();
+        scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        bumped.extend(scored.into_iter().map(|(id, _)| id));
+        bumped
+    }
+
+    /// A plan nobody has ranked — every feature at the default 0 — is ordered
+    /// exactly as it was before the key existed: groups, risk, bumps and the
+    /// id tie-break all land the same. This is what makes the format bump a
+    /// no-op for the live schedule.
+    #[test]
+    fn all_zero_ranks_preserve_the_legacy_order() {
+        let mut features = HashMap::new();
+        let mut groups = HashMap::new();
+        let layout: [(&str, &[&str]); 3] = [("g1", &["b", "a", "c"]), ("g2", &["e", "d"]), ("g3", &["f"])];
+        for (gid, fids) in layout {
+            let mut g = make_group(gid);
+            for (i, fid) in fids.iter().enumerate() {
+                let mut f = make_feature(fid);
+                f.risk = [9, 1, 5][i];
+                features.insert(fid.to_string(), f);
+                g.children.push(GroupChild::Feature(fid.to_string()));
+            }
+            groups.insert(gid.to_string(), g);
+        }
+        features.insert("loose".to_string(), make_feature("loose"));
+        features.get_mut("e").unwrap().bumped_now = true;
+        features.get_mut("f").unwrap().bumped_now = true;
+        assert!(features.values().all(|f| f.priority_rank == 0));
+
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, legacy_order(&features, &groups));
+        assert_eq!(
+            ordered,
+            ["e", "f", "a", "c", "b", "d", "loose"],
+            "bumped by id, then group order, then risk, then id, ungrouped last"
+        );
+    }
+
+    /// A lower rank runs ahead of an earlier group and a lower risk: rank
+    /// sits above the legacy plan order, not beside it.
+    #[test]
+    fn a_lower_rank_outranks_group_order_and_risk() {
+        let (mut features, groups) = two_group_fixture();
+        // `d` is in the later group and `b` is the riskier of its own group.
+        features.get_mut("d").unwrap().priority_rank = -1;
+        features.get_mut("b").unwrap().risk = 9;
+        features.get_mut("b").unwrap().priority_rank = -5;
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, ["b", "d", "a", "c"]);
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("b".to_string())
+        );
+        assert_eq!(
+            select_batch(&features, &groups, &[], None, 0, 2).first(),
+            Some(&"b".to_string()),
+            "both selectors read the one comparator"
+        );
+    }
+
+    /// `bump-now` still comes first, however low the rank beneath it.
+    #[test]
+    fn a_bump_still_precedes_the_lowest_rank() {
+        let (mut features, groups) = two_group_fixture();
+        features.get_mut("a").unwrap().priority_rank = i64::MIN;
+        features.get_mut("d").unwrap().bumped_now = true;
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered.first().map(String::as_str), Some("d"));
+        assert_eq!(ordered.get(1).map(String::as_str), Some("a"));
+    }
+
+    /// Dependencies decide eligibility; a rank only orders what is eligible.
+    #[test]
+    fn a_lower_rank_cannot_bypass_an_unsatisfied_dependency() {
+        let mut features = HashMap::new();
+        features.insert("blocker".to_string(), ranked("blocker", 10));
+        features.insert("eager".to_string(), {
+            let mut f = ranked("eager", i64::MIN);
+            f.dependencies = vec!["blocker".to_string()];
+            f
+        });
+        let groups = HashMap::new();
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, ["blocker"], "the ranked feature is not offered at any position");
+        assert_eq!(
+            select_next(&features, &groups, &[], None, 0),
+            Some("blocker".to_string())
+        );
+        assert!(
+            !select_batch(&features, &groups, &[], None, 0, 2).contains(&"eager".to_string())
+        );
+
+        // Nor does a bump on top of the rank.
+        features.get_mut("eager").unwrap().bumped_now = true;
+        assert_eq!(ready_ordered(&features, &groups, &[], None, 0), ["blocker"]);
+    }
+
+    /// A rank does not loosen a group gate either: a feature in a group that
+    /// waits on an unfinished group is not offered however low its rank.
+    #[test]
+    fn a_lower_rank_cannot_bypass_a_group_gate() {
+        let (mut features, mut groups) = two_group_fixture();
+        groups.get_mut("g2").unwrap().depends_on = vec!["g1".to_string()];
+        features.get_mut("c").unwrap().priority_rank = i64::MIN;
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered, ["a", "b"]);
+    }
+
+    /// `risk` stays risk: two features at different risks but one rank lower
+    /// than the other order by rank, and risk never reorders across ranks.
+    #[test]
+    fn risk_never_reorders_across_ranks() {
+        let mut features = HashMap::new();
+        for (id, risk, rank) in [("safe", 1u8, 1i64), ("risky", 10, 0)] {
+            let mut f = ranked(id, rank);
+            f.risk = risk;
+            features.insert(id.to_string(), f);
+        }
+        let groups = HashMap::new();
+        assert_eq!(
+            ready_ordered(&features, &groups, &[], None, 0),
+            ["risky", "safe"]
+        );
+    }
+
+    /// A tiny deterministic generator, so the property below runs over many
+    /// group layouts without a dependency.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n.max(1)
+        }
+    }
+
+    /// The property from the spec: renaming, reordering and reparenting
+    /// semantic groups never changes feature selection once ranks decide.
+    ///
+    /// Each trial lays the same eight distinct-rank features out in a fresh
+    /// group structure — random group ids (which is what the legacy plan
+    /// order sorted on), random membership order, random nesting under a
+    /// random parent, and a random subset left ungrouped — and the full
+    /// ordering, `select_next` and the batch primary all come back identical
+    /// to the groupless baseline. The same loop with every rank equal is
+    /// what the legacy tie-break still answers, and that case is pinned by
+    /// `all_zero_ranks_preserve_the_legacy_order` rather than here.
+    #[test]
+    fn group_structure_never_changes_selection_once_ranks_decide() {
+        let ids = ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"];
+        let ranks: [i64; 8] = [3, -1, 7, 0, -4, 12, 1, -9];
+        let mut baseline_features = HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            let mut f = ranked(id, ranks[i]);
+            f.risk = (i as u8 % 10) + 1;
+            baseline_features.insert(id.to_string(), f);
+        }
+        let no_groups = HashMap::new();
+        let baseline = ready_ordered(&baseline_features, &no_groups, &[], None, 0);
+        assert_eq!(baseline, ["f7", "f4", "f1", "f3", "f6", "f0", "f2", "f5"]);
+
+        let mut rng = Lcg(0x5eed);
+        for trial in 0..200 {
+            let mut groups: HashMap<String, Group> = HashMap::new();
+            let group_count = 1 + rng.below(4);
+            let gids: Vec<String> = (0..group_count)
+                .map(|_| format!("g{:08x}", rng.next() as u32))
+                .collect();
+            for gid in &gids {
+                groups.insert(gid.clone(), make_group(gid));
+            }
+            // Random reparenting: each group but the first may sit under an
+            // earlier one, which is what turns a leaf into a non-leaf.
+            for (i, gid) in gids.iter().enumerate().skip(1) {
+                if rng.below(2) == 0 {
+                    let parent = gids[rng.below(i)].clone();
+                    groups
+                        .get_mut(&parent)
+                        .unwrap()
+                        .children
+                        .push(GroupChild::Group(gid.clone()));
+                }
+            }
+            // Random membership and order; some features stay ungrouped.
+            let mut order: Vec<&str> = ids.to_vec();
+            for i in (1..order.len()).rev() {
+                order.swap(i, rng.below(i + 1));
+            }
+            for fid in order {
+                if rng.below(5) == 0 {
+                    continue;
+                }
+                let gid = &gids[rng.below(gids.len())];
+                groups
+                    .get_mut(gid)
+                    .unwrap()
+                    .children
+                    .push(GroupChild::Feature(fid.to_string()));
+            }
+
+            let ordered = ready_ordered(&baseline_features, &groups, &[], None, 0);
+            assert_eq!(ordered, baseline, "trial {trial}: groups {gids:?}");
+            assert_eq!(
+                select_next(&baseline_features, &groups, &[], None, 0).as_deref(),
+                Some("f7"),
+                "trial {trial}"
+            );
+            assert_eq!(
+                select_batch(&baseline_features, &groups, &[], None, 0, 2)
+                    .first()
+                    .map(String::as_str),
+                Some("f7"),
+                "trial {trial}"
+            );
+        }
+    }
+
+    /// `--explain` carries every ordering input per eligible candidate, in
+    /// pick order, and the ids match the wave's ordering exactly.
+    #[test]
+    fn explain_lists_every_ordering_input_per_candidate() {
+        let (mut features, groups) = two_group_fixture();
+        features.get_mut("c").unwrap().priority_rank = -2;
+        features.get_mut("d").unwrap().bumped_now = true;
+        let explanation = select_batch_explain(&features, &groups, &[], None, 0, 2);
+        let order: Vec<&str> = explanation.ordering.iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(order, ["d", "c", "a", "b"]);
+        assert_eq!(
+            order,
+            ready_ordered(&features, &groups, &[], None, 0)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        let d = &explanation.ordering[0];
+        assert!(d.bumped);
+        assert_eq!(d.priority_rank, 0);
+        let c = &explanation.ordering[1];
+        assert!(!c.bumped);
+        assert_eq!(c.priority_rank, -2);
+        assert!(c.plan_order > explanation.ordering[2].plan_order, "c sits in the later group");
+        assert_eq!(c.explain(), format!("c: bump=none rank=-2 plan_order={} tie-break=id", c.plan_order));
+    }

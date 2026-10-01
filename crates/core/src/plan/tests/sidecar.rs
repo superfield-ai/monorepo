@@ -52,6 +52,7 @@
             branch_behind: false,
             adhoc: false,
             bumped_now: false,
+            priority_rank: 0,
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,
