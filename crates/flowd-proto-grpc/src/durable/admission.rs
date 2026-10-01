@@ -194,6 +194,21 @@ pub(super) fn publish_locked(
     }
 }
 
+/// Load one committed admission record from disk, if it exists.
+pub(super) fn load(
+    storage_dir: &Path,
+    op_id: &OperationId,
+) -> Result<Option<AdmissionRecord>, DurableError> {
+    let path = admissions_dir(storage_dir).join(format!("{}.json", op_id));
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| DurableError::Serialization(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(DurableError::Io(e)),
+    }
+}
+
 fn read_json_dir<T: serde::de::DeserializeOwned>(dir: &Path) -> Vec<T> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -232,21 +247,40 @@ pub(super) fn rebuild_indexes(
             );
             continue;
         }
-        let op_record = match inner.operations.get(&record.operation_id) {
+        let mut op_record = match inner.operations.get(&record.operation_id) {
             Some(op) => op.clone(),
             None => {
                 // Crash after the commit point and before the derived
                 // operation write: repair from the admission record.
-                let op = record.to_initial_operation_record();
-                let data = serde_json::to_vec_pretty(&op)
-                    .map_err(|e| DurableError::Serialization(e.to_string()))?;
-                write_atomic(
-                    &ops_dir.join(format!("{}.json", record.operation_id)),
-                    &data,
-                )?;
-                op
+                record.to_initial_operation_record()
             }
         };
+        // Re-validate a replayed admission against the current policy
+        // generation before any index publishes it as live. A session (or
+        // ancestor) revoked after the admission's checks ran turns the
+        // operation into a refused one; nothing may be scheduled for it.
+        let mut rewrite = !inner.operations.contains_key(&record.operation_id);
+        if !op_record.status.is_terminal() {
+            if let Some(reason) = super::recovery::stale_admission_reason(inner, &record) {
+                tracing::warn!(
+                    operation_id = %record.operation_id,
+                    admitted_generation = record.policy_generation,
+                    current_generation = inner.policy_generation,
+                    reason = %reason,
+                    "recovered admission superseded by a later revocation; refusing it"
+                );
+                refuse_recovered(&mut op_record, &reason, inner.policy_generation);
+                rewrite = true;
+            }
+        }
+        if rewrite {
+            let data = serde_json::to_vec_pretty(&op_record)
+                .map_err(|e| DurableError::Serialization(e.to_string()))?;
+            write_atomic(
+                &ops_dir.join(format!("{}.json", record.operation_id)),
+                &data,
+            )?;
+        }
         publish_locked(inner, &record, op_record, config);
     }
 
@@ -269,6 +303,34 @@ pub(super) fn rebuild_indexes(
     }
 
     Ok(())
+}
+
+/// Turn a replayed, superseded admission into a refused operation that holds
+/// no reservation.
+fn refuse_recovered(op: &mut StoredOperationRecord, reason: &str, generation: u64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(op.last_updated_at);
+    let previous = op.status;
+    op.status = OperationStatus::Refused;
+    op.capacity_reserved = false;
+    op.control_reserved = false;
+    op.finished_at = Some(now);
+    op.last_updated_at = now;
+    let next_seq = op.events.len() as u64 + 1;
+    op.events.push(OperationEvent {
+        sequence: next_seq,
+        timestamp: now,
+        kind: EventKind::StateChange,
+        payload: serde_json::json!({
+            "state": "refused",
+            "reason": "stale_admission_on_recovery",
+            "detail": reason,
+            "policy_generation": generation,
+            "previous_status": previous.as_str(),
+        }),
+    });
 }
 
 /// Where a simulated crash interrupts `admit_operation`. Test hook only.

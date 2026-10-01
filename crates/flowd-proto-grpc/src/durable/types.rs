@@ -159,9 +159,24 @@ pub struct StoredSession {
     pub expires_at: u64,
     pub absolute_not_after: u64,
     pub revoked_at: Option<u64>,
+    /// Policy generation at which this session was revoked (set together
+    /// with `revoked_at`, under the mutation lock). Any admission whose
+    /// recorded generation is at or past this value was checked against a
+    /// stale view and must not be live.
+    #[serde(default)]
+    pub revoked_generation: Option<u64>,
     pub credential_versions: Vec<StoredCredentialVersion>,
     pub one_action: Option<StoredOneAction>,
     pub delegation_history: Vec<u64>,
+}
+
+/// Revocation status of a session as reported by lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRevocation {
+    /// Unix seconds when the session was revoked.
+    pub revoked_at: u64,
+    /// Policy generation the revocation was committed at.
+    pub policy_generation: u64,
 }
 
 impl StoredSession {

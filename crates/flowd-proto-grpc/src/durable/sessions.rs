@@ -2,33 +2,64 @@
 //! bootstrap, controller enrollment, delegation, rotation, revocation, and
 //! live token resolution.
 //!
-//! Pure move out of `durable.rs`; no behavior change.
+//! Locking rule: every mutation in this file takes the store's single write
+//! lock *before* it resolves the caller's token or walks the hierarchy, and
+//! keeps it until its files and the advanced policy generation are on disk.
+//! `admit_operation` takes the same lock for its whole check-and-write, so a
+//! check performed before a revocation can never admit after it. No function
+//! here performs a read-lock check followed by a separate write-lock write.
 
 use super::{
-    generate_credential, sha256_digest, write_atomic, AuditRecord, AuthorizedContext, DurableError,
-    DurableStore, DurableStoreInner, StoredCredentialVersion, StoredOneAction, StoredSession,
+    generate_credential, policy, sha256_digest, write_atomic, AuditRecord, AuthorizedContext,
+    DurableError, DurableStore, DurableStoreInner, SessionRevocation, StoredCredentialVersion,
+    StoredOneAction, StoredSession,
 };
 use forge_flowd_protocol::{BearerToken, OperationStatus, SessionConstraints, SessionInfo};
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::path::PathBuf;
 use subtle::ConstantTimeEq;
 use tonic::Status;
 use uuid::Uuid;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
 
 impl DurableStore {
     // =========================================================================
     // Session & Credential Persistence
     // =========================================================================
 
+    fn session_path(&self, session_id: &str) -> PathBuf {
+        self.storage_dir
+            .join("sessions")
+            .join(format!("{}.json", session_id))
+    }
+
+    fn write_session_file(&self, session: &StoredSession) -> Result<(), DurableError> {
+        let data = serde_json::to_vec_pretty(session)
+            .map_err(|e| DurableError::Serialization(e.to_string()))?;
+        write_atomic(&self.session_path(&session.session_id), &data)?;
+        Ok(())
+    }
+
+    /// Advance the policy generation under the held lock and persist it.
+    fn advance_generation_locked(
+        &self,
+        inner: &mut DurableStoreInner,
+    ) -> Result<u64, DurableError> {
+        policy::advance_locked(&self.storage_dir, inner)
+    }
+
     /// Bootstrap the root operator session.
     pub fn bootstrap_operator(
         &self,
         operator_session_id: &str,
     ) -> Result<(SessionInfo, String, BearerToken), DurableError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         self.check_clock(now)
             .map_err(|e| DurableError::PolicyDenied(e.message().to_string()))?;
@@ -85,6 +116,7 @@ impl DurableStore {
             expires_at,
             absolute_not_after,
             revoked_at: None,
+            revoked_generation: None,
             credential_versions: vec![cred_ver],
             one_action: None,
             delegation_history: Vec::new(),
@@ -92,15 +124,9 @@ impl DurableStore {
 
         self.check_storage_capacity(false)?;
 
-        let session_path = self
-            .storage_dir
-            .join("sessions")
-            .join(format!("{}.json", operator_session_id));
-        let data = serde_json::to_vec_pretty(&session)
-            .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&session_path, &data)?;
-
         let mut inner = self.inner.write().unwrap();
+        self.write_session_file(&session)?;
+        let generation = self.advance_generation_locked(&mut inner)?;
         inner
             .sessions
             .insert(operator_session_id.to_string(), session.clone());
@@ -109,7 +135,7 @@ impl DurableStore {
             session_id: operator_session_id.to_string(),
             issuing_controller: None,
             delegation_id: None,
-            policy_version: 1,
+            policy_version: generation,
             request_digest: String::new(),
             peer_identity: None,
             executor: self.installation.clone(),
@@ -121,7 +147,6 @@ impl DurableStore {
         self.append_audit_locked(&mut inner, audit)?;
         drop(inner);
 
-        self.policy_generation.fetch_add(1, Ordering::SeqCst);
         let info = session.to_session_info();
         Ok((info, cred_id, BearerToken::new(raw_token)))
     }
@@ -134,10 +159,7 @@ impl DurableStore {
         actions: Vec<String>,
         exp: u64,
     ) -> Result<(), DurableError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         let verifier = sha256_digest(token.as_bytes());
         let cred_id = format!("cred-{}", Uuid::new_v4());
@@ -163,6 +185,7 @@ impl DurableStore {
             expires_at: exp,
             absolute_not_after: exp,
             revoked_at: None,
+            revoked_generation: None,
             credential_versions: vec![cred_ver],
             one_action: None,
             delegation_history: Vec::new(),
@@ -170,19 +193,10 @@ impl DurableStore {
 
         self.check_storage_capacity(false)?;
 
-        let session_path = self
-            .storage_dir
-            .join("sessions")
-            .join(format!("{}.json", session_id));
-        let data = serde_json::to_vec_pretty(&session)
-            .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&session_path, &data)?;
-
         let mut inner = self.inner.write().unwrap();
+        self.write_session_file(&session)?;
+        self.advance_generation_locked(&mut inner)?;
         inner.sessions.insert(session_id.to_string(), session);
-        drop(inner);
-
-        self.policy_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -207,6 +221,21 @@ impl DurableStore {
     pub fn get_session(&self, session_id: &str) -> Result<Option<StoredSession>, DurableError> {
         let inner = self.inner.read().unwrap();
         Ok(inner.sessions.get(session_id).cloned())
+    }
+
+    /// Revocation status of a session: `None` when the session is unknown or
+    /// live, otherwise when and at which policy generation it was revoked.
+    pub fn session_revocation(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionRevocation>, DurableError> {
+        let inner = self.inner.read().unwrap();
+        Ok(inner.sessions.get(session_id).and_then(|s| {
+            s.revoked_at.map(|revoked_at| SessionRevocation {
+                revoked_at,
+                policy_generation: s.revoked_generation.unwrap_or(inner.policy_generation),
+            })
+        }))
     }
 
     /// Resolve raw bearer token against all stored credential versions using constant-time comparison.
@@ -296,6 +325,17 @@ impl DurableStore {
         Ok(())
     }
 
+    /// Resolve the caller and check its hierarchy under an already-held lock.
+    fn authenticate_locked(
+        inner: &DurableStoreInner,
+        raw_token: &str,
+        now: u64,
+    ) -> Result<StoredSession, Status> {
+        let (session, _) = Self::resolve_token_locked(inner, raw_token, now)?;
+        Self::check_hierarchy_locked(inner, &session, now)?;
+        Ok(session)
+    }
+
     /// Calculate active runs in the session subtree.
     pub fn subtree_active_runs(&self, target_session_id: &str) -> usize {
         let inner = self.inner.read().unwrap();
@@ -340,14 +380,13 @@ impl DurableStore {
         required_action: &str,
         project_id: Option<&str>,
     ) -> Result<AuthorizedContext, Status> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         self.check_clock(now)?;
-        let (session, _) = self.resolve_token(raw_token, now)?;
-        self.check_hierarchy(&session, now)?;
+        // One read lock covers token resolution, the hierarchy walk and the
+        // generation reported in the context, so they describe one view.
+        let inner = self.inner.read().unwrap();
+        let session = Self::authenticate_locked(&inner, raw_token, now)?;
 
         if !session.actions.contains(required_action) {
             return Err(Status::permission_denied(format!(
@@ -373,23 +412,21 @@ impl DurableStore {
             depth: session.depth,
             actions: session.actions.clone(),
             project_id: session.project_id.clone(),
-            policy_generation: self.policy_generation(),
+            policy_generation: inner.policy_generation,
         })
     }
 
     /// Check if a session is alive (used by watch loop).
     pub fn check_session_alive(&self, session_id: &str) -> Result<(), Status> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
-        let session = self
-            .get_session(session_id)
-            .map_err(|e| Status::internal(e.to_string()))?
+        let inner = self.inner.read().unwrap();
+        let session = inner
+            .sessions
+            .get(session_id)
             .ok_or_else(|| Status::unauthenticated("session not found"))?;
 
-        self.check_hierarchy(&session, now)?;
+        Self::check_hierarchy_locked(&inner, session, now)?;
         Ok(())
     }
 
@@ -406,19 +443,25 @@ impl DurableStore {
         duration_seconds: u64,
         absolute_duration_seconds: u64,
     ) -> Result<(SessionInfo, String, BearerToken), Status> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         self.check_clock(now)?;
-        let (admin_session, _) = self.resolve_token(admin_token, now)?;
-        self.check_hierarchy(&admin_session, now)?;
+        self.check_storage_capacity(false).map_err(Status::from)?;
+
+        let mut inner = self.inner.write().unwrap();
+        let admin_session = Self::authenticate_locked(&inner, admin_token, now)?;
 
         if !admin_session.actions.contains("admin.enroll") {
             return Err(Status::permission_denied(
                 "administrative permission 'admin.enroll' required to enroll controllers",
             ));
+        }
+
+        if inner.sessions.contains_key(requested_session_id) {
+            return Err(Status::already_exists(format!(
+                "session id '{}' is already enrolled",
+                requested_session_id
+            )));
         }
 
         let expires_at = now + duration_seconds.max(60);
@@ -448,34 +491,22 @@ impl DurableStore {
             expires_at,
             absolute_not_after,
             revoked_at: None,
+            revoked_generation: None,
             credential_versions: vec![cred_ver],
             one_action: None,
             delegation_history: Vec::new(),
         };
 
-        self.check_storage_capacity(false).map_err(Status::from)?;
-
-        let mut inner = self.inner.write().unwrap();
-        if inner.sessions.contains_key(requested_session_id) {
-            return Err(Status::already_exists(format!(
-                "session id '{}' is already enrolled",
-                requested_session_id
-            )));
-        }
-
-        let session_path = self
-            .storage_dir
-            .join("sessions")
-            .join(format!("{}.json", requested_session_id));
-        let data =
-            serde_json::to_vec_pretty(&session).map_err(|e| Status::internal(e.to_string()))?;
-        write_atomic(&session_path, &data).map_err(|e| Status::internal(e.to_string()))?;
+        self.write_session_file(&session).map_err(Status::from)?;
+        let generation = self
+            .advance_generation_locked(&mut inner)
+            .map_err(Status::from)?;
 
         let audit = AuditRecord {
             session_id: requested_session_id.to_string(),
             issuing_controller: Some(admin_session.session_id.clone()),
             delegation_id: None,
-            policy_version: self.policy_generation(),
+            policy_version: generation,
             request_digest: String::new(),
             peer_identity: None,
             executor: self.installation.clone(),
@@ -491,7 +522,6 @@ impl DurableStore {
             .insert(requested_session_id.to_string(), session.clone());
         drop(inner);
 
-        self.policy_generation.fetch_add(1, Ordering::SeqCst);
         let info = session.to_session_info();
         Ok((info, cred_id, BearerToken::new(raw_token)))
     }
@@ -508,14 +538,13 @@ impl DurableStore {
         duration_seconds: u64,
         one_action_digest: Option<String>,
     ) -> Result<(SessionInfo, String, BearerToken), Status> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         self.check_clock(now)?;
-        let (parent_session, _) = self.resolve_token(parent_token, now)?;
-        self.check_hierarchy(&parent_session, now)?;
+        self.check_storage_capacity(false).map_err(Status::from)?;
+
+        let mut inner = self.inner.write().unwrap();
+        let parent_session = Self::authenticate_locked(&inner, parent_token, now)?;
 
         if !parent_session.may_delegate {
             return Err(Status::permission_denied(
@@ -640,6 +669,7 @@ impl DurableStore {
             expires_at: child_expires,
             absolute_not_after: child_absolute,
             revoked_at: None,
+            revoked_generation: None,
             credential_versions: vec![cred_ver],
             one_action: one_action_digest.as_ref().map(|digest| StoredOneAction {
                 canonical_request_digest: digest.clone(),
@@ -648,35 +678,23 @@ impl DurableStore {
             delegation_history: Vec::new(),
         };
 
-        self.check_storage_capacity(false).map_err(Status::from)?;
-
-        // Update parent delegation history on disk
+        // Update parent delegation history and write the child, all under
+        // the lock that admission and revocation share.
         let mut updated_parent = parent_session.clone();
         updated_parent.delegation_history = del_hist;
-        let parent_path = self
-            .storage_dir
-            .join("sessions")
-            .join(format!("{}.json", parent_session.session_id));
-        let p_data = serde_json::to_vec_pretty(&updated_parent)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        write_atomic(&parent_path, &p_data).map_err(|e| Status::internal(e.to_string()))?;
-
-        // Write child session to disk
-        let child_path = self
-            .storage_dir
-            .join("sessions")
-            .join(format!("{}.json", child_session_id));
-        let c_data = serde_json::to_vec_pretty(&child_session)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        write_atomic(&child_path, &c_data).map_err(|e| Status::internal(e.to_string()))?;
-
-        let mut inner = self.inner.write().unwrap();
+        self.write_session_file(&updated_parent)
+            .map_err(Status::from)?;
+        self.write_session_file(&child_session)
+            .map_err(Status::from)?;
+        let generation = self
+            .advance_generation_locked(&mut inner)
+            .map_err(Status::from)?;
 
         let audit = AuditRecord {
             session_id: child_session_id.clone(),
             issuing_controller: Some(parent_session.session_id.clone()),
             delegation_id: None,
-            policy_version: self.policy_generation(),
+            policy_version: generation,
             request_digest: String::new(),
             peer_identity: None,
             executor: self.installation.clone(),
@@ -695,25 +713,25 @@ impl DurableStore {
             .insert(child_session_id.clone(), child_session.clone());
         drop(inner);
 
-        self.policy_generation.fetch_add(1, Ordering::SeqCst);
         let info = child_session.to_session_info();
         Ok((info, cred_id, BearerToken::new(raw_token)))
     }
 
-    /// Rotate credential version for the calling session.
+    /// Rotate credential version for the calling session. The rotated-out
+    /// credential's shortened lifetime is a revocation-class change, so it
+    /// advances the policy generation under the lock.
     pub fn rotate_credential(
         &self,
         caller_token: &str,
         overlap_seconds: u64,
     ) -> Result<(String, String, BearerToken, u64), Status> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         self.check_clock(now)?;
-        let (session, _) = self.resolve_token(caller_token, now)?;
-        self.check_hierarchy(&session, now)?;
+        self.check_storage_capacity(false).map_err(Status::from)?;
+
+        let mut inner = self.inner.write().unwrap();
+        let session = Self::authenticate_locked(&inner, caller_token, now)?;
 
         let overlap = overlap_seconds.min(60);
         let old_expires_at = now + overlap;
@@ -739,23 +757,15 @@ impl DurableStore {
                 revoked: false,
             });
 
-        self.check_storage_capacity(false).map_err(Status::from)?;
-
-        let sess_path = self
-            .storage_dir
-            .join("sessions")
-            .join(format!("{}.json", session.session_id));
-        let data = serde_json::to_vec_pretty(&updated_session)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        write_atomic(&sess_path, &data).map_err(|e| Status::internal(e.to_string()))?;
-
-        let mut inner = self.inner.write().unwrap();
+        self.write_session_file(&updated_session)
+            .map_err(Status::from)?;
+        self.advance_generation_locked(&mut inner)
+            .map_err(Status::from)?;
         inner
             .sessions
             .insert(session.session_id.clone(), updated_session);
         drop(inner);
 
-        self.policy_generation.fetch_add(1, Ordering::SeqCst);
         Ok((
             session.session_id,
             cred_id,
@@ -765,20 +775,23 @@ impl DurableStore {
     }
 
     /// Revoke a session and all its descendants.
+    ///
+    /// Authority check, descendant walk, session writes and the generation
+    /// advance all happen under the one write lock, so an admission either
+    /// observes the session live at generation `g` (and commits at `g`) or
+    /// observes it revoked at `g + 1`.
     pub fn revoke_session(
         &self,
         caller_token: &str,
         target_session_id: &str,
         emergency: bool,
     ) -> Result<(String, u64, u32), Status> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = now_secs();
 
         self.check_clock(now)?;
-        let (caller_session, _) = self.resolve_token(caller_token, now)?;
-        self.check_hierarchy(&caller_session, now)?;
+
+        let mut inner = self.inner.write().unwrap();
+        let caller_session = Self::authenticate_locked(&inner, caller_token, now)?;
 
         let caller_id = caller_session.session_id.clone();
         let is_admin = caller_session.actions.contains("admin.revoke");
@@ -786,19 +799,15 @@ impl DurableStore {
 
         // Check if caller is an ancestor of target
         let mut is_ancestor = false;
-        {
-            let inner = self.inner.read().unwrap();
-            let mut curr = inner.sessions.get(target_session_id).cloned();
-            while let Some(s) = curr {
-                if let Some(pid) = &s.parent_session_id {
-                    if pid == &caller_id {
-                        is_ancestor = true;
-                        break;
-                    }
-                    curr = inner.sessions.get(pid).cloned();
-                } else {
+        let mut curr = inner.sessions.get(target_session_id);
+        while let Some(s) = curr {
+            match &s.parent_session_id {
+                Some(pid) if pid == &caller_id => {
+                    is_ancestor = true;
                     break;
                 }
+                Some(pid) => curr = inner.sessions.get(pid),
+                None => break,
             }
         }
 
@@ -808,7 +817,6 @@ impl DurableStore {
             ));
         }
 
-        let mut inner = self.inner.write().unwrap();
         let mut targets = vec![target_session_id.to_string()];
         let mut idx = 0;
         while idx < targets.len() {
@@ -823,26 +831,60 @@ impl DurableStore {
             idx += 1;
         }
 
-        let sess_dir = self.storage_dir.join("sessions");
+        // The generation this revocation commits at. Session files carry it
+        // before the generation file is written, so a crash in between is
+        // repaired on open by taking the maximum of the two.
+        let revoked_generation = inner.policy_generation + 1;
+
+        let mut revoked = Vec::with_capacity(targets.len());
         for id in &targets {
-            if let Some(sess) = inner.sessions.get_mut(id) {
-                sess.revoked_at = Some(now);
+            if let Some(sess) = inner.sessions.get(id) {
+                let mut updated = sess.clone();
+                updated.revoked_at = Some(now);
+                updated.revoked_generation = Some(revoked_generation);
                 if emergency {
-                    for cred in &mut sess.credential_versions {
+                    for cred in &mut updated.credential_versions {
                         cred.revoked = true;
                     }
                 }
-                let sess_path = sess_dir.join(format!("{}.json", id));
-                let data = serde_json::to_vec_pretty(&sess)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                write_atomic(&sess_path, &data).map_err(|e| Status::internal(e.to_string()))?;
+                self.write_session_file(&updated).map_err(Status::from)?;
+                revoked.push(updated);
             }
+        }
+        // Publish the revocation in memory before anything else can fail:
+        // refusing is always the safe side.
+        for sess in revoked {
+            inner.sessions.insert(sess.session_id.clone(), sess);
+        }
+        let generation = self
+            .advance_generation_locked(&mut inner)
+            .map_err(Status::from)?;
+        debug_assert_eq!(generation, revoked_generation);
+
+        let audit = AuditRecord {
+            session_id: target_session_id.to_string(),
+            issuing_controller: Some(caller_id),
+            delegation_id: None,
+            policy_version: generation,
+            request_digest: String::new(),
+            peer_identity: None,
+            executor: self.installation.clone(),
+            operation_id: String::new(),
+            method: "session.revoke".to_string(),
+            outcome: if emergency { "emergency" } else { "ok" }.to_string(),
+            timestamp: now,
+        };
+        if let Err(e) = self.append_audit_locked(&mut inner, audit) {
+            tracing::warn!(
+                session_id = %target_session_id,
+                error = %e,
+                "audit append failed after revocation commit"
+            );
         }
 
         let count = targets.len() as u32;
         drop(inner);
 
-        self.policy_generation.fetch_add(1, Ordering::SeqCst);
         Ok((target_session_id.to_string(), now, count))
     }
 }
