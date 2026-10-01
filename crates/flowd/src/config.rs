@@ -184,6 +184,18 @@ pub struct FlowdConfig {
     /// refusal to start instead of a silent downgrade to `developer`.
     #[serde(default)]
     pub profile: Option<forge_flowd_protocol::InstallProfile>,
+    /// Named execution profiles with enforced limits
+    /// (`execution-profiles-limits`, `crate::profile_limits`). The built-in
+    /// `ci-small` always exists; a larger repository names a larger profile
+    /// here explicitly. Validated by `load_flowd_config`
+    /// (`ExecutionProfiles::from_config`); there is no implicit unbounded
+    /// profile.
+    #[serde(default)]
+    pub execution_profiles: Vec<crate::profile_limits::ExecutionProfile>,
+    /// What the authority host keeps back before computing how many
+    /// attempts fit (`crate::profile_limits::concurrency_hint`).
+    #[serde(default)]
+    pub authority_reserve: crate::profile_limits::AuthorityReserve,
 }
 
 impl FlowdConfig {
@@ -325,7 +337,7 @@ pub struct SecretSourceEntryYaml {
 }
 
 fn default_execution_profile() -> String {
-    "ci-unprivileged".to_string()
+    crate::profile_limits::DEFAULT_PROFILE_NAME.to_string()
 }
 
 fn default_builder_platform() -> String {
@@ -352,6 +364,8 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
     let config: FlowdConfig = serde_saphyr::from_str(&text)
         .map_err(|e| format!("{}: YAML parse error: {e}", path.display()))?;
     crate::secrets::validate_grants(&config.secret_grants)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::profile_limits::ExecutionProfiles::from_config(&config.execution_profiles)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     validate_flowd_config(&config, path)?;
     Ok(config)

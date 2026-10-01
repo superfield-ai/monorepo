@@ -475,6 +475,8 @@ fn test_configuration_and_deployment_isolation() {
         legacy_listener: Some(LegacyListenerMode::LegacyUid),
         deployment_profile: Some("isolated_local".to_string()),
         profile: None,
+        execution_profiles: vec![],
+        authority_reserve: Default::default(),
     };
 
     let dummy_path = Path::new("/etc/flowd/config.yaml");

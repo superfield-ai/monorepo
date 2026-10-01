@@ -60,6 +60,36 @@ pub struct SpawnResult {
     pub duration_ms: u64,
     pub container_bytes: Option<u64>,
     pub failed_command: Option<String>,
+    /// Retained output reached `max_output_bytes`: the container was
+    /// stopped (`execution-profiles-limits`: output exhaustion stops
+    /// execution) and whatever it would have printed next was never read.
+    pub output_exhausted: bool,
+}
+
+/// Drain one stream, keeping at most `limit` bytes; raise `exhausted` the
+/// moment more arrives than fits. Reading continues to EOF so the child
+/// is never blocked on a full pipe before it is stopped.
+fn drain_bounded<R: std::io::Read>(
+    mut stream: R,
+    limit: usize,
+    exhausted: &std::sync::atomic::AtomicBool,
+) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        if kept.len() + n > limit {
+            exhausted.store(true, std::sync::atomic::Ordering::SeqCst);
+            let room = limit.saturating_sub(kept.len());
+            kept.extend_from_slice(&buf[..room]);
+        } else {
+            kept.extend_from_slice(&buf[..n]);
+        }
+    }
+    kept
 }
 
 /// Run `request.commands` in order inside a container built from `sandbox`,
@@ -97,8 +127,10 @@ pub fn run_step_commands(
             duration_ms: 0,
             container_bytes: None,
             failed_command: None,
+            output_exhausted: false,
         });
     }
+    let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     for command in &request.commands {
         let (mut sandbox_with_env, _env_file) = with_extra_env(sandbox, &request.env)?;
@@ -124,61 +156,52 @@ pub fn run_step_commands(
             .spawn()
             .map_err(|e| format!("cannot spawn {}: {}", program, e))?;
 
-        let mut child_stdout = child.stdout.take().unwrap();
-        let mut child_stderr = child.stderr.take().unwrap();
+        let child_stdout = child.stdout.take().unwrap();
+        let child_stderr = child.stderr.take().unwrap();
 
-        let out_limit = max_output_bytes.saturating_sub(stdout.len() as u64) as usize;
-        let err_limit = max_output_bytes.saturating_sub(stderr.len() as u64) as usize;
+        // One cumulative budget across both streams and every command of
+        // the step, not one per stream.
+        let used = (stdout.len() + stderr.len()) as u64;
+        let remaining = max_output_bytes.saturating_sub(used) as usize;
+        let out_limit = remaining;
+        let err_limit = remaining;
 
-        let stdout_thread = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = {
-                    use std::io::Read;
-                    child_stdout.read(&mut buf).unwrap_or(0)
-                };
-                if n == 0 {
-                    break;
-                }
-                if out.len() < out_limit {
-                    out.extend_from_slice(&buf[..n]);
-                    if out.len() > out_limit {
-                        out.truncate(out_limit);
+        let out_flag = std::sync::Arc::clone(&exhausted);
+        let stdout_thread =
+            std::thread::spawn(move || drain_bounded(child_stdout, out_limit, &out_flag));
+        let err_flag = std::sync::Arc::clone(&exhausted);
+        let stderr_thread =
+            std::thread::spawn(move || drain_bounded(child_stderr, err_limit, &err_flag));
+
+        // Wait, but stop the container the moment the output budget is
+        // exhausted: a step past its budget does not get to keep running.
+        let mut stopped_for_output = false;
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("wait failed: {}", e))?
+            {
+                break status;
+            }
+            if !stopped_for_output && exhausted.load(std::sync::atomic::Ordering::SeqCst) {
+                stopped_for_output = true;
+                if let Ok(ids) = containers_with_label(label) {
+                    for id in ids {
+                        let _ = remove_container(&id);
                     }
                 }
+                let _ = child.kill();
             }
-            out
-        });
-
-        let stderr_thread = std::thread::spawn(move || {
-            let mut err = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = {
-                    use std::io::Read;
-                    child_stderr.read(&mut buf).unwrap_or(0)
-                };
-                if n == 0 {
-                    break;
-                }
-                if err.len() < err_limit {
-                    err.extend_from_slice(&buf[..n]);
-                    if err.len() > err_limit {
-                        err.truncate(err_limit);
-                    }
-                }
-            }
-            err
-        });
-
-        let status = child.wait().map_err(|e| format!("wait failed: {}", e))?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
 
         let out_bytes = stdout_thread.join().unwrap();
         let err_bytes = stderr_thread.join().unwrap();
 
         stdout.push_str(&String::from_utf8_lossy(&out_bytes));
         stderr.push_str(&String::from_utf8_lossy(&err_bytes));
+        let output_exhausted = (stdout.len() + stderr.len()) as u64 > max_output_bytes
+            || exhausted.load(std::sync::atomic::Ordering::SeqCst);
 
         // The container this command just ran in — found by its label,
         // exactly one match because the previous iteration's container (if
@@ -193,7 +216,7 @@ pub fn run_step_commands(
             let _ = remove_container(id);
         }
 
-        if !status.success() {
+        if !status.success() || output_exhausted {
             return Ok(SpawnResult {
                 exit_code: status.code(),
                 stdout,
@@ -201,6 +224,7 @@ pub fn run_step_commands(
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 container_bytes,
                 failed_command: Some(command.clone()),
+                output_exhausted,
             });
         }
     }
@@ -212,6 +236,7 @@ pub fn run_step_commands(
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         container_bytes,
         failed_command: None,
+        output_exhausted: false,
     })
 }
 

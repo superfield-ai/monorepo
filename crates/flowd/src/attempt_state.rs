@@ -118,6 +118,7 @@ pub fn check_transition(from: AttemptState, to: AttemptState) -> Result<(), Ille
                 | StopCause::Interrupted
                 | StopCause::Superseded
                 | StopCause::CleanupFailed
+                | StopCause::OutputLimitExceeded
         ),
         (Stopping { cause }, Cancelled) => cause == StopCause::Cancelled,
         (Stopping { cause }, TimedOut) => {
@@ -144,7 +145,8 @@ pub fn settled_state(cause: StopCause) -> AttemptState {
         StopCause::StepFailed
         | StopCause::Interrupted
         | StopCause::Superseded
-        | StopCause::CleanupFailed => AttemptState::Failed,
+        | StopCause::CleanupFailed
+        | StopCause::OutputLimitExceeded => AttemptState::Failed,
     }
 }
 
@@ -375,9 +377,10 @@ impl AttemptEngine {
         if record.state() != (AttemptState::Stopping { cause }) {
             self.advance(record, AttemptState::Stopping { cause }, now)?;
         }
-        if reason.is_some() {
-            record.failure_reason = reason;
+        if let Some(reason) = reason {
+            record.failure_reason = Some(crate::profile_limits::terminal_reason(&reason));
         }
+        record.stop_cause = Some(cause);
         Self::skip_pending_steps(record, now);
         self.save(record)?;
 

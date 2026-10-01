@@ -174,6 +174,7 @@ impl StepRunner for ScriptStepRunner {
                 stdout: String::new(),
                 stderr: "scripted failure".to_string(),
                 failed_command: Some(command.to_string()),
+                output_exhausted: false,
             });
         }
         if let Some((_, stdout)) = self
@@ -188,6 +189,7 @@ impl StepRunner for ScriptStepRunner {
                 stdout: stdout.clone(),
                 stderr: String::new(),
                 failed_command: None,
+                output_exhausted: false,
             });
         }
         let out = Command::new("sh")
@@ -206,6 +208,7 @@ impl StepRunner for ScriptStepRunner {
             } else {
                 Some(command.to_string())
             },
+            output_exhausted: false,
         })
     }
 }
@@ -723,6 +726,7 @@ fn cancellation_waits_for_a_running_step_before_releasing_its_workspace_and_slot
                 stdout: String::new(),
                 stderr: String::new(),
                 failed_command: None,
+                output_exhausted: false,
             })
         }
     }
@@ -1662,9 +1666,12 @@ fn runtime_limits_are_applied_to_sandbox() {
     assert_eq!(submission.step_status, AttemptStepStatus::Succeeded);
 
     let sb = h.runner.last_sandbox().expect("sandbox config captured");
-    assert_eq!(sb.cpus, "2.50");
+    // A project's own limits may only tighten the named execution profile
+    // (`ci-small`: 2 CPU, 4 GiB, 10 GiB): 2.5 CPU and 20 GiB do not loosen
+    // it, 512 MiB does tighten it.
+    assert_eq!(sb.cpus, "2.00");
     assert_eq!(sb.memory, "536870912b");
-    assert!(sb.docker_args.iter().any(|arg| arg.starts_with("--storage-opt=size=21474836480b")));
+    assert!(sb.docker_args.iter().any(|arg| arg.starts_with("--storage-opt=size=10737418240b")));
 
     std::fs::remove_dir_all(&root).ok();
 }

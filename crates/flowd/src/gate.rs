@@ -30,6 +30,10 @@ pub struct GateContext {
     pub policy_path: Option<PathBuf>,
     pub legacy_listener_mode: Option<crate::config::LegacyListenerMode>,
     pub session_store: Option<forge_flowd_proto_grpc::SessionStore>,
+    /// The configured execution profiles (`execution-profiles-limits`):
+    /// evidence from an attempt whose profile is unknown or unbounded is
+    /// refused for a protected gate (`crate::profile_limits::gate_evidence_check`).
+    pub execution_profiles: crate::profile_limits::ExecutionProfiles,
 }
 
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
@@ -203,6 +207,7 @@ fn resolve_merge_feature(
                 }
             }
 
+            let mut profile_refusal: Option<String> = None;
             if found_receipt.is_none() {
                 if let Some(durable) = &ctx.durable {
                     if let Ok(attempts) = durable.list_attempts() {
@@ -213,12 +218,41 @@ fn resolve_merge_feature(
                                 && att.state().may_emit_success()
                                 && att.receipt.is_some()
                             {
+                                // Evidence from an unbounded/unknown
+                                // execution profile never satisfies a
+                                // protected gate.
+                                if let Err(why) = attempt_profile_admissible(ctx, &att) {
+                                    profile_refusal = Some(why);
+                                    continue;
+                                }
                                 found_receipt = att.receipt;
                                 break;
                             }
                         }
                     }
                 }
+            }
+            if let Some(receipt) = &found_receipt {
+                if let Err(why) = crate::profile_limits::gate_evidence_check(
+                    &ctx.execution_profiles,
+                    &receipt.execution_profile,
+                ) {
+                    profile_refusal = Some(why);
+                    found_receipt = None;
+                }
+            }
+            if let Some(why) = profile_refusal {
+                let reason = format!("execution evidence refused for {head_sha}: {why}");
+                audit(
+                    log_root,
+                    uid,
+                    pid,
+                    request,
+                    "refused",
+                    &reason,
+                    Some(policy_entry),
+                );
+                return GateResponse::Refused { reason, fix: None };
             }
 
             let Some(receipt) = found_receipt else {
@@ -352,6 +386,21 @@ fn resolve_merge_feature(
             }
         }
     }
+}
+
+/// Whether an attempt record's execution profile makes its evidence
+/// admissible for a protected gate: the record's own stamp, falling back to
+/// the manifest's for records written before the stamp existed.
+pub fn attempt_profile_admissible(
+    ctx: &GateContext,
+    record: &forge_flowd_protocol::AttemptRecord,
+) -> Result<(), String> {
+    let name = if record.execution_profile.is_empty() {
+        record.manifest.execution_profile.as_str()
+    } else {
+        record.execution_profile.as_str()
+    };
+    crate::profile_limits::gate_evidence_check(&ctx.execution_profiles, name)
 }
 
 fn audit(
@@ -707,6 +756,7 @@ mod tests {
                 secrets: vec![],
                 network: false,
                 profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             },
         )
         .unwrap();
@@ -805,6 +855,7 @@ mod tests {
                 secrets: vec![],
                 network: false,
                 profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             },
         )
         .unwrap();
@@ -950,6 +1001,7 @@ mod tests {
                 secrets: vec![],
                 network: false,
                 profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             },
         )
         .unwrap();
@@ -1087,6 +1139,7 @@ mod tests {
                 secrets: vec![],
                 network: false,
                 profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             },
         )
         .unwrap();

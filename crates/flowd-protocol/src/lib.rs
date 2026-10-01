@@ -968,6 +968,17 @@ pub struct AttemptRecord {
     /// can refuse `developer` evidence by this field alone.
     #[serde(default)]
     pub profile: InstallProfile,
+    /// The named execution profile whose limits confined this attempt
+    /// (`execution-profiles-limits`, e.g. `ci-small`). Empty only on records
+    /// written before profiles existed; a protected gate treats such a
+    /// record as unbounded and refuses it.
+    #[serde(default)]
+    pub execution_profile: String,
+    /// The cause that moved this attempt into `Stopping`, kept after it
+    /// settled so the recorded failure kind (`output_limit_exceeded`,
+    /// `deadline_exceeded`, ...) is readable without walking the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<StopCause>,
     /// The explicit lifecycle state (`AttemptState`). `None` only on records
     /// written before the state machine existed; [`AttemptRecord::state`]
     /// infers those from the legacy `status`.
@@ -1713,6 +1724,8 @@ mod tests {
             degraded: false,
             receipt: None,
             profile: InstallProfile::default(),
+            execution_profile: String::new(),
+            stop_cause: None,
             lifecycle: None,
             lifecycle_history: Vec::new(),
         };

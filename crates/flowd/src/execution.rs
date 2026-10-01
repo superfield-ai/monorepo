@@ -63,6 +63,7 @@ use forge_flowd_protocol::{
 };
 
 use crate::attempt_state::RuntimeSupervisor;
+use crate::profile_limits::{ExecutionProfile, ExecutionProfiles, RuntimeCapabilities};
 
 /// How one manifest step is executed. The production runner confines the
 /// step in the attempt's image; tests inject a local-process runner so the
@@ -77,6 +78,14 @@ pub trait StepRunner: Send + Sync {
         label: &str,
         max_output_bytes: u64,
     ) -> Result<StepRun, String>;
+
+    /// Which hard limits this runtime can enforce
+    /// (`crate::profile_limits::admit`). A local-process fake enforces
+    /// nothing hard but also confines nothing shared, so it answers "all";
+    /// the Docker runner probes the daemon.
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities::enforcing_all()
+    }
 }
 
 /// What running one step produced.
@@ -86,6 +95,9 @@ pub struct StepRun {
     pub stdout: String,
     pub stderr: String,
     pub failed_command: Option<String>,
+    /// The runtime stopped the step because retained output exceeded the
+    /// budget it was given.
+    pub output_exhausted: bool,
 }
 
 /// The production runner: the same confined `docker run` path the v1
@@ -130,7 +142,17 @@ impl StepRunner for ConfinedStepRunner {
             stdout: result.stdout,
             stderr: result.stderr,
             failed_command: result.failed_command,
+            output_exhausted: result.output_exhausted,
         })
+    }
+
+    /// Probed once per process: `docker info` does not change under a
+    /// running daemon, and admission must not pay for it per attempt.
+    fn capabilities(&self) -> RuntimeCapabilities {
+        static PROBED: std::sync::OnceLock<RuntimeCapabilities> = std::sync::OnceLock::new();
+        PROBED
+            .get_or_init(RuntimeCapabilities::probe_docker)
+            .clone()
     }
 }
 
@@ -172,6 +194,9 @@ pub struct AttemptEngine {
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
     install_profile: forge_flowd_protocol::InstallProfile,
+    /// The configured execution profiles (`crate::profile_limits`); a
+    /// project's `execution_profile` must name one of these at admission.
+    profiles: ExecutionProfiles,
 }
 
 fn now_secs() -> u64 {
@@ -213,7 +238,24 @@ impl AttemptEngine {
             reconcile_budget_seconds: crate::attempt_state::DEFAULT_RECONCILE_BUDGET_SECONDS,
             reaper_interval: std::time::Duration::from_secs(5),
             install_profile: forge_flowd_protocol::InstallProfile::default(),
+            profiles: ExecutionProfiles::default(),
         }
+    }
+
+    /// Install the configured execution profiles (`execution_profiles:`).
+    pub fn with_execution_profiles(mut self, profiles: ExecutionProfiles) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    /// The profile a record was admitted under. Admission guarantees the
+    /// name resolves; a record from before profiles existed gets the
+    /// built-in default rather than no limit.
+    fn profile_for(&self, name: &str) -> ExecutionProfile {
+        self.profiles
+            .get(name)
+            .cloned()
+            .unwrap_or_else(crate::profile_limits::ci_small)
     }
 
     /// Set how often the background reaper wakes (tests). Default 5s.
@@ -625,23 +667,6 @@ impl AttemptEngine {
             .unwrap_or_else(|| project.image.clone())
     }
 
-    fn apply_runtime_limits(
-        sandbox: &mut SandboxConfig,
-        limits: &forge_flowd_protocol::ResourceLimits,
-    ) {
-        if let Some(millicores) = limits.cpu_millicores {
-            sandbox.cpus = format!("{:.2}", millicores as f64 / 1000.0);
-        }
-        if let Some(bytes) = limits.memory_bytes {
-            sandbox.memory = format!("{}b", bytes);
-        }
-        if let Some(disk) = limits.disk_bytes {
-            sandbox
-                .docker_args
-                .push(format!("--storage-opt=size={}b", disk));
-        }
-    }
-
     fn step_sandbox(
         &self,
         project: &RegisteredProject,
@@ -657,7 +682,8 @@ impl AttemptEngine {
             network,
             ..SandboxConfig::default()
         };
-        Self::apply_runtime_limits(&mut sandbox, &project.runtime_limits);
+        let profile = self.profile_for(&manifest.execution_profile);
+        crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
         sandbox
     }
 
@@ -997,7 +1023,8 @@ impl AttemptEngine {
             nested_containers: true,
             ..SandboxConfig::default()
         };
-        Self::apply_runtime_limits(&mut sandbox, &project.runtime_limits);
+        let profile = self.profile_for(&project.execution_profile);
+        crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
         let command = format!(
             "docker build -f {} -t {} {} && docker inspect --format 'FLOWD_BUILD_DIGEST={{{{.Id}}}}' {}",
             dockerfile_path.display(),
@@ -1023,7 +1050,7 @@ impl AttemptEngine {
             &sandbox,
             &[],
             &label,
-            self.max_output_bytes,
+            crate::profile_limits::output_budget(&profile, self.max_output_bytes),
         );
         let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
         let run = run.map_err(ProtocolError::ExecutionFailed)?;
@@ -1196,9 +1223,24 @@ impl ExecutionBackend for AttemptEngine {
     ) -> Result<BeginExecutionOutcome, ProtocolError> {
         let spec = &intent.spec;
         let project = self.project(&spec.project_id)?;
+        // Admission: the registered profile must exist and this runtime
+        // must be able to enforce its hard limits — refused by name,
+        // never run under weaker limits.
+        let profile = crate::profile_limits::admit(
+            &self.profiles,
+            &project.execution_profile,
+            &self.step_runner.capabilities(),
+        )
+        .map_err(ProtocolError::PolicyDenied)?;
         self.reserve_slot(&project.project_id, execution_id)?;
 
-        let result = self.begin_inner(project, intent, execution_id, preparation_operation_id);
+        let result = self.begin_inner(
+            project,
+            &profile,
+            intent,
+            execution_id,
+            preparation_operation_id,
+        );
         match result {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
@@ -1321,6 +1363,8 @@ impl ExecutionBackend for AttemptEngine {
         let step = record.steps[next_index].clone();
         record.steps[next_index].operation_id = intent.operation_id;
 
+        let profile = self.profile_for(&record.execution_profile);
+        let output_budget = crate::profile_limits::output_budget(&profile, self.max_output_bytes);
         let sandbox = self.step_sandbox(project, &record.manifest);
         let env = match self.secret_env(project, &record.manifest) {
             Ok(env) => env,
@@ -1364,7 +1408,7 @@ impl ExecutionBackend for AttemptEngine {
             &sandbox,
             &env,
             &label,
-            self.max_output_bytes,
+            output_budget,
         );
 
         let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
@@ -1419,14 +1463,24 @@ impl ExecutionBackend for AttemptEngine {
         record.steps[next_index].exit_code = run.exit_code;
         record.steps[next_index].failed_command = run.failed_command.clone();
 
-        if record.output_bytes > self.max_output_bytes {
+        // Output exhaustion: execution was stopped; the explicit
+        // `output_limit_exceeded` failure is recorded only once termination
+        // is confirmed (`stop`), and the terminal reason is bounded on its
+        // own (`terminal_reason`), separately from the output budget.
+        if run.output_exhausted || record.output_bytes > output_budget {
             let msg = format!(
-                "{}: exceeded maximum allowed output limit of {} bytes",
+                "{}: exceeded profile {} retained output limit of {} bytes",
                 crate::output::OUTPUT_LIMIT_EXCEEDED,
-                self.max_output_bytes
+                profile.name,
+                output_budget
             );
             record.steps[next_index].status = AttemptStepStatus::Failed;
-            self.stop(&mut record, StopCause::StepFailed, Some(msg.clone()), now)?;
+            self.stop(
+                &mut record,
+                StopCause::OutputLimitExceeded,
+                Some(msg.clone()),
+                now,
+            )?;
             return Err(ProtocolError::ExecutionFailed(msg));
         }
 
@@ -1466,6 +1520,10 @@ impl ExecutionBackend for AttemptEngine {
                     .map(|c| format!(": command failed: {}", c))
                     .unwrap_or_default()
             );
+            let reason = match crate::profile_limits::annotate_exit(run.exit_code, &profile) {
+                Some(limit) => format!("{reason}; {limit}"),
+                None => reason,
+            };
             self.stop(&mut record, StopCause::StepFailed, Some(reason), now)?;
         }
 
@@ -1543,6 +1601,7 @@ impl AttemptEngine {
     fn begin_inner(
         &self,
         project: &RegisteredProject,
+        profile: &ExecutionProfile,
         intent: &BeginExecutionIntent,
         execution_id: OperationId,
         preparation_operation_id: OperationId,
@@ -1667,14 +1726,20 @@ impl AttemptEngine {
             finished_at: None,
             failure_reason: None,
             lease_until: Some(now.saturating_add(manifest.defaults.lease_seconds)),
-            absolute_deadline: Some(
-                now.saturating_add(manifest.defaults.max_attempt_duration_seconds),
-            ),
+            // The profile's whole-attempt deadline, preparation through
+            // cleanup, never later than the project's own horizon.
+            absolute_deadline: Some(crate::profile_limits::attempt_deadline(
+                profile,
+                manifest.defaults.max_attempt_duration_seconds,
+                now,
+            )),
             active_watchdog_id: None,
             output_bytes: 0,
             degraded: false,
             receipt: None,
             profile: self.install_profile,
+            execution_profile: profile.name.clone(),
+            stop_cause: None,
             lifecycle: Some(AttemptState::Ready { next_step: 0 }),
             lifecycle_history: vec![
                 AttemptState::Preparing,
@@ -1697,6 +1762,7 @@ impl AttemptEngine {
                 "manifest_digest": ready_digest,
                 "gate_eligible": gate_eligible,
                 "workspace": workspace,
+                "execution_profile": profile.name,
             }),
         );
 
@@ -1715,4 +1781,5 @@ impl AttemptEngine {
 mod tests {
     include!("execution_tests.rs");
     include!("attempt_state_tests.rs");
+    include!("profile_limits_tests.rs");
 }
