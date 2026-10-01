@@ -774,6 +774,12 @@ impl AttemptEngine {
                 .iter()
                 .map(|s| SecretReference {
                     name: s.name.clone(),
+                    version_id: project.pinned_policy.as_ref().and_then(|p| {
+                        p.secrets
+                            .iter()
+                            .find(|r| r.name == s.name)
+                            .and_then(|r| r.version_id.clone())
+                    }),
                 })
                 .collect(),
             mounts: project.mounts.clone(),
@@ -781,6 +787,17 @@ impl AttemptEngine {
             execution_profile: project.execution_profile.clone(),
             runtime_limits: project.runtime_limits.clone(),
             policy_version: project.policy_version.clone(),
+            policy_revision: match &project.pinned_policy {
+                Some(p) => p.revision().map_err(|e| {
+                    ProtocolError::InvalidRequest(format!("pinned policy canonicalization: {e}"))
+                })?,
+                None => String::new(),
+            },
+            image: project
+                .pinned_policy
+                .as_ref()
+                .map(|p| p.image.clone())
+                .unwrap_or_default(),
             build,
             candidate,
             ..ExecutionManifest::default()
@@ -836,6 +853,11 @@ impl AttemptEngine {
         workspace: &str,
         gate_eligible: bool,
     ) -> Result<Vec<ManifestStep>, ProtocolError> {
+        // An approved trunk-pinned policy is the only source of steps: the
+        // candidate's `ci.workflow` cannot add, remove or alter any.
+        if let Some(pinned) = &project.pinned_policy {
+            return Ok(pinned.steps.clone());
+        }
         let registered = &project.gate_workflow.steps;
         let adopt = project
             .policy_adoption

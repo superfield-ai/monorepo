@@ -122,6 +122,7 @@ pub fn validate_registered_projects(
             revoked_keys: entry.revoked_keys.clone(),
             receipt_freshness_seconds: entry.receipt_freshness_seconds,
             ancestry_rule: entry.ancestry_rule,
+            pinned_policy: entry.pinned_policy.clone(),
         };
         if projects.insert(entry.project_id.clone(), project).is_some() {
             return Err(format!("duplicate registered project {}", entry.project_id));

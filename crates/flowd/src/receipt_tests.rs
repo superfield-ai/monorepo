@@ -69,6 +69,7 @@ fn sample_project(key_id: &str, pk_hex: &str) -> RegisteredProject {
         revoked_keys: Vec::new(),
         receipt_freshness_seconds: Some(86400),
         ancestry_rule: Some(AncestryRule::FastForwardOrMerge),
+        pinned_policy: None,
     }
 }
 
@@ -487,4 +488,95 @@ fn key_distinctness_enforcement() {
     assert!(check_key_distinctness(Some(&rk), None, Some(&rk), None, None).is_err());
     assert!(check_key_distinctness(Some(&rk), None, None, Some(&ssh), None).is_err());
     assert!(check_key_distinctness(Some(&rk), None, None, None, Some(&rk)).is_err());
+}
+
+/// The trunk-pinned policy matching `sample_project`'s registered gate.
+fn pinned_policy() -> forge_flowd_protocol::policy_pin::PinnedPolicy {
+    forge_flowd_protocol::policy_pin::PinnedPolicy {
+        trunk_ref: "main".to_string(),
+        trunk_oid: TRUNK_OID.to_string(),
+        object_format: "sha1".to_string(),
+        workflow: String::new(),
+        steps: sample_manifest().steps,
+        image: "rust:1.80".to_string(),
+        execution_profile: "ci-small".to_string(),
+        network_rules: Vec::new(),
+        secrets: Vec::new(),
+        policy_version: "v1".to_string(),
+    }
+}
+
+fn pinned_manifest() -> ExecutionManifest {
+    let policy = pinned_policy();
+    ExecutionManifest {
+        policy_revision: policy.revision().unwrap(),
+        image: policy.image.clone(),
+        ..sample_manifest()
+    }
+}
+
+fn receipt_for(key: &ReceiptKey, manifest: ExecutionManifest) -> ExecutionReceipt {
+    let mut payload = golden_payload();
+    payload.key_id = key.key_id().to_string();
+    payload.issuer = key.issuer().to_string();
+    payload.manifest_digest = manifest.digest().unwrap();
+    payload.build = None;
+    key.sign_payload(&payload, Some(manifest)).unwrap()
+}
+
+#[test]
+fn receipt_manifest_is_checked_against_the_pinned_merge_policy() {
+    let key = test_key();
+    let mut project = sample_project(key.key_id(), &key.public_key_hex());
+    project.pinned_policy = Some(pinned_policy());
+    verify(&receipt_for(&key, pinned_manifest()), &project).expect("faithful manifest verifies");
+
+    // A manifest resolved without the pinned revision is refused.
+    let unpinned = receipt_for(&key, sample_manifest());
+    assert!(matches!(
+        verify(&unpinned, &project),
+        Err(ReceiptVerificationError::PolicyPin(
+            forge_flowd_protocol::policy_pin::PolicyPinError::RevisionMismatch { .. }
+        ))
+    ));
+
+    // Trunk moved since the manifest was resolved: stale revision refused.
+    let mut moved = project.clone();
+    moved.pinned_policy.as_mut().unwrap().trunk_oid = "1".repeat(40);
+    assert!(matches!(
+        verify(&receipt_for(&key, pinned_manifest()), &moved),
+        Err(ReceiptVerificationError::PolicyPin(_))
+    ));
+
+    // Image drift is refused.
+    let mut drift = pinned_manifest();
+    drift.image = "evil:latest".to_string();
+    assert!(matches!(
+        verify(&receipt_for(&key, drift), &project),
+        Err(ReceiptVerificationError::PolicyPin(_))
+    ));
+}
+
+/// Under policy adoption the registered-command check is skipped, so a
+/// manifest whose gate command was weakened passed. The pinned policy closes
+/// that: this is the receipt-side "candidate edited the gate" refusal.
+#[test]
+fn pinned_policy_refuses_a_weakened_gate_step_even_under_policy_adoption() {
+    let key = test_key();
+    let mut project = sample_project(key.key_id(), &key.public_key_hex());
+    project.policy_adoption = Some(forge_flowd_protocol::PolicyAdoptionRule {
+        adopt_source_workflow: true,
+        min_required_steps: 1,
+    });
+    let mut weakened = pinned_manifest();
+    weakened.steps[1].command = "true".to_string();
+    let receipt = receipt_for(&key, weakened);
+    verify(&receipt, &project).expect("without a pinned policy the weakened gate passes adoption");
+    project.pinned_policy = Some(pinned_policy());
+    assert!(matches!(
+        verify(&receipt, &project),
+        Err(ReceiptVerificationError::PolicyPin(
+            forge_flowd_protocol::policy_pin::PolicyPinError::StepAltered { .. }
+        ))
+    ));
 }

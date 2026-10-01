@@ -617,6 +617,12 @@ pub struct ManifestDefaults {
 #[serde(deny_unknown_fields)]
 pub struct SecretReference {
     pub name: String,
+    /// The version id of the secret the attempt was resolved against
+    /// (`policy-pinned-manifest`). Never the value. Absent on references
+    /// written before the field existed; a policy-pinned gate refuses a
+    /// reference without one ([`policy_pin::PolicyPinError::SecretVersionMissing`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
 }
 
 /// Provenance of a Dockerfile/dependency build, recorded when preparation
@@ -694,6 +700,18 @@ pub struct ExecutionManifest {
     pub policy_version: String,
     pub build: Option<BuildProvenance>,
     pub candidate: Option<CandidateBinding>,
+    /// Digest of the approved policy this manifest was resolved from
+    /// ([`policy_pin::PinnedPolicy::revision`]): binds the trunk object the
+    /// gate steps were read from (`policy-pinned-manifest`). Empty means the
+    /// manifest was not resolved from a pinned policy; the empty value is
+    /// not serialized, so manifests written before the field keep their
+    /// bytes and digests.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_revision: String,
+    /// The image the steps run in (the image input the build provenance
+    /// does not cover when no confined build ran). Empty is not serialized.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image: String,
 }
 
 impl Default for ExecutionManifest {
@@ -723,11 +741,31 @@ impl Default for ExecutionManifest {
             policy_version: String::new(),
             build: None,
             candidate: None,
+            policy_revision: String::new(),
+            image: String::new(),
         }
     }
 }
 
 impl ExecutionManifest {
+    /// Parse manifest text from outside this process (a peer's or a
+    /// receipt's manifest) strictly: duplicate object keys are rejected
+    /// (I-JSON, through [`jcs::canonicalize_text`]), unknown members are
+    /// rejected (`deny_unknown_fields`), and the parsed manifest must
+    /// re-canonicalize to the same bytes, so two readers cannot disagree
+    /// about what was digested.
+    pub fn parse_strict(text: &str) -> Result<Self, ManifestParseError> {
+        let canonical = jcs::canonicalize_text(text)?;
+        let manifest: ExecutionManifest = serde_json::from_str(&canonical)
+            .map_err(|e| ManifestParseError::Rejected(e.to_string()))?;
+        if manifest.canonical_json()? != canonical {
+            return Err(ManifestParseError::Rejected(
+                "manifest does not round-trip through canonicalization".to_string(),
+            ));
+        }
+        Ok(manifest)
+    }
+
     /// The versioned restricted RFC 8785 JCS representation of this
     /// manifest (bounded integers, no secrets — environment carries only
     /// references). This is the bytes the manifest digest commits to.
@@ -743,6 +781,16 @@ impl ExecutionManifest {
     }
 }
 
+/// Errors from [`ExecutionManifest::parse_strict`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestParseError {
+    #[error("manifest canonicalization: {0}")]
+    Jcs(#[from] jcs::JcsError),
+    #[error("manifest rejected: {0}")]
+    Rejected(String),
+}
+
+pub mod policy_pin;
 pub mod receipt_canon;
 pub mod receipts;
 pub use receipts::*;
@@ -1139,6 +1187,11 @@ pub struct RegisteredProject {
     /// Configured ancestry rule for protected destination push (§7.3).
     #[serde(default)]
     pub ancestry_rule: Option<AncestryRule>,
+    /// The approved, trunk-pinned merge policy (`policy-pinned-manifest`).
+    /// When present, receipt verification refuses any manifest that does
+    /// not match it ([`policy_pin::PinnedPolicy::check_manifest`]).
+    #[serde(default)]
+    pub pinned_policy: Option<policy_pin::PinnedPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1580,6 +1633,7 @@ mod tests {
             ],
             environment: vec![SecretReference {
                 name: "registry-token".to_string(),
+                version_id: None,
             }],
             ..ExecutionManifest::default()
         };

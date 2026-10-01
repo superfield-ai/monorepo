@@ -662,6 +662,15 @@ pub fn verify_receipt(
         }
     }
 
+    // 9b. The current merge policy, pinned to trunk (`policy-pinned-manifest`):
+    //     the manifest must carry the pinned revision and run exactly the
+    //     pinned steps, image, profile, network policy and secret versions.
+    //     This runs after the registered-workflow checks above, so a project
+    //     with no pinned policy behaves as before.
+    if let Some(pinned) = &project.pinned_policy {
+        pinned.check_manifest(manifest)?;
+    }
+
     // 10. Build provenance alignment.
     if p.build != manifest.build {
         return Err(ReceiptVerificationError::BuildProvenanceMismatch {
