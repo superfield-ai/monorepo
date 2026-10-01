@@ -10,6 +10,8 @@ Pricing is [pay as you go](docs/billing.md), with no subscriptions. Eligible age
 
 This repository begins with a **local development Git forge**. It creates bare repositories and serves Git smart HTTP with a single bearer token. It does not yet implement agent onboarding, CCSD identity, customer isolation, CI, audits, task execution, deployment, or a production network service. See [product requirements](docs/prd.md), [architecture](docs/architecture.md), and [delivery plan](../docs/engineering-strategy.md#appendix-customer-milestones).
 
+**Runtime shape (1 October 2026).** The API edge runs on `melt-http`, with no Axum. It spawns a Git worker as a separate process and calls it over `melt-quic` with mutual TLS. The worker creates repositories and runs `git-http-backend`, and it never sees the API token. The repository registry is still the filesystem and the token check is still one static bearer value. Moving both onto `melt-pg`, `melt-data`, and `melt-auth` waits for `platform-master-seed`, because it needs Platform's first database table and the round-trip script does not start Postgres yet.
+
 ## Try the Git remote locally
 
 Requires Rust and Git with `git-http-backend` installed.
