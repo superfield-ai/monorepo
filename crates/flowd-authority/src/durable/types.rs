@@ -64,6 +64,16 @@ pub enum DurableError {
         marker_path: std::path::PathBuf,
         reason: String,
     },
+    /// A `control_plane.*` budget was exceeded (`crate::budgets`). The
+    /// message names the key; it is never a generic internal error.
+    #[error("{0}")]
+    BudgetExceeded(crate::budgets::LimitExceeded),
+}
+
+impl From<crate::budgets::LimitExceeded> for DurableError {
+    fn from(err: crate::budgets::LimitExceeded) -> Self {
+        DurableError::BudgetExceeded(err)
+    }
 }
 
 impl From<DurableError> for Status {
@@ -98,6 +108,7 @@ impl From<DurableError> for Status {
             err @ DurableError::RecoveryMarkerMalformed { .. } => {
                 Status::failed_precondition(err.to_string())
             }
+            DurableError::BudgetExceeded(limit) => Status::invalid_argument(limit.to_string()),
         }
     }
 }
@@ -113,19 +124,39 @@ pub struct DurableConfig {
     pub max_db_bytes: Option<u64>, // backwards-compatible alias
     pub simulate_disk_full: Arc<AtomicBool>,
     pub simulate_commit_failure: Arc<AtomicBool>,
+    /// The `control_plane:` budgets this store enforces (`crate::budgets`):
+    /// delegation depth, rotation overlap, output event size. Its
+    /// `result_retention_secs` is the operator-facing key for
+    /// `result_retention_seconds` above; [`DurableConfig::with_control_plane`]
+    /// is the one place that copies it across, so config.yaml has one key.
+    pub control_plane: crate::budgets::ControlPlaneBudgets,
 }
 
 impl Default for DurableConfig {
     fn default() -> Self {
+        let control_plane = crate::budgets::ControlPlaneBudgets::default();
         Self {
             max_concurrent_operations: 10,
             control_reserved_slots: 2,
             max_idempotency_records: 10000,
-            result_retention_seconds: 7 * 86400, // 7 days default
+            result_retention_seconds: control_plane.result_retention_secs, // 7 days default
             max_storage_bytes: None,
             max_db_bytes: None,
             simulate_disk_full: Arc::new(AtomicBool::new(false)),
             simulate_commit_failure: Arc::new(AtomicBool::new(false)),
+            control_plane,
+        }
+    }
+}
+
+impl DurableConfig {
+    /// The defaults with the operator's `control_plane:` block applied —
+    /// the only constructor `config.yaml` reaches this struct through.
+    pub fn with_control_plane(control_plane: crate::budgets::ControlPlaneBudgets) -> Self {
+        Self {
+            result_retention_seconds: control_plane.result_retention_secs,
+            control_plane,
+            ..Self::default()
         }
     }
 }

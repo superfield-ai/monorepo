@@ -7,8 +7,10 @@
 //! depends on tonic, prost, hyper or any vendor/plan crate; see
 //! `tests/boundary.rs`.
 
+pub mod budgets;
 pub mod durable;
 pub mod status;
 
+pub use budgets::{ControlPlaneBudgets, LimitExceeded};
 pub use durable::*;
 pub use status::{Code, Status};

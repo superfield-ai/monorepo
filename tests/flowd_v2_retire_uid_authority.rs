@@ -477,6 +477,7 @@ fn test_configuration_and_deployment_isolation() {
         profile: None,
         execution_profiles: vec![],
         authority_reserve: Default::default(),
+        control_plane: Default::default(),
     };
 
     let dummy_path = Path::new("/etc/flowd/config.yaml");

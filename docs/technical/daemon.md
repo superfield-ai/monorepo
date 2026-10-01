@@ -262,6 +262,7 @@ The v2 runtime supervision engine (`flowd-v2-runtime-supervision`, `docs/flowd-t
   - **Connection and TLS handshake budget**: `<= 1.0s`. Bounds handshake duration and prevents client hangs under degraded network conditions.
   - **Control latency under heavy build load**: `<= 50ms`. Achieved by isolating control semaphore capacity from build execution and delegating all synchronous runtime backend calls to `tokio::task::spawn_blocking`, ensuring the async network event loop is never blocked.
   - **Watchdog termination grace period**: `5.0s`. External watchdogs issue graceful termination (`SIGTERM` / `docker stop -t 5`) followed by immediate hard termination (`SIGKILL` / `docker kill`) after 5.0 seconds, allowing processes to flush diagnostics while guaranteeing prompt resource reclamation.
+- **Configured control-plane budgets** (`control-plane-budgets`): the `control_plane:` block in §5.1 supersedes the fixed numbers above where they overlap. `MAX_CONCURRENT_CONTROL` is the default of `control_plane.max_concurrent_control`; the request body ceiling is `control_plane.max_request_body_bytes` (1 MiB, named refusal) with tonic's decoder set to twice that as the backstop; the control latency numbers are *measured targets* recorded in `docs/technical/control-plane-budgets.md`, not guarantees.
 - **Streaming and message sizing budgets**:
   - **Maximum RPC message size**: `16 MiB`. Accommodates structured RFC 8785 JCS manifests, candidate provenance, and bounded control envelopes while preventing memory exhaustion attacks.
   - **Streaming event chunk size**: `64 KiB`. Subprocess stdout and stderr are continuously drained, scrubbed across chunk boundaries via `SecretScrubber`, and streamed to clients in bounded 64 KiB chunks, ensuring responsiveness without excessive framing overhead.
@@ -328,6 +329,27 @@ push:
   key: /etc/flowd/push-key
   git_identity: "flowd <flowd@node-e691333>"   # committer identity for the merge commit flowd
                                               # creates, see §7.1
+
+# Control-plane budgets (control-plane-budgets, docs/technical/control-plane-budgets.md).
+# Every key is enforced where it is listed there; every refusal names its key
+# (e.g. `control_plane.max_watchers_per_session exceeded: ...`). These are the
+# spec's proposed defaults — omit the block to get exactly them. An unknown
+# key, a zero, a connect/TLS budget larger than the deadline, or a recheck
+# interval over 1000 ms is a load-time refusal naming the key. Per-attempt
+# retained output is NOT here: it is `execution_profiles[].output_retained_bytes`.
+control_plane:
+  control_rpc_deadline_secs: 5          # server wraps every control handler; client sends it as grpc-timeout
+  connect_timeout_secs: 3               # TCP connect, inside the deadline
+  tls_handshake_timeout_secs: 3         # TLS handshake, inside the deadline
+  max_request_body_bytes: 1048576       # 1 MiB; tonic's decoder limit is 2x this as a memory backstop
+  max_metadata_bytes: 16384             # 16 KiB of key+value bytes
+  max_output_event_bytes: 65536         # 64 KiB per appended operation event
+  max_watchers_per_session: 2           # open WatchOperation streams per session
+  max_delegation_depth: 4               # deepest CreateChildSession chain
+  result_retention_secs: 604800         # 7 days; swept by the retention thread
+  max_credential_overlap_secs: 60       # RotateCredential overlap ceiling, refused (not clamped) above
+  watch_authz_recheck_millis: 1000      # a watch re-checks its session at least this often (max 1000)
+  max_concurrent_control: 50            # control RPC permits, a separate counter from the 10 build slots
 ```
 
 **Upgrade note — `network_grants` is a fail-closed migration, not a bug.**

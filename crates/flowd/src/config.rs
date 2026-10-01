@@ -196,6 +196,14 @@ pub struct FlowdConfig {
     /// attempts fit (`crate::profile_limits::concurrency_hint`).
     #[serde(default)]
     pub authority_reserve: crate::profile_limits::AuthorityReserve,
+    /// `control_plane:` — RPC deadlines, message sizes, watcher and
+    /// delegation counts, retention, credential overlap and control
+    /// concurrency (`control-plane-budgets`, `crate::control_plane`). Every
+    /// key has the spec's proposed default; `load_flowd_config` refuses a
+    /// block that cannot be enforced as written
+    /// (`ControlPlaneBudgets::validate`), naming the key.
+    #[serde(default)]
+    pub control_plane: crate::control_plane::ControlPlaneBudgets,
 }
 
 impl FlowdConfig {
@@ -366,6 +374,10 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
     crate::secrets::validate_grants(&config.secret_grants)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::profile_limits::ExecutionProfiles::from_config(&config.execution_profiles)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    config
+        .control_plane
+        .validate()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     validate_flowd_config(&config, path)?;
     Ok(config)
@@ -591,6 +603,43 @@ network_grants:
             "capability_grants: []\nprofile: isolated\n"
         )
         .is_err());
+    }
+
+    /// `control-plane-budgets`: an absent block is the spec's defaults; a
+    /// partial block overrides only what it names.
+    #[test]
+    fn control_plane_block_defaults_and_overrides() {
+        let config: FlowdConfig = serde_saphyr::from_str("capability_grants: []\n").unwrap();
+        assert_eq!(
+            config.control_plane,
+            crate::control_plane::ControlPlaneBudgets::default()
+        );
+        let config: FlowdConfig = serde_saphyr::from_str(
+            "control_plane:\n  max_watchers_per_session: 3\n  result_retention_secs: 86400\n",
+        )
+        .unwrap();
+        assert_eq!(config.control_plane.max_watchers_per_session, 3);
+        assert_eq!(config.control_plane.result_retention_secs, 86400);
+        assert_eq!(config.control_plane.max_delegation_depth, 4);
+    }
+
+    /// A block that cannot be enforced as written is refused at load time
+    /// by key, the same path an unparseable file takes.
+    #[test]
+    fn load_flowd_config_refuses_an_unenforceable_control_plane_block() {
+        let dir = tempdir();
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            "control_plane:\n  control_rpc_deadline_secs: 2\n  connect_timeout_secs: 3\n",
+        )
+        .unwrap();
+        let err = load_flowd_config(&path).unwrap_err();
+        assert!(err.contains("control_plane.connect_timeout_secs"), "{err}");
+        std::fs::write(&path, "control_plane:\n  max_watcher: 3\n").unwrap();
+        let err = load_flowd_config(&path).unwrap_err();
+        assert!(err.contains("max_watcher"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

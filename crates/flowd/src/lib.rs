@@ -9,6 +9,7 @@ pub mod attempt_state;
 pub mod bootstrap;
 pub mod capability;
 pub mod config;
+pub mod control_plane;
 pub mod execution;
 pub mod gate;
 pub mod ledger;

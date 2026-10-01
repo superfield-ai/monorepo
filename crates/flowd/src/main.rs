@@ -424,7 +424,7 @@ fn main() -> ExitCode {
     let durable = forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_dir,
         &installation,
-        forge_flowd_proto_grpc::durable::types::DurableConfig::default(),
+        forge_flowd_proto_grpc::DurableConfig::with_control_plane(config.control_plane.clone()),
     )
     .ok()
     .map(std::sync::Arc::new);
@@ -536,11 +536,18 @@ fn main() -> ExitCode {
             std::sync::Arc::new(
                 forge_flowd_proto_grpc::DurableStore::new_in_memory(
                     &installation,
-                    forge_flowd_proto_grpc::durable::types::DurableConfig::default(),
+                    forge_flowd_proto_grpc::DurableConfig::with_control_plane(
+                        config.control_plane.clone(),
+                    ),
                 )
                 .expect("durable store"),
             )
         });
+        // `control-plane-budgets`: `control_plane.result_retention_secs`.
+        let _retention_sweeper = forge_flowd::control_plane::spawn_retention_sweeper(
+            std::sync::Arc::clone(&engine_durable),
+            &config.control_plane,
+        );
         let engine = std::sync::Arc::new(
             forge_flowd::execution::AttemptEngine::new(
                 projects,
@@ -570,8 +577,10 @@ fn main() -> ExitCode {
         )
         .with_execution_backend(engine)
         .with_gate_backend(gate_engine)
-        .with_install_profile(install_profile);
-        let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance);
+        .with_install_profile(install_profile)
+        .with_control_plane_budgets(config.control_plane.clone());
+        let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance)
+            .with_control_plane_budgets(config.control_plane.clone());
 
         eprintln!("flowd: v2 authority listening on {} (TLS)", addr);
         Some(std::thread::spawn(move || {

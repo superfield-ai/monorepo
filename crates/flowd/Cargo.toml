@@ -42,7 +42,7 @@ forge-flowd-protocol = { path = "../flowd-protocol" }
 forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
 ring = "0.17"
 tonic = { version = "0.12", features = ["tls"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tokio-stream = "0.1"
 tempfile = "3"
 

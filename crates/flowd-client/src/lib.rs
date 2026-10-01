@@ -4,6 +4,7 @@
 //! only on the protocol crate, gRPC carrier crate, and TLS primitives, carrying no
 //! plan, vendor, or server-side credential dependencies.
 
+pub use forge_flowd_proto_grpc::ControlPlaneBudgets;
 use forge_flowd_protocol::{
     AttemptStatus, BearerToken, CancelResult, ExecutionSpec, ExecutionState, GateAction,
     LeaseRenewal, OperationId, OperationState, ProtocolError, Request, Response, ServerInfo,
@@ -215,7 +216,9 @@ pub struct FlowdClientConfig {
     pub tls_config: Option<RustlsClientConfig>,
     /// Optional bearer credential presented on RPC calls.
     pub bearer_token: Option<BearerToken>,
-    /// Request timeout.
+    /// Channel-wide ceiling for any RPC, including long execution calls
+    /// (`SubmitRun`, `PerformGate`). Control RPCs get the tighter
+    /// `control_plane.control_rpc_deadline_secs` per call.
     pub request_timeout: std::time::Duration,
     /// Stream idle timeout.
     pub stream_idle_timeout: std::time::Duration,
@@ -305,6 +308,11 @@ pub enum ClientError {
     Timeout,
     #[error("invalid response: {0}")]
     InvalidResponse(String),
+    /// A `control_plane.*` budget fired, on this side or the server's. The
+    /// message starts with the key (`control_plane.connect_timeout_secs`,
+    /// `control_plane.control_rpc_deadline_secs`, ...).
+    #[error("{0}")]
+    BudgetExceeded(String),
 }
 
 impl From<tokio_rustls::rustls::Error> for ClientError {
@@ -359,6 +367,12 @@ impl From<tonic::Status> for ClientError {
             tonic::Code::Cancelled => ClientError::Protocol(ProtocolError::Cancelled(msg)),
             tonic::Code::Internal => ClientError::Protocol(ProtocolError::ExecutionFailed(msg)),
             tonic::Code::Unknown => ClientError::Protocol(ProtocolError::UnknownOutcome(msg)),
+            // The server's named control deadline keeps its key; a bare
+            // deadline from anywhere else stays the recovery-triggering
+            // `Timeout`.
+            tonic::Code::DeadlineExceeded if msg.starts_with("control_plane.") => {
+                ClientError::BudgetExceeded(msg)
+            }
             tonic::Code::DeadlineExceeded => ClientError::Timeout,
             _ => ClientError::Transport(format!("gRPC error {}: {}", s.code(), msg)),
         }
@@ -427,6 +441,8 @@ pub struct GrpcFlowdClient {
         tonic::service::interceptor::InterceptedService<tonic::transport::Channel, AuthInterceptor>,
     >,
     expected_installation: Option<String>,
+    /// Client-enforced `control_plane:` budgets (`control-plane-budgets`).
+    control_plane: ControlPlaneBudgets,
 }
 
 impl GrpcFlowdClient {
@@ -451,41 +467,59 @@ impl GrpcFlowdClient {
         Self {
             inner,
             expected_installation,
+            control_plane: ControlPlaneBudgets::default(),
         }
     }
 
-    /// Establish a connection using server-authenticated TLS.
-    pub async fn connect(config: &FlowdClientConfig) -> Result<Self, ClientError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.address.clone())
-            .map_err(|e| ClientError::Transport(e.to_string()))?
-            .timeout(config.request_timeout);
+    /// Apply the `control_plane:` budgets this client enforces on its own
+    /// control calls (`connect` does this from the config automatically).
+    pub fn with_control_plane_budgets(mut self, budgets: ControlPlaneBudgets) -> Self {
+        self.control_plane = budgets;
+        self
+    }
 
-        let domain = config
-            .tls_domain
-            .clone()
-            .or_else(|| {
-                let stripped = config
-                    .endpoint
-                    .address
-                    .strip_prefix("https://")
-                    .or_else(|| config.endpoint.address.strip_prefix("http://"))
-                    .unwrap_or(&config.endpoint.address);
-                stripped.split(':').next().map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| "localhost".to_string());
+    /// A control RPC request carrying `control_plane.control_rpc_deadline_secs`
+    /// as its `grpc-timeout`, so the server sees the same deadline this
+    /// client enforces in [`Self::within_control_deadline`].
+    fn control_request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(self.control_plane.control_rpc_deadline());
+        request
+    }
 
-        let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(domain);
-
-        if let Some(ca_pem) = &config.ca_cert_pem {
-            tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+    /// Client-side half of `control_plane.control_rpc_deadline_secs`: the
+    /// call is abandoned by name once the budget elapses, whatever the
+    /// channel-wide `request_timeout` says.
+    async fn within_control_deadline<T, F>(&self, fut: F) -> Result<T, ClientError>
+    where
+        F: Future<Output = Result<T, ClientError>>,
+    {
+        let deadline = self.control_plane.control_rpc_deadline();
+        match tokio::time::timeout(deadline, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(ClientError::BudgetExceeded(format!(
+                "{} exceeded: no reply within {} s",
+                forge_flowd_proto_grpc::budgets::key_name("control_rpc_deadline_secs"),
+                self.control_plane.control_rpc_deadline_secs
+            ))),
         }
+    }
 
-        let endpoint = endpoint
-            .tls_config(tls)
-            .map_err(|e| ClientError::Tls(e.to_string()))?;
+    /// Establish a connection using server-authenticated TLS under the
+    /// default `control_plane:` budgets (`connect_with_budgets`).
+    pub async fn connect(config: &FlowdClientConfig) -> Result<Self, ClientError> {
+        Self::connect_with_budgets(config, &ControlPlaneBudgets::default()).await
+    }
 
-        let channel = endpoint.connect().await?;
+    /// Establish a connection under an explicit `control_plane:` block —
+    /// the client-side half of `control-plane-budgets` (TCP connect, TLS
+    /// handshake, per-call control deadline). Mirror the server's block so
+    /// both ends refuse at the same numbers.
+    pub async fn connect_with_budgets(
+        config: &FlowdClientConfig,
+        budgets: &ControlPlaneBudgets,
+    ) -> Result<Self, ClientError> {
+        let channel = connect_channel(config, budgets).await?;
 
         let expected_installation = if config.endpoint.installation.is_empty() {
             None
@@ -493,11 +527,84 @@ impl GrpcFlowdClient {
             Some(config.endpoint.installation.clone())
         };
 
-        Ok(Self::new_with_installation(
-            channel,
-            config.bearer_token.clone(),
-            expected_installation,
-        ))
+        Ok(
+            Self::new_with_installation(
+                channel,
+                config.bearer_token.clone(),
+                expected_installation,
+            )
+            .with_control_plane_budgets(budgets.clone()),
+        )
+    }
+}
+
+/// Open the TLS channel both clients share, under the `control_plane:`
+/// connect and TLS budgets:
+///
+/// - `control_plane.connect_timeout_secs` is tonic's `connect_timeout`,
+///   which bounds only the TCP connect (hyper's connector);
+/// - `control_plane.tls_handshake_timeout_secs` is enforced by wrapping the
+///   whole `Endpoint::connect` in `connect + tls_handshake`: if that fires,
+///   TCP connect already finished inside its own budget, so what overran was
+///   the handshake (or the HTTP/2 preface), and the refusal names that key;
+/// - `request_timeout` stays the channel-wide ceiling for long RPCs.
+pub async fn connect_channel(
+    config: &FlowdClientConfig,
+    budgets: &ControlPlaneBudgets,
+) -> Result<tonic::transport::Channel, ClientError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.address.clone())
+        .map_err(|e| ClientError::Transport(e.to_string()))?
+        .timeout(config.request_timeout)
+        .connect_timeout(budgets.connect_timeout());
+
+    let domain = config
+        .tls_domain
+        .clone()
+        .or_else(|| {
+            let stripped = config
+                .endpoint
+                .address
+                .strip_prefix("https://")
+                .or_else(|| config.endpoint.address.strip_prefix("http://"))
+                .unwrap_or(&config.endpoint.address);
+            stripped.split(':').next().map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "localhost".to_string());
+
+    let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(domain);
+
+    if let Some(ca_pem) = &config.ca_cert_pem {
+        tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
+    }
+
+    let endpoint = endpoint
+        .tls_config(tls)
+        .map_err(|e| ClientError::Tls(e.to_string()))?;
+
+    let overall = budgets.connect_timeout() + budgets.tls_handshake_timeout();
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(overall, endpoint.connect()).await {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(e)) => {
+            let text = e.to_string();
+            if text.contains("timed out") && started.elapsed() >= budgets.connect_timeout() {
+                Err(ClientError::BudgetExceeded(format!(
+                    "{} exceeded: TCP connect to {} did not complete within {} s",
+                    forge_flowd_proto_grpc::budgets::key_name("connect_timeout_secs"),
+                    config.endpoint.address,
+                    budgets.connect_timeout_secs
+                )))
+            } else {
+                Err(ClientError::from(e))
+            }
+        }
+        Err(_) => Err(ClientError::BudgetExceeded(format!(
+            "{} exceeded: TLS handshake with {} did not complete within {} s after connect",
+            forge_flowd_proto_grpc::budgets::key_name("tls_handshake_timeout_secs"),
+            config.endpoint.address,
+            budgets.tls_handshake_timeout_secs
+        ))),
     }
 }
 
@@ -505,7 +612,15 @@ impl GrpcFlowdClient {
 impl FlowdClient for GrpcFlowdClient {
     async fn get_server_info(&self) -> Result<ServerInfo, ClientError> {
         let req = forge_flowd_proto_grpc::pb::GetServerInfoRequest {};
-        let resp = self.inner.clone().get_server_info(req).await?;
+        let resp = self
+            .within_control_deadline(async {
+                Ok(self
+                    .inner
+                    .clone()
+                    .get_server_info(self.control_request(req))
+                    .await?)
+            })
+            .await?;
         let inner = resp.into_inner();
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));
@@ -675,7 +790,15 @@ impl FlowdClient for GrpcFlowdClient {
             operation_id: Some(operation_id.into()),
             from_sequence,
         };
-        let resp = self.inner.clone().watch_operation(req).await?;
+        let resp = self
+            .within_control_deadline(async {
+                Ok(self
+                    .inner
+                    .clone()
+                    .watch_operation(self.control_request(req))
+                    .await?)
+            })
+            .await?;
         let mut stream = resp.into_inner();
 
         let s = async_stream::stream! {
@@ -777,7 +900,15 @@ impl FlowdClient for GrpcFlowdClient {
         let req = forge_flowd_proto_grpc::pb::GetExecutionRequest {
             execution_id: Some(execution_id.into()),
         };
-        let resp = self.inner.clone().get_execution(req).await?;
+        let resp = self
+            .within_control_deadline(async {
+                Ok(self
+                    .inner
+                    .clone()
+                    .get_execution(self.control_request(req))
+                    .await?)
+            })
+            .await?;
         let inner = resp.into_inner();
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));
@@ -795,7 +926,15 @@ impl FlowdClient for GrpcFlowdClient {
         let req = forge_flowd_proto_grpc::pb::CancelExecutionRequest {
             execution_id: Some(execution_id.into()),
         };
-        let resp = self.inner.clone().cancel_execution(req).await?;
+        let resp = self
+            .within_control_deadline(async {
+                Ok(self
+                    .inner
+                    .clone()
+                    .cancel_execution(self.control_request(req))
+                    .await?)
+            })
+            .await?;
         let inner = resp.into_inner();
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));
@@ -823,7 +962,15 @@ impl FlowdClient for GrpcFlowdClient {
             duration_seconds,
             one_action_request_digest: one_action_request_digest.unwrap_or_default(),
         };
-        let resp = self.inner.clone().create_child_session(req).await?;
+        let resp = self
+            .within_control_deadline(async {
+                Ok(self
+                    .inner
+                    .clone()
+                    .create_child_session(self.control_request(req))
+                    .await?)
+            })
+            .await?;
         let inner = resp.into_inner();
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));
@@ -843,7 +990,15 @@ impl FlowdClient for GrpcFlowdClient {
         overlap_seconds: u64,
     ) -> Result<(String, String, BearerToken, u64), ClientError> {
         let req = forge_flowd_proto_grpc::pb::RotateCredentialRequest { overlap_seconds };
-        let resp = self.inner.clone().rotate_credential(req).await?;
+        let resp = self
+            .within_control_deadline(async {
+                Ok(self
+                    .inner
+                    .clone()
+                    .rotate_credential(self.control_request(req))
+                    .await?)
+            })
+            .await?;
         let inner = resp.into_inner();
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));
@@ -865,7 +1020,15 @@ impl FlowdClient for GrpcFlowdClient {
             session_id,
             emergency,
         };
-        let resp = self.inner.clone().revoke_session(req).await?;
+        let resp = self
+            .within_control_deadline(async {
+                Ok(self
+                    .inner
+                    .clone()
+                    .revoke_session(self.control_request(req))
+                    .await?)
+            })
+            .await?;
         let inner = resp.into_inner();
         if let Some(err) = inner.error {
             return Err(ClientError::Protocol(err.into()));
@@ -927,39 +1090,19 @@ impl GrpcFlowdAdminClient {
         Self { inner }
     }
 
-    /// Establish a connection to the administrative surface using server-authenticated TLS.
+    /// Establish a connection to the administrative surface using
+    /// server-authenticated TLS, under the same `control_plane:` connect and
+    /// TLS budgets as [`GrpcFlowdClient::connect`] (`connect_channel`).
     pub async fn connect(config: &FlowdClientConfig) -> Result<Self, ClientError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let endpoint = tonic::transport::Endpoint::from_shared(config.endpoint.address.clone())
-            .map_err(|e| ClientError::Transport(e.to_string()))?
-            .timeout(config.request_timeout);
+        Self::connect_with_budgets(config, &ControlPlaneBudgets::default()).await
+    }
 
-        let domain = config
-            .tls_domain
-            .clone()
-            .or_else(|| {
-                let stripped = config
-                    .endpoint
-                    .address
-                    .strip_prefix("https://")
-                    .or_else(|| config.endpoint.address.strip_prefix("http://"))
-                    .unwrap_or(&config.endpoint.address);
-                stripped.split(':').next().map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| "localhost".to_string());
-
-        let mut tls = tonic::transport::ClientTlsConfig::new().domain_name(domain);
-
-        if let Some(ca_pem) = &config.ca_cert_pem {
-            tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(ca_pem));
-        }
-
-        let endpoint = endpoint
-            .tls_config(tls)
-            .map_err(|e| ClientError::Tls(e.to_string()))?;
-
-        let channel = endpoint.connect().await?;
-
+    /// [`GrpcFlowdAdminClient::connect`] under an explicit `control_plane:` block.
+    pub async fn connect_with_budgets(
+        config: &FlowdClientConfig,
+        budgets: &ControlPlaneBudgets,
+    ) -> Result<Self, ClientError> {
+        let channel = connect_channel(config, budgets).await?;
         Ok(Self::new(channel, config.bearer_token.clone()))
     }
 }
@@ -1201,5 +1344,96 @@ mod tests {
     fn build_mtls_config_requires_valid_pem() {
         let result = build_mtls_config(b"not a cert", b"not a key", b"not a ca");
         assert!(result.is_err());
+    }
+
+    /// `control-plane-budgets`: a client built without an explicit block
+    /// enforces the spec's defaults.
+    #[tokio::test]
+    async fn client_defaults_to_the_spec_budgets() {
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = GrpcFlowdClient::new_with_installation(channel, None, None);
+        assert_eq!(client.control_plane, ControlPlaneBudgets::default());
+    }
+
+    /// `control_plane.tls_handshake_timeout_secs`: a peer that accepts TCP
+    /// but never speaks TLS is given up on by key once connect + handshake
+    /// budgets elapse, long before the 30 s channel ceiling.
+    #[tokio::test]
+    async fn tls_handshake_timeout_is_enforced_by_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                if let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket);
+                }
+            }
+        });
+        let config = FlowdClientConfig::new(forge_flowd_protocol::Endpoint {
+            address: format!("https://{addr}"),
+            ..forge_flowd_protocol::Endpoint::loopback("", addr.port())
+        });
+        let budgets = ControlPlaneBudgets {
+            control_rpc_deadline_secs: 3,
+            connect_timeout_secs: 1,
+            tls_handshake_timeout_secs: 1,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let err = match GrpcFlowdClient::connect_with_budgets(&config, &budgets).await {
+            Err(err) => err,
+            Ok(_) => panic!("a peer that never speaks TLS must not connect"),
+        };
+        hold.abort();
+        match err {
+            ClientError::BudgetExceeded(msg) => assert!(
+                msg.starts_with("control_plane.tls_handshake_timeout_secs"),
+                "{msg}"
+            ),
+            other => panic!("expected the named TLS budget refusal, got {other:?}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// `control_plane.control_rpc_deadline_secs`, client side: a control
+    /// call that never answers is abandoned by key.
+    #[tokio::test]
+    async fn client_control_deadline_is_enforced_by_name() {
+        let endpoint = tonic::transport::Endpoint::from_static("http://127.0.0.1:1");
+        let channel = endpoint.connect_lazy();
+        let client = GrpcFlowdClient::new_with_installation(channel, None, None)
+            .with_control_plane_budgets(ControlPlaneBudgets {
+                control_rpc_deadline_secs: 1,
+                ..Default::default()
+            });
+        let err = client
+            .within_control_deadline(std::future::pending::<Result<(), ClientError>>())
+            .await
+            .unwrap_err();
+        match err {
+            ClientError::BudgetExceeded(msg) => assert!(
+                msg.starts_with("control_plane.control_rpc_deadline_secs"),
+                "{msg}"
+            ),
+            other => panic!("expected the named deadline refusal, got {other:?}"),
+        }
+        let request = client.control_request(forge_flowd_proto_grpc::pb::GetServerInfoRequest {});
+        assert!(request.metadata().get("grpc-timeout").is_some());
+    }
+
+    /// The server's named deadline keeps its key on the way through the
+    /// status mapping; a bare deadline still becomes `Timeout`.
+    #[test]
+    fn named_server_deadline_keeps_its_key() {
+        let named = tonic::Status::deadline_exceeded(
+            "control_plane.control_rpc_deadline_secs exceeded: control RPC did not complete",
+        );
+        assert!(matches!(
+            ClientError::from(named),
+            ClientError::BudgetExceeded(msg) if msg.starts_with("control_plane.")
+        ));
+        let bare = tonic::Status::deadline_exceeded("deadline");
+        assert!(matches!(ClientError::from(bare), ClientError::Timeout));
     }
 }
