@@ -3545,6 +3545,7 @@ dependencies = [
  "nexum",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sf-db",
  "sf-loop",
  "sqlx",
@@ -3557,6 +3558,7 @@ dependencies = [
 name = "sf-loop"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "reqwest 0.12.28",
  "serde",
