@@ -9,7 +9,12 @@ description = "Hosted entry point for Superfield repositories and workloads"
 bytes = "1"
 http = "1"
 http-body-util = { version = "0.1", features = ["channel"] }
+melt-core = { path = "../melt/crates/melt-core" }
 melt-http = { path = "../melt/crates/melt-http" }
+melt-pg = { path = "../melt/crates/melt-pg" }
 melt-quic = { path = "../melt/crates/melt-quic" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+melt-runtime = { path = "../melt/crates/melt-runtime" }

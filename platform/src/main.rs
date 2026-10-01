@@ -3,6 +3,8 @@
 
 mod edge;
 mod pki;
+mod registry;
+mod seed;
 mod wire;
 mod worker;
 
@@ -40,10 +42,20 @@ async fn data_root() -> BoxResult<PathBuf> {
 
 #[tokio::main]
 async fn main() -> BoxResult<()> {
-    if std::env::args().nth(1).as_deref() == Some("worker") {
-        return run_worker().await;
+    match std::env::args().nth(1).as_deref() {
+        Some("worker") => run_worker().await,
+        Some("seed") => run_seed(),
+        _ => run_api().await,
     }
-    run_api().await
+}
+
+/// The pre-rollout step. It applies the schema seed and exits. It never runs at API startup.
+fn run_seed() -> BoxResult<()> {
+    let opts = registry::options_from_env().ok_or("PLATFORM_DB_* settings are required")?;
+    let mut conn = melt_pg::Connection::connect(&opts).map_err(|e| format!("connect: {e:?}"))?;
+    seed::apply(&mut conn).map_err(|e| format!("seed failed: {e:?}"))?;
+    println!("platform schema seeded at version {}", seed::SCHEMA_VERSION);
+    Ok(())
 }
 
 async fn run_worker() -> BoxResult<()> {
@@ -61,9 +73,18 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
+    let registry = match registry::options_from_env() {
+        Some(opts) => Some(Arc::new(
+            tokio::task::spawn_blocking(move || registry::Registry::open(opts))
+                .await?
+                .map_err(|e| format!("worker refuses to start: {e}"))?,
+        )),
+        None => None,
+    };
     let config = worker::Config {
         root: data_root().await?,
         git_backend: git_backend_path().await?,
+        registry,
     };
     worker::run(config, &bundle).await
 }
@@ -84,9 +105,21 @@ async fn run_api() -> BoxResult<()> {
 
     let pki = pki::generate()?;
     // The worker gets its own environment: the data directory and nothing else. No token.
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("worker")
-        .env_clear()
+    let mut worker_cmd = Command::new(std::env::current_exe()?);
+    worker_cmd.arg("worker").env_clear();
+    // The worker owns the registry, so it gets the database settings. It never gets the token.
+    for key in [
+        "PLATFORM_DB_HOST",
+        "PLATFORM_DB_PORT",
+        "PLATFORM_DB_USER",
+        "PLATFORM_DB_PASSWORD",
+        "PLATFORM_DB_NAME",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            worker_cmd.env(key, value);
+        }
+    }
+    let mut child = worker_cmd
         .env(
             "PATH",
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
