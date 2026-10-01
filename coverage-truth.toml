@@ -43,7 +43,7 @@
 #   * every crate — rust.yml runs `cargo build --workspace --all-targets`.
 #   * every package — build.yml runs `bun run typecheck` over the workspace.
 # migrated_in_ci — true only for the migration paths ci-migrate.yml lists:
-#   packages/db, crates/sf-db, crates/sf-auth, crates/nexum, crates/sharp.
+#   packages/db and crates/sf-db (the master seed holds every component's schema).
 # tests_executed_in_ci:
 #   * Two workflows RUN a crate's tests (the rest only build):
 #     - embedder-coverage.yml (issue #760): executes the nexum embedder for real
@@ -103,18 +103,18 @@ note = "CHECKER-ARTIFACT 0, not a real zero: the REQUIRED rust-test job (#764) r
 path = "crates/nexum"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = true
+migrated_in_ci = false
 tests_executed_in_ci = 11
 executed_by = "embedder-coverage.yml"
-note = "embedder gap CLOSED (issue #760): embedder-coverage.yml stands up pgvector + DATABASE_URL + governed weights (rev c9745ed) offline and runs `cargo test -p nexum --test integration --include-ignored` plus the embed.rs ignored unit tests for real (11 integration tests collected; embed_returns_governed_dimension asserts a 384-dim L2 vector; the ingest->embed->store->semantic-search round-trip returns a positive score). The count is a FLOOR (>0); the check does not pin the exact live count. ci-migrate.yml applies crates/nexum/migrations/**."
+note = "embedder gap CLOSED (issue #760): embedder-coverage.yml stands up pgvector + DATABASE_URL + governed weights (rev c9745ed) offline and runs `cargo test -p nexum --test integration --include-ignored` plus the embed.rs ignored unit tests for real (11 integration tests collected; embed_returns_governed_dimension asserts a 384-dim L2 vector; the ingest->embed->store->semantic-search round-trip returns a positive score). The count is a FLOOR (>0); the check does not pin the exact live count."
 
 [[unit]]
 path = "crates/sf-auth"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = true
+migrated_in_ci = false
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests. ci-migrate.yml applies the master seed, crates/sf-db/seed/schema.sql."
+note = "rust.yml builds but never runs crate tests."
 
 [[unit]]
 path = "crates/sf-cli"
@@ -139,7 +139,7 @@ compiled_in_ci = true
 migrated_in_ci = true
 tests_executed_in_ci = 9
 executed_by = "rust.yml"
-note = "DB-gated execution wired (issue #765, extended by #847): rust.yml's rust-test-seam job (issue #765, NOT a required context) provisions pgvector + migrations + governed weights and runs `cargo nextest run -p sf-db ... --run-ignored all` over a stable purely-DB subset (provision_migrate_integration + rls_workspace_isolation_integration binaries, 7 tests, PLUS pool::tests::pool_hands_out_working_connection and pool::tests::acquire_workspace_sets_principal_context selected by name from the sf-db lib unit-test binary, issue #847, 9 tests total). The count is a FLOOR (>0); the broader #[ignore]d corpus (workspace_id NOT-NULL/FK back-fill assertions, backup_integration) fails against the current schema and is tracked separately. ci-migrate.yml applies crates/sf-db/migrations/**."
+note = "DB-gated execution wired (issue #765, extended by #847): rust.yml's rust-test-seam job (issue #765, NOT a required context) provisions pgvector + migrations + governed weights and runs `cargo nextest run -p sf-db ... --run-ignored all` over a stable purely-DB subset (provision_migrate_integration + rls_workspace_isolation_integration binaries, 7 tests, PLUS pool::tests::pool_hands_out_working_connection and pool::tests::acquire_workspace_sets_principal_context selected by name from the sf-db lib unit-test binary, issue #847, 9 tests total). The count is a FLOOR (>0); the broader #[ignore]d corpus (workspace_id NOT-NULL/FK back-fill assertions, backup_integration) fails against the current schema and is tracked separately. ci-migrate.yml applies the master seed, crates/sf-db/seed/schema.sql, which holds every component's schema."
 
 [[unit]]
 path = "crates/sf-deploy"
@@ -161,7 +161,7 @@ note = "rust.yml builds but never runs crate tests; no cargo-test job exists."
 path = "crates/sf-loop"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = true
+migrated_in_ci = false
 tests_executed_in_ci = 3
 executed_by = "rust.yml"
 note = "DB-gated execution wired (issue #765): rust.yml's rust-test-seam job (issue #765, NOT a required context) runs `cargo nextest run -p sf-loop ... --run-ignored all` over a stable purely-DB subset (cursor persist/resume + project_graph_derive_writes_nodes, 3 tests). FLOOR (>0); the page-revision step writers that lack a seeded workspaces row fail and are tracked separately."
@@ -187,7 +187,7 @@ note = "DB-gated execution wired (issue #765): rust.yml's rust-test-seam job (is
 path = "crates/sharp"
 kind = "crate"
 compiled_in_ci = true
-migrated_in_ci = true
+migrated_in_ci = false
 tests_executed_in_ci = 4
 executed_by = "rust.yml"
 note = "Two rust.yml jobs execute crates/sharp tests. (1) DB-gated (issue #765): the rust-test-seam job (NOT a required context) runs `cargo nextest run -p sharp ... --run-ignored all` over a stable purely-DB subset (db_round_trip snapshot/materialize, episode open/append/finish/query, init/add/commit roundtrip, merge_flow onboard idempotent — 4 tests, the FLOOR recorded here). (2) Compile-gate proofs (issue #834): the REQUIRED sharp-merge-guarantee job provisions rust-analyzer + cargo and runs `cargo nextest run -p sharp ... --run-ignored all` over the no-non-compiling-merge refusal proofs (non_compiling_merge_is_blocked, semantic_merge_refuses_non_compiling_output, self_hosting_gate_compile_gate_refuses_bad_merge) + the crates/sharp/tests/scenarios.rs corpus, asserting >0 executed. Tests needing the tsserver bun-bridge, or asserting not-yet-implemented schema, remain excluded and tracked separately. ci-migrate.yml applies crates/sharp/migrations/**."
