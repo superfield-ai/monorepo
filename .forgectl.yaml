@@ -6,13 +6,24 @@ arbiter: ''
 peers: []
 ci:
   command: 'bash scripts/ci-gates.sh fast'
-  capabilities: []
-  cache: []
+  capabilities: ['network']
+  cache:
+    - name: cargo-registry
+      paths:
+        - /usr/local/cargo/registry
+    - name: cargo-git
+      paths:
+        - /usr/local/cargo/git
+    - name: target
+      paths:
+        - /workspace/target
   workflow: []
   required_checks: []
-  image: ''
+  image: 'dockerfile:ci/Dockerfile:.'
   env: []
-  docker_args: []
+  docker_args:
+    - -e
+    - CARGO_TARGET_DIR=/workspace/target
   require_test_evidence: false
 sandbox:
   image: ''
