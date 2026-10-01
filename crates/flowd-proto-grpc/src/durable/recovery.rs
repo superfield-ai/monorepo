@@ -131,6 +131,49 @@ fn write_marker(storage_dir: &Path, marker: &RecoveryMarker) -> std::io::Result<
     Ok(())
 }
 
+/// Why a replayed admission must not be published as live, if it must not.
+///
+/// Called during `open()` for every non-terminal admission record, after
+/// sessions and the policy generation are loaded. An admission is stale
+/// when its session or any ancestor has since been revoked, or when it
+/// claims a generation at or past a revocation of its chain (which can only
+/// come from a record written outside the mutation lock, so it is never
+/// trusted).
+pub(super) fn stale_admission_reason(
+    inner: &DurableStoreInner,
+    record: &AdmissionRecord,
+) -> Option<String> {
+    if record.policy_generation > inner.policy_generation {
+        return Some(format!(
+            "admission generation {} is ahead of the store generation {}",
+            record.policy_generation, inner.policy_generation
+        ));
+    }
+    let mut curr = inner.sessions.get(&record.session_id);
+    if curr.is_none() {
+        return Some(format!("session '{}' no longer exists", record.session_id));
+    }
+    while let Some(sess) = curr {
+        if let Some(revoked_at) = sess.revoked_at {
+            let gen = sess.revoked_generation.unwrap_or(inner.policy_generation);
+            return Some(format!(
+                "session '{}' revoked at {} (generation {}); admission checked at generation {}",
+                sess.session_id, revoked_at, gen, record.policy_generation
+            ));
+        }
+        curr = match &sess.parent_session_id {
+            Some(pid) => match inner.sessions.get(pid) {
+                Some(p) => Some(p),
+                None => {
+                    return Some(format!("ancestor session '{}' no longer exists", pid));
+                }
+            },
+            None => None,
+        };
+    }
+    None
+}
+
 /// Refuse the call if the store is in recovery-required mode.
 pub(super) fn check_locked(inner: &DurableStoreInner) -> Result<(), DurableError> {
     match &inner.recovery {
