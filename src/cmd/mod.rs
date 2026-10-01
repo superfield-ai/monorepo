@@ -6,6 +6,7 @@
 
 use crate::{CommandOutcome, Commands, Database};
 
+mod barrier;
 mod completion;
 mod feature;
 mod plan;
@@ -21,6 +22,9 @@ pub(super) fn execute(
 ) -> CommandOutcome {
     if feature::supports(&command) {
         return feature::execute(db, command, agent, now);
+    }
+    if barrier::supports(&command) {
+        return barrier::execute(db, command, agent, now);
     }
     if plan::supports(&command) {
         return plan::execute(db, command, agent, now);

@@ -156,6 +156,20 @@ fn caps_replan_commands_are_gated() {
             id: "a".into(),
             rank: -1,
         },
+        Commands::AddBarrier {
+            id: "m".into(),
+            name: "M".into(),
+            from_group: None,
+            prerequisite: vec!["a".into()],
+        },
+        Commands::SetFeatureBarrier {
+            feature: "a".into(),
+            barrier: "m".into(),
+        },
+        Commands::RemoveFeatureBarrier {
+            feature: "a".into(),
+            barrier: "m".into(),
+        },
         Commands::AdhocIntegrate {
             id: "a".into(),
 

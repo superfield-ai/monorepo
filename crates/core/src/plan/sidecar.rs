@@ -1378,6 +1378,21 @@ pub fn load(store: &Path) -> Result<(Database, StoreState), String> {
         db.groups.insert(slot.id.clone(), group);
     }
 
+    // Barriers are never archived, so there is no dormant half to consult.
+    for slot in index_active(store, "barriers")? {
+        let Some(text) = read_into_baseline(store, &slot.relative, &mut state)? else {
+            continue;
+        };
+        let read = schema::read_barrier_file(&text).map_err(|d| corruption(&slot.relative, d))?;
+        let Some(file) = accept(read, &slot.relative, &mut state) else {
+            continue;
+        };
+        let barrier = file
+            .into_barrier(&slot.id)
+            .map_err(|e| format!("{}: {}", slot.relative.display(), e))?;
+        db.barriers.insert(slot.id.clone(), barrier);
+    }
+
     state.sidecars = self::hydrate(store, &mut db)?;
 
     let now = now_secs();
@@ -1504,7 +1519,7 @@ pub fn adopt_baseline(store: &Path, state: &mut StoreState) -> Result<(), String
     // to write, so a baseline that omits it reads the file this very save
     // put there as somebody else's concurrent creation.
     read_into_baseline(store, Path::new(".gitattributes"), state)?;
-    for kind in ["features", "groups"] {
+    for kind in ["features", "groups", "barriers"] {
         for slot in index(store, kind)? {
             read_into_baseline(store, &slot.relative, state)?;
         }

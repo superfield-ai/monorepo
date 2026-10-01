@@ -31,6 +31,7 @@ pub fn make_feature(id: &str) -> Feature {
         adhoc: false,
         bumped_now: false,
         priority_rank: 0,
+        barriers: Vec::new(),
         claimed_by: None,
         claimed_at: None,
         ci_checks_green: false,
@@ -393,6 +394,20 @@ pub fn every_gated_command() -> Vec<Commands> {
         Commands::SetPriorityRank {
             id: "a".into(),
             rank: -1,
+        },
+        Commands::AddBarrier {
+            id: "m".into(),
+            name: "M".into(),
+            from_group: None,
+            prerequisite: vec!["a".into()],
+        },
+        Commands::SetFeatureBarrier {
+            feature: "a".into(),
+            barrier: "m".into(),
+        },
+        Commands::RemoveFeatureBarrier {
+            feature: "a".into(),
+            barrier: "m".into(),
         },
         Commands::Reopen { id: "a".into() },
         Commands::AdhocIntegrate {

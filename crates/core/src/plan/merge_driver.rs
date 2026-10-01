@@ -813,6 +813,7 @@ fn merge_feature(
             &theirs.agent_handoff,
             ctx,
         ),
+        barriers: resolve_list(&ours.barriers, &theirs.barriers, ctx),
         expected_touchpoints: resolve_list(
             &ours.expected_touchpoints,
             &theirs.expected_touchpoints,

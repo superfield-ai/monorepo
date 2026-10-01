@@ -1,4 +1,5 @@
 include!("db_header.rs");
+mod barriers;
 mod completion;
 mod triggers;
 
@@ -658,34 +659,6 @@ impl Database {
     /// Sorted, because `features` and `groups` are `HashMap`s and a refusal
     /// whose wording changes between runs is a refusal nobody can test or
     /// diff.
-    fn references_to(&self, id: &str) -> Vec<String> {
-        let mut holders = Vec::new();
-        for (other_id, feature) in &self.features {
-            if other_id != id && feature.dependencies.iter().any(|dep| dep == id) {
-                holders.push(format!("feature '{}' depends on it", other_id));
-            }
-        }
-        let as_child = GroupChild::Feature(id.to_string());
-        for (group_id, group) in &self.groups {
-            if group.children.contains(&as_child) {
-                holders.push(format!("group '{}' lists it as a child", group_id));
-            }
-            if group.scout_feature_id.as_deref() == Some(id) {
-                holders.push(format!("group '{}' has it as its scout feature", group_id));
-            }
-            for parallel in &group.parallel_groups {
-                if parallel.feature_ids.iter().any(|fid| fid == id) {
-                    holders.push(format!(
-                        "group '{}' lists it in parallel group '{}'",
-                        group_id, parallel.name
-                    ));
-                }
-            }
-        }
-        holders.sort();
-        holders
-    }
-
     /// Whether this feature is in the archive — asked of the *next* save
     /// rather than of the last load.
     ///
@@ -834,14 +807,14 @@ impl Database {
     }
 
     pub fn ready_features(&self) -> Vec<String> {
-        dag::ready_features(&self.features, &self.groups)
+        dag::ready_features(&self.features, &self.gated())
     }
 
     /// `ready_features`, excluding anything currently claimed by someone
     /// other than `caller`. What `show-ready` uses so a feature someone else
     /// currently holds doesn't show as available.
     pub fn ready_features_for(&self, caller: Option<&str>, now: u64) -> Vec<String> {
-        dag::ready_features_for(&self.features, &self.groups, caller, now)
+        dag::ready_features_for(&self.features, &self.gated(), caller, now)
     }
 
     pub fn check_merge_ready(&self, feature_id: &str) -> Vec<&'static str> {
@@ -908,7 +881,7 @@ impl Database {
     pub fn ordering_keys(&self, caller: Option<&str>, now: u64) -> Vec<crate::rank::OrderingKey> {
         dag::ordering_keys(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -919,7 +892,7 @@ impl Database {
     pub fn ready_ordered(&self, caller: Option<&str>, now: u64) -> Vec<String> {
         crate::dag::ready_ordered(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -929,7 +902,7 @@ impl Database {
     pub fn select_next(&self, caller: Option<&str>, now: u64) -> Option<String> {
         dag::select_next(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -956,7 +929,7 @@ impl Database {
     ) -> dag::SelectedBatch {
         dag::select_batch_with_skips(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -974,7 +947,7 @@ impl Database {
     ) -> dag::BatchExplanation {
         dag::select_batch_explain(
             &self.features,
-            &self.groups,
+            &self.gated(),
             &self.select_history,
             caller,
             now,
@@ -1068,6 +1041,13 @@ impl Database {
                     }
                     if self.has_cycle(feature_id, dep) {
                         errs.push(format!("dependency '{}' creates a cycle", dep));
+                    }
+                }
+                for barrier in &f.barriers {
+                    if !self.barriers.contains_key(barrier) {
+                        errs.push(format!("barrier '{}' not found", barrier));
+                    } else if self.has_barrier_cycle(feature_id, barrier) {
+                        errs.push(format!("barrier '{}' creates a cycle", barrier));
                     }
                 }
                 let as_child = GroupChild::Feature(feature_id.to_string());
@@ -1168,6 +1148,7 @@ impl Database {
             adhoc: true,
             bumped_now: false,
             priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,
