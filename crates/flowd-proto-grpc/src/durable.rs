@@ -658,15 +658,22 @@ impl DurableStore {
 
         // 3. Atomically consume one-action delegation if applicable
         if let Some(session_entry) = inner.sessions.get_mut(&session_id) {
-            if let Some(ref mut oa) = session_entry.one_action {
-                oa.consumed_operation_id = Some(op_id);
+            if session_entry.one_action.is_some() {
+                // Persist the consumed binding before publishing it in memory,
+                // so a failed write leaves the binding unconsumed.
+                let mut updated = session_entry.clone();
+                if let Some(ref mut oa) = updated.one_action {
+                    oa.consumed_operation_id = Some(op_id);
+                }
                 let sess_path = self
                     .storage_dir
                     .join("sessions")
                     .join(format!("{}.json", session_id));
-                if let Ok(sess_data) = serde_json::to_vec_pretty(&session_entry) {
-                    let _ = write_atomic(&sess_path, &sess_data);
-                }
+                let sess_data = serde_json::to_vec_pretty(&updated)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                write_atomic(&sess_path, &sess_data)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                *session_entry = updated;
             }
         }
 
@@ -689,7 +696,8 @@ impl DurableStore {
             outcome: outcome_str.to_string(),
             timestamp: now,
         };
-        let _ = self.append_audit_locked(&mut inner, audit);
+        self.append_audit_locked(&mut inner, audit)
+            .map_err(Status::from)?;
 
         // Update in-memory state
         inner.operations.insert(op_id, op_record);
@@ -781,9 +789,9 @@ impl DurableStore {
                     let idemp_file =
                         safe_idempotency_filename(&idemp.session_id, &idemp.idempotency_key);
                     let idemp_path = self.storage_dir.join("idempotency").join(idemp_file);
-                    if let Ok(idemp_data) = serde_json::to_vec_pretty(&idemp) {
-                        let _ = write_atomic(&idemp_path, &idemp_data);
-                    }
+                    let idemp_data = serde_json::to_vec_pretty(&idemp)
+                        .map_err(|e| DurableError::Serialization(e.to_string()))?;
+                    write_atomic(&idemp_path, &idemp_data)?;
                 }
             }
 
@@ -811,7 +819,7 @@ impl DurableStore {
                 outcome: outcome_str.to_string(),
                 timestamp: now,
             };
-            let _ = self.append_audit_locked(&mut inner, audit);
+            self.append_audit_locked(&mut inner, audit)?;
         }
 
         drop(inner);

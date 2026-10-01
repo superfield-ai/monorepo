@@ -187,7 +187,7 @@ impl DurableStore {
     }
 
     /// Release reserved capacity for a session.
-    pub fn release_capacity(&self, session_id: &str) {
+    pub fn release_capacity(&self, session_id: &str) -> Result<(), DurableError> {
         let mut inner = self.inner.write().unwrap();
         let ops_dir = self.storage_dir.join("operations");
 
@@ -195,11 +195,12 @@ impl DurableStore {
             if op.session_id == session_id && op.capacity_reserved {
                 op.capacity_reserved = false;
                 let op_path = ops_dir.join(format!("{}.json", op.operation_id));
-                if let Ok(data) = serde_json::to_vec_pretty(&op) {
-                    let _ = write_atomic(&op_path, &data);
-                }
+                let data = serde_json::to_vec_pretty(&op)
+                    .map_err(|e| DurableError::Serialization(e.to_string()))?;
+                write_atomic(&op_path, &data)?;
             }
         }
+        Ok(())
     }
 
     /// Load a stored session and its active credential versions by session_id.
@@ -470,10 +471,6 @@ impl DurableStore {
             serde_json::to_vec_pretty(&session).map_err(|e| Status::internal(e.to_string()))?;
         write_atomic(&session_path, &data).map_err(|e| Status::internal(e.to_string()))?;
 
-        inner
-            .sessions
-            .insert(requested_session_id.to_string(), session.clone());
-
         let audit = AuditRecord {
             session_id: requested_session_id.to_string(),
             issuing_controller: Some(admin_session.session_id.clone()),
@@ -487,7 +484,11 @@ impl DurableStore {
             outcome: "ok".to_string(),
             timestamp: now,
         };
-        let _ = self.append_audit_locked(&mut inner, audit);
+        self.append_audit_locked(&mut inner, audit)
+            .map_err(Status::from)?;
+        inner
+            .sessions
+            .insert(requested_session_id.to_string(), session.clone());
         drop(inner);
 
         self.policy_generation.fetch_add(1, Ordering::SeqCst);
@@ -670,12 +671,6 @@ impl DurableStore {
         write_atomic(&child_path, &c_data).map_err(|e| Status::internal(e.to_string()))?;
 
         let mut inner = self.inner.write().unwrap();
-        inner
-            .sessions
-            .insert(parent_session.session_id.clone(), updated_parent);
-        inner
-            .sessions
-            .insert(child_session_id.clone(), child_session.clone());
 
         let audit = AuditRecord {
             session_id: child_session_id.clone(),
@@ -690,7 +685,14 @@ impl DurableStore {
             outcome: "ok".to_string(),
             timestamp: now,
         };
-        let _ = self.append_audit_locked(&mut inner, audit);
+        self.append_audit_locked(&mut inner, audit)
+            .map_err(Status::from)?;
+        inner
+            .sessions
+            .insert(parent_session.session_id.clone(), updated_parent);
+        inner
+            .sessions
+            .insert(child_session_id.clone(), child_session.clone());
         drop(inner);
 
         self.policy_generation.fetch_add(1, Ordering::SeqCst);
@@ -831,9 +833,9 @@ impl DurableStore {
                     }
                 }
                 let sess_path = sess_dir.join(format!("{}.json", id));
-                if let Ok(data) = serde_json::to_vec_pretty(&sess) {
-                    let _ = write_atomic(&sess_path, &data);
-                }
+                let data = serde_json::to_vec_pretty(&sess)
+                    .map_err(|e| Status::internal(e.to_string()))?;
+                write_atomic(&sess_path, &data).map_err(|e| Status::internal(e.to_string()))?;
             }
         }
 

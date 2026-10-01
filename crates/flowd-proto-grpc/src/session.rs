@@ -208,8 +208,8 @@ impl SessionStore {
     }
 
     /// Release reserved capacity.
-    pub fn release_capacity(&self, session_id: &str) {
-        self.durable.release_capacity(session_id);
+    pub fn release_capacity(&self, session_id: &str) -> Result<(), DurableError> {
+        self.durable.release_capacity(session_id)
     }
 
     /// Manually trigger clock jump for testing.
