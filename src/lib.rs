@@ -983,6 +983,10 @@ pub enum Commands {
         id: String,
         #[arg(long)]
         allow_dirty: bool,
+        /// Check out the whole tree instead of the feature's group paths
+        /// plus the project's `sparse.shared` paths.
+        #[arg(long)]
+        full: bool,
     },
     /// Show worktree path for a feature
     FindWorktree {

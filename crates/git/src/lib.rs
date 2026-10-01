@@ -460,6 +460,64 @@ pub fn git_worktree_attach(path: &str, branch: &str) -> bool {
     run("git", &["worktree", "add", path, branch]).exit_ok
 }
 
+/// Create a linked worktree at `path` whose checkout is limited to `patterns`.
+///
+/// `base` is `Some(trunk)` to create `branch` from it, `None` to attach an
+/// existing `branch`. The tree is added with `--no-checkout` so no file of an
+/// excluded path is ever written, then non-cone sparse patterns are set (cone
+/// mode cannot express a glob such as `crates/*/src`) and the files are
+/// materialised. The sparse state lives in the worktree's own admin directory
+/// under the main `.git`, so `git worktree remove` takes it with it.
+pub fn git_worktree_add_sparse(
+    path: &str,
+    branch: &str,
+    base: Option<&str>,
+    patterns: &[String],
+) -> Result<(), String> {
+    let args: Vec<&str> = match base {
+        Some(base) => vec!["worktree", "add", "--no-checkout", path, "-b", branch, base],
+        None => vec!["worktree", "add", "--no-checkout", path, branch],
+    };
+    let added = run("git", &args);
+    if !added.exit_ok {
+        return Err(added.stderr.trim().to_string());
+    }
+    let mut set = vec!["sparse-checkout", "set", "--no-cone", "--"];
+    set.extend(patterns.iter().map(|p| p.as_str()));
+    let set = run_in("git", &set, Some(path));
+    if !set.exit_ok {
+        let _ = run("git", &["worktree", "remove", "--force", path]);
+        return Err(set.stderr.trim().to_string());
+    }
+    let checkout = run_in("git", &["checkout", "-q", "--", "."], Some(path));
+    let checkout = if checkout.exit_ok {
+        checkout
+    } else {
+        run_in("git", &["read-tree", "-mu", "HEAD"], Some(path))
+    };
+    if !checkout.exit_ok {
+        let _ = run("git", &["worktree", "remove", "--force", path]);
+        return Err(checkout.stderr.trim().to_string());
+    }
+    Ok(())
+}
+
+/// Whether the worktree at `dir` has a sparse checkout in force.
+pub fn git_sparse_checkout_enabled_in(dir: &str) -> bool {
+    let r = run_in(
+        "git",
+        &["config", "--get", "core.sparseCheckout"],
+        Some(dir),
+    );
+    r.exit_ok && r.stdout.trim() == "true"
+}
+
+/// Turn the sparse checkout of the worktree at `dir` off, restoring every
+/// tracked file.
+pub fn git_sparse_checkout_disable_in(dir: &str) -> bool {
+    run_in("git", &["sparse-checkout", "disable"], Some(dir)).exit_ok
+}
+
 /// Delete a local branch, freeing it from a linked worktree first if that is
 /// the only reason `git branch -d` refuses.
 ///
