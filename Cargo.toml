@@ -1,6 +1,9 @@
 [workspace]
 members = ["crates/*", "workctl"]
 exclude = ["crates/flowd-proto-http"]
+# The promoted set. A bare `cargo build --release` builds all three binaries
+# (forgectl, workctl, flowd), not just the root package. See AGENTS.md.
+default-members = [".", "workctl", "crates/flowd"]
 
 [package]
 name = "forgectl"
