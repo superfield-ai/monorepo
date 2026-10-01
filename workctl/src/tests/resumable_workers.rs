@@ -20,6 +20,9 @@
                 last_checkpoint_at: 1,
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
@@ -51,6 +54,9 @@
                 last_checkpoint_at: 1,
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
@@ -81,6 +87,9 @@
                 last_checkpoint_at: 1,
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
@@ -337,6 +346,9 @@
                 last_checkpoint_at: now_secs(),
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
@@ -378,6 +390,9 @@
                 last_checkpoint_at: now_secs(),
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
@@ -420,6 +435,9 @@
                 last_checkpoint_at: 0,
                 cooldown_until: Some(1_000),
                 stalled: true,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
@@ -471,12 +489,15 @@
                     last_checkpoint_at: now,
                     cooldown_until: None,
                     stalled: false,
+                    runtime: None,
+                    worker_dead_at: None,
+                    stop: None,
                 })
                 .unwrap();
         }
 
         let mut events: Vec<ContinuousEvent> = Vec::new();
-        reconcile_executions_on_startup(&db, TEST_CALLER, &execs, now, 300, &mut |e| {
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
             events.push(e.clone())
         });
 
@@ -521,11 +542,14 @@
                 last_checkpoint_at: now.saturating_sub(1_000),
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
         let mut events: Vec<ContinuousEvent> = Vec::new();
-        reconcile_executions_on_startup(&db, TEST_CALLER, &execs, now, 300, &mut |e| {
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |e| {
             events.push(e.clone())
         });
         assert_eq!(
@@ -541,7 +565,7 @@
     fn reconciliation_drops_the_record_for_a_feature_no_longer_in_the_plan() {
         let store = TempStore::new("reconcile-gone-feature");
         let db_path = store.path();
-        let db = Database::new();
+        let mut db = Database::new();
         let execs = ExecutionStore::at(&db_path);
         execs
             .record_started(ExecutionRecord {
@@ -553,11 +577,14 @@
                 last_checkpoint_at: 0,
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
 
         let mut events: Vec<ContinuousEvent> = Vec::new();
-        reconcile_executions_on_startup(&db, TEST_CALLER, &execs, 100, 300, &mut |e| {
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, 100, 300, &mut |e| {
             events.push(e.clone())
         });
         assert!(events.is_empty(), "nothing to reconcile a vanished feature against");
@@ -721,6 +748,9 @@
                 last_checkpoint_at: now,
                 cooldown_until: None,
                 stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
             })
             .unwrap();
         execs.cooldown("auth", now, 1).unwrap();

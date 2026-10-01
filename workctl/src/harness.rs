@@ -28,7 +28,11 @@ mod flow_engine;
 use flow_engine::RunConfig;
 
 mod execution_store;
-use execution_store::{classify, ExecutionRecord, ExecutionStore, RecoveryState};
+use execution_store::{
+    classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
+};
+#[cfg(test)]
+use execution_store::Liveness;
 mod parking_store;
 use parking_store::{ParkReason, ParkedRecord, ParkingStore, ResumeTrigger};
 #[cfg(test)]

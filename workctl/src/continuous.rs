@@ -287,6 +287,14 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
     if !round.worked.contains(&feature_id) {
         return DispatchOutcome::NoProgress("the agent round did not complete cleanly".to_string());
     }
+    // `workctl-claim-execution-map`: the round's own renewal found the claim
+    // no longer ours and told the attempt to stop — someone else's claim, not
+    // this feature's fault, so it is reported as such rather than as a stall.
+    if let Ok(Some(record)) = execs.get(&feature_id) {
+        if record.stop.is_some() {
+            return DispatchOutcome::TakenByAnother;
+        }
+    }
 
     let synced = forge_sync(&mut db, &db_path, &cfg.forge, &feature_id);
     if !synced.succeeded() {
@@ -695,13 +703,19 @@ fn pick_candidate(
         // cooldown elapses — the durable analogue of `retry_state` above,
         // and the reason it is checked the same way, as one more exclusion
         // on top of what `select_next`/`select_batch` already offered.
-        let past_cooldown = execs
-            .get(id)
-            .ok()
-            .flatten()
+        let record = execs.get(id).ok().flatten();
+        let past_cooldown = record
+            .as_ref()
             .and_then(|r| r.cooldown_until)
             .is_none_or(|until| now >= until);
-        past_backoff && past_cooldown
+        // `workctl-claim-execution-map`: a feature whose recorded runtime is
+        // verifiably alive in some other process is that process's — never
+        // offered here, whatever the claim's owner string says.
+        let live_elsewhere = record
+            .as_ref()
+            .and_then(|r| r.runtime.as_ref())
+            .is_some_and(|rt| rt.is_live_elsewhere());
+        past_backoff && past_cooldown && !live_elsewhere
     };
     if let Some(id) = db.select_next(Some(caller), now) {
         if eligible(&id) {
@@ -770,6 +784,7 @@ fn run_continuous(
     let parking = ParkingStore::at(db_path);
     reconcile_executions_on_startup(
         db,
+        db_path,
         caller,
         &execution_store,
         now_secs(),
@@ -1164,8 +1179,19 @@ fn abandon_execution(db_path: &Path, execs: &ExecutionStore, feature_id: &str, n
 /// harmless if it had already lapsed on its own) and the stale record is
 /// dropped, so it reads as plainly available rather than lingering with
 /// misleading `owner`/`exec_id` fields.
+///
+/// `workctl-claim-execution-map`: a record that carries a runtime identity
+/// is checked against the live OS first, and that answer wins over checkpoint
+/// age. A verifiably live worker in another process is `Adopted` — left
+/// alone, and kept out of selection by `pick_candidate`/`try_claim` for as
+/// long as it lives. A dead one is marked for recovery (`mark_worker_dead`)
+/// and the forge-side claim it was holding is released at once, so the next
+/// dispatch — by this caller or any other — resumes its execution instead of
+/// waiting out a lease nobody is using. This runs before the loop's first
+/// selection, by construction.
 fn reconcile_executions_on_startup(
-    db: &Database,
+    db: &mut Database,
+    db_path: &Path,
     caller: &str,
     execs: &ExecutionStore,
     now: u64,
@@ -1180,6 +1206,7 @@ fn reconcile_executions_on_startup(
             return;
         }
     };
+    let mut released_any = false;
     for record in records {
         let Some(feature) = db.features.get(&record.feature_id) else {
             // The feature itself is gone from the plan (removed, archived) —
@@ -1189,11 +1216,26 @@ fn reconcile_executions_on_startup(
             continue;
         };
         let claim = forge_core::claim_state(feature, now);
-        let state = classify(&record, &claim, now, stall_timeout_secs);
+        let liveness = record.runtime.as_ref().map(RuntimeIdentity::liveness);
+        let state = classify_with_liveness(&record, &claim, now, stall_timeout_secs, liveness);
         on_event(&ContinuousEvent::Reconciled {
             id: record.feature_id.clone(),
             state,
         });
+        match state {
+            RecoveryState::Adopted => continue,
+            RecoveryState::Dead => {
+                let _ = execs.mark_worker_dead(&record.feature_id, now);
+                let held_by_dead = matches!(&claim, forge_core::ClaimState::Held { by, .. } if *by == record.owner);
+                if held_by_dead {
+                    if let Some(f) = db.get_feature_mut(&record.feature_id) {
+                        forge_core::release_claim(f);
+                        released_any = true;
+                    }
+                }
+            }
+            _ => {}
+        }
         // `Live` and `Resumable` need no action here: `forge_core`'s own
         // `is_reclaimable`/`is_claim_blocking` already makes an `Expired`
         // claim selectable to anyone with no extra write, and a `Resumable`
@@ -1210,6 +1252,14 @@ fn reconcile_executions_on_startup(
             .unwrap_or(true);
         if finished {
             let _ = execs.release(&record.feature_id);
+        }
+    }
+    if released_any {
+        if let Err(e) = db.save(db_path) {
+            eprintln!(
+                "[run] could not release the claims of dead workers: {} — they sit until their lease expires",
+                e
+            );
         }
     }
 }
@@ -1252,6 +1302,8 @@ fn print_continuous_event(event: &ContinuousEvent) {
                 RecoveryState::Live => "live — left alone",
                 RecoveryState::Resumable => "resumable — will continue from its last checkpoint",
                 RecoveryState::Expired => "expired — claim cleared, available for redispatch",
+                RecoveryState::Adopted => "live worker verified by pid and start time — adopted, not redispatched",
+                RecoveryState::Dead => "worker process is gone — marked for recovery, claim released",
             };
             println!("[run] reconciled {}: {}", id, label)
         }

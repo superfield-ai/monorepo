@@ -9,6 +9,10 @@ struct BatchItem {
     steps: u32,
     /// Set when the flow finished, errored, or hit the step budget.
     finished: bool,
+    /// `workctl-claim-execution-map`: set when the attempt lost its claim and
+    /// was told to stop mutating — no further round, and no checkpoint
+    /// renewal either, since the mapping now says it stopped.
+    stopped: bool,
 }
 
 /// What one round of `run_batch` did: which features it drove, and what the
@@ -134,6 +138,7 @@ fn run_batch(
             sandbox,
             steps: 0,
             finished: false,
+            stopped: false,
         });
     }
     if items.is_empty() {
@@ -145,6 +150,9 @@ fn run_batch(
     // A failure here aborts the whole round rather than dispatching workers
     // this process has no durable record of, the same discipline the claim
     // save just below already applies to `claimed_by`.
+    // `workctl-claim-execution-map`: the record also names the runtime that
+    // will drive the worker — this process's pid, start time, host and a
+    // per-spawn nonce — so a restart can re-identify it, not just its pid.
     let now = now_secs();
     for item in &items {
         let rec = ExecutionRecord {
@@ -156,6 +164,9 @@ fn run_batch(
             last_checkpoint_at: now,
             cooldown_until: None,
             stalled: false,
+            runtime: Some(RuntimeIdentity::this_process(now)),
+            worker_dead_at: None,
+            stop: None,
         };
         if let Err(e) = execs.record_started(rec) {
             eprintln!(
@@ -196,6 +207,11 @@ fn run_batch(
     );
 
     loop {
+        // `workctl-claim-execution-map`: before every round, renew each live
+        // attempt's claim explicitly within its lease, and stop any attempt
+        // whose claim is no longer ours (taken by someone else, or lapsed).
+        failures += renew_claims_or_stop(db, db_path, &mut items, caller, execs);
+
         // Build this round's prompts serially.
         let mut round: Vec<(usize, String)> = Vec::new();
         for (idx, item) in items.iter_mut().enumerate() {
@@ -378,7 +394,7 @@ fn run_batch(
         // wrong one, so it must not abort a round whose flow-step save
         // already landed.
         let checkpointed_at = now_secs();
-        for item in &items {
+        for item in items.iter().filter(|i| !i.stopped) {
             if let Err(e) = execs.checkpoint(&item.feature.id, checkpointed_at) {
                 eprintln!(
                     "[batch] could not renew the execution checkpoint for {}: {}",
@@ -392,6 +408,91 @@ fn run_batch(
         worked: items.into_iter().map(|i| i.feature.id).collect(),
         outcome: outcome_for(failures),
     }
+}
+
+/// `workctl-claim-execution-map`: one explicit claim renewal per round, for
+/// every attempt still running, against a *fresh* read of the plan — the
+/// in-memory `db` only ever says what this process last wrote, never what
+/// another caller has since done to the claim. An attempt whose claim is
+/// still ours gets `claimed_at` refreshed (a renewal within the lease, saved
+/// at once); one whose claim is held by someone else, or has lapsed, is told
+/// to stop mutating — `finished` so no further round is issued for it — and
+/// its mapping records the reason durably. Returns how many were stopped.
+///
+/// A claim here is only ever ownership of the right to keep working. It is
+/// never an execution credential and never proof a gate passed: merging is
+/// still `forgectl merge-feature`'s own decision, re-checked by the forge.
+fn renew_claims_or_stop(
+    db: &mut Database,
+    db_path: &Path,
+    items: &mut [BatchItem],
+    caller: &str,
+    execs: &ExecutionStore,
+) -> usize {
+    if items.iter().all(|i| i.finished) {
+        return 0;
+    }
+    let fresh = match Database::load(db_path) {
+        Ok(d) => d,
+        Err(e) => {
+            // Cannot tell either way: do not stop anyone on a read hiccup,
+            // and do not renew on stale knowledge. The next round retries.
+            eprintln!("[batch] could not re-read the plan to renew claims: {}", e);
+            return 0;
+        }
+    };
+    let now = now_secs();
+    let mut stopped = 0usize;
+    let mut renewed = false;
+    for item in items.iter_mut().filter(|i| !i.finished) {
+        let id = item.feature.id.as_str();
+        let state = fresh
+            .features
+            .get(id)
+            .map(|f| forge_core::claim_state(f, now))
+            .unwrap_or(forge_core::ClaimState::Unclaimed);
+        match state {
+            forge_core::ClaimState::Held { ref by, .. } if by == caller => {
+                claim_feature(db, id, caller, now);
+                renewed = true;
+            }
+            forge_core::ClaimState::Held { by, .. } => {
+                eprintln!(
+                    "[batch] {}: claim is now held by {} — stopping this attempt, no further round",
+                    id, by
+                );
+                let _ = execs.record_stop(id, StopReason::ClaimTakenBy { holder: by, at: now });
+                item.finished = true;
+                item.stopped = true;
+                stopped += 1;
+            }
+            forge_core::ClaimState::Released { .. } => {
+                // The forge now calls the feature done: whatever we were
+                // about to write is written against finished work.
+                eprintln!(
+                    "[batch] {}: the feature is done, its claim released — stopping this attempt, no further round",
+                    id
+                );
+                let _ = execs.record_stop(id, StopReason::ClaimLost { at: now });
+                item.finished = true;
+                item.stopped = true;
+                stopped += 1;
+            }
+            forge_core::ClaimState::Unclaimed | forge_core::ClaimState::Expired { .. } => {
+                // Nobody else holds it, and this process is the live worker
+                // on it: a renewal here is a (re)claim, the same thing
+                // `dispatch_one_unit`'s own `claim_feature` did at the start.
+                claim_feature(db, id, caller, now);
+                renewed = true;
+            }
+        }
+    }
+    if renewed {
+        if let Err(e) = db.save(db_path) {
+            eprintln!("[batch] could not save the claim renewal: {}", e);
+        }
+    }
+    stopped
 }
 
 /// Whether `feature_id` already has a durable, unfinished execution of

@@ -25,6 +25,9 @@
             last_checkpoint_at: now,
             cooldown_until: None,
             stalled: false,
+            runtime: None,
+            worker_dead_at: None,
+            stop: None,
         }
     }
 

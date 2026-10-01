@@ -133,10 +133,15 @@ pub enum RunOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorEvent {
     /// A vendor process is now running. `pid` lets the caller track or kill it;
-    /// it changes on every restart.
+    /// it changes on every restart. `started` is the process's start time as
+    /// `ps -o lstart=` prints it (an opaque identity token, `None` when `ps`
+    /// cannot answer): a PID alone is reused by the OS, so a caller that
+    /// persists this event should persist both — see
+    /// [`process_start_time`].
     Started {
         attempt: u32,
         pid: u32,
+        started: Option<String>,
     },
     Exited {
         outcome: RunOutcome,
@@ -156,6 +161,43 @@ pub enum SupervisorEvent {
         fingerprint: String,
         retry_after: u64,
     },
+}
+
+/// A live PID's start time, as `ps` reports it — an opaque identity token,
+/// not parsed into a real timestamp. Paired with the pid it makes a runtime
+/// identity a later process can re-check (`ps` again, compare exactly);
+/// the pid on its own does not, since the OS reuses pids. Shells out to `ps`
+/// rather than reading `/proc` so it stays inside this crate's std-only rule.
+pub fn process_start_time(pid: u32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Whether `pid` is alive *and* still the incarnation whose start time was
+/// recorded. `expected_started: None` (nothing was recordable) falls back to
+/// plain aliveness via `kill -0`.
+pub fn process_matches(pid: u32, expected_started: Option<&str>) -> bool {
+    let alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !alive {
+        return false;
+    }
+    match expected_started {
+        None => true,
+        Some(expected) => process_start_time(pid).as_deref() == Some(expected),
+    }
 }
 
 pub struct Supervisor {
@@ -219,6 +261,7 @@ impl Supervisor {
             on_event(SupervisorEvent::Started {
                 attempt: self.restart_count,
                 pid: child.id(),
+                started: process_start_time(child.id()),
             });
             let outcome = self.wait_for(&mut child)?;
             let ran_for = started.elapsed();
