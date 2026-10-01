@@ -151,6 +151,11 @@ pub(super) fn execute(
                     "head_sha": gated_sha,
                     "branch": branch,
                     "workflow_hash": workflow_hash,
+                    "workflow_source": db
+                        .config()
+                        .ci_command
+                        .layer
+                        .describe(db.config()),
                     "expected_trunk_sha": trunk_before,
                     "trunk": trunk,
                 }),
@@ -948,7 +953,9 @@ pub(super) fn execute(
             CommandOutcome::ok()
         }
         Commands::SetDefaultBranch { branch } => {
-            if !db.config().is_flowd_v1() {
+            // A node that names no flowd has no protected executor to ask:
+            // edit the project config locally (`consumer-first-gate`).
+            if !db.config().is_flowd_v1() && node_names_a_flowd(db.config()) {
                 match send_gate(
                     db.config(),
                     "set-default-branch",

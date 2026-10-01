@@ -1224,6 +1224,11 @@ pub enum Commands {
         #[arg(allow_hyphen_values = true)]
         command: String,
     },
+    /// Land a new repository's first CI config on trunk, marked as a bootstrap
+    BootstrapCi {
+        #[arg(allow_hyphen_values = true)]
+        command: String,
+    },
     /// Show the current CI command
     ShowCiCommand,
     /// Set the trunk branch (default: main) worktrees/merge/sync target

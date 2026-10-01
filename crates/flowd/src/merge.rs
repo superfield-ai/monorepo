@@ -194,7 +194,7 @@ fn ensure_clone(repo_dir: &Path, remote_name: &str, remote_url: &str) -> Result<
 
 /// The remote URL `push.remote` should point to, learned from the caller's
 /// own repository — see this module's own doc comment above.
-fn discover_remote_url(caller_repo: &Path, remote_name: &str) -> String {
+pub(crate) fn discover_remote_url(caller_repo: &Path, remote_name: &str) -> String {
     let output = Command::new("git")
         .args([
             "-C",

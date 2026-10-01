@@ -800,6 +800,60 @@ Observability is the two log files and `journalctl -u flowd`. There is
 deliberately nothing else: no metrics port, no health endpoint. `systemctl
 is-active flowd` is the health check.
 
+### 9.2 The per-user development daemon (`consumer-first-gate`)
+
+The systemd unit above is the production path. Beside it sits a second,
+equally supported path for one developer on one machine: the **per-user
+development daemon**. It runs as the invoking user, needs no `flowd` account,
+no root and no unit, and reports the `developer` install profile (§9.1), so
+its run evidence can never satisfy a protected merge policy. It is for taking
+a new repository through its first gate, and for dogfooding.
+
+Start it in one of three ways:
+
+```
+scripts/install-flowd.sh --profile developer --prefix ~/.local/flowd
+flowd --config ~/.local/flowd/etc/flowd/config.yaml &    # explicit start
+FLOWD_BIN=/path/to/flowd forgectl sync-all <feature>     # lazy spawn
+```
+
+The second line starts it by hand. The third lets the client start it: a
+confined command that finds no socket resolves a `flowd` binary
+([`lazy-spawn.md`](lazy-spawn.md) §3), spawns it and waits for the socket.
+The daemon exits after `idle_timeout_secs` with nothing outstanding.
+
+Every "flowd is not running" refusal names both paths: `systemctl status
+flowd` for the system service and the commands above for this one.
+
+Two first-gate rules apply on a node like this:
+
+- **Setting the trunk branch needs no flowd client when no flowd is
+  configured.** `set-default-branch` is a gate command only on a node that
+  names a flowd (`flowd.socket` or `flowd.endpoint` set). A node that names
+  none has no protected executor to ask, so the command edits the project
+  config locally.
+- **`merge-feature` checks the push credential first.** When the arbiter
+  remote is an ssh remote, flowd verifies `push.key` is a readable file
+  before it touches the private clone. An unusable key refuses with the key
+  path and the cause, and suggests `merge-feature --no-push` (a local-only
+  merge, §7.1).
+
+A refused `merge-feature` for a missing run names both workflow hashes: the
+one the merging checkout computed and the one(s) already recorded for that
+commit, with the config file the merging side read. A run made from a
+feature worktree whose CI config differs from trunk records under the
+worktree's hash. The pinning is deliberate and is not weakened: merge from a
+checkout whose config matches the run, or re-run `sync-all` there.
+
+**Bootstrapping the first CI config.** The gate is pinned to trunk's CI
+definition, so a new repository has nothing to pin to. `forgectl bootstrap-ci
+<command>` is the one documented way to land the first config. It refuses
+unless trunk has no `ci.command`, writes `.forgectl.yaml`, and commits it on
+trunk with the trailer `Forgectl-Bootstrap: first-ci-config`. That trailer is
+the evidence that marks the commit as a bootstrap rather than a gated merge.
+After it, trunk has a CI definition and every later change goes through the
+normal gate.
+
 ## 10. What forgectl and workctl change
 
 `forgectl` (`flowd-switch-run-executor`, `flowd-gate-authority`):
