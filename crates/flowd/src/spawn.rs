@@ -101,7 +101,13 @@ pub fn run_step_commands(
     }
 
     for command in &request.commands {
-        let (sandbox_with_env, _env_file) = with_extra_env(sandbox, &request.env)?;
+        let (mut sandbox_with_env, _env_file) = with_extra_env(sandbox, &request.env)?;
+        // Second label: which flowd spawned this (`crate::reconcile`'s
+        // module doc says why reconciliation needs it).
+        sandbox_with_env.docker_args.push("--label".to_string());
+        sandbox_with_env
+            .docker_args
+            .push(crate::reconcile::instance_label());
         let (program, argv) = forge_sandbox::confine_retained(
             &sandbox_with_env,
             &sandbox_workdir,
@@ -246,8 +252,19 @@ fn with_extra_env(
 /// Container ids currently matching `label` (bare `key=value`, or a bare
 /// key to match any value — `docker ps --filter label=<key>`).
 pub fn containers_with_label(label: &str) -> Result<Vec<String>, String> {
+    containers_with_labels(&[label])
+}
+
+/// Container ids carrying *every* label in `labels` (each a bare key or
+/// `key=value`) — one `--filter label=...` per entry; docker ANDs them.
+pub fn containers_with_labels(labels: &[&str]) -> Result<Vec<String>, String> {
+    let mut args = vec!["ps".to_string(), "-aq".to_string()];
+    for label in labels {
+        args.push("--filter".to_string());
+        args.push(format!("label={label}"));
+    }
     let output = Command::new("docker")
-        .args(["ps", "-aq", "--filter", &format!("label={}", label)])
+        .args(&args)
         .output()
         .map_err(|e| format!("cannot run docker ps: {}", e))?;
     if !output.status.success() {

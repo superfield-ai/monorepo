@@ -9,20 +9,38 @@
 //! connection" is enforced by call order, not by anything in this module.
 //!
 //! Scoped narrowly on purpose: the container filter is `label=flowd.run`
-//! (any value) — never any other label, never an unlabeled container, never
-//! a bare `docker ps -aq` — so this can never remove a container something
-//! else on the host is running. A test that pointed this at a scratch
-//! `run_root` and a scratch labeled container proves the label is what
-//! scopes it, not merely that the two happen to agree in the common case
-//! (see this module's tests).
+//! AND `label=flowd.instance=<this flowd's id>` — never any other label,
+//! never an unlabeled container, never a bare `docker ps -aq` — so this can
+//! never remove a container something else on the host is running, and
+//! never one a *different* flowd spawned. That second clause matters when
+//! flowd runs inside a container flowd itself spawned (this repo's own CI
+//! gate: the outer flowd labels the CI container `flowd.run=<run-id>` and
+//! mounts the docker socket into it). Before the instance label existed,
+//! a flowd started inside that container matched the container it was
+//! running in and `docker rm -f`'d its own host mid-suite. Two defenses
+//! now stand between reconciliation and that outcome:
+//!
+//! 1. the instance label ([`INSTANCE_LABEL_KEY`], value from
+//!    [`instance_id`]): a container another flowd labeled never matches;
+//! 2. the self-guard ([`own_container_id`]): a container whose id is this
+//!    process's own is skipped (and logged) even if it *does* match.
+//!
+//! A test that pointed this at a scratch `run_root` and a scratch labeled
+//! container proves the labels are what scope it, not merely that the two
+//! happen to agree in the common case (see this module's tests).
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// What one reconciliation pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReconcileReport {
-    /// Container ids removed because they carried `flowd.run` (any value).
+    /// Container ids removed because they carried `flowd.run` and this
+    /// instance's `flowd.instance`.
     pub removed_containers: Vec<String>,
+    /// Container ids that matched but were left alone because they are the
+    /// container this very process runs inside (the self-guard).
+    pub skipped_self_containers: Vec<String>,
     /// Entries removed from `run_root`.
     pub removed_run_entries: Vec<String>,
 }
@@ -31,7 +49,110 @@ pub struct ReconcileReport {
 /// (`flowd.run=<run-id>`) — `docs/technical/daemon.md` §6 step 6.
 pub const RUN_LABEL_KEY: &str = "flowd.run";
 
-/// Remove every container labeled `flowd.run` (regardless of value) and
+/// The second label key every container flowd spawns carries
+/// (`flowd.instance=<id>`), naming *which* flowd spawned it. Reconciliation
+/// only ever touches containers carrying this process's own value.
+pub const INSTANCE_LABEL_KEY: &str = "flowd.instance";
+
+static INSTANCE_ID: OnceLock<String> = OnceLock::new();
+
+/// Derive the stable instance id for a flowd whose `run_root` is `run_root`:
+/// a hash of the canonical path (the raw path if it cannot be canonicalized
+/// yet, e.g. on a fresh boot before `run_root` exists). Two flowd starts
+/// against the same installation agree; two installations (or a scratch
+/// test install and a real one) do not.
+pub fn instance_id_for(run_root: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let canonical = std::fs::canonicalize(run_root).unwrap_or_else(|_| run_root.to_path_buf());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Pin this process's instance id to the one derived from `run_root`.
+/// `main.rs` calls this once, before anything spawns a container or
+/// reconciles. Idempotent: a second call keeps the first value.
+pub fn install_instance_id(run_root: &Path) -> &'static str {
+    INSTANCE_ID.get_or_init(|| instance_id_for(run_root))
+}
+
+/// This process's instance id. If [`install_instance_id`] was never called
+/// (library callers and in-process tests), a per-process id is used, which
+/// still scopes any reconciliation this process runs to containers this
+/// same process spawned.
+pub fn instance_id() -> &'static str {
+    INSTANCE_ID.get_or_init(|| format!("pid-{}", std::process::id()))
+}
+
+/// The full `flowd.instance=<id>` label for this process.
+pub fn instance_label() -> String {
+    format!("{INSTANCE_LABEL_KEY}={}", instance_id())
+}
+
+fn hex_id(token: &str) -> Option<&str> {
+    let len = token.len();
+    if (12..=64).contains(&len) && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+/// Pull a docker container id out of one line of `/proc/self/cgroup` or
+/// `/proc/self/mountinfo`: the first path segment that is a 64-hex id
+/// (optionally with a `docker-` prefix and `.scope` suffix, systemd's
+/// cgroup naming).
+fn container_id_in(line: &str) -> Option<String> {
+    for segment in line.split(['/', ' ', ':']) {
+        let segment = segment
+            .strip_prefix("docker-")
+            .unwrap_or(segment)
+            .strip_suffix(".scope")
+            .unwrap_or(segment);
+        if segment.len() == 64 {
+            if let Some(id) = hex_id(segment) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The id of the docker container this process runs inside, if any:
+/// `/proc/self/cgroup`, then `/proc/self/mountinfo` (cgroup v2 hosts often
+/// show only `0::/` in the former, while the latter still names
+/// `/docker/containers/<id>/` for the mounted `/etc/hostname` etc.), then
+/// the hostname, which docker sets to the short container id — accepted
+/// only when `/.dockerenv` exists, so a plain host with a hex-looking
+/// hostname is not mistaken for a container.
+pub fn own_container_id() -> Option<String> {
+    for proc_file in ["/proc/self/cgroup", "/proc/self/mountinfo"] {
+        if let Ok(text) = std::fs::read_to_string(proc_file) {
+            if let Some(id) = text.lines().find_map(container_id_in) {
+                return Some(id);
+            }
+        }
+    }
+    if Path::new("/.dockerenv").exists() {
+        let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+            .ok()?;
+        return hex_id(hostname.trim()).map(str::to_string);
+    }
+    None
+}
+
+/// Whether `candidate` (a short or long container id) names the same
+/// container as `own` (likewise). Docker prints 12-char ids from `ps -q`
+/// and 64-char ones elsewhere, so either may be a prefix of the other.
+pub fn is_own_container(candidate: &str, own: &str) -> bool {
+    !candidate.is_empty()
+        && !own.is_empty()
+        && (candidate.starts_with(own) || own.starts_with(candidate))
+}
+
+/// Remove every container labeled `flowd.run` AND this instance's
+/// `flowd.instance` (except the container this process itself runs in) and
 /// empty `run_root`. Best-effort per entry — one failure does not stop the
 /// rest, because a startup routine that gives up after the first stubborn
 /// container would leave the others (and the whole of `run_root`) exactly
@@ -41,10 +162,27 @@ pub const RUN_LABEL_KEY: &str = "flowd.run";
 /// retried never — this mirrors `daemon.md`'s own framing of reconciliation
 /// as cleanup, not as a second self-check.
 pub fn reconcile_orphans(run_root: &Path) -> Result<ReconcileReport, String> {
+    reconcile_orphans_as(run_root, own_container_id().as_deref())
+}
+
+/// [`reconcile_orphans`] with the self-guard's "this process's own
+/// container id" supplied by the caller instead of detected — what the
+/// guard's test uses to stand inside a container it created.
+pub fn reconcile_orphans_as(run_root: &Path, own: Option<&str>) -> Result<ReconcileReport, String> {
     let mut report = ReconcileReport::default();
 
-    let ids = crate::spawn::containers_with_label(RUN_LABEL_KEY)?;
+    let ids = crate::spawn::containers_with_labels(&[RUN_LABEL_KEY, &instance_label()])?;
     for id in ids {
+        if let Some(own) = own {
+            if is_own_container(&id, own) {
+                eprintln!(
+                    "flowd: reconcile: skipping container {id}: it is the container this flowd \
+                     itself is running in"
+                );
+                report.skipped_self_containers.push(id);
+                continue;
+            }
+        }
         if crate::spawn::remove_container(&id).is_ok() {
             report.removed_containers.push(id);
         }
@@ -286,35 +424,34 @@ mod tests {
                 .as_nanos()
         );
         // A labeled, retained (no --rm) container — the exact shape a
-        // crashed flowd would leave behind mid-run.
-        let labeled = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--label",
-                &format!("{}={}", RUN_LABEL_KEY, label_value),
-                "alpine:3",
-                "sleep",
-                "300",
-            ])
-            .output()
-            .expect("docker run");
-        assert!(labeled.status.success(), "{:?}", labeled);
-        let labeled_id = String::from_utf8_lossy(&labeled.stdout).trim().to_string();
+        // crashed flowd would leave behind mid-run — carrying both labels
+        // *this* flowd would have put on it.
+        let labeled_id = run_sleeper(&[
+            &format!("{}={}", RUN_LABEL_KEY, label_value),
+            &instance_label(),
+        ]);
+
+        // A `flowd.run`-labeled container some *other* flowd spawned (a
+        // different instance value) — must survive reconciliation. This is
+        // the shape of the CI container flowd itself runs inside.
+        let foreign_id = run_sleeper(&[
+            &format!("{}={}", RUN_LABEL_KEY, label_value),
+            &format!("{INSTANCE_LABEL_KEY}=some-other-flowd"),
+        ]);
 
         // An unrelated, unlabeled container — must survive reconciliation.
-        let unlabeled = Command::new("docker")
-            .args(["run", "-d", "alpine:3", "sleep", "300"])
-            .output()
-            .expect("docker run");
-        assert!(unlabeled.status.success(), "{:?}", unlabeled);
-        let unlabeled_id = String::from_utf8_lossy(&unlabeled.stdout)
-            .trim()
-            .to_string();
+        let unlabeled_id = run_sleeper(&[]);
 
         let dir = scratch_dir("labeled-container");
         let run_root = dir.join("runs");
         let report = reconcile_orphans(&run_root).unwrap();
+
+        let cleanup = || {
+            for id in [&foreign_id, &unlabeled_id] {
+                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        };
 
         if !report
             .removed_containers
@@ -325,10 +462,7 @@ mod tests {
                 .args(["ps", "-aq", "--filter", &format!("id={}", labeled_id)])
                 .output()
                 .unwrap();
-            let _ = Command::new("docker")
-                .args(["rm", "-f", &unlabeled_id])
-                .output();
-            std::fs::remove_dir_all(&dir).ok();
+            cleanup();
             if String::from_utf8_lossy(&still_there.stdout)
                 .trim()
                 .is_empty()
@@ -348,21 +482,152 @@ mod tests {
         // `docker ps -aq` reports short (12-char) ids; `docker run -d`
         // prints the full 64-char id — compare by prefix rather than
         // requiring an exact match.
-        let still_there = Command::new("docker")
-            .args(["ps", "-aq", "--filter", &format!("id={}", unlabeled_id)])
-            .output()
-            .unwrap();
+        let unlabeled_survived = container_exists(&unlabeled_id);
+        let foreign_survived = container_exists(&foreign_id);
+        cleanup();
         assert!(
-            !String::from_utf8_lossy(&still_there.stdout)
-                .trim()
-                .is_empty(),
+            unlabeled_survived,
             "an unlabeled container must survive reconciliation"
         );
-
-        let _ = Command::new("docker")
-            .args(["rm", "-f", &unlabeled_id])
-            .output();
-        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            foreign_survived,
+            "a flowd.run container with another flowd's instance label must survive \
+             reconciliation: {report:?}"
+        );
         Ok(())
+    }
+
+    /// `docker run -d alpine sleep 300` with `labels` (each `key=value`);
+    /// returns the full container id.
+    fn run_sleeper(labels: &[&str]) -> String {
+        let mut args = vec!["run", "-d"];
+        for label in labels {
+            args.push("--label");
+            args.push(label);
+        }
+        args.extend(["alpine:3", "sleep", "300"]);
+        let output = Command::new("docker")
+            .args(&args)
+            .output()
+            .expect("docker run");
+        assert!(output.status.success(), "{:?}", output);
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn container_exists(id: &str) -> bool {
+        let output = Command::new("docker")
+            .args(["ps", "-aq", "--filter", &format!("id={id}")])
+            .output()
+            .unwrap();
+        !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+    }
+
+    /// The docker-less half of scoping: the instance id is a pure function
+    /// of the run_root path (same path, same id; different path, different
+    /// id), and the one this process uses is pinned once.
+    #[test]
+    fn instance_id_is_stable_per_run_root_and_pinned_per_process() {
+        let dir = scratch_dir("instance-id");
+        let a = dir.join("runs");
+        std::fs::create_dir_all(&a).unwrap();
+        assert_eq!(instance_id_for(&a), instance_id_for(&a));
+        assert_ne!(instance_id_for(&a), instance_id_for(&dir.join("other")));
+        assert_eq!(instance_id_for(&a).len(), 16);
+        // A symlinked alias of the same directory agrees — canonical path.
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        assert_eq!(instance_id_for(&a), instance_id_for(&alias));
+
+        let first = instance_id().to_string();
+        assert_eq!(instance_id(), first);
+        assert_eq!(install_instance_id(&a), first);
+        assert_eq!(instance_label(), format!("{INSTANCE_LABEL_KEY}={first}"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The self-guard's id parsing, with no docker and no `/proc` needed:
+    /// the shapes `/proc/self/cgroup` and `/proc/self/mountinfo` take on
+    /// cgroup v1, cgroup v2 + systemd, and a docker-in-docker host.
+    #[test]
+    fn own_container_id_parsing_recognizes_docker_cgroup_and_mountinfo_shapes() {
+        let id = "a".repeat(32) + &"b".repeat(32);
+        assert_eq!(
+            container_id_in(&format!("12:memory:/docker/{id}")),
+            Some(id.clone())
+        );
+        assert_eq!(
+            container_id_in(&format!("0::/system.slice/docker-{id}.scope")),
+            Some(id.clone())
+        );
+        assert_eq!(
+            container_id_in(&format!(
+                "1234 567 0:1 /containers/{id}/hostname /etc/hostname rw - ext4 /dev/sda1 rw"
+            )),
+            Some(id.clone())
+        );
+        assert_eq!(container_id_in("0::/"), None);
+        assert_eq!(
+            container_id_in("12:memory:/user.slice/session-1.scope"),
+            None
+        );
+
+        assert!(is_own_container(&id[..12], &id));
+        assert!(is_own_container(&id, &id[..12]));
+        assert!(!is_own_container(&"c".repeat(12), &id));
+        assert!(!is_own_container("", &id));
+        assert!(!is_own_container(&id, ""));
+    }
+
+    /// The self-guard against real docker: a container carrying exactly
+    /// this process's labels — one `reconcile_orphans` would otherwise
+    /// remove — is skipped and reported as skipped when its id is the one
+    /// this process runs inside. The "inside" part is supplied through
+    /// `reconcile_orphans_as`, since this test process is (usually) not
+    /// itself inside the container it creates; the decision taken is the
+    /// production one. A second, sibling container with the same labels is
+    /// still removed, proving the guard is per-id, not a blanket skip.
+    #[test]
+    fn the_self_guard_skips_the_container_this_process_runs_in() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let _lock = lock_against_concurrent_real_flowd_starts();
+        let run_label = format!("{RUN_LABEL_KEY}=self-guard-{}", std::process::id());
+        let own = run_sleeper(&[&run_label, &instance_label()]);
+        let sibling = run_sleeper(&[&run_label, &instance_label()]);
+
+        let dir = scratch_dir("self-guard");
+        let report = reconcile_orphans_as(&dir.join("runs"), Some(&own[..12])).unwrap();
+
+        let own_survived = container_exists(&own);
+        let sibling_survived = container_exists(&sibling);
+        for id in [&own, &sibling] {
+            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(own_survived, "{report:?}");
+        assert!(!sibling_survived, "{report:?}");
+        assert!(
+            report
+                .skipped_self_containers
+                .iter()
+                .any(|id| own.starts_with(id.as_str())),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .removed_containers
+                .iter()
+                .any(|id| sibling.starts_with(id.as_str())),
+            "{report:?}"
+        );
+
+        // When this process *is* in a container, `own_container_id` must
+        // report an id docker would recognise.
+        if let Some(real) = own_container_id() {
+            assert!(hex_id(&real).is_some(), "{real}");
+        }
     }
 }

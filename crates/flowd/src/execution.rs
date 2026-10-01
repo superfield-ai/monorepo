@@ -157,6 +157,11 @@ pub struct AttemptEngine {
     degraded: Arc<AtomicBool>,
     max_output_bytes: u64,
     receipt_key: Option<Arc<crate::receipt::ReceiptKey>>,
+    /// How often [`AttemptEngine::start_reaper`]'s thread wakes to abandon
+    /// expired leases. Production keeps the default; tests shorten it so a
+    /// "lease expired, slot freed" assertion is not a race against a fixed
+    /// sleep under a loaded CI host.
+    reaper_interval: std::time::Duration,
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
     install_profile: forge_flowd_protocol::InstallProfile,
@@ -198,8 +203,15 @@ impl AttemptEngine {
             degraded: Arc::new(AtomicBool::new(false)),
             max_output_bytes: crate::output::DEFAULT_MAX_OUTPUT_BYTES,
             receipt_key: None,
+            reaper_interval: std::time::Duration::from_secs(5),
             install_profile: forge_flowd_protocol::InstallProfile::default(),
         }
+    }
+
+    /// Set how often the background reaper wakes (tests). Default 5s.
+    pub fn with_reaper_interval(mut self, interval: std::time::Duration) -> Self {
+        self.reaper_interval = interval;
+        self
     }
 
     /// Inject a dedicated Ed25519 receipt signing key (§7.2).
@@ -379,8 +391,9 @@ impl AttemptEngine {
 
     pub fn start_reaper(self: &std::sync::Arc<Self>) {
         let engine = std::sync::Arc::clone(self);
+        let interval = self.reaper_interval;
         std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::thread::sleep(interval);
             let now = (engine.clock)();
             if let Ok(attempts) = engine.durable.list_attempts() {
                 for mut record in attempts {
