@@ -12,7 +12,7 @@
 //! generation `g`. This module makes the counter survive restarts so a
 //! replayed admission can be compared with a later revocation.
 
-use super::{write_atomic, DurableError, DurableStoreInner};
+use super::{write_atomic_at, Boundary, DurableError, DurableStoreInner};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -45,7 +45,11 @@ pub(super) fn load(storage_dir: &Path) -> Option<u64> {
 pub(super) fn persist(storage_dir: &Path, generation: u64) -> Result<(), DurableError> {
     let data = serde_json::to_vec_pretty(&PolicyGenerationFile { generation })
         .map_err(|e| DurableError::Serialization(e.to_string()))?;
-    write_atomic(&policy_generation_path(storage_dir), &data)?;
+    write_atomic_at(
+        Boundary::PolicyGeneration,
+        &policy_generation_path(storage_dir),
+        &data,
+    )?;
     Ok(())
 }
 

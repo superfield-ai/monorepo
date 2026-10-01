@@ -3,7 +3,7 @@
 //! rebuilt from it on reopen.
 
 use forge_flowd_proto_grpc::durable::{
-    set_admission_crash_point, sha256_digest, AdmissionCrashPoint, AdmissionRecord,
+    arm_fault, disarm_faults, sha256_digest, AdmissionRecord, FaultKind, FaultPoint,
     StoredCredentialVersion, StoredIdempotencyRecord, StoredOneAction, StoredOperationRecord,
     StoredSession,
 };
@@ -75,9 +75,9 @@ fn crash_after_commit_before_publish_is_recovered_on_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let (store, token) = store_with_one_action(tmp.path());
 
-    set_admission_crash_point(Some(AdmissionCrashPoint::AfterCommit));
+    arm_fault(FaultPoint::AdmissionRecordAfter, FaultKind::Crash);
     let err = admit(&store, &token, KEY).expect_err("simulated crash");
-    set_admission_crash_point(None);
+    assert_eq!(disarm_faults().len(), 1);
     assert_eq!(err, tonic::Code::Internal);
 
     // The canonical record is on disk; no derived operation file was written.
@@ -129,9 +129,9 @@ fn crash_before_commit_admits_nothing_and_keeps_credential_usable() {
     let tmp = tempfile::tempdir().unwrap();
     let (store, token) = store_with_one_action(tmp.path());
 
-    set_admission_crash_point(Some(AdmissionCrashPoint::BeforeCommit));
+    arm_fault(FaultPoint::AdmissionRecordBefore, FaultKind::Crash);
     let err = admit(&store, &token, KEY).expect_err("simulated crash");
-    set_admission_crash_point(None);
+    assert_eq!(disarm_faults().len(), 1);
     assert_eq!(err, tonic::Code::Internal);
     assert!(admission_files(tmp.path()).is_empty());
 

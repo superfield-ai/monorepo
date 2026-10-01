@@ -30,10 +30,7 @@ pub mod pushes;
 pub mod recovery;
 pub mod sessions;
 pub mod types;
-pub use admission::{
-    set_admission_crash_point, AdmissionCrashPoint, AdmissionRecord, ConsumedOneAction,
-    ReservedResources,
-};
+pub use admission::{AdmissionRecord, ConsumedOneAction, ReservedResources};
 pub use policy::{INITIAL_POLICY_GENERATION, POLICY_GENERATION_FILE};
 pub use recovery::{RecoveryMarker, RecoveryResolution, RECOVERY_MARKER_FILE};
 pub use types::*;
@@ -346,17 +343,18 @@ impl DurableStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.audit_path)?;
-
         let line = serde_json::to_string(&record)
             .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.flush()?;
-        file.sync_all()?;
+        guarded_write(Boundary::AuditAppend, || {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.audit_path)?;
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.flush()?;
+            file.sync_all()
+        })?;
         Ok(())
     }
 
@@ -442,7 +440,7 @@ impl DurableStore {
             let op_path = ops_dir.join(format!("{}.json", op_id));
             let data = serde_json::to_vec_pretty(&record)
                 .map_err(|e| DurableError::Serialization(e.to_string()))?;
-            write_atomic(&op_path, &data)?;
+            write_atomic_at(Boundary::OperationLifecycle, &op_path, &data)?;
 
             let parent_id = inner
                 .sessions
@@ -689,7 +687,8 @@ impl DurableStore {
                 "policy generation advanced during admission; retry",
             ));
         }
-        admission::crash_check(AdmissionCrashPoint::BeforeCommit)?;
+        let crashed = |e: std::io::Error| Status::internal(e.to_string());
+        fault_check(Boundary::AdmissionRecord.before()).map_err(crashed)?;
         if let Err(e) = record.commit(&self.storage_dir) {
             if e.renamed {
                 // Rename landed, directory sync did not: the record may or
@@ -707,7 +706,7 @@ impl DurableStore {
             // Failure before rename: nothing committed, retry allowed.
             return Err(Status::internal(e.to_string()));
         }
-        admission::crash_check(AdmissionCrashPoint::AfterCommit)?;
+        fault_check(Boundary::AdmissionRecord.after()).map_err(crashed)?;
 
         // 2. Publish to every in-memory index while still holding the lock.
         //    From here on the admission is a fact; derived writes may only
@@ -721,7 +720,10 @@ impl DurableStore {
             .join(format!("{}.json", op_id));
         let derived = serde_json::to_vec_pretty(&op_record)
             .map_err(|e| DurableError::Serialization(e.to_string()))
-            .and_then(|data| write_atomic(&op_path, &data).map_err(DurableError::Io));
+            .and_then(|data| {
+                write_atomic_at(Boundary::AdmissionOperation, &op_path, &data)
+                    .map_err(DurableError::Io)
+            });
         if let Err(e) = derived {
             tracing::warn!(
                 operation_id = %op_id,
@@ -825,7 +827,7 @@ impl DurableStore {
             .join(format!("{}.json", op_id));
         let op_data = serde_json::to_vec_pretty(&record)
             .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&op_path, &op_data)?;
+        write_atomic_at(Boundary::OperationLifecycle, &op_path, &op_data)?;
 
         // Update idempotency record on terminal status
         if is_terminal {
@@ -914,7 +916,7 @@ impl DurableStore {
             .join(format!("{}.json", op_id));
         let op_data = serde_json::to_vec_pretty(&record)
             .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&op_path, &op_data)?;
+        write_atomic_at(Boundary::OperationLifecycle, &op_path, &op_data)?;
 
         Ok(())
     }
@@ -1016,7 +1018,7 @@ impl DurableStore {
             .join(format!("{}.json", op_id));
         let data = serde_json::to_vec_pretty(&record)
             .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&op_path, &data)?;
+        write_atomic_at(Boundary::OperationLifecycle, &op_path, &data)?;
 
         Ok(new_expiry)
     }
@@ -1058,7 +1060,7 @@ impl DurableStore {
             .join(format!("{}.json", op_id));
         let data = serde_json::to_vec_pretty(&record)
             .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&op_path, &data)?;
+        write_atomic_at(Boundary::OperationLifecycle, &op_path, &data)?;
 
         drop(inner);
 

@@ -3,7 +3,8 @@
 //! the record exactly once.
 
 use forge_flowd_proto_grpc::durable::{
-    set_parent_sync_fault, AdmissionRecord, DurableError, RecoveryMarker, RECOVERY_MARKER_FILE,
+    arm_fault, disarm_faults, AdmissionRecord, DurableError, FaultKind, FaultPoint, RecoveryMarker,
+    RECOVERY_MARKER_FILE,
 };
 use forge_flowd_proto_grpc::{DurableConfig, DurableStore};
 use forge_flowd_protocol::{OperationId, OperationStatus, SessionConstraints};
@@ -72,9 +73,9 @@ fn trigger_ambiguous_commit(
     store: &DurableStore,
     token: &str,
 ) -> (PathBuf, AdmissionRecord) {
-    set_parent_sync_fault(true);
+    arm_fault(FaultPoint::AdmissionRecordBefore, FaultKind::DirectorySync);
     let (code, message) = admit(store, token, KEY).expect_err("ambiguous commit must fail");
-    set_parent_sync_fault(false);
+    assert_eq!(disarm_faults().len(), 1);
 
     assert_eq!(code, tonic::Code::Unavailable);
     assert!(message.contains("recovery required"), "{message}");

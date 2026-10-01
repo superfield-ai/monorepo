@@ -10,9 +10,9 @@
 //! here performs a read-lock check followed by a separate write-lock write.
 
 use super::{
-    generate_credential, policy, sha256_digest, write_atomic, AuditRecord, AuthorizedContext,
-    DurableError, DurableStore, DurableStoreInner, SessionRevocation, StoredCredentialVersion,
-    StoredOneAction, StoredSession,
+    generate_credential, policy, sha256_digest, write_atomic_at, AuditRecord, AuthorizedContext,
+    Boundary, DurableError, DurableStore, DurableStoreInner, SessionRevocation,
+    StoredCredentialVersion, StoredOneAction, StoredSession,
 };
 use forge_flowd_protocol::{BearerToken, OperationStatus, SessionConstraints, SessionInfo};
 use std::collections::HashSet;
@@ -42,7 +42,11 @@ impl DurableStore {
     fn write_session_file(&self, session: &StoredSession) -> Result<(), DurableError> {
         let data = serde_json::to_vec_pretty(session)
             .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&self.session_path(&session.session_id), &data)?;
+        write_atomic_at(
+            Boundary::SessionRecord,
+            &self.session_path(&session.session_id),
+            &data,
+        )?;
         Ok(())
     }
 
@@ -211,7 +215,7 @@ impl DurableStore {
                 let op_path = ops_dir.join(format!("{}.json", op.operation_id));
                 let data = serde_json::to_vec_pretty(&op)
                     .map_err(|e| DurableError::Serialization(e.to_string()))?;
-                write_atomic(&op_path, &data)?;
+                write_atomic_at(Boundary::OperationLifecycle, &op_path, &data)?;
             }
         }
         Ok(())
