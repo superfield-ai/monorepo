@@ -1,4 +1,4 @@
-use forge_flowd_proto_grpc::{DurableConfig, DurableStore};
+use flowd_authority::{DurableConfig, DurableStore};
 use forge_flowd_protocol::SessionConstraints;
 use std::sync::{Arc, Barrier};
 
@@ -11,9 +11,9 @@ fn store_with_operator() -> (DurableStore, String) {
     (store, raw)
 }
 
-fn run_concurrently<F>(f: F) -> Vec<Result<(String, bool), tonic::Code>>
+fn run_concurrently<F>(f: F) -> Vec<Result<(String, bool), flowd_authority::Code>>
 where
-    F: Fn(usize) -> Result<(String, bool), tonic::Code> + Send + Sync + 'static,
+    F: Fn(usize) -> Result<(String, bool), flowd_authority::Code> + Send + Sync + 'static,
 {
     let f = Arc::new(f);
     let barrier = Arc::new(Barrier::new(THREADS));
@@ -89,5 +89,5 @@ fn one_action_credential_admits_exactly_one() {
     assert!(results
         .iter()
         .filter_map(|r| r.as_ref().err())
-        .all(|c| *c == tonic::Code::PermissionDenied));
+        .all(|c| *c == flowd_authority::Code::PermissionDenied));
 }

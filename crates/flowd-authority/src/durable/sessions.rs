@@ -14,11 +14,11 @@ use super::{
     Boundary, DurableError, DurableStore, DurableStoreInner, SessionRevocation,
     StoredCredentialVersion, StoredOneAction, StoredSession,
 };
+use crate::status::Status;
 use forge_flowd_protocol::{BearerToken, OperationStatus, SessionConstraints, SessionInfo};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use subtle::ConstantTimeEq;
-use tonic::Status;
 use uuid::Uuid;
 
 fn now_secs() -> u64 {

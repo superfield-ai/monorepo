@@ -1,9 +1,12 @@
-use forge_flowd_proto_grpc::durable::{arm_fault, disarm_faults, FaultKind, FaultPoint};
-use forge_flowd_proto_grpc::{DurableConfig, DurableStore};
+use flowd_authority::durable::{arm_fault, disarm_faults, FaultKind, FaultPoint};
+use flowd_authority::{DurableConfig, DurableStore};
 
 /// Admit with a fixed key; errors collapse to (code, message) to keep the
 /// Result small for clippy.
-fn admit(store: &DurableStore, token: &str) -> Result<(String, bool), (tonic::Code, String)> {
+fn admit(
+    store: &DurableStore,
+    token: &str,
+) -> Result<(String, bool), (flowd_authority::Code, String)> {
     store
         .admit_operation(
             token,
@@ -33,7 +36,7 @@ fn failed_parent_sync_rejects_admission_and_publishes_no_index_entry() {
         admit(&store, &token).expect_err("admission must fail when directory sync fails");
     assert_eq!(disarm_faults().len(), 1);
 
-    assert_eq!(code, tonic::Code::Unavailable);
+    assert_eq!(code, flowd_authority::Code::Unavailable);
     assert!(message.contains("sync"), "unexpected message: {}", message);
     assert!(
         message.contains("recovery required"),
@@ -65,7 +68,7 @@ fn failed_parent_sync_rejects_credential_rotation() {
         .code();
     assert_eq!(disarm_faults().len(), 1);
 
-    assert_eq!(code, tonic::Code::Internal);
+    assert_eq!(code, flowd_authority::Code::Internal);
     // The old credential must still resolve: nothing was rotated in memory.
     store.rotate_credential(token.as_str(), 0).unwrap();
 }

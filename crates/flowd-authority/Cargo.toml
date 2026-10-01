@@ -1,0 +1,27 @@
+[package]
+name = "flowd-authority"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "flowd_authority"
+path = "src/lib.rs"
+
+# The durable authority domain: admission, sessions, validation, recovery,
+# policy generation and crash hooks. Transport-neutral by construction: no
+# tonic, prost or hyper, no vendor or plan crates. `tests/boundary.rs`
+# enforces that rule from `Cargo.toml` metadata.
+[dependencies]
+forge-flowd-protocol = { path = "../flowd-protocol" }
+tokio = { version = "1", features = ["sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
+tracing = "0.1"
+ring = "0.17"
+subtle = "2.6"
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }

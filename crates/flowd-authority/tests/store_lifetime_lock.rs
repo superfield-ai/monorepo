@@ -1,7 +1,7 @@
 //! A second flowd process on the same durable store must be refused by the
 //! store itself, not only by the socket bind.
 
-use forge_flowd_proto_grpc::{DurableConfig, DurableError, DurableStore};
+use flowd_authority::{DurableConfig, DurableError, DurableStore};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

@@ -8,8 +8,9 @@ pub mod pb {
 
 mod convert;
 use convert::{execution_state_from_record, non_empty};
-pub mod durable;
+pub use flowd_authority::durable;
 pub mod session;
+pub mod status;
 pub use durable::{
     AuditRecord, DurableConfig, DurableError, DurableStore, Refusal, RequestPolicy, RunRequest,
     ValidatedRequest,
@@ -34,6 +35,7 @@ use pb::{
     SubmitRunResponse, WatchOperationRequest, WatchOperationResponse,
 };
 pub use session::{AuthorizedContext, SessionStore, StoredSession};
+pub use status::{grpc_status, grpc_status_from_durable, grpc_status_from_refusal};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
