@@ -17,7 +17,7 @@
 //!
 //! Auth data lives in the `auth` PostgreSQL schema on the single shared
 //! Postgres instance.  The `auth` schema is created by the migration in
-//! `crates/sf-auth/src/migrations/0001_auth_schema.sql`.
+//! the master seed (`crates/sf-db/seed/schema.sql`).
 //!
 //! See `docs/architecture.md` §Single-Instance Database Schema Layout and
 //! §RLS policies are scoped per schema.

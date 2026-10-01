@@ -19,11 +19,11 @@
 //! - [`provisioner::PostgresProvisioner`]: seam interface for starting and
 //!   stopping the local Postgres container (daemon lifecycle — issue #489).
 //!   No-op stub: [`provisioner::TestProvisioner`].
-//! - [`migrate::run_migrations`]: in-process migration runner that applies all
-//!   component schemas in dependency order against the live instance — called
-//!   after the Postgres health gate passes and before the HTTP server binds
-//!   (issue #670). Mirrors `packages/db/migrator.ts` so both runners are
-//!   interchangeable against the same database.
+//! - [`migrate::run_migrations`]: applies the one idempotent master seed
+//!   (`seed/schema.sql`) against the live instance and checks the schema
+//!   version recorded in the database against [`migrate::SCHEMA_VERSION`] —
+//!   called after the Postgres health gate passes and before the HTTP server
+//!   binds (issue #670).
 //! - [`change`]: the Change lifecycle and validation-gate state machine (issue
 //!   #707). [`change::ChangeState`] models the PRD §6 lifecycle
 //!   (`draft → validating → awaiting-approval → merged | rejected | abandoned`)
@@ -101,7 +101,8 @@ pub use change::{
 };
 pub use config::DbConfig;
 pub use migrate::{
-    apply_migrations, discover_migrations, repo_root, run_migrations, Migration, MigrationError,
+    apply_seed, check_schema_version, recorded_version, run_migrations, seed_sql, MigrationError,
+    SCHEMA_VERSION,
 };
 pub use page_query::{fetch_page_content, PageQueryError, KNOWN_PAGES};
 pub use page_revision::{insert_page_revision, PageRevisionError};

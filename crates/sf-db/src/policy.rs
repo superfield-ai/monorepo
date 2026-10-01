@@ -20,7 +20,7 @@
 //!   change's [`RiskLevel`] to a [`MergeDecision`] (autonomous-ship vs
 //!   approval-required), the heart of the merge gate.
 //! - The persistence path against the `forge` schema
-//!   (`crates/sf-db/migrations/0005_policy_engine.sql`): [`insert_policy`],
+//!   (the master seed (`crates/sf-db/seed/schema.sql`)): [`insert_policy`],
 //!   [`fetch_policy`], [`fetch_active_policy`], [`transition_policy`], and the
 //!   merge-gate entrypoint [`evaluate_change_against_active_policy`].
 //!

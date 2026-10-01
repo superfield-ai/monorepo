@@ -14,7 +14,7 @@
 //!
 //! Sessions live in the `auth` PostgreSQL schema.  The migration that creates
 //! the schema and tables is at
-//! `crates/sf-auth/src/migrations/0001_auth_schema.sql`.
+//! the master seed (`crates/sf-db/seed/schema.sql`).
 //!
 //! See `docs/architecture.md` §Single-Instance Database Schema Layout.
 

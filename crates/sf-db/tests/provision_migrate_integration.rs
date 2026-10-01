@@ -104,64 +104,40 @@ async fn provisions_postgres_migrates_and_connects_with_no_external_url() {
         .await
         .expect("connect to provisioned pg");
 
-    // The nexum schema requires the pgvector extension. When it is not
-    // installed on this host (outside issue #670's scope), restrict discovery
-    // to the substrate (sf-db) migrations so the boot mechanics are still
-    // exercised end-to-end.
-    let has_vector = pgvector_available(&bin);
-    let all = sf_db::discover_migrations(&sf_db::repo_root()).expect("discover migrations");
-    let to_apply: Vec<sf_db::Migration> = if has_vector {
-        all
-    } else {
-        eprintln!("pgvector not installed: applying substrate (sf-db) migrations only");
-        all.into_iter()
-            .filter(|m| m.id.starts_with("sf-db/"))
-            .collect()
-    };
+    // The master seed creates the pgvector extension. When it is not installed on this host
+    // (outside issue #670's scope), the provision -> health -> connect mechanics are still proven
+    // above, and the seed itself is proven against a pgvector container by `seed_convergence`.
+    if pgvector_available(&bin) {
+        let changed = sf_db::run_migrations(&pool)
+            .await
+            .expect("the seed should apply against the live instance");
+        assert!(changed, "a fresh cluster must be seeded");
 
-    let applied = sf_db::apply_migrations(&pool, &to_apply)
-        .await
-        .expect("migrations should apply against the live instance");
-    assert!(
-        applied.iter().any(|id| id.starts_with("sf-db/")),
-        "expected substrate migrations applied, got {applied:?}"
-    );
-    if has_vector {
-        // 3. The schema is present: the nexum schema exists and is queryable.
+        // The schema is present: the nexum schema exists and is queryable.
         let row: (i64,) = sqlx::query_as(
             "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 'nexum'",
         )
         .fetch_one(&pool)
         .await
         .expect("query nexum schema presence");
-        assert_eq!(row.0, 1, "nexum schema must exist after migration");
+        assert_eq!(row.0, 1, "nexum schema must exist after the seed");
+
+        // The version is recorded, and the versioned check passes.
+        let version: (i32,) = sqlx::query_as("SELECT version FROM schema_meta")
+            .fetch_one(&pool)
+            .await
+            .expect("schema_meta queryable");
+        assert_eq!(version.0, sf_db::SCHEMA_VERSION);
+        sf_db::check_schema_version(&pool)
+            .await
+            .expect("version check passes");
+
+        // Re-running is a no-op (idempotent).
+        let again = sf_db::run_migrations(&pool).await.expect("re-run the seed");
+        assert!(!again, "a second run must have nothing to do");
     } else {
-        // The substrate schema (workspaces) is present.
-        let row: (i64,) = sqlx::query_as(
-            "SELECT count(*) FROM information_schema.tables \
-             WHERE table_name = 'workspaces'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("query workspaces table presence");
-        assert!(row.0 >= 1, "substrate workspaces table must exist");
+        eprintln!("pgvector not installed: skipping the seed on the host cluster");
     }
-
-    // schema_migrations recorded the applied ids (idempotency tracking).
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM schema_migrations")
-        .fetch_one(&pool)
-        .await
-        .expect("schema_migrations queryable");
-    assert!(
-        count.0 > 0,
-        "schema_migrations should track applied migrations"
-    );
-
-    // Re-running the same set is a no-op (idempotent).
-    let again = sf_db::apply_migrations(&pool, &to_apply)
-        .await
-        .expect("re-run migrations");
-    assert!(again.is_empty(), "second migration run must apply nothing");
 
     pool.close().await;
 
@@ -219,30 +195,33 @@ async fn injected_migration_failure_aborts_with_distinct_error_and_no_record() {
     let cfg = sf_db::DbConfig::from_url(&url).expect("cfg");
     let pool = sf_db::connect(&cfg).await.expect("connect");
 
-    // A deliberately invalid migration — distinct from any provisioning fault.
-    let bad = vec![sf_db::Migration {
-        id: "test/0001_intentionally_broken".to_string(),
-        sql: "THIS IS NOT VALID SQL;".to_string(),
-    }];
-
-    let err = sf_db::apply_migrations(&pool, &bad)
+    // A deliberately failing seed — distinct from any provisioning fault. A wrong-shaped cursor
+    // table makes the seed fail, and without pgvector it fails even earlier. Either way it must
+    // roll back whole.
+    sqlx::query("CREATE SCHEMA orchestrator")
+        .execute(&pool)
         .await
-        .expect_err("invalid migration must fail");
+        .expect("setup");
+    sqlx::query("CREATE TABLE orchestrator.gardening_cursor (not_the_cursor INT)")
+        .execute(&pool)
+        .await
+        .expect("setup");
+
+    let err = sf_db::run_migrations(&pool)
+        .await
+        .expect_err("a failing seed must fail");
     match err {
-        sf_db::MigrationError::Apply { id, .. } => {
-            assert_eq!(id, "test/0001_intentionally_broken");
-        }
-        other => panic!("expected MigrationError::Apply, got {other:?}"),
+        sf_db::MigrationError::Seed(_) => {}
+        other => panic!("expected MigrationError::Seed, got {other:?}"),
     }
 
-    // The failed migration was NOT recorded (left for retry after a fix).
-    let recorded: (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM schema_migrations WHERE id = 'test/0001_intentionally_broken'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("query schema_migrations");
-    assert_eq!(recorded.0, 0, "failed migration must not be recorded");
+    // The failed seed recorded no version, so a retry after a fix re-applies it, and the
+    // brain is never served unmigrated.
+    let recorded: (bool,) = sqlx::query_as("SELECT to_regclass('schema_meta') IS NOT NULL")
+        .fetch_one(&pool)
+        .await
+        .expect("query schema_meta presence");
+    assert!(!recorded.0, "a failed seed must not record a version");
 
     pool.close().await;
     provisioner.stop().await.expect("stop");

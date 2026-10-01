@@ -21,7 +21,7 @@
 //! # Schema
 //!
 //! `sharp.runtime_signals` is created by
-//! `crates/sharp/migrations/0004_sharp_runtime_signal.sql`. When that migration
+//! the master seed (`crates/sf-db/seed/schema.sql`). When that migration
 //! has not been applied, [`fetch_recent_runtime_signals`] returns an empty
 //! vector rather than an error, so the loop step cleanly no-ops on a substrate
 //! that predates the signals schema.

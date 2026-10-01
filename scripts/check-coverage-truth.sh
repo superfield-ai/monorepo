@@ -153,11 +153,11 @@ migrated_paths = set()
 if os.path.isfile(migrate_yml):
     with open(migrate_yml, "r", encoding="utf-8") as fh:
         migrate_text = fh.read()
-    # Match quoted path globs like "crates/nexum/migrations/**" or
-    # "crates/sf-auth/src/migrations/**" or "packages/db/migrations/**" and map
-    # them back to their owning crates/* or packages/* unit directory.
+    # Match quoted path globs like "crates/sf-db/seed/**" (the master seed) or
+    # "packages/db/migrations/**" and map them back to their owning crates/* or
+    # packages/* unit directory.
     for m in re.finditer(
-        r'"((?:crates|packages)/[^"/]+)/[^"]*migrations?/', migrate_text
+        r'"((?:crates|packages)/[^"/]+)/[^"]*(?:migrations?|seed)/', migrate_text
     ):
         migrated_paths.add(m.group(1))
 else:
