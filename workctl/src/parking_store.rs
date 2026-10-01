@@ -109,6 +109,10 @@ pub enum RetryPolicy {
     /// Resume when the observable inputs change (or an operator releases the
     /// record); otherwise probe every `probe_secs`.
     AwaitInputsOrOperator { probe_secs: u64 },
+    /// Resume no earlier than a known clock time — the vendor breaker's own
+    /// next-eligible time, for `VendorExhausted` — and, past it, probe every
+    /// `probe_secs` in case that time was wrong.
+    NotBefore { at_secs: u64, probe_secs: u64 },
 }
 
 /// What let a parked feature back into selection.
@@ -169,6 +173,13 @@ impl ParkedRecord {
             RetryPolicy::AwaitPolicyRevision { probe_secs }
             | RetryPolicy::AwaitSpecRevision { probe_secs }
             | RetryPolicy::AwaitInputsOrOperator { probe_secs } => self.last_attempt_at.saturating_add(probe_secs),
+            RetryPolicy::NotBefore { at_secs, probe_secs } => {
+                if at_secs > self.last_attempt_at {
+                    at_secs
+                } else {
+                    self.last_attempt_at.saturating_add(probe_secs)
+                }
+            }
         }
     }
 
@@ -182,7 +193,7 @@ impl ParkedRecord {
             return None;
         }
         Some(match self.retry_policy {
-            RetryPolicy::Backoff { .. } => ResumeTrigger::BackoffElapsed,
+            RetryPolicy::Backoff { .. } | RetryPolicy::NotBefore { .. } => ResumeTrigger::BackoffElapsed,
             _ => ResumeTrigger::ProbeDue,
         })
     }

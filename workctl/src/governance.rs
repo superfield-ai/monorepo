@@ -57,13 +57,13 @@ fn run_batch(
     caller: &str,
     execs: &ExecutionStore,
 ) -> BatchReport {
-    let vendor = match db.vendor_get(&args.vendor) {
-        Some(v) => v.clone(),
-        None => {
+    let resolved = match vendor_policy::resolve_policy(db, &args.vendor) {
+        Ok(r) => r,
+        Err(e) => {
             // Refused, and said so in the status: a round that dispatched
             // nobody because the vendor does not exist used to be
             // indistinguishable from a round in which every agent worked.
-            println!("Vendor not found: {}", args.vendor);
+            println!("{}", e);
             return BatchReport::nothing(CommandOutcome::refused());
         }
     };
@@ -213,7 +213,7 @@ fn run_batch(
         failures += renew_claims_or_stop(db, db_path, &mut items, caller, execs);
 
         // Build this round's prompts serially.
-        let mut round: Vec<(usize, String)> = Vec::new();
+        let mut round: Vec<(usize, forge_agent::policy::FailoverRequest)> = Vec::new();
         for (idx, item) in items.iter_mut().enumerate() {
             if item.finished {
                 continue;
@@ -268,7 +268,34 @@ fn run_batch(
                         println!("[batch] --- prompt for {} ---\n{}\n", item.feature.id, p);
                     }
                     item.steps += 1;
-                    round.push((idx, p));
+                    // The exactly-once request: the execution's recorded
+                    // step count is the visit ordinal (it survives a
+                    // restart; `item.steps` does not), and an `expect: json`
+                    // step asks the policy for a vendor that serves json.
+                    let (step_id, visit, required) = db
+                        .flow_executions
+                        .get(&item.exec_id)
+                        .map(|e| {
+                            let step = db
+                                .flow_get(&e.flow_id)
+                                .and_then(|f| f.steps.iter().find(|s| s.id == e.state.current_step));
+                            (
+                                e.state.current_step.clone(),
+                                e.state.executed.len() as u32 + 1,
+                                step.map(vendor_policy::required_capabilities).unwrap_or_default(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    round.push((
+                        idx,
+                        forge_agent::policy::FailoverRequest {
+                            exec_id: item.exec_id.clone(),
+                            step_id,
+                            step_number: visit,
+                            prompt: p,
+                            required_capabilities: required,
+                        },
+                    ));
                 }
                 Err(e) => {
                     eprintln!("[batch] {}: {}", item.feature.id, e);
@@ -281,25 +308,27 @@ fn run_batch(
             break;
         }
 
-        // The only concurrent part: the agent calls themselves.
-        let replies: Vec<(usize, Result<forge_agent::AgentRun, String>)> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = round
-                    .iter()
-                    .map(|(idx, prompt)| {
-                        let vendor = &vendor;
-                        let opts = forge_agent::InvokeOptions {
-                            timeout: Duration::from_secs(args.timeout),
-                            cwd: items[*idx].cwd.clone(),
-                            sandbox: items[*idx].sandbox.clone(),
-                        };
-                        let idx = *idx;
-                        let prompt = prompt.clone();
-                        scope.spawn(move || (idx, forge_agent::invoke(vendor, &prompt, &opts)))
-                    })
-                    .collect();
-                handles.into_iter().filter_map(|h| h.join().ok()).collect()
-            });
+        // The only concurrent part: the agent calls themselves — each one a
+        // full policy walk (failover, breaker, invocation records) on its
+        // own thread. The sandbox import is left to the serial loop below
+        // (`import_after: false`), for the reason given there.
+        let replies: Vec<(usize, vendor_policy::StepCall)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = round
+                .iter()
+                .map(|(idx, request)| {
+                    let resolved = &resolved;
+                    let opts = forge_agent::InvokeOptions {
+                        timeout: Duration::from_secs(args.timeout),
+                        cwd: items[*idx].cwd.clone(),
+                        sandbox: items[*idx].sandbox.clone(),
+                    };
+                    let idx = *idx;
+                    let request = request.clone();
+                    scope.spawn(move || (idx, vendor_policy::invoke_step_opts(db_path, resolved, &opts, &request, false)))
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
 
         // Apply replies serially.
         for (idx, result) in replies {
@@ -325,34 +354,39 @@ fn run_batch(
                 failures += 1;
                 continue;
             }
-            let run = match result {
-                Ok(run) if run.timed_out => {
-                    eprintln!("[batch] {} timed out after {}s", id, args.timeout);
+            let (reply, duration) = match result {
+                vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, .. } => {
+                    if recovered {
+                        println!("[batch] {} reply recovered from the invocation record ({}), not re-asked", id, vendor_id);
+                    }
+                    (reply, duration)
+                }
+                vendor_policy::StepCall::Exhausted { message, .. } => {
+                    eprintln!("[batch] {} {}", id, message);
                     items[idx].finished = true;
                     failures += 1;
                     continue;
                 }
-                Ok(run) => run,
-                Err(e) => {
-                    eprintln!("[batch] {} vendor error: {}", id, e);
+                vendor_policy::StepCall::Engineering { message } => {
+                    eprintln!("[batch] {} vendor error: {}", id, message);
                     items[idx].finished = true;
                     failures += 1;
                     continue;
                 }
             };
-            let reply = redact_secrets(&run.reply, &redact_names);
+            let reply = redact_secrets(&reply, &redact_names);
             if args.verbose {
                 println!(
                     "[batch] --- reply from {} ({:.1}s) ---\n{}",
                     id,
-                    run.duration.as_secs_f64(),
+                    duration.as_secs_f64(),
                     reply
                 );
             } else {
                 println!(
                     "[batch] {} ({:.1}s): {}",
                     id,
-                    run.duration.as_secs_f64(),
+                    duration.as_secs_f64(),
                     first_line(&reply, 80)
                 );
             }
@@ -794,11 +828,8 @@ fn claim_feature(db: &mut Database, feature_id: &str, caller: &str, now: u64) {
 /// claiming "done" cannot move a feature. `--sync` shells out to the forge to
 /// re-observe reality instead.
 fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> CommandOutcome {
-    if db.vendor_get(&args.vendor).is_none() {
-        println!(
-            "Vendor not found: {}. Run `workctl vendor list`.",
-            args.vendor
-        );
+    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+        println!("{}", e);
         return CommandOutcome::refused();
     }
     if db.flow_get(&args.flow).is_none() {
@@ -1071,11 +1102,8 @@ fn progress_of(db: &Database, id: &str) -> Option<Progress> {
 fn run_loop(db: &mut Database, db_path: &Path, args: LoopArgs, caller: &str) -> CommandOutcome {
     let args_ref = &args;
     let execs = ExecutionStore::at(db_path);
-    if db.vendor_get(&args.vendor).is_none() {
-        println!(
-            "Vendor not found: {}. Run `workctl vendor list`.",
-            args.vendor
-        );
+    if let Err(e) = vendor_policy::resolve_policy(db, &args.vendor) {
+        println!("{}", e);
         return CommandOutcome::refused();
     }
     if db.flow_get(&args.flow).is_none() {
