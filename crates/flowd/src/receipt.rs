@@ -189,6 +189,15 @@ impl ReceiptKey {
         now: u64,
         cleanup_confirmed: bool,
     ) -> Result<ExecutionReceipt, String> {
+        // Passing evidence only from a confirmed Succeeded attempt: never
+        // from Reconciling, Unknown, or anything still in flight.
+        if !record.state().may_emit_success() {
+            return Err(format!(
+                "refusing to sign a receipt: attempt {} is {}, not succeeded",
+                record.execution_id,
+                record.state()
+            ));
+        }
         let step_results: Vec<ReceiptStepResult> = record
             .steps
             .iter()

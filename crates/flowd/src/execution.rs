@@ -55,11 +55,14 @@ use std::sync::{Arc, Mutex, Weak};
 use forge_core::SandboxConfig;
 use forge_flowd_proto_grpc::DurableStore;
 use forge_flowd_protocol::{
-    AttemptRecord, AttemptStatus, AttemptStep, AttemptStepStatus, BeginExecutionIntent,
-    BeginExecutionOutcome, BuildProvenance, CandidateBinding, CandidateRequest, ExecutionBackend,
-    ExecutionManifest, ExecutionSpec, ManifestStep, OperationId, ProtocolError, RegisteredProject,
-    SecretReference, StepSubmissionOutcome, SubmitStepIntent,
+    AttemptRecord, AttemptState, AttemptStatus, AttemptStep, AttemptStepStatus,
+    BeginExecutionIntent, BeginExecutionOutcome, BuildProvenance, CandidateBinding,
+    CandidateRequest, ExecutionBackend, ExecutionManifest, ExecutionSpec, ManifestStep,
+    OperationId, ProtocolError, RegisteredProject, SecretReference, StepSubmissionOutcome,
+    StopCause, SubmitStepIntent,
 };
+
+use crate::attempt_state::RuntimeSupervisor;
 
 /// How one manifest step is executed. The production runner confines the
 /// step in the attempt's image; tests inject a local-process runner so the
@@ -133,35 +136,39 @@ impl StepRunner for ConfinedStepRunner {
 
 /// In-memory engine state rebuilt from the durable store at startup.
 #[derive(Default)]
-struct EngineState {
+pub(crate) struct EngineState {
     /// project_id -> the one active execution attempt holding its slot.
-    reservations: HashMap<String, OperationId>,
+    pub(crate) reservations: HashMap<String, OperationId>,
 }
 
 /// The authority-owned execution engine.
 pub struct AttemptEngine {
     projects: Arc<HashMap<String, RegisteredProject>>,
-    durable: Arc<DurableStore>,
+    pub(crate) durable: Arc<DurableStore>,
     repos_root: PathBuf,
     run_root: PathBuf,
-    state: Mutex<EngineState>,
+    pub(crate) state: Mutex<EngineState>,
     /// Serialize submissions and cancellation for each attempt. Without
     /// this, cancellation could free a slot and delete a workspace while a
     /// submitted step was still running in it.
     attempt_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
-    cancel_locks: Mutex<HashMap<OperationId, Weak<Mutex<()>>>>,
     step_runner: Arc<dyn StepRunner>,
-    docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
-    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
+    pub(crate) docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub(crate) watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
     degraded: Arc<AtomicBool>,
     max_output_bytes: u64,
-    receipt_key: Option<Arc<crate::receipt::ReceiptKey>>,
+    pub(crate) receipt_key: Option<Arc<crate::receipt::ReceiptKey>>,
+    /// Where confirmation of runtime termination comes from
+    /// (`crate::attempt_state`). Production asks Docker by label.
+    pub(crate) supervisor: Arc<dyn RuntimeSupervisor>,
+    /// How long an attempt may stay `Reconciling` before it is `Unknown`.
+    pub(crate) reconcile_budget_seconds: u64,
     /// How often [`AttemptEngine::start_reaper`]'s thread wakes to abandon
     /// expired leases. Production keeps the default; tests shorten it so a
     /// "lease expired, slot freed" assertion is not a race against a fixed
     /// sleep under a loaded CI host.
-    reaper_interval: std::time::Duration,
+    pub(crate) reaper_interval: std::time::Duration,
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
     install_profile: forge_flowd_protocol::InstallProfile,
@@ -195,7 +202,6 @@ impl AttemptEngine {
             run_root,
             state: Mutex::new(EngineState::default()),
             attempt_locks: Mutex::new(HashMap::new()),
-            cancel_locks: Mutex::new(HashMap::new()),
             step_runner: Arc::new(ConfinedStepRunner),
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
@@ -203,6 +209,8 @@ impl AttemptEngine {
             degraded: Arc::new(AtomicBool::new(false)),
             max_output_bytes: crate::output::DEFAULT_MAX_OUTPUT_BYTES,
             receipt_key: None,
+            supervisor: Arc::new(crate::attempt_state::DockerRuntimeSupervisor),
+            reconcile_budget_seconds: crate::attempt_state::DEFAULT_RECONCILE_BUDGET_SECONDS,
             reaper_interval: std::time::Duration::from_secs(5),
             install_profile: forge_flowd_protocol::InstallProfile::default(),
         }
@@ -278,170 +286,14 @@ impl AttemptEngine {
         &self.watchdog_manager
     }
 
-    /// Rebuild the in-memory reservation table from durable attempt
-    /// records and mark interrupted attempts `Reconciling`: a crashed
-    /// daemon must not forget the slot a still-running (or still-owned)
-    /// attempt holds (§8.2, "Durable reservations prevent restart from
-    /// forgetting the resources already in use"). Returns how many attempts
-    /// were reconciled.
-    pub fn reconcile(&self) -> Result<usize, String> {
-        let now = (self.clock)();
-        let _triggered = self.watchdog_manager.reconcile_watchdogs(now)?;
-        let docker_available = (self.docker_ready)();
-        if !docker_available {
-            self.set_degraded(true);
-        }
-
-        let attempts = self
-            .durable
-            .list_attempts()
-            .map_err(|e| format!("cannot read attempt records: {}", e))?;
-        let mut attempts = attempts;
-        attempts.sort_by_key(|a| a.created_at);
-        let mut reconciled = 0;
-        for mut record in attempts {
-            if record.status.is_terminal() {
-                continue;
-            }
-            let mut state = self.state.lock().unwrap();
-            if let Some(existing) = state.reservations.get(&record.project_id) {
-                if *existing != record.execution_id {
-                    record.status = AttemptStatus::Abandoned;
-                    record.failure_reason = Some(format!(
-                        "abandoned at startup: another attempt ({}) holds the project's one slot",
-                        existing
-                    ));
-                    record.finished_at = Some(now);
-                    record.updated_at = now;
-                    if let Err(e) = self.durable.save_attempt(&record) {
-                        return Err(format!("cannot save abandoned attempt: {}", e));
-                    }
-                    drop(state);
-                    self.transition_operation(
-                        record.execution_id,
-                        forge_flowd_protocol::OperationStatus::Failed,
-                    );
-                    reconciled += 1;
-                    continue;
-                }
-            } else {
-                state
-                    .reservations
-                    .insert(record.project_id.clone(), record.execution_id);
-            }
-            drop(state);
-
-            // Check if attempt absolute deadline expired while flowd was offline
-            if let Some(deadline) = record.absolute_deadline {
-                if now >= deadline {
-                    record.status = AttemptStatus::Failed;
-                    record.failure_reason = Some(format!(
-                        "attempt deadline expired at {}; terminated during reconciliation",
-                        deadline
-                    ));
-                    record.finished_at = Some(now);
-                    record.updated_at = now;
-                    let _ = self.durable.save_attempt(&record);
-                    self.cleanup_attempt(&mut record);
-                    reconciled += 1;
-                    continue;
-                }
-            }
-
-            // If docker is unavailable, capacity is degraded: keep in Reconciling, retain reservation
-            if !docker_available {
-                record.degraded = true;
-                record.status = AttemptStatus::Reconciling;
-                record.updated_at = now;
-                self.durable
-                    .save_attempt(&record)
-                    .map_err(|e| format!("cannot save reconciled attempt: {}", e))?;
-                reconciled += 1;
-                continue;
-            }
-
-            if record.status == AttemptStatus::Cancelling {
-                // Confirm container termination during reconciliation
-                let label = format!("flowd.execution={}", record.execution_id);
-                if let Ok(containers) = crate::spawn::containers_with_label(&label) {
-                    for c in containers {
-                        let _ = crate::spawn::remove_container(&c);
-                    }
-                }
-                record.status = AttemptStatus::Cancelled;
-                record.failure_reason =
-                    Some("cancelled; confirmed stopped during reconciliation".to_string());
-                record.finished_at = Some(now);
-                record.updated_at = now;
-                self.durable
-                    .save_attempt(&record)
-                    .map_err(|e| format!("cannot save reconciled attempt: {}", e))?;
-                self.cleanup_attempt(&mut record);
-            } else if record.status != AttemptStatus::Reconciling {
-                record.status = AttemptStatus::Reconciling;
-                record.updated_at = now;
-                self.durable
-                    .save_attempt(&record)
-                    .map_err(|e| format!("cannot save reconciled attempt: {}", e))?;
-            }
-            reconciled += 1;
-        }
-        Ok(reconciled)
-    }
-
-    pub fn start_reaper(self: &std::sync::Arc<Self>) {
-        let engine = std::sync::Arc::clone(self);
-        let interval = self.reaper_interval;
-        std::thread::spawn(move || loop {
-            std::thread::sleep(interval);
-            let now = (engine.clock)();
-            if let Ok(attempts) = engine.durable.list_attempts() {
-                for mut record in attempts {
-                    if record.status.is_terminal() {
-                        continue;
-                    }
-                    if let Some(until) = record.lease_until {
-                        if now > until {
-                            record.status = forge_flowd_protocol::AttemptStatus::Abandoned;
-                            record.failure_reason = Some(format!(
-                                "abandoned: lease expired at {}; a retry must start a fresh complete attempt",
-                                until
-                            ));
-                            record.finished_at = Some(now);
-                            record.updated_at = now;
-                            for step in &mut record.steps {
-                                if !step.status.is_terminal() {
-                                    step.status = forge_flowd_protocol::AttemptStepStatus::Skipped;
-                                }
-                            }
-                            let _ = engine.save(&record);
-                            engine.cleanup_attempt(&mut record);
-                        }
-                    }
-                }
-            }
-        });
-    }
-
     fn project(&self, project_id: &str) -> Result<&RegisteredProject, ProtocolError> {
         self.projects.get(project_id).ok_or_else(|| {
             ProtocolError::PolicyDenied(format!("project not registered: {}", project_id))
         })
     }
 
-    fn attempt_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {
+    pub(crate) fn attempt_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {
         let mut locks = self.attempt_locks.lock().unwrap();
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(&execution_id).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(execution_id, Arc::downgrade(&lock));
-        lock
-    }
-
-    fn cancel_lock(&self, execution_id: OperationId) -> Arc<Mutex<()>> {
-        let mut locks = self.cancel_locks.lock().unwrap();
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(&execution_id).and_then(Weak::upgrade) {
             return lock;
@@ -478,14 +330,14 @@ impl AttemptEngine {
         Ok(())
     }
 
-    fn release_slot(&self, project_id: &str, execution_id: OperationId) {
+    pub(crate) fn release_slot(&self, project_id: &str, execution_id: OperationId) {
         let mut state = self.state.lock().unwrap();
         if state.reservations.get(project_id) == Some(&execution_id) {
             state.reservations.remove(project_id);
         }
     }
 
-    fn load(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError> {
+    pub(crate) fn load(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError> {
         self.durable
             .load_attempt(&execution_id)
             .map_err(|e| ProtocolError::Unavailable(format!("durable store: {}", e)))?
@@ -494,7 +346,7 @@ impl AttemptEngine {
             })
     }
 
-    fn save(&self, record: &AttemptRecord) -> Result<(), ProtocolError> {
+    pub(crate) fn save(&self, record: &AttemptRecord) -> Result<(), ProtocolError> {
         self.durable
             .save_attempt(record)
             .map_err(|e| ProtocolError::Unavailable(format!("durable store: {}", e)))
@@ -503,7 +355,7 @@ impl AttemptEngine {
     /// Transition the execution's operation record (the one the handler
     /// durably admitted) and write an event, so the operation journal and
     /// the attempt record tell the same story.
-    fn transition_operation(
+    pub(crate) fn transition_operation(
         &self,
         execution_id: OperationId,
         status: forge_flowd_protocol::OperationStatus,
@@ -513,7 +365,7 @@ impl AttemptEngine {
             .transition_operation_status(&execution_id, status);
     }
 
-    fn append_event(&self, execution_id: OperationId, payload: serde_json::Value) {
+    pub(crate) fn append_event(&self, execution_id: OperationId, payload: serde_json::Value) {
         let _ = self.durable.append_event(
             &execution_id,
             forge_flowd_protocol::EventKind::StateChange,
@@ -734,7 +586,11 @@ impl AttemptEngine {
         Ok((workspace.display().to_string(), object_format))
     }
 
-    fn remove_workspace(&self, project_id: &str, execution_id: OperationId) -> Result<(), String> {
+    pub(crate) fn remove_workspace(
+        &self,
+        project_id: &str,
+        execution_id: OperationId,
+    ) -> Result<(), String> {
         let workspace = self
             .run_root
             .join("attempts")
@@ -1197,59 +1053,6 @@ impl AttemptEngine {
             platform,
         })
     }
-
-    /// Finalize a terminal attempt: remove the flowd-owned workspace,
-    /// release the project's one slot, and settle the operation journal.
-    fn cleanup_attempt(&self, record: &mut AttemptRecord) {
-        if record.manifest.gate_eligible {
-            if let Err(e) = self.remove_workspace(&record.project_id, record.execution_id) {
-                record.status = AttemptStatus::Unknown;
-                record.failure_reason = Some(format!("cleanup failed: {}", e));
-                let _ = self.save(record);
-            }
-        }
-        self.release_slot(&record.project_id, record.execution_id);
-        match record.status {
-            AttemptStatus::Succeeded => {
-                if let Some(rk) = &self.receipt_key {
-                    let now = (self.clock)();
-                    if let Ok(receipt) = rk.sign_attempt(record, now, true) {
-                        record.receipt = Some(receipt);
-                        let _ = self.save(record);
-                    }
-                }
-                self.transition_operation(
-                    record.execution_id,
-                    forge_flowd_protocol::OperationStatus::Succeeded,
-                );
-            }
-            AttemptStatus::Cancelled => {
-                self.transition_operation(
-                    record.execution_id,
-                    forge_flowd_protocol::OperationStatus::Cancelled,
-                );
-            }
-            AttemptStatus::Unknown => {
-                self.transition_operation(
-                    record.execution_id,
-                    forge_flowd_protocol::OperationStatus::Unknown,
-                );
-            }
-            _ => {
-                self.transition_operation(
-                    record.execution_id,
-                    forge_flowd_protocol::OperationStatus::Failed,
-                );
-            }
-        }
-        self.append_event(
-            record.execution_id,
-            serde_json::json!({
-                "state": record.status.as_str(),
-                "manifest_digest": record.manifest_digest,
-            }),
-        );
-    }
 }
 
 fn manifest_network(network_rules: &[String]) -> String {
@@ -1430,26 +1233,44 @@ impl ExecutionBackend for AttemptEngine {
             ));
         }
 
-        // Absolute attempt deadline check
+        let state = record.state();
+        if state.is_terminal()
+            || state.is_uncertain()
+                && !matches!(
+                    state,
+                    AttemptState::Reconciling {
+                        resumable: true,
+                        ..
+                    }
+                )
+            || matches!(
+                state,
+                AttemptState::Stopping { .. }
+                    | AttemptState::Running { .. }
+                    | AttemptState::Finalizing
+            )
+        {
+            return Err(ProtocolError::StalePrecondition(format!(
+                "the attempt is {}, not accepting steps",
+                state
+            )));
+        }
+
+        // Absolute attempt deadline: leaves through Stopping, settles as
+        // TimedOut only once termination and cleanup are confirmed.
         if let Some(deadline) = record.absolute_deadline {
             if now >= deadline {
-                record.status = AttemptStatus::Failed;
-                record.failure_reason = Some(format!(
+                let reason = format!(
                     "attempt deadline exceeded (horizon: {}, now: {})",
                     deadline, now
-                ));
-                record.finished_at = Some(now);
-                record.updated_at = now;
-                for step in &mut record.steps {
-                    if !step.status.is_terminal() {
-                        step.status = AttemptStepStatus::Skipped;
-                    }
-                }
-                let _ = self.save(&record);
-                self.cleanup_attempt(&mut record);
-                return Err(ProtocolError::StalePrecondition(
-                    record.failure_reason.clone().unwrap_or_default(),
-                ));
+                );
+                self.stop(
+                    &mut record,
+                    StopCause::DeadlineExceeded,
+                    Some(reason.clone()),
+                    now,
+                )?;
+                return Err(ProtocolError::StalePrecondition(reason));
             }
         }
 
@@ -1458,23 +1279,17 @@ impl ExecutionBackend for AttemptEngine {
         // pass.
         if let Some(until) = record.lease_until {
             if now > until {
-                record.status = AttemptStatus::Abandoned;
-                record.failure_reason = Some(format!(
+                let reason = format!(
                     "abandoned: lease expired at {}; a retry must start a fresh complete attempt",
                     until
-                ));
-                record.finished_at = Some(now);
-                record.updated_at = now;
-                for step in &mut record.steps {
-                    if !step.status.is_terminal() {
-                        step.status = AttemptStepStatus::Skipped;
-                    }
-                }
-                let _ = self.save(&record);
-                self.cleanup_attempt(&mut record);
-                return Err(ProtocolError::StalePrecondition(
-                    record.failure_reason.clone().unwrap_or_default(),
-                ));
+                );
+                self.stop(
+                    &mut record,
+                    StopCause::LeaseExpired,
+                    Some(reason.clone()),
+                    now,
+                )?;
+                return Err(ProtocolError::StalePrecondition(reason));
             }
         }
 
@@ -1490,42 +1305,36 @@ impl ExecutionBackend for AttemptEngine {
                 expected, intent.step_id
             )));
         }
-        if !matches!(
-            record.status,
-            AttemptStatus::Ready | AttemptStatus::RunningStep | AttemptStatus::Reconciling
-        ) {
-            return Err(ProtocolError::StalePrecondition(format!(
-                "the attempt is {}, not accepting steps",
-                record.status
-            )));
+        // A resumable Reconciling attempt (nothing was running when the
+        // daemon restarted) continues from Ready(next).
+        if matches!(state, AttemptState::Reconciling { .. }) {
+            self.advance(
+                &mut record,
+                AttemptState::Ready {
+                    next_step: next_index,
+                },
+                now,
+            )?;
         }
 
         let project = self.project(&record.project_id)?;
         let step = record.steps[next_index].clone();
         record.steps[next_index].operation_id = intent.operation_id;
 
-        // Run the step in the attempt's isolated shared workspace.
-        record.status = AttemptStatus::RunningStep;
-        record.steps[next_index].status = AttemptStepStatus::Running;
-        record.steps[next_index].started_at = Some(now);
-        record.updated_at = now;
-
         let sandbox = self.step_sandbox(project, &record.manifest);
         let env = match self.secret_env(project, &record.manifest) {
             Ok(env) => env,
             Err(why) => {
-                record.steps[next_index].status = AttemptStepStatus::Failed;
-                record.steps[next_index].finished_at = Some(now);
-                record.status = AttemptStatus::Failed;
-                record.failure_reason = Some(why.clone());
-                record.finished_at = Some(now);
-                record.updated_at = now;
-                let _ = self.save(&record);
-                self.cleanup_attempt(&mut record);
+                self.stop(&mut record, StopCause::StepFailed, Some(why.clone()), now)?;
                 return Err(ProtocolError::ExecutionFailed(why));
             }
         };
         let label = format!("flowd.execution={}", record.execution_id);
+
+        // Running(step) is durable before the runtime is touched.
+        record.steps[next_index].status = AttemptStepStatus::Running;
+        record.steps[next_index].started_at = Some(now);
+        self.advance(&mut record, AttemptState::Running { step: next_index }, now)?;
 
         let step_timeout = record
             .manifest
@@ -1561,6 +1370,30 @@ impl ExecutionBackend for AttemptEngine {
         let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
         record.active_watchdog_id = None;
 
+        // A runner that could not report is an uncertain runtime: the step
+        // may or may not have run. Reconcile; never guess.
+        let run = match run {
+            Ok(r) => r,
+            Err(why) => {
+                record.failure_reason =
+                    Some(format!("step {} outcome lost: {}", step.step_id, why));
+                let next = AttemptState::Reconciling {
+                    since: now,
+                    budget_seconds: self.reconcile_budget_seconds,
+                    resumable: false,
+                    cause: Some(StopCause::Interrupted),
+                };
+                self.advance(&mut record, next, now)?;
+                self.reconcile_uncertain(&mut record, now)?;
+                return Err(ProtocolError::UnknownOutcome(format!(
+                    "step {} outcome could not be established: {}; attempt is {}",
+                    step.step_id,
+                    why,
+                    record.state()
+                )));
+            }
+        };
+
         // Continuous scrubbing of output
         let secret_values: Vec<String> = env
             .iter()
@@ -1568,25 +1401,23 @@ impl ExecutionBackend for AttemptEngine {
             .filter(|v| !v.is_empty())
             .collect();
         let mut scrubber = crate::output::SecretScrubber::from_strings(&secret_values);
-        let run = match run {
-            Ok(mut r) => {
-                let s_out = scrubber.scrub_chunk(r.stdout.as_bytes());
-                let s_err = scrubber.scrub_chunk(r.stderr.as_bytes());
-                let rem = scrubber.finish();
-                let mut all_scrubbed = s_out;
-                all_scrubbed.extend_from_slice(&s_err);
-                all_scrubbed.extend_from_slice(&rem);
-                r.stdout = String::from_utf8_lossy(&all_scrubbed).to_string();
-                Ok(r)
-            }
-            Err(e) => Err(e),
+        let run = {
+            let mut r = run;
+            let s_out = scrubber.scrub_chunk(r.stdout.as_bytes());
+            let s_err = scrubber.scrub_chunk(r.stderr.as_bytes());
+            let rem = scrubber.finish();
+            let mut all_scrubbed = s_out;
+            all_scrubbed.extend_from_slice(&s_err);
+            all_scrubbed.extend_from_slice(&rem);
+            r.stdout = String::from_utf8_lossy(&all_scrubbed).to_string();
+            r
         };
 
-        let step_bytes = run
-            .as_ref()
-            .map(|r| (r.stdout.len() + r.stderr.len()) as u64)
-            .unwrap_or(0);
+        let step_bytes = (run.stdout.len() + run.stderr.len()) as u64;
         record.output_bytes = record.output_bytes.saturating_add(step_bytes);
+        record.steps[next_index].finished_at = Some(now);
+        record.steps[next_index].exit_code = run.exit_code;
+        record.steps[next_index].failed_command = run.failed_command.clone();
 
         if record.output_bytes > self.max_output_bytes {
             let msg = format!(
@@ -1595,81 +1426,62 @@ impl ExecutionBackend for AttemptEngine {
                 self.max_output_bytes
             );
             record.steps[next_index].status = AttemptStepStatus::Failed;
-            record.steps[next_index].finished_at = Some(now);
-            record.status = AttemptStatus::Failed;
-            record.failure_reason = Some(msg.clone());
-            record.finished_at = Some(now);
-            record.updated_at = now;
-            let _ = self.save(&record);
-            self.cleanup_attempt(&mut record);
+            self.stop(&mut record, StopCause::StepFailed, Some(msg.clone()), now)?;
             return Err(ProtocolError::ExecutionFailed(msg));
         }
 
-        let (step_status, failure_reason) = match &run {
-            Ok(run) if run.exit_code == Some(0) => (AttemptStepStatus::Succeeded, None),
-            Ok(run) => (
-                AttemptStepStatus::Failed,
-                Some(format!(
-                    "step {} failed (exit {}){}",
-                    step.step_id,
-                    run.exit_code
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "?".to_string()),
-                    run.failed_command
-                        .as_ref()
-                        .map(|c| format!(": command failed: {}", c))
-                        .unwrap_or_default()
-                )),
-            ),
-            Err(why) => (
-                AttemptStepStatus::Failed,
-                Some(format!("step {} could not run: {}", step.step_id, why)),
-            ),
+        let step_status = if run.exit_code == Some(0) {
+            AttemptStepStatus::Succeeded
+        } else {
+            AttemptStepStatus::Failed
         };
-
         record.steps[next_index].status = step_status;
-        record.steps[next_index].finished_at = Some(now);
-        record.steps[next_index].exit_code = run.as_ref().ok().and_then(|r| r.exit_code);
-        record.steps[next_index].failed_command =
-            run.as_ref().ok().and_then(|r| r.failed_command.clone());
+        // Each completed step extends the lease.
+        record.lease_until = Some(now.saturating_add(record.manifest.defaults.lease_seconds));
+
         if step_status == AttemptStepStatus::Succeeded && next_index + 1 == record.steps.len() {
             // Final required-step success starts finalization; only a
             // complete sequential attempt can pass.
-            record.status = AttemptStatus::Finalizing;
-            record.updated_at = now;
-            self.save(&record)?;
-            record.status = AttemptStatus::Succeeded;
-            record.finished_at = Some(now);
+            self.advance(&mut record, AttemptState::Finalizing, now)?;
+            self.finalize(&mut record, now)?;
         } else if step_status == AttemptStepStatus::Succeeded {
-            record.status = AttemptStatus::Ready;
+            self.advance(
+                &mut record,
+                AttemptState::Ready {
+                    next_step: next_index + 1,
+                },
+                now,
+            )?;
         } else {
-            record.status = AttemptStatus::Failed;
-            record.failure_reason = failure_reason;
-            record.finished_at = Some(now);
+            // A failed step ends the whole attempt; a retry is a new
+            // attempt with a fresh workspace.
+            let reason = format!(
+                "step {} failed (exit {}){}",
+                step.step_id,
+                run.exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                run.failed_command
+                    .as_ref()
+                    .map(|c| format!(": command failed: {}", c))
+                    .unwrap_or_default()
+            );
+            self.stop(&mut record, StopCause::StepFailed, Some(reason), now)?;
         }
-        // Each completed step extends the lease.
-        record.lease_until = Some(now.saturating_add(record.manifest.defaults.lease_seconds));
-        record.updated_at = now;
-        self.save(&record)?;
 
         // Settle the step's own durable operation.
         if let Some(op) = intent.operation_id {
-            let op_status =
-                if record.status.is_passing() || step_status == AttemptStepStatus::Succeeded {
-                    forge_flowd_protocol::OperationStatus::Succeeded
-                } else {
-                    forge_flowd_protocol::OperationStatus::Failed
-                };
+            let op_status = if step_status == AttemptStepStatus::Succeeded {
+                forge_flowd_protocol::OperationStatus::Succeeded
+            } else {
+                forge_flowd_protocol::OperationStatus::Failed
+            };
             self.transition_operation(op, op_status);
         }
 
-        let terminal = record.status.is_terminal();
-        if terminal {
-            self.cleanup_attempt(&mut record);
-        }
         // A terminal attempt has nothing left to submit; a live one names
         // the steps that still stand between it and a passing result.
-        let remaining: Vec<String> = if terminal {
+        let remaining: Vec<String> = if record.state().is_terminal() {
             Vec::new()
         } else {
             record
@@ -1692,66 +1504,29 @@ impl ExecutionBackend for AttemptEngine {
         self.load(execution_id)
     }
 
+    /// Request termination. Cancellation's acknowledgment is not proof of
+    /// termination: the attempt is `Cancelled` only once the supervisor
+    /// confirms the runtime is gone and cleanup is done; otherwise it stays
+    /// `Reconciling` with its slot held and the executor marked degraded.
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError> {
-        let cancel_lock = self.cancel_lock(execution_id);
-        let _cancel_guard = cancel_lock.lock().unwrap();
+        let attempt_lock = self.attempt_lock(execution_id);
+        let _attempt_guard = attempt_lock.lock().unwrap();
         let now = (self.clock)();
         let mut record = self.load(execution_id)?;
-        if record.status.is_terminal() {
+        if record.state().is_terminal() {
             return Ok(record.status);
         }
-
-        // Idempotent cancellation: transition to Cancelling first while terminating
-        record.status = AttemptStatus::Cancelling;
-        record.updated_at = now;
-        self.save(&record)?;
-
-        // Disarm active watchdog if armed
-        if let Some(wd_id) = &record.active_watchdog_id {
-            let _ = self.watchdog_manager.disarm(wd_id);
-        }
-
-        // Stop target containers/processes
-        let label = format!("flowd.execution={}", execution_id);
-        let builder_label = format!("flowd.builder={}", execution_id);
-
-        let mut stopped = true;
-        for target_label in [&label, &builder_label] {
-            if let Ok(containers) = crate::spawn::containers_with_label(target_label) {
-                for c in &containers {
-                    let _ = crate::spawn::remove_container(c);
-                }
-                // Verify containers stopped and removed
-                if let Ok(remaining) = crate::spawn::containers_with_label(target_label) {
-                    if !remaining.is_empty() {
-                        stopped = false;
-                    }
-                }
-            }
-        }
-
-        if !stopped {
-            record.status = AttemptStatus::Reconciling;
-            record.degraded = true;
-            self.set_degraded(true);
-            self.save(&record)?;
+        let settled = self.stop(
+            &mut record,
+            StopCause::Cancelled,
+            Some("cancelled by CancelExecution; invalidated for passing evidence".to_string()),
+            now,
+        )?;
+        if !settled.is_terminal() {
             return Err(ProtocolError::Unavailable(
                 "unable to confirm container termination; reservation retained and executor marked degraded".to_string(),
             ));
         }
-
-        record.status = AttemptStatus::Cancelled;
-        record.failure_reason =
-            Some("cancelled by CancelExecution; invalidated for passing evidence".to_string());
-        record.finished_at = Some(now);
-        record.updated_at = now;
-        for step in &mut record.steps {
-            if !step.status.is_terminal() {
-                step.status = AttemptStepStatus::Skipped;
-            }
-        }
-        self.save(&record)?;
-        self.cleanup_attempt(&mut record);
         Ok(record.status)
     }
 
@@ -1900,6 +1675,11 @@ impl AttemptEngine {
             degraded: false,
             receipt: None,
             profile: self.install_profile,
+            lifecycle: Some(AttemptState::Ready { next_step: 0 }),
+            lifecycle_history: vec![
+                AttemptState::Preparing,
+                AttemptState::Ready { next_step: 0 },
+            ],
         };
         self.save(&record)?;
 
@@ -1934,4 +1714,5 @@ impl AttemptEngine {
 #[cfg(test)]
 mod tests {
     include!("execution_tests.rs");
+    include!("attempt_state_tests.rs");
 }

@@ -210,6 +210,7 @@ fn resolve_merge_feature(
                             if att.project_id == request.project
                                 && att.manifest.source_oid == head_sha
                                 && att.status == forge_flowd_protocol::AttemptStatus::Succeeded
+                                && att.state().may_emit_success()
                                 && att.receipt.is_some()
                             {
                                 found_receipt = att.receipt;

@@ -210,11 +210,45 @@ impl StepRunner for ScriptStepRunner {
     }
 }
 
+/// A scripted runtime supervisor: answers `probe`/`terminate` with whatever
+/// the test set, so termination confirmation (found / absent /
+/// undeterminable) is driven by the test, not by a Docker daemon.
+#[derive(Debug)]
+struct FakeSupervisor {
+    probe: Mutex<crate::attempt_state::RuntimeProbe>,
+    terminate: Mutex<crate::attempt_state::RuntimeProbe>,
+}
+
+impl FakeSupervisor {
+    fn new() -> Self {
+        FakeSupervisor {
+            probe: Mutex::new(crate::attempt_state::RuntimeProbe::Absent),
+            terminate: Mutex::new(crate::attempt_state::RuntimeProbe::Absent),
+        }
+    }
+
+    fn answer(&self, probe: crate::attempt_state::RuntimeProbe) {
+        *self.probe.lock().unwrap() = probe;
+        *self.terminate.lock().unwrap() = probe;
+    }
+}
+
+impl crate::attempt_state::RuntimeSupervisor for FakeSupervisor {
+    fn probe(&self, _record: &AttemptRecord) -> crate::attempt_state::RuntimeProbe {
+        *self.probe.lock().unwrap()
+    }
+
+    fn terminate(&self, _record: &AttemptRecord) -> crate::attempt_state::RuntimeProbe {
+        *self.terminate.lock().unwrap()
+    }
+}
+
 struct Harness {
     #[allow(dead_code)]
     root: PathBuf,
     engine: AttemptEngine,
     runner: Arc<ScriptStepRunner>,
+    supervisor: Arc<FakeSupervisor>,
     clock: Arc<AtomicU64>,
     session_id: String,
 }
@@ -225,16 +259,21 @@ fn harness(projects: HashMap<String, RegisteredProject>, repos_root: PathBuf, ru
             .unwrap(),
     );
     let runner = Arc::new(ScriptStepRunner::new());
+    let supervisor = Arc::new(FakeSupervisor::new());
     let clock = Arc::new(AtomicU64::new(1000));
     let clock_handle = Arc::clone(&clock);
     let engine = AttemptEngine::new(projects, durable, repos_root, run_root.clone())
         .with_step_runner(Arc::clone(&runner) as Arc<dyn StepRunner>)
+        .with_runtime_supervisor(
+            Arc::clone(&supervisor) as Arc<dyn crate::attempt_state::RuntimeSupervisor>
+        )
         .with_docker_probe(Arc::new(|| true))
         .with_clock(Arc::new(move || clock_handle.load(Ordering::SeqCst)));
     Harness {
         root: run_root,
         engine,
         runner,
+        supervisor,
         clock,
         session_id: "session-1".to_string(),
     }
