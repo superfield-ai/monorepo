@@ -1649,6 +1649,7 @@ mod tests {
                 stop_cause: None,
                 lifecycle: None,
                 lifecycle_history: Vec::new(),
+                runtime_name: None,
             })
         }
         fn cancel_attempt(&self, _: OperationId) -> Result<AttemptStatus, ProtocolError> {
@@ -1870,10 +1871,17 @@ mod tests {
             .unwrap()
             .into_inner();
         let started = std::time::Instant::now();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-            .await
-            .expect("stream ended once the session expired");
-        let err = outcome.unwrap().unwrap_err();
+        // Replayed/live event batches may precede the refusal; the first
+        // error item is the recheck firing.
+        let err = loop {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("stream ended once the session expired")
+                .expect("stream must end with the refusal, not silently");
+            if let Err(status) = item {
+                break status;
+            }
+        };
         assert_eq!(
             err.code(),
             tonic::Code::PermissionDenied,
