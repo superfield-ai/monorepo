@@ -854,6 +854,18 @@ the evidence that marks the commit as a bootstrap rather than a gated merge.
 After it, trunk has a CI definition and every later change goes through the
 normal gate.
 
+### 9.3 Trust rotation (`trust-rotation`)
+
+Implemented in `crates/flowd-client/src/trust.rs` (client) and the `trust:` block of `config.yaml` (`crates/flowd/src/config.rs`).
+
+**Planned TLS rotation.** The operator publishes the new anchor and starts a rotation. The client accepts the old and the new anchor for a bounded window (`trust.tls_rotation_window_secs`, default 24h, at most 7 days, never 0). When the window ends the old anchor is retired and only the new one is accepted. A second rotation cannot start inside the window.
+
+**Compromise rotation.** The order must arrive over an administrative channel independent of the TLS anchors (operator config push or out-of-band pinned file). An order that arrives in-band is refused, because the compromised anchor could forge it. A compromise rotation drops every old anchor at once, even mid-window. A client that has not heard from the administrative channel for `trust.max_offline_secs` (default 7 days) fails closed: it accepts no anchor until the channel confirms again.
+
+**Receipt key retirement.** Retired receipt public keys are listed in `trust.retired_receipt_keys` (`key_id`, `retired_at`). They are honoured only when `trust.historical_receipts` names an explicit reason, and only for receipts issued at or before `retired_at`. Listing retired keys without that policy makes the config load fail. With no policy a retired key is never accepted. A key that is compromised belongs in `revoked_keys`, not here.
+
+**Redirects.** A request that carries a credential never follows an HTTP redirect (301, 302, 303, 307, 308). `trust::check_redirect` refuses it and names the target.
+
 ## 10. What forgectl and workctl change
 
 `forgectl` (`flowd-switch-run-executor`, `flowd-gate-authority`):

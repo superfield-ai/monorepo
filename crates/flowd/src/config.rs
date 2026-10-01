@@ -204,6 +204,111 @@ pub struct FlowdConfig {
     /// (`ControlPlaneBudgets::validate`), naming the key.
     #[serde(default)]
     pub control_plane: crate::control_plane::ControlPlaneBudgets,
+    /// `trust:` — TLS anchor rotation bounds and receipt key retirement
+    /// (`trust-rotation`, `docs/technical/daemon.md` §9.3).
+    #[serde(default)]
+    pub trust: TrustConfig,
+}
+
+/// Longest planned TLS rotation overlap (7 days); matches the client's
+/// `forge_flowd_client::trust::MAX_ROTATION_WINDOW_SECS`.
+pub const MAX_TLS_ROTATION_WINDOW_SECS: u64 = 7 * 24 * 3600;
+
+/// A receipt public key that has been retired from signing.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredReceiptKey {
+    pub key_id: String,
+    /// Unix seconds when the key stopped signing.
+    pub retired_at: u64,
+}
+
+/// Explicit opt-in to keep verifying receipts signed by retired keys.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalReceiptPolicy {
+    /// Why historical verification is wanted (audit trail; must be non-empty).
+    pub reason: String,
+}
+
+/// Rotation settings for TLS anchors and receipt keys.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustConfig {
+    /// Planned TLS rotation overlap, seconds. 1..=[`MAX_TLS_ROTATION_WINDOW_SECS`].
+    #[serde(default = "default_tls_rotation_window_secs")]
+    pub tls_rotation_window_secs: u64,
+    /// A client that has not heard from the administrative channel for this
+    /// long fails closed.
+    #[serde(default = "default_max_offline_secs")]
+    pub max_offline_secs: u64,
+    /// Retired receipt public keys.
+    #[serde(default)]
+    pub retired_receipt_keys: Vec<RetiredReceiptKey>,
+    /// Without this, retired keys are never accepted.
+    #[serde(default)]
+    pub historical_receipts: Option<HistoricalReceiptPolicy>,
+}
+
+fn default_tls_rotation_window_secs() -> u64 {
+    24 * 3600
+}
+
+fn default_max_offline_secs() -> u64 {
+    7 * 24 * 3600
+}
+
+impl Default for TrustConfig {
+    fn default() -> Self {
+        Self {
+            tls_rotation_window_secs: default_tls_rotation_window_secs(),
+            max_offline_secs: default_max_offline_secs(),
+            retired_receipt_keys: Vec::new(),
+            historical_receipts: None,
+        }
+    }
+}
+
+impl TrustConfig {
+    /// Refuse a block that cannot be enforced as written.
+    pub fn validate(&self) -> Result<(), String> {
+        let w = self.tls_rotation_window_secs;
+        if w == 0 || w > MAX_TLS_ROTATION_WINDOW_SECS {
+            return Err(format!(
+                "trust.tls_rotation_window_secs {w} must be between 1 and {MAX_TLS_ROTATION_WINDOW_SECS}"
+            ));
+        }
+        if self.max_offline_secs == 0 {
+            return Err("trust.max_offline_secs must be greater than 0".to_string());
+        }
+        if !self.retired_receipt_keys.is_empty() && self.historical_receipts.is_none() {
+            return Err(
+                "trust.retired_receipt_keys requires an explicit trust.historical_receipts policy"
+                    .to_string(),
+            );
+        }
+        if self
+            .historical_receipts
+            .as_ref()
+            .is_some_and(|h| h.reason.trim().is_empty())
+        {
+            return Err("trust.historical_receipts.reason must not be empty".to_string());
+        }
+        Ok(())
+    }
+
+    /// Whether a receipt signed by `key_id` at `issued_at` may be verified
+    /// against a retired key. A retired key is accepted only under the
+    /// explicit historical policy and only for receipts issued before it
+    /// retired. Keys not listed as retired are not this method's concern.
+    pub fn retired_key_acceptable(&self, key_id: &str, issued_at: u64) -> bool {
+        if self.historical_receipts.is_none() {
+            return false;
+        }
+        self.retired_receipt_keys
+            .iter()
+            .any(|k| k.key_id == key_id && issued_at <= k.retired_at)
+    }
 }
 
 impl FlowdConfig {
@@ -377,6 +482,10 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     config
         .control_plane
+        .validate()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    config
+        .trust
         .validate()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     validate_flowd_config(&config, path)?;
@@ -682,6 +791,64 @@ gate:
         let path = Path::new("/nonexistent/definitely/not/here/config.yaml");
         let err = load_flowd_config(path).unwrap_err();
         assert!(err.contains(&path.display().to_string()), "{}", err);
+    }
+
+    fn trust_from(yaml: &str) -> TrustConfig {
+        let c: FlowdConfig = serde_saphyr::from_str(yaml).unwrap();
+        c.trust
+    }
+
+    #[test]
+    fn trust_defaults_are_valid_and_accept_no_retired_key() {
+        let t = trust_from("capability_grants: []\n");
+        t.validate().unwrap();
+        assert!(!t.retired_key_acceptable("rk-old", 0));
+    }
+
+    #[test]
+    fn trust_rotation_window_is_bounded() {
+        for bad in ["0", "604801"] {
+            let t = trust_from(&format!("trust:\n  tls_rotation_window_secs: {bad}\n"));
+            let e = t.validate().unwrap_err();
+            assert!(e.contains("tls_rotation_window_secs"), "{e}");
+        }
+        trust_from("trust:\n  tls_rotation_window_secs: 604800\n")
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn retired_receipt_keys_need_explicit_historical_policy() {
+        let t = trust_from(
+            "trust:\n  retired_receipt_keys:\n    - {key_id: rk-old, retired_at: 100}\n",
+        );
+        let e = t.validate().unwrap_err();
+        assert!(e.contains("historical_receipts"), "{e}");
+        assert!(!t.retired_key_acceptable("rk-old", 50));
+    }
+
+    #[test]
+    fn retired_key_accepted_only_under_policy_and_before_retirement() {
+        let t = trust_from(
+            "trust:\n  retired_receipt_keys:\n    - {key_id: rk-old, retired_at: 100}\n  historical_receipts: {reason: audit of 2026 receipts}\n",
+        );
+        t.validate().unwrap();
+        assert!(t.retired_key_acceptable("rk-old", 100));
+        assert!(
+            !t.retired_key_acceptable("rk-old", 101),
+            "issued after retirement"
+        );
+        assert!(!t.retired_key_acceptable("rk-other", 50));
+    }
+
+    #[test]
+    fn load_flowd_config_refuses_bad_trust_block() {
+        let dir = tempdir();
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "trust:\n  tls_rotation_window_secs: 0\n").unwrap();
+        let err = load_flowd_config(&path).unwrap_err();
+        assert!(err.contains("tls_rotation_window_secs"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn tempdir() -> PathBuf {
