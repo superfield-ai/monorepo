@@ -63,7 +63,7 @@ Decided 1 October 2026: one Cargo workspace and one `Cargo.lock` at the reposito
 - Cargo honors profiles only at the root. Wham's size-first release profile is applied to its crates alone through per-package settings, so Wham loses its link-time optimization.
 - A bare `--workspace` now means the whole repository. Product scripts scope their cargo commands to their own packages, as `melt/scripts/verify.sh` does.
 - Wham's nested `.github/workflows` files are inert, because GitHub reads only the root `.github`.
-- Wham is excluded from the root clippy gate. Its crates still fail lints that need real changes: functions with too many arguments, dead WebAssembly-facing API, and index loops. Every other product is held to `-D warnings`. Wham's code was formatted to satisfy the repository-wide format check. Fix its lints, then drop the exclusion in `rust.yml`.
+- Wham is held to the same `-D warnings` clippy gate as every other product. Wham's code was formatted to satisfy the repository-wide format check. Its WebAssembly-exported methods keep long argument lists, because the list is the JavaScript call signature, and carry a targeted `allow` for that reason.
 - Wham's `ui-wasm` has three atlas unit tests that fail natively. They failed before the merge too.
 - Melt has two tests that failed before the merge: a connection-pool test and a source scan that flags a Postgres port constant in `melt-pg`. File both as Melt features.
 - The gardening-cursor migration lives in `crates/sf-loop/migrations`. It used to sit in the deleted `orchestrator/` directory. The migration ID is unchanged.

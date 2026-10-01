@@ -41,14 +41,8 @@ bash tests/doc-conformance-selftest.sh
 step "rustfmt"
 cargo fmt --all --check
 
-# Wham is imported and not yet clippy-clean. Remove these excludes when the
-# `wham-clippy-clean` feature lands.
 step "clippy"
-cargo clippy --workspace --all-targets \
-  --exclude wham-core --exclude wham-elements --exclude wham-ui \
-  --exclude ui-core --exclude ui-wasm --exclude cdp-runner \
-  --exclude wham-test \
-  -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 
 step "cargo check"
 cargo check --workspace --all-targets

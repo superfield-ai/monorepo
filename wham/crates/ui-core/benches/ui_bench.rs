@@ -19,7 +19,7 @@ fn bench_build_form(c: &mut Criterion) {
                 b.iter(|| {
                     let mut ui = Ui::new(800.0, 600.0, theme.clone());
                     ui.begin_frame(Vec::new(), 800.0, 600.0, 1.0, 0.0);
-                    for i in 0..n {
+                    for (i, buffer) in buffers.iter_mut().enumerate() {
                         match i % 4 {
                             0 => {
                                 ui.label(&format!("Label {}", i));
@@ -32,11 +32,7 @@ fn bench_build_form(c: &mut Criterion) {
                                 ui.checkbox(&format!("Check {}", i), &mut checked);
                             }
                             3 => {
-                                ui.text_input(
-                                    &format!("Input {}", i),
-                                    &mut buffers[i],
-                                    "placeholder",
-                                );
+                                ui.text_input(&format!("Input {}", i), buffer, "placeholder");
                             }
                             _ => unreachable!(),
                         }

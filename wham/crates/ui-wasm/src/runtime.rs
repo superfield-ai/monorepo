@@ -151,47 +151,19 @@ impl<A: FormApp> WasmRuntime<A> {
     // Event forwarding
     // -----------------------------------------------------------------
 
-    pub fn handle_pointer_down(
-        &mut self,
-        x: f32,
-        y: f32,
-        button: u16,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        meta: bool,
-    ) {
+    pub fn handle_pointer_down(&mut self, x: f32, y: f32, button: u16, modifiers: Modifiers) {
         self.events.push(InputEvent::PointerDown(PointerEvent {
             pos: Vec2::new(x, y),
             button: Some(map_button(button)),
-            modifiers: Modifiers {
-                ctrl,
-                alt,
-                shift,
-                meta,
-            },
+            modifiers,
         }));
     }
 
-    pub fn handle_pointer_up(
-        &mut self,
-        x: f32,
-        y: f32,
-        button: u16,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        meta: bool,
-    ) {
+    pub fn handle_pointer_up(&mut self, x: f32, y: f32, button: u16, modifiers: Modifiers) {
         self.events.push(InputEvent::PointerUp(PointerEvent {
             pos: Vec2::new(x, y),
             button: Some(map_button(button)),
-            modifiers: Modifiers {
-                ctrl,
-                alt,
-                shift,
-                meta,
-            },
+            modifiers,
         }));
     }
 
@@ -216,26 +188,11 @@ impl<A: FormApp> WasmRuntime<A> {
         }));
     }
 
-    pub fn handle_wheel(
-        &mut self,
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        meta: bool,
-    ) {
+    pub fn handle_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, modifiers: Modifiers) {
         self.events.push(InputEvent::PointerWheel {
             pos: Vec2::new(x, y),
             delta: Vec2::new(dx, dy),
-            modifiers: Modifiers {
-                ctrl,
-                alt,
-                shift,
-                meta,
-            },
+            modifiers,
         });
     }
 

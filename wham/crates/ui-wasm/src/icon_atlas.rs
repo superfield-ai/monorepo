@@ -81,11 +81,6 @@ impl IconAtlas {
         }
     }
 
-    /// Returns a reference to the loaded icon pack.
-    pub fn pack(&self) -> &IconPack {
-        &self.pack
-    }
-
     /// Returns `true` if icon data has been loaded.
     pub fn is_loaded(&self) -> bool {
         !self.pixels.is_empty()

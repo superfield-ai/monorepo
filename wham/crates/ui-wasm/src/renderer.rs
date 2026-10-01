@@ -163,11 +163,6 @@ impl Renderer {
         Ok(renderer)
     }
 
-    /// Returns `true` if the WebGL context is currently valid for rendering.
-    pub fn is_context_valid(&self) -> bool {
-        self.context_valid
-    }
-
     /// Mark the context as lost. Called from JS when the `webglcontextlost`
     /// event fires. While the context is lost, `render()` is a no-op.
     pub fn notify_context_lost(&mut self) {
@@ -287,6 +282,7 @@ impl Renderer {
     }
 
     /// Returns a reference to the icon atlas (for reading the icon pack).
+    #[allow(dead_code)] // Read-only twin of `icon_atlas_mut`, kept for callers that only inspect.
     pub fn icon_atlas(&self) -> &IconAtlas {
         &self.icon_atlas
     }
@@ -294,6 +290,7 @@ impl Renderer {
     /// Render a fully-resolved batch. All text runs must have already been
     /// converted to quads (via [`resolve_text_runs`]) before calling this
     /// method — the renderer only performs GPU upload and draw dispatch.
+    #[allow(dead_code)] // The full-redraw path. The runtime calls `render_with_dirty`.
     pub fn render(&mut self, batch: &Batch) -> Result<(), JsValue> {
         self.render_with_dirty(batch, None)
     }

@@ -239,7 +239,7 @@ pub fn render_to_pixels(size: Size, build: impl Fn(&mut Ui)) -> Vec<u8> {
 
 /// Render a single text run into the pixel buffer using fontdue glyph
 /// rasterization, with Porter-Duff "over" compositing and optional clipping.
-fn render_text_run(font: &fontdue::Font, run: &TextRun, pixels: &mut Vec<u8>, size: Size) {
+fn render_text_run(font: &fontdue::Font, run: &TextRun, pixels: &mut [u8], size: Size) {
     let font_size = run.font_size;
     let color = run.color;
     let clip = run.clip;
@@ -352,7 +352,7 @@ fn rasterize_batch(
     cmd: &ui_core::batch::DrawCmd,
     vertices: &[Vertex],
     indices: &[u32],
-    pixels: &mut Vec<u8>,
+    pixels: &mut [u8],
     size: Size,
 ) {
     let start = cmd.start as usize;
@@ -411,7 +411,7 @@ fn rasterize_batch(
 
 /// Fill an axis-aligned rectangle in the pixel buffer using Porter-Duff "over"
 /// compositing, optionally clipped.
-fn fill_rect(pixels: &mut Vec<u8>, size: Size, rect: Rect, color: Color, clip: Option<Rect>) {
+fn fill_rect(pixels: &mut [u8], size: Size, rect: Rect, color: Color, clip: Option<Rect>) {
     let surface_rect = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
 
     let effective = {

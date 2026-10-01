@@ -67,17 +67,8 @@ jobs:
       - name: Smoke test (noop)
         run: cargo run --bin superfield -- noop
 
-      # Wham is imported and not yet clippy-clean (too many arguments, dead
-      # WebAssembly-facing API, index loops). It is excluded here and tracked in
-      # docs/engineering-strategy.md until it is fixed. Every other product is held
-      # to -D warnings.
       - name: Clippy
-        run: >-
-          cargo clippy --workspace --all-targets
-          --exclude wham-core --exclude wham-elements --exclude wham-ui
-          --exclude ui-core --exclude ui-wasm --exclude cdp-runner
-          --exclude wham-test
-          -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Format check
         run: cargo fmt --all --check
