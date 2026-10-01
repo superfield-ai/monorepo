@@ -548,10 +548,13 @@ fn restart_fails_a_running_attempt_whose_runtime_is_confirmed_absent_with_cleanu
     assert_eq!(record.steps[1].status, AttemptStepStatus::Skipped);
     assert!(!Path::new(&workspace).exists(), "cleanup confirmed before Failed");
     assert!(!held_after_restart(&engine, &oid), "slot released after confirmed cleanup");
+    // `runtime-name-reconcile`: a runtime confirmed absent by name is
+    // confirmed termination, so no Reconciling detour; cause RuntimeLost.
     assert_eq!(
         history(&record),
-        vec!["preparing", "ready", "running", "reconciling", "stopping", "failed"]
+        vec!["preparing", "ready", "running", "stopping", "failed"]
     );
+    assert_eq!(record.stop_cause, Some(StopCause::RuntimeLost));
     std::fs::remove_dir_all(&root).ok();
 }
 

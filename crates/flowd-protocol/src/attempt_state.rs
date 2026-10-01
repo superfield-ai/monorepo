@@ -29,6 +29,14 @@ pub enum StopCause {
     /// `output_retained_bytes` (`execution-profiles-limits`). Execution is
     /// stopped and this is recorded only after confirmed termination.
     OutputLimitExceeded,
+    /// On restart, the record said a step was running but no container
+    /// with the attempt's persisted runtime name exists: termination is
+    /// confirmed-absent, the step's outcome is lost (`runtime-name-reconcile`).
+    RuntimeLost,
+    /// On restart, the record was still `Preparing` and no container with
+    /// the persisted runtime name exists: whether the start happened is
+    /// uncertain, and it is never re-run; a retry is a new attempt.
+    StartUncertain,
 }
 
 impl StopCause {
@@ -42,6 +50,8 @@ impl StopCause {
             Self::Superseded => "superseded",
             Self::CleanupFailed => "cleanup_failed",
             Self::OutputLimitExceeded => "output_limit_exceeded",
+            Self::RuntimeLost => "runtime_lost",
+            Self::StartUncertain => "start_uncertain",
         }
     }
 }

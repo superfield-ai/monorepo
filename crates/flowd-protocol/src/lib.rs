@@ -988,6 +988,12 @@ pub struct AttemptRecord {
     /// durable trail of the transitions that were persisted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_history: Vec<AttemptState>,
+    /// The deterministic container name every runtime of this attempt is
+    /// created with (`runtime-name-reconcile`), derived from (instance id,
+    /// attempt id) and persisted before any `docker create`/`run`, so a
+    /// restart can find, adopt or kill exactly this attempt's container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_name: Option<String>,
 }
 
 impl AttemptRecord {
@@ -1728,6 +1734,7 @@ mod tests {
             stop_cause: None,
             lifecycle: None,
             lifecycle_history: Vec::new(),
+            runtime_name: None,
         };
         assert_eq!(record.next_step_id(), Some("test"));
         assert_eq!(record.next_step_index(), Some(1));
