@@ -2,6 +2,7 @@
 name = "fastenv"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "OCI-native copy-on-write workspace forking for AI agent orchestration"
 repository = "https://github.com/superfield-ai/superfield-monorepo"
 

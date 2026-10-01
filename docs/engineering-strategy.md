@@ -51,6 +51,12 @@ The move into `monorepo` uses `git subtree add`, so each product keeps its histo
 
 Inside the workspace a dependency lint reads each product's allowed dependencies and fails CI on any other link. That is how "Melt links no sibling crate" stays a test instead of a convention.
 
+### Licensing
+
+Decided 1 October 2026. `platform/` is closed source with no license and is never published. Every other product is dual licensed, MIT or Apache-2.0 at the licensee's option. `LICENSE.md` states the policy. `scripts/check-licenses.py` enforces it in CI. It requires the dual license on every Cargo package and `package.json` outside `platform/`, and `publish = false` with no license inside it. `scripts/product-deps.toml` lists no allowance for `platform`, so no open product can depend on it. The two external repositories follow the same split. `ctl` is MIT or Apache-2.0 at the licensee's option. `blueprint` is closed source with no license. Neither repository declares its license yet, so each needs its own change in its own plan: dual license files for `ctl`, and a proprietary notice for `blueprint`. Open products in this repository may cite Blueprint rule IDs, as Melt does in about 26 files, but must not copy Blueprint rule text. Review those citations before any open release. Third-party dependency licenses are not audited yet. Add a `cargo deny` check before any open release.
+
+Licensing no longer blocks merging the Cargo workspaces. Dependency-version policy still does. `platform` must stay outside the open workspace, or override the inherited license explicitly.
+
 ### Ownership and where a change goes
 
 | Concern                                                                                                          | Home                                                                |
@@ -106,7 +112,7 @@ Each stage names the customer outcome, the owning product for the gap, and the e
 
 Owner: `platform`, `melt`, and `ctl`.
 
-1. Import `melt`, `platform`, `studio`, `ccsd`, and `wham` into `monorepo` with `git subtree add`. Done on branch `consolidate-superfield`, not yet merged. Also done: the Chord contract moved to a top-level `chord`, with a symlink at `studio/chord` so the studio code keeps working. Melt's review-remediation branch is merged. The Melt Wham demo is back in the Melt workspace. `scripts/check-product-deps.py` fails CI when a Cargo path dependency crosses a product boundary, and only Melt may link Wham. Still open: unify the Cargo workspaces. Unification is not mechanical. Melt and CCSD are Apache-2.0 and the root is unlicensed, so workspace inheritance would relicense them. One lockfile would also force every product onto one set of dependency versions. Decide licensing and version policy first. Until then each product is its own workspace, and one CI command runs each. Archive the source repositories last, after the owner approves.
+1. Import `melt`, `platform`, `studio`, `ccsd`, and `wham` into `monorepo` with `git subtree add`. Done on branch `consolidate-superfield`, not yet merged. Also done: the Chord contract moved to a top-level `chord`, with a symlink at `studio/chord` so the studio code keeps working. Melt's review-remediation branch is merged. The Melt Wham demo is back in the Melt workspace. `scripts/check-product-deps.py` fails CI when a Cargo path dependency crosses a product boundary, and only Melt may link Wham. Still open: unify the Cargo workspaces. Unification is not mechanical. Licensing is settled, so the remaining blocker is that one lockfile forces every product onto one set of dependency versions. Decide that version policy first. Until then each product is its own workspace, and one CI command runs each. Archive the source repositories last, after the owner approves.
 2. Create the monorepo forgectl plan by running the first `forgectl add-feature` from the monorepo root. There is no `init`. Add a `.forgectl.yaml` naming the workspace test command plus `bash platform/tests/git_roundtrip.sh` as the CI command. Create one group per product. Import the open features from `ctl.plan` that belong to products, not to the harness.
 3. Add the dependency lint and make it part of CI.
 4. File the first three features: `melt-contribution-rule`, `melt-http-seam`, `loop-acceptance-one`.

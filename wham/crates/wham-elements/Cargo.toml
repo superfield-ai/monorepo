@@ -1,5 +1,6 @@
 [package]
 name = "wham-elements"
+license = "MIT OR Apache-2.0"
 version = "0.1.0"
 edition = "2021"
 description = "HTML spec element layer for the wham GPU-rendered forms library — form model, text editing, validation, and accessibility"

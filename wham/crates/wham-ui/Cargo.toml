@@ -1,5 +1,6 @@
 [package]
 name = "wham-ui"
+license = "MIT OR Apache-2.0"
 edition = "2021"
 version = "0.1.0"
 description = "Rich navigation UI kit built on wham-core and wham-elements"

@@ -8,5 +8,8 @@
 # sibling crates. Wham is the one named exception, for the example renderer.
 # See docs/engineering-strategy.md, section 3.
 
+# Nothing may depend on platform. It is proprietary and the rest is MIT or
+# Apache-2.0. Leaving it out of every allow list enforces that.
+
 [allow]
 melt = ["wham"]

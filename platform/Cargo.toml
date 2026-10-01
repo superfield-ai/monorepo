@@ -2,6 +2,7 @@
 name = "superfield-platform"
 version = "0.1.0"
 edition = "2021"
+publish = false
 description = "Hosted entry point for Superfield repositories and workloads"
 
 [dependencies]

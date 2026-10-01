@@ -14,5 +14,6 @@
   },
   "scripts": {
     "start": "bun bin/chord-server.ts"
-  }
+  },
+  "license": "MIT OR Apache-2.0"
 }

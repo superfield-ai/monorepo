@@ -1,5 +1,6 @@
 [package]
 name = "wham-core"
+license = "MIT OR Apache-2.0"
 version = "0.1.0"
 edition = "2021"
 description = "Platform-agnostic primitive kernel for the wham GPU-rendered forms library"
