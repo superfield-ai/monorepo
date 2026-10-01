@@ -1,5 +1,6 @@
 //! Types and atomic filesystem utilities for the durable operations store.
 
+use crate::status::Status;
 use forge_flowd_protocol::{
     OneActionBinding as ProtoOneActionBinding, OperationEvent, OperationId, OperationResult,
     OperationStatus, SessionConstraints, SessionInfo,
@@ -10,7 +11,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
-use tonic::Status;
 
 #[derive(Debug, Error)]
 pub enum DurableError {

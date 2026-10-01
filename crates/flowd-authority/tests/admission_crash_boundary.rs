@@ -2,12 +2,12 @@
 //! `admissions/<op>.json` write is the commit point, and every index is
 //! rebuilt from it on reopen.
 
-use forge_flowd_proto_grpc::durable::{
+use flowd_authority::durable::{
     arm_fault, disarm_faults, sha256_digest, AdmissionRecord, FaultKind, FaultPoint,
     StoredCredentialVersion, StoredIdempotencyRecord, StoredOneAction, StoredOperationRecord,
     StoredSession,
 };
-use forge_flowd_proto_grpc::{DurableConfig, DurableStore};
+use flowd_authority::{DurableConfig, DurableStore};
 use forge_flowd_protocol::{
     EventKind, OperationEvent, OperationId, OperationStatus, SessionConstraints,
 };
@@ -46,7 +46,7 @@ fn admit(
     store: &DurableStore,
     token: &str,
     key: &str,
-) -> Result<(OperationId, bool, String), tonic::Code> {
+) -> Result<(OperationId, bool, String), flowd_authority::Code> {
     store
         .admit_operation(
             token,
@@ -78,7 +78,7 @@ fn crash_after_commit_before_publish_is_recovered_on_reopen() {
     arm_fault(FaultPoint::AdmissionRecordAfter, FaultKind::Crash);
     let err = admit(&store, &token, KEY).expect_err("simulated crash");
     assert_eq!(disarm_faults().len(), 1);
-    assert_eq!(err, tonic::Code::Internal);
+    assert_eq!(err, flowd_authority::Code::Internal);
 
     // The canonical record is on disk; no derived operation file was written.
     let records = admission_files(tmp.path());
@@ -121,7 +121,7 @@ fn crash_after_commit_before_publish_is_recovered_on_reopen() {
         Some(committed)
     );
     let err = admit(&reopened, &token, "other-key").unwrap_err();
-    assert_eq!(err, tonic::Code::PermissionDenied);
+    assert_eq!(err, flowd_authority::Code::PermissionDenied);
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn crash_before_commit_admits_nothing_and_keeps_credential_usable() {
     arm_fault(FaultPoint::AdmissionRecordBefore, FaultKind::Crash);
     let err = admit(&store, &token, KEY).expect_err("simulated crash");
     assert_eq!(disarm_faults().len(), 1);
-    assert_eq!(err, tonic::Code::Internal);
+    assert_eq!(err, flowd_authority::Code::Internal);
     assert!(admission_files(tmp.path()).is_empty());
 
     drop(store);
@@ -253,7 +253,7 @@ fn legacy_layout_opens_and_rebuilds_identical_indexes() {
 
     // One-action consumption index.
     let err = admit(&store, token, "fresh-key").unwrap_err();
-    assert_eq!(err, tonic::Code::PermissionDenied);
+    assert_eq!(err, flowd_authority::Code::PermissionDenied);
 
     // Nothing was rewritten into the new layout just by opening.
     assert!(admission_files(dir).is_empty());

@@ -17,6 +17,7 @@ pub use crate::durable::{
     DurableError, DurableStore, StoredCredentialVersion, StoredIdempotencyRecord, StoredOneAction,
     StoredOperationRecord, StoredSession,
 };
+use crate::status::grpc_status;
 use forge_flowd_protocol::{BearerToken, OperationId, SessionConstraints, SessionInfo};
 use std::path::Path;
 use std::sync::Arc;
@@ -111,11 +112,14 @@ impl SessionStore {
     ) -> Result<AuthorizedContext, Status> {
         self.durable
             .authenticate_and_authorize(raw_token, required_action, project_id)
+            .map_err(grpc_status)
     }
 
     /// Check if session is alive.
     pub fn check_session_alive(&self, session_id: &str) -> Result<(), Status> {
-        self.durable.check_session_alive(session_id)
+        self.durable
+            .check_session_alive(session_id)
+            .map_err(grpc_status)
     }
 
     /// Enroll controller in SQLite.
@@ -130,16 +134,18 @@ impl SessionStore {
         duration_seconds: u64,
         absolute_duration_seconds: u64,
     ) -> Result<(SessionInfo, String, BearerToken), Status> {
-        self.durable.enroll_controller(
-            admin_token,
-            requested_session_id,
-            actions,
-            project_id,
-            constraints,
-            may_delegate,
-            duration_seconds,
-            absolute_duration_seconds,
-        )
+        self.durable
+            .enroll_controller(
+                admin_token,
+                requested_session_id,
+                actions,
+                project_id,
+                constraints,
+                may_delegate,
+                duration_seconds,
+                absolute_duration_seconds,
+            )
+            .map_err(grpc_status)
     }
 
     /// Delegate a child session in SQLite.
@@ -153,15 +159,17 @@ impl SessionStore {
         duration_seconds: u64,
         one_action_digest: Option<String>,
     ) -> Result<(SessionInfo, String, BearerToken), Status> {
-        self.durable.create_child_session(
-            parent_token,
-            actions,
-            project_id,
-            constraints,
-            may_delegate,
-            duration_seconds,
-            one_action_digest,
-        )
+        self.durable
+            .create_child_session(
+                parent_token,
+                actions,
+                project_id,
+                constraints,
+                may_delegate,
+                duration_seconds,
+                one_action_digest,
+            )
+            .map_err(grpc_status)
     }
 
     /// Rotate credential version in SQLite.
@@ -172,6 +180,7 @@ impl SessionStore {
     ) -> Result<(String, String, BearerToken, u64), Status> {
         self.durable
             .rotate_credential(caller_token, overlap_seconds)
+            .map_err(grpc_status)
     }
 
     /// Revoke session and all descendants in SQLite.
@@ -183,6 +192,7 @@ impl SessionStore {
     ) -> Result<(String, u64, u32), Status> {
         self.durable
             .revoke_session(caller_token, target_session_id, emergency)
+            .map_err(grpc_status)
     }
 
     /// Durably admit an operation with idempotency and capacity check.
@@ -195,16 +205,18 @@ impl SessionStore {
         canonical_request_digest: &str,
         is_run: bool,
     ) -> Result<(OperationId, bool, String), Status> {
-        self.durable.admit_operation(
-            token,
-            required_action,
-            project_id,
-            idempotency_key,
-            canonical_request_digest,
-            required_action,
-            "{}",
-            is_run,
-        )
+        self.durable
+            .admit_operation(
+                token,
+                required_action,
+                project_id,
+                idempotency_key,
+                canonical_request_digest,
+                required_action,
+                "{}",
+                is_run,
+            )
+            .map_err(grpc_status)
     }
 
     /// Validate a run or step request against authority policy, audit any
@@ -218,15 +230,17 @@ impl SessionStore {
         request: crate::durable::RunRequest,
         is_run: bool,
     ) -> Result<(crate::durable::ValidatedRequest, OperationId, bool, String), Status> {
-        self.durable.admit_run_request(
-            token,
-            required_action,
-            idempotency_key,
-            canonical_request_digest,
-            required_action,
-            request,
-            is_run,
-        )
+        self.durable
+            .admit_run_request(
+                token,
+                required_action,
+                idempotency_key,
+                canonical_request_digest,
+                required_action,
+                request,
+                is_run,
+            )
+            .map_err(grpc_status)
     }
 
     /// Only the session that began an attempt may read or cancel it.
@@ -237,6 +251,7 @@ impl SessionStore {
     ) -> Result<(), Status> {
         self.durable
             .authorize_attempt_access(session_id, record_session_id)
+            .map_err(grpc_status)
     }
 
     /// Release reserved capacity.

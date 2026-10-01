@@ -3,8 +3,8 @@
 //! that no admission ever commits against a stale view, then show that a
 //! restart does not resurrect an admission a later revocation superseded.
 
-use forge_flowd_proto_grpc::durable::{AdmissionRecord, POLICY_GENERATION_FILE};
-use forge_flowd_proto_grpc::{DurableConfig, DurableStore};
+use flowd_authority::durable::{AdmissionRecord, POLICY_GENERATION_FILE};
+use flowd_authority::{DurableConfig, DurableStore};
 use forge_flowd_protocol::{OperationId, OperationStatus, SessionConstraints};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -52,7 +52,11 @@ fn delegate(store: &DurableStore, parent: &str) -> (String, String) {
     (info.session_id, token.as_str().to_string())
 }
 
-fn admit(store: &DurableStore, token: &str, key: &str) -> Result<OperationId, tonic::Code> {
+fn admit(
+    store: &DurableStore,
+    token: &str,
+    key: &str,
+) -> Result<OperationId, flowd_authority::Code> {
     store
         .admit_operation(
             token,
@@ -193,7 +197,7 @@ fn revoking_a_session_under_concurrent_submits_admits_nothing_stale() {
     // The revoked session is refused from now on, and reports its generation.
     assert_eq!(
         admit(&store, &ctl_token, "after").unwrap_err(),
-        tonic::Code::PermissionDenied
+        flowd_authority::Code::PermissionDenied
     );
     assert_eq!(store.policy_generation(), revoked_gen);
     let revocation = store.session_revocation(&ctl_id).unwrap().unwrap();
@@ -222,7 +226,7 @@ fn revoking_a_parent_under_concurrent_child_submits_admits_nothing_stale() {
     assert_eq!(child.policy_generation, revoked_gen);
     assert_eq!(
         admit(&store, &child_token, "after").unwrap_err(),
-        tonic::Code::PermissionDenied
+        flowd_authority::Code::PermissionDenied
     );
 }
 
