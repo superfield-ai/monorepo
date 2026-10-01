@@ -246,6 +246,25 @@ pub fn generate_credential() -> (String, [u8; 32]) {
     (token, verifier)
 }
 
+thread_local! {
+    static PARENT_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: make the parent-directory sync inside `write_atomic` fail on the
+/// current thread. Production code never sets this.
+pub fn set_parent_sync_fault(enabled: bool) {
+    PARENT_SYNC_FAULT.with(|f| f.set(enabled));
+}
+
+fn parent_sync_fault_check() -> Result<(), std::io::Error> {
+    if PARENT_SYNC_FAULT.with(|f| f.get()) {
+        return Err(std::io::Error::other(
+            "simulated parent directory sync failure",
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically write data to target path using Kubelet-style rename and fsync.
 /// Writes to `<target_path>.tmp.<pid>_<counter>`, flushes, `sync_all()`,
 /// atomically renames to `<target_path>`, and syncs parent directory.
@@ -283,9 +302,12 @@ pub fn write_atomic(target_path: &Path, data: &[u8]) -> Result<(), std::io::Erro
 
         std::fs::rename(&tmp_path, target_path)?;
 
-        if let Ok(parent_dir) = std::fs::File::open(parent) {
-            let _ = parent_dir.sync_all();
-        }
+        // The rename is only durable once the parent directory entry is
+        // synced. A failure here must surface to the caller, otherwise a
+        // lost commit could be acknowledged as success.
+        parent_sync_fault_check()?;
+        let parent_dir = std::fs::File::open(parent)?;
+        parent_dir.sync_all()?;
 
         Ok(())
     })();
