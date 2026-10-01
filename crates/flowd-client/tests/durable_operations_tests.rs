@@ -140,13 +140,15 @@ async fn test_storage_persistence_and_crash_recovery() {
             "Operation status must be recorded as running"
         );
 
-        let idemp_file = storage_dir
-            .join("idempotency")
-            .join("session-pers-1__idemp-pers-1.json");
+        // The canonical admission record is the commit point; the
+        // idempotency table is rebuilt from it on open.
+        let admission_file = storage_dir
+            .join("admissions")
+            .join(format!("{}.json", op_id));
         assert!(
-            idemp_file.exists(),
-            "Idempotency file must exist at {}",
-            idemp_file.display()
+            admission_file.exists(),
+            "Admission record must exist at {}",
+            admission_file.display()
         );
 
         let sess_file = storage_dir.join("sessions").join("session-pers-1.json");
