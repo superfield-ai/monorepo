@@ -1,0 +1,329 @@
+//! The master seed against a real Postgres: it converges every starting point to one schema, keeps
+//! existing rows, records its version, and refuses what it must refuse.
+//!
+//! The old numbered chain lives in `legacy_chain/` as a fixture. A database built from it is the
+//! "existing database" the seed has to converge without data loss.
+
+mod common;
+
+use std::path::Path;
+
+use common::DockerPg;
+use sf_db::{MigrationError, SCHEMA_VERSION};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Executor, PgPool};
+
+const COMPONENTS: [&str; 5] = ["sf-db", "sf-auth", "nexum", "sharp", "orchestrator"];
+
+async fn pool(pg: &DockerPg, db: &str) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&pg.url(db))
+        .await
+        .expect("connect")
+}
+
+async fn new_db(admin: &PgPool, pg: &DockerPg, name: &str) -> PgPool {
+    admin
+        .execute(format!("CREATE DATABASE \"{name}\"").as_str())
+        .await
+        .expect("create database");
+    pool(pg, name).await
+}
+
+/// The old runner: each file in dependency order, tracked in `schema_migrations`. `stop_after`
+/// ends the chain early, for a database cut at an older point.
+async fn apply_legacy_chain(pool: &PgPool, stop_after: Option<&str>) {
+    pool.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+    )
+    .await
+    .expect("tracking table");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/legacy_chain");
+    for component in COMPONENTS {
+        let mut files: Vec<_> = std::fs::read_dir(root.join(component))
+            .expect("component dir")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        for path in files {
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            let id = format!("{component}/{stem}");
+            let sql = std::fs::read_to_string(&path).unwrap();
+            pool.execute(sql.as_str())
+                .await
+                .unwrap_or_else(|e| panic!("legacy {id}: {e}"));
+            sqlx::query("INSERT INTO schema_migrations (id) VALUES ($1)")
+                .bind(&id)
+                .execute(pool)
+                .await
+                .unwrap();
+            if stop_after == Some(id.as_str()) {
+                return;
+            }
+        }
+    }
+}
+
+/// Everything about the user schemas that a seed is meant to make equal.
+async fn schema_dump(pool: &PgPool) -> Vec<String> {
+    let queries = [
+        // Columns, with type, nullability, default, and generation.
+        "SELECT 'col '||table_schema||'.'||table_name||'.'||column_name||' '||data_type||' null='||is_nullable||' default='||coalesce(column_default,'')||' gen='||coalesce(generation_expression,'')
+         FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog','information_schema')
+           AND table_name NOT IN ('schema_migrations','schema_meta') ORDER BY 1",
+        "SELECT 'con '||conrelid::regclass::text||' '||conname||' '||pg_get_constraintdef(oid)
+         FROM pg_constraint WHERE connamespace NOT IN ('pg_catalog'::regnamespace,'information_schema'::regnamespace)
+           AND conrelid::regclass::text NOT IN ('schema_migrations','schema_meta') ORDER BY 1",
+        "SELECT 'idx '||schemaname||'.'||indexname||' '||indexdef FROM pg_indexes
+         WHERE schemaname NOT IN ('pg_catalog','information_schema')
+           AND tablename NOT IN ('schema_migrations','schema_meta') ORDER BY 1",
+        "SELECT 'pol '||schemaname||'.'||tablename||' '||policyname||' '||cmd||' '||coalesce(qual,'')||' '||coalesce(with_check,'')
+         FROM pg_policies ORDER BY 1",
+        "SELECT 'rls '||n.nspname||'.'||c.relname||' on='||c.relrowsecurity||' force='||c.relforcerowsecurity
+         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+         WHERE c.relkind='r' AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast')
+           AND c.relname NOT IN ('schema_migrations','schema_meta') ORDER BY 1",
+        "SELECT 'trg '||tgrelid::regclass::text||' '||tgname||' '||pg_get_triggerdef(oid)
+         FROM pg_trigger WHERE NOT tgisinternal ORDER BY 1",
+        "SELECT 'fn '||n.nspname||'.'||p.proname||' '||md5(p.prosrc)
+         FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+         WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND p.prokind='f'
+           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid=p.oid AND d.deptype='e') ORDER BY 1",
+        "SELECT 'ext '||extname FROM pg_extension ORDER BY 1",
+    ];
+    let mut out = Vec::new();
+    for q in queries {
+        let rows: Vec<(String,)> = sqlx::query_as(q).fetch_all(pool).await.expect("dump");
+        out.extend(rows.into_iter().map(|r| r.0));
+    }
+    out
+}
+
+fn diff(a: &[String], b: &[String]) -> String {
+    let only_a: Vec<_> = a.iter().filter(|l| !b.contains(l)).collect();
+    let only_b: Vec<_> = b.iter().filter(|l| !a.contains(l)).collect();
+    format!("only in first: {only_a:#?}\nonly in second: {only_b:#?}")
+}
+
+fn start_or_skip() -> Option<DockerPg> {
+    let pg = DockerPg::start();
+    if pg.is_none() {
+        eprintln!("skipping: no Docker or no {} image", common::IMAGE);
+    }
+    pg
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_rows() {
+    let Some(pg) = start_or_skip() else { return };
+    let admin = pool(&pg, "superfield").await;
+
+    let fresh = new_db(&admin, &pg, "fresh").await;
+    let twice = new_db(&admin, &pg, "twice").await;
+    let legacy = new_db(&admin, &pg, "legacy").await;
+    let chain_only = new_db(&admin, &pg, "chain_only").await;
+
+    // The seed from an empty database is the schema the old chain produced.
+    apply_legacy_chain(&chain_only, None).await;
+    assert!(sf_db::run_migrations(&fresh).await.expect("seed fresh"));
+    assert!(sf_db::run_migrations(&twice).await.expect("seed twice"));
+    assert!(
+        !sf_db::run_migrations(&twice).await.expect("second run"),
+        "nothing to do the second time"
+    );
+
+    // A database built by the numbered chain, holding data.
+    apply_legacy_chain(&legacy, None).await;
+    legacy
+        .execute(
+            "INSERT INTO workspaces (slug, display_name) VALUES ('acme', 'Acme');
+             INSERT INTO sharp.repos (name, workspace_id) VALUES ('alpha', gen_random_uuid());
+             INSERT INTO sharp.objects (sha256, repo_id, object_type, size_bytes, data)
+                 SELECT 'abc123', id, 'blob', 1, '\\x00' FROM sharp.repos WHERE name = 'alpha';
+             INSERT INTO sharp.refs (repo_id, ref_name, target_sha, target_kind)
+                 SELECT id, 'refs/heads/main', 'abc123', 'hash' FROM sharp.repos WHERE name = 'alpha';",
+        )
+        .await
+        .expect("legacy rows");
+    let tracked: (i64,) = sqlx::query_as("SELECT count(*) FROM schema_migrations")
+        .fetch_one(&legacy)
+        .await
+        .unwrap();
+    assert!(sf_db::run_migrations(&legacy).await.expect("seed legacy"));
+
+    let expected = schema_dump(&fresh).await;
+    let chain_dump = schema_dump(&chain_only).await;
+    assert_eq!(
+        expected,
+        chain_dump,
+        "seed vs old chain: {}",
+        diff(&expected, &chain_dump)
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|l| l.contains("orchestrator.gardening_cursor")),
+        "the cursor table is in the seed"
+    );
+    assert!(
+        expected.iter().any(|l| l.starts_with("pol ")),
+        "the RLS policies are in the seed"
+    );
+    let twice_dump = schema_dump(&twice).await;
+    let legacy_dump = schema_dump(&legacy).await;
+    assert_eq!(expected, twice_dump, "{}", diff(&expected, &twice_dump));
+    assert_eq!(expected, legacy_dump, "{}", diff(&expected, &legacy_dump));
+
+    // No data lost, and the legacy tracking table is left alone.
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM workspaces), (SELECT count(*) FROM sharp.repos),
+                (SELECT count(*) FROM sharp.objects), (SELECT count(*) FROM sharp.refs)",
+    )
+    .fetch_one(&legacy)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1, 1));
+    let tracked_after: (i64,) = sqlx::query_as("SELECT count(*) FROM schema_migrations")
+        .fetch_one(&legacy)
+        .await
+        .unwrap();
+    assert_eq!(
+        tracked.0, tracked_after.0,
+        "the seed does not touch schema_migrations"
+    );
+    let version: (i32,) = sqlx::query_as("SELECT version FROM schema_meta")
+        .fetch_one(&legacy)
+        .await
+        .unwrap();
+    assert_eq!(version.0, SCHEMA_VERSION);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_cut_mid_chain_converges_and_existing_rows_keep_their_labels() {
+    let Some(pg) = start_or_skip() else { return };
+    let admin = pool(&pg, "superfield").await;
+    let fresh = new_db(&admin, &pg, "fresh").await;
+    let old = new_db(&admin, &pg, "old").await;
+    sf_db::run_migrations(&fresh).await.expect("seed fresh");
+
+    // Stop before sharp gains `refs.target_kind` (0005) and `objects.algo` (0010).
+    apply_legacy_chain(&old, Some("sharp/0004_sharp_runtime_signal")).await;
+    old.execute(
+        "INSERT INTO sharp.repos (name) VALUES ('alpha');
+         INSERT INTO sharp.objects (sha256, repo_id, object_type, size_bytes, data)
+             SELECT 'abc123', id, 'blob', 1, '\\x00' FROM sharp.repos;
+         INSERT INTO sharp.refs (repo_id, ref_name, target_sha)
+             SELECT id, 'refs/heads/main', 'abc123' FROM sharp.repos;",
+    )
+    .await
+    .expect("old rows");
+
+    sf_db::run_migrations(&old)
+        .await
+        .expect("seed the old database");
+
+    let expected = schema_dump(&fresh).await;
+    let got = schema_dump(&old).await;
+    assert_eq!(expected, got, "{}", diff(&expected, &got));
+
+    // Existing rows were labelled by the added column's default, with no UPDATE: refs are hash
+    // refs, and objects were written with SHA-256 ids.
+    let kind: (String,) = sqlx::query_as("SELECT target_kind FROM sharp.refs")
+        .fetch_one(&old)
+        .await
+        .unwrap();
+    let algo: (String,) = sqlx::query_as("SELECT algo FROM sharp.objects")
+        .fetch_one(&old)
+        .await
+        .unwrap();
+    assert_eq!((kind.0.as_str(), algo.0.as_str()), ("hash", "sha256"));
+    // New rows get the declared defaults, the same as on a fresh database.
+    old.execute(
+        "INSERT INTO sharp.objects (sha256, repo_id, object_type, size_bytes, data)
+             SELECT 'def456', id, 'blob', 1, '\\x00' FROM sharp.repos",
+    )
+    .await
+    .unwrap();
+    let new_algo: (String,) =
+        sqlx::query_as("SELECT algo FROM sharp.objects WHERE sha256 = 'def456'")
+            .fetch_one(&old)
+            .await
+            .unwrap();
+    assert_eq!(new_algo.0, "sha1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_seed_refuses_a_version_mismatch_and_rolls_back_a_failure() {
+    let Some(pg) = start_or_skip() else { return };
+    let admin = pool(&pg, "superfield").await;
+
+    // Never seeded: the versioned check refuses, and says to migrate.
+    let blank = new_db(&admin, &pg, "blank").await;
+    match sf_db::check_schema_version(&blank).await {
+        Err(MigrationError::VersionMismatch { database: 0, .. }) => {}
+        other => panic!("expected a version mismatch for an unseeded database, got {other:?}"),
+    }
+    sf_db::run_migrations(&blank).await.expect("seed");
+    sf_db::check_schema_version(&blank)
+        .await
+        .expect("seeded database passes the check");
+
+    // A database from a newer release: refused before any statement runs.
+    blank
+        .execute("UPDATE schema_meta SET version = 99")
+        .await
+        .unwrap();
+    blank
+        .execute("ALTER TABLE workspaces ADD COLUMN from_the_future TEXT")
+        .await
+        .unwrap();
+    match sf_db::run_migrations(&blank).await {
+        Err(MigrationError::VersionMismatch { database: 99, .. }) => {}
+        other => panic!("expected a refusal for a newer database, got {other:?}"),
+    }
+    let version: (i32,) = sqlx::query_as("SELECT version FROM schema_meta")
+        .fetch_one(&blank)
+        .await
+        .unwrap();
+    assert_eq!(version.0, 99, "a refused seed changes nothing");
+
+    // A seed that fails late rolls everything back, and records nothing. The orchestrator cursor is
+    // the last part of the seed, so a wrong-shaped table there fails it after almost every other
+    // statement ran.
+    let broken = new_db(&admin, &pg, "broken").await;
+    broken
+        .execute("CREATE SCHEMA orchestrator; CREATE TABLE orchestrator.gardening_cursor (not_the_cursor INT)")
+        .await
+        .unwrap();
+    match sf_db::apply_seed(&broken).await {
+        Err(MigrationError::Seed(_)) => {}
+        other => panic!("expected a seed failure, got {other:?}"),
+    }
+    let left: (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('workspaces') IS NOT NULL, to_regclass('schema_meta') IS NOT NULL",
+    )
+    .fetch_one(&broken)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        (false, false),
+        "the failed seed must leave no schema and no version behind"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_seed_creates_the_orchestrator_gardening_cursor() {
+    let Some(pg) = start_or_skip() else { return };
+    let admin = pool(&pg, "superfield").await;
+    let db = new_db(&admin, &pg, "cursor").await;
+    sf_db::run_migrations(&db).await.expect("seed");
+    let found: (bool,) =
+        sqlx::query_as("SELECT to_regclass('orchestrator.gardening_cursor') IS NOT NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(found.0);
+}

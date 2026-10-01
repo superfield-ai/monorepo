@@ -15,7 +15,7 @@
 //! The command requires:
 //! - `DATABASE_URL` set in the environment (or the daemon running and
 //!   reachable via its config).
-//! - The `nexum` schema migrated (`crates/nexum/migrations/0001_nexum_schema.sql`).
+//! - The `nexum` schema migrated (the master seed, `crates/sf-db/seed/schema.sql`).
 //! - A default corpus named `"seed"` (created on first use if absent).
 //!
 //! # Idempotency

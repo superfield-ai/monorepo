@@ -34,3 +34,4 @@ tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }
 serde_yaml = "0.9"
 walkdir = "2"
+sf-db = { workspace = true }

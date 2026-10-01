@@ -71,7 +71,7 @@ use uuid::Uuid;
 
 /// Connect to the database at `DATABASE_URL` and return a pool.
 ///
-/// Reads `DATABASE_URL` directly via `sqlx` (no `sf-db` dependency); the
+/// Reads `DATABASE_URL` directly via `sqlx`; the schema comes from `sf_db::seed_sql`. The
 /// DB-backed tests below are `#[ignore]`'d and only run when `DATABASE_URL`
 /// is set.
 async fn connect_pool() -> PgPool {
@@ -209,32 +209,21 @@ async fn init_add_commit_roundtrip() {
     assert!(history[1].parent_sha.is_none());
 }
 
+/// Apply the appliance master seed (`sf_db::seed_sql`) to the test database. It is one idempotent
+/// program, so it is safe on an empty database and on one the daemon already seeded. It needs the
+/// pgvector extension, which the DB-gated CI job provides.
+async fn apply_master_seed(pool: &sqlx::PgPool) {
+    use sqlx::Executor;
+    pool.execute(sf_db::seed_sql().as_str())
+        .await
+        .expect("master seed");
+}
+
 // ── Per-object hash-algorithm (`algo`) tests (issue #725) ─────────────────────
 
-/// Apply the core VCS schema (0001) and the per-object `algo` migration (0010)
-/// on the test database so the `algo`-column tests can run in isolation.
-///
-/// 0001 contains no `DO $$ ... $$` blocks, so it is split on `;`. 0010 DOES use
-/// a `DO $$ ... $$` guard, so it must be executed as a single statement (the
-/// same rule the runtime-signal helper follows for 0008).
+/// Bring the test database to the current schema, including the per-object `algo` column.
 async fn apply_objects_algo_migration(pool: &sqlx::PgPool) {
-    let core = include_str!("../migrations/0001_sharp_vcs_schema.sql");
-    for stmt in core.split(';') {
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        sqlx::query(stmt)
-            .execute(pool)
-            .await
-            .expect("0001 core schema stmt");
-    }
-
-    let algo_sql = include_str!("../migrations/0010_sharp_objects_algo.sql");
-    sqlx::query(algo_sql)
-        .execute(pool)
-        .await
-        .expect("0010 objects algo migration");
+    apply_master_seed(pool).await;
 }
 
 /// Integration test (issue #725): a stored object round-trips its `algo`, the
@@ -452,23 +441,7 @@ async fn episode_open_append_finish_query() {
 /// issue #708). 0008 uses `DO $$ ... $$` blocks, so it must NOT be split on
 /// `;` — it is executed as a single statement.
 async fn apply_runtime_signal_migration(pool: &sqlx::PgPool) {
-    let sql = include_str!("../migrations/0004_sharp_runtime_signal.sql");
-    for stmt in sql.split(';') {
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        sqlx::query(stmt)
-            .execute(pool)
-            .await
-            .expect("runtime signal migration stmt");
-    }
-
-    let ws_sql = include_str!("../migrations/0008_sharp_runtime_signal_workspace.sql");
-    sqlx::query(ws_sql)
-        .execute(pool)
-        .await
-        .expect("runtime signal workspace migration");
+    apply_master_seed(pool).await;
 }
 
 /// Seed a `public.workspaces` row and return its id, so runtime signals can
@@ -1122,17 +1095,7 @@ fn build_merged_git_repo(root: &std::path::Path) {
 /// Apply the git-interop SQL migration (`0003_sharp_git_interop.sql`) on the
 /// test database so the integration tests can run in isolation.
 async fn apply_git_interop_migration(pool: &sqlx::PgPool) {
-    let sql = include_str!("../migrations/0003_sharp_git_interop.sql");
-    for stmt in sql.split(';') {
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        sqlx::query(stmt)
-            .execute(pool)
-            .await
-            .expect("migration stmt");
-    }
+    apply_master_seed(pool).await;
 }
 
 /// Integration test: import a 3-commit linear git repo, then export it.

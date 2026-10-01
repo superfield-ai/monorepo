@@ -34,7 +34,7 @@ Nexum is distinct from the Blueprint: where the Blueprint defines the rules agen
 
 ### Page-revision schema and write contract
 
-The `nexum.page_revisions` table is the append-only store for computed knowledge-base page content produced by the gardening loop. It lives in the `nexum` PostgreSQL schema and is created by `crates/nexum/migrations/0003_page_revisions.sql`.
+The `nexum.page_revisions` table is the append-only store for computed knowledge-base page content produced by the gardening loop. It lives in the `nexum` PostgreSQL schema and is created by the nexum part of the master seed, `crates/sf-db/seed/schema.sql`.
 
 **DDL shape:**
 
@@ -109,21 +109,18 @@ JOIN   nexum.page_revisions            pr ON pr.workspace_id = e.workspace_id;
 SELECT * FROM blocks;  -- which schema? ambiguous — never do this cross-component
 ```
 
-### Migration ownership
+### Master seed
 
-Each component owns its schema's migrations exclusively. Migration files are colocated with the component's source code:
+The appliance schema is one idempotent, convergent SQL program, `crates/sf-db/seed/schema.sql`, and one declared version, `SCHEMA_VERSION` in `crates/sf-db/src/migrate.rs`. It replaces the numbered per-component migration chain. The old files remain only as a test fixture in `crates/sf-db/tests/legacy_chain`.
 
-| Component    | Migration path                                                                                                                                                                                                                                                                          |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Sharp        | `crates/sharp/migrations/`                                                                                                                                                                                                                                                              |
-| Nexum        | `crates/nexum/migrations/`                                                                                                                                                                                                                                                              |
-| Auth         | `crates/sf-auth/src/migrations/` (Rust crate)                                                                                                                                                                                                                                           |
-| Orchestrator | `crates/sf-loop/migrations/` (`0001_gardening_cursor.sql` — applied by the appliance runner as the last `COMPONENT_DIRS` entry, #762; moves into a runner-walked `crates/` component directory when the prototype `orchestrator/` tree is archived per the 2026-07-02 archive decision) |
-| sf-db        | `crates/sf-db/migrations/` (substrate workspace + `forge` tables)                                                                                                                                                                                                                       |
+- **A schema change is an edit to the seed**, plus a bump of `SCHEMA_VERSION`. It is not a new numbered file. A second schema migration needs a written justification.
+- **Convergent.** The seed leaves an empty database, an already seeded one, and one built by the old chain in the same schema. `crates/sf-db/tests/seed_convergence.rs` proves it by diffing schema dumps, including a database cut mid-chain, and checks that no row is lost.
+- **Schema only.** The seed never reads or rewrites row data. A column added to a table that already has rows gets its value from the column default, not from an `UPDATE`. Data moves belong to a background migration worker, which is not built yet.
+- **Version in source.** The seed records its version in `schema_meta` in the same transaction as the schema. A database recorded at a newer version is refused before any statement runs. `check_schema_version` lets every versioned operation refuse a mismatch.
+- **Before rollout, not at startup.** `superfield migrate` applies the seed, and the daemon health gate applies it after Postgres is healthy and before the server binds. It runs in one transaction under an advisory lock, so a failure leaves nothing behind.
+- **Drops only when empty.** Nothing is dropped today. A future drop must check that the column or table is empty and abort the seed if it is not.
 
-The migration runner (tracked separately) applies all pending migrations from all components in dependency order at startup. Component migrations must be idempotent (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN IF NOT EXISTS`).
-
-The canonical dependency order is **`sf-db → sf-auth → nexum → sharp → orchestrator`** — the order the Rust runner walks `COMPONENT_DIRS` (`crates/sf-db/src/migrate.rs`) and the daemon health gate applies. `sf-db` must run first because it creates `public.workspaces`, which component tables (e.g. `nexum.page_revisions`) FK against; the cross-cutting `orchestrator` cursor migration sorts last because it depends only on the component schemas existing (#762). This document owns the migration order; `adr-schema-boundary.md` defers to it by reference (its note that the runner does not walk `crates/sf-loop/migrations/` predates #762 and is superseded here — the appliance runner does apply it, so the appliance creates its own cursor table).
+The seed is ordered by component dependency: **`sf-db → sf-auth → nexum → sharp → orchestrator`**, with the workspace-isolation policies at the end of the sharp part, after every table exists. The old workspace-id threading step is not in the seed. It ran before any component table existed, so it changed nothing, and replaying it over an existing database would have added constraints a fresh database never had. The `workspace_id` columns come from the workspace-isolation section.
 
 ### Cross-component joins and RLS scoping
 
@@ -132,11 +129,11 @@ The canonical dependency order is **`sf-db → sf-auth → nexum → sharp → o
 **RLS policies are scoped per schema, and are now enforced on both deployment tracks.** The workspace-isolation policies are real: `ENABLE` + `FORCE ROW LEVEL SECURITY` with full CRUD policies across the sharp/nexum/auth tables, keyed on the `app.workspace_id` session variable. They exist in two interchangeable forms with passing acceptance tests:
 
 - the k3s/TS form, `packages/db/migrations/0001_rls_workspace_isolation.sql` (`packages/db/tests/integration/rls-workspace-isolation.test.ts`);
-- the appliance form, `crates/sharp/migrations/0009_rls_workspace_isolation.sql` (`crates/sf-db/tests/rls_workspace_isolation_integration.rs`).
+- the appliance form, the workspace-isolation section of `crates/sf-db/seed/schema.sql` (`crates/sf-db/tests/rls_workspace_isolation_integration.rs`).
 
 Each component's policies apply to its own schema tables only, and `acquire_with_workspace_id()` sets `app.workspace_id` (and the legacy `app.current_principal_id`) via `SET LOCAL` from the real handlers so the policies can fire. An unscoped connection sees no workspace-keyed rows (`current_setting('app.workspace_id', true)` is NULL → fail-closed). A `superfield_admin` BYPASSRLS role lets migrations and background jobs touch every row.
 
-**The two tracks (no longer split on enforcement):** the **k3s / TS-migrator** track applies `packages/db/migrations` via `packages/db/migrator.ts` (the standalone k8s-Job migrator, never imported by the app server). The **appliance daemon** applies its mirror through the Rust migration runner, which walks `COMPONENT_DIRS` (`crates/sf-db/src/migrate.rs`) in `sf-db → sf-auth → nexum → sharp → orchestrator` order; the RLS file is mirrored into the last _schema-owning_ component directory as its highest-numbered file (`crates/sharp/migrations/0009_rls_workspace_isolation.sql`) so it runs after every RLS-scoped schema exists, matching the TS migrator's "RLS applied last" ordering (the cross-cutting `orchestrator` cursor migration sorts after it and creates no RLS-scoped tables, #762). Because sf-db's `0003` workspace_id threading runs before the component tables exist on the appliance order, the appliance RLS migration also self-ensures the `workspace_id` column on each target table before enabling RLS. So on the running self-provisioning appliance, cross-workspace reads/writes are now denied by the database (issue #710).
+**The two tracks (no longer split on enforcement):** the **k3s / TS-migrator** track applies `packages/db/migrations` via `packages/db/migrator.ts` (the standalone k8s-Job migrator, never imported by the app server). The **appliance daemon** applies its mirror as the workspace-isolation section of the master seed (`crates/sf-db/seed/schema.sql`), which sits after every RLS-scoped schema in the seed so it matches the TS migrator's "RLS applied last" ordering. That section also self-ensures the `workspace_id` column on each target table before enabling RLS. So on the running self-provisioning appliance, cross-workspace reads/writes are now denied by the database (issue #710).
 
 #### Sample cross-component query
 
@@ -189,7 +186,7 @@ Legal transitions (terminal states — `merged`, `rejected`, `abandoned` — hav
 | `validating`        | `awaiting-approval`, `rejected`, `abandoned` |
 | `awaiting-approval` | `merged`, `rejected`, `abandoned`            |
 
-**Storage (`forge` schema, `crates/sf-db/migrations/0004_change_lifecycle.sql`):**
+**Storage (`forge` schema, `crates/sf-db/seed/schema.sql`):**
 
 - `forge.changes` — one row per change, carrying its current `state`. A `CHECK` constraint pins the legal state vocabulary at the database level.
 - `forge.validation_runs` — validation runs recorded against a change (`queued → running → passed | failed`, PRD §6). A `passed` run is the merge precondition.
@@ -200,7 +197,7 @@ Legal transitions (terminal states — `merged`, `rejected`, `abandoned` — hav
 
 ### Policy engine — autonomous vs approval
 
-The Policy entity (PRD US4 and §3 — the Owner "sets policy: what risk level may ship without human review, and what requires sign-off") owns the autonomous-versus-approval decision the change-merge gate consults. It lives in `crates/sf-db/src/policy.rs` (entity + persistence) over `forge.policies` (`crates/sf-db/migrations/0005_policy_engine.sql`).
+The Policy entity (PRD US4 and §3 — the Owner "sets policy: what risk level may ship without human review, and what requires sign-off") owns the autonomous-versus-approval decision the change-merge gate consults. It lives in `crates/sf-db/src/policy.rs` (entity + persistence) over `forge.policies` (created by the master seed, `crates/sf-db/seed/schema.sql`).
 
 **Lifecycle:** a policy traverses `drafted → active → revised → retired` in the database vocabulary. PRD §6 names the first state "template selected" (policy is never authored from scratch); the DB's `drafted` maps to it — a certified template selected and tuned, not yet active. The legal-transition graph (`drafted → active | retired`, `active → revised | retired`, `revised → active | retired`, `retired` terminal) is enforced by `PolicyState::can_transition_to` / `PolicyState::transition`, which are pure (no database) and unit-testable in isolation; the same vocabulary is pinned by a `CHECK` constraint in the migration. Only an `active` policy governs changes (`PolicyState::is_governing`). A partial unique index (`policies_one_active_per_workspace_idx`) allows at most one active policy per workspace.
 
@@ -636,7 +633,7 @@ Source: `crates/sf-loop/src/blueprint.rs`
 
 ### Cursor resume
 
-The loop's resumable position is stored in `orchestrator.gardening_cursor` (one row per workspace). The table is created by `orchestrator/migrations/0001_gardening_cursor.sql`, which the appliance migration runner applies as the final `COMPONENT_DIRS` entry (#762 — see §Migration ownership); when the prototype `orchestrator/` tree is archived (ratified 2026-07-02), that migration moves into a runner-walked `crates/` component directory with the schema and table names unchanged.
+The loop's resumable position is stored in `orchestrator.gardening_cursor` (one row per workspace). The table is created by the orchestrator part of the master seed (`crates/sf-db/seed/schema.sql`, #762 — see §Master seed), with the schema and table names unchanged.
 
 ```rust
 // Commit after a step succeeds:

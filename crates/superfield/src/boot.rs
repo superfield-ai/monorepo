@@ -5,8 +5,8 @@
 //!
 //!   1. **provision** — [`sf_db::PostgresProvisioner::start`] starts a local
 //!      Postgres instance and waits for `pg_isready` (the health gate).
-//!   2. **migrate** — [`sf_db::run_migrations`] applies every component schema
-//!      against the now-live instance.
+//!   2. **migrate** — [`sf_db::run_migrations`] applies the master seed and
+//!      checks the recorded schema version against the now-live instance.
 //!   3. **serve** — only after both succeed does the caller bind the HTTP
 //!      server.
 //!
@@ -20,8 +20,6 @@
 //! provisioner reports the URL via [`sf_db::PostgresProvisioner::database_url`].
 //!
 //! See `docs/architecture.md` §Daemon Lifecycle §Startup-notify handshake.
-
-use std::path::Path;
 
 use sf_db::{PostgresProvisioner, ProvisionerError};
 
@@ -87,7 +85,6 @@ pub fn resolve_database_url(
 pub async fn health_gate(
     provisioner: &dyn PostgresProvisioner,
     external_database_url: Option<String>,
-    repo_root: &Path,
 ) -> Result<BootReady, BootError> {
     // 1. Provision: start Postgres and wait for the health gate.
     provisioner.start().await?;
@@ -103,8 +100,8 @@ pub async fn health_gate(
         .await
         .map_err(|e| BootError::Connect(e.to_string()))?;
 
-    // 2. Migrate: apply every component schema before serving.
-    sf_db::run_migrations(&pool, repo_root).await?;
+    // 2. Migrate: apply the master seed and check its version before serving.
+    sf_db::run_migrations(&pool).await?;
 
     // 3. Caller serves.
     Ok(BootReady { pool, database_url })
@@ -114,11 +111,6 @@ pub async fn health_gate(
 mod tests {
     use super::*;
     use sf_db::{FailingProvisioner, LocalPostgresProvisioner, TestProvisioner};
-    use std::path::PathBuf;
-
-    fn empty_repo_root() -> PathBuf {
-        std::env::temp_dir().join(format!("sfboot-{}", uuid::Uuid::new_v4()))
-    }
 
     #[test]
     fn external_url_takes_precedence_over_provisioner() {
@@ -154,9 +146,7 @@ mod tests {
         // The health gate must fail at the provision stage and never reach
         // migration or serving.
         let prov = FailingProvisioner::new("postgres did not become ready");
-        let err = health_gate(&prov, None, &empty_repo_root())
-            .await
-            .unwrap_err();
+        let err = health_gate(&prov, None).await.unwrap_err();
         match err {
             BootError::Provision(_) => {}
             other => panic!("expected Provision error, got {other:?}"),
@@ -171,13 +161,9 @@ mod tests {
         // serve ordering).
         let prov = FailingProvisioner::new("boom");
         // Even with a valid external URL, a provisioning failure aborts first.
-        let err = health_gate(
-            &prov,
-            Some("postgres://ext@host/db".to_string()),
-            &empty_repo_root(),
-        )
-        .await
-        .unwrap_err();
+        let err = health_gate(&prov, Some("postgres://ext@host/db".to_string()))
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, BootError::Provision(_)),
             "provision must gate the sequence even when an external URL is set"

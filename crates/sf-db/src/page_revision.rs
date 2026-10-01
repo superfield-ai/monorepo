@@ -25,7 +25,7 @@
 //! # Schema
 //!
 //! The `nexum.page_revisions` table is created by
-//! `crates/nexum/migrations/0003_page_revisions.sql` (issue #490).  That
+//! the master seed (`crates/sf-db/seed/schema.sql`) (issue #490).  That
 //! migration must be applied before calling this function against a live
 //! database.
 //!

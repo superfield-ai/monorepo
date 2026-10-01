@@ -114,7 +114,7 @@ kind = "crate"
 compiled_in_ci = true
 migrated_in_ci = true
 tests_executed_in_ci = 0
-note = "rust.yml builds but never runs crate tests. ci-migrate.yml applies crates/sf-auth/src/migrations/**."
+note = "rust.yml builds but never runs crate tests. ci-migrate.yml applies the master seed, crates/sf-db/seed/schema.sql."
 
 [[unit]]
 path = "crates/sf-cli"

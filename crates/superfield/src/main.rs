@@ -38,7 +38,7 @@
 //! | `session`        | `sf_cli` operator commands  | Manage auth sessions                          |
 //! | `episode`        | `sf_cli` agent commands     | Manage agent episodes                         |
 //! | `deploy`         | [`sf_deploy`]               | Deploy a build to a target                    |
-//! | `migrate`        | [`sf_db::run_migrations`]   | Apply pending migrations to `DATABASE_URL`    |
+//! | `migrate`        | [`sf_db::run_migrations`]   | Apply the master seed to `DATABASE_URL`       |
 //! | `noop`           | (built-in)                  | Smoke-test — exits cleanly                    |
 
 use std::process;
@@ -56,7 +56,7 @@ Subcommands:
                         Start the HTTP server (default bind: 0.0.0.0:7000)
 
 Database commands:
-  migrate                             Apply pending migrations to $DATABASE_URL
+  migrate                             Apply the master seed to $DATABASE_URL
 
 Operator commands:
   repo init <name>                    Create or get a Sharp repo
@@ -233,13 +233,9 @@ async fn run_migrate() {
             process::exit(1);
         }
     };
-    match sf_db::run_migrations(&pool, &sf_db::repo_root()).await {
-        Ok(applied) if applied.is_empty() => println!("migrations: up to date"),
-        Ok(applied) => {
-            for id in &applied {
-                println!("applied {}", id);
-            }
-        }
+    match sf_db::run_migrations(&pool).await {
+        Ok(false) => println!("schema: up to date at version {}", sf_db::SCHEMA_VERSION),
+        Ok(true) => println!("schema: seeded to version {}", sf_db::SCHEMA_VERSION),
         Err(e) => {
             eprintln!("superfield migrate: {}", e);
             process::exit(1);
@@ -536,8 +532,7 @@ async fn run_as_daemon() {
     // Run the health gate: provision -> wait healthy -> migrate. Provisioning
     // and migration failures are surfaced as distinct, actionable errors and
     // the server is NOT bound on any failure.
-    let repo_root = sf_db::repo_root();
-    let ready = match boot::health_gate(provisioner, external_url, &repo_root).await {
+    let ready = match boot::health_gate(provisioner, external_url).await {
         Ok(r) => r,
         Err(e @ boot::BootError::Provision(_)) => {
             // Best-effort cleanup of a partially-started instance.

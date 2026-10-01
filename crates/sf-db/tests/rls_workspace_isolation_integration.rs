@@ -2,12 +2,12 @@
 //! workspace-isolation policies, so cross-workspace reads/writes are denied by
 //! Postgres (issue #710).
 //!
-//! These tests stand up a throwaway Postgres cluster with `initdb` + `pg_ctl`
-//! via [`LocalPostgresProvisioner`] (the same harness as
-//! `provision_migrate_integration.rs`), then drive `run_migrations` /
-//! `apply_migrations` exactly as the daemon boot sequence does. They skip
-//! cleanly when the Postgres server binaries are not installed so offline CI is
-//! not broken.
+//! These tests stand up a throwaway Postgres, then apply the master seed with
+//! `run_migrations` exactly as the daemon boot sequence does. The seed creates the
+//! pgvector extension, so a host cluster (`initdb` + `pg_ctl` via
+//! [`LocalPostgresProvisioner`], the same harness as `provision_migrate_integration.rs`)
+//! is used only when it has pgvector. Otherwise a pgvector Docker container is used. The
+//! tests skip cleanly when neither is available so offline CI is not broken.
 //!
 //! The cluster is initialised with `--auth=trust`, so the test connects as a
 //! purpose-made non-superuser app role to exercise the policies: a Postgres
@@ -23,7 +23,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use sf_db::{LocalPostgresProvisioner, Migration, PostgresProvisioner};
+mod common;
+
+use common::DockerPg;
+use sf_db::{LocalPostgresProvisioner, PostgresProvisioner};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Executor, PgPool};
 
@@ -35,10 +38,6 @@ use sqlx::{Executor, PgPool};
 fn set_workspace_sql(workspace: &str) -> String {
     format!("SET LOCAL app.workspace_id = '{workspace}'")
 }
-
-/// The migration id under test — the RLS file mirrored into the last component
-/// directory so the appliance runner applies it after every schema exists.
-const RLS_MIGRATION_ID: &str = "sharp/0009_rls_workspace_isolation";
 
 /// Locate a Postgres bin dir with `initdb`, or `None` to skip the test.
 fn pg_bin_dir_or_skip() -> Option<PathBuf> {
@@ -73,18 +72,72 @@ fn ephemeral_port() -> u16 {
     port
 }
 
-/// The migrations the appliance applies that need no Postgres extensions.
-///
-/// The full set includes the nexum schema, which requires `CREATE EXTENSION
-/// vector` (a host package outside this issue's scope). We restrict discovery
-/// to the substrate (`sf-db`) + `sharp` migrations: that gives us `sharp.repos`
-/// (a workspace-keyed table) plus the RLS migration that protects it, with no
-/// extension dependency.
-fn extension_free_migrations() -> Vec<Migration> {
-    let all = sf_db::discover_migrations(&sf_db::repo_root()).expect("discover migrations");
-    all.into_iter()
-        .filter(|m| m.id.starts_with("sf-db/") || m.id.starts_with("sharp/"))
-        .collect()
+/// Whether the host cluster has pgvector, which the seed needs. The control file sits next to the
+/// server's share dir: /usr/share/postgresql/<major>/extension/vector.control.
+fn host_has_pgvector(bin_dir: &Path) -> bool {
+    bin_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|major| {
+            Path::new("/usr/share/postgresql")
+                .join(major)
+                .join("extension")
+                .join("vector.control")
+                .is_file()
+        })
+        .unwrap_or(false)
+}
+
+/// Where the throwaway Postgres runs.
+enum Db {
+    Host {
+        provisioner: LocalPostgresProvisioner,
+        data_dir: PathBuf,
+    },
+    Docker(DockerPg),
+}
+
+/// Start a throwaway Postgres that can take the seed. Returns its superuser URL
+/// (`postgres://superfield@127.0.0.1:PORT/superfield`) and a handle to stop it, or `None` to skip.
+async fn start_db(tag: &str) -> Option<(String, Db)> {
+    if let Some(bin) = pg_bin_dir_or_skip() {
+        if host_has_pgvector(&bin) {
+            let data_dir = std::env::temp_dir().join(format!("sf-{tag}-{}", uuid::Uuid::new_v4()));
+            let port = ephemeral_port();
+            let provisioner = LocalPostgresProvisioner::new(&data_dir)
+                .with_port(port)
+                .with_health_timeout(Duration::from_secs(60));
+            provisioner.start().await.expect("provision postgres");
+            let url = provisioner.database_url().expect("local url");
+            return Some((
+                url,
+                Db::Host {
+                    provisioner,
+                    data_dir,
+                },
+            ));
+        }
+    }
+    match DockerPg::start() {
+        Some(pg) => Some((pg.url("superfield"), Db::Docker(pg))),
+        None => {
+            eprintln!("skipping rls integration: no host pgvector and no Docker pgvector image");
+            None
+        }
+    }
+}
+
+async fn stop_db(db: Db) {
+    match db {
+        Db::Host {
+            provisioner,
+            data_dir,
+        } => {
+            provisioner.stop().await.expect("stop");
+            let _ = Command::new("rm").arg("-rf").arg(&data_dir).status();
+        }
+        Db::Docker(pg) => drop(pg),
+    }
 }
 
 /// Build a value into `sharp.repos` for a workspace, returning its id. Runs as
@@ -113,52 +166,6 @@ async fn app_pool(superuser_url: &str, app_role: &str) -> PgPool {
         .expect("connect app-role pool")
 }
 
-/// Full boot-and-prove flow shared by the test bodies. Returns a started
-/// provisioner, the superuser pool, and the data dir for cleanup.
-struct Harness {
-    provisioner: LocalPostgresProvisioner,
-    admin: PgPool,
-    url: String,
-    data_dir: PathBuf,
-}
-
-async fn boot_and_migrate() -> Option<Harness> {
-    let _bin = pg_bin_dir_or_skip()?;
-    let data_dir = std::env::temp_dir().join(format!("sf-rls-it-{}", uuid::Uuid::new_v4()));
-    let port = ephemeral_port();
-    let provisioner = LocalPostgresProvisioner::new(&data_dir)
-        .with_port(port)
-        .with_health_timeout(Duration::from_secs(60));
-    provisioner.start().await.expect("provision postgres");
-
-    let url = provisioner.database_url().expect("local url");
-    let cfg = sf_db::DbConfig::from_url(&url).expect("cfg");
-    let admin = sf_db::connect(&cfg).await.expect("connect superuser");
-
-    // The boot sequence: apply the component migrations against the live DB.
-    let migs = extension_free_migrations();
-    let applied = sf_db::apply_migrations(&admin, &migs)
-        .await
-        .expect("apply migrations");
-    assert!(
-        applied.iter().any(|id| id == RLS_MIGRATION_ID),
-        "RLS migration must be applied on boot, got {applied:?}"
-    );
-
-    Some(Harness {
-        provisioner,
-        admin,
-        url,
-        data_dir,
-    })
-}
-
-async fn teardown(h: Harness) {
-    h.admin.close().await;
-    h.provisioner.stop().await.expect("stop");
-    let _ = Command::new("rm").arg("-rf").arg(&h.data_dir).status();
-}
-
 /// Create a non-superuser app role and grant it CRUD on the protected table.
 async fn create_app_role(admin: &PgPool, role: &str) {
     // Drop-and-recreate so the test is deterministic. NOSUPERUSER + no
@@ -184,6 +191,31 @@ async fn create_app_role(admin: &PgPool, role: &str) {
         )))
         .await
         .expect("grant table");
+}
+
+/// Full boot-and-prove flow shared by the test bodies. Returns the running database, the
+/// superuser pool, and its URL.
+struct Harness {
+    db: Db,
+    admin: PgPool,
+    url: String,
+}
+
+async fn boot_and_migrate() -> Option<Harness> {
+    let (url, db) = start_db("rls-it").await?;
+    let cfg = sf_db::DbConfig::from_url(&url).expect("cfg");
+    let admin = sf_db::connect(&cfg).await.expect("connect superuser");
+
+    // The boot sequence: apply the master seed against the live DB.
+    let changed = sf_db::run_migrations(&admin).await.expect("apply the seed");
+    assert!(changed, "a fresh database must be seeded on boot");
+
+    Some(Harness { db, admin, url })
+}
+
+async fn teardown(h: Harness) {
+    h.admin.close().await;
+    stop_db(h.db).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -306,101 +338,87 @@ async fn cross_workspace_write_is_denied_after_migration() {
 }
 
 // ---------------------------------------------------------------------------
-// AC2: schema_migrations records the RLS id, idempotently on re-run.
+// AC2: the seed records its version once, and re-running changes nothing.
 // ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread")]
-async fn rls_migration_recorded_exactly_once_idempotently() {
+async fn seed_records_its_version_once_and_rerunning_leaves_the_policies_alone() {
     let Some(h) = boot_and_migrate().await else {
         return;
     };
 
-    let recorded: (i64,) = sqlx::query_as("SELECT count(*) FROM schema_migrations WHERE id = $1")
-        .bind(RLS_MIGRATION_ID)
+    let rows: (i64, i32) = sqlx::query_as("SELECT count(*), max(version) FROM schema_meta")
         .fetch_one(&h.admin)
         .await
-        .expect("query schema_migrations");
-    assert_eq!(recorded.0, 1, "RLS migration must be recorded exactly once");
-
-    // Re-running the full set applies nothing and does not double-record.
-    let migs = extension_free_migrations();
-    let again = sf_db::apply_migrations(&h.admin, &migs)
-        .await
-        .expect("re-run migrations");
-    assert!(
-        !again.iter().any(|id| id == RLS_MIGRATION_ID),
-        "second run must not re-apply the RLS migration"
-    );
-
-    let recorded_after: (i64,) =
-        sqlx::query_as("SELECT count(*) FROM schema_migrations WHERE id = $1")
-            .bind(RLS_MIGRATION_ID)
-            .fetch_one(&h.admin)
-            .await
-            .expect("query schema_migrations after re-run");
+        .expect("query schema_meta");
     assert_eq!(
-        recorded_after.0, 1,
-        "RLS migration must remain recorded exactly once after re-run"
+        rows,
+        (1, sf_db::SCHEMA_VERSION),
+        "one version row, at the source version"
     );
+
+    let policies_before: (i64,) = sqlx::query_as("SELECT count(*) FROM pg_policies")
+        .fetch_one(&h.admin)
+        .await
+        .expect("count policies");
+    assert!(
+        policies_before.0 > 0,
+        "the seed must carry the RLS policies"
+    );
+
+    // Re-running has nothing to do and does not duplicate a policy or the version row.
+    let changed = sf_db::run_migrations(&h.admin)
+        .await
+        .expect("re-run the seed");
+    assert!(!changed, "second run must have nothing to do");
+    let policies_after: (i64,) = sqlx::query_as("SELECT count(*) FROM pg_policies")
+        .fetch_one(&h.admin)
+        .await
+        .expect("count policies after re-run");
+    assert_eq!(policies_before.0, policies_after.0);
+    let rows_after: (i64,) = sqlx::query_as("SELECT count(*) FROM schema_meta")
+        .fetch_one(&h.admin)
+        .await
+        .expect("query schema_meta after re-run");
+    assert_eq!(rows_after.0, 1);
 
     teardown(h).await;
 }
 
 // ---------------------------------------------------------------------------
-// AC3: no-RLS regression — if the RLS migration is dropped from the runner,
-// cross-workspace isolation is NOT enforced. This proves the test would catch
-// a regression that removed the migration from the applied set.
+// AC3: no-RLS regression — if row-level security is not enforced, cross-workspace isolation is
+// NOT enforced. This proves the positive test's denial comes from the seed's policies and would
+// catch a regression that dropped them.
 // ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread")]
-async fn without_rls_migration_isolation_is_not_enforced() {
+async fn without_rls_enforced_isolation_is_not_enforced() {
     use sqlx::Acquire;
 
-    let Some(_bin) = pg_bin_dir_or_skip() else {
+    let Some(h) = boot_and_migrate().await else {
         return;
     };
-    let data_dir = std::env::temp_dir().join(format!("sf-rls-neg-{}", uuid::Uuid::new_v4()));
-    let port = ephemeral_port();
-    let provisioner = LocalPostgresProvisioner::new(&data_dir)
-        .with_port(port)
-        .with_health_timeout(Duration::from_secs(60));
-    provisioner.start().await.expect("provision");
+    let admin = &h.admin;
 
-    let url = provisioner.database_url().expect("url");
-    let cfg = sf_db::DbConfig::from_url(&url).expect("cfg");
-    let admin = sf_db::connect(&cfg).await.expect("connect");
-
-    // Apply the SAME migration set but WITH THE RLS MIGRATION REMOVED, emulating
-    // a runner that no longer ships it.
-    let migs: Vec<Migration> = extension_free_migrations()
-        .into_iter()
-        .filter(|m| m.id != RLS_MIGRATION_ID)
-        .collect();
-    assert!(
-        !migs.iter().any(|m| m.id == RLS_MIGRATION_ID),
-        "RLS migration must be excluded from this negative run"
-    );
-    sf_db::apply_migrations(&admin, &migs)
-        .await
-        .expect("apply migrations without RLS");
-
-    // The RLS migration is also what adds the workspace_id column on the
-    // appliance path (sf-db/0003 threading runs before sharp tables exist).
-    // Without it the column is absent, so add it here so we can seed and
-    // observe the *absence* of isolation. This isolates the regression to the
-    // policy enforcement, not the column.
+    // Emulate a seed that no longer ships the policies: switch row-level security off.
     admin
         .execute(sqlx::query(
-            "ALTER TABLE sharp.repos ADD COLUMN IF NOT EXISTS workspace_id UUID",
+            "ALTER TABLE sharp.repos NO FORCE ROW LEVEL SECURITY",
         ))
         .await
-        .expect("add workspace_id column for negative test");
+        .expect("no force rls");
+    admin
+        .execute(sqlx::query(
+            "ALTER TABLE sharp.repos DISABLE ROW LEVEL SECURITY",
+        ))
+        .await
+        .expect("disable rls");
 
     let ws_a = "00000000-0000-0000-0000-0000000000a1";
     let ws_b = "00000000-0000-0000-0000-0000000000b1";
-    seed_repo(&admin, ws_a, "neg-alpha").await;
-    seed_repo(&admin, ws_b, "neg-beta").await;
+    seed_repo(admin, ws_a, "neg-alpha").await;
+    seed_repo(admin, ws_b, "neg-beta").await;
 
-    create_app_role(&admin, "sf_app_neg").await;
-    let app = app_pool(&url, "sf_app_neg").await;
+    create_app_role(admin, "sf_app_neg").await;
+    let app = app_pool(&h.url, "sf_app_neg").await;
 
     // Without RLS, workspace A sees BOTH rows — isolation is not enforced.
     let mut conn = app.acquire().await.expect("acquire");
@@ -414,8 +432,8 @@ async fn without_rls_migration_isolation_is_not_enforced() {
         .expect("count under A");
     assert_eq!(
         count.0, 2,
-        "without the RLS migration, workspace A must see ALL rows — proving the \
-         positive test's denial is caused by the migration, not the schema"
+        "without RLS, workspace A must see ALL rows — proving the positive test's denial is \
+         caused by the seed's policies, not the schema"
     );
     tx.rollback().await.expect("rollback");
 
@@ -423,7 +441,5 @@ async fn without_rls_migration_isolation_is_not_enforced() {
     // `PoolConnection` would otherwise make `close()` wait forever).
     drop(conn);
     app.close().await;
-    admin.close().await;
-    provisioner.stop().await.expect("stop");
-    let _ = Command::new("rm").arg("-rf").arg(&data_dir).status();
+    teardown(h).await;
 }
