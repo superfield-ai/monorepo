@@ -109,6 +109,7 @@ pub(super) fn execute(
                 branch_behind: false,
                 adhoc: false,
                 bumped_now: false,
+                priority_rank: 0,
                 claimed_by: None,
                 claimed_at: None,
                 ci_checks_green: false,
@@ -549,6 +550,10 @@ pub(super) fn execute(
                         );
                     }
                     println!("  Risk: {}/10", f.risk);
+                    println!(
+                        "  Priority rank: {} (lower first; 0 is the default)",
+                        f.priority_rank
+                    );
                     if let Some(ref q) = f.spec_quality {
                         println!("  Spec quality: {}", q);
                     }

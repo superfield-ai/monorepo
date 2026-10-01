@@ -30,6 +30,7 @@ pub fn make_feature(id: &str) -> Feature {
         branch_behind: false,
         adhoc: false,
         bumped_now: false,
+        priority_rank: 0,
         claimed_by: None,
         claimed_at: None,
         ci_checks_green: false,
@@ -389,6 +390,10 @@ pub fn every_gated_command() -> Vec<Commands> {
         Commands::Bump { id: "a".into() },
         Commands::BumpNow { id: "a".into() },
         Commands::ClearBumpNow { id: "a".into() },
+        Commands::SetPriorityRank {
+            id: "a".into(),
+            rank: -1,
+        },
         Commands::Reopen { id: "a".into() },
         Commands::AdhocIntegrate {
             id: "a".into(),

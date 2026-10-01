@@ -303,6 +303,17 @@ pub(super) fn execute(
             CommandOutcome::changed()
         }
 
+        Commands::SetPriorityRank { id, rank } => match db.set_priority_rank(&id, rank) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::changed()
+            }
+            Err(e) => {
+                println!("Error: {}", e);
+                CommandOutcome::refused()
+            }
+        },
+
         // --- Adhoc work ---
         Commands::Capture {
             id,

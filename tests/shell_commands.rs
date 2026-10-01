@@ -872,6 +872,7 @@ fn slot_value(slot: &str) -> &'static str {
         "<KIND>" => "feature",
         "<VERDICT>" => "none",
         "<RISK>" => "5",
+        "<RANK>" => "-1",
         // `--safe` and `--parallel` take an explicit true/false rather than
         // being valueless flags, so the slot is a real argument.
         "<SAFE>" | "<PARALLEL>" => "false",
