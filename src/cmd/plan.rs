@@ -73,6 +73,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::SetGroupName { .. }
             | Commands::SetGroupGoal { .. }
             | Commands::SetGroupCompletion { .. }
+            | Commands::SetGroupPaths { .. }
             | Commands::GroupAddFeature { .. }
             | Commands::GroupRemoveFeature { .. }
             | Commands::GroupAddChild { .. }
@@ -133,6 +134,7 @@ pub(super) fn execute(
                 serialization_reason: None,
                 parallel_groups: Vec::new(),
                 scout_feature_id: None,
+                paths: Vec::new(),
             });
             println!("Added group {}", id);
             CommandOutcome::changed()
@@ -161,6 +163,42 @@ pub(super) fn execute(
                 CommandOutcome::refused()
             }
         },
+
+        Commands::SetGroupPaths { group_id, paths } => {
+            if let Some(bad) = paths.iter().find(|p| p.trim().is_empty()) {
+                println!("Refusing an empty path glob ({:?})", bad);
+                return CommandOutcome::refused();
+            }
+            let mut cleaned: Vec<String> = Vec::new();
+            for p in paths {
+                if !cleaned.contains(&p) {
+                    cleaned.push(p);
+                }
+            }
+            match db.get_group_mut(&group_id) {
+                Some(g) => {
+                    if g.paths == cleaned {
+                        println!("{} paths unchanged", group_id);
+                        return CommandOutcome::ok();
+                    }
+                    g.paths = cleaned;
+                    println!(
+                        "{} paths={}",
+                        group_id,
+                        if g.paths.is_empty() {
+                            "none".to_string()
+                        } else {
+                            g.paths.join(", ")
+                        }
+                    );
+                    CommandOutcome::changed()
+                }
+                None => {
+                    println!("Group {} not found", group_id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
 
         Commands::SetGroupCompletion {
             id,
@@ -493,6 +531,9 @@ pub(super) fn execute(
                     if let Some(ref reason) = g.serialization_reason {
                         println!("  Serialization reason: {}", reason);
                     }
+                    if !g.paths.is_empty() {
+                        println!("  Paths: {}", g.paths.join(", "));
+                    }
                     if let Some(ref sid) = g.scout_feature_id {
                         println!("  Scout feature: {}", sid);
                     }
@@ -628,6 +669,7 @@ pub(super) fn execute(
                             "id": id,
                             "name": g.name,
                             "goal": g.goal,
+                            "paths": g.paths,
                             "complete": db.group_complete(id),
                             "blocked_by": db.group_blocked(id),
                             "children": g.children.iter().map(|c| match c {

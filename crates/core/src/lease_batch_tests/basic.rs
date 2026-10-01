@@ -56,6 +56,7 @@ fn make_group(id: &str) -> Group {
         serialization_reason: None,
         parallel_groups: Vec::new(),
         scout_feature_id: None,
+        paths: Vec::new(),
     }
 }
 

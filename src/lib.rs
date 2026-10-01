@@ -502,6 +502,14 @@ pub enum Commands {
         #[arg(long)]
         n_of_m: Option<u32>,
     },
+    /// Set the path globs a group owns, replacing any it had; give none to
+    /// clear them. Globs are repo-relative (`*`, `?`, `**`), and a directory
+    /// owns everything beneath it. `audit-groups` reads them.
+    SetGroupPaths {
+        group_id: String,
+        #[arg(allow_hyphen_values = true)]
+        paths: Vec<String>,
+    },
     GroupAddFeature {
         group_id: String,
         feature_id: String,

@@ -118,6 +118,9 @@ fn print_group_tree(db: &Database, group_id: &str, depth: usize, now: u64) {
     if !blocked.is_empty() {
         println!("{}  blocked by: {}", indent, blocked.join(", "));
     }
+    if !group.paths.is_empty() {
+        println!("{}  paths: {}", indent, group.paths.join(", "));
+    }
     for child in &group.children {
         match child {
             GroupChild::Feature(fid) => {

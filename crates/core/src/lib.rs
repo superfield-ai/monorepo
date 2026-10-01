@@ -15,6 +15,7 @@ mod lease_batch;
 pub mod migrate;
 mod model;
 pub mod node;
+pub mod ownership;
 pub mod pairing;
 pub mod plan;
 pub mod protocol;

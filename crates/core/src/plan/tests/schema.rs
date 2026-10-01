@@ -143,6 +143,7 @@
                 },
             ],
             scout_feature_id: Some("plan-file-format".to_string()),
+            paths: Vec::new(),
         }
     }
 
@@ -306,6 +307,30 @@
         };
         assert_eq!(back.serialization_reason, None);
         assert_eq!(back.scout_feature_id, None);
+    }
+
+    /// `paths` is optional both ways: an empty list is not written, a file
+    /// without the key loads as owning nothing, and a populated list survives.
+    #[test]
+    fn group_paths_are_optional_and_round_trip() {
+        let mut group = populated_group();
+        group.paths = Vec::new();
+        let text = yaml::emit(&GroupFileV1::from_group(&group, None)).unwrap();
+        assert!(!text.contains("paths:"), "{}", text);
+        let back = match read_group_file(&text).unwrap() {
+            FileRead::Current(g) => g.into_group("e2-storage").unwrap(),
+            other => panic!("{:?}", other),
+        };
+        assert!(back.paths.is_empty());
+
+        group.paths = vec!["crates/core/**".to_string(), "docs".to_string()];
+        let text = yaml::emit(&GroupFileV1::from_group(&group, None)).unwrap();
+        assert!(text.contains("paths:"), "{}", text);
+        let back = match read_group_file(&text).unwrap() {
+            FileRead::Current(g) => g.into_group("e2-storage").unwrap(),
+            other => panic!("{:?}", other),
+        };
+        assert_eq!(back.paths, group.paths);
     }
 
     /// The rendered file, pinned byte for byte.
