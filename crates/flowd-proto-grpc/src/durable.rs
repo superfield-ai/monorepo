@@ -25,6 +25,7 @@
 
 pub mod admission;
 pub mod attempts;
+pub mod policy;
 pub mod pushes;
 pub mod recovery;
 pub mod sessions;
@@ -33,6 +34,7 @@ pub use admission::{
     set_admission_crash_point, AdmissionCrashPoint, AdmissionRecord, ConsumedOneAction,
     ReservedResources,
 };
+pub use policy::{INITIAL_POLICY_GENERATION, POLICY_GENERATION_FILE};
 pub use recovery::{RecoveryMarker, RecoveryResolution, RECOVERY_MARKER_FILE};
 pub use types::*;
 
@@ -56,6 +58,10 @@ struct DurableStoreInner {
     /// Set when an admission commit's outcome is ambiguous; refuses every
     /// admission until the store is reopened and reconciled.
     recovery: Option<recovery::RecoveryState>,
+    /// Current policy generation. Lives inside the mutation lock so a
+    /// revocation (which advances it) and an admission (which records it)
+    /// can never interleave. See `policy`.
+    policy_generation: u64,
 }
 
 /// Atomic File-per-Object Checkpointing Store for flowd v2.
@@ -66,7 +72,6 @@ pub struct DurableStore {
     storage_dir: PathBuf,
     audit_path: PathBuf,
     config: DurableConfig,
-    policy_generation: Arc<AtomicU64>,
     event_senders: Arc<
         std::sync::RwLock<
             HashMap<String, tokio::sync::broadcast::Sender<crate::pb::OperationEvent>>,
@@ -220,9 +225,19 @@ impl DurableStore {
             }
         }
 
+        // The policy generation must be known before admissions are
+        // replayed, so each one can be re-validated against it.
+        inner.policy_generation = policy::floor_on_open(storage_dir, &inner);
+
         // Rebuild the derived indexes (idempotency, one-action consumption,
         // reservations) from committed admission records plus legacy files.
+        // Admissions checked at a generation a later revocation superseded
+        // are published as refused, never as live.
         admission::rebuild_indexes(storage_dir, &mut inner, &config)?;
+
+        // Make the generation durable in its own file even when it was only
+        // recoverable from session records.
+        policy::persist(storage_dir, inner.policy_generation)?;
 
         // Load audit records from audit.jsonl if present
         if audit_path.exists() {
@@ -248,7 +263,6 @@ impl DurableStore {
             storage_dir: storage_dir.to_path_buf(),
             audit_path,
             config,
-            policy_generation: Arc::new(AtomicU64::new(1)),
             event_senders: Arc::new(std::sync::RwLock::new(HashMap::new())),
             last_seen_wall_clock: Arc::new(AtomicU64::new(now)),
             clock_jump_detected: Arc::new(AtomicBool::new(false)),
@@ -261,8 +275,18 @@ impl DurableStore {
         &self.installation
     }
 
+    /// Current policy generation. Must not be called while holding the
+    /// store lock; locked code reads `inner.policy_generation` directly.
     pub fn policy_generation(&self) -> u64 {
-        self.policy_generation.load(Ordering::SeqCst)
+        self.inner.read().unwrap().policy_generation
+    }
+
+    /// Load the canonical admission record for an operation from disk.
+    pub fn get_admission_record(
+        &self,
+        op_id: &OperationId,
+    ) -> Result<Option<AdmissionRecord>, DurableError> {
+        admission::load(&self.storage_dir, op_id)
     }
 
     pub fn config(&self) -> &DurableConfig {
@@ -429,7 +453,7 @@ impl DurableStore {
                 session_id: record.session_id.clone(),
                 issuing_controller: parent_id,
                 delegation_id: None,
-                policy_version: self.policy_generation(),
+                policy_version: inner.policy_generation,
                 request_digest: record.canonical_intent_digest.clone(),
                 peer_identity: None,
                 executor: self.installation.clone(),
@@ -480,6 +504,11 @@ impl DurableStore {
 
         let (session, _) = Self::resolve_token_locked(&inner, token, now)?;
         Self::check_hierarchy_locked(&inner, &session, now)?;
+        // Every check below is performed against this generation. A
+        // revocation can only advance it by taking the same write lock, so it
+        // cannot move before the commit below; the assertion before the
+        // commit point makes that structural guarantee observable.
+        let checked_generation = inner.policy_generation;
 
         let session_id = session.session_id.clone();
         let parent_session_id = session.parent_session_id.clone();
@@ -635,7 +664,7 @@ impl DurableStore {
                 session_id: session_id.clone(),
                 canonical_request_digest: oa.canonical_request_digest.clone(),
             }),
-            policy_generation: self.policy_generation(),
+            policy_generation: checked_generation,
             reserved: ReservedResources {
                 capacity_slot: is_run,
                 control_slot: !is_run,
@@ -648,6 +677,18 @@ impl DurableStore {
         let op_record = record.to_initial_operation_record();
 
         // 1. Commit point: one atomic write of the canonical admission record.
+        //    The generation the checks ran at must still be current; the
+        //    lock makes this impossible to violate, and the release-mode
+        //    refusal keeps a stale check from ever admitting.
+        debug_assert_eq!(
+            inner.policy_generation, checked_generation,
+            "policy generation advanced while the admission lock was held"
+        );
+        if inner.policy_generation != checked_generation {
+            return Err(Status::aborted(
+                "policy generation advanced during admission; retry",
+            ));
+        }
         admission::crash_check(AdmissionCrashPoint::BeforeCommit)?;
         if let Err(e) = record.commit(&self.storage_dir) {
             if e.renamed {
@@ -817,7 +858,7 @@ impl DurableStore {
                 session_id,
                 issuing_controller: parent_id,
                 delegation_id: None,
-                policy_version: self.policy_generation(),
+                policy_version: inner.policy_generation,
                 request_digest: digest,
                 peer_identity: None,
                 executor: self.installation.clone(),

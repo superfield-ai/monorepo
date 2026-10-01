@@ -169,6 +169,7 @@ fn legacy_layout_opens_and_rebuilds_identical_indexes() {
         expires_at: t + 3600,
         absolute_not_after: t + 3600,
         revoked_at: None,
+        revoked_generation: None,
         credential_versions: vec![StoredCredentialVersion {
             credential_id: "cred-legacy".to_string(),
             session_id: session_id.to_string(),
