@@ -103,6 +103,12 @@ impl OutCall {
         &mut self.send
     }
 
+    /// Separate the two directions, so one task can write the request while another reads the reply.
+    /// Read the status frame from the receiver with `read_status`.
+    pub fn into_streams(self) -> (SendStream, RecvStream) {
+        (self.send, self.recv)
+    }
+
     /// Mark the end of the request body.
     pub fn finish_request(&mut self) -> Result<()> {
         self.send.finish().map_err(|e| Error::Closed(e.to_string()))
@@ -117,4 +123,9 @@ impl OutCall {
     pub fn response(&mut self) -> &mut RecvStream {
         &mut self.recv
     }
+}
+
+/// Read the response status frame from the receiving half of `OutCall::into_streams`.
+pub async fn read_status(recv: &mut RecvStream) -> Result<u16> {
+    read_response_head(recv).await
 }

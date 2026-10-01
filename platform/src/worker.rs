@@ -1,0 +1,288 @@
+//! The Git worker. It runs as its own process, holds no API token, and serves only over
+//! mutual-TLS QUIC. It creates bare repositories and runs `git-http-backend`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use melt_quic::{Call, Identity, Server, Trust};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+use crate::wire::{clean_line, read_head, valid_component, MAX_HEAD};
+
+pub struct Config {
+    pub root: PathBuf,
+    pub git_backend: PathBuf,
+}
+
+/// The pieces the API sends over the worker's stdin, split by a line holding `====`.
+pub fn parse_bundle(text: &str) -> Option<(String, String, String)> {
+    let mut it = text.split("\n====\n");
+    Some((
+        it.next()?.to_string(),
+        it.next()?.to_string(),
+        it.next()?.to_string(),
+    ))
+}
+
+pub async fn run(config: Config, bundle: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (ca, cert, key) = parse_bundle(bundle).ok_or("worker bundle is malformed")?;
+    let identity = Identity::from_pem(cert.as_bytes(), key.as_bytes())?;
+    let trust = Trust::from_ca_pem(ca.as_bytes())?;
+    let server = Server::bind("127.0.0.1:0".parse::<SocketAddr>()?, &identity, &trust)?;
+    // The API reads this line to learn where to connect.
+    println!("READY {}", server.local_addr());
+    let config = Arc::new(config);
+    // The API closes our stdin when it exits. Then the worker exits too.
+    let parent_gone = async {
+        let mut sink = [0u8; 1];
+        let mut stdin = tokio::io::stdin();
+        while matches!(stdin.read(&mut sink).await, Ok(n) if n > 0) {}
+    };
+    server
+        .serve(
+            move |call| {
+                let config = config.clone();
+                async move { handle(config, call).await }
+            },
+            parent_gone,
+        )
+        .await;
+    Ok(())
+}
+
+async fn handle(config: Arc<Config>, call: Call) {
+    match call.head.op.as_str() {
+        "repo.create" => repo_create(&config, call).await,
+        "git.backend" => git_backend(&config, call).await,
+        _ => {
+            let _ = call.respond(404, b"unknown operation").await;
+        }
+    }
+}
+
+async fn repo_create(config: &Config, mut call: Call) {
+    let body = match call.read_body(1024).await {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let status = match text.split_once('\n') {
+        Some((owner, name)) if valid_component(owner) && valid_component(name) => {
+            create(config, owner, name).await
+        }
+        _ => 400,
+    };
+    let _ = call.respond(status, b"").await;
+}
+
+async fn create(config: &Config, owner: &str, name: &str) -> u16 {
+    let owner_dir = config.root.join("repos").join(owner);
+    if tokio::fs::create_dir_all(&owner_dir).await.is_err() {
+        return 500;
+    }
+    let repo = owner_dir.join(format!("{name}.git"));
+    if repo.exists() {
+        return 409;
+    }
+    let init = Command::new("git")
+        .args(["init", "--bare", "--initial-branch=main", "--"])
+        .arg(&repo)
+        .output()
+        .await;
+    if !matches!(init, Ok(o) if o.status.success()) {
+        return 500;
+    }
+    // git-http-backend otherwise disables receive-pack for unauthenticated CGI.
+    let cfg = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["config", "http.receivepack", "true"])
+        .output()
+        .await;
+    if matches!(cfg, Ok(o) if o.status.success()) {
+        201
+    } else {
+        500
+    }
+}
+
+async fn git_backend(config: &Config, call: Call) {
+    let (mut recv, responder) = call.split();
+    let Ok((head, rest)) = read_head(&mut recv).await else {
+        let _ = responder.respond(400, b"bad request header").await;
+        return;
+    };
+    let mut fields = head.split('\t');
+    let (method, path, query, content_type, length) = (
+        fields.next().unwrap_or(""),
+        fields.next().unwrap_or(""),
+        fields.next().unwrap_or(""),
+        fields.next().unwrap_or(""),
+        fields.next().unwrap_or(""),
+    );
+    if !matches!(method, "GET" | "POST") || !valid_repo_path(&config.root, path) {
+        let _ = responder.respond(404, b"not found").await;
+        return;
+    }
+    let mut cmd = Command::new(&config.git_backend);
+    cmd.env_clear()
+        .env("GIT_PROJECT_ROOT", config.root.join("repos"))
+        .env("GIT_HTTP_EXPORT_ALL", "1")
+        .env("PATH_INFO", path)
+        .env("REQUEST_METHOD", method)
+        .env("QUERY_STRING", query)
+        .env("CONTENT_TYPE", content_type)
+        .env("REMOTE_USER", "platform-token");
+    if !length.is_empty() {
+        cmd.env("CONTENT_LENGTH", length);
+    }
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        let _ = responder.respond(502, b"backend failed to start").await;
+        return;
+    };
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = responder.respond(502, b"backend pipes unavailable").await;
+        return;
+    };
+
+    // Request body into the backend, as it arrives.
+    let feeder = tokio::spawn(async move {
+        if stdin.write_all(&rest).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy(&mut recv, &mut stdin).await;
+        let _ = stdin.shutdown().await;
+    });
+
+    // The backend's CGI header block, then its body, back to the API.
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let boundary = loop {
+        if let Some(found) = cgi_boundary(&buf) {
+            break found;
+        }
+        if buf.len() > MAX_HEAD {
+            let _ = responder.respond(502, b"backend header too large").await;
+            return;
+        }
+        match stdout.read(&mut chunk).await {
+            Ok(0) | Err(_) => {
+                let _ = responder.respond(502, b"backend ended early").await;
+                return;
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let Some((status, headers)) = parse_cgi_head(&buf[..boundary.0]) else {
+        let _ = responder.respond(502, b"backend header malformed").await;
+        return;
+    };
+    let Ok(mut out) = responder.start(status).await else {
+        return;
+    };
+    let mut block = headers;
+    block.push_str("\n\n");
+    if out.write_all(block.as_bytes()).await.is_err()
+        || out
+            .write_all(&buf[boundary.0 + boundary.1..])
+            .await
+            .is_err()
+    {
+        return;
+    }
+    let _ = tokio::io::copy(&mut stdout, &mut out).await;
+    let _ = out.finish().await;
+    let _ = feeder.await;
+    let _ = child.wait().await;
+}
+
+fn valid_repo_path(root: &std::path::Path, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, '/');
+    let (Some(owner), Some(repo_git), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let Some(repo) = repo_git.strip_suffix(".git") else {
+        return false;
+    };
+    valid_component(owner)
+        && valid_component(repo)
+        && clean_line(path)
+        && root
+            .join("repos")
+            .join(owner)
+            .join(repo_git)
+            .join("HEAD")
+            .is_file()
+}
+
+fn cgi_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, 4))
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)))
+}
+
+/// The status and the allowed headers, one `name: value` per line.
+fn parse_cgi_head(head: &[u8]) -> Option<(u16, String)> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut status = 200;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("Status") {
+            status = value.split_whitespace().next()?.parse().ok()?;
+        } else if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "content-type" | "cache-control" | "expires" | "pragma"
+        ) && clean_line(value)
+        {
+            out.push(format!(
+                "{}: {}",
+                name.trim().to_ascii_lowercase(),
+                value.trim()
+            ));
+        }
+    }
+    Some((status, out.join("\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cgi_headers_are_filtered_and_status_is_read() {
+        let (status, headers) =
+            parse_cgi_head(b"Status: 404 Not Found\r\nContent-Type: text/plain\r\nX-Evil: 1")
+                .unwrap();
+        assert_eq!(status, 404);
+        assert_eq!(headers, "content-type: text/plain");
+        assert_eq!(parse_cgi_head(b"Content-Type: a").unwrap().0, 200);
+        assert!(parse_cgi_head(b"no colon here").is_none());
+    }
+
+    #[test]
+    fn boundary_finds_either_line_ending() {
+        assert_eq!(cgi_boundary(b"a: b\r\n\r\nbody"), Some((4, 4)));
+        assert_eq!(cgi_boundary(b"a: b\n\nbody"), Some((4, 2)));
+        assert_eq!(cgi_boundary(b"a: b\n"), None);
+    }
+
+    #[test]
+    fn bundle_needs_three_parts() {
+        assert!(parse_bundle("a\n====\nb\n====\nc").is_some());
+        assert!(parse_bundle("a\n====\nb").is_none());
+    }
+}

@@ -13,3 +13,5 @@
 
 [allow]
 melt = ["wham"]
+# Platform is Melt's first customer. It may link Melt crates, never the other way round.
+platform = ["melt"]
