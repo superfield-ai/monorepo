@@ -258,7 +258,14 @@ fn main() -> ExitCode {
     // here, after the self-check and the docker check, and strictly before
     // `server::bind`/`serve` — no connection is ever accepted before this
     // returns.
-    match forge_flowd::reconcile::reconcile_orphans(&config.run_root) {
+    // `runtime-name-reconcile`: containers and workspaces of attempts that
+    // are still live in the durable store are left for the engine's
+    // by-name reconciliation (`engine.reconcile()` below), never swept.
+    let live_attempts = forge_flowd::runtime_identity::live_attempt_ids_at(
+        &durable_dir,
+        config.installation.as_deref().unwrap_or("installation-42"),
+    );
+    match forge_flowd::reconcile::reconcile_orphans_keeping(&config.run_root, &live_attempts) {
         Ok(report) => {
             if !report.removed_containers.is_empty() || !report.removed_run_entries.is_empty() {
                 eprintln!(

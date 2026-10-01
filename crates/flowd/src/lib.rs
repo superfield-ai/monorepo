@@ -23,6 +23,7 @@ pub mod profile_limits;
 pub mod proxy;
 pub mod receipt;
 pub mod reconcile;
+pub mod runtime_identity;
 pub mod secrets;
 pub mod selfcheck;
 pub mod server;

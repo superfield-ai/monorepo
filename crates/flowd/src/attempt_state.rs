@@ -61,6 +61,7 @@ use forge_flowd_protocol::{
 };
 
 use crate::execution::AttemptEngine;
+use crate::runtime_identity::RuntimeInspection;
 
 /// How long an attempt may sit in `Reconciling` with no conclusion before
 /// it is declared `Unknown` (seconds).
@@ -119,6 +120,8 @@ pub fn check_transition(from: AttemptState, to: AttemptState) -> Result<(), Ille
                 | StopCause::Superseded
                 | StopCause::CleanupFailed
                 | StopCause::OutputLimitExceeded
+                | StopCause::RuntimeLost
+                | StopCause::StartUncertain
         ),
         (Stopping { cause }, Cancelled) => cause == StopCause::Cancelled,
         (Stopping { cause }, TimedOut) => {
@@ -146,7 +149,9 @@ pub fn settled_state(cause: StopCause) -> AttemptState {
         | StopCause::Interrupted
         | StopCause::Superseded
         | StopCause::CleanupFailed
-        | StopCause::OutputLimitExceeded => AttemptState::Failed,
+        | StopCause::OutputLimitExceeded
+        | StopCause::RuntimeLost
+        | StopCause::StartUncertain => AttemptState::Failed,
     }
 }
 
@@ -190,10 +195,23 @@ pub trait RuntimeSupervisor: Send + Sync {
     /// Request termination and report what is known afterwards. `Absent`
     /// is the only answer that counts as confirmed termination.
     fn terminate(&self, record: &AttemptRecord) -> RuntimeProbe;
+    /// Look for the attempt's runtime *by its persisted name*
+    /// (`runtime-name-reconcile`), telling running from exited from
+    /// absent. The default collapses [`RuntimeSupervisor::probe`]: a found
+    /// runtime counts as running.
+    fn inspect(&self, record: &AttemptRecord) -> RuntimeInspection {
+        match self.probe(record) {
+            RuntimeProbe::Found => RuntimeInspection::Running,
+            RuntimeProbe::Absent => RuntimeInspection::Absent,
+            RuntimeProbe::Undeterminable => RuntimeInspection::Undeterminable,
+        }
+    }
 }
 
-/// The production supervisor: Docker, by the labels every step container
-/// (`flowd.execution=<id>`) and builder (`flowd.builder=<id>`) carries.
+/// The production supervisor: Docker, by the attempt's persisted runtime
+/// name when the record carries one, and by the labels every step
+/// container (`flowd.execution=<id>`) and builder (`flowd.builder=<id>`)
+/// carries otherwise (records from before names were persisted).
 #[derive(Debug, Default)]
 pub struct DockerRuntimeSupervisor;
 
@@ -203,6 +221,12 @@ impl DockerRuntimeSupervisor {
             format!("flowd.execution={id}"),
             format!("flowd.builder={id}"),
         ]
+    }
+
+    /// The name-based answer, when the record has a persisted name.
+    fn inspect_named(record: &AttemptRecord) -> Option<RuntimeInspection> {
+        let name = record.runtime_name.as_deref()?;
+        Some(crate::runtime_identity::inspect_container(name))
     }
 
     /// `docker ps -aq --filter label=<label>`. A host with no `docker`
@@ -250,11 +274,36 @@ impl DockerRuntimeSupervisor {
 }
 
 impl RuntimeSupervisor for DockerRuntimeSupervisor {
+    /// By name first: a named container that exists (running or exited)
+    /// is `Found`; a name confirmed absent still falls through to the
+    /// labels, so a leftover builder container is not missed.
     fn probe(&self, record: &AttemptRecord) -> RuntimeProbe {
-        Self::look(record.execution_id)
+        match Self::inspect_named(record) {
+            Some(RuntimeInspection::Running) | Some(RuntimeInspection::Exited(_)) => {
+                RuntimeProbe::Found
+            }
+            Some(RuntimeInspection::Undeterminable) => RuntimeProbe::Undeterminable,
+            Some(RuntimeInspection::Absent) | None => Self::look(record.execution_id),
+        }
+    }
+
+    fn inspect(&self, record: &AttemptRecord) -> RuntimeInspection {
+        match Self::inspect_named(record) {
+            Some(RuntimeInspection::Absent) | None => match Self::look(record.execution_id) {
+                RuntimeProbe::Found => RuntimeInspection::Running,
+                RuntimeProbe::Absent => RuntimeInspection::Absent,
+                RuntimeProbe::Undeterminable => RuntimeInspection::Undeterminable,
+            },
+            Some(named) => named,
+        }
     }
 
     fn terminate(&self, record: &AttemptRecord) -> RuntimeProbe {
+        if let Some(name) = record.runtime_name.as_deref() {
+            if Self::inspect_named(record) != Some(RuntimeInspection::Absent) {
+                let _ = crate::spawn::remove_container(name);
+            }
+        }
         for label in Self::labels(record.execution_id) {
             if let Ok(ids) = Self::containers(&label) {
                 for id in ids {
@@ -262,7 +311,7 @@ impl RuntimeSupervisor for DockerRuntimeSupervisor {
                 }
             }
         }
-        Self::look(record.execution_id)
+        self.probe(record)
     }
 }
 
@@ -593,20 +642,79 @@ impl AttemptEngine {
                 return Ok(());
             }
         }
+        // The persisted runtime name is what a restart asks Docker about
+        // (`runtime-name-reconcile`): running, exited, or absent.
+        let inspection = if docker_available {
+            self.supervisor.inspect(record)
+        } else {
+            RuntimeInspection::Undeterminable
+        };
         match record.state() {
             AttemptState::Preparing => {
-                self.stop(
-                    record,
-                    StopCause::Interrupted,
-                    Some("preparation interrupted by a daemon restart".into()),
-                    now,
-                )?;
+                let (cause, reason) = match inspection {
+                    // Nothing was created: whether the start happened is
+                    // uncertain, and it is never re-run.
+                    RuntimeInspection::Absent => (
+                        StopCause::StartUncertain,
+                        "preparation interrupted by a daemon restart; no container with the \
+                         attempt's runtime name exists, so the start is uncertain and is not \
+                         re-run (a retry is a new attempt)",
+                    ),
+                    _ => (
+                        StopCause::Interrupted,
+                        "preparation interrupted by a daemon restart",
+                    ),
+                };
+                self.stop(record, cause, Some(reason.into()), now)?;
             }
             AttemptState::Ready { .. } => {
                 let next = self.reconciling(now, true, None);
                 self.advance(record, next, now)?;
             }
-            AttemptState::Running { .. } | AttemptState::Finalizing => {
+            AttemptState::Running { step } => match inspection {
+                RuntimeInspection::Exited(code) => {
+                    // The container finished while no daemon was watching:
+                    // record its exit, then leave through Stopping.
+                    if let Some(s) = record.steps.get_mut(step) {
+                        s.exit_code = code;
+                        s.finished_at = Some(now);
+                        s.status = AttemptStepStatus::Failed;
+                    }
+                    let cause = if code == Some(0) {
+                        StopCause::Interrupted
+                    } else {
+                        StopCause::StepFailed
+                    };
+                    let reason = format!(
+                        "step {step} container exited with {} while the daemon was down; its \
+                         output was not collected",
+                        code.map(|c| c.to_string())
+                            .unwrap_or_else(|| "no code".into())
+                    );
+                    self.stop(record, cause, Some(reason), now)?;
+                }
+                RuntimeInspection::Absent => {
+                    self.stop(
+                        record,
+                        StopCause::RuntimeLost,
+                        Some(format!(
+                            "step {step} was running but no container with the attempt's \
+                             runtime name exists after restart: termination confirmed absent, \
+                             outcome lost"
+                        )),
+                        now,
+                    )?;
+                }
+                RuntimeInspection::Running | RuntimeInspection::Undeterminable => {
+                    record.degraded = !docker_available;
+                    let next = self.reconciling(now, false, Some(StopCause::Interrupted));
+                    self.advance(record, next, now)?;
+                    if docker_available {
+                        self.reconcile_uncertain(record, now)?;
+                    }
+                }
+            },
+            AttemptState::Finalizing => {
                 record.degraded = !docker_available;
                 let next = self.reconciling(now, false, Some(StopCause::Interrupted));
                 self.advance(record, next, now)?;
