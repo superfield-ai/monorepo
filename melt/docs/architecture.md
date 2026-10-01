@@ -34,10 +34,11 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 |---|---|---|
 | `melt-core` | built | Config, redaction, lifecycle, shared domain types. |
 | `melt-pg` | built | Postgres wire protocol client, TLS, connection pools. COPY is pending. |
-| `melt-data` | partial | Entity registry, field encryption, audit, migrations, flags, and pruning signals. Journal, pseudonyms, differential privacy, and retention are pending. |
+| `melt-data` | partial | Entity registry, field encryption, audit, the master seed and data moves, flags, and pruning signals. Journal, pseudonyms, differential privacy, and retention are pending. |
 | `melt-cred` | partial | KMS envelope encryption, rotation, Shamir shares, and key files. Leases, a local socket, and Vault and Bitwarden imports are pending. |
 | `melt-auth` | partial | JWTs, revocation, agent and delegated tokens, recovery. Passkeys and cookies are pending. |
-| `melt-http` | stub | HTTP server and client are pending. |
+| `melt-http` | partial | HTTP server on hyper and rustls: router, bearer ES256 auth, rate limiting, request ids and trace context, health endpoints, streaming bodies, and TLS. An HTTP client is pending. |
+| `melt-quic` | built | Internal transport on quinn and rustls with mutual TLS, trace context on every stream, and streaming bodies. |
 | `melt-queue` | built | Single table Postgres task queue. |
 | `melt-worker` | built | API only worker loop and process spawning. |
 | `melt-telemetry` | partial | Tracing facade and direct Postgres exporter. OTLP receiver and on disk store are pending. |

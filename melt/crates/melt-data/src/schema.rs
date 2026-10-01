@@ -1,7 +1,8 @@
-//! Layer two of the three schema layers: idempotent DDL and seeds (DATA-D-013, IMPL-DATA-RS-002).
+//! The framework's own tables: the property graph, the schema version, and the data-move journal.
 //!
-//! Every statement is `CREATE ... IF NOT EXISTS`. There is no `ALTER` and no backfill here (DATA-X-010).
-//! Changes to an existing table belong in layer three, the versioned migrator.
+//! These are the first part of every application's master seed (`seed`). Every statement is
+//! `CREATE ... IF NOT EXISTS`. There is no `ALTER` and no backfill here (DATA-X-010). A change to one
+//! of these tables is a change to the seed program in `seed.rs`, with a bump of the seed version.
 //!
 //! The app database holds a fixed property graph. New entity types are rows in `entity_types`,
 //! not new tables (DATA-P-003). Ledgers, checkpoints, and nonces may be relational tables of their own.
@@ -40,14 +41,30 @@ pub const APP_DDL: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS relations_source_type ON relations (source_id, type)",
     "CREATE INDEX IF NOT EXISTS relations_target_type ON relations (target_id, type)",
-    // Layer three records what it has applied here. The migrator inserts a row only after postCheck passes.
-    "CREATE TABLE IF NOT EXISTS schema_migrations (
-        id          TEXT PRIMARY KEY,
-        applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    // The schema version this database was seeded at. One row, written by the seed in the same
+    // transaction as the schema (`seed::apply`).
+    "CREATE TABLE IF NOT EXISTS schema_meta (
+        id          BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+        version     INTEGER NOT NULL
+    )",
+    // The journal of background data moves (`moves`). One row per move, advanced in the same
+    // transaction as each batch, so a crash leaves the journal and the data in agreement.
+    "CREATE TABLE IF NOT EXISTS data_moves (
+        id              TEXT PRIMARY KEY,
+        schema_version  INTEGER NOT NULL,
+        state           TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (state IN ('pending', 'running', 'done', 'failed')),
+        cursor          TEXT,
+        rows_done       BIGINT NOT NULL DEFAULT 0 CHECK (rows_done >= 0),
+        batches         INTEGER NOT NULL DEFAULT 0 CHECK (batches >= 0),
+        error           TEXT,
+        started_at      TIMESTAMPTZ,
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     )",
 ];
 
-/// Apply layer two to the app database. `admin` must be connected to that database as the admin role.
+/// Apply the framework tables to the app database, without a version record.
+/// Applications use `seed::apply`, which adds their own tables and records the version. `admin` must be connected to that database as the admin role.
 pub fn apply_app(admin: &mut Connection) -> Result<(), PgError> {
     for sql in APP_DDL {
         admin.batch_execute(sql)?;

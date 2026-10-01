@@ -1,6 +1,6 @@
 [package]
 name = "melt-data"
-description = "Property graph, field encryption, audit-first reads, journal, migrator, feature flags."
+description = "Property graph, field encryption, audit-first reads, journal, master seed, data moves, feature flags."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
