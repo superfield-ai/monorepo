@@ -156,6 +156,7 @@ async fn start_test_server(
         revoked_keys: Vec::new(),
         receipt_freshness_seconds: None,
         ancestry_rule: None,
+        pinned_policy: None,
     };
     let mut projects = std::collections::HashMap::new();
     projects.insert("test-proj".to_string(), project);

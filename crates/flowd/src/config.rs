@@ -491,6 +491,10 @@ pub struct RegisteredProjectYaml {
     pub receipt_freshness_seconds: Option<u64>,
     #[serde(default)]
     pub ancestry_rule: Option<forge_flowd_protocol::AncestryRule>,
+    /// The trunk-pinned merge policy (`policy-pinned-manifest`), as emitted
+    /// by `forge_ci::manifest::pin_policy_from_trunk`.
+    #[serde(default)]
+    pub pinned_policy: Option<forge_flowd_protocol::policy_pin::PinnedPolicy>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

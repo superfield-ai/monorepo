@@ -1297,6 +1297,7 @@ mod tests {
                 revoked_keys: Vec::new(),
                 receipt_freshness_seconds: Some(86400),
                 ancestry_rule: Some(forge_flowd_protocol::AncestryRule::FastForwardOrMerge),
+                pinned_policy: None,
             },
         );
 
@@ -1484,6 +1485,7 @@ mod tests {
             revoked_keys: Vec::new(),
             receipt_freshness_seconds: Some(86400),
             ancestry_rule: Some(forge_flowd_protocol::AncestryRule::FastForwardOrMerge),
+            pinned_policy: None,
         };
         reg_projects.insert("ctl".to_string(), reg_project.clone());
 

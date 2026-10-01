@@ -256,6 +256,8 @@ pub enum ReceiptVerificationError {
         receipt_version: String,
         expected_version: String,
     },
+    #[error("manifest does not match the pinned merge policy: {0}")]
+    PolicyPin(#[from] crate::policy_pin::PolicyPinError),
     #[error("step command mismatch for step '{step_id}': receipt has '{receipt_command}', expected '{expected_command}'")]
     StepCommandMismatch {
         step_id: String,

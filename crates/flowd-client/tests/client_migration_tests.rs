@@ -169,6 +169,7 @@ fn registered_project(project_id: &str, repository: &str) -> RegisteredProject {
         revoked_keys: Vec::new(),
         receipt_freshness_seconds: None,
         ancestry_rule: None,
+        pinned_policy: None,
     }
 }
 
