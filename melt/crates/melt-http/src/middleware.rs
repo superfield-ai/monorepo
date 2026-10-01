@@ -1,0 +1,197 @@
+//! Built-in middleware: request ids and spans (always on, see `Server`), bearer auth, rate limiting.
+
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use melt_auth::ratelimit::{Decision, RateLimiter};
+use melt_auth::token::Verifier;
+
+use crate::{
+    header, text, BoxFuture, Ctx, Handler, Middleware, Next, Request, Response, StatusCode,
+    TraceContext,
+};
+
+/// One finished request, handed to the span observer. Melt's telemetry crate can store it.
+#[derive(Debug, Clone)]
+pub struct Span {
+    pub request_id: String,
+    pub trace: TraceContext,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub duration: std::time::Duration,
+    pub peer: Option<std::net::SocketAddr>,
+    /// The verified subject, when authentication ran.
+    pub sub: Option<String>,
+}
+
+/// Response extension that carries the verified subject out to the span.
+#[derive(Debug, Clone)]
+pub(crate) struct Subject(pub String);
+
+pub type SpanObserver = Arc<dyn Fn(&Span) + Send + Sync>;
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn new_span_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..16].to_string()
+}
+
+fn parse_traceparent(v: &str) -> Option<(String, String, bool)> {
+    let mut it = v.split('-');
+    let (ver, trace, span, flags) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    if ver != "00" || !hex(trace, 32) || !hex(span, 16) || !hex(flags, 2) {
+        return None;
+    }
+    if trace.bytes().all(|b| b == b'0') || span.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let sampled = u8::from_str_radix(flags, 16).ok()? & 1 == 1;
+    Some((trace.to_string(), span.to_string(), sampled))
+}
+
+fn valid_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub(crate) fn new_ctx(headers: &http::HeaderMap, peer: Option<std::net::SocketAddr>) -> Ctx {
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| valid_request_id(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let incoming = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_traceparent);
+    let trace = match incoming {
+        Some((trace_id, parent, sampled)) => TraceContext {
+            trace_id,
+            span_id: new_span_id(),
+            parent_span_id: Some(parent),
+            sampled,
+        },
+        None => TraceContext {
+            trace_id: uuid::Uuid::new_v4().simple().to_string(),
+            span_id: new_span_id(),
+            parent_span_id: None,
+            sampled: true,
+        },
+    };
+    Ctx {
+        request_id,
+        trace,
+        peer,
+        claims: None,
+        params: Vec::new(),
+    }
+}
+
+/// Outermost layer: stamps the response with the request id and `traceparent`, and reports the span.
+pub(crate) fn observe(inner: Handler, observer: Option<SpanObserver>) -> Handler {
+    Arc::new(move |req: Request| -> BoxFuture<Response> {
+        let inner = inner.clone();
+        let observer = observer.clone();
+        let start = Instant::now();
+        let method = req.head.method.to_string();
+        let path = req.head.uri.path().to_string();
+        let ctx = req.ctx.clone();
+        Box::pin(async move {
+            let mut res = inner(req).await;
+            if let Ok(v) = header::HeaderValue::from_str(&ctx.request_id) {
+                res.headers_mut().insert("x-request-id", v);
+            }
+            if let Ok(v) = header::HeaderValue::from_str(&ctx.trace.traceparent()) {
+                res.headers_mut().insert("traceparent", v);
+            }
+            if let Some(obs) = observer {
+                obs(&Span {
+                    request_id: ctx.request_id,
+                    trace: ctx.trace,
+                    method,
+                    path,
+                    status: res.status().as_u16(),
+                    duration: start.elapsed(),
+                    peer: ctx.peer,
+                    sub: res.extensions().get::<Subject>().map(|s| s.0.clone()),
+                });
+            }
+            res
+        })
+    })
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unauthorized() -> Response {
+    let mut res = text(StatusCode::UNAUTHORIZED, "unauthorized");
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        header::HeaderValue::from_static("Bearer"),
+    );
+    res
+}
+
+/// Require a valid ES256 bearer token. Every failure is the same 401, so a caller cannot tell
+/// which check failed (AUTH-C-032). With `scope`, a token lacking it gets 403. A scope of `*` in
+/// the token satisfies any requirement.
+pub fn bearer_auth(verifier: Arc<Verifier>, scope: Option<&str>) -> Middleware {
+    let scope = scope.map(str::to_string);
+    Arc::new(move |mut req: Request, next: Next| -> BoxFuture<Response> {
+        let token = req
+            .header("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::to_string);
+        let claims = token.and_then(|t| verifier.verify(&t, now_secs()).ok());
+        let Some(claims) = claims else {
+            return Box::pin(async { unauthorized() });
+        };
+        if let Some(need) = &scope {
+            if !claims.scopes.iter().any(|s| s == need || s == "*") {
+                return Box::pin(async { text(StatusCode::FORBIDDEN, "forbidden") });
+            }
+        }
+        let sub = claims.sub.clone();
+        req.ctx.claims = Some(claims);
+        let fut = next.run(req);
+        Box::pin(async move {
+            let mut res = fut.await;
+            res.extensions_mut().insert(Subject(sub));
+            res
+        })
+    })
+}
+
+/// Token-bucket rate limit keyed by the verified subject, or by the peer address before
+/// authentication. Place it after `bearer_auth` to limit per subject.
+pub fn rate_limit(limiter: Arc<RateLimiter>) -> Middleware {
+    Arc::new(move |req: Request, next: Next| -> BoxFuture<Response> {
+        let key = match (&req.ctx.claims, req.ctx.peer) {
+            (Some(c), _) => format!("sub:{}", c.sub),
+            (None, Some(p)) => format!("ip:{}", p.ip()),
+            (None, None) => "anonymous".to_string(),
+        };
+        match limiter.check(&key, Instant::now()) {
+            Decision::Allowed => next.run(req),
+            Decision::Denied { retry_after } => Box::pin(async move {
+                let mut res = text(StatusCode::TOO_MANY_REQUESTS, "rate limited");
+                let secs = retry_after.as_secs() + u64::from(retry_after.subsec_nanos() > 0);
+                if let Ok(v) = header::HeaderValue::from_str(&secs.max(1).to_string()) {
+                    res.headers_mut().insert(header::RETRY_AFTER, v);
+                }
+                res
+            }),
+        }
+    })
+}
