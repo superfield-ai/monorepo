@@ -67,6 +67,17 @@ struct DurableStoreInner {
     request_policy: validate::RequestPolicy,
 }
 
+/// What one [`DurableStore::sweep_expired_results`] pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RetentionSweep {
+    /// Completed operations removed, with their admission and idempotency
+    /// records.
+    pub removed: Vec<OperationId>,
+    /// Expired index entries left in place because their operation was
+    /// still non-terminal.
+    pub skipped_live: usize,
+}
+
 /// Atomic File-per-Object Checkpointing Store for flowd v2.
 #[derive(Clone)]
 pub struct DurableStore {
@@ -1156,6 +1167,19 @@ impl DurableStore {
 
         self.check_storage_capacity(true)?;
 
+        // `control_plane.max_output_event_bytes`: one event payload, as it
+        // will be stored and streamed, may not exceed the budget. Checked
+        // before the lock so an oversized event never costs a write.
+        let payload_bytes = serde_json::to_vec(&payload)
+            .map_err(|e| DurableError::Serialization(e.to_string()))?
+            .len() as u64;
+        crate::budgets::check(
+            "max_output_event_bytes",
+            self.config.control_plane.max_output_event_bytes,
+            payload_bytes,
+            "bytes",
+        )?;
+
         let mut inner = self.inner.write().unwrap();
         let record = inner
             .operations
@@ -1190,6 +1214,59 @@ impl DurableStore {
         }
 
         Ok(event)
+    }
+
+    /// `control_plane.result_retention_secs`: drop every completed result
+    /// whose retention window has closed as of `now` (unix seconds, passed
+    /// in so a test can drive it with a fake clock). Removes the operation
+    /// record, its admission record (the commit point `open()` rebuilds the
+    /// idempotency index from — leaving it would resurrect the entry on the
+    /// next start), the idempotency index entry and any idle event channel.
+    /// Live operations are never touched: only records with `completed_at`
+    /// set and `retention_until <= now` qualify.
+    pub fn sweep_expired_results(&self, now: u64) -> Result<RetentionSweep, DurableError> {
+        let mut inner = self.inner.write().unwrap();
+        let expired: Vec<((String, String), OperationId)> = inner
+            .idempotency
+            .iter()
+            .filter(|(_, rec)| rec.completed_at.is_some() && rec.retention_until <= now)
+            .map(|(key, rec)| (key.clone(), rec.operation_id))
+            .collect();
+
+        let mut report = RetentionSweep::default();
+        for (key, op_id) in expired {
+            // Only a terminal operation may go; a record that is somehow
+            // still live keeps its index entry so replay stays refusable.
+            let terminal = inner
+                .operations
+                .get(&op_id)
+                .map(|op| op.status.is_terminal())
+                .unwrap_or(true);
+            if !terminal {
+                report.skipped_live += 1;
+                continue;
+            }
+            for path in [
+                self.storage_dir
+                    .join("operations")
+                    .join(format!("{}.json", op_id)),
+                admission::admissions_dir(&self.storage_dir).join(format!("{}.json", op_id)),
+            ] {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(DurableError::Io(e)),
+                }
+            }
+            inner.operations.remove(&op_id);
+            inner.idempotency.remove(&key);
+            self.event_senders
+                .write()
+                .unwrap()
+                .remove(&op_id.to_string());
+            report.removed.push(op_id);
+        }
+        Ok(report)
     }
 
     /// Read events starting from a given sequence number, detecting retention gaps.

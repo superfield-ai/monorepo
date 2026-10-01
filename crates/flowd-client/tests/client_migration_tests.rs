@@ -336,13 +336,13 @@ async fn test_all_12_bounded_methods_on_v2_flowd_client() {
         .expect_err("expected an error");
     assert!(err.to_string().contains("unsupported"));
 
-    // 9. WatchOperation
-    let err = client
+    // 9. WatchOperation (implemented by `control-plane-budgets`: the stream
+    //    opens under `control_plane.max_watchers_per_session`).
+    client
         .watch_operation(exec_id, 0)
         .await
         .map(|_| ())
-        .expect_err("expected an error");
-    assert!(err.to_string().contains("unsupported"));
+        .expect("watch opens for the admitting session");
 
     // 10. RenewExecutionLease / RenewOperationLease
     let err = client

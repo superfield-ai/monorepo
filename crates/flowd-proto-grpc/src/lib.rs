@@ -8,6 +8,8 @@ pub mod pb {
 
 mod convert;
 use convert::{execution_state_from_record, non_empty};
+pub use flowd_authority::budgets;
+pub use flowd_authority::budgets::{ControlPlaneBudgets, LimitExceeded};
 pub use flowd_authority::durable;
 pub mod session;
 pub mod status;
@@ -229,11 +231,37 @@ pub struct ServerSession {
 
 /// Concurrency limits with explicit rationale (docs/flowd-transports.md §8.3):
 /// - Build/execution: 10 slots (bounds concurrent compile/docker containers)
-/// - Control: 50 slots (small authenticated read/cancel RPCs have independent capacity)
+/// - Control: 50 slots (small authenticated read/cancel RPCs have independent
+///   capacity; the default of `control_plane.max_concurrent_control`, which
+///   `with_control_plane_budgets` overrides)
 /// - Watchers: 100 slots (bounded stream watchers)
 pub const MAX_CONCURRENT_BUILDS: usize = 10;
 pub const MAX_CONCURRENT_CONTROL: usize = 50;
 pub const MAX_CONCURRENT_WATCHERS: usize = 100;
+
+/// Open `WatchOperation` streams per session, decremented by
+/// [`WatcherGuard`] when a stream task ends.
+type WatcherCounts = Arc<std::sync::Mutex<HashMap<String, u32>>>;
+
+/// Holds one `control_plane.max_watchers_per_session` slot for the life of
+/// a watch stream's task.
+struct WatcherGuard {
+    counts: WatcherCounts,
+    session_id: String,
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.counts.lock() {
+            if let Some(n) = counts.get_mut(&self.session_id) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    counts.remove(&self.session_id);
+                }
+            }
+        }
+    }
+}
 
 /// gRPC service implementation.
 #[derive(Clone)]
@@ -242,9 +270,16 @@ pub struct FlowdService {
     session_store: SessionStore,
     execution: Option<Arc<dyn forge_flowd_protocol::ExecutionBackend>>,
     gate_backend: Option<Arc<dyn forge_flowd_protocol::GateBackend>>,
+    /// Execution admission. Never touched by a control RPC: the control
+    /// handlers below acquire only `control_semaphore`, so a saturated
+    /// build pool cannot starve reads/cancels and vice versa
+    /// (`docs/technical/control-plane-budgets.md`).
     build_semaphore: Arc<tokio::sync::Semaphore>,
+    /// `control_plane.max_concurrent_control` permits, its own counter.
     control_semaphore: Arc<tokio::sync::Semaphore>,
     watcher_semaphore: Arc<tokio::sync::Semaphore>,
+    budgets: ControlPlaneBudgets,
+    watchers: WatcherCounts,
 }
 
 impl FlowdService {
@@ -253,6 +288,7 @@ impl FlowdService {
     }
 
     pub fn new_with_session_store(installation: &str, session_store: SessionStore) -> Self {
+        let budgets = session_store.durable().config().control_plane.clone();
         FlowdService {
             server_info: ServerInfo {
                 protocol_version: 2,
@@ -265,9 +301,137 @@ impl FlowdService {
             execution: None,
             gate_backend: None,
             build_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BUILDS)),
-            control_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONTROL)),
+            control_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                budgets.max_concurrent_control as usize,
+            )),
             watcher_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WATCHERS)),
+            budgets,
+            watchers: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Apply the operator's `control_plane:` block (`control-plane-budgets`).
+    /// Re-sizes the control semaphore; the build semaphore is untouched, so
+    /// control capacity stays reserved separately from execution slots.
+    pub fn with_control_plane_budgets(mut self, budgets: ControlPlaneBudgets) -> Self {
+        self.control_semaphore = Arc::new(tokio::sync::Semaphore::new(
+            budgets.max_concurrent_control as usize,
+        ));
+        self.budgets = budgets;
+        self
+    }
+
+    pub fn control_plane_budgets(&self) -> &ControlPlaneBudgets {
+        &self.budgets
+    }
+
+    /// One `control_plane.max_concurrent_control` permit, or the named
+    /// refusal. Only the control semaphore is consulted — never
+    /// `build_semaphore`, which is what keeps control admission from ever
+    /// consuming an execution slot.
+    fn control_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Status> {
+        let limit = u64::from(self.budgets.max_concurrent_control);
+        self.control_semaphore.try_acquire().map_err(|_| {
+            Status::resource_exhausted(
+                LimitExceeded::new(
+                    "max_concurrent_control",
+                    limit,
+                    limit + 1,
+                    "in-flight control RPCs",
+                )
+                .to_string(),
+            )
+        })
+    }
+
+    /// `control_plane.max_metadata_bytes` and
+    /// `control_plane.max_request_body_bytes`, refused by name. tonic's own
+    /// decoder limit (`create_server`) is only the memory backstop above
+    /// this check.
+    fn check_request_budgets<T: prost::Message>(
+        budgets: &ControlPlaneBudgets,
+        req: &TonicRequest<T>,
+    ) -> Result<(), Status> {
+        let mut metadata_bytes = 0u64;
+        for entry in req.metadata().iter() {
+            metadata_bytes += match entry {
+                tonic::metadata::KeyAndValueRef::Ascii(k, v) => {
+                    (k.as_str().len() + v.as_encoded_bytes().len()) as u64
+                }
+                tonic::metadata::KeyAndValueRef::Binary(k, v) => {
+                    (k.as_str().len() + v.as_encoded_bytes().len()) as u64
+                }
+            };
+        }
+        budgets::check(
+            "max_metadata_bytes",
+            budgets.max_metadata_bytes,
+            metadata_bytes,
+            "bytes",
+        )
+        .map_err(|limit| Status::invalid_argument(limit.to_string()))?;
+        budgets::check(
+            "max_request_body_bytes",
+            budgets.max_request_body_bytes,
+            req.get_ref().encoded_len() as u64,
+            "bytes",
+        )
+        .map_err(|limit| Status::invalid_argument(limit.to_string()))
+    }
+
+    /// Admission for one control RPC: a control permit (never a build
+    /// slot), then the request-size budgets.
+    fn admit_control<T: prost::Message>(
+        &self,
+        req: &TonicRequest<T>,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, Status> {
+        let permit = self.control_permit()?;
+        Self::check_request_budgets(&self.budgets, req)?;
+        Ok(permit)
+    }
+
+    /// `control_plane.control_rpc_deadline_secs`, enforced server-side
+    /// around the whole handler. Named: a client sees which budget fired,
+    /// not a bare DEADLINE_EXCEEDED.
+    async fn with_control_deadline<T, F>(&self, fut: F) -> Result<T, Status>
+    where
+        F: std::future::Future<Output = Result<T, Status>>,
+    {
+        let deadline = self.budgets.control_rpc_deadline();
+        match tokio::time::timeout(deadline, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(Status::deadline_exceeded(format!(
+                "{} exceeded: control RPC did not complete within {} s",
+                budgets::key_name("control_rpc_deadline_secs"),
+                self.budgets.control_rpc_deadline_secs
+            ))),
+        }
+    }
+
+    /// Take one `control_plane.max_watchers_per_session` slot for
+    /// `session_id`, or the named refusal.
+    fn register_watcher(&self, session_id: &str) -> Result<WatcherGuard, Status> {
+        let limit = u64::from(self.budgets.max_watchers_per_session);
+        let mut counts = self
+            .watchers
+            .lock()
+            .map_err(|_| Status::internal("watcher registry poisoned"))?;
+        let current = u64::from(*counts.get(session_id).unwrap_or(&0));
+        budgets::check("max_watchers_per_session", limit, current + 1, "watchers")
+            .map_err(|limit| Status::resource_exhausted(limit.to_string()))?;
+        *counts.entry(session_id.to_string()).or_insert(0) += 1;
+        Ok(WatcherGuard {
+            counts: Arc::clone(&self.watchers),
+            session_id: session_id.to_string(),
+        })
+    }
+
+    /// Open watch streams `session_id` currently holds.
+    pub fn watchers_for_session(&self, session_id: &str) -> u32 {
+        self.watchers
+            .lock()
+            .map(|c| *c.get(session_id).unwrap_or(&0))
+            .unwrap_or(0)
     }
 
     pub fn with_durable(installation: &str, durable: Arc<DurableStore>) -> Self {
@@ -413,8 +577,17 @@ impl FlowdService {
         self
     }
 
+    /// tonic's decoder limit is set to twice `max_request_body_bytes`: it is
+    /// the memory backstop, while `check_request_budgets` gives every body
+    /// between the budget and the backstop its named refusal.
     pub fn create_server(self) -> FlowdServer<Self> {
-        FlowdServer::new(self)
+        let backstop = Self::decoder_backstop(&self.budgets);
+        FlowdServer::new(self).max_decoding_message_size(backstop)
+    }
+
+    /// `2 * control_plane.max_request_body_bytes`, saturating to `usize`.
+    pub fn decoder_backstop(budgets: &ControlPlaneBudgets) -> usize {
+        usize::try_from(budgets.max_request_body_bytes.saturating_mul(2)).unwrap_or(usize::MAX)
     }
 
     pub fn extract_bearer_token<T>(req: &TonicRequest<T>) -> Result<String, Status> {
@@ -550,15 +723,26 @@ impl FlowdService {
 #[derive(Debug, Clone)]
 pub struct FlowdAdminService {
     session_store: SessionStore,
+    budgets: ControlPlaneBudgets,
 }
 
 impl FlowdAdminService {
     pub fn new(session_store: SessionStore) -> Self {
-        FlowdAdminService { session_store }
+        let budgets = session_store.durable().config().control_plane.clone();
+        FlowdAdminService {
+            session_store,
+            budgets,
+        }
+    }
+
+    pub fn with_control_plane_budgets(mut self, budgets: ControlPlaneBudgets) -> Self {
+        self.budgets = budgets;
+        self
     }
 
     pub fn create_server(self) -> FlowdAdminServer<Self> {
-        FlowdAdminServer::new(self)
+        let backstop = FlowdService::decoder_backstop(&self.budgets);
+        FlowdAdminServer::new(self).max_decoding_message_size(backstop)
     }
 
     pub fn extract_bearer_token<T>(req: &TonicRequest<T>) -> Result<String, Status> {
@@ -572,6 +756,7 @@ impl FlowdAdmin for FlowdAdminService {
         &self,
         request: TonicRequest<EnrollControllerRequest>,
     ) -> Result<TonicResponse<EnrollControllerResponse>, Status> {
+        FlowdService::check_request_budgets(&self.budgets, &request)?;
         let token = FlowdService::extract_bearer_token(&request)?;
         let inner = request.into_inner();
 
@@ -609,6 +794,7 @@ impl FlowdAdmin for FlowdAdminService {
         &self,
         request: TonicRequest<RevokeSessionRequest>,
     ) -> Result<TonicResponse<RevokeSessionResponse>, Status> {
+        FlowdService::check_request_budgets(&self.budgets, &request)?;
         let token = FlowdService::extract_bearer_token(&request)?;
         let inner = request.into_inner();
 
@@ -631,16 +817,16 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<GetServerInfoRequest>,
     ) -> Result<TonicResponse<GetServerInfoResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        self.authenticate(&request, "server.info")?;
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            self.authenticate(&request, "server.info")?;
 
-        Ok(TonicResponse::new(GetServerInfoResponse {
-            info: Some(self.server_info.clone().into()),
-            error: None,
-        }))
+            Ok(TonicResponse::new(GetServerInfoResponse {
+                info: Some(self.server_info.clone().into()),
+                error: None,
+            }))
+        })
+        .await
     }
 
     async fn preview_run(
@@ -654,6 +840,9 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<SubmitRunRequest>,
     ) -> Result<TonicResponse<SubmitRunResponse>, Status> {
+        // Execution RPC: size budgets apply, the control deadline and the
+        // control permit do not (a step runs for minutes on a build slot).
+        Self::check_request_budgets(&self.budgets, &request)?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
         let spec: ExecutionSpec = inner
@@ -740,6 +929,7 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<PerformGateRequest>,
     ) -> Result<TonicResponse<PerformGateResponse>, Status> {
+        Self::check_request_budgets(&self.budgets, &request)?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
         let action: GateAction = inner
@@ -798,11 +988,131 @@ impl Flowd for FlowdService {
 
     type WatchOperationStream = ReceiverStream<Result<WatchOperationResponse, Status>>;
 
+    /// Stream an operation's events. Setup is a control RPC (permit, size
+    /// budgets, deadline); the stream itself holds one
+    /// `control_plane.max_watchers_per_session` slot and one
+    /// `MAX_CONCURRENT_WATCHERS` permit until it ends, and re-checks the
+    /// caller's session every `control_plane.watch_authz_recheck_millis`,
+    /// ending the stream with the authority's refusal once the session is
+    /// revoked or expired.
     async fn watch_operation(
         &self,
-        _request: TonicRequest<WatchOperationRequest>,
+        request: TonicRequest<WatchOperationRequest>,
     ) -> Result<TonicResponse<Self::WatchOperationStream>, Status> {
-        Err(Status::unimplemented("unsupported"))
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let auth_ctx = self.authenticate(&request, "operation.read")?;
+            let inner = request.get_ref();
+            let op_id: OperationId = inner
+                .operation_id
+                .clone()
+                .ok_or_else(|| Status::invalid_argument("missing operation id"))?
+                .into();
+            let from_sequence = inner.from_sequence;
+            let durable = self.session_store.durable_arc();
+            let owner = durable
+                .get_operation_session_id(&op_id)
+                .map_err(grpc_status_from_durable)?
+                .ok_or_else(|| Status::not_found(format!("operation '{}' not found", op_id)))?;
+            durable
+                .check_read_scope(&auth_ctx.session_id, &owner)
+                .map_err(grpc_status)?;
+
+            let guard = self.register_watcher(&auth_ctx.session_id)?;
+            let stream_permit = Arc::clone(&self.watcher_semaphore)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    Status::resource_exhausted(format!(
+                        "MAX_CONCURRENT_WATCHERS exceeded: {} streams already open",
+                        MAX_CONCURRENT_WATCHERS
+                    ))
+                })?;
+
+            // Subscribe before replaying so no event can fall between the
+            // replay and the live feed.
+            let mut live = durable.get_or_create_event_channel(&op_id);
+            let (replay, _gap) = durable
+                .get_events_after(&op_id, from_sequence)
+                .map_err(grpc_status_from_durable)?;
+            let is_terminal = {
+                let durable = Arc::clone(&durable);
+                move || {
+                    durable
+                        .get_operation(&op_id)
+                        .ok()
+                        .flatten()
+                        .map(|op| op.status.is_terminal())
+                        .unwrap_or(true)
+                }
+            };
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<WatchOperationResponse, Status>>(16);
+            let recheck = self.budgets.watch_authz_recheck();
+            let session_store = self.session_store.clone();
+            let session_id = auth_ctx.session_id.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let _stream_permit = stream_permit;
+                let mut last_seq = replay.last().map(|e| e.sequence).unwrap_or(0);
+                let terminal = is_terminal();
+                if !replay.is_empty() || terminal {
+                    let batch = WatchOperationResponse {
+                        events: replay.into_iter().map(Into::into).collect(),
+                        more: !terminal,
+                        error: None,
+                    };
+                    if tx.send(Ok(batch)).await.is_err() || terminal {
+                        return;
+                    }
+                }
+                let mut ticker = tokio::time::interval(recheck);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            if let Err(status) = session_store.check_session_alive(&session_id) {
+                                let _ = tx.send(Err(status)).await;
+                                return;
+                            }
+                        }
+                        received = live.recv() => {
+                            let events: Vec<OperationEvent> = match received {
+                                Ok(event) => vec![event],
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    match durable.get_events_after(&op_id, last_seq + 1) {
+                                        Ok((events, _)) => events,
+                                        Err(e) => {
+                                            let _ = tx.send(Err(grpc_status_from_durable(e))).await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            };
+                            let fresh: Vec<OperationEvent> =
+                                events.into_iter().filter(|e| e.sequence > last_seq).collect();
+                            if fresh.is_empty() {
+                                continue;
+                            }
+                            last_seq = fresh.last().map(|e| e.sequence).unwrap_or(last_seq);
+                            let terminal = is_terminal();
+                            let batch = WatchOperationResponse {
+                                events: fresh.into_iter().map(Into::into).collect(),
+                                more: !terminal,
+                                error: None,
+                            };
+                            if tx.send(Ok(batch)).await.is_err() || terminal {
+                                return;
+                            }
+                        }
+                        _ = tx.closed() => return,
+                    }
+                }
+            });
+            Ok(TonicResponse::new(ReceiverStream::new(rx)))
+        })
+        .await
     }
 
     async fn cancel_operation(
@@ -823,10 +1133,12 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<BeginExecutionRequest>,
     ) -> Result<TonicResponse<BeginExecutionResponse>, Status> {
+        // Execution RPC: a build slot, never a control permit.
         let _build_permit = self
             .build_semaphore
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("build/execution capacity exhausted"))?;
+        Self::check_request_budgets(&self.budgets, &request)?;
         let token = Self::extract_bearer_token(&request)?;
         let inner = request.into_inner();
         let spec: ExecutionSpec = inner
@@ -958,165 +1270,168 @@ impl Flowd for FlowdService {
         &self,
         request: TonicRequest<GetExecutionRequest>,
     ) -> Result<TonicResponse<GetExecutionResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.read")?;
-        let inner = request.into_inner();
-        let execution_id: OperationId = inner
-            .execution_id
-            .ok_or_else(|| Status::invalid_argument("missing execution id"))?
-            .into();
-        let backend = self.execution_backend_required()?.clone();
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let auth_ctx = self.authenticate(&request, "operation.read")?;
+            let execution_id: OperationId = request
+                .get_ref()
+                .execution_id
+                .clone()
+                .ok_or_else(|| Status::invalid_argument("missing execution id"))?
+                .into();
+            let backend = self.execution_backend_required()?.clone();
 
-        let record = tokio::task::spawn_blocking(move || backend.get_attempt(execution_id))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-            .map_err(Self::status_from_protocol_error)?;
-        self.session_store
-            .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
-        Ok(TonicResponse::new(GetExecutionResponse {
-            state: Some(execution_state_from_record(record)),
-            error: None,
-        }))
+            let record = tokio::task::spawn_blocking(move || backend.get_attempt(execution_id))
+                .await
+                .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                .map_err(Self::status_from_protocol_error)?;
+            self.session_store
+                .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
+            Ok(TonicResponse::new(GetExecutionResponse {
+                state: Some(execution_state_from_record(record)),
+                error: None,
+            }))
+        })
+        .await
     }
 
     async fn cancel_execution(
         &self,
         request: TonicRequest<CancelExecutionRequest>,
     ) -> Result<TonicResponse<CancelExecutionResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let auth_ctx = self.authenticate(&request, "operation.cancel")?;
-        let inner = request.into_inner();
-        let execution_id: OperationId = inner
-            .execution_id
-            .ok_or_else(|| Status::invalid_argument("missing execution id"))?
-            .into();
-        let backend = self.execution_backend_required()?.clone();
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let auth_ctx = self.authenticate(&request, "operation.cancel")?;
+            let execution_id: OperationId = request
+                .get_ref()
+                .execution_id
+                .clone()
+                .ok_or_else(|| Status::invalid_argument("missing execution id"))?
+                .into();
+            let backend = self.execution_backend_required()?.clone();
 
-        let backend_clone = backend.clone();
-        let record = tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-            .map_err(Self::status_from_protocol_error)?;
-        self.session_store
-            .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
-        let status = tokio::task::spawn_blocking(move || backend.cancel_attempt(execution_id))
-            .await
-            .map_err(|e| Status::internal(format!("task join error: {}", e)))?
-            .map_err(Self::status_from_protocol_error)?;
-        let result = match status {
-            forge_flowd_protocol::AttemptStatus::Cancelled => CancellationResult::Stopping,
-            forge_flowd_protocol::AttemptStatus::Succeeded
-            | forge_flowd_protocol::AttemptStatus::Failed
-            | forge_flowd_protocol::AttemptStatus::Abandoned => CancellationResult::Completed,
-            _ => CancellationResult::TooLate,
-        };
-        Ok(TonicResponse::new(CancelExecutionResponse {
-            result: Some(
-                CancelResult {
-                    operation_id: execution_id,
-                    result,
-                }
-                .into(),
-            ),
-            error: None,
-        }))
+            let backend_clone = backend.clone();
+            let record =
+                tokio::task::spawn_blocking(move || backend_clone.get_attempt(execution_id))
+                    .await
+                    .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                    .map_err(Self::status_from_protocol_error)?;
+            self.session_store
+                .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
+            let status = tokio::task::spawn_blocking(move || backend.cancel_attempt(execution_id))
+                .await
+                .map_err(|e| Status::internal(format!("task join error: {}", e)))?
+                .map_err(Self::status_from_protocol_error)?;
+            let result = match status {
+                forge_flowd_protocol::AttemptStatus::Cancelled => CancellationResult::Stopping,
+                forge_flowd_protocol::AttemptStatus::Succeeded
+                | forge_flowd_protocol::AttemptStatus::Failed
+                | forge_flowd_protocol::AttemptStatus::Abandoned => CancellationResult::Completed,
+                _ => CancellationResult::TooLate,
+            };
+            Ok(TonicResponse::new(CancelExecutionResponse {
+                result: Some(
+                    CancelResult {
+                        operation_id: execution_id,
+                        result,
+                    }
+                    .into(),
+                ),
+                error: None,
+            }))
+        })
+        .await
     }
 
     async fn create_child_session(
         &self,
         request: TonicRequest<CreateChildSessionRequest>,
     ) -> Result<TonicResponse<CreateChildSessionResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let token = Self::extract_bearer_token(&request)?;
-        let inner = request.into_inner();
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref().clone();
 
-        let actions = inner.actions;
-        let project_id = if inner.project_id.is_empty() {
-            None
-        } else {
-            Some(inner.project_id)
-        };
-        let constraints = inner.constraints.map(|c| c.into()).unwrap_or_default();
-        let may_delegate = inner.may_delegate;
-        let duration_seconds = inner.duration_seconds;
-        let one_action_digest = if inner.one_action_request_digest.is_empty() {
-            None
-        } else {
-            Some(inner.one_action_request_digest)
-        };
+            let actions = inner.actions;
+            let project_id = if inner.project_id.is_empty() {
+                None
+            } else {
+                Some(inner.project_id)
+            };
+            let constraints = inner.constraints.map(|c| c.into()).unwrap_or_default();
+            let may_delegate = inner.may_delegate;
+            let duration_seconds = inner.duration_seconds;
+            let one_action_digest = if inner.one_action_request_digest.is_empty() {
+                None
+            } else {
+                Some(inner.one_action_request_digest)
+            };
 
-        let (info, cred_id, bearer_token) = self.session_store.create_child_session(
-            &token,
-            actions,
-            project_id,
-            constraints,
-            may_delegate,
-            duration_seconds,
-            one_action_digest,
-        )?;
+            let (info, cred_id, bearer_token) = self.session_store.create_child_session(
+                &token,
+                actions,
+                project_id,
+                constraints,
+                may_delegate,
+                duration_seconds,
+                one_action_digest,
+            )?;
 
-        Ok(TonicResponse::new(CreateChildSessionResponse {
-            session: Some(info.into()),
-            credential_id: cred_id,
-            bearer_token: bearer_token.as_str().to_string(),
-            error: None,
-        }))
+            Ok(TonicResponse::new(CreateChildSessionResponse {
+                session: Some(info.into()),
+                credential_id: cred_id,
+                bearer_token: bearer_token.as_str().to_string(),
+                error: None,
+            }))
+        })
+        .await
     }
 
     async fn rotate_credential(
         &self,
         request: TonicRequest<RotateCredentialRequest>,
     ) -> Result<TonicResponse<RotateCredentialResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let token = Self::extract_bearer_token(&request)?;
-        let inner = request.into_inner();
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let overlap_seconds = request.get_ref().overlap_seconds;
 
-        let (session_id, cred_id, bearer_token, old_exp) = self
-            .session_store
-            .rotate_credential(&token, inner.overlap_seconds)?;
+            let (session_id, cred_id, bearer_token, old_exp) = self
+                .session_store
+                .rotate_credential(&token, overlap_seconds)?;
 
-        Ok(TonicResponse::new(RotateCredentialResponse {
-            session_id,
-            new_credential_id: cred_id,
-            new_bearer_token: bearer_token.as_str().to_string(),
-            old_credential_expires_at: old_exp,
-            error: None,
-        }))
+            Ok(TonicResponse::new(RotateCredentialResponse {
+                session_id,
+                new_credential_id: cred_id,
+                new_bearer_token: bearer_token.as_str().to_string(),
+                old_credential_expires_at: old_exp,
+                error: None,
+            }))
+        })
+        .await
     }
 
     async fn revoke_session(
         &self,
         request: TonicRequest<RevokeSessionRequest>,
     ) -> Result<TonicResponse<RevokeSessionResponse>, Status> {
-        let _control_permit = self
-            .control_semaphore
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("control capacity exhausted"))?;
-        let token = Self::extract_bearer_token(&request)?;
-        let inner = request.into_inner();
+        let _control_permit = self.admit_control(&request)?;
+        self.with_control_deadline(async {
+            let token = Self::extract_bearer_token(&request)?;
+            let inner = request.get_ref();
 
-        let (session_id, revoked_at, descendant_count) =
-            self.session_store
-                .revoke_session(&token, &inner.session_id, inner.emergency)?;
+            let (session_id, revoked_at, descendant_count) =
+                self.session_store
+                    .revoke_session(&token, &inner.session_id, inner.emergency)?;
 
-        Ok(TonicResponse::new(RevokeSessionResponse {
-            session_id,
-            revoked_at,
-            descendant_count,
-            error: None,
-        }))
+            Ok(TonicResponse::new(RevokeSessionResponse {
+                session_id,
+                revoked_at,
+                descendant_count,
+                error: None,
+            }))
+        })
+        .await
     }
 }
 
@@ -1269,5 +1584,394 @@ mod tests {
         );
         let err5 = svc.authenticate(&req5, "run.submit").unwrap_err();
         assert_eq!(err5.code(), tonic::Code::PermissionDenied);
+    }
+
+    // ----------------------------------------------------------------------
+    // `control-plane-budgets`: the limits this adapter enforces.
+    // ----------------------------------------------------------------------
+
+    use forge_flowd_protocol::{
+        AttemptRecord, AttemptStatus, BeginExecutionIntent, BeginExecutionOutcome,
+        CandidateBinding, CandidateRequest, ExecutionBackend, ExecutionManifest,
+    };
+    use tokio_stream::StreamExt;
+
+    const SESSION: &str = "sess-budgets";
+    const TOKEN: &str = "budgets-token";
+
+    /// `get_attempt` takes `delay`; `cancel_attempt` acks at once.
+    struct StubBackend {
+        delay: std::time::Duration,
+    }
+
+    impl ExecutionBackend for StubBackend {
+        fn begin(
+            &self,
+            _: &BeginExecutionIntent,
+            _: OperationId,
+            _: OperationId,
+        ) -> Result<BeginExecutionOutcome, ProtocolError> {
+            Err(ProtocolError::Unavailable("stub".to_string()))
+        }
+        fn submit_step(
+            &self,
+            _: &forge_flowd_protocol::SubmitStepIntent,
+        ) -> Result<forge_flowd_protocol::StepSubmissionOutcome, ProtocolError> {
+            Err(ProtocolError::Unavailable("stub".to_string()))
+        }
+        fn get_attempt(&self, execution_id: OperationId) -> Result<AttemptRecord, ProtocolError> {
+            std::thread::sleep(self.delay);
+            Ok(AttemptRecord {
+                execution_id,
+                preparation_operation_id: OperationId::new(),
+                session_id: SESSION.to_string(),
+                project_id: "ctl".to_string(),
+                status: AttemptStatus::RunningStep,
+                intent_digest: String::new(),
+                manifest: ExecutionManifest::default(),
+                manifest_digest: String::new(),
+                workspace: String::new(),
+                slot: 1,
+                steps: Vec::new(),
+                created_at: 0,
+                updated_at: 0,
+                started_at: None,
+                finished_at: None,
+                failure_reason: None,
+                lease_until: None,
+                absolute_deadline: None,
+                active_watchdog_id: None,
+                output_bytes: 0,
+                degraded: false,
+                receipt: None,
+                profile: Default::default(),
+                execution_profile: String::new(),
+                stop_cause: None,
+                lifecycle: None,
+                lifecycle_history: Vec::new(),
+                runtime_name: None,
+            })
+        }
+        fn cancel_attempt(&self, _: OperationId) -> Result<AttemptStatus, ProtocolError> {
+            Ok(AttemptStatus::Cancelled)
+        }
+        fn verify_candidate(
+            &self,
+            _: &CandidateRequest,
+        ) -> Result<CandidateBinding, ProtocolError> {
+            Err(ProtocolError::Unavailable("stub".to_string()))
+        }
+    }
+
+    fn service(budgets: ControlPlaneBudgets) -> (FlowdService, SessionStore) {
+        let store = SessionStore::new("budgets");
+        store.register_simple_session(
+            TOKEN,
+            SESSION,
+            vec![
+                "server.info".to_string(),
+                "operation.read".to_string(),
+                "operation.cancel".to_string(),
+            ],
+            u64::MAX,
+        );
+        let svc = FlowdService::new_with_session_store("budgets", store.clone())
+            .with_execution_backend(Arc::new(StubBackend {
+                delay: std::time::Duration::ZERO,
+            }))
+            .with_control_plane_budgets(budgets);
+        (svc, store)
+    }
+
+    fn authed<T>(message: T) -> TonicRequest<T> {
+        let mut request = TonicRequest::new(message);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        request
+    }
+
+    fn operation(store: &SessionStore, key: &str) -> OperationId {
+        store
+            .admit_operation(TOKEN, "operation.read", None, key, "digest", false)
+            .unwrap()
+            .0
+    }
+
+    /// `control_plane.max_request_body_bytes`: a body at the budget passes
+    /// this check, one byte over is refused by key.
+    #[tokio::test]
+    async fn request_body_is_accepted_at_the_limit_and_refused_by_name_past_it() {
+        let (svc, _) = service(ControlPlaneBudgets {
+            max_request_body_bytes: 64,
+            max_output_event_bytes: 64,
+            ..Default::default()
+        });
+        let body = |len: usize| pb::CreateChildSessionRequest {
+            actions: vec!["x".repeat(len)],
+            ..Default::default()
+        };
+        // field tag (1) + length prefix (1) + payload = 64 bytes.
+        let at_limit = authed(body(62));
+        assert_eq!(prost::Message::encoded_len(at_limit.get_ref()), 64);
+        let err = svc.create_child_session(at_limit).await.unwrap_err();
+        assert!(
+            !err.message().contains("control_plane."),
+            "{}",
+            err.message()
+        );
+
+        let err = svc
+            .create_child_session(authed(body(63)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message()
+                .starts_with("control_plane.max_request_body_bytes exceeded: 65 bytes"),
+            "{}",
+            err.message()
+        );
+    }
+
+    /// `control_plane.max_metadata_bytes`, counted as key + value bytes.
+    #[tokio::test]
+    async fn metadata_is_accepted_at_the_limit_and_refused_by_name_past_it() {
+        let (svc, _) = service(ControlPlaneBudgets {
+            max_metadata_bytes: 256,
+            ..Default::default()
+        });
+        let with_header = |len: usize| {
+            let mut request = authed(GetServerInfoRequest {});
+            request
+                .metadata_mut()
+                .insert("x-pad", "p".repeat(len).parse().unwrap());
+            request
+        };
+        let auth_bytes = "authorization".len() + format!("Bearer {TOKEN}").len();
+        let pad_at_limit = 256 - auth_bytes - "x-pad".len();
+        svc.get_server_info(with_header(pad_at_limit))
+            .await
+            .expect("metadata exactly at the budget is accepted");
+        let err = svc
+            .get_server_info(with_header(pad_at_limit + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            err.message()
+                .starts_with("control_plane.max_metadata_bytes exceeded: 257 bytes"),
+            "{}",
+            err.message()
+        );
+    }
+
+    /// `control_plane.max_watchers_per_session`: the second stream opens,
+    /// the third is refused by key, and closing a stream frees its slot.
+    #[tokio::test]
+    async fn watchers_per_session_are_accepted_at_the_limit_and_refused_by_name_past_it() {
+        let (svc, store) = service(ControlPlaneBudgets::default());
+        let op = operation(&store, "watch");
+        let watch = || {
+            authed(pb::WatchOperationRequest {
+                operation_id: Some(op.into()),
+                from_sequence: 0,
+            })
+        };
+        let first = svc.watch_operation(watch()).await.unwrap().into_inner();
+        let second = svc.watch_operation(watch()).await.unwrap().into_inner();
+        assert_eq!(svc.watchers_for_session(SESSION), 2);
+        let err = svc.watch_operation(watch()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            err.message()
+                .starts_with("control_plane.max_watchers_per_session exceeded: 3 watchers"),
+            "{}",
+            err.message()
+        );
+
+        drop(first);
+        drop(second);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while svc.watchers_for_session(SESSION) != 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(svc.watchers_for_session(SESSION), 0);
+        svc.watch_operation(watch())
+            .await
+            .expect("a freed slot is reusable");
+    }
+
+    /// A watch delivers appended events live and ends on the terminal
+    /// state change.
+    #[tokio::test]
+    async fn watch_streams_events_until_terminal() {
+        let (svc, store) = service(ControlPlaneBudgets::default());
+        let op = operation(&store, "stream");
+        let mut stream = svc
+            .watch_operation(authed(pb::WatchOperationRequest {
+                operation_id: Some(op.into()),
+                from_sequence: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        store
+            .durable()
+            .append_event(
+                &op,
+                forge_flowd_protocol::EventKind::Stdout,
+                serde_json::json!("hello"),
+            )
+            .unwrap();
+        let batch = stream.next().await.unwrap().unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(batch.more);
+        store
+            .durable()
+            .transition_operation_status(&op, OperationStatus::Running)
+            .unwrap();
+        store
+            .durable()
+            .transition_operation_status(&op, OperationStatus::Succeeded)
+            .unwrap();
+        let mut saw_terminal = false;
+        while let Some(item) = stream.next().await {
+            if !item.unwrap().more {
+                saw_terminal = true;
+                break;
+            }
+        }
+        assert!(saw_terminal);
+    }
+
+    /// `control_plane.watch_authz_recheck_millis`: a session that expires
+    /// under an open watch ends the stream with the authority's refusal
+    /// within a couple of recheck ticks, not at the next event.
+    #[tokio::test]
+    async fn watch_rechecks_authorization_on_the_configured_interval() {
+        let store = SessionStore::new("recheck");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        store.register_simple_session(TOKEN, SESSION, vec!["operation.read".to_string()], now + 1);
+        let svc = FlowdService::new_with_session_store("recheck", store.clone())
+            .with_control_plane_budgets(ControlPlaneBudgets {
+                watch_authz_recheck_millis: 100,
+                ..Default::default()
+            });
+        let op = operation(&store, "expiring");
+        let mut stream = svc
+            .watch_operation(authed(pb::WatchOperationRequest {
+                operation_id: Some(op.into()),
+                from_sequence: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let started = std::time::Instant::now();
+        // Replayed/live event batches may precede the refusal; the first
+        // error item is the recheck firing.
+        let err = loop {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("stream ended once the session expired")
+                .expect("stream must end with the refusal, not silently");
+            if let Err(status) = item {
+                break status;
+            }
+        };
+        assert_eq!(
+            err.code(),
+            tonic::Code::PermissionDenied,
+            "{}",
+            err.message()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// `control_plane.control_rpc_deadline_secs`, server side: a control
+    /// handler that overruns is cut off by key.
+    #[tokio::test]
+    async fn control_deadline_is_enforced_by_name_on_the_server() {
+        let store = SessionStore::new("deadline");
+        store.register_simple_session(TOKEN, SESSION, vec!["operation.read".to_string()], u64::MAX);
+        let svc = FlowdService::new_with_session_store("deadline", store)
+            .with_execution_backend(Arc::new(StubBackend {
+                delay: std::time::Duration::from_secs(3),
+            }))
+            .with_control_plane_budgets(ControlPlaneBudgets {
+                control_rpc_deadline_secs: 1,
+                ..Default::default()
+            });
+        let started = std::time::Instant::now();
+        let err = svc
+            .get_execution(authed(pb::GetExecutionRequest {
+                execution_id: Some(OperationId::new().into()),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert!(
+            err.message()
+                .starts_with("control_plane.control_rpc_deadline_secs"),
+            "{}",
+            err.message()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    /// Control concurrency and execution slots are independent counters:
+    /// a saturated build pool never refuses a control RPC, an exhausted
+    /// control pool never refuses by the control key on an execution RPC,
+    /// and a control RPC never moves the build count.
+    #[tokio::test]
+    async fn control_concurrency_and_execution_slots_are_independent() {
+        let (svc, _) = service(ControlPlaneBudgets {
+            max_concurrent_control: 1,
+            ..Default::default()
+        });
+        let builds = Arc::clone(svc.build_semaphore());
+        let held_builds = builds
+            .acquire_many(MAX_CONCURRENT_BUILDS as u32)
+            .await
+            .unwrap();
+        assert_eq!(builds.available_permits(), 0);
+        svc.get_server_info(authed(GetServerInfoRequest {}))
+            .await
+            .expect("control admitted while every build slot is held");
+        assert_eq!(builds.available_permits(), 0);
+        svc.cancel_execution(authed(pb::CancelExecutionRequest {
+            execution_id: Some(OperationId::new().into()),
+        }))
+        .await
+        .expect("cancellation admitted while every build slot is held");
+        drop(held_builds);
+        assert_eq!(svc.control_semaphore().available_permits(), 1);
+
+        let held_control = svc.control_semaphore().acquire().await.unwrap();
+        let err = svc
+            .get_server_info(authed(GetServerInfoRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert!(
+            err.message()
+                .starts_with("control_plane.max_concurrent_control exceeded"),
+            "{}",
+            err.message()
+        );
+        let err = svc
+            .begin_execution(authed(pb::BeginExecutionRequest::default()))
+            .await
+            .unwrap_err();
+        assert!(
+            !err.message().contains("max_concurrent_control"),
+            "an execution RPC must not be admitted through the control counter: {}",
+            err.message()
+        );
+        assert_eq!(builds.available_permits(), MAX_CONCURRENT_BUILDS);
+        drop(held_control);
     }
 }

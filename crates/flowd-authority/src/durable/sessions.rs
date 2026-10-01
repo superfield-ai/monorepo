@@ -550,6 +550,20 @@ impl DurableStore {
         let mut inner = self.inner.write().unwrap();
         let parent_session = Self::authenticate_locked(&inner, parent_token, now)?;
 
+        // `control_plane.max_delegation_depth`: the child would sit at
+        // `parent.depth + 1`; refuse by name when that passes the budget.
+        // Checked first: a session at the deepest level also has
+        // `may_delegate == false`, and the depth budget is the reason why.
+        let max_depth = self.config.control_plane.max_delegation_depth;
+        if let Err(limit) = crate::budgets::check(
+            "max_delegation_depth",
+            u64::from(max_depth),
+            u64::from(parent_session.depth) + 1,
+            "levels",
+        ) {
+            return Err(Status::permission_denied(limit.to_string()));
+        }
+
         if !parent_session.may_delegate {
             return Err(Status::permission_denied(
                 "parent session does not have delegation rights (may_delegate is false)",
@@ -559,12 +573,6 @@ impl DurableStore {
         if !parent_session.actions.contains("session.delegate") {
             return Err(Status::permission_denied(
                 "parent session lacks 'session.delegate' action",
-            ));
-        }
-
-        if parent_session.depth >= 4 {
-            return Err(Status::permission_denied(
-                "maximum delegation depth of 4 exceeded",
             ));
         }
 
@@ -646,7 +654,8 @@ impl DurableStore {
             .min(child_absolute);
 
         let child_depth = parent_session.depth + 1;
-        let child_may_delegate = may_delegate && parent_session.may_delegate && (child_depth < 4);
+        let child_may_delegate =
+            may_delegate && parent_session.may_delegate && (child_depth < max_depth);
 
         let child_session_id = format!("sess-child-{}", Uuid::new_v4());
         let (raw_token, verifier) = generate_credential();
@@ -737,8 +746,16 @@ impl DurableStore {
         let mut inner = self.inner.write().unwrap();
         let session = Self::authenticate_locked(&inner, caller_token, now)?;
 
-        let overlap = overlap_seconds.min(60);
-        let old_expires_at = now + overlap;
+        // `control_plane.max_credential_overlap_secs`: a request for a longer
+        // overlap is refused by name, never silently shortened.
+        crate::budgets::check(
+            "max_credential_overlap_secs",
+            self.config.control_plane.max_credential_overlap_secs,
+            overlap_seconds,
+            "seconds",
+        )
+        .map_err(|limit| Status::invalid_argument(limit.to_string()))?;
+        let old_expires_at = now + overlap_seconds;
 
         let (raw_token, verifier) = generate_credential();
         let cred_id = format!("cred-{}", Uuid::new_v4());
