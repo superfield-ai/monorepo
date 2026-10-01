@@ -241,6 +241,9 @@ fn resolve_merge_feature(
 ) -> forge_core::bound::wire::GateResponse {
     use forge_core::bound::wire::GateResponse;
 
+    // Later checks advance the request's clock by the time spent since, so
+    // freshness is judged at push time without breaking injected clocks.
+    let started = std::time::Instant::now();
     let head_sha = request
         .args
         .get("head_sha")
@@ -318,6 +321,8 @@ fn resolve_merge_feature(
     // `signed-receipts`).
     let protected_gate = ctx.install_profile == forge_flowd_protocol::InstallProfile::Protected;
     let mut receipt_digest = None;
+    let mut receipt_check: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>> =
+        None;
     if protected_gate && reg_project.is_none() {
         let reason = format!(
             "protected gate: project {} is not registered in policy.yaml, so no trusted receipt \
@@ -440,6 +445,30 @@ fn resolve_merge_feature(
                 }
             };
             receipt_digest = Some(verdict.digest);
+            // Freshness is judged again right before the push, against the
+            // live clock rather than the request's arrival time.
+            let started_rc = started;
+            let (rc, rpc, head, trunk_exp, profile) = (
+                receipt.clone(),
+                rp.clone(),
+                head_sha.to_string(),
+                expected_trunk_sha.to_string(),
+                ctx.install_profile,
+            );
+            receipt_check = Some(std::sync::Arc::new(move || {
+                let expected = (!trunk_exp.is_empty()).then_some(trunk_exp.as_str());
+                crate::receipt::verify_receipt_for_gate(
+                    &rc,
+                    &rpc,
+                    &head,
+                    "sha1",
+                    expected,
+                    _now + started_rc.elapsed().as_secs(),
+                    profile,
+                )
+                .map(|_| ())
+                .map_err(|e| format!("execution receipt no longer verifies: {e}"))
+            }));
         }
     }
 
@@ -485,12 +514,20 @@ fn resolve_merge_feature(
             let req_command = request.command.clone();
             let req_feature = request.feature_id.clone();
             Some(std::sync::Arc::new(move || {
-                match match_policy(&policy, uid, &req_project, &req_command, &req_feature, _now) {
+                match match_policy(
+                    &policy,
+                    uid,
+                    &req_project,
+                    &req_command,
+                    &req_feature,
+                    _now + started.elapsed().as_secs(),
+                ) {
                     PolicyOutcome::Allowed(_) => Ok(()),
                     PolicyOutcome::Refused(r) => Err(r.reason),
                 }
             }))
         },
+        receipt_check,
         now: Some(_now),
     });
 

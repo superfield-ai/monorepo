@@ -56,6 +56,9 @@ pub struct MergeArgs<'a> {
     pub protected_destination: Option<&'a str>,
     pub durable: Option<&'a forge_flowd_proto_grpc::DurableStore>,
     pub policy_check: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    /// Re-verifies the execution receipt's freshness against the live clock,
+    /// run immediately before the push (`conditional-candidate-push`).
+    pub receipt_check: Option<std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     pub now: Option<u64>,
 }
 
@@ -88,6 +91,7 @@ impl<'a> MergeArgs<'a> {
             protected_destination: None,
             durable: None,
             policy_check: None,
+            receipt_check: None,
             now: None,
         }
     }
@@ -423,13 +427,61 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         }
     }
 
-    let push_id = OperationId::new();
+    // The tested candidate is exactly the object fetched from the caller for
+    // `head_sha`; the commit about to be pushed must contain it. Checked
+    // before anything is recorded so a mismatch leaves no intent behind.
+    let cleanup = || {
+        let _ = git(&repo_dir, &["checkout", "--detach"], None);
+        let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
+        let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+    };
+    let tested_oid = match git(&repo_dir, &["rev-parse", &incoming_ref], None) {
+        Ok(o) => o,
+        Err(e) => {
+            cleanup();
+            return MergeOutcome::Error(format!("could not resolve the tested candidate: {e}"));
+        }
+    };
+    let candidate_contained = Command::new("git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["merge-base", "--is-ancestor", &tested_oid, &new_trunk_sha])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !candidate_contained {
+        cleanup();
+        return MergeOutcome::Refused(format!(
+            "candidate mismatch: the commit to push {new_trunk_sha} does not contain the tested \
+             candidate {tested_oid}"
+        ));
+    }
+
     let now = args.now.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
     });
+
+    // A previous push for this feature that never reached a verdict (reply
+    // lost, daemon died mid-push) must be settled by inspecting the
+    // destination, never by pushing again.
+    if let Some(durable) = args.durable {
+        match settle_prior_intents(&repo_dir, &args, durable, &full_dest_ref, now) {
+            Settled::Clear => {}
+            Settled::AlreadyLanded(oid) => {
+                cleanup();
+                return MergeOutcome::Done { new_trunk_sha: oid };
+            }
+            Settled::Blocked(why) => {
+                cleanup();
+                return MergeOutcome::Error(why);
+            }
+        }
+    }
+
+    let push_id = OperationId::new();
     let mut push_record = PushRecord {
         push_id,
         session_id: args.session_id.clone().unwrap_or_default(),
@@ -445,115 +497,238 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         updated_at: now,
         failure_reason: None,
     };
+    // Intent first: the record exists before any ref update is attempted.
     if let Some(durable) = args.durable {
         if let Err(e) = durable.save_push(&push_record) {
-            let _ = git(&repo_dir, &["checkout", "--detach"], None);
-            let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
-            let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+            cleanup();
             return MergeOutcome::Error(format!("failed to persist pre-push record: {}", e));
         }
     }
+    let mut settle = |status: PushStatus, reason: Option<String>| {
+        if let Some(durable) = args.durable {
+            push_record.status = status;
+            push_record.failure_reason = reason;
+            push_record.updated_at = now;
+            let _ = durable.save_push(&push_record);
+        }
+    };
 
-    if let Some(policy_check) = &args.policy_check {
-        if let Err(e) = policy_check() {
-            if let Some(durable) = args.durable {
-                push_record.status = PushStatus::Refused;
-                push_record.failure_reason = Some(e.clone());
-                push_record.updated_at = now;
-                let _ = durable.save_push(&push_record);
+    // Everything below runs immediately before the push: live trust policy,
+    // receipt freshness, then the destination's actual current value against
+    // the expected old ref.
+    for (label, check) in [
+        ("live policy", &args.policy_check),
+        ("receipt freshness", &args.receipt_check),
+    ] {
+        if let Some(check) = check {
+            if let Err(e) = check() {
+                settle(PushStatus::Refused, Some(e.clone()));
+                cleanup();
+                return MergeOutcome::Refused(format!("pre-push {label} check failed: {e}"));
             }
-            let _ = git(&repo_dir, &["checkout", "--detach"], None);
-            let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
-            let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
-            return MergeOutcome::Refused(format!("pre-push live policy check failed: {}", e));
+        }
+    }
+    let observed = remote_oid(&repo_dir, &args.push.remote, &full_dest_ref, args.push);
+    match forge_git::classify_destination(
+        observed.as_deref(),
+        &new_trunk_sha,
+        args.expected_trunk_sha,
+    ) {
+        forge_git::DestinationState::Untouched => {}
+        forge_git::DestinationState::Landed => {
+            settle(PushStatus::Succeeded, None);
+            cleanup();
+            return MergeOutcome::Done { new_trunk_sha };
+        }
+        forge_git::DestinationState::Moved(moved) => {
+            settle(
+                PushStatus::Conflict,
+                Some(format!("trunk moved to {moved}")),
+            );
+            cleanup();
+            return MergeOutcome::Error(format!(
+                "trunk on {}/{} moved to {moved} before the push; the tested candidate is void, \
+                 candidate rebuild and {} (nothing was pushed)",
+                args.push.remote,
+                args.trunk,
+                forge_git::RETEST_REQUIRED_MARKER
+            ));
+        }
+        forge_git::DestinationState::Unknown => {
+            settle(
+                PushStatus::Failed,
+                Some("destination unreadable before push; nothing was pushed".to_string()),
+            );
+            cleanup();
+            return MergeOutcome::Error(format!(
+                "could not read {}/{} to verify the expected old ref; nothing was pushed",
+                args.push.remote, args.trunk
+            ));
         }
     }
 
-    let lease_refspec = format!(
-        "--force-with-lease={}:{}",
-        full_dest_ref, args.expected_trunk_sha
+    // The compare-and-swap ref update, of the exact verified object.
+    let cas = forge_git::cas_push_args(
+        &args.push.remote,
+        &new_trunk_sha,
+        &full_dest_ref,
+        args.expected_trunk_sha,
     );
-    let push_refspec = format!("{}:{}", merge_branch, full_dest_ref);
-    let push_result = git(
-        &repo_dir,
-        &["push", &lease_refspec, &args.push.remote, &push_refspec],
-        Some(args.push),
-    );
+    let cas_refs: Vec<&str> = cas.iter().map(String::as_str).collect();
+    let push_result = git(&repo_dir, &cas_refs, Some(args.push));
 
     // Clean up the temp branch and the fetched scratch ref regardless of
     // outcome — flowd's own clone must not accumulate one stale branch per
     // feature it has ever merged.
-    let _ = git(&repo_dir, &["checkout", "--detach"], None);
-    let _ = git(&repo_dir, &["branch", "-D", &merge_branch], None);
-    let _ = git(&repo_dir, &["update-ref", "-d", &incoming_ref], None);
+    cleanup();
 
     match push_result {
         Ok(_) => {
-            if let Some(durable) = args.durable {
-                push_record.status = PushStatus::Succeeded;
-                push_record.updated_at = now;
-                let _ = durable.save_push(&push_record);
-            }
+            settle(PushStatus::Succeeded, None);
             MergeOutcome::Done { new_trunk_sha }
         }
         Err(push_err) => {
-            let ls_res = git(
-                &repo_dir,
-                &["ls-remote", &args.push.remote, &full_dest_ref],
-                Some(args.push),
-            );
-            let remote_oid = ls_res.ok().and_then(|out| {
-                out.lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().next().map(str::to_string))
-            });
-
-            if remote_oid.as_deref() == Some(new_trunk_sha.as_str()) {
-                if let Some(durable) = args.durable {
-                    push_record.status = PushStatus::Succeeded;
-                    push_record.updated_at = now;
-                    let _ = durable.save_push(&push_record);
+            // The reply may have been lost after the update landed: inspect
+            // the destination and say what it shows, never retry.
+            let observed = remote_oid(&repo_dir, &args.push.remote, &full_dest_ref, args.push);
+            match forge_git::classify_destination(
+                observed.as_deref(),
+                &new_trunk_sha,
+                args.expected_trunk_sha,
+            ) {
+                forge_git::DestinationState::Landed => {
+                    settle(PushStatus::Succeeded, None);
+                    MergeOutcome::Done { new_trunk_sha }
                 }
-                MergeOutcome::Done { new_trunk_sha }
-            } else if remote_oid.as_deref() == Some(args.expected_trunk_sha) {
-                if let Some(durable) = args.durable {
-                    push_record.status = PushStatus::Failed;
-                    push_record.failure_reason = Some(push_err.clone());
-                    push_record.updated_at = now;
-                    let _ = durable.save_push(&push_record);
+                forge_git::DestinationState::Untouched => {
+                    settle(PushStatus::Failed, Some(push_err.clone()));
+                    MergeOutcome::Error(format!(
+                        "push to {}/{} was rejected: {push_err}. Run `forgectl sync-all {}` and retry.",
+                        args.push.remote, args.trunk, args.feature_id
+                    ))
                 }
-                MergeOutcome::Error(format!(
-                    "push to {}/{} was rejected: {push_err}. Run `forgectl sync-all {}` and retry.",
-                    args.push.remote, args.trunk, args.feature_id
-                ))
-            } else if let Some(moved_oid) = remote_oid {
-                if let Some(durable) = args.durable {
-                    push_record.status = PushStatus::Conflict;
-                    push_record.failure_reason = Some(format!("trunk moved to {}", moved_oid));
-                    push_record.updated_at = now;
-                    let _ = durable.save_push(&push_record);
+                forge_git::DestinationState::Moved(moved) => {
+                    settle(
+                        PushStatus::Conflict,
+                        Some(format!("trunk moved to {moved}")),
+                    );
+                    MergeOutcome::Error(format!(
+                        "push rejected: trunk on {}/{} moved to {moved}; candidate rebuild and {}",
+                        args.push.remote,
+                        args.trunk,
+                        forge_git::RETEST_REQUIRED_MARKER
+                    ))
                 }
-                MergeOutcome::Error(format!(
-                    "push rejected: trunk on {}/{} moved to {}; candidate rebuild and retest required",
-                    args.push.remote, args.trunk, moved_oid
-                ))
-            } else {
-                if let Some(durable) = args.durable {
-                    push_record.status = PushStatus::Unknown;
-                    push_record.failure_reason = Some(format!(
-                        "lost push response; destination reconciliation failed: {}",
-                        push_err
-                    ));
-                    push_record.updated_at = now;
-                    let _ = durable.save_push(&push_record);
+                forge_git::DestinationState::Unknown => {
+                    settle(
+                        PushStatus::Unknown,
+                        Some(format!(
+                            "lost push response; destination reconciliation failed: {push_err}"
+                        )),
+                    );
+                    MergeOutcome::Error(format!(
+                        "push response lost and destination reconciliation inconclusive for \
+                         {}/{}; {} (push {}), refusing to retry until the destination is inspected",
+                        args.push.remote,
+                        args.trunk,
+                        forge_git::PUSH_UNKNOWN_MARKER,
+                        push_id
+                    ))
                 }
-                MergeOutcome::Error(format!(
-                    "push response lost and destination reconciliation inconclusive for {}/{}; outcome marked Unknown, refusing retry under new key",
-                    args.push.remote, args.trunk
-                ))
             }
         }
     }
+}
+
+/// The object id `dest_ref` holds on `remote` right now, or `None` when the
+/// remote could not be read or has no such ref.
+fn remote_oid(repo_dir: &Path, remote: &str, dest_ref: &str, push: &PushConfig) -> Option<String> {
+    git(repo_dir, &["ls-remote", remote, dest_ref], Some(push))
+        .ok()
+        .and_then(|out| forge_git::parse_ls_remote(&out, dest_ref))
+}
+
+enum Settled {
+    /// No unresolved earlier push: go ahead.
+    Clear,
+    /// An earlier push for this feature turned out to have landed.
+    AlreadyLanded(String),
+    /// An earlier push cannot be settled: refuse rather than push again.
+    Blocked(String),
+}
+
+/// Settle every earlier push for this feature+destination still marked
+/// `Pushing` or `Unknown` by inspecting the destination.
+fn settle_prior_intents(
+    repo_dir: &Path,
+    args: &MergeArgs,
+    durable: &forge_flowd_proto_grpc::DurableStore,
+    dest_ref: &str,
+    now: u64,
+) -> Settled {
+    let Ok(records) = durable.list_pushes() else {
+        return Settled::Blocked(
+            "could not read earlier push records; refusing to push without them".to_string(),
+        );
+    };
+    for mut rec in records {
+        if rec.project_id != args.project
+            || rec.feature_id != args.feature_id
+            || rec.destination_ref != dest_ref
+            || !matches!(rec.status, PushStatus::Pushing | PushStatus::Unknown)
+        {
+            continue;
+        }
+        let observed = remote_oid(repo_dir, &args.push.remote, dest_ref, args.push);
+        let landed = match observed.as_deref() {
+            None => None,
+            Some(o) if o == rec.new_oid => Some(true),
+            Some(o) if o == rec.expected_old_oid => Some(false),
+            // Moved: landed only if the destination now contains our object.
+            Some(o) => {
+                let _ = git(repo_dir, &["fetch", &args.push.remote], Some(args.push));
+                let has_object = git(repo_dir, &["cat-file", "-e", &rec.new_oid], None).is_ok();
+                if has_object {
+                    Some(
+                        Command::new("git")
+                            .arg("-C")
+                            .arg(repo_dir)
+                            .args(["merge-base", "--is-ancestor", &rec.new_oid, o])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false),
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+        match landed {
+            Some(true) => {
+                rec.status = PushStatus::Succeeded;
+                rec.failure_reason = None;
+                rec.updated_at = now;
+                let _ = durable.save_push(&rec);
+                return Settled::AlreadyLanded(rec.new_oid);
+            }
+            Some(false) => {
+                rec.status = PushStatus::Failed;
+                rec.failure_reason = Some("settled: earlier push never landed".to_string());
+                rec.updated_at = now;
+                let _ = durable.save_push(&rec);
+            }
+            None => {
+                return Settled::Blocked(format!(
+                    "an earlier push ({}) for {} is still {}: the destination cannot settle it, \
+                     so no new push is made",
+                    rec.push_id,
+                    args.feature_id,
+                    forge_git::PUSH_UNKNOWN_MARKER
+                ));
+            }
+        }
+    }
+    Settled::Clear
 }
 
 #[allow(dead_code)]
@@ -1259,17 +1434,59 @@ mod tests {
             .contains(&winner_sha));
     }
 
-    #[test]
-    fn lost_push_destination_reconciliation_inconclusive_marks_unknown() {
-        let fleet = build_fleet("reconcile-unknown");
-        let push = push_config();
+    /// Install a hook in the bare "remote" that kills `git receive-pack`
+    /// right after the ref update is committed and before the reply is sent:
+    /// the update lands, the client never hears about it. With `hide`, the
+    /// remote directory is also moved away so it cannot be inspected.
+    fn drop_the_push_reply(bare: &Path, hide: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let hide_cmd = if hide {
+            "d=$(pwd); mv \"$d\" \"$d.gone\";"
+        } else {
+            ""
+        };
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = committed ] && grep -q refs/heads/main; then {hide_cmd} kill -9 $PPID; fi\n"
+        );
+        let hook = bare.join("hooks/reference-transaction");
+        std::fs::write(&hook, script).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
-        let durable = forge_flowd_proto_grpc::DurableStore::new_in_memory(
+    fn racer_pushes(fleet: &Fleet) -> String {
+        let racer = fleet.bare.parent().unwrap().join("racer");
+        sh(
+            fleet.bare.parent().unwrap(),
+            &[
+                "clone",
+                "-q",
+                fleet.bare.to_str().unwrap(),
+                racer.to_str().unwrap(),
+            ],
+        );
+        sh(&racer, &["config", "user.email", "racer@example.com"]);
+        sh(&racer, &["config", "user.name", "racer"]);
+        write(&racer, "racer.txt", "raced\n");
+        sh(&racer, &["add", "racer.txt"]);
+        sh(&racer, &["commit", "-q", "-m", "raced"]);
+        sh(&racer, &["push", "-q", "origin", "main"]);
+        sh(&racer, &["rev-parse", "main"])
+    }
+
+    fn mem_durable() -> forge_flowd_proto_grpc::DurableStore {
+        forge_flowd_proto_grpc::DurableStore::new_in_memory(
             "test-node",
             forge_flowd_proto_grpc::DurableConfig::default(),
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn a_push_whose_reply_was_dropped_but_landed_is_settled_by_inspection_not_retried() {
+        let fleet = build_fleet("reply-dropped-landed");
+        drop_the_push_reply(&fleet.bare, false);
+        let push = push_config();
+        let durable = mem_durable();
         let mut args = MergeArgs::new(
             "ctl",
             "a",
@@ -1282,32 +1499,177 @@ mod tests {
             &push,
         );
         args.durable = Some(&durable);
-        let bare_path = fleet.bare.clone();
-        // Right before git push, simulate remote loss / network outage by deleting the remote bare repository
-        args.policy_check = Some(std::sync::Arc::new(move || {
-            let _ = std::fs::remove_dir_all(&bare_path);
-            Ok(())
-        }));
-
         let outcome = perform(args);
+        let remote_main = sh(&fleet.bare, &["rev-parse", "main"]);
         match outcome {
-            MergeOutcome::Error(msg) => {
-                assert!(
-                    msg.contains("outcome marked Unknown, refusing retry under new key"),
-                    "got: {msg}"
-                );
-            }
-            other => panic!("expected Error, got {other:?}"),
+            MergeOutcome::Done { new_trunk_sha } => assert_eq!(new_trunk_sha, remote_main),
+            other => panic!("expected Done by inspection, got {other:?}"),
         }
+        assert_ne!(remote_main, fleet.trunk_sha);
+        let records = durable.list_pushes().unwrap();
+        assert_eq!(records.len(), 1, "exactly one push was issued");
+        assert_eq!(records[0].status, PushStatus::Succeeded);
+    }
 
+    #[test]
+    fn a_push_whose_reply_was_dropped_and_destination_unreadable_is_unknown_not_a_failure() {
+        let fleet = build_fleet("reply-dropped-unknown");
+        drop_the_push_reply(&fleet.bare, true);
+        let push = push_config();
+        let durable = mem_durable();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+        match perform(args) {
+            MergeOutcome::Error(msg) => {
+                assert!(msg.contains(forge_git::PUSH_UNKNOWN_MARKER), "{msg}");
+                assert!(msg.contains("refusing to retry"), "{msg}");
+                assert!(!msg.contains(forge_git::RETEST_REQUIRED_MARKER), "{msg}");
+            }
+            other => panic!("expected Error(Unknown), got {other:?}"),
+        }
         let records = durable.list_pushes().unwrap();
         assert_eq!(records.len(), 1);
-        let rec = &records[0];
-        assert_eq!(rec.status, PushStatus::Unknown);
-        assert!(rec
-            .failure_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("lost push response"));
+        assert_eq!(records[0].status, PushStatus::Unknown);
+    }
+
+    /// The retry guard: an earlier push left `Unknown` that the destination
+    /// cannot settle must stop a new push, even one that would succeed.
+    #[test]
+    fn an_unsettled_unknown_push_blocks_a_new_push_instead_of_retrying() {
+        let fleet = build_fleet("unknown-blocks-retry");
+        let winner = racer_pushes(&fleet);
+        let durable = mem_durable();
+        let ghost = PushRecord {
+            push_id: OperationId::new(),
+            session_id: String::new(),
+            project_id: "ctl".to_string(),
+            feature_id: "a".to_string(),
+            destination_ref: "refs/heads/main".to_string(),
+            expected_old_oid: fleet.trunk_sha.clone(),
+            new_oid: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+            decision: "authorized".to_string(),
+            status: PushStatus::Unknown,
+            receipt_digest: None,
+            created_at: 1,
+            updated_at: 1,
+            failure_reason: None,
+        };
+        durable.save_push(&ghost).unwrap();
+        let push = push_config();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "feature/a",
+            "main",
+            // Current remote tip: without the guard this push would land.
+            &winner,
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+        match perform(args) {
+            MergeOutcome::Error(msg) => {
+                assert!(msg.contains(forge_git::PUSH_UNKNOWN_MARKER), "{msg}")
+            }
+            other => panic!("expected the retry to be blocked, got {other:?}"),
+        }
+        assert_eq!(sh(&fleet.bare, &["rev-parse", "main"]), winner);
+        assert_eq!(durable.list_pushes().unwrap().len(), 1, "no new intent");
+    }
+
+    #[test]
+    fn trunk_moving_between_test_and_push_forces_a_retest_and_pushes_nothing() {
+        let fleet = build_fleet("trunk-moved-retest");
+        let winner = racer_pushes(&fleet);
+        let push = push_config();
+        let durable = mem_durable();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+        match perform(args) {
+            MergeOutcome::Error(msg) => {
+                assert!(msg.contains(forge_git::RETEST_REQUIRED_MARKER), "{msg}");
+                assert!(msg.contains("nothing was pushed"), "{msg}");
+            }
+            other => panic!("expected retest-required, got {other:?}"),
+        }
+        assert_eq!(sh(&fleet.bare, &["rev-parse", "main"]), winner);
+        let records = durable.list_pushes().unwrap();
+        assert_eq!(records[0].status, PushStatus::Conflict);
+    }
+
+    #[test]
+    fn the_pushed_object_contains_the_tested_candidate_and_sits_on_the_expected_old_ref() {
+        let fleet = build_fleet("exact-candidate");
+        let tested = sh(&fleet.caller_repo, &["rev-parse", "feature/a"]);
+        let push = push_config();
+        let outcome = perform(MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            &tested,
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        ));
+        let new = match outcome {
+            MergeOutcome::Done { new_trunk_sha } => new_trunk_sha,
+            other => panic!("expected Done, got {other:?}"),
+        };
+        assert_eq!(sh(&fleet.bare, &["rev-parse", "main"]), new);
+        let parents = sh(&fleet.bare, &["rev-list", "--parents", "-n", "1", &new]);
+        assert_eq!(parents, format!("{new} {} {tested}", fleet.trunk_sha));
+    }
+
+    #[test]
+    fn a_failed_receipt_freshness_check_right_before_push_refuses_and_pushes_nothing() {
+        let fleet = build_fleet("receipt-stale");
+        let push = push_config();
+        let durable = mem_durable();
+        let mut args = MergeArgs::new(
+            "ctl",
+            "a",
+            &fleet.caller_repo,
+            "feature/a",
+            "feature/a",
+            "main",
+            &fleet.trunk_sha,
+            &fleet.repos_root,
+            &push,
+        );
+        args.durable = Some(&durable);
+        args.receipt_check = Some(std::sync::Arc::new(|| Err("receipt expired".to_string())));
+        match perform(args) {
+            MergeOutcome::Refused(r) => assert!(r.contains("receipt freshness"), "{r}"),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert_eq!(sh(&fleet.bare, &["rev-parse", "main"]), fleet.trunk_sha);
+        assert_eq!(
+            durable.list_pushes().unwrap()[0].status,
+            PushStatus::Refused
+        );
     }
 }
