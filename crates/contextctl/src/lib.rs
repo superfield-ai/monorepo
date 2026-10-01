@@ -1,0 +1,36 @@
+//! `contextctl`: deterministic context assembly for agent workers.
+//!
+//! The assembler takes an explicit source (a committed revision or a
+//! working-tree snapshot), a task, instruction roots, allowed source roots and
+//! a token budget. It returns a [`Manifest`] describing every selected and
+//! omitted item plus an ordered [`Bundle`] of content.
+//!
+//! Boundaries: this crate owns no scheduling, grants, model calls or secret
+//! retrieval. Secrets are excluded at source by path pattern. Trust
+//! classification is derived only from the caller's declared role for each
+//! item, never from file content, so repository text cannot elevate its own
+//! authority.
+//!
+//! Same inputs produce a byte-identical manifest. The cache key covers the
+//! source digest, the task id and spec revision, the selection-policy version
+//! and the budget.
+
+mod assemble;
+mod digest;
+mod manifest;
+mod policy;
+mod request;
+mod source;
+
+pub use assemble::{assemble, cache_key, Assembled, Error};
+pub use digest::sha256_hex;
+pub use manifest::{
+    Bundle, BundleItem, Item, Manifest, OmitReason, Omitted, Provenance, SelectionReason,
+    Truncation, Trust,
+};
+pub use policy::{default_secret_globs, glob_matches, PathDenied};
+pub use request::{AssembleRequest, Budget, InstructionRoot, Source, TaskSpec, TokenizerProfile};
+
+/// Version of the deterministic selection policy. Bump on any change to how
+/// items are chosen, ordered, truncated or classified.
+pub const POLICY_VERSION: &str = "contextctl-policy/1";
