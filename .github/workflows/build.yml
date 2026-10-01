@@ -50,6 +50,8 @@ jobs:
         run: |
           python3 scripts/check-product-deps.py --selftest
           python3 scripts/check-product-deps.py
+      - name: Enforce blueprint is read-only here
+        run: scripts/check-blueprint-readonly.sh
       - name: Validate executed-coverage truth table
         run: scripts/check-coverage-truth.sh
       - name: Self-test the coverage-truth validator
