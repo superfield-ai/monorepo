@@ -39,6 +39,8 @@ pub enum DurableError {
     ResourceExhausted(String),
     #[error("internal serialization error: {0}")]
     Serialization(String),
+    #[error("store locked: another process holds the lifetime lock at {}", path.display())]
+    StoreLocked { path: std::path::PathBuf },
 }
 
 impl From<DurableError> for Status {
@@ -65,6 +67,10 @@ impl From<DurableError> for Status {
             DurableError::ResourceExhausted(msg) => Status::resource_exhausted(msg),
             DurableError::Serialization(msg) => Status::internal(msg),
             DurableError::Io(err) => Status::internal(err.to_string()),
+            DurableError::StoreLocked { path } => Status::unavailable(format!(
+                "store locked: another process holds the lifetime lock at {}",
+                path.display()
+            )),
         }
     }
 }
