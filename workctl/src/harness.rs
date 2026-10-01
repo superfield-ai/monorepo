@@ -29,6 +29,10 @@ use flow_engine::RunConfig;
 
 mod execution_store;
 use execution_store::{classify, ExecutionRecord, ExecutionStore, RecoveryState};
+mod parking_store;
+use parking_store::{ParkReason, ParkedRecord, ParkingStore, ResumeTrigger};
+#[cfg(test)]
+use parking_store::RetryPolicy;
 
 // --- CLI ---
 
@@ -702,6 +706,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 },
                 stall_timeout: Duration::from_secs(stall_timeout),
                 cooldown: Duration::from_secs(cooldown),
+                park_probe: DEFAULT_PARK_PROBE,
             };
             if dry_run {
                 println!("=== workctl run (continuous), dry run ===");

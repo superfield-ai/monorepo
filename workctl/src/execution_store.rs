@@ -71,6 +71,7 @@
 //! checkpointed, and — once abandoned — either gone entirely (a clean
 //! release) or left behind with a `cooldown_until` (criterion 5).
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -191,10 +192,10 @@ pub fn classify(
 /// feature id. A flat map rather than an append-only log — one attempt in
 /// flight per feature at a time is the whole point of the claim this layers
 /// on top of, so there is never more than one record worth keeping per id.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct StoreFile {
-    #[serde(default)]
-    records: HashMap<String, ExecutionRecord>,
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct StoreFile<T> {
+    #[serde(default = "HashMap::new")]
+    pub(crate) records: HashMap<String, T>,
 }
 
 /// Handle to the sidecar store for one plan store path. Cheap to construct —
@@ -407,9 +408,12 @@ impl ExecutionStore {
 }
 
 /// A held lock on the store's sidecar lock file, released on drop.
-struct LockGuard(#[allow(dead_code)] File);
+pub(crate) struct LockGuard(#[allow(dead_code)] File);
 
-fn acquire_lock(lock_path: &Path) -> Result<LockGuard, String> {
+/// Shared with `parking_store.rs`: the same bounded `flock` wait, the same
+/// no-locking-filesystem degrade, so workctl's two sidecar stores cannot
+/// drift apart in how they serialize concurrent writers.
+pub(crate) fn acquire_lock(lock_path: &Path) -> Result<LockGuard, String> {
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
@@ -420,7 +424,7 @@ fn acquire_lock(lock_path: &Path) -> Result<LockGuard, String> {
         .create(true)
         .truncate(false)
         .open(lock_path)
-        .map_err(|e| format!("could not open the execution-store lock {}: {e}", lock_path.display()))?;
+        .map_err(|e| format!("could not open the store lock {}: {e}", lock_path.display()))?;
 
     let deadline = Instant::now() + WAIT_LIMIT;
     let mut gap = FIRST_POLL;
@@ -442,7 +446,7 @@ fn acquire_lock(lock_path: &Path) -> Result<LockGuard, String> {
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "timed out after {}s waiting for the execution-store lock at {} — another \
+                "timed out after {}s waiting for the store lock at {} — another \
                  workctl process is holding it",
                 WAIT_LIMIT.as_secs(),
                 lock_path.display()
@@ -460,11 +464,11 @@ fn filesystem_cannot_lock(e: &std::io::Error) -> bool {
     e.kind() == ErrorKind::Unsupported || matches!(e.raw_os_error(), Some(EOPNOTSUPP) | Some(ENOLCK))
 }
 
-fn read_records(data_path: &Path) -> Result<HashMap<String, ExecutionRecord>, String> {
+pub(crate) fn read_records<T: DeserializeOwned>(data_path: &Path) -> Result<HashMap<String, T>, String> {
     match std::fs::read_to_string(data_path) {
         Ok(text) if text.trim().is_empty() => Ok(HashMap::new()),
         Ok(text) => {
-            let file: StoreFile = serde_json::from_str(&text)
+            let file: StoreFile<T> = serde_json::from_str(&text)
                 .map_err(|e| format!("could not parse {}: {e}", data_path.display()))?;
             Ok(file.records)
         }
@@ -476,7 +480,7 @@ fn read_records(data_path: &Path) -> Result<HashMap<String, ExecutionRecord>, St
 /// Write via a temp file plus rename, so a reader (or a crash) never
 /// observes a half-written store — the same shape every other durable write
 /// in this codebase uses.
-fn write_records(data_path: &Path, records: &HashMap<String, ExecutionRecord>) -> Result<(), String> {
+pub(crate) fn write_records<T: Serialize + Clone>(data_path: &Path, records: &HashMap<String, T>) -> Result<(), String> {
     let file = StoreFile {
         records: records.clone(),
     };

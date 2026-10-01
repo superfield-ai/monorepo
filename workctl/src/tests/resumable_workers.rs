@@ -426,12 +426,12 @@
         let needs_operator = HashMap::new();
         let retry_state = HashMap::new();
         assert_eq!(
-            pick_candidate(&db, TEST_CALLER, 500, &needs_operator, &retry_state, &execs),
+            pick_candidate(&db, TEST_CALLER, 500, &needs_operator, &retry_state, &execs, &ParkingStore::at(&db_path)),
             None,
             "still cooling down at t=500 (until 1000)"
         );
         assert_eq!(
-            pick_candidate(&db, TEST_CALLER, 1_000, &needs_operator, &retry_state, &execs),
+            pick_candidate(&db, TEST_CALLER, 1_000, &needs_operator, &retry_state, &execs, &ParkingStore::at(&db_path)),
             Some("auth".to_string()),
             "eligible again the instant the cooldown elapses"
         );
@@ -678,16 +678,22 @@
         let needs_operator = HashMap::new();
         let retry_state = HashMap::new();
         assert_eq!(
-            pick_candidate(&fresh, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs),
+            pick_candidate(&fresh, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs, &ParkingStore::at(&db_path)),
             None,
             "workctl's own selection must still exclude it while cooling down"
         );
+
+        // `workctl-parking`: giving up on "auth" also parked it as a `Spin`
+        // under the slow probe. An operator releasing that record is one of
+        // `Spin`'s two resumption triggers, and the one this test models —
+        // what remains under test here is the cooldown alone.
+        ParkingStore::at(&db_path).release("auth").unwrap();
 
         // Polled rather than a single fixed sleep: robust to exactly how
         // long the cooldown actually needs under whatever load this process
         // is under, instead of guessing a margin on top of it.
         wait_until(Duration::from_secs(15), || {
-            pick_candidate(&fresh, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs)
+            pick_candidate(&fresh, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs, &ParkingStore::at(&db_path))
                 == Some("auth".to_string())
         });
     }
@@ -722,7 +728,7 @@
         let needs_operator = HashMap::new();
         let retry_state = HashMap::new();
         assert_eq!(
-            pick_candidate(&db, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs),
+            pick_candidate(&db, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs, &ParkingStore::at(&db_path)),
             None,
             "just cooled down — must not be reselected immediately"
         );
@@ -731,7 +737,7 @@
         // jitter under a heavily parallel test run rather than assuming
         // 1.1s of real sleep always lands past a 1s cooldown.
         wait_until(Duration::from_secs(10), || {
-            pick_candidate(&db, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs)
+            pick_candidate(&db, TEST_CALLER, now_secs(), &needs_operator, &retry_state, &execs, &ParkingStore::at(&db_path))
                 == Some("auth".to_string())
         });
     }

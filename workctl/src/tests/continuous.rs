@@ -43,6 +43,7 @@
             },
             stall_timeout: Duration::from_secs(300),
             cooldown: Duration::from_secs(60),
+            park_probe: Duration::from_secs(3_600),
         }
     }
 
@@ -594,5 +595,250 @@
         assert!(
             db.features["auth"].claimed_by.is_none(),
             "nothing may have been claimed"
+        );
+    }
+
+    // --- `workctl-parking`: durable parked records on the refusal paths ---
+
+    #[test]
+    fn classify_refusal_maps_each_refusal_shape_to_its_typed_reason() {
+        let cases = [
+            ("exit 3: flowd denied gate for this agent", ParkReason::PolicyDenied),
+            ("merge-feature refused: capability gate not granted", ParkReason::PolicyDenied),
+            ("auth is no longer in the plan", ParkReason::InvalidSpec),
+            ("vendor returned 429 rate limit", ParkReason::VendorExhausted),
+            ("forge binary forgectl is not runnable: No such file", ParkReason::Busy),
+            ("taken by another caller's live claim", ParkReason::Busy),
+            ("true exited 0 without reporting a merge of ready", ParkReason::Unknown),
+        ];
+        for (text, want) in cases {
+            assert_eq!(classify_refusal(text), want, "{text}");
+        }
+    }
+
+    /// The permanent-refusal path (a merge the forge would not report) now
+    /// leaves a parked record behind with every field the criterion names,
+    /// and says so exactly once per refusal.
+    #[test]
+    fn a_permanent_refusal_parks_a_durable_record_with_evidence_and_fingerprint() {
+        let (store, db_path) = bootstrapped_store("parking-permanent");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(Feature {
+            id: "ready".to_string(),
+            dependencies: Vec::new(),
+            draft: false,
+            mergeable: true,
+            branch_behind: false,
+            branch_sha: Some("a".repeat(40)),
+            ci_checks_green: true,
+            ci_tests_collected: 1,
+            ci_tests_executed: 1,
+            ci_head_sha: Some("a".repeat(40)),
+            review_verdict: forge_core::GateVerdict::Pass,
+            review_head_sha: Some("a".repeat(40)),
+            ..work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let _keep = &store;
+
+        let shutdown = AtomicBool::new(false);
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let mut cfg = base_continuous_config("v");
+        cfg.merge = true;
+        cfg.idle_timeout = Duration::from_millis(50);
+        cfg.max_idle = Some(3);
+        let before = now_secs();
+        let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| events.push(e.clone()));
+
+        let parked: Vec<&ContinuousEvent> = events
+            .iter()
+            .filter(|e| matches!(e, ContinuousEvent::Parked { id, .. } if id == "ready"))
+            .collect();
+        assert_eq!(parked.len(), 1, "parked exactly once, then left alone: {:?}", events);
+        let dispatches = events
+            .iter()
+            .filter(|e| matches!(e, ContinuousEvent::Dispatching { id } if id == "ready"))
+            .count();
+        assert_eq!(dispatches, 1, "an unchanged refusal is never re-dispatched in a loop: {:?}", events);
+
+        let record = ParkingStore::at(&db_path).get("ready").unwrap().expect("durable record");
+        assert_eq!(record.feature_id, "ready");
+        assert_eq!(record.reason, ParkReason::Unknown);
+        assert!(record.last_attempt_at >= before);
+        assert_eq!(record.attempts, 1);
+        assert_eq!(record.retry_policy, RetryPolicy::AwaitInputsOrOperator { probe_secs: 3_600 });
+        let evidence = record.evidence.as_deref().expect("evidence link");
+        assert!(evidence.contains("without reporting a merge"), "{evidence}");
+        let fresh = Database::load(&db_path).unwrap();
+        assert_eq!(
+            record.fingerprint,
+            refusal_fingerprint(fresh.features.get("ready"), ParkReason::Unknown, evidence),
+            "the fingerprint is recomputable from the current inputs"
+        );
+        match parked[0] {
+            ContinuousEvent::Parked { reason, fingerprint, retry_after_secs, .. } => {
+                assert_eq!(*reason, ParkReason::Unknown);
+                assert_eq!(*fingerprint, record.fingerprint);
+                assert!(*retry_after_secs > 0 && *retry_after_secs <= 3_600);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A `Spin` record with an unchanged fingerprint keeps the feature out of
+    /// selection across a fresh process; a spec revision (changed inputs)
+    /// resumes it at once, and the loop says why.
+    #[test]
+    fn a_parked_spin_waits_for_changed_inputs_and_resumes_when_the_spec_changes() {
+        let (_store, db_path) = bootstrapped_store("parking-spin");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.save(&db_path).unwrap();
+        let feature = db.features["auth"].clone();
+        let parking = ParkingStore::at(&db_path);
+        let fp = refusal_fingerprint(Some(&feature), ParkReason::Spin, "no progress");
+        parking
+            .park(
+                "auth",
+                None,
+                ParkReason::Spin,
+                fp,
+                now_secs(),
+                ParkReason::Spin.default_policy(1, 3_600),
+                Some("no progress".to_string()),
+            )
+            .unwrap();
+
+        // Fresh process, unchanged inputs: idle, never dispatched.
+        let shutdown = AtomicBool::new(false);
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let mut cfg = base_continuous_config("v");
+        cfg.idle_timeout = Duration::from_millis(20);
+        cfg.max_idle = Some(3);
+        let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| events.push(e.clone()));
+        assert!(
+            !events.iter().any(|e| matches!(e, ContinuousEvent::Dispatching { .. })),
+            "an unchanged fingerprint must not be retried: {:?}",
+            events
+        );
+        assert!(events.iter().any(|e| matches!(e, ContinuousEvent::NoReadyWork)));
+
+        // An operator revises the spec: the inputs changed, so it resumes.
+        let mut db = Database::load(&db_path).unwrap();
+        db.get_feature_mut("auth").unwrap().problem = "revised problem statement".to_string();
+        db.save(&db_path).unwrap();
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let mut cfg = base_continuous_config("v");
+        cfg.idle_timeout = Duration::from_millis(20);
+        cfg.limit = Some(1);
+        cfg.max_idle = Some(3);
+        let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| events.push(e.clone()));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ContinuousEvent::Resumed { id, trigger: ResumeTrigger::InputsChanged } if id == "auth"
+            )),
+            "{:?}",
+            events
+        );
+        assert!(events.iter().any(|e| matches!(e, ContinuousEvent::Dispatching { id } if id == "auth")));
+        // One no-progress round is under `max_stalls` (2), so nothing re-parks
+        // it: the old record is simply no longer a match for the new inputs.
+        let record = parking.get("auth").unwrap().expect("not yet re-parked");
+        assert_eq!(record.attempts, 1);
+        assert!(
+            parking_trigger(&Database::load(&db_path).unwrap(), &parking, "auth", now_secs())
+                .unwrap()
+                .1
+                .is_some(),
+            "and it stays admitted while the inputs differ"
+        );
+    }
+
+    /// `PolicyDenied` and `InvalidSpec` with unchanged inputs are still
+    /// probed once their bounded interval passes — the cover for a revision
+    /// this harness could not observe.
+    #[test]
+    fn a_parked_policy_denial_is_probed_once_its_interval_elapses() {
+        let (_store, db_path) = bootstrapped_store("parking-probe");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.save(&db_path).unwrap();
+        let parking = ParkingStore::at(&db_path);
+        let feature = db.features["auth"].clone();
+        for (reason, detail) in [
+            (ParkReason::PolicyDenied, "exit 3: denied"),
+            (ParkReason::InvalidSpec, "spec is invalid"),
+        ] {
+            let fp = refusal_fingerprint(Some(&feature), reason, detail);
+            let record = parking
+                .park(
+                    "auth",
+                    Some("exec-9".to_string()),
+                    reason,
+                    fp.clone(),
+                    now_secs() - 10,
+                    reason.default_policy(1, 5),
+                    Some(detail.to_string()),
+                )
+                .unwrap();
+            assert_eq!(record.exec_id.as_deref(), Some("exec-9"));
+            assert_eq!(record.resume_trigger(now_secs() - 8, &fp), None, "{reason:?} parked at first");
+            assert_eq!(
+                parking_trigger(&db, &parking, "auth", now_secs()).unwrap().1,
+                Some(ResumeTrigger::ProbeDue),
+                "{reason:?} probed after its interval"
+            );
+        }
+
+        let shutdown = AtomicBool::new(false);
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let mut cfg = base_continuous_config("v");
+        cfg.limit = Some(1);
+        cfg.max_idle = Some(2);
+        let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| events.push(e.clone()));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ContinuousEvent::Resumed { id, trigger: ResumeTrigger::ProbeDue } if id == "auth"
+            )),
+            "{:?}",
+            events
+        );
+    }
+
+    /// `Busy` is a jittered, bounded backoff that grows while the same
+    /// fingerprint keeps being parked, and never a tight retry.
+    #[test]
+    fn busy_parks_under_a_growing_bounded_backoff() {
+        let (_store, db_path) = bootstrapped_store("parking-busy");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let parking = ParkingStore::at(&db_path);
+        let ctx = ParkCtx { db: &db, execs: &execs, parking: &parking, base_secs: 30, probe_secs: 900 };
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let t0 = 1_000;
+        let first = park_feature(&ctx, "auth", ParkReason::Busy, "taken by another", t0, &mut |e| events.push(e.clone()));
+        let second = park_feature(&ctx, "auth", ParkReason::Busy, "taken by another", t0 + 100, &mut |e| events.push(e.clone()));
+        let record = parking.get("auth").unwrap().unwrap();
+        assert_eq!(record.reason, ParkReason::Busy);
+        assert_eq!(record.attempts, 2);
+        assert_eq!(record.retry_policy, RetryPolicy::Backoff { base_secs: 30, cap_secs: 480 });
+        assert!((15..=30).contains(&(first - t0)), "first wait {}", first - t0);
+        assert!((30..=60).contains(&(second - t0 - 100)), "second wait {}", second - t0 - 100);
+        assert_eq!(events.len(), 2);
+        let fp = refusal_fingerprint(db.features.get("auth"), ParkReason::Busy, "ignored for busy");
+        assert_eq!(record.resume_trigger(t0 + 101, &fp), None);
+        assert_eq!(record.resume_trigger(second, &fp), Some(ResumeTrigger::BackoffElapsed));
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, t0 + 101, &HashMap::new(), &HashMap::new(), &execs, &parking),
+            None,
+            "selection honors the parked backoff"
+        );
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, second, &HashMap::new(), &HashMap::new(), &execs, &parking),
+            Some("auth".to_string())
         );
     }
