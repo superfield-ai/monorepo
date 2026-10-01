@@ -77,6 +77,9 @@
                 require_test_evidence: true,
                 ..Default::default()
             },
+            sparse: SparseSection {
+                shared: vec!["Cargo.toml".to_string(), "crates/core".to_string()],
+            },
             sandbox: SandboxSection {
                 image: "forge-agent:2".to_string(),
             },

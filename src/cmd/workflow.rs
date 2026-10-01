@@ -121,7 +121,11 @@ pub(super) fn execute(
         }
 
         // --- Worktree lifecycle ---
-        Commands::EnsureWorktree { id, allow_dirty } => {
+        Commands::EnsureWorktree {
+            id,
+            allow_dirty,
+            full,
+        } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "ensure-worktree") {
                 return CommandOutcome::refused();
             }
@@ -161,10 +165,55 @@ pub(super) fn execute(
                     "{}: worktree already exists for branch '{}'",
                     id, f.branch_name
                 );
+                // `--full` on a worktree that is already sparse restores the
+                // whole tree in place.
+                if full {
+                    if let Some((path, _)) = existing.iter().find(|(_, b)| b == &f.branch_name) {
+                        if forge_git::git_sparse_checkout_enabled_in(path) {
+                            if !forge_git::git_sparse_checkout_disable_in(path) {
+                                println!("{}: failed to restore the full tree at {}", id, path);
+                                return CommandOutcome::failed();
+                            }
+                            println!("{}: sparse checkout removed, full tree at {}", id, path);
+                            return CommandOutcome::changed();
+                        }
+                    }
+                }
                 return CommandOutcome::ok();
             }
             let trunk = db.effective_default_branch();
-            if forge_git::git_branch_exists(&f.branch_name) {
+            let sparse = if full {
+                None
+            } else {
+                match sparse_patterns(db, &id, &f.expected_touchpoints) {
+                    Ok(patterns) => patterns,
+                    Err(why) => {
+                        println!("{}: {}", id, why);
+                        return CommandOutcome::failed();
+                    }
+                }
+            };
+            let exists = forge_git::git_branch_exists(&f.branch_name);
+            if let Some(patterns) = sparse {
+                let base = if exists { None } else { Some(trunk) };
+                if let Err(why) = forge_git::git_worktree_add_sparse(
+                    &wt_path_string,
+                    &f.branch_name,
+                    base,
+                    &patterns,
+                ) {
+                    println!("{}: failed to create sparse worktree: {}", id, why);
+                    return CommandOutcome::failed();
+                }
+                println!(
+                    "{}: worktree created at {} (sparse: {})",
+                    id,
+                    wt_path_string,
+                    patterns.join(", ")
+                );
+                return CommandOutcome::changed();
+            }
+            if exists {
                 if !forge_git::git_worktree_attach(&wt_path_string, &f.branch_name) {
                     println!("{}: failed to create worktree", id);
                     return CommandOutcome::failed();

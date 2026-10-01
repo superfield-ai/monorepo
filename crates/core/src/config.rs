@@ -321,6 +321,25 @@ pub struct ProjectConfig {
     pub ci: CiSection,
     #[serde(default)]
     pub sandbox: SandboxSection,
+    #[serde(default, skip_serializing_if = "SparseSection::is_empty")]
+    pub sparse: SparseSection,
+}
+
+/// Which paths every sparse worktree keeps besides its group's own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SparseSection {
+    /// Path globs checked out in every sparse `ensure-worktree`, in addition
+    /// to the feature's group paths. Cargo needs every workspace member
+    /// manifest present, so a shared monorepo workspace lists the root
+    /// manifest, lockfile and the dependents' manifests here.
+    #[serde(default)]
+    pub shared: Vec<String>,
+}
+
+impl SparseSection {
+    fn is_empty(&self) -> bool {
+        self.shared.is_empty()
+    }
 }
 
 /// Hand-written rather than derived, because a derived `Default` would give
@@ -338,6 +357,7 @@ impl Default for ProjectConfig {
             peers: Vec::new(),
             ci: CiSection::default(),
             sandbox: SandboxSection::default(),
+            sparse: SparseSection::default(),
         }
     }
 }

@@ -21,6 +21,7 @@ pub(crate) const PROJECT_KEYS: &[&str] = &[
     "peers",
     "plan_path",
     "sandbox",
+    "sparse",
     "trunk",
 ];
 
@@ -89,6 +90,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         &["cache", "capabilities", "name", "run", "secrets"],
     ),
     ("sandbox", &["image"]),
+    ("sparse", &["shared"]),
 ];
 
 /// The same, for the global file.

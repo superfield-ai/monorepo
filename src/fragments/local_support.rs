@@ -429,3 +429,68 @@ pub fn grep_json(
     })
 }
 
+
+/// The git sparse patterns for a feature's worktree, or `None` for a full
+/// checkout.
+///
+/// A feature in a group that declares no paths, or in no group, has nothing to
+/// limit the tree to, so it gets the whole tree. Otherwise the set is the
+/// group's paths plus the project's `sparse.shared` paths, and every
+/// touchpoint of the feature has to fall inside it: a worktree that cannot
+/// hold the files the feature says it will edit is refused up front, naming
+/// them, rather than discovered at the first missing file.
+pub fn sparse_set(
+    group_paths: &[String],
+    shared: &[String],
+    touchpoints: &[String],
+) -> Result<Option<Vec<String>>, String> {
+    if group_paths.is_empty() {
+        return Ok(None);
+    }
+    let mut globs: Vec<&String> = group_paths.iter().collect();
+    for s in shared {
+        if !globs.contains(&s) {
+            globs.push(s);
+        }
+    }
+    let outside: Vec<&str> = touchpoints
+        .iter()
+        .filter(|tp| !globs.iter().any(|g| forge_core::ownership::glob_covers(g, tp)))
+        .map(|s| s.as_str())
+        .collect();
+    if !outside.is_empty() {
+        return Err(format!(
+            "touchpoints outside the sparse set: {} (sparse set: {}); use --full or add them to the group's paths or sparse.shared",
+            outside.join(", "),
+            globs.iter().map(|g| g.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    // Anchored at the repository root, as git's non-cone patterns are
+    // otherwise matched at any depth.
+    Ok(Some(
+        globs
+            .iter()
+            .map(|g| format!("/{}", g.trim_matches('/')))
+            .collect(),
+    ))
+}
+
+/// [`sparse_set`] for feature `id`, reading its direct group out of the plan
+/// and the shared paths out of the project's `.forgectl.yaml`.
+fn sparse_patterns(
+    db: &Database,
+    id: &str,
+    touchpoints: &[String],
+) -> Result<Option<Vec<String>>, String> {
+    let target = forge_core::GroupChild::Feature(id.to_string());
+    let Some(group) = db.groups.values().find(|g| g.children.contains(&target)) else {
+        return Ok(None);
+    };
+    let shared = match forge_git::git_repo_root() {
+        Some(root) => forge_core::config::ProjectConfig::load(std::path::Path::new(&root))?
+            .map(|p| p.sparse.shared)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    sparse_set(&group.paths, &shared, touchpoints)
+}
