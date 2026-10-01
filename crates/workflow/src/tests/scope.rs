@@ -1,0 +1,235 @@
+// `path-scoped-ci`: the gate's half, run against real git (no Docker needed).
+// `include!`d into the same `mod tests` as `sync.rs`, sharing its helpers.
+
+const SCOPED_MANIFEST: &str = "ci:\\n  command: test-all\\n  groups:\\n    - group: core\\n      command: test-core\\n    - group: web\\n      command: test-web\\n";
+
+fn scoped_db(name: &str, manifest: &str) -> (Database, PathBuf, PathBuf) {
+    let repo = repo_with_worktree(name);
+    sh(
+        &repo,
+        &format!(
+            "printf '{}' > .forgectl.yaml && git add -A && git commit -qm manifest",
+            manifest
+        ),
+    );
+    let wt = repo.join("../wt-x");
+    sh(
+        &wt,
+        "mkdir -p crates/core && echo 1 > crates/core/a.rs && git add -A && git commit -qm change",
+    );
+    let sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&wt)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let store = repo.join("../proj.plan");
+    let mut db = Database::new();
+    let mut f = feature("x", "feature/x");
+    f.branch_sha = Some(sha);
+    db.add_feature(f);
+    db.add_group_simple("core", "core");
+    db.add_group_simple("web", "web");
+    db.get_group_mut("core").unwrap().paths = vec!["crates/core".to_string()];
+    {
+        let web = db.get_group_mut("web").unwrap();
+        web.paths = vec!["web".to_string()];
+        web.depends_on = vec!["core".to_string()];
+    }
+    db.set_config(forge_core::config::Config {
+        sandbox_image: forge_core::config::Resolved {
+            value: TEST_CI_IMAGE.to_string(),
+            layer: forge_core::config::Layer::Project,
+        },
+        ci_command: forge_core::config::Resolved {
+            value: "touch ran-default".to_string(),
+            layer: forge_core::config::Layer::Project,
+        },
+        flowd_socket: forge_core::config::Resolved {
+            value: test_flowd_no_grants(),
+            layer: forge_core::config::Layer::Global,
+        },
+        store_path: Some(store.clone()),
+        project_root: Some(repo.clone()),
+        ..Default::default()
+    });
+    db.save(&store).expect("bootstrap store");
+    (db, repo, store)
+}
+
+fn record_selection(db: &Database, store: &Path, selection: Vec<forge_core::ci_queue::CiSelection>) {
+    let sha = db.features["x"].branch_sha.clone().unwrap();
+    let record = forge_core::plan::results::StepResultFile {
+        format_version: forge_core::plan::results::RESULT_FORMAT_VERSION,
+        sha,
+        workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+        workflow_hash: db.config().ci_cost_workflow_hash(),
+        image: db.effective_ci_image().to_string(),
+        step: "ci".to_string(),
+        conclusion: forge_core::StepConclusion::Success,
+        tests_collected: 0,
+        tests_executed: 0,
+        recorded_at: 1,
+        receipt: None,
+        selection,
+    };
+    forge_core::plan::results::write_step_result(store, &record).expect("write result");
+}
+
+fn sel(group: &str, command: &str) -> forge_core::ci_queue::CiSelection {
+    forge_core::ci_queue::CiSelection {
+        group: Some(group.to_string()),
+        command: command.to_string(),
+        reason: "test".to_string(),
+    }
+}
+
+#[test]
+fn gate_rejects_a_scoped_result_that_omits_a_dependent() {
+    let _guard = lock_cwd();
+    let (db, _repo, store) = scoped_db("forge-workflow-scope-omit", SCOPED_MANIFEST);
+    // crates/core changed, so web (which depends on core) must have run.
+    record_selection(&db, &store, vec![sel("core", "test-core")]);
+    let err = verify_recorded_selection(&db, "x").unwrap_err();
+    assert!(err.contains("omits test-web"), "{err}");
+}
+
+#[test]
+fn gate_accepts_the_selection_the_pinned_manifest_makes() {
+    let _guard = lock_cwd();
+    let (db, _repo, store) = scoped_db("forge-workflow-scope-accept", SCOPED_MANIFEST);
+    record_selection(
+        &db,
+        &store,
+        vec![sel("core", "test-core"), sel("web", "test-web")],
+    );
+    verify_recorded_selection(&db, "x").expect("matching selection is accepted");
+}
+
+#[test]
+fn gate_rejects_a_missing_record_when_the_manifest_is_scoped() {
+    let _guard = lock_cwd();
+    let (db, _repo, _store) = scoped_db("forge-workflow-scope-missing", SCOPED_MANIFEST);
+    assert!(verify_recorded_selection(&db, "x").is_err());
+}
+
+#[test]
+fn the_candidates_own_manifest_cannot_shrink_the_selection() {
+    let _guard = lock_cwd();
+    let (db, repo, store) = scoped_db("forge-workflow-scope-pinned", SCOPED_MANIFEST);
+    // The candidate rewrites its own .forgectl.yaml to a single command.
+    sh(
+        &repo.join("../wt-x"),
+        "printf 'ci:\\n  command: true\\n' > .forgectl.yaml && git add -A && git commit -qm weaken",
+    );
+    let sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo.join("../wt-x"))
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let mut db = db;
+    db.features.get_mut("x").unwrap().branch_sha = Some(sha);
+    record_selection(
+        &db,
+        &store,
+        vec![forge_core::ci_queue::CiSelection {
+            group: None,
+            command: "true".to_string(),
+            reason: "candidate".to_string(),
+        }],
+    );
+    assert!(verify_recorded_selection(&db, "x").is_err());
+}
+
+#[test]
+fn an_unscoped_manifest_is_not_gated() {
+    let _guard = lock_cwd();
+    let (db, _repo, _store) =
+        scoped_db("forge-workflow-scope-off", "ci:\\n  command: test-all\\n");
+    verify_recorded_selection(&db, "x").expect("no groups pinned means no selection to check");
+}
+
+/// End to end: a diff under `crates/core` runs the core command and, through
+/// the declared dependency, the web command. It does not run the default.
+/// The record names each command and why, and the gate accepts it.
+#[test]
+fn run_ci_runs_the_touched_group_and_its_dependent_and_records_why() {
+    if skip_without_docker() {
+        return;
+    }
+    let _guard = lock_cwd();
+    let manifest = "ci:\\n  command: touch ran-default\\n  groups:\\n    - group: core\\n      command: touch ran-core\\n    - group: web\\n      command: touch ran-web\\n";
+    let (mut db, repo, store) = scoped_db("forge-workflow-scope-e2e", manifest);
+    let wt = repo.join("../wt-x");
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&repo).unwrap();
+    let msg = run_ci(&mut db, "x");
+    std::env::set_current_dir(&previous).unwrap();
+    let msg = msg.unwrap();
+    assert!(msg.contains("ci=PASS"), "{msg}");
+    assert!(msg.contains("depends on core"), "{msg}");
+    assert!(wt.join("ran-core").exists());
+    assert!(wt.join("ran-web").exists());
+    assert!(!wt.join("ran-default").exists());
+    verify_recorded_selection(&db, "x").expect("recorded selection matches");
+    let sha = db.features["x"].branch_sha.clone().unwrap();
+    let key = forge_core::plan::results::ResultKey {
+        sha,
+        workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+        workflow_hash: db.config().ci_cost_workflow_hash(),
+        image: db.effective_ci_image().to_string(),
+    };
+    let record = forge_core::plan::results::read_step_result(&store, &key, "ci").unwrap();
+    let commands: Vec<&str> = record.selection.iter().map(|s| s.command.as_str()).collect();
+    assert_eq!(commands, ["touch ran-core", "touch ran-web"]);
+    assert!(record.selection.iter().all(|s| !s.reason.is_empty()));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// A diff no group owns runs the default command alone.
+#[test]
+fn run_ci_runs_the_default_when_the_diff_touches_no_group() {
+    if skip_without_docker() {
+        return;
+    }
+    let _guard = lock_cwd();
+    let manifest = "ci:\\n  command: touch ran-default\\n  groups:\\n    - group: core\\n      command: touch ran-core\\n";
+    let (mut db, repo, _store) = scoped_db("forge-workflow-scope-default", manifest);
+    let wt = repo.join("../wt-x");
+    sh(
+        &wt,
+        "git rm -qr crates && echo hi > NOTES.md && git add -A && git commit -qm unowned",
+    );
+    let sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&wt)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    db.features.get_mut("x").unwrap().branch_sha = Some(sha);
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&repo).unwrap();
+    let msg = run_ci(&mut db, "x");
+    std::env::set_current_dir(&previous).unwrap();
+    let msg = msg.unwrap();
+    assert!(msg.contains("ci=PASS"), "{msg}");
+    assert!(wt.join("ran-default").exists());
+    assert!(!wt.join("ran-core").exists());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}

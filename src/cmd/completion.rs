@@ -44,6 +44,13 @@ pub(super) fn execute(
                 eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
                 return CommandOutcome::refused();
             }
+            // `path-scoped-ci`: a scoped CI result counts only when its
+            // selection is what the pinned manifest selects for this diff.
+            if let Err(why) = forge_workflow::verify_recorded_selection(db, &id) {
+                eprintln!("{}: NOT ready — ci-selection-mismatch: {}", id, why);
+                eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
+                return CommandOutcome::refused();
+            }
             let (branch, gated_sha) = match db.features.get(&id) {
                 Some(f) => (f.branch_name.clone(), f.branch_sha.clone()),
                 None => {

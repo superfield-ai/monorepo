@@ -1,5 +1,8 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
+mod scope;
+pub use scope::{expected_selection, verify_recorded_selection};
+
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
 const CI_OUTPUT_LIMIT: usize = 4000;
@@ -218,7 +221,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // "branch does not exist" for a feature that would have failed the same
     // way once it did.
     let ci_command = resolve_ci_command_in(db, worktree.as_deref())?;
-    if ci_command.is_empty() {
+    // Per-group commands come from the manifest at trunk, never from the
+    // candidate's own `.forgectl.yaml` (`path-scoped-ci`).
+    let group_commands = scope::pinned_group_commands(db, &trunk);
+    if ci_command.is_empty() && group_commands.is_empty() {
         return Err("no ci_command configured (use set-ci-command)".to_string());
     }
 
@@ -228,6 +234,25 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             feature_id, branch
         ));
     }
+
+    // Empty `selection` means the run is not scoped: one command, as ever.
+    let selection: Vec<forge_core::ci_queue::CiSelection> = if group_commands.is_empty() {
+        Vec::new()
+    } else {
+        let sha = branch_sha.clone().unwrap_or_else(|| branch.clone());
+        let changed = scope::changed_paths(worktree.as_deref(), &trunk, &sha)?;
+        let chosen = scope::expected_selection(db, &group_commands, &ci_command, &changed);
+        if chosen.is_empty() {
+            return Err("no ci_command configured (use set-ci-command)".to_string());
+        }
+        chosen
+    };
+    let scoped = !selection.is_empty();
+    let commands_to_run: Vec<String> = if scoped {
+        selection.iter().map(|s| s.command.clone()).collect()
+    } else {
+        vec![ci_command.clone()]
+    };
 
     // Both checked before a worktree exists or a log is opened, same as the
     // guard above: a refused run must cost the caller nothing, and there is
@@ -328,6 +353,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                         "branch": branch,
                         "sha": branch_sha,
                         "command": ci_command,
+                        "selection": selection,
                     }),
                 );
                 (Some(log), String::new())
@@ -391,39 +417,47 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         sha: &ctx_sha,
         workflow_hash: &workflow_hash,
     };
-    let ci = match &worktree {
-        Some(dir) => {
-            let sandbox = with_override(sandbox.clone(), Some(dir.as_str()));
-            forge_ci::run_ci_script_in_with_grants(
-                &ci_command,
-                Some(dir),
-                Some(&sandbox),
-                &capabilities,
-                &flowd_socket,
-                Some(&ledger_ctx),
-                &cache,
-                Some(&cache_root),
-            )
-        }
-        None => {
-            if !forge_git::git_checkout(&branch) {
-                return Err(format!("failed to checkout {}", branch));
-            }
-            let sandbox = with_override(sandbox.clone(), None);
-            let ci = forge_ci::run_ci_script_in_with_grants(
-                &ci_command,
-                None,
-                Some(&sandbox),
-                &capabilities,
-                &flowd_socket,
-                Some(&ledger_ctx),
-                &cache,
-                Some(&cache_root),
-            );
-            let _ = forge_git::git_checkout(&trunk);
-            ci
-        }
+    let checked_out_here = worktree.is_none();
+    if checked_out_here && !forge_git::git_checkout(&branch) {
+        return Err(format!("failed to checkout {}", branch));
+    }
+    let run_dir = worktree.as_deref();
+    let mut ci = forge_ci::CiResult {
+        green: true,
+        stdout: String::new(),
+        stderr: String::new(),
+        tests_collected: 0,
+        tests_executed: 0,
+        cost: Default::default(),
     };
+    for command in &commands_to_run {
+        let sandbox = with_override(sandbox.clone(), run_dir);
+        let one = forge_ci::run_ci_script_in_with_grants(
+            command,
+            run_dir,
+            Some(&sandbox),
+            &capabilities,
+            &flowd_socket,
+            Some(&ledger_ctx),
+            &cache,
+            Some(&cache_root),
+        );
+        if scoped {
+            ci.stdout.push_str(&format!("== {} ==\n", command));
+        }
+        ci.stdout.push_str(&one.stdout);
+        ci.stderr.push_str(&one.stderr);
+        ci.tests_collected += one.tests_collected;
+        ci.tests_executed += one.tests_executed;
+        ci.cost = one.cost;
+        ci.green = one.green;
+        if !one.green {
+            break;
+        }
+    }
+    if checked_out_here {
+        let _ = forge_git::git_checkout(&trunk);
+    }
     let ended_at = now_secs();
     // Disk reservation held until worktree+logs pruned (not released with slot)
     {
@@ -463,26 +497,32 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 "green": ci.green,
                 "duration_secs": ended_at.saturating_sub(started_at),
                 "worktree": worktree,
+                "selection": selection,
             }),
         ));
-        note(log.cost(
-            ended_at,
-            &forge_ci::log::CostSample {
-                format_version: forge_ci::log::COST_FORMAT_VERSION,
-                key: forge_ci::log::CostKey {
-                    workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
-                    workflow_hash: cost_workflow_hash.clone(),
-                    step: "ci".to_string(),
-                    image: resolved_image.clone(),
+        // A scoped run's cost is not the default command's cost, and the
+        // estimate for the default is keyed by it, so only unscoped runs
+        // feed that history.
+        if !scoped {
+            note(log.cost(
+                ended_at,
+                &forge_ci::log::CostSample {
+                    format_version: forge_ci::log::COST_FORMAT_VERSION,
+                    key: forge_ci::log::CostKey {
+                        workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+                        workflow_hash: cost_workflow_hash.clone(),
+                        step: "ci".to_string(),
+                        image: resolved_image.clone(),
+                    },
+                    conclusion: if ci.green {
+                        "success".to_string()
+                    } else {
+                        "failure".to_string()
+                    },
+                    cost: ci.cost.clone(),
                 },
-                conclusion: if ci.green {
-                    "success".to_string()
-                } else {
-                    "failure".to_string()
-                },
-                cost: ci.cost.clone(),
-            },
-        ));
+            ));
+        }
         log_note = match trouble.first() {
             Some(why) => format!(" log={}(incomplete: {})", log.path().display(), why),
             None => format!(" log={}", log.path().display()),
@@ -548,6 +588,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 tests_executed: ci.tests_executed,
                 recorded_at: ended_at,
                 receipt: None,
+                selection: selection.clone(),
             };
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
@@ -587,11 +628,17 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         Some(dir) => format!(" in={}", dir),
         None => String::new(),
     };
+    let selection_label = if scoped {
+        format!(" selected=[{}]", scope::describe(&selection))
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{}: ci={}{}{}{} stdout={} stderr={}",
+        "{}: ci={}{}{}{}{} stdout={} stderr={}",
         feature_id,
         status_label,
         where_label,
+        selection_label,
         log_note,
         retention_note,
         truncate(&ci.stdout, 200),
@@ -771,4 +818,5 @@ mod tests {
     // See that file's own header comment for why this is a separate file
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");
+    include!("tests/scope.rs");
 }

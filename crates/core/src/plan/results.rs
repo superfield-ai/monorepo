@@ -137,6 +137,11 @@ pub struct StepResultFile {
     /// Execution receipt carried byte-for-byte in git fact sync (§7.2, §7.3).
     #[serde(default)]
     pub receipt: Option<forge_flowd_protocol::ExecutionReceipt>,
+    /// The commands a path-scoped run executed and why each was selected
+    /// (`path-scoped-ci`). Empty for a run that was not scoped, and left out
+    /// of the file then, so old results read and write byte-identically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection: Vec<crate::ci_queue::CiSelection>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -390,6 +395,7 @@ mod tests {
             tests_executed: 10,
             recorded_at: 1,
             receipt: None,
+            selection: Vec::new(),
         }
     }
 
@@ -603,6 +609,7 @@ mod tests {
                 tests_executed: 0,
                 recorded_at: 1,
                 receipt: None,
+                selection: Vec::new(),
             },
         )
         .expect("write node A's second, config-real record");
