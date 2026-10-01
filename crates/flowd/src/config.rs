@@ -177,6 +177,13 @@ pub struct FlowdConfig {
     /// Deployment profile name (`developer`, `isolated_local`, `external_authority`).
     #[serde(default)]
     pub deployment_profile: Option<String>,
+    /// The install profile the operator *intends* (`developer` or
+    /// `protected`, `docs/technical/daemon.md` §9). Never trusted on its
+    /// own: the active profile is what `crate::profile::qualify` proves at
+    /// startup. Declaring `protected` here makes a failed qualification a
+    /// refusal to start instead of a silent downgrade to `developer`.
+    #[serde(default)]
+    pub profile: Option<forge_flowd_protocol::InstallProfile>,
 }
 
 impl FlowdConfig {
@@ -554,6 +561,22 @@ network_grants:
         .unwrap();
         assert_eq!(config.egress_network, "forgectl-egress");
         assert_eq!(config.network_grants.len(), 1);
+    }
+
+    #[test]
+    fn install_profile_is_configurable_and_defaults_to_unset() {
+        let config: FlowdConfig = serde_saphyr::from_str("capability_grants: []\n").unwrap();
+        assert_eq!(config.profile, None);
+        let config: FlowdConfig =
+            serde_saphyr::from_str("capability_grants: []\nprofile: protected\n").unwrap();
+        assert_eq!(
+            config.profile,
+            Some(forge_flowd_protocol::InstallProfile::Protected)
+        );
+        assert!(serde_saphyr::from_str::<FlowdConfig>(
+            "capability_grants: []\nprofile: isolated\n"
+        )
+        .is_err());
     }
 
     #[test]

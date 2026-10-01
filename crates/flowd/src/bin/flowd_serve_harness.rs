@@ -52,6 +52,7 @@ fn main() {
         cache_root: run_root.join("cache"),
         log_root: run_root.join("log"),
         default_proxy: None,
+        profile: Default::default(),
     };
     server::serve(
         listener,

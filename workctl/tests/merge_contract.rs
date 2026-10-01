@@ -91,6 +91,7 @@ impl ScratchFlowd {
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
             default_proxy: None,
+            profile: Default::default(),
         };
         let gate_ctx = forge_flowd::gate::GateContext {
             policy: vec![forge_flowd::policy::PolicyEntry {

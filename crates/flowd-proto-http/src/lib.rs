@@ -166,6 +166,7 @@ impl AppState {
                 build_version: env!("CARGO_PKG_VERSION").to_string(),
                 installation: installation.to_string(),
                 profiles: vec!["ci-unprivileged".to_string()],
+                profile: forge_flowd_protocol::InstallProfile::default(),
             },
             session_ctx: None,
         }

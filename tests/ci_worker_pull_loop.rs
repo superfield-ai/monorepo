@@ -61,6 +61,7 @@ fn scratch_flowd_xdg_config_home(node: &Node) -> PathBuf {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
         default_proxy: None,
+        profile: Default::default(),
     };
     let socket_path_for_serve = socket_path.clone();
     std::thread::spawn(move || {

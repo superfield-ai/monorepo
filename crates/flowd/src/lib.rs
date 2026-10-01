@@ -16,6 +16,7 @@ pub mod network;
 pub mod output;
 pub mod peercred;
 pub mod policy;
+pub mod profile;
 pub mod proxy;
 pub mod receipt;
 pub mod reconcile;

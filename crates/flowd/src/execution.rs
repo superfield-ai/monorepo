@@ -157,6 +157,9 @@ pub struct AttemptEngine {
     degraded: Arc<AtomicBool>,
     max_output_bytes: u64,
     receipt_key: Option<Arc<crate::receipt::ReceiptKey>>,
+    /// The install profile this node qualified for (`crate::profile`),
+    /// stamped on every attempt record this engine creates.
+    install_profile: forge_flowd_protocol::InstallProfile,
 }
 
 fn now_secs() -> u64 {
@@ -195,12 +198,20 @@ impl AttemptEngine {
             degraded: Arc::new(AtomicBool::new(false)),
             max_output_bytes: crate::output::DEFAULT_MAX_OUTPUT_BYTES,
             receipt_key: None,
+            install_profile: forge_flowd_protocol::InstallProfile::default(),
         }
     }
 
     /// Inject a dedicated Ed25519 receipt signing key (§7.2).
     pub fn with_receipt_key(mut self, key: Arc<crate::receipt::ReceiptKey>) -> Self {
         self.receipt_key = Some(key);
+        self
+    }
+
+    /// Record the install profile this node qualified for at startup
+    /// (`protected-install-profile`); every attempt record carries it.
+    pub fn with_install_profile(mut self, profile: forge_flowd_protocol::InstallProfile) -> Self {
+        self.install_profile = profile;
         self
     }
 
@@ -1875,6 +1886,7 @@ impl AttemptEngine {
             output_bytes: 0,
             degraded: false,
             receipt: None,
+            profile: self.install_profile,
         };
         self.save(&record)?;
 

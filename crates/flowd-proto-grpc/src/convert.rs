@@ -18,6 +18,7 @@ impl From<ServerInfo> for pb::ServerInfo {
             build_version: s.build_version,
             installation: s.installation,
             profiles: s.profiles,
+            install_profile: s.profile.as_str().to_string(),
         }
     }
 }
@@ -29,6 +30,9 @@ impl From<pb::ServerInfo> for ServerInfo {
             build_version: s.build_version,
             installation: s.installation,
             profiles: s.profiles,
+            // Unknown or empty on the wire reads as developer: a peer can
+            // never be promoted to protected by an unrecognised label.
+            profile: s.install_profile.parse().unwrap_or_default(),
         }
     }
 }
