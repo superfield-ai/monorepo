@@ -1829,9 +1829,13 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
     // Wait... then drop engine1 to simulate crash
     drop(engine1);
     
-    // Second daemon starts up
+    // Second daemon starts up. A short reaper interval: the assertion below
+    // polls for the reaper's effect rather than sleeping a fixed span, so a
+    // slow `cleanup_attempt` (workspace removal on a loaded CI host) cannot
+    // turn into a spurious "slot should be freed" failure.
     let engine2 = Arc::new(AttemptEngine::new(projects, Arc::clone(&durable), root.join("repos"), root.join("runs"))
         .with_clock(Arc::clone(&clock) as Arc<dyn Fn() -> u64 + Send + Sync>)
+        .with_reaper_interval(std::time::Duration::from_millis(100))
         .with_step_runner(Arc::new(ScriptStepRunner::new())));
         
     engine2.reconcile().unwrap();
@@ -1860,10 +1864,9 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
     // Fast forward clock past lease_until
     now.store(2000, Ordering::SeqCst);
     
-    // Wait for background reaper to run
-    std::thread::sleep(std::time::Duration::from_secs(6));
-    
-    // Now the slot should be freed, so we can begin a new attempt
+    // Wait for the background reaper to free the slot: poll `begin` until
+    // it succeeds, bounded. Each refused `begin` is side-effect free on the
+    // reservation table, so retrying it is safe.
     let intent3 = BeginExecutionIntent {
         session_id: "s3".to_string(),
         workspace: None,
@@ -1878,6 +1881,11 @@ fn test_restart_retains_reservation_and_reaps_expired_leases() {
         idempotency_key: "key-s3".to_string(),
         now: 2000,
     };
-    let e3 = engine2.begin(&intent3, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
-    assert!(e3.is_ok(), "Slot should be freed after lease expiry");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut e3 = engine2.begin(&intent3, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
+    while e3.is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        e3 = engine2.begin(&intent3, forge_flowd_protocol::OperationId::new(), forge_flowd_protocol::OperationId::new());
+    }
+    assert!(e3.is_ok(), "Slot should be freed after lease expiry: {e3:?}");
 }
