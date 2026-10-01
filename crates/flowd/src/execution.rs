@@ -178,6 +178,11 @@ pub struct AttemptEngine {
     pub(crate) docker_ready: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) watchdog_manager: Arc<crate::watchdog::WatchdogManager>,
+    /// The independent watchdog (`execution-watchdog`): armed before any
+    /// runtime exists, renewed per step, disarmed on stop. The default is
+    /// an in-process core with no enforcement; `main.rs` installs the
+    /// real one (`crate::watchdog::production_watchdog`).
+    pub(crate) attempt_watchdog: Arc<dyn crate::watchdog::AttemptWatchdog>,
     degraded: Arc<AtomicBool>,
     max_output_bytes: u64,
     pub(crate) receipt_key: Option<Arc<crate::receipt::ReceiptKey>>,
@@ -220,6 +225,10 @@ impl AttemptEngine {
     ) -> Self {
         let watchdog_manager =
             Arc::new(crate::watchdog::WatchdogManager::new(durable.storage_dir()));
+        let attempt_watchdog: Arc<dyn crate::watchdog::AttemptWatchdog> = Arc::new(
+            crate::watchdog::LocalAttemptWatchdog::in_dir(durable.storage_dir())
+                .expect("local watchdog registry"),
+        );
         AttemptEngine {
             projects: Arc::new(projects),
             durable,
@@ -231,6 +240,7 @@ impl AttemptEngine {
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
             watchdog_manager,
+            attempt_watchdog,
             degraded: Arc::new(AtomicBool::new(false)),
             max_output_bytes: crate::output::DEFAULT_MAX_OUTPUT_BYTES,
             receipt_key: None,
@@ -305,6 +315,20 @@ impl AttemptEngine {
     pub fn with_watchdog_manager(mut self, wm: Arc<crate::watchdog::WatchdogManager>) -> Self {
         self.watchdog_manager = wm;
         self
+    }
+
+    /// Install the independent attempt watchdog (`main.rs`, tests).
+    pub fn with_attempt_watchdog(
+        mut self,
+        watchdog: Arc<dyn crate::watchdog::AttemptWatchdog>,
+    ) -> Self {
+        self.attempt_watchdog = watchdog;
+        self
+    }
+
+    /// The independent attempt watchdog in use.
+    pub fn attempt_watchdog(&self) -> &Arc<dyn crate::watchdog::AttemptWatchdog> {
+        &self.attempt_watchdog
     }
 
     /// Set maximum allowed output bytes.
@@ -1245,16 +1269,48 @@ impl ExecutionBackend for AttemptEngine {
         .map_err(ProtocolError::PolicyDenied)?;
         self.reserve_slot(&project.project_id, execution_id)?;
 
+        // `execution-watchdog`: the independent watchdog holds the attempt
+        // (its deterministic runtime name, its immutable horizon) before
+        // any container — builder or step — can exist. No `Armed`, no
+        // runtime: the refusal is by name and the slot is given back.
+        let now = (self.clock)();
+        let max_deadline = crate::profile_limits::attempt_deadline(
+            &profile,
+            project.defaults.max_attempt_duration_seconds,
+            now,
+        );
+        let runtime_name = crate::runtime_identity::runtime_name_here(execution_id);
+        if let Err(why) =
+            self.attempt_watchdog
+                .arm(&execution_id.to_string(), &runtime_name, max_deadline)
+        {
+            self.release_slot(&project.project_id, execution_id);
+            self.transition_operation(execution_id, forge_flowd_protocol::OperationStatus::Failed);
+            self.transition_operation(
+                preparation_operation_id,
+                forge_flowd_protocol::OperationStatus::Failed,
+            );
+            return Err(ProtocolError::ExecutionFailed(format!(
+                "refusing to start attempt {execution_id}: no watchdog Armed ack ({why})"
+            )));
+        }
+
         let result = self.begin_inner(
             project,
             &profile,
             intent,
             execution_id,
             preparation_operation_id,
+            max_deadline,
         );
         match result {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
+                // Not confirmed by flowd: the watchdog probes (and enforces)
+                // itself, so a half-created builder cannot outlive this.
+                let _ = self
+                    .attempt_watchdog
+                    .disarm(&execution_id.to_string(), false);
                 if intent.workspace.is_none() {
                     let _ = self.remove_workspace(&project.project_id, execution_id);
                 }
@@ -1400,11 +1456,6 @@ impl ExecutionBackend for AttemptEngine {
         };
         let label = format!("flowd.execution={}", record.execution_id);
 
-        // Running(step) is durable before the runtime is touched.
-        record.steps[next_index].status = AttemptStepStatus::Running;
-        record.steps[next_index].started_at = Some(now);
-        self.advance(&mut record, AttemptState::Running { step: next_index }, now)?;
-
         let step_timeout = record
             .manifest
             .steps
@@ -1414,6 +1465,24 @@ impl ExecutionBackend for AttemptEngine {
         let step_deadline = now
             .saturating_add(step_timeout)
             .min(record.absolute_deadline.unwrap_or(u64::MAX));
+
+        // `execution-watchdog`: the lease is renewed to the step deadline
+        // (within the armed horizon) before the container exists. A
+        // refusal — expired, unknown, unreachable — means no independent
+        // bound would cover this step, so it is not started.
+        if let Err(why) = self
+            .attempt_watchdog
+            .renew(&record.execution_id.to_string(), step_deadline)
+        {
+            let why = format!("step {} not started: {why}", step.step_id);
+            self.stop(&mut record, StopCause::Interrupted, Some(why.clone()), now)?;
+            return Err(ProtocolError::ExecutionFailed(why));
+        }
+
+        // Running(step) is durable before the runtime is touched.
+        record.steps[next_index].status = AttemptStepStatus::Running;
+        record.steps[next_index].started_at = Some(now);
+        self.advance(&mut record, AttemptState::Running { step: next_index }, now)?;
         let wd = self
             .watchdog_manager
             .arm(
@@ -1630,6 +1699,7 @@ impl AttemptEngine {
         intent: &BeginExecutionIntent,
         execution_id: OperationId,
         preparation_operation_id: OperationId,
+        armed_deadline: u64,
     ) -> Result<BeginExecutionOutcome, ProtocolError> {
         let now = (self.clock)();
         let spec = &intent.spec;
@@ -1752,12 +1822,9 @@ impl AttemptEngine {
             failure_reason: None,
             lease_until: Some(now.saturating_add(manifest.defaults.lease_seconds)),
             // The profile's whole-attempt deadline, preparation through
-            // cleanup, never later than the project's own horizon.
-            absolute_deadline: Some(crate::profile_limits::attempt_deadline(
-                profile,
-                manifest.defaults.max_attempt_duration_seconds,
-                now,
-            )),
+            // cleanup, never later than the project's own horizon: the
+            // exact horizon the watchdog was armed with in `begin`.
+            absolute_deadline: Some(armed_deadline),
             active_watchdog_id: None,
             output_bytes: 0,
             degraded: false,

@@ -452,6 +452,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "flowd-watchdog"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -506,6 +515,7 @@ dependencies = [
 name = "forge-flowd"
 version = "0.1.0"
 dependencies = [
+ "flowd-watchdog",
  "forge-core",
  "forge-flowd-proto-grpc",
  "forge-flowd-protocol",

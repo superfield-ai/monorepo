@@ -437,7 +437,15 @@ impl AttemptEngine {
             let _ = self.watchdog_manager.disarm(&wd);
         }
 
-        match self.supervisor.terminate(record) {
+        let probe = self.supervisor.terminate(record);
+        // `execution-watchdog`: tell the independent watchdog whether this
+        // process confirmed termination; when it did not, the watchdog
+        // probes and enforces by itself.
+        let _ = self.attempt_watchdog.disarm(
+            &record.execution_id.to_string(),
+            probe == RuntimeProbe::Absent,
+        );
+        match probe {
             RuntimeProbe::Absent => {}
             RuntimeProbe::Found => {
                 let next = self.reconciling(since, false, Some(cause));
@@ -570,6 +578,23 @@ impl AttemptEngine {
         if !docker_available {
             self.set_degraded(true);
         }
+        // `execution-watchdog`: the independent registry's verdicts. An
+        // attempt the watchdog could not confirm terminated is adopted as
+        // degraded — `Reconciling`/`Unknown`, never a passing state. A
+        // watchdog that cannot be asked degrades the executor as a whole.
+        let watchdog_degraded: std::collections::HashSet<String> =
+            match self.attempt_watchdog.status() {
+                Ok(report) => report
+                    .entries
+                    .iter()
+                    .filter(|e| e.status == crate::watchdog::WatchdogEntryStatus::Degraded)
+                    .map(|e| e.attempt_id.clone())
+                    .collect(),
+                Err(_) => {
+                    self.set_degraded(true);
+                    Default::default()
+                }
+            };
 
         let mut attempts = self
             .durable
@@ -614,7 +639,8 @@ impl AttemptEngine {
                 )
                 .map(|_| ())
             } else {
-                self.adopt(&mut record, now, docker_available)
+                let degraded = watchdog_degraded.contains(&record.execution_id.to_string());
+                self.adopt(&mut record, now, docker_available && !degraded, degraded)
             };
             outcome
                 .map_err(|e| format!("cannot reconcile attempt {}: {e}", record.execution_id))?;
@@ -628,7 +654,12 @@ impl AttemptEngine {
         record: &mut AttemptRecord,
         now: u64,
         docker_available: bool,
+        watchdog_degraded: bool,
     ) -> Result<(), ProtocolError> {
+        if watchdog_degraded {
+            record.degraded = true;
+            self.set_degraded(true);
+        }
         if let Some(deadline) = record.absolute_deadline {
             if now >= deadline && !record.state().is_uncertain() {
                 self.stop(
@@ -668,7 +699,13 @@ impl AttemptEngine {
                 self.stop(record, cause, Some(reason.into()), now)?;
             }
             AttemptState::Ready { .. } => {
-                let next = self.reconciling(now, true, None);
+                // Resumable only when nothing is unaccounted for: a runtime
+                // the watchdog could not confirm gone keeps the slot.
+                let next = if watchdog_degraded {
+                    self.reconciling(now, false, Some(StopCause::Interrupted))
+                } else {
+                    self.reconciling(now, true, None)
+                };
                 self.advance(record, next, now)?;
             }
             AttemptState::Running { step } => match inspection {

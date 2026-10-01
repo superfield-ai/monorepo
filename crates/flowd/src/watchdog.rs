@@ -1,8 +1,19 @@
 //! Authority-controlled external runtime watchdog (docs/flowd-transports.md §8.3).
 //!
-//! Every admitted execution and confined builder is armed with an authority-controlled
-//! watchdog outside the flowd process before it starts. The watchdog owns the persisted
-//! runtime identity and absolute deadline and cannot be renewed by the workload.
+//! Two layers live here:
+//!
+//! * [`AttemptWatchdog`] (`execution-watchdog`): the client of the
+//!   **independent `flowd-watchdog` process** (`crates/flowd-watchdog`,
+//!   `docs/technical/daemon.md` §4.2). `AttemptEngine::begin` arms the
+//!   attempt (deterministic runtime name, immutable attempt deadline)
+//!   and refuses to create any runtime until it holds the `Armed` ack;
+//!   `submit_step` renews the lease to the step deadline; `stop` disarms
+//!   with whether termination was confirmed. The watchdog bounds the
+//!   attempt even when this process is stuck or dead.
+//! * [`WatchdogManager`]: the older per-step record + detached
+//!   `flowd watchdog --record` supervisor. Kept as a secondary bound; it
+//!   runs *from this binary* and is therefore not what the spec means by
+//!   independent.
 
 pub use forge_flowd_protocol::{OperationId, WatchdogRecord, WatchdogRuntimeKind, WatchdogStatus};
 use std::path::{Path, PathBuf};
@@ -10,8 +21,158 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+pub use flowd_watchdog::{EntryStatus as WatchdogEntryStatus, StatusReport as WatchdogReport};
+
 /// Default watchdog grace period between SIGTERM and SIGKILL / docker stop and rm (5s).
 pub const WATCHDOG_TERMINATION_GRACE_SECS: u64 = 5;
+
+/// The engine's view of the independent watchdog. `arm` must return the
+/// `Armed` lease before any runtime is created; every error is a refusal
+/// to start.
+pub trait AttemptWatchdog: Send + Sync {
+    fn arm(&self, attempt_id: &str, runtime_name: &str, max_deadline: u64) -> Result<u64, String>;
+    fn renew(&self, attempt_id: &str, lease_until: u64) -> Result<u64, String>;
+    /// `Ok(confirmed)`: whether the watchdog now considers termination
+    /// confirmed (it probes itself when flowd could not confirm).
+    fn disarm(&self, attempt_id: &str, termination_confirmed: bool) -> Result<bool, String>;
+    fn status(&self) -> Result<WatchdogReport, String>;
+}
+
+/// The production implementation: `flowd-watchdog`'s socket.
+impl AttemptWatchdog for flowd_watchdog::WatchdogClient {
+    fn arm(&self, attempt_id: &str, runtime_name: &str, max_deadline: u64) -> Result<u64, String> {
+        flowd_watchdog::WatchdogClient::arm(self, attempt_id, runtime_name, None, max_deadline)
+    }
+    fn renew(&self, attempt_id: &str, lease_until: u64) -> Result<u64, String> {
+        flowd_watchdog::WatchdogClient::renew(self, attempt_id, lease_until, None)
+    }
+    fn disarm(&self, attempt_id: &str, termination_confirmed: bool) -> Result<bool, String> {
+        flowd_watchdog::WatchdogClient::disarm(self, attempt_id, termination_confirmed)
+    }
+    fn status(&self) -> Result<WatchdogReport, String> {
+        flowd_watchdog::WatchdogClient::status(self)
+    }
+}
+
+/// An in-process [`flowd_watchdog::Core`] spoken to directly: the
+/// engine's default for embedding and tests. It issues real `Armed`
+/// acks against a registry but runs no enforcement ticker, so it bounds
+/// nothing by itself — production wiring goes through
+/// [`production_watchdog`].
+pub struct LocalAttemptWatchdog {
+    core: Arc<flowd_watchdog::Core>,
+    token: String,
+}
+
+impl LocalAttemptWatchdog {
+    pub fn new(core: Arc<flowd_watchdog::Core>, token: String) -> Self {
+        LocalAttemptWatchdog { core, token }
+    }
+
+    /// A registry-less-by-default core under `storage_dir/watchdog-local`.
+    pub fn in_dir(storage_dir: &Path) -> Result<Self, String> {
+        let registry = flowd_watchdog::Registry::open(
+            &storage_dir.join("watchdog-local").join("registry.json"),
+        )?;
+        let token = format!("local-{}", std::process::id());
+        let core = flowd_watchdog::Core::new(
+            registry,
+            Arc::new(flowd_watchdog::DockerRuntime) as Arc<dyn flowd_watchdog::Runtime>,
+            token.clone(),
+            flowd_watchdog::Timings::default(),
+        );
+        Ok(Self::new(Arc::new(core), token))
+    }
+
+    pub fn core(&self) -> &Arc<flowd_watchdog::Core> {
+        &self.core
+    }
+}
+
+impl AttemptWatchdog for LocalAttemptWatchdog {
+    fn arm(&self, attempt_id: &str, runtime_name: &str, max_deadline: u64) -> Result<u64, String> {
+        match self.core.handle(flowd_watchdog::Request::Arm {
+            attempt_id: attempt_id.into(),
+            runtime_name: runtime_name.into(),
+            runtime_identity: None,
+            max_deadline,
+        }) {
+            flowd_watchdog::Response::Armed { lease_until } => Ok(lease_until),
+            other => Err(format!("watchdog did not arm: {other:?}")),
+        }
+    }
+    fn renew(&self, attempt_id: &str, lease_until: u64) -> Result<u64, String> {
+        match self.core.handle(flowd_watchdog::Request::Renew {
+            attempt_id: attempt_id.into(),
+            lease_until,
+            token: self.token.clone(),
+            runtime_identity: None,
+        }) {
+            flowd_watchdog::Response::Renewed { lease_until } => Ok(lease_until),
+            flowd_watchdog::Response::Refused { reason } => {
+                Err(format!("watchdog refused renewal: {reason}"))
+            }
+            other => Err(format!("watchdog did not renew: {other:?}")),
+        }
+    }
+    fn disarm(&self, attempt_id: &str, termination_confirmed: bool) -> Result<bool, String> {
+        match self.core.handle(flowd_watchdog::Request::Disarm {
+            attempt_id: attempt_id.into(),
+            termination_confirmed,
+        }) {
+            flowd_watchdog::Response::Disarmed {
+                termination_confirmed,
+            } => Ok(termination_confirmed),
+            other => Err(format!("watchdog did not disarm: {other:?}")),
+        }
+    }
+    fn status(&self) -> Result<WatchdogReport, String> {
+        Ok(self.core.report())
+    }
+}
+
+/// What `main.rs` installs. The external `flowd-watchdog` service beside
+/// `flowd_socket` is used when it answers `Status`. Otherwise flowd runs
+/// the same watchdog server **inside its own process** on that socket
+/// (registry under `storage_dir/watchdog`), with the enforcement ticker,
+/// and says so on stderr: every attempt is still armed and bounded, but
+/// the bound dies with flowd, so the node is reported `degraded` until
+/// the real unit is running.
+pub fn production_watchdog(
+    flowd_socket: &Path,
+    storage_dir: &Path,
+) -> Result<(Arc<dyn AttemptWatchdog>, bool), String> {
+    let (socket, token) = flowd_watchdog::WatchdogConfig::beside_flowd_socket(flowd_socket);
+    let client = flowd_watchdog::WatchdogClient::new(&socket, &token);
+    if client.status().is_ok() {
+        return Ok((Arc::new(client), true));
+    }
+    let registry =
+        flowd_watchdog::Registry::open(&storage_dir.join("watchdog").join("registry.json"))?;
+    let secret = flowd_watchdog::server::write_token(&token)?;
+    let core = Arc::new(flowd_watchdog::Core::new(
+        registry,
+        Arc::new(flowd_watchdog::DockerRuntime) as Arc<dyn flowd_watchdog::Runtime>,
+        secret,
+        flowd_watchdog::Timings::default(),
+    ));
+    core.reconcile_startup();
+    let _server = flowd_watchdog::server::spawn(
+        Arc::clone(&core),
+        &socket,
+        std::time::Duration::from_millis(250),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while client.status().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    eprintln!(
+        "flowd: no external flowd-watchdog at {}; running the watchdog in-process \
+         (bound dies with flowd; enable flowd-watchdog.service)",
+        socket.display()
+    );
+    Ok((Arc::new(client), false))
+}
 
 /// Watchdog manager responsible for persisting watchdog records, arming external
 /// supervisory processes, disarming upon clean exit, and reconciling state on restart.

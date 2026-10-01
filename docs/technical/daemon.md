@@ -261,12 +261,46 @@ The v2 runtime supervision engine (`flowd-v2-runtime-supervision`, `docs/flowd-t
   - **Daemon startup and self-check budget**: `<= 2.0s`. Ensures fast daemon restart, crash recovery, and socket re-binding.
   - **Connection and TLS handshake budget**: `<= 1.0s`. Bounds handshake duration and prevents client hangs under degraded network conditions.
   - **Control latency under heavy build load**: `<= 50ms`. Achieved by isolating control semaphore capacity from build execution and delegating all synchronous runtime backend calls to `tokio::task::spawn_blocking`, ensuring the async network event loop is never blocked.
-  - **Watchdog termination grace period**: `5.0s`. External watchdogs issue graceful termination (`SIGTERM` / `docker stop -t 5`) followed by immediate hard termination (`SIGKILL` / `docker kill`) after 5.0 seconds, allowing processes to flush diagnostics while guaranteeing prompt resource reclamation.
+  - **Watchdog termination grace period**: `5.0s`. The independent watchdog (§4.2) issues graceful termination (`docker stop -t 5`) followed by immediate hard termination (`docker kill`, `docker rm -f`) after 5.0 seconds, allowing processes to flush diagnostics while guaranteeing prompt resource reclamation.
 - **Configured control-plane budgets** (`control-plane-budgets`): the `control_plane:` block in §5.1 supersedes the fixed numbers above where they overlap. `MAX_CONCURRENT_CONTROL` is the default of `control_plane.max_concurrent_control`; the request body ceiling is `control_plane.max_request_body_bytes` (1 MiB, named refusal) with tonic's decoder set to twice that as the backstop; the control latency numbers are *measured targets* recorded in `docs/technical/control-plane-budgets.md`, not guarantees.
 - **Streaming and message sizing budgets**:
   - **Maximum RPC message size**: `16 MiB`. Accommodates structured RFC 8785 JCS manifests, candidate provenance, and bounded control envelopes while preventing memory exhaustion attacks.
   - **Streaming event chunk size**: `64 KiB`. Subprocess stdout and stderr are continuously drained, scrubbed across chunk boundaries via `SecretScrubber`, and streamed to clients in bounded 64 KiB chunks, ensuring responsiveness without excessive framing overhead.
   - **Output quota enforcement**: `OUTPUT_LIMIT_EXCEEDED` triggers process and container termination when total cumulative output exceeds configured limits (default 100 MiB), recording actual termination state before releasing slot reservations.
+
+### 4.2 The independent execution watchdog (`execution-watchdog`)
+
+Nothing inside flowd can bound an attempt when flowd itself is stuck or dead. `flowd-watchdog` (`crates/flowd-watchdog`, unit `flowd-watchdog.service`) is a separate process with its own unix socket, its own durable registry and no dependency on flowd being alive. Spec: `docs/code-reivew/20260917-134455-astra/02-durability-lifecycle-and-evidence.md`, "Disconnect, cancellation and watchdog".
+
+**Files** (all beside flowd's own; nothing in `config.yaml` names them — flowd derives the socket and token paths from its own `socket:`):
+
+| path | owner / mode | what |
+|---|---|---|
+| `/run/flowd/flowd-watchdog.sock` | `flowd:flowd 0660` | the protocol socket |
+| `/run/flowd/flowd-watchdog.token` | `flowd:flowd 0600` | the renewal credential, regenerated at every watchdog start; flowd re-reads it per `Renew`. `/run/flowd` is never mounted into a container, so **the workload cannot renew** |
+| `/var/lib/flowd/watchdog/registry.json` | `flowd:flowd 0700` dir | the registry: one entry per armed attempt, rewritten atomically (temp, fsync, rename, dir fsync) on every change |
+
+**Protocol**: one serde_json request per connection (client writes, half-closes; the watchdog answers and closes), tagged `"op"` / `"result"`:
+
+| request | answer | rule |
+|---|---|---|
+| `Arm { attempt_id, runtime_name, runtime_identity?, max_deadline }` | `Armed { lease_until }` | `max_deadline` is absolute epoch seconds and **immutable**; the initial lease is the whole horizon. Re-arming with the same horizon is idempotent; any other horizon is `Refused` |
+| `Renew { attempt_id, lease_until, token, runtime_identity? }` | `Renewed { lease_until }` or `Refused { reason }` | needs the token; `lease_until ≤ max_deadline` (shorten or extend, never beyond); refused once the entry is no longer `armed` |
+| `Disarm { attempt_id, termination_confirmed }` | `Disarmed { termination_confirmed }` | `true`: the entry is closed. `false`: the watchdog probes docker itself; if anything is still there it enforces now and answers with what it could confirm |
+| `Status` | `Status { degraded, entries[] }` | every entry with `status` (`armed`, `expired`, `terminated`, `degraded`, `disarmed`), `lease_until`, `max_deadline`, `detect_ms`, `confirm_ms`, `outcome` |
+
+**What flowd does with it** (`crates/flowd/src/execution.rs`, `attempt_state.rs`, `watchdog.rs`):
+
+- `BeginExecution`: after the slot is reserved and before any container (builder or step) exists, flowd arms `attempt_id`, the deterministic runtime name (`flowd-<instance>-<attempt>`) and the profile's attempt deadline. No `Armed`, no runtime: the attempt is refused by name (`no watchdog Armed ack (...)`) and the slot is given back. The record's `absolute_deadline` is exactly the armed horizon.
+- `SubmitRun`: before `Running(step)` is persisted, flowd renews the lease to the step deadline (`min(now + step timeout, horizon)`). A refusal means no independent bound would cover the step, so the step is not started and the attempt leaves through `Stopping(Interrupted)`.
+- `stop` (cancel, deadline, lease, failure, reconciliation): flowd disarms with `termination_confirmed = <its own supervisor said Absent>`.
+- Startup reconciliation reads `Status`: an attempt the watchdog lists as `degraded` is adopted as degraded `Reconciling { resumable: false }` (then `Unknown` once the budget is spent), its slot held, never a passing state; a watchdog that cannot be asked marks the executor degraded.
+
+**Enforcement timings** (healthy host): the ticker runs every 250 ms, so expiry is detected within ~1 s (measured: 133 ms); then `docker stop -t 5` (5 s grace), `docker kill`, `docker rm -f`, and `docker inspect` until absence is confirmed, within a further ~5 s (measured against a real `alpine sleep` container on this host: 3.2 s from detection to confirmed absence). Every docker call targets only the attempt's own containers: by the container id flowd reported, by the persisted runtime name, and by the `flowd.attempt=<id>` label the step and builder containers carry. The watchdog never renews on its own. If absence cannot be confirmed within the budget, the entry becomes `degraded`, `Status.degraded` is `true`, and the entry stays listed so capacity is retained; it is re-probed every tick and settles as `terminated` only once docker confirms absence. No hard bound is promised while the kernel or docker is failing.
+
+**Watchdog startup** reconciles its registry against docker before it listens — expired entries are enforced, degraded ones re-probed — without asking or waiting for flowd. **flowd startup without the watchdog**: when nothing answers on the socket flowd runs the same watchdog server inside its own process (registry under its durable store's `watchdog/`), logs it, and reports itself degraded, because that bound dies with flowd; enable `flowd-watchdog.service` to clear it.
+
+Not replaced: the older per-step `flowd watchdog --record <path>` supervisor (`WatchdogManager`) still runs as a secondary bound; it is spawned from flowd's own binary and is not what this section means by independent.
 
 ## 5. Configuration
 
@@ -702,7 +736,7 @@ Two named install profiles exist, and `scripts/install-flowd.sh --profile
 
 | Profile | Installer does | Who runs flowd |
 |---|---|---|
-| `protected` (default) | creates the `flowd` user and the `flowd`/`flowd-clients` groups; every §3 path with its owner and mode; key custody under `/etc/flowd` (`push-key`, `secrets/`, `0600`/`0700` `flowd:flowd`); installs `/etc/systemd/system/flowd.service` and a disabled `flowd-watchdog.service` placeholder (§4.1 names the watchdog; no feature ships it yet). Root only. | the `flowd` account, under systemd |
+| `protected` (default) | creates the `flowd` user and the `flowd`/`flowd-clients` groups; every §3 path with its owner and mode; key custody under `/etc/flowd` (`push-key`, `secrets/`, `0600`/`0700` `flowd:flowd`); installs `/etc/systemd/system/flowd.service`, the `flowd-watchdog` binary and `flowd-watchdog.service` (§4.2; wanted by `flowd.service`, enable it with `systemctl enable --now flowd-watchdog`), and `/var/lib/flowd/watchdog/` (`0700 flowd:flowd`). Root only. | the `flowd` account, under systemd |
 | `developer` | the same-user path of [`lazy-spawn.md`](lazy-spawn.md) §8: the §3 layout under a required `--prefix`, owned by the invoking user, no account, no unit, no root. | the invoking user, usually lazy-spawned |
 
 `--dry-run` prints the plan for either profile (`plan: <kind> <path>
@@ -836,6 +870,7 @@ is-active flowd` is the health check.
 | Final doc pass: `flowd.md` status, `architecture.md` §Capabilities and §Sandboxing, README | `flowd-adoption` |
 | §7.1 authority-resolved execution and §8.1/§8.2 v2 execution attempts: `flowd-transports.md`'s `BeginExecution`/per-step `SubmitRun`/`GetExecution`/`CancelExecution` surface, authority-owned attempt records (one slot, one isolated shared workspace per complete sequential attempt), daemon-resolved manifests (registered `projects:` in policy.yaml), restricted RFC 8785 JCS intent/manifest digests, confined builders with recorded provenance, exact merge-candidate binding, non-gating developer workspaces, policy adoption that cannot remove required checks | `flowd-v2-execution-attempts-provenance` (see `crates/flowd/src/execution.rs`; cross-node receipts and protected ref pushes are a later feature) |
 | §4.1, `flowd-transports.md` §8.3 & §8.4 runtime supervision: external authority-controlled watchdog arming and persistence, crash reconciliation without blind replay, idempotent cancellation with container stop verification, attempt horizons/deadlines, continuous secret-scrubbed output draining across chunk boundaries, `OUTPUT_LIMIT_EXCEEDED` termination and diagnostic capture, degraded executor capacity reservation retention, control/build concurrency partitioning via semaphores, non-blocking network event loop, CPU/memory/disk runtime limit enforcement, and numeric budgets | `flowd-v2-runtime-supervision` |
+| §4.2: the independent `flowd-watchdog` process (own socket, token, registry, systemd unit), the arm-before-any-runtime gate in `BeginExecution`, per-step lease renewal, confirmed/unconfirmed disarm, degraded mapping at flowd startup | `execution-watchdog` |
 | §7.4, `flowd-transports.md` §7.2, §7.3, §7.4: dedicated Ed25519 receipt key distinct from TLS/SSH/node keys, canonical JCS receipt with NUL domain separator, public manifest attachment without secrets, gate verification allowlist & single-attempt requirement, protected ref CAS push with ancestry rules (`fast_forward_or_merge`, `fast_forward_only`, `exact_parent`), pre-push durable persistence & live policy recheck, lost push reconciliation via `git ls-remote` (conflict on moved trunk, inconclusive unknown without key reuse), credential isolation, and disaster recovery runbook | `flowd-v2-peer-receipts-protected-push` |
 | §4, `flowd-transports.md` §6, §10: migrate forge-ci and forgectl to v2 client over gRPC/TLS, automatic LookupRequest recovery on timeout, sequential attempt slot and step execution, gate exit codes without false "flowd is not running" | `flowd-v2-client-migration` |
 | §3.1, §9, `flowd-transports.md` §9: qualify portable v2 client on Linux, macOS and Windows against Linux authority; deliberate IPv4/IPv6 loopback and container bridge provisioning; launcher policy forbidding auto-spawn of external authorities or writable binaries; honest support matrix; macOS Docker Desktop boundary reduction to developer mode; WSL classified as Linux support | `flowd-v2-platform-qualification` |

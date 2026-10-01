@@ -707,3 +707,250 @@ fn legacy_records_without_a_persisted_state_are_inferred_from_status() {
     assert_eq!(loaded.current_step_index(), Some(0));
     std::fs::remove_dir_all(&root).ok();
 }
+
+// --- execution-watchdog: the independent watchdog gate ----------------------
+
+/// A watchdog that never acknowledges (unreachable, or refusing).
+struct RefusingWatchdog;
+
+impl crate::watchdog::AttemptWatchdog for RefusingWatchdog {
+    fn arm(&self, _: &str, _: &str, _: u64) -> Result<u64, String> {
+        Err("watchdog at /run/flowd/flowd-watchdog.sock unreachable".into())
+    }
+    fn renew(&self, _: &str, _: u64) -> Result<u64, String> {
+        Err("unreachable".into())
+    }
+    fn disarm(&self, _: &str, _: bool) -> Result<bool, String> {
+        Err("unreachable".into())
+    }
+    fn status(&self) -> Result<crate::watchdog::WatchdogReport, String> {
+        Err("unreachable".into())
+    }
+}
+
+/// Arms, but refuses every renewal (the lease lapsed while flowd was away).
+struct ArmOnlyWatchdog;
+
+impl crate::watchdog::AttemptWatchdog for ArmOnlyWatchdog {
+    fn arm(&self, _: &str, _: &str, max_deadline: u64) -> Result<u64, String> {
+        Ok(max_deadline)
+    }
+    fn renew(&self, id: &str, _: u64) -> Result<u64, String> {
+        Err(format!("watchdog refused renewal: attempt {id} is terminated"))
+    }
+    fn disarm(&self, _: &str, confirmed: bool) -> Result<bool, String> {
+        Ok(confirmed)
+    }
+    fn status(&self) -> Result<crate::watchdog::WatchdogReport, String> {
+        Ok(Default::default())
+    }
+}
+
+/// Reports one attempt as `degraded` (termination never confirmed).
+struct DegradedWatchdog(String);
+
+impl crate::watchdog::AttemptWatchdog for DegradedWatchdog {
+    fn arm(&self, _: &str, _: &str, max_deadline: u64) -> Result<u64, String> {
+        Ok(max_deadline)
+    }
+    fn renew(&self, _: &str, until: u64) -> Result<u64, String> {
+        Ok(until)
+    }
+    fn disarm(&self, _: &str, confirmed: bool) -> Result<bool, String> {
+        Ok(confirmed)
+    }
+    fn status(&self) -> Result<crate::watchdog::WatchdogReport, String> {
+        Ok(crate::watchdog::WatchdogReport {
+            degraded: true,
+            entries: vec![flowd_watchdog::Entry {
+                attempt_id: self.0.clone(),
+                runtime_name: "flowd-x".into(),
+                runtime_identity: None,
+                max_deadline: 5000,
+                lease_until: 1500,
+                armed_at: 1000,
+                status: crate::watchdog::WatchdogEntryStatus::Degraded,
+                detected_at_ms: Some(1_500_100),
+                confirmed_at_ms: None,
+                detect_ms: Some(100),
+                confirm_ms: None,
+                outcome: Some("absence not confirmed; capacity retained".into()),
+            }],
+        })
+    }
+}
+
+/// An in-process watchdog core with a fake runtime, so the registry's
+/// view of the attempt can be read back.
+fn local_watchdog() -> (Arc<crate::watchdog::LocalAttemptWatchdog>, Arc<flowd_watchdog::FakeRuntime>) {
+    let dir = scratch_root("local-watchdog");
+    let runtime = Arc::new(flowd_watchdog::FakeRuntime::new());
+    let core = flowd_watchdog::Core::new(
+        flowd_watchdog::Registry::open(&dir.join("registry.json")).unwrap(),
+        Arc::clone(&runtime) as Arc<dyn flowd_watchdog::Runtime>,
+        "tok".into(),
+        flowd_watchdog::Timings::instant(),
+    )
+    .with_clock_ms(Arc::new(|| 1_000_000));
+    (
+        Arc::new(crate::watchdog::LocalAttemptWatchdog::new(Arc::new(core), "tok".into())),
+        runtime,
+    )
+}
+
+#[test]
+fn begin_refuses_to_start_a_runtime_without_a_watchdog_armed_ack() {
+    let root = scratch_root("no-armed-ack");
+    let (projects, oid) = two_step_project(&root);
+    let mut h = harness(projects, root.join("repos"), root.join("runs"));
+    h.engine = h.engine.with_attempt_watchdog(Arc::new(RefusingWatchdog));
+    let err = h
+        .engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap_err();
+    match err {
+        ProtocolError::ExecutionFailed(why) => {
+            assert!(why.contains("no watchdog Armed ack"), "{why}");
+            assert!(why.contains("unreachable"), "{why}");
+        }
+        other => panic!("expected a named refusal, got {other:?}"),
+    }
+    assert!(h.runner.calls().is_empty(), "no runtime may be created");
+    // The slot was given back: the next refusal is again the watchdog's,
+    // not "project busy".
+    assert!(!held_after_restart(&h.engine, &oid));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn begin_arms_the_attempt_horizon_and_each_step_renews_within_it() {
+    let root = scratch_root("armed-horizon");
+    let (projects, oid) = two_step_project(&root);
+    let mut h = harness(projects, root.join("repos"), root.join("runs"));
+    let (watchdog, _runtime) = local_watchdog();
+    h.engine = h.engine.with_attempt_watchdog(Arc::clone(&watchdog) as Arc<dyn crate::watchdog::AttemptWatchdog>);
+    let begun = h
+        .engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap();
+    let id = begun.execution_id.to_string();
+    let record = h.engine.get_attempt(begun.execution_id).unwrap();
+    let entry = watchdog.core().entry(&id).expect("armed before any runtime");
+    assert_eq!(entry.status, crate::watchdog::WatchdogEntryStatus::Armed);
+    assert_eq!(Some(entry.max_deadline), record.absolute_deadline);
+    assert_eq!(entry.runtime_name, record.runtime_name.clone().unwrap());
+    assert_eq!(entry.lease_until, entry.max_deadline);
+
+    h.engine
+        .submit_step(&SubmitStepIntent {
+            execution_id: begun.execution_id,
+            step_id: "a".into(),
+            session_id: h.session_id.clone(),
+            now: 1000,
+            operation_id: None,
+        })
+        .unwrap();
+    let entry = watchdog.core().entry(&id).unwrap();
+    assert!(entry.lease_until <= entry.max_deadline);
+    assert!(entry.lease_until >= 1000);
+    assert_eq!(entry.status, crate::watchdog::WatchdogEntryStatus::Armed);
+
+    // Cancellation stops the attempt; termination confirmed by the
+    // supervisor is passed on and the watchdog lets go.
+    h.supervisor.answer(RuntimeProbe::Absent);
+    let mut record = h.engine.get_attempt(begun.execution_id).unwrap();
+    h.engine.stop(&mut record, StopCause::Cancelled, None, 1002).unwrap();
+    assert_eq!(
+        watchdog.core().entry(&id).unwrap().status,
+        crate::watchdog::WatchdogEntryStatus::Disarmed
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_refused_renewal_means_the_step_is_not_started() {
+    let root = scratch_root("refused-renewal");
+    let (projects, oid) = two_step_project(&root);
+    let mut h = harness(projects, root.join("repos"), root.join("runs"));
+    h.engine = h.engine.with_attempt_watchdog(Arc::new(ArmOnlyWatchdog));
+    let begun = h
+        .engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap();
+    h.supervisor.answer(RuntimeProbe::Absent);
+    let err = h
+        .engine
+        .submit_step(&SubmitStepIntent {
+            execution_id: begun.execution_id,
+            step_id: "a".into(),
+            session_id: h.session_id.clone(),
+            now: 1000,
+            operation_id: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, ProtocolError::ExecutionFailed(ref why) if why.contains("refused renewal")), "{err:?}");
+    assert!(h.runner.calls().is_empty(), "no container for an unrenewed lease");
+    let record = h.engine.get_attempt(begun.execution_id).unwrap();
+    assert_eq!(record.state(), AttemptState::Failed);
+    assert_eq!(record.stop_cause, Some(StopCause::Interrupted));
+    assert!(!held_after_restart(&h.engine, &oid), "slot released after a confirmed stop");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn restart_maps_a_watchdog_degraded_attempt_to_reconciling_never_a_pass() {
+    let root = scratch_root("watchdog-degraded");
+    let (durable, id, _workspace, oid, projects) = crashed_running_attempt(&root);
+    // The supervisor would say Absent (normally: settle as lost); the
+    // watchdog's registry says it never confirmed termination, which wins.
+    let (engine, sup) = restarted(&root, durable, projects, RuntimeProbe::Absent, 300);
+    let engine = engine.with_attempt_watchdog(Arc::new(DegradedWatchdog(id.to_string())));
+    assert_eq!(engine.reconcile().unwrap(), 1);
+    let record = engine.get_attempt(id).unwrap();
+    assert!(
+        matches!(record.lifecycle, Some(AttemptState::Reconciling { resumable: false, .. })),
+        "{:?}",
+        record.lifecycle
+    );
+    assert!(record.degraded);
+    assert!(engine.is_degraded());
+    assert!(!record.state().may_emit_success());
+    assert!(held_after_restart(&engine, &oid), "capacity retained");
+    // Budget spent with no conclusion (flowd's own probe cannot answer
+    // either): Unknown, slot still held.
+    sup.answer(RuntimeProbe::Undeterminable);
+    let mut record = engine.get_attempt(id).unwrap();
+    engine.reconcile_uncertain(&mut record, 2000 + 301).unwrap();
+    assert_eq!(engine.get_attempt(id).unwrap().state(), AttemptState::Unknown);
+    assert!(held_after_restart(&engine, &oid));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn restart_keeps_a_ready_attempt_the_watchdog_calls_degraded_from_resuming() {
+    let root = scratch_root("watchdog-degraded-ready");
+    let (projects, oid) = two_step_project(&root);
+    let durable = Arc::new(
+        DurableStore::new_in_memory("installation-1", forge_flowd_proto_grpc::DurableConfig::default())
+            .unwrap(),
+    );
+    let engine = AttemptEngine::new(projects.clone(), Arc::clone(&durable), root.join("repos"), root.join("runs"))
+        .with_runtime_supervisor(Arc::new(FakeSupervisor::new()))
+        .with_step_runner(Arc::new(ScriptStepRunner::new()))
+        .with_clock(Arc::new(|| 1000));
+    let begun = engine
+        .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
+        .unwrap();
+    drop(engine);
+    let (engine, _sup) = restarted(&root, durable, projects, RuntimeProbe::Absent, 300);
+    let engine = engine.with_attempt_watchdog(Arc::new(DegradedWatchdog(begun.execution_id.to_string())));
+    engine.reconcile().unwrap();
+    let record = engine.get_attempt(begun.execution_id).unwrap();
+    assert!(
+        matches!(record.lifecycle, Some(AttemptState::Reconciling { resumable: false, .. })),
+        "{:?}",
+        record.lifecycle
+    );
+    assert!(record.degraded);
+    std::fs::remove_dir_all(&root).ok();
+}

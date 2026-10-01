@@ -555,6 +555,18 @@ fn main() -> ExitCode {
             std::sync::Arc::clone(&engine_durable),
             &config.control_plane,
         );
+        // `execution-watchdog`: the independent watchdog beside our socket,
+        // or an in-process stand-in that reports the node degraded.
+        let (attempt_watchdog, external) = match forge_flowd::watchdog::production_watchdog(
+            &config.socket,
+            engine_durable.storage_dir(),
+        ) {
+            Ok(pair) => pair,
+            Err(message) => {
+                eprintln!("flowd: refusing to start: watchdog: {message}");
+                return ExitCode::FAILURE;
+            }
+        };
         let engine = std::sync::Arc::new(
             forge_flowd::execution::AttemptEngine::new(
                 projects,
@@ -563,11 +575,15 @@ fn main() -> ExitCode {
                 config.run_root.clone(),
             )
             .with_install_profile(install_profile)
-            .with_execution_profiles(execution_profiles.clone()),
+            .with_execution_profiles(execution_profiles.clone())
+            .with_attempt_watchdog(attempt_watchdog),
         );
 
         if let Err(e) = engine.reconcile() {
             eprintln!("flowd: failed to reconcile attempts: {}", e);
+        }
+        if !external {
+            engine.set_degraded(true);
         }
         engine.start_reaper();
 
