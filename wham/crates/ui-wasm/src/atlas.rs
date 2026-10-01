@@ -25,7 +25,9 @@ pub struct Glyph {
     pub advance: f32,
     /// Which atlas page this glyph is stored on.
     pub page: usize,
-    /// Index of the font in the fallback chain that provided this glyph.
+    /// Index of the font in the fallback chain that provided this glyph. Tests assert it, and
+    /// no render path reads it yet.
+    #[allow(dead_code)]
     pub font_index: usize,
 }
 
@@ -241,6 +243,7 @@ impl TextAtlas {
 
     /// Look up a previously cached glyph without updating LRU tracking.
     /// This is useful when you need an immutable borrow of the atlas.
+    #[cfg(test)]
     pub fn peek_cached_glyph(&self, ch: char, font_size: f32) -> Option<&Glyph> {
         let key = (ch, quantize_font_size(font_size));
         self.glyphs.get(&key)
@@ -342,11 +345,6 @@ impl TextAtlas {
     /// so that platform-agnostic caret placement can use real metrics.
     pub fn advance_map(&self) -> HashMap<(char, u16), f32> {
         self.glyphs.iter().map(|(k, g)| (*k, g.advance)).collect()
-    }
-
-    /// Returns the pixel data for the first page (backwards compatibility).
-    pub fn pixels(&self) -> &[u8] {
-        &self.pages[0].pixels
     }
 
     /// Returns `true` if any page has been modified since last `mark_clean`.

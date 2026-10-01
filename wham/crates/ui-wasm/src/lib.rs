@@ -6,6 +6,7 @@ pub mod runtime;
 
 use demo::DemoApp;
 use runtime::WasmRuntime;
+use ui_core::input::Modifiers;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -75,6 +76,9 @@ impl WasmApp {
         self.runtime.frame(timestamp_ms)
     }
 
+    // The argument list is the JavaScript call signature of the exported method, so a parameter
+    // struct would break callers.
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_pointer_down(
         &mut self,
         x: f32,
@@ -85,10 +89,22 @@ impl WasmApp {
         shift: bool,
         meta: bool,
     ) {
-        self.runtime
-            .handle_pointer_down(x, y, button, ctrl, alt, shift, meta);
+        self.runtime.handle_pointer_down(
+            x,
+            y,
+            button,
+            Modifiers {
+                ctrl,
+                alt,
+                shift,
+                meta,
+            },
+        );
     }
 
+    // The argument list is the JavaScript call signature of the exported method, so a parameter
+    // struct would break callers.
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_pointer_up(
         &mut self,
         x: f32,
@@ -99,8 +115,17 @@ impl WasmApp {
         shift: bool,
         meta: bool,
     ) {
-        self.runtime
-            .handle_pointer_up(x, y, button, ctrl, alt, shift, meta);
+        self.runtime.handle_pointer_up(
+            x,
+            y,
+            button,
+            Modifiers {
+                ctrl,
+                alt,
+                shift,
+                meta,
+            },
+        );
     }
 
     pub fn handle_pointer_move(
@@ -116,6 +141,9 @@ impl WasmApp {
             .handle_pointer_move(x, y, ctrl, alt, shift, meta);
     }
 
+    // The argument list is the JavaScript call signature of the exported method, so a parameter
+    // struct would break callers.
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_wheel(
         &mut self,
         x: f32,
@@ -127,8 +155,18 @@ impl WasmApp {
         shift: bool,
         meta: bool,
     ) {
-        self.runtime
-            .handle_wheel(x, y, dx, dy, ctrl, alt, shift, meta);
+        self.runtime.handle_wheel(
+            x,
+            y,
+            dx,
+            dy,
+            Modifiers {
+                ctrl,
+                alt,
+                shift,
+                meta,
+            },
+        );
     }
 
     pub fn handle_key_down(&mut self, code: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) {
