@@ -2807,6 +2807,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "melt-quic"
+version = "0.1.0"
+dependencies = [
+ "quinn",
+ "rustls",
+ "sha2 0.11.0",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "melt-runbook"
 version = "0.1.0"
 dependencies = [

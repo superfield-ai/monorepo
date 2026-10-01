@@ -38,6 +38,8 @@ Melt crates avoid dependencies when a rewrite is cheap. They buy when a mature, 
 | `tokio` | `melt-http` | Async runtime that `hyper` and `quinn` require. Blocking crates keep their thread pools. |
 | `rustls`, `tokio-rustls` | `melt-http` | TLS termination. Named exception above. |
 | `uuid` (v4) | `melt-http` | Request ids and trace span ids. Bought: ubiquitous. |
+| `quinn` | `melt-quic` | QUIC transport. Bought, not rewritten, per the 30 September 2026 ruling (`docs/decisions.md`, 2026-10-01). Melt writes the frames and the identity handling above it. |
+| `rustls`, `sha2`, `tokio`, `uuid` | `melt-quic` | Mutual TLS, certificate fingerprints for peer identity, async runtime, trace and span ids. Already listed above. |
 
 `examples/wham-demo` is outside the workspace until wham is a git dependency, because a path to `../wham` breaks a clone of melt alone. It imports wham, a sibling superfield repo at `../wham`. It is imported as the exemplar wasm renderer for `melt-ui`, not to be replaced. `melt-ui` itself is standard library only.
 
