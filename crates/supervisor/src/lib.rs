@@ -9,8 +9,12 @@
 //! limits that follow from that.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+pub mod parking;
+use parking::{ParkReason, ParkedRefusal};
 
 /// How often the supervisor polls a running child for exit.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -42,6 +46,14 @@ pub struct SupervisorConfig {
     pub vendor_binary: String,
     /// Arguments to pass to the vendor binary (default: ["auto-loop", "--max", "0"]).
     pub vendor_args: Vec<String>,
+    /// `workctl-parking`: where a refusal is durably parked, if anywhere.
+    /// `None` keeps the pre-parking behaviour (a refusal simply ends the
+    /// run). With a path, a refusal writes a [`ParkedRefusal`] there and a
+    /// later `run` of the same vendor+args refuses to spawn at all until
+    /// that record's backoff elapses — so an outer scheduler re-invoking
+    /// this supervisor cannot turn one deterministic "no" into a tight loop.
+    #[serde(default)]
+    pub parking_file: Option<PathBuf>,
 }
 
 impl Default for SupervisorConfig {
@@ -58,6 +70,7 @@ impl Default for SupervisorConfig {
                 "--max".to_string(),
                 "0".to_string(),
             ],
+            parking_file: None,
         }
     }
 }
@@ -82,6 +95,10 @@ pub enum SupervisorOutcome {
     Refused { code: i32 },
     /// The vendor kept failing and the restart budget ran out.
     RestartsExhausted { restarts: u32 },
+    /// Not spawned at all: `parking_file` holds an unexpired record of this
+    /// same vendor+args refusing, and its backoff has not elapsed. `until`
+    /// is the unix time the next attempt is allowed.
+    Parked { reason: ParkReason, until: u64 },
 }
 
 /// What happened to a single vendor run.
@@ -132,6 +149,13 @@ pub enum SupervisorEvent {
     GaveUp {
         restarts: u32,
     },
+    /// A refusal was written to `parking_file` (or an existing record for the
+    /// same fingerprint renewed). `retry_after` is unix time.
+    Parked {
+        reason: ParkReason,
+        fingerprint: String,
+        retry_after: u64,
+    },
 }
 
 pub struct Supervisor {
@@ -177,6 +201,18 @@ impl Supervisor {
         &mut self,
         mut on_event: F,
     ) -> Result<SupervisorOutcome, String> {
+        if let Some(path) = self.config.parking_file.clone() {
+            let fingerprint = self.fingerprint();
+            if let Some(record) = ParkedRefusal::load(&path)? {
+                let now = parking::now_secs();
+                if record.fingerprint == fingerprint && now < record.retry_after {
+                    return Ok(SupervisorOutcome::Parked {
+                        reason: record.reason,
+                        until: record.retry_after,
+                    });
+                }
+            }
+        }
         loop {
             let started = Instant::now();
             let mut child = self.spawn()?;
@@ -193,6 +229,9 @@ impl Supervisor {
             });
 
             if outcome == RunOutcome::Success {
+                if let Some(path) = &self.config.parking_file {
+                    ParkedRefusal::clear(path)?;
+                }
                 return Ok(SupervisorOutcome::Completed);
             }
 
@@ -203,6 +242,20 @@ impl Supervisor {
             // caller report the refusal as a refusal rather than as a run
             // that crashed its way through the whole budget.
             if let RunOutcome::Refused { code } = outcome {
+                if let Some(path) = self.config.parking_file.clone() {
+                    let record = ParkedRefusal::park(
+                        &path,
+                        self.fingerprint(),
+                        parking::reason_for_exit(code),
+                        parking::now_secs(),
+                        format!("{} exited {}", self.config.vendor_binary, code),
+                    )?;
+                    on_event(SupervisorEvent::Parked {
+                        reason: record.reason,
+                        fingerprint: record.fingerprint,
+                        retry_after: record.retry_after,
+                    });
+                }
                 return Ok(SupervisorOutcome::Refused { code });
             }
 
@@ -225,6 +278,14 @@ impl Supervisor {
             self.current_backoff_secs =
                 (self.current_backoff_secs.saturating_mul(2)).min(self.config.max_backoff_secs);
         }
+    }
+
+    /// The causal fingerprint of this supervisor's run inputs: the binary and
+    /// its arguments. A changed command line is a changed refusal.
+    fn fingerprint(&self) -> String {
+        let mut parts: Vec<&str> = vec![self.config.vendor_binary.as_str()];
+        parts.extend(self.config.vendor_args.iter().map(String::as_str));
+        parking::fingerprint(&parts)
     }
 
     fn spawn(&self) -> Result<Child, String> {
@@ -348,9 +409,19 @@ impl Supervisor {
                 .map_err(|e| format!("failed to poll child: {}", e))?
             {
                 Some(status) if status.success() => return Ok(RunOutcome::Success),
-                Some(status) if status.code() == Some(forge_core::exit::EXIT_REFUSED) => {
+                // `EXIT_CAPABILITY` (3) joins `EXIT_REFUSED` (6) here as of
+                // `workctl-parking`: a missing grant is the textbook
+                // refusal re-running identically cannot fix, and it is the
+                // one exit code the parking layer maps to `PolicyDenied`.
+                Some(status)
+                    if matches!(
+                        status.code(),
+                        Some(forge_core::exit::EXIT_REFUSED)
+                            | Some(forge_core::exit::EXIT_CAPABILITY)
+                    ) =>
+                {
                     return Ok(RunOutcome::Refused {
-                        code: forge_core::exit::EXIT_REFUSED,
+                        code: status.code().unwrap_or(forge_core::exit::EXIT_REFUSED),
                     })
                 }
                 Some(status) => {
@@ -443,7 +514,20 @@ mod tests {
             memory_limit_bytes: None,
             vendor_binary: "sh".to_string(),
             vendor_args: vec!["-c".to_string(), script.to_string()],
+            parking_file: None,
         }
+    }
+
+    fn scratch_parking_file(name: &str) -> PathBuf {
+        sweep_dead_scratch_dirs_246aa9b6();
+        let dir = std::env::temp_dir().join(format!(
+            "forge-supervisor-parking-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("parked.json")
     }
 
     fn run_collecting(
@@ -504,7 +588,7 @@ mod tests {
     /// something rather than turning the supervisor off.
     #[test]
     fn failing_vendor_exhausts_restart_budget() {
-        let (result, events) = run_collecting(sh_config("exit 3"));
+        let (result, events) = run_collecting(sh_config("exit 4"));
         assert_eq!(
             result.unwrap(),
             SupervisorOutcome::RestartsExhausted { restarts: 2 }
@@ -523,7 +607,7 @@ mod tests {
             matches!(
                 e,
                 SupervisorEvent::Exited {
-                    outcome: RunOutcome::Failed { code: Some(3) },
+                    outcome: RunOutcome::Failed { code: Some(4) },
                     ..
                 }
             )
@@ -698,6 +782,126 @@ mod tests {
             seen.push(sup.current_backoff_secs);
         }
         assert_eq!(seen, vec![1, 2, 2, 2]);
+    }
+
+    /// `workctl-parking`: a refusal leaves a durable record behind, and the
+    /// next run of the identical command line is not spawned until that
+    /// record's backoff elapses.
+    #[test]
+    fn a_refusal_is_parked_and_the_same_fingerprint_is_not_rerun_before_its_backoff() {
+        let path = scratch_parking_file("refusal");
+        let mut config = sh_config("exit 6");
+        config.parking_file = Some(path.clone());
+
+        let (result, events) = run_collecting(config.clone());
+        assert_eq!(result.unwrap(), SupervisorOutcome::Refused { code: 6 });
+        let parked = events
+            .iter()
+            .find_map(|e| match e {
+                SupervisorEvent::Parked {
+                    reason,
+                    fingerprint,
+                    retry_after,
+                } => Some((*reason, fingerprint.clone(), *retry_after)),
+                _ => None,
+            })
+            .expect("a refusal must emit Parked");
+        assert_eq!(
+            parked.0,
+            ParkReason::Unknown,
+            "exit 6 carries no finer cause"
+        );
+
+        let record = ParkedRefusal::load(&path)
+            .unwrap()
+            .expect("record persisted");
+        assert_eq!(record.reason, ParkReason::Unknown);
+        assert_eq!(record.fingerprint, parked.1);
+        assert_eq!(record.attempts, 1);
+        assert_eq!(record.retry_after, parked.2);
+        assert!(
+            record.retry_after > record.last_attempt_at,
+            "a park buys a real wait"
+        );
+        assert!(record.evidence.contains("exited 6"));
+
+        // Same command line again, inside the backoff: not spawned at all.
+        let started = Instant::now();
+        let (result, events) = run_collecting(config.clone());
+        assert_eq!(
+            result.unwrap(),
+            SupervisorOutcome::Parked {
+                reason: ParkReason::Unknown,
+                until: record.retry_after
+            }
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SupervisorEvent::Started { .. })),
+            "a parked fingerprint must not be re-run: {:?}",
+            events
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A different command line is a different fingerprint and does run.
+        let mut other = sh_config("exit 0");
+        other.parking_file = Some(path.clone());
+        let (result, _) = run_collecting(other);
+        assert_eq!(result.unwrap(), SupervisorOutcome::Completed);
+        assert_eq!(
+            ParkedRefusal::load(&path).unwrap(),
+            None,
+            "success clears the record"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_capability_refusal_is_parked_as_policy_denied_and_not_restarted() {
+        let path = scratch_parking_file("capability");
+        let mut config = sh_config("exit 3");
+        config.parking_file = Some(path.clone());
+        let (result, events) = run_collecting(config);
+        assert_eq!(result.unwrap(), SupervisorOutcome::Refused { code: 3 });
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, SupervisorEvent::Restarting { .. })));
+        let record = ParkedRefusal::load(&path).unwrap().unwrap();
+        assert_eq!(record.reason, ParkReason::PolicyDenied);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Renewing the same fingerprint grows the wait, bounded by the cap, and
+    /// an expired record lets the next run proceed.
+    #[test]
+    fn renewed_parks_back_off_further_but_stay_bounded() {
+        let path = scratch_parking_file("renew");
+        let fp = parking::fingerprint(&["sh", "-c", "exit 6"]);
+        let first =
+            ParkedRefusal::park(&path, fp.clone(), ParkReason::Unknown, 1_000, "e".into()).unwrap();
+        let second =
+            ParkedRefusal::park(&path, fp.clone(), ParkReason::Unknown, 2_000, "e".into()).unwrap();
+        assert_eq!((first.attempts, second.attempts), (1, 2));
+        assert!(second.retry_after - 2_000 >= first.retry_after - 1_000);
+        let mut last = second;
+        for n in 3..20 {
+            last = ParkedRefusal::park(
+                &path,
+                fp.clone(),
+                ParkReason::Unknown,
+                10_000 + n,
+                "e".into(),
+            )
+            .unwrap();
+        }
+        assert!(last.retry_after - last.last_attempt_at <= parking::MAX_BACKOFF_SECS);
+        // A changed fingerprint resets the count.
+        let fresh =
+            ParkedRefusal::park(&path, "other".into(), ParkReason::Busy, 50_000, "e".into())
+                .unwrap();
+        assert_eq!(fresh.attempts, 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
