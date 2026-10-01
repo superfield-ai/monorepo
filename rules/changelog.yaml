@@ -180,3 +180,34 @@ entries:
     - OBS-X-001
     - OBS-X-002
     - OBS-X-003
+- version: 9
+  date: '2026-10-01'
+  changes:
+  - action: added
+    summary: 10 rules added
+    rules:
+    - DATA-C-037
+    - DATA-C-038
+    - DATA-D-017
+    - DATA-D-018
+    - DATA-P-012
+    - DATA-P-013
+    - DATA-P-014
+    - DATA-T-012
+    - DATA-X-011
+    - DATA-X-012
+  - action: modified
+    summary: 8 rules modified
+    rules:
+    - DATA-C-036
+    - DATA-D-013
+    - DATA-X-010
+    - DEPLOY-C-046
+    - DEPLOY-D-009
+    - DEPLOY-P-010
+    - IMPL-DATA-006
+    - IMPL-DATA-RS-007
+  - action: deprecated
+    summary: 1 rules deprecated
+    rules:
+    - DATA-D-014

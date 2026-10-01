@@ -6,7 +6,7 @@ Snapshot: 2026-09-30. Counts come from parsing the files in this repository; the
 
 | Source | Current contents | Intended dataset role |
 | --- | --- | --- |
-| `rules/blueprints/*.yaml` | 14 files, 879 rules | Canonical, stack-independent rule records. |
+| `rules/blueprints/*.yaml` | 14 files, 889 rules | Canonical, stack-independent rule records. |
 | `rules/implementations/rs/*.yaml` | 12 files, 243 rules | Rust implementation records. One file, `state-machine-rs.yaml`, is a separate orchestrator definition and has no `rules` list. |
 | `rules/implementations/ts/*.yaml` | 9 files, 250 rules | TypeScript implementation records. |
 | `rules/graph.yaml` | Generated index for 1,372 rule nodes and their edges | Derived lookup and provenance aid; do not count as independent examples. |

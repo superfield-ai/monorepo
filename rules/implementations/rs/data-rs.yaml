@@ -91,12 +91,16 @@ rules:
     name: sqlx-migrations
     type: implementation
     description: >
-      Database migrations managed via sqlx-cli (sqlx migrate run). Core graph
-      tables established in the initial migration. The flexible JSONB schema
-      means business evolution rarely requires further DDL migrations.
+      The schema is applied by one idempotent master seed SQL file embedded in the migration
+      binary and run under a transaction-scoped advisory lock (DATA-D-017). sqlx is the driver.
+      A directory of numbered sqlx-cli migrations is not used. The declared schema version is a
+      Rust constant that the seed writes to schema_version. Core graph tables are created by the
+      seed. Data moves run as the background migration worker (DATA-D-018). The flexible JSONB
+      schema means business evolution rarely requires further DDL.
     links:
       - {target: f87c3c6aa92e, rel: implements}  # DATA-C-013 core-migration-applied
       - {target: ad20dbdec789, rel: implements}  # DATA-D-002 property-graph-on-postgresql
+      - {target: "65dcfa1538d1", rel: implements}
     deprecated: false
 
   - number: IMPL-DATA-RS-008

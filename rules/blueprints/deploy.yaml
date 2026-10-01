@@ -358,7 +358,7 @@ rules:
       schema before promotion (see DEPLOY-P-007). Destructive down-migrations
       that discard data are never run as part of an automated rollback.
       If a migration makes rollback impossible, the release must be corrected
-      forward with a new migration, not reverted.
+      forward by editing the master seed and shipping a new schema version, not reverted.
     links:
       - {target: e4658de66b1c, rel: mitigates}
       - {target: 7c658e789c07, rel: refines}
@@ -885,13 +885,15 @@ rules:
     name: migration-job-before-rollout
     type: design_pattern
     description: >
-      The deployment script (deploy.sh) runs the migration program as a k8s Job before the
-      rolling update of application pods. Sequence: (1) apply migration Job targeting the new
-      image tag, (2) kubectl wait for Job to reach Complete (timeout 10 minutes), (3) abort if
-      Job fails — do not proceed to app rollout, (4) roll out new app version, (5) wait for
-      rollout and verify health endpoint. The migration Job runs migrator.ts, which is a
-      standalone program never imported by the app server. This ensures all ALTER TABLE and data
-      backfill operations complete and pass post-checks before any new application pod starts.
+      The deployment script (deploy.sh) runs the master seed program (see DATA-D-017) as a k8s
+      Job before the rolling update of application pods. Sequence: (1) apply the seed Job
+      targeting the new image tag, (2) kubectl wait for the Job to reach Complete (timeout 10
+      minutes), (3) abort if the Job fails and do not proceed to app rollout, (4) roll out the
+      new app version, (5) wait for rollout and verify the health endpoint. The seed is a
+      standalone program never imported by the app server. It converges the schema to the
+      declared version and passes its post-checks before any new application pod starts. Data
+      backfills are not part of this Job. They run afterwards as background migration workers
+      (see DATA-D-018).
     problem: |
       Running migrations inside the application startup path means every pod restart executes
       migrations concurrently with other pods. Failed migrations leave the cluster in a
@@ -1643,15 +1645,15 @@ rules:
     name: deploy-agent-migration-review
     type: checklist
     description: >
-      Before applying the migration Job, the deploy agent has: (1) determined pending
-      migrations by comparing packages/db/migrations/ against the schema_migrations table,
-      (2) read each pending migration file in full, (3) verified every compatibility checkbox,
-      (4) confirmed the rollback path is documented. If any checkbox cannot be confirmed, the
-      agent stops and reports — it does not proceed with the migration Job.
+      Before applying the seed Job, the deploy agent has: (1) compared the schema version
+      declared in the release source with the version recorded in the database, (2) read the
+      full master seed diff, (3) verified every compatibility checkbox, (4) confirmed the
+      rollback path is documented as a forward edit of the seed. If any checkbox cannot be
+      confirmed, the agent stops and reports and does not proceed with the seed Job.
     links:
       - {target: 899e9bc38f80, rel: verifies}
       - {target: 0c5daf43769f, rel: depends_on}
-      - {target: 4527709a85b6, rel: verifies}
+      - {target: "65dcfa1538d1", rel: verifies}
     deprecated: false
 
   # ---------------------------------------------------------------------------

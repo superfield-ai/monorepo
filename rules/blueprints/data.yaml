@@ -193,6 +193,19 @@ rules:
       - {target: 3b73081ac738, rel: depends_on}
     deprecated: false
 
+  - number: DATA-T-012
+    hash: "69ee6567ba02"
+    name: schema-drift-between-environments
+    type: threat
+    description: >
+      Environments are built by replaying different subsets or orders of migration files, or are
+      edited by hand, and their schemas drift apart. Staging stops predicting production, a
+      fresh environment cannot be reproduced from source, and incidents trace back to
+      differences that nobody can list.
+    links:
+      - {target: "3b73081ac738", rel: depends_on}
+    deprecated: false
+
   # ── Principles ───────────────────────────────────────────────────────────
 
   - number: DATA-P-001
@@ -372,6 +385,58 @@ rules:
       - {target: 2c8d69220e89, rel: depends_on}
       - {target: d2ceda07176c, rel: depends_on}
       - {target: 531c95e0ab34, rel: depends_on}
+    deprecated: false
+
+  - number: DATA-P-012
+    hash: "ad68f9264f8a"
+    name: one-idempotent-master-seed
+    type: principle
+    description: >
+      A blueprint application's database schema is defined by exactly one master seed migration.
+      The seed is idempotent and convergent. Run against an empty database, a database created
+      by any earlier release, or a database that already matches, it leaves the schema in the
+      same state every time. A schema change is an edit to the seed in source control, not a new
+      numbered file appended to a chain. A second sequential schema migration is an exception
+      and needs a written justification in the release record. The seed contains schema only:
+      tables, columns, constraints, indexes, views, functions, roles, and grants. It never reads
+      or rewrites row data.
+    links:
+      - {target: "69ee6567ba02", rel: mitigates}
+      - {target: "5841f3d1f349", rel: mitigates}
+      - {target: "b2c3d4e5f6a1", rel: refines}
+    deprecated: false
+
+  - number: DATA-P-013
+    hash: "cc182cc17b86"
+    name: schema-and-data-migrations-are-separate
+    type: principle
+    description: >
+      Changing the shape of the database and moving data into the new shape are different
+      operations with different risk, locking, and duration, and they never share a migration.
+      The schema seed runs fast under a short lock budget. Moving existing rows into a new
+      schema happens offline from the database's point of view. A background worker outside the
+      request path moves data in small batches while the application keeps working. A data
+      migration is a versioned operation tied to a declared schema version.
+    links:
+      - {target: "5841f3d1f349", rel: mitigates}
+      - {target: "b2c3d4e5f6a1", rel: refines}
+    deprecated: false
+
+  - number: DATA-P-014
+    hash: "37dc530e8d19"
+    name: schema-version-declared-in-source
+    type: principle
+    description: >
+      The application's source code declares its schema version as a single constant. The master
+      seed records the version it converged the database to, in the same transaction that
+      applies the schema. Every versioned operation compares the declared version with the
+      recorded version and refuses to run on a mismatch. That includes application startup, the
+      deployment Job, and every data migration. The version moves only forward and changes only
+      when the seed changes. An environment is fully described by its source revision and its
+      recorded schema version.
+    links:
+      - {target: "69ee6567ba02", rel: mitigates}
+      - {target: "ad68f9264f8a", rel: depends_on}
     deprecated: false
 
   # ── Design Patterns ─────────────────────────────────────────────────────
@@ -752,15 +817,17 @@ rules:
     name: three-layer-schema-model
     type: design_pattern
     description: >
-      All database schema work follows a three-layer model. Layer 1 (init-remote.ts):
-      creates databases, roles, tables, and grants using admin credentials; fully idempotent;
-      runs as a k8s Job during host initialisation. Layer 2 (migrate() in app): runs schema.sql
-      (idempotent DDL) and seeds required entity types at every app startup; no ALTER TABLE, no
-      data backfill. Layer 3 (migrator.ts): versioned, checked ALTER TABLE and data backfill
-      operations following expand-then-contract only; runs as a k8s Job during deployment
-      rollout, never at application startup. The core principle: a migration on a live database
-      must never render the currently deployed application version inoperable, because both old
-      and new versions run simultaneously during rolling updates.
+      All database schema work follows a three-layer model. Layer 1 (init-remote.ts): creates
+      databases, roles, tables, and grants using admin credentials; fully idempotent; runs as a
+      k8s Job during host initialisation. Layer 2 (the master seed, see DATA-D-017): one
+      idempotent, convergent schema program that replaces both the startup schema.sql and any
+      chain of structural migrations; runs as a k8s Job during deployment rollout, never at
+      application startup; no data backfill. Layer 3 (the background data migration worker, see
+      DATA-D-018): versioned, batched data moves gated on the recorded schema version, following
+      expand-then-contract only, never at application startup and never inside a migration Job.
+      The core principle: a migration on a live database must never render the currently
+      deployed application version inoperable, because both old and new versions run
+      simultaneously during rolling updates.
     problem: |
       Database schema changes span a wide range of risk: creating initial tables is safe and
       idempotent, seeding reference data is routine, but ALTER TABLE on a live database with
@@ -769,14 +836,14 @@ rules:
       (running destructive changes without pre/post verification).
     solution: |
       Three layers with distinct trust levels and execution contexts. init-remote.ts runs once
-      with admin credentials and verifies the catalogue. migrate() runs on every startup with
-      application credentials and cannot alter structure. migrator.ts runs as a separate Job
-      with privileged credentials, gated by pre-check, post-check, and compatibility
-      verification. Each layer has exactly one responsibility and runs at exactly one point
-      in the lifecycle.
+      with admin credentials and verifies the catalogue. The master seed runs as a pre-rollout
+      Job, converges the schema to the declared version, and records it. The data migration
+      worker runs after the seed, with a scoped migration role, and moves rows in throttled
+      batches. Each layer has exactly one responsibility and runs at exactly one point in the
+      lifecycle.
     tradeoffs: |
       Three-layer separation means some schema work requires coordination across layers (e.g.
-      adding a new table in init-remote.ts, then seeding its entity types in migrate()). This
+      adding a new table in init-remote.ts, then adding its columns in the master seed). This
       coordination cost is the price of safety — collapsing the layers loses the ability to
       reason about what runs when and with what privileges.
     links:
@@ -790,19 +857,10 @@ rules:
     name: migration-file-format
     type: design_pattern
     description: >
-      Versioned migration files live in packages/db/migrations/NNN_description.ts. Each file
-      exports id (string), preCheck(sql) (verify DB is in expected state before migration —
-      throw if not), up(sql) (apply migration, must be idempotent), and postCheck(sql) (verify
-      migration had intended effect — throw if not). Every migration file opens with a
-      compatibility comment block with five checkboxes: no column removed/renamed/type-changed
-      that the running version reads; new columns are nullable or carry safe defaults; no
-      constraint or index rejects rows old code writes; data backfill does not acquire blocking
-      locks; rollback path is documented. An unchecked box or missing rollback note is grounds
-      to abort the deploy. The migration runner (packages/db/migrator.ts) is a standalone
-      program not imported by the app server. It connects with DATABASE_URL, creates
-      schema_migrations if missing, runs pending migrations in numeric order (preCheck, up,
-      postCheck, record), and exits non-zero on any failure. A failed postCheck means the
-      migration is not recorded — it can be retried after a fix.
+      DEPRECATED. Numbered migration files with preCheck, up, and postCheck functions and a
+      schema_migrations table encode history, not state, and mix schema changes with data
+      backfill. Superseded by DATA-D-017 master-seed-migration and DATA-D-018 batched-versioned-
+      data-migration-worker.
     problem: |
       Ad-hoc migration scripts with no pre/post verification run once, succeed or fail silently,
       and leave the database in an unknown state. Without a compatibility checklist, migrations
@@ -820,7 +878,7 @@ rules:
       - {target: c5e9baf55574, rel: refines}
       - {target: 5841f3d1f349, rel: mitigates}
       - {target: 3b73081ac738, rel: depends_on}
-    deprecated: false
+    deprecated: true
 
   - number: DATA-D-015
     hash: 4fc0f92e5f53
@@ -893,6 +951,92 @@ rules:
     links:
       - {target: 4fc0f92e5f53, rel: refines}
       - {target: 3be027de3daf, rel: depends_on}
+    deprecated: false
+
+  - number: DATA-D-017
+    hash: "65dcfa1538d1"
+    name: master-seed-migration
+    type: design_pattern
+    description: >
+      The master seed is one SQL program checked into the application repository. It is applied
+      as a single pre-rollout Job (see DEPLOY-D-009) and never at application startup.
+      Structure: (1) take a transaction-level advisory lock so concurrent runs serialise; (2)
+      set a short lock_timeout and statement_timeout; (3) create every object with IF NOT EXISTS
+      or CREATE OR REPLACE; (4) add columns with ADD COLUMN IF NOT EXISTS, nullable or with safe
+      defaults; (5) add constraints, indexes, and policies inside DO blocks that first check the
+      catalogue, and build indexes on large tables CONCURRENTLY outside the transaction; (6)
+      apply grants for every role; (7) write the declared schema version into the schema_version
+      table in the same transaction and commit. Removing a column or table is not part of the
+      additive path. A removal appears in the seed only inside a block guarded by the recorded
+      data-migration version, after the data migration that retires the object has completed.
+      Reproducibility is verified by running the seed on an empty database and on a database
+      built from each supported earlier release, then comparing schema-only dumps.
+    problem: |
+      Numbered migration chains encode history, not state. The schema of an environment depends
+      on which files ran, in which order, with which data present. Chains mix creating tables,
+      altering columns, and moving rows, so one failure leaves a half-migrated database that no
+      source file describes, and a new environment replays years of steps to reach a state one
+      script could create.
+    solution: |
+      One convergent seed. State, not history, lives in source control, and every environment
+      reaches the declared schema by running the same script. The seed is additive. Anything
+      destructive waits for the data migration that makes it safe.
+    tradeoffs: |
+      The seed grows with the schema and every statement must be written to be re-runnable,
+      which takes discipline and guarded DO blocks for constraints. Destructive changes need a
+      two-step release instead of a quick DROP. Reviewers read the whole seed diff, not a small
+      new file. The cost is paid once, in the seed, instead of on every environment that replays
+      a chain.
+    links:
+      - {target: "ad68f9264f8a", rel: implements}
+      - {target: "37dc530e8d19", rel: implements}
+      - {target: "c5e9baf55574", rel: refines}
+      - {target: "5841f3d1f349", rel: mitigates}
+      - {target: "69ee6567ba02", rel: mitigates}
+      - {target: "b2c3d4e5f6a1", rel: refines}
+    deprecated: false
+
+  - number: DATA-D-018
+    hash: "ded55ed06aef"
+    name: batched-versioned-data-migration-worker
+    type: design_pattern
+    description: >
+      Data migrations run as a background migration worker. It is a dedicated process class, not
+      an AI task worker as defined in the Worker Blueprint. The release process starts it after
+      the master seed Job succeeds. It never runs in the request path, inside a migration Job,
+      or at application startup. Each data migration is a versioned operation with an id, a
+      from-version, and a to-version, declared in source beside the schema version. Before every
+      batch the worker reads the recorded schema version and stops unless it equals the
+      operation's expected version. It reads rows in keyset-paginated batches of bounded size
+      and writes each batch in its own short transaction. It commits a progress cursor to a
+      journal table in the same transaction (see ETL-D-001). Every batch is idempotent, so a
+      retry or a crash never double-applies. Between batches the worker throttles on replication
+      lag and lock waits, and it can be paused or stopped at any batch boundary. The application
+      reads and writes both the old and the new shape until the operation records completion in
+      a data_migrations table. Only then may the seed's guarded removal block retire the old
+      shape. The worker connects with a dedicated migration role scoped to the tables the
+      operation touches, issued as a short-lived credential and revoked at completion. AI task
+      workers still hold no database credentials (see WORKER-C-002).
+    problem: |
+      Backfills inside a migration hold long transactions and locks, block the deployment gate,
+      fail all-or-nothing, and cannot be paused. They tie application availability to the
+      duration of a data move.
+    solution: |
+      A throttled, resumable, versioned batch job outside the request path, gated on the
+      recorded schema version, using expand-then-contract so old and new application versions
+      both work during the transition.
+    tradeoffs: |
+      The application must tolerate two data shapes during the transition, and completion takes
+      wall-clock time instead of finishing inside the deploy. The release needs a journal table,
+      a scoped migration role, and operational visibility into progress.
+    links:
+      - {target: "cc182cc17b86", rel: implements}
+      - {target: "37dc530e8d19", rel: implements}
+      - {target: "1a2b3c4d5e6f", rel: refines}
+      - {target: "6c7d8e9f0a1b", rel: refines}
+      - {target: "c2d3e4f5a6b7", rel: depends_on}
+      - {target: "97b19238b1d6", rel: depends_on}
+      - {target: "5841f3d1f349", rel: mitigates}
     deprecated: false
 
   # ── Architectures ────────────────────────────────────────────────────────
@@ -1510,14 +1654,52 @@ rules:
     name: migration-compatibility-verified
     type: checklist
     description: >
-      Every pending migration file has all five compatibility checkboxes confirmed: no column
-      removed/renamed/type-changed that the running version reads, new columns are nullable or
-      carry safe defaults, no constraint rejects rows old code writes, data backfill does not
-      acquire blocking locks, and rollback path is documented. Deploy agent has read each
-      pending migration file in full before applying the migration Job.
+      The master seed diff for the release has all five compatibility checkboxes confirmed: no
+      column removed, renamed, or type-changed that the running version reads; new columns are
+      nullable or carry safe defaults; no constraint or index rejects rows old code writes; the
+      seed contains no data backfill (DATA-P-013); and the rollback path is documented as a
+      forward edit of the seed. The deploy agent has read the full seed diff before applying the
+      migration Job.
     links:
-      - {target: 4527709a85b6, rel: verifies}
+      - {target: "65dcfa1538d1", rel: verifies}
       - {target: c5e9baf55574, rel: verifies}
+    deprecated: false
+
+  - number: DATA-C-037
+    hash: "ff40be005079"
+    name: master-seed-single-and-idempotent
+    type: checklist
+    description: >
+      The application has one master seed migration and no numbered chain of schema migrations.
+      Any second schema migration has a written justification. Running the seed twice on an
+      empty database changes nothing the second time. Running it on a database built from each
+      supported earlier release produces a schema-only dump identical to the dump from an empty
+      database. The seed contains no statement that reads or updates row data. The declared
+      schema version is written to schema_version in the same transaction.
+    links:
+      - {target: "ad68f9264f8a", rel: verifies}
+      - {target: "65dcfa1538d1", rel: verifies}
+      - {target: "37dc530e8d19", rel: verifies}
+    deprecated: false
+
+  - number: DATA-C-038
+    hash: "67cda901dc8e"
+    name: data-migrations-versioned-batched-offline
+    type: checklist
+    description: >
+      Every data migration declares an id, a from-version, and a to-version in source. It runs
+      as the background migration worker, never in a migration Job, the seed, or application
+      startup. It checks the recorded schema version before each batch and stops on a mismatch.
+      It uses bounded keyset batches in short transactions with a journaled cursor. Each batch
+      is idempotent, and a test kills the worker mid-run and resumes it. It throttles on
+      replication lag and lock waits. It records completion in data_migrations before any
+      guarded removal runs.
+    links:
+      - {target: "cc182cc17b86", rel: verifies}
+      - {target: "ded55ed06aef", rel: verifies}
+      - {target: "37dc530e8d19", rel: verifies}
+      - {target: "1f2a3b4c5d6e", rel: verifies}
+      - {target: "2a3b4c5d6e7f", rel: verifies}
     deprecated: false
 
   # ── Antipatterns ─────────────────────────────────────────────────────────
@@ -1654,10 +1836,38 @@ rules:
     description: >
       Running ALTER TABLE, data backfill, or other destructive schema changes at application
       startup (inside migrate() or an equivalent boot hook). Application startup runs on every
-      pod restart and cannot be gated by compatibility review. Structural migrations belong in
-      the migration program (migrator.ts), which runs as a separate k8s Job before the rolling
-      update, not during it.
+      pod restart and cannot be gated by compatibility review. Schema convergence belongs in the
+      master seed (DATA-D-017), which runs as a separate k8s Job before the rolling update. Data
+      backfill belongs in the background migration worker (DATA-D-018). Neither runs at
+      application startup.
     links:
       - {target: c5e9baf55574, rel: contradicts}
       - {target: 4527709a85b6, rel: contradicts}
+    deprecated: false
+
+  - number: DATA-X-011
+    hash: "f31a8796b119"
+    name: numbered-migration-chain
+    type: antipattern
+    description: >
+      Evolving the schema by appending numbered migration files that must replay in order. Each
+      file mixes concerns: creating tables, altering columns, and moving data. The schema of an
+      environment depends on its history. New environments replay the whole chain, long-lived
+      environments drift, and one failed step leaves a state that no source file describes.
+    links:
+      - {target: "ad68f9264f8a", rel: contradicts}
+      - {target: "65dcfa1538d1", rel: contradicts}
+    deprecated: false
+
+  - number: DATA-X-012
+    hash: "85c13834d133"
+    name: data-backfill-in-schema-migration
+    type: antipattern
+    description: >
+      Updating or moving row data in the same migration, or the same transaction, that changes
+      the schema. Long transactions and table locks block the deployment gate, one failure rolls
+      back both concerns, and the data move cannot be throttled, paused, or resumed.
+    links:
+      - {target: "cc182cc17b86", rel: contradicts}
+      - {target: "ded55ed06aef", rel: contradicts}
     deprecated: false
