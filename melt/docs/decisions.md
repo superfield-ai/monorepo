@@ -275,3 +275,10 @@ The plain `connect` stays for a trusted network and for the many existing call s
 The `ring` provider is used because `aws-lc-rs` needs a C toolchain and cmake at build time.
 Testing first failed because `openssl req -x509` makes a leaf certificate that is also marked as a CA. rustls refuses that as its own trust anchor, which is correct. The test helper now builds a real authority and signs a server certificate with it, the shape a cluster's private CA has.
 Mutation testing: all 8 mutants died, and the one that looked like a survivor was a no-op mutation of my own.
+
+## 2026-10-01: melt buys hyper, quinn, rustls, and tokio, and writes no HTTP, QUIC, or TLS
+The owner ruled on 30 September 2026 that melt does not rewrite HTTP, the same test that removed the hand-written JSON parser. Melt buys small, mature transport libraries and owns the layers above them.
+- Edge, HTTP/1.1 and HTTP/2: `hyper` with `rustls`. No axum and no tower. Melt writes a thin router and middleware on `hyper`, because auth, trace, and rate-limit rules live in those layers.
+- Internal transport: QUIC over `quinn` with `rustls`, with mutual TLS on every call between services. HTTP stays at the customer edge.
+- Runtime: `tokio`, because `hyper` and `quinn` require it. The blocking crates keep their thread pools behind a small bridge until each is moved.
+The hand-written HTTP/1.1 server and client in the `melt-http` plan are dropped. Blueprint rule ARCH-D-002 is the test: own the products, not the protocol plumbing. The decision is recorded in `docs/engineering-strategy.md`, Stage 1. The code lands in the `melt-http-hyper` and `melt-quic` features.

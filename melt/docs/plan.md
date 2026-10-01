@@ -8,7 +8,7 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 
 ## Rules
 
-1. Do not send pull requests to ccsd, anomaly, fastenv, or ctl. Read them as patterns. Rewrite what melt needs inside melt.
+1. Melt links no sibling crate, even though ccsd, fastenv, and the other products share one Cargo workspace with it. Melt speaks their protocols (CCSD socket frames, OCI, OTLP, W3C Trace Context) and rewrites the slice it needs inside melt. `scripts/check-product-deps.py` enforces this. When Platform, as customer, finds that a sibling cannot do what its README claims, the finding is filed as a feature under that product's group in the monorepo plan, or in the ctl or blueprint plan. There are no pull requests. A change to melt and a sibling together is one feature and one merge. Melt never copies a stub from a sibling and never absorbs a sibling's product. See `docs/engineering-strategy.md`, section 3.
 2. Keep protocols, drop vendors. A protocol is small, stable, and written down. A vendor is a moving product. OTLP stays. Datadog goes. The OCI image format stays. The Docker daemon goes.
 3. Every dependency in `Cargo.lock` has a one-line reason in `docs/deps.md`. No reason means it gets rewritten or removed.
 4. Compatibility means speaking the protocol, not linking the product. `melt-runtime` runs OCI images. `melt-cred` imports Vault and Bitwarden export formats. Neither links the vendor.
