@@ -1,8 +1,8 @@
 # Chord Conformance Vector Format & Runner
 
 **Status:** Normative. This document is the LINCHPIN that keeps the three
-independent implementations — `chord-server-ts`, `chord-server-rs`, and
-`chord-client-js` — in agreement. It specifies (1) the on-disk shape of a
+independent implementations — `chord-server-rs` and
+`chord-client-js`, plus the TypeScript server core `server/` — in agreement. It specifies (1) the on-disk shape of a
 *golden conformance vector*, (2) the four assertion classes a vector may pin,
 (3) the runner contract that drives any server and any client, (4) a worked
 end-to-end example, and (5) how a Rust engine conforms at the verdict level.

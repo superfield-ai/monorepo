@@ -2,17 +2,16 @@
 //
 // THE gate proving chord-client-js (the Phase-4 Alpine reference client) is a
 // conformant Chord CLIENT — the client-side symmetric case of
-// chord-server-ts/tests/conformance.test.ts.
+// the retired chord-server-ts conformance gate.
 //
-// It boots the reference Chord server (chord-server-ts's own `start`, so the whole
-// transport under test is the reference stack, not `server/index`) with the flagship
+// It boots the reference server core (`server/index`'s `start`) with the flagship
 // Markdown-editor project, launches the Harness (headless Chromium) pointed at the
 // ALPINE client via the additive `clientPath` launch option, and drives the SAME
 // cross-actor journeys proven in test/conformance-runner.test.ts. For each flagship
 // a–e vector (baseline, nav-surface, invalid-nav) it derives the semantic observation
 // from the live browser journey and asserts gradeObservation(observed, expected).pass.
 //
-// The ONLY substitution vs. chord-server-ts/tests/conformance.test.ts is the CLIENT:
+// The ONLY substitution vs. test/conformance-runner.test.ts is the CLIENT:
 // `Harness.launch({ clientPath: '/chord-client-js/index.html' })` loads the Alpine
 // client instead of the retiring Lit `fabric/` client. Everything downstream (harness,
 // cross-actor journeys, deriveSemanticObservation, gradeObservation) is CLIENT-AGNOSTIC
@@ -36,9 +35,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-// Boot the REFERENCE Chord server (NOT server/index) via its public entry, and point
-// the Harness at the Alpine client — the client-side symmetric case of the server swap.
-import { start } from '../../chord-server-ts/index';
+// Boot the reference server core and point the Harness at the Alpine client.
+import { start } from '../../server/index';
 import { Harness } from '../../vamp/harness';
 import { runGates, loadDeps } from '../../vamp/gates';
 import {
@@ -60,7 +58,7 @@ const FIXTURES_DIR = fileURLToPath(
 );
 const PROJECT_DIR = fileURLToPath(new URL('../../examples/markdown-editor', import.meta.url));
 
-// The ONLY substitution vs. chord-server-ts/tests/conformance.test.ts: load the Alpine
+// The ONLY substitution vs. test/conformance-runner.test.ts: load the Alpine
 // client (chord-client-js/index.html), not the retired Lit client's `index.html`
 // (formerly under `fabric/`, retired in #74).
 const CLIENT_PATH = '/chord-client-js/index.html';
@@ -81,7 +79,7 @@ function resolveBaseUrl(server: any): string {
   if (server?.url) return server.url;
   if (server?.baseUrl) return server.baseUrl;
   if (server?.port) return `http://127.0.0.1:${server.port}`;
-  throw new Error('could not resolve baseUrl from chord-server-ts start() result');
+  throw new Error('could not resolve baseUrl from start() result');
 }
 
 async function waitForBody(actor: any) {
@@ -98,7 +96,7 @@ function failedClasses(res: ReturnType<typeof gradeObservation>): string[] {
 }
 
 // ===========================================================================
-// Alpine client over chord-server-ts's /ws — REAL server + headless Chromium.
+// Alpine client over the server core's /ws — REAL server + headless Chromium.
 // ===========================================================================
 describe('chord-client-js conformance — Alpine reference client over /ws (§10 a–e)', () => {
   let server: any;
@@ -130,7 +128,7 @@ describe('chord-client-js conformance — Alpine reference client over /ws (§10
     const activeDoc = (seed.documents || []).find((d: any) => d.id === activeDocId) ?? seed.documents[0];
     const expectedHeadings = (activeDoc?.headings || []).map((h: any) => h.text);
 
-    // Boot chord-server-ts (the reference server) pinned to the flagship Markdown
+    // Boot the server core pinned to the flagship Markdown
     // editor, then launch the Harness pointed at the ALPINE client (the substitution).
     server = await start({ port: Number(process.env.PORT) || 0, projectDir: PROJECT_DIR });
     harness = await Harness.launch({ baseUrl: resolveBaseUrl(server), clientPath: CLIENT_PATH });
@@ -197,7 +195,7 @@ describe('chord-client-js conformance — Alpine reference client over /ws (§10
 
   // LOUD-FAIL guard: the browser journey must have executed the full flagship set.
   // Zero (or partial) executed vectors is RED — never a silent green (invariant #2/#3).
-  it('executed the full flagship vector set through the live chord-server-ts + Alpine client', () => {
+  it('executed the full flagship vector set through the live server core + Alpine client', () => {
     const ran = VECTOR_NAMES.filter((n) => observed[n] !== undefined);
     expect(ran.length).toBeGreaterThan(0);
     expect([...ran].sort()).toEqual([...VECTOR_NAMES].sort());

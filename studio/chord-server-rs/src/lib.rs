@@ -5,7 +5,7 @@
 //! that Chord is a real cross-language contract and not just one codebase:
 //! it reads `chord/schema.json` and `chord/capabilities.json` from disk and
 //! reproduces the accept/reject verdict + diagnostic-kind SET the reference
-//! TypeScript validator (`chord-server-ts`) would observe for the same spec
+//! TypeScript validator (`chord-runtime-js/validator.js`) would observe for the same spec
 //! — while sharing zero code, and zero import surface, with the TS/JS tree
 //! (see `chord/conformance/VECTOR-FORMAT.md` §5 for the exact contract this
 //! crate must reproduce, including the version-skew carve-out in §5.1).

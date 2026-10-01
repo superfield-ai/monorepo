@@ -47,7 +47,7 @@ import type { SemanticObservation } from '../observation';
 /**
  * The role the driving `join` binds. The flagship markdown-editor project —
  * the default active project every reference/independent Chord server boots
- * with (server/index.ts, chord-server-ts, chord-server-rs) — declares an
+ * with (server/index.ts, chord-server-rs) — declares an
  * `editor` role holding `entity.save` (baseline.json `roles.editor`), so the
  * driving `spec-op` is never itself denied by the authority gate (chord/
  * frames.md §6). Denial would be a client-under-test failure unrelated to

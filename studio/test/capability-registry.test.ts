@@ -294,8 +294,8 @@ describe('#61 — runtime capability implementations cover every non-studio regi
 // The Chord/Vamp refactor promotes chord/schema.json + chord/capabilities.json to
 // the normative homes (D1) and repoints the RUNTIME consumers at them — the
 // validator gate (vamp/gates.ts reads ../chord/schema.json), the runtime clients
-// (chord-client-js/runtime.js fetches /chord/schema.json), and chord-server-ts (loads
-// chord/capabilities.json and advertises GET /chord/*.json). But the #61
+// (chord-client-js/runtime.js fetches /chord/schema.json), and the server core (serves
+// GET /chord/*.json). But the #61
 // single-source-of-truth guards above cross-check registry.js/compat.js against the
 // chord-runtime-js/ copies (relocated from fabric/ by #74, which retired the Lit
 // client). Without this guard a registry change would keep chord-runtime-js/*.json in

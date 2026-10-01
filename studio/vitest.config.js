@@ -4,7 +4,7 @@
 //   - passWithNoTests:false  => "no tests collected" is RED (exit-0 != tested).
 //   - include is explicit: the framework/tooling tests under test/, each example
 //     PRODUCT's own scenario under examples/**/tests (the flagship eval), plus the
-//     chord-server-ts / chord-client-js conformance gates under their own tests dirs.
+//     chord-client-js conformance gate under its own tests dir.
 //   - generous timeouts because the e2e drives a real headless-Chromium harness.
 import { defineConfig } from 'vitest/config';
 
@@ -13,7 +13,6 @@ export default defineConfig({
     include: [
       'test/**/*.test.ts',
       'examples/**/*.test.ts',
-      'chord-server-ts/**/*.test.ts',
       'chord-client-js/**/*.test.ts',
     ],
     passWithNoTests: false,

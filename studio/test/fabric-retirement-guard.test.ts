@@ -57,7 +57,7 @@ function isSkippedDir(relPath: string, name: string): boolean {
 // fabric/ resurrection turns CI red. Issue #95 widened the collected file types
 // to *.md: #74's guard and its follow-up #93/#94 CI guard only ever walked
 // *.ts/*.js, so a stale fabric/ path claim surviving in documentation
-// (chord-server-ts/README.md, chord-client-js/README.md, docs/protocol.md,
+// (chord-client-js/README.md, docs/protocol.md,
 // docs/whitepaper.md, and others) drifted silently instead of turning CI red.
 function collectSourceFiles(dir: string, out: string[] = []): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -144,12 +144,6 @@ describe('#95 — stale fabric/ doc references left by #74 are repaired', () => 
   // widened repo-wide guard above (which now flags the retired 'fabric/' `index.html`
   // path form in any *.ts/*.js/*.md file).
   const RETIRED_CLIENT_PATH = '/fabric/' + 'index.html';
-
-  it("chord-server-ts/README.md documents the actual '/chord-client-js/index.html' GET / redirect target, not the retired default", () => {
-    const src = read('chord-server-ts/README.md');
-    expect(src).not.toContain(RETIRED_CLIENT_PATH);
-    expect(src).toContain('/chord-client-js/index.html');
-  });
 
   it('chord-client-js/README.md documents the actual Harness.launch default clientPath, not the retired default', () => {
     const src = read('chord-client-js/README.md');

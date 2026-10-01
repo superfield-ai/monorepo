@@ -44,6 +44,9 @@ const VERDICT_VECTORS_DIR = join(REPO_ROOT, 'chord/conformance/vectors/verdict')
 function resolveBinary(): string {
   const candidates = [
     process.env.CHORD_SERVER_RS_BIN,
+    // The monorepo's one Cargo workspace builds into target/cli at the repository root.
+    join(REPO_ROOT, '..', 'target', 'cli', 'release', 'chord-server'),
+    join(REPO_ROOT, '..', 'target', 'cli', 'debug', 'chord-server'),
     join(REPO_ROOT, 'chord-server-rs', 'target', 'release', 'chord-server'),
     join(REPO_ROOT, 'chord-server-rs', 'target', 'debug', 'chord-server'),
   ].filter((p): p is string => !!p);
@@ -51,7 +54,7 @@ function resolveBinary(): string {
   if (!found) {
     throw new Error(
       `chord-server-rs binary not found (checked: ${candidates.join(', ')}). Build it first: ` +
-        'cargo build --manifest-path chord-server-rs/Cargo.toml --bin chord-server',
+        'cargo build -p chord-server-rs --bin chord-server',
     );
   }
   return found;

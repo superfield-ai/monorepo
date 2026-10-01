@@ -1,8 +1,7 @@
 // test/chord-client-js-conformance.test.ts
 //
 // Proves the Phase-4 Alpine reference client (chord-client-js/) is conformant over the
-// frozen a–e golden vectors — the client-side symmetric case of
-// test/chord-server-ts-conformance.test.ts. It is a near-clone of the reference-client
+// frozen a–e golden vectors. It is a near-clone of the reference-client
 // describe in test/conformance-runner.test.ts, changing EXACTLY ONE THING: the harness
 // loads `/chord-client-js/index.html` (the Alpine client, and now the harness's own
 // default — the retired Lit client's `index.html` was the default before #74) via the
