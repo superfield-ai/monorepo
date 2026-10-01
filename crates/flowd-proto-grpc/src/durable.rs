@@ -61,7 +61,34 @@ pub struct DurableStore {
     >,
     last_seen_wall_clock: Arc<AtomicU64>,
     clock_jump_detected: Arc<AtomicBool>,
+    /// Exclusive `flock` on `<storage_dir>/store.lock`, held for the lifetime
+    /// of the store (all clones). The kernel drops it when the last handle
+    /// closes, so a crashed process never leaves a blocking stale lock.
+    _lifetime_lock: Arc<std::fs::File>,
     _temp_dir: Option<Arc<tempfile::TempDir>>,
+}
+
+/// Name of the lifetime lock file inside the storage directory.
+pub const STORE_LOCK_FILE: &str = "store.lock";
+
+/// Take the exclusive lifetime lock for `storage_dir`, failing fast if another
+/// live process already holds it.
+fn acquire_lifetime_lock(storage_dir: &Path) -> Result<std::fs::File, DurableError> {
+    let lock_path = storage_dir.join(STORE_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(DurableError::Io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(DurableError::StoreLocked { path: lock_path })
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(DurableError::Io(e)),
+    }
 }
 
 impl std::fmt::Debug for DurableStore {
@@ -130,6 +157,9 @@ impl DurableStore {
         std::fs::create_dir_all(&ops_dir).map_err(DurableError::Io)?;
         std::fs::create_dir_all(&idemp_dir).map_err(DurableError::Io)?;
         std::fs::create_dir_all(&sess_dir).map_err(DurableError::Io)?;
+
+        // Exclude any second live process on this store before touching state.
+        let lifetime_lock = acquire_lifetime_lock(storage_dir)?;
 
         // Startup sweep of dangling *.tmp.* files across all storage directories
         let _ = sweep_temp_files(storage_dir);
@@ -218,6 +248,7 @@ impl DurableStore {
             event_senders: Arc::new(std::sync::RwLock::new(HashMap::new())),
             last_seen_wall_clock: Arc::new(AtomicU64::new(now)),
             clock_jump_detected: Arc::new(AtomicBool::new(false)),
+            _lifetime_lock: Arc::new(lifetime_lock),
             _temp_dir: temp_dir,
         })
     }
