@@ -288,23 +288,177 @@ pub fn generate_credential() -> (String, [u8; 32]) {
     (token, verifier)
 }
 
+// =============================================================================
+// Fault injection: the single test-only surface for crashing the store at a
+// persistence boundary. Production code never arms a fault; the checks are
+// one thread-local read each.
+// =============================================================================
+
+macro_rules! fault_points {
+    ($( $(#[$doc:meta])* $boundary:ident => $before:ident, $after:ident; )*) => {
+        /// A persistence boundary of the durable store: one on-disk write (or
+        /// removal) whose crash semantics matter. Each boundary owns a
+        /// `Before` and an `After` [`FaultPoint`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Boundary {
+            $( $(#[$doc])* $boundary, )*
+        }
+
+        /// Every point at which a simulated crash can interrupt the store:
+        /// immediately before and immediately after each [`Boundary`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum FaultPoint {
+            $( $before, $after, )*
+        }
+
+        impl Boundary {
+            /// Every boundary, in declaration order.
+            pub const ALL: &[Boundary] = &[$( Boundary::$boundary, )*];
+
+            /// The fault point just before this boundary's write.
+            pub const fn before(self) -> FaultPoint {
+                match self { $( Boundary::$boundary => FaultPoint::$before, )* }
+            }
+
+            /// The fault point just after this boundary's write.
+            pub const fn after(self) -> FaultPoint {
+                match self { $( Boundary::$boundary => FaultPoint::$after, )* }
+            }
+        }
+
+        impl FaultPoint {
+            /// Every fault point, in declaration order. Generated from the
+            /// same list as the enum, so it cannot fall out of step.
+            pub const ALL: &[FaultPoint] = &[$( FaultPoint::$before, FaultPoint::$after, )*];
+
+            /// The boundary this point belongs to.
+            pub const fn boundary(self) -> Boundary {
+                match self { $( FaultPoint::$before | FaultPoint::$after => Boundary::$boundary, )* }
+            }
+
+            /// Whether this is the `Before` point of its boundary.
+            pub const fn is_before(self) -> bool {
+                match self { $( FaultPoint::$before => true, FaultPoint::$after => false, )* }
+            }
+        }
+    };
+}
+
+fault_points! {
+    /// Canonical `admissions/<op>.json` write: the admission commit point.
+    AdmissionRecord => AdmissionRecordBefore, AdmissionRecordAfter;
+    /// Derived `operations/<op>.json` written right after an admission commits.
+    AdmissionOperation => AdmissionOperationBefore, AdmissionOperationAfter;
+    /// Every rewrite of `operations/<op>.json` after admission (status,
+    /// result, lease, event, capacity release, crash reconciliation).
+    OperationLifecycle => OperationLifecycleBefore, OperationLifecycleAfter;
+    /// Repair or refusal rewrite of an operation file while indexes are
+    /// rebuilt on open.
+    RecoveredOperation => RecoveredOperationBefore, RecoveredOperationAfter;
+    /// `sessions/<id>.json` write (bootstrap, enroll, delegate, rotate, revoke).
+    SessionRecord => SessionRecordBefore, SessionRecordAfter;
+    /// `policy-generation.json` write.
+    PolicyGeneration => PolicyGenerationBefore, PolicyGenerationAfter;
+    /// `recovery-required.json` write on an ambiguous admission commit.
+    RecoveryMarker => RecoveryMarkerBefore, RecoveryMarkerAfter;
+    /// Removal of `recovery-required.json` once the marker is resolved on open.
+    RecoveryMarkerRemoval => RecoveryMarkerRemovalBefore, RecoveryMarkerRemovalAfter;
+    /// `audit.jsonl` append.
+    AuditAppend => AuditAppendBefore, AuditAppendAfter;
+}
+
+/// What a fault does when its point is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FaultKind {
+    /// Return an error as if the process had died there. Valid at `Before`
+    /// and `After` points.
+    Crash,
+    /// The data write of the boundary fails with `ENOSPC`; nothing is
+    /// renamed into place. Armed on the boundary's `Before` point.
+    DiskFull,
+    /// The rename lands and the parent-directory sync fails, leaving the
+    /// commit ambiguous. Armed on the boundary's `Before` point.
+    DirectorySync,
+}
+
+/// An armed fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fault {
+    pub point: FaultPoint,
+    pub kind: FaultKind,
+}
+
 thread_local! {
-    static PARENT_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ARMED_FAULTS: std::cell::RefCell<Vec<Fault>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TRIPPED_FAULTS: std::cell::RefCell<Vec<Fault>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Test hook: make the parent-directory sync inside `write_atomic` fail on the
-/// current thread. Production code never sets this.
-pub fn set_parent_sync_fault(enabled: bool) {
-    PARENT_SYNC_FAULT.with(|f| f.set(enabled));
+/// Test hook: arm a fault on the current thread. Every time the store reaches
+/// `point` on this thread while the fault is armed it fails as `kind`
+/// describes. Several faults may be armed at once.
+pub fn arm_fault(point: FaultPoint, kind: FaultKind) {
+    ARMED_FAULTS.with(|f| f.borrow_mut().push(Fault { point, kind }));
 }
 
-fn parent_sync_fault_check() -> Result<(), std::io::Error> {
-    if PARENT_SYNC_FAULT.with(|f| f.get()) {
-        return Err(std::io::Error::other(
-            "simulated parent directory sync failure",
-        ));
+/// Test hook: disarm every fault on the current thread. Returns the faults
+/// that tripped since they were armed, in order, so a test can prove its
+/// points were reached.
+pub fn disarm_faults() -> Vec<Fault> {
+    ARMED_FAULTS.with(|f| f.borrow_mut().clear());
+    TRIPPED_FAULTS.with(|f| std::mem::take(&mut *f.borrow_mut()))
+}
+
+fn armed_at(point: FaultPoint, kind: FaultKind) -> Option<Fault> {
+    let fault = Fault { point, kind };
+    let armed = ARMED_FAULTS.with(|f| f.borrow().contains(&fault));
+    if armed {
+        TRIPPED_FAULTS.with(|f| f.borrow_mut().push(fault));
+        Some(fault)
+    } else {
+        None
     }
-    Ok(())
+}
+
+/// Fail if a [`FaultKind::Crash`] is armed at `point`.
+pub fn fault_check(point: FaultPoint) -> Result<(), std::io::Error> {
+    match armed_at(point, FaultKind::Crash) {
+        Some(_) => Err(std::io::Error::other(format!(
+            "simulated crash at {point:?}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn disk_full_check(boundary: Boundary) -> Result<(), std::io::Error> {
+    match armed_at(boundary.before(), FaultKind::DiskFull) {
+        Some(_) => Err(std::io::Error::from_raw_os_error(ENOSPC)),
+        None => Ok(()),
+    }
+}
+
+fn parent_sync_fault_check(boundary: Boundary) -> Result<(), std::io::Error> {
+    match armed_at(boundary.before(), FaultKind::DirectorySync) {
+        Some(_) => Err(std::io::Error::other(
+            "simulated parent directory sync failure",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `ENOSPC` on every supported platform.
+pub const ENOSPC: i32 = 28;
+
+/// Perform a non-atomic data write of `boundary` with its faults applied:
+/// `Before` crash, disk-full, then the write, then the `After` crash.
+pub fn guarded_write<T>(
+    boundary: Boundary,
+    write: impl FnOnce() -> Result<T, std::io::Error>,
+) -> Result<T, std::io::Error> {
+    fault_check(boundary.before())?;
+    disk_full_check(boundary)?;
+    let out = write()?;
+    fault_check(boundary.after())?;
+    Ok(out)
 }
 
 /// Failure of an atomic write, tagged with whether the rename had already
@@ -337,6 +491,9 @@ impl std::error::Error for AtomicWriteError {}
 /// Atomically write data to target path using Kubelet-style rename and fsync.
 /// Writes to `<target_path>.tmp.<pid>_<counter>`, flushes, `sync_all()`,
 /// atomically renames to `<target_path>`, and syncs parent directory.
+///
+/// No fault injection applies here; every write that is a persistence
+/// boundary of the store goes through [`write_atomic_at`] instead.
 pub fn write_atomic(target_path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
     write_atomic_staged(target_path, data).map_err(|e| e.source)
 }
@@ -344,6 +501,30 @@ pub fn write_atomic(target_path: &Path, data: &[u8]) -> Result<(), std::io::Erro
 /// [`write_atomic`] that reports whether a failure happened before or after
 /// the rename, for callers that must treat the two outcomes differently.
 pub fn write_atomic_staged(target_path: &Path, data: &[u8]) -> Result<(), AtomicWriteError> {
+    write_atomic_staged_at(None, target_path, data)
+}
+
+/// [`write_atomic`] as the persistence boundary `boundary`: a crash armed on
+/// its `Before` point fails before anything is written, one on its `After`
+/// point fails once the file is durably in place.
+pub fn write_atomic_at(
+    boundary: Boundary,
+    target_path: &Path,
+    data: &[u8],
+) -> Result<(), std::io::Error> {
+    fault_check(boundary.before())?;
+    write_atomic_staged_at(Some(boundary), target_path, data).map_err(|e| e.source)?;
+    fault_check(boundary.after())
+}
+
+/// The staged write with the data-write and directory-sync faults of
+/// `boundary` applied. Crash points are left to the caller, which may need to
+/// tell an `After` crash apart from an ambiguous commit.
+pub fn write_atomic_staged_at(
+    boundary: Option<Boundary>,
+    target_path: &Path,
+    data: &[u8],
+) -> Result<(), AtomicWriteError> {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let pid = std::process::id();
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -379,6 +560,9 @@ pub fn write_atomic_staged(target_path: &Path, data: &[u8]) -> Result<(), Atomic
             .map_err(before)?;
 
         use std::io::Write;
+        if let Some(b) = boundary {
+            disk_full_check(b).map_err(before)?;
+        }
         file.write_all(data).map_err(before)?;
         file.flush().map_err(before)?;
         file.sync_all().map_err(before)?;
@@ -393,7 +577,9 @@ pub fn write_atomic_staged(target_path: &Path, data: &[u8]) -> Result<(), Atomic
             renamed: true,
             source,
         };
-        parent_sync_fault_check().map_err(after)?;
+        if let Some(b) = boundary {
+            parent_sync_fault_check(b).map_err(after)?;
+        }
         let parent_dir = std::fs::File::open(parent).map_err(after)?;
         parent_dir.sync_all().map_err(after)?;
 

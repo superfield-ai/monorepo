@@ -29,13 +29,12 @@
 //! stores written by the previous layout open and answer identically.
 
 use super::{
-    write_atomic, write_atomic_staged, AtomicWriteError, DurableConfig, DurableError,
-    DurableStoreInner, StoredIdempotencyRecord, StoredOperationRecord,
+    write_atomic_at, write_atomic_staged_at, AtomicWriteError, Boundary, DurableConfig,
+    DurableError, DurableStoreInner, StoredIdempotencyRecord, StoredOperationRecord,
 };
 use forge_flowd_protocol::{EventKind, OperationEvent, OperationId, OperationStatus};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use tonic::Status;
 
 /// Current on-disk format version of [`AdmissionRecord`].
 pub const ADMISSION_FORMAT_VERSION: u32 = 1;
@@ -106,12 +105,20 @@ impl AdmissionRecord {
     /// `renamed == true` is ambiguous: the record is in place but its
     /// directory entry was not synced, so the caller must enter recovery
     /// (see `recovery`).
+    ///
+    /// This is the [`Boundary::AdmissionRecord`] write. Its `Before` and
+    /// `After` crash points are checked by the caller, which must tell an
+    /// `After` crash (committed) apart from an ambiguous commit.
     pub fn commit(&self, storage_dir: &Path) -> Result<(), AtomicWriteError> {
         let data = serde_json::to_vec_pretty(self).map_err(|e| AtomicWriteError {
             renamed: false,
             source: std::io::Error::other(format!("serialization failed: {e}")),
         })?;
-        write_atomic_staged(&self.path(storage_dir), &data)
+        write_atomic_staged_at(
+            Some(Boundary::AdmissionRecord),
+            &self.path(storage_dir),
+            &data,
+        )
     }
 
     /// Derived idempotency index entry, taking terminal state from the
@@ -276,7 +283,8 @@ pub(super) fn rebuild_indexes(
         if rewrite {
             let data = serde_json::to_vec_pretty(&op_record)
                 .map_err(|e| DurableError::Serialization(e.to_string()))?;
-            write_atomic(
+            write_atomic_at(
+                Boundary::RecoveredOperation,
                 &ops_dir.join(format!("{}.json", record.operation_id)),
                 &data,
             )?;
@@ -331,36 +339,4 @@ fn refuse_recovered(op: &mut StoredOperationRecord, reason: &str, generation: u6
             "previous_status": previous.as_str(),
         }),
     });
-}
-
-/// Where a simulated crash interrupts `admit_operation`. Test hook only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdmissionCrashPoint {
-    /// Return before the canonical admission record is written.
-    BeforeCommit,
-    /// Return after the canonical record is on disk and before any in-memory
-    /// index or derived file is touched.
-    AfterCommit,
-}
-
-thread_local! {
-    static CRASH_POINT: std::cell::Cell<Option<AdmissionCrashPoint>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Test hook: make the next admissions on the current thread fail at the
-/// given point, as if the process had crashed there. Production code never
-/// sets this.
-pub fn set_admission_crash_point(point: Option<AdmissionCrashPoint>) {
-    CRASH_POINT.with(|c| c.set(point));
-}
-
-pub(super) fn crash_check(point: AdmissionCrashPoint) -> Result<(), Status> {
-    if CRASH_POINT.with(|c| c.get()) == Some(point) {
-        return Err(Status::internal(format!(
-            "simulated crash at admission {:?}",
-            point
-        )));
-    }
-    Ok(())
 }

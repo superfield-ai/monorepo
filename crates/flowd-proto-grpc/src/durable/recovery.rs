@@ -23,7 +23,7 @@
 //! a human can look.
 
 use super::admission::{admissions_dir, AdmissionRecord};
-use super::{DurableError, DurableStoreInner};
+use super::{fault_check, guarded_write, Boundary, DurableError, DurableStoreInner};
 use forge_flowd_protocol::OperationId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -117,18 +117,20 @@ fn write_marker(storage_dir: &Path, marker: &RecoveryMarker) -> std::io::Result<
     use std::io::Write;
     let data = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
     let path = marker_path(storage_dir);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)?;
-    file.write_all(&data)?;
-    file.sync_all()?;
-    drop(file);
-    if let Ok(dir) = std::fs::File::open(storage_dir) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    guarded_write(Boundary::RecoveryMarker, || {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        if let Ok(dir) = std::fs::File::open(storage_dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })
 }
 
 /// Why a replayed admission must not be published as live, if it must not.
@@ -281,10 +283,12 @@ pub(super) fn reconcile_on_open(storage_dir: &Path) -> Result<RecoveryResolution
         Err(e) => return Err(DurableError::Io(e)),
     };
 
+    fault_check(Boundary::RecoveryMarkerRemoval.before()).map_err(DurableError::Io)?;
     std::fs::remove_file(&marker_file).map_err(DurableError::Io)?;
     if let Ok(dir) = std::fs::File::open(storage_dir) {
         dir.sync_all().map_err(DurableError::Io)?;
     }
+    fault_check(Boundary::RecoveryMarkerRemoval.after()).map_err(DurableError::Io)?;
     tracing::info!(
         marker = %marker_file.display(),
         resolution = ?resolution,
