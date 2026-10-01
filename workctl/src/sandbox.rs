@@ -1149,7 +1149,15 @@ fn sandbox_for(
     workdir: Option<&PathBuf>,
     allow_unsandboxed: bool,
 ) -> Result<Option<Vec<String>>, String> {
-    if !db.sandbox.is_configured() {
+    sandbox_for_config(&db.sandbox, workdir, allow_unsandboxed)
+}
+
+fn sandbox_for_config(
+    sandbox: &forge_core::SandboxConfig,
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+) -> Result<Option<Vec<String>>, String> {
+    if !sandbox.is_configured() {
         if allow_unsandboxed {
             return Ok(None);
         }
@@ -1165,9 +1173,74 @@ fn sandbox_for(
             "a sandbox needs a working directory; --no-worktree cannot be sandboxed".to_string(),
         );
     };
-    report_unset_env(&db.sandbox.env);
-    report_credential_exposure(&db.sandbox);
-    docker_wrapper_prepared(&db.sandbox, workdir).map(Some)
+    report_unset_env(&sandbox.env);
+    report_credential_exposure(sandbox);
+    docker_wrapper_prepared(sandbox, workdir).map(Some)
+}
+
+/// The sandbox config a vendor runs under: the configured one, or — for a
+/// vendor that declares a login profile — that config with the developer's
+/// CLI login mounted read-only into a private HOME and API key variables
+/// refused (`sandboxed-cli-login`). Refuses before any work starts when the
+/// login is missing or expired.
+fn login_sandbox_config(
+    config: &forge_core::SandboxConfig,
+    vendor_id: &str,
+) -> Result<forge_core::SandboxConfig, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set, so the CLI login cannot be found".to_string())?;
+    login_sandbox_config_in(config, vendor_id, &home)
+}
+
+fn login_sandbox_config_in(
+    config: &forge_core::SandboxConfig,
+    vendor_id: &str,
+    home: &Path,
+) -> Result<forge_core::SandboxConfig, String> {
+    let Some(profile) = forge_agent::presets::auth_profile(vendor_id) else {
+        return Ok(config.clone());
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    forge_sandbox::apply_login_profile(
+        config,
+        &profile,
+        home,
+        &|name| std::env::var(name).ok(),
+        now,
+    )
+}
+
+/// [`sandbox_for`] for a named vendor: applies the vendor's login profile
+/// first. An unconfined run still gets the login check, so a missing login
+/// fails before work starts either way.
+fn sandbox_for_vendor(
+    db: &Database,
+    vendor_id: &str,
+    workdir: Option<&PathBuf>,
+    allow_unsandboxed: bool,
+) -> Result<Option<Vec<String>>, String> {
+    if forge_agent::presets::auth_profile(vendor_id).is_none() {
+        return sandbox_for(db, workdir, allow_unsandboxed);
+    }
+    if !db.sandbox.is_configured() {
+        if allow_unsandboxed {
+            if let Some(profile) = forge_agent::presets::auth_profile(vendor_id) {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                forge_sandbox::check_login(&profile, &home, now)?;
+            }
+        }
+        return sandbox_for(db, workdir, allow_unsandboxed);
+    }
+    let config = login_sandbox_config(&db.sandbox, vendor_id)?;
+    sandbox_for_config(&config, workdir, allow_unsandboxed)
 }
 
 /// Say what the combination of forwarded credentials and a network mode means.

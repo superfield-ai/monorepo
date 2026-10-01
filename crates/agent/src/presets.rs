@@ -153,6 +153,29 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
+/// The login profile a vendor declares, if any (`sandboxed-cli-login`).
+///
+/// The owner decided workctl uses the Claude Code CLI login and never API
+/// tokens, so `claude` declares the one credential file its CLI reads, the
+/// variables that would bypass the login, and the hosts it talks to.
+pub fn auth_profile(vendor_id: &str) -> Option<forge_sandbox::AuthProfile> {
+    match vendor_id {
+        "claude" => Some(forge_sandbox::AuthProfile {
+            vendor: "claude".into(),
+            credential_paths: vec![".claude/.credentials.json".into()],
+            api_key_env: vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()],
+            egress_hosts: vec![
+                "api.anthropic.com".into(),
+                "console.anthropic.com".into(),
+                "platform.claude.com".into(),
+            ],
+            expiry_json_path: vec!["claudeAiOauth".into(), "expiresAt".into()],
+            login_hint: "Run `claude` on the host, sign in with /login, then retry.".into(),
+        }),
+        _ => None,
+    }
+}
+
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
