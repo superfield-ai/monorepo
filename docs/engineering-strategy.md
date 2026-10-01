@@ -43,9 +43,9 @@ GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pus
 |---|---|---|
 | `monorepo` | `melt`, `platform`, `chord` (normative contract), `studio` (Rust Chord server, client, Vamp), `ccsd`, `fastenv`, `sharp`, `nexum`, `wham`, one Cargo workspace | One forgectl plan, one group per product |
 | `ctl` | `forgectl`, `workctl`, `flowd` | Its own plan, released by tag, pinned by the monorepo |
-| `blueprint` | Rules, validator, audit model research | Own repository and plan. Mounted here as a read-only submodule at `blueprint/`. |
+| `blueprint` | Rules, validator, audit model research | Own repository and plan. Not mounted here. |
 
-`ctl` stays external because the harness must not live inside the tree it manages. A broken commit there would break the tool needed to fix it. `blueprint` stays external because it is consumed as rule data with its own research track. This repository only syncs it. `scripts/sync-blueprint.sh` moves the pinned revision to upstream main, disables pushing from the submodule, and refuses to run over local edits. `scripts/check-blueprint-readonly.sh` runs in CI and fails on local edits, a writable push URL, or a pinned revision that is not on upstream main. Blueprint changes are made only in the blueprint repository, through its own plan. Everything Melt compiles against, including `wham`, is inside the workspace.
+`ctl` stays external because the harness must not live inside the tree it manages. A broken commit there would break the tool needed to fix it. `blueprint` stays external because it is consumed as rule data with its own research track. This repository holds no copy and no pointer. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
 
 The move into `monorepo` uses `git subtree add`, so each product keeps its history under its own directory. `git-filter-repo` is not installed here and is not needed. Imported on 30 September 2026 on branch `consolidate-superfield`: `melt`, `platform`, `ccsd`, `wham`, and `studio`. Each is its own Cargo workspace root until a feature unifies them. Cleanup decision: `sf-connector` and `sf-notify` have no dependents today, but `docs/architecture.md` presents them as the PRD-required connector and notification seams. They stay until the owner decides to drop those seams. `sf-cli` and the `superfield` single-binary crate stay, because the daemon and `superfield migrate` use them. The retired TypeScript layer in `packages/` and `orchestrator/` is deleted. `sharp` now ships its own `ts-bridge/` for TypeScript semantic merge, and `superfield migrate` replaces the TypeScript migrator. The Studio web control panel (`packages/control`) was retired with it and is replaced by Chord surfaces rendered by Wham. The Bun, Vitest, ESLint, and Prettier configuration and the workflows that served only them are gone. Branch protection on GitHub still lists six deleted contexts, so a repository admin must update it.
 
@@ -95,7 +95,7 @@ Rules that keep the loop honest:
 - A design, a stub, or a canned gRPC reply is not implementation evidence.
 - Local `flowd` under the developer's uid produces advisory evidence only. Say so in the plan record.
 - A lost outcome is `Unknown`, never success.
-- The monorepo pins `ctl` by release tag and syncs `blueprint` read-only from upstream main. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
+- The monorepo pins `ctl` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
 - Keep `tests/git_roundtrip.sh` green through every migration.
 
 ## 5. Sequence
@@ -200,7 +200,6 @@ A feature that cannot answer question 5 with "protected" is not a release featur
 - Claim the dogfood loop is active before Stage 0 exits.
 - Claim CCSD-backed identity before CCSD has code and a verified CLI release.
 - Depend on an unmerged branch or an untagged `ctl` revision as a release path.
-- Write to `blueprint` from this repository. It is a read-only mount.
 - Open pull requests or issues on GitHub. The forge is `forgectl`; GitHub is a mirror.
 - Copy a sibling's stub into Platform or Melt to close a milestone.
 - Rewrite TLS, cryptography, JSON, HTTP, QUIC, or another mature ubiquitous library. Buy small, own the layers above.

@@ -82,9 +82,6 @@ jobs:
       RUST_BACKTRACE: "1"
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.BLUEPRINT_SYNC_TOKEN }}
 
       # ── pgvector connect probe (scout AC: the DB the suite uses is reachable)
       # The ci-runner image does NOT ship the libpq client tools (no pg_isready

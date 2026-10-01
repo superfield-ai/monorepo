@@ -53,9 +53,6 @@ jobs:
       DATABASE_URL: postgres://superfield:superfield@postgres:5432/superfield
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.BLUEPRINT_SYNC_TOKEN }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
