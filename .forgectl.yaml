@@ -1,0 +1,18 @@
+format_version: 1
+forge_protocol_version: 1
+trunk: 'main'
+plan_path: ''
+arbiter: ''
+peers: []
+ci:
+  command: 'bash scripts/ci-gates.sh fast'
+  capabilities: []
+  cache: []
+  workflow: []
+  required_checks: []
+  image: ''
+  env: []
+  docker_args: []
+  require_test_evidence: false
+sandbox:
+  image: ''
