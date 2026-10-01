@@ -35,6 +35,7 @@ use execution_store::{
 use execution_store::Liveness;
 mod parking_store;
 use parking_store::{ParkReason, ParkedRecord, ParkingStore, ResumeTrigger};
+mod status;
 #[cfg(test)]
 use parking_store::RetryPolicy;
 
@@ -118,6 +119,15 @@ enum Commands {
     Supervisor {
         #[command(subcommand)]
         command: SupervisorCommands,
+    },
+    /// Read-only view of every known worker attempt: feature, step, elapsed,
+    /// remaining budget, parked reason and recovery condition, claim state.
+    /// Each source is labelled when stale or unreachable; never fails for
+    /// want of one.
+    Status {
+        /// Print the report as JSON instead of a table
+        #[arg(long)]
+        json: bool,
     },
     /// Ask the forge what to work on, then drive an agent through a flow on it
     Work {
@@ -603,6 +613,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
         Commands::Flow { command } => execute_flow(db, db_path, command),
         Commands::Vendor { command } => execute_vendor(db, command),
         Commands::Supervisor { command } => execute_supervisor(db_path, command),
+        Commands::Status { json } => {
+            let flowd_socket = db.config().flowd_socket.value.clone();
+            status::run(db_path, &flowd_socket, Ok(&*db), json)
+        }
         Commands::Sandbox { command } => execute_sandbox(db, command),
         Commands::Work {
             vendor,

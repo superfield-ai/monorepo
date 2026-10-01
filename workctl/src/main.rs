@@ -9,6 +9,20 @@ fn main() {
     let cli = Cli::parse();
     let config = resolve_config(cli.db);
     let db_path = forge_core::config::plan_store_path(&config);
+    // `status` is the one command that must not die with the plan store: an
+    // unreadable store is a labelled cell in its report, not an exit. It is
+    // read-only, so there is nothing an empty database could overwrite.
+    if let Commands::Status { json } = cli.command {
+        let flowd_socket = config.flowd_socket.value.clone();
+        let plan = Database::load_with_config(&db_path, config);
+        let outcome = status::run(
+            &db_path,
+            &flowd_socket,
+            plan.as_ref().map_err(|e| e.clone()),
+            json,
+        );
+        std::process::exit(outcome.exit_code());
+    }
     // A missing store already loads as an empty database, so any error here
     // means the store exists and cannot be read. Continuing would hand back an
     // empty database that the next mutating command would save straight over
@@ -63,4 +77,5 @@ mod tests {
     include!("tests/continuous.rs");
     include!("tests/resumable_workers.rs");
     include!("tests/claim_execution_map.rs");
+    include!("tests/status.rs");
 }
