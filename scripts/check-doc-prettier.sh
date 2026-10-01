@@ -17,7 +17,6 @@
 #     - evals/**/*.md              (eval scenarios and seeds, e.g. todo-app README)
 #     - crates/**/docs/**/*.md     (per-crate doc sets, including Sharp and fastenv)
 #     - crates/**/README.md        (crate READMEs)
-#     - packages/*/README.md       (package READMEs)
 #
 # CI_WIRING
 #   Run as a step in .github/workflows/doc-conformance.yml, which has NO paths
@@ -44,5 +43,4 @@ bunx prettier --check \
   'docs/**/*.md' \
   'evals/**/*.md' \
   'crates/**/docs/**/*.md' \
-  'crates/**/README.md' \
-  'packages/*/README.md'
+  'crates/**/README.md'

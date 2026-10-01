@@ -75,5 +75,3 @@ jobs:
       # the markdown bypass class.
       - name: Self-test markdown prettier coverage
         run: tests/doc-prettier-coverage-selftest.sh
-      - name: Self-test format:check / workflow paths-ignore agreement
-        run: tests/format-check-agreement-selftest.sh

@@ -1,7 +1,6 @@
 node_modules/
 dist/
 blueprint/
-packages/core/blueprint-data.generated.ts
 # Byte-exact golden fixtures for the GHA adapter (issue #823): the emit()
 # output is compared byte-for-byte against supported.yml, so prettier must not
 # reformat these or the golden round-trip test breaks.
@@ -12,8 +11,6 @@ crates/fastenv/tests/fixtures/gha/
 # exact layout (issue #903).
 crates/sf-eval/tests/fixtures/corpus/
 e2e/fixtures/hello-world/README.md
-packages/core/templates/container/README.md
-packages/core/tests/fixtures/digitalocean/README.md
 tests/fixtures/
 
 # Dev-scout workproduct artifacts: temporary seam reports that gate implementation
@@ -25,3 +22,12 @@ docs/scout/*.md
 # (issue #864): it exercises the gate script's malformed-input error path, so
 # prettier must not try to parse or reformat it.
 tests/fixtures/eval-tier2-nightly-gate/malformed.json
+
+# Imported products keep their own documentation conventions. Each one opts in
+# to the markdown check by deleting its line here and formatting its docs.
+melt/
+ccsd/
+wham/
+studio/
+platform/
+chord/

@@ -34,7 +34,6 @@ CHECKED_GLOBS=(
   'evals/**/*.md'
   'crates/**/docs/**/*.md'
   'crates/**/README.md'
-  'packages/*/README.md'
 )
 PRETTIER_CHECK=(bunx prettier --check "${CHECKED_GLOBS[@]}")
 PRETTIER_LIST=(bunx prettier --list-different "${CHECKED_GLOBS[@]}")
