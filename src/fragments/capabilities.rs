@@ -343,6 +343,10 @@ capability_families! {
         ShowBarrier,
         ShowReady,
         ShowWaterfall,
+        // Read-only by construction: it has no `--apply`, returns a
+        // non-dirty outcome on every path, and `--write-plan` writes a file
+        // the caller names outside the store.
+        MigrateGroups,
         ShowPlan,
         CheckMergeReady,
         CheckGroupComplete,

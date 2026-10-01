@@ -311,6 +311,12 @@ impl Database {
         self.store.borrow().last_save
     }
 
+    /// The store this database was loaded from; empty for one that never
+    /// was. `migrate-groups --at` reads that store's git history by it.
+    pub fn store_root(&self) -> std::path::PathBuf {
+        self.store.borrow().root.clone()
+    }
+
     /// Make the next [`save`](Self::save) to `path` *replace* what is there
     /// rather than merge into it.
     ///
