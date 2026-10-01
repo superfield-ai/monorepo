@@ -74,6 +74,7 @@ pub fn make_group(id: &str) -> Group {
         serialization_reason: None,
         parallel_groups: Vec::new(),
         scout_feature_id: None,
+        paths: Vec::new(),
     }
 }
 
@@ -447,6 +448,10 @@ pub fn every_gated_command() -> Vec<Commands> {
             id: "g".into(),
             completion: "all".into(),
             n_of_m: None,
+        },
+        Commands::SetGroupPaths {
+            group_id: "g".into(),
+            paths: vec!["src/**".into()],
         },
         Commands::GroupAddFeature {
             group_id: "g".into(),

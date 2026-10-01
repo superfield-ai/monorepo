@@ -226,6 +226,11 @@ pub struct Group {
     pub serialization_reason: Option<String>,
     pub parallel_groups: Vec<ParallelGroup>,
     pub scout_feature_id: Option<String>,
+    /// Path globs this group owns, relative to the code repo root. Empty means
+    /// the group declares no ownership, which is how every group began. See
+    /// [`crate::ownership`] for the dialect.
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 impl Feature {
@@ -439,6 +444,7 @@ impl Group {
             serialization_reason: None,
             parallel_groups: Vec::new(),
             scout_feature_id: None,
+            paths: Vec::new(),
         }
     }
 }

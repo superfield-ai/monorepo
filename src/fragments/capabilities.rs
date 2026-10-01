@@ -259,6 +259,7 @@ capability_families! {
         SetGroupName,
         SetGroupGoal,
         SetGroupCompletion,
+        SetGroupPaths,
         GroupAddFeature,
         GroupAddChild,
         AdhocStart,

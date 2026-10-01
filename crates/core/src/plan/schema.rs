@@ -678,7 +678,8 @@ impl ParallelGroupFile {
     }
 }
 
-/// One group, as it is written down: **all ten** `Group` fields.
+/// One group, as it is written down: **all eleven** `Group` fields.
+/// (`paths` is the eleventh and is optional on disk.)
 ///
 /// All ten, and the count is worth stating: `parallelizable`,
 /// `serialization_reason`, `parallel_groups` and `scout_feature_id` each have
@@ -700,6 +701,12 @@ pub struct GroupFileV1 {
     pub serialization_reason: Option<String>,
     pub parallel_groups: Vec<ParallelGroupFile>,
     pub scout_feature_id: Option<String>,
+    /// Optional, and left out of the file while empty: a group that owns no
+    /// paths writes the same bytes it always did, and a file without the key
+    /// loads as one that owns none. That is why the format version is not
+    /// bumped for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +737,8 @@ pub struct GroupFileV0 {
     #[serde(default)]
     pub scout_feature_id: Option<String>,
     #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
     pub outcome: Option<String>,
     #[serde(default)]
     pub completed_at: Option<u64>,
@@ -753,6 +762,7 @@ impl GroupFileV0 {
             serialization_reason: self.serialization_reason,
             parallel_groups: self.parallel_groups,
             scout_feature_id: self.scout_feature_id,
+            paths: self.paths,
             outcome: self.outcome,
             completed_at: self.completed_at,
         }
@@ -790,6 +800,7 @@ impl GroupFileV1 {
                 .map(ParallelGroupFile::from_parallel_group)
                 .collect(),
             scout_feature_id: group.scout_feature_id.clone(),
+            paths: group.paths.clone(),
             outcome: completed_at.map(|_| "merged".to_string()),
             completed_at,
         }
@@ -835,6 +846,7 @@ impl GroupFileV1 {
                 .map(ParallelGroupFile::into_parallel_group)
                 .collect(),
             scout_feature_id: self.scout_feature_id,
+            paths: self.paths,
         })
     }
 

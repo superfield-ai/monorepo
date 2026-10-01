@@ -1578,6 +1578,51 @@ pub fn audit_groups(
         if g.children.is_empty() {
             issues.push(format!("{}: no children", id));
         }
+        for glob in &g.paths {
+            for (other_id, other) in groups {
+                if other_id > id
+                    && !(other.archived_at.is_some() && group_complete(features, groups, other_id))
+                    && other
+                        .paths
+                        .iter()
+                        .any(|o| crate::ownership::globs_overlap(glob, o))
+                {
+                    let theirs: Vec<&str> = other
+                        .paths
+                        .iter()
+                        .filter(|o| crate::ownership::globs_overlap(glob, o))
+                        .map(|s| s.as_str())
+                        .collect();
+                    issues.push(format!(
+                        "{}: path '{}' overlaps group '{}' ({})",
+                        id,
+                        glob,
+                        other_id,
+                        theirs.join(", ")
+                    ));
+                }
+            }
+        }
+        for child in &g.children {
+            let GroupChild::Feature(fid) = child else {
+                continue;
+            };
+            let Some(f) = features.get(fid) else { continue };
+            if g.paths.is_empty() || f.status.is_done() {
+                continue;
+            }
+            for tp in &f.expected_touchpoints {
+                if !g.paths.iter().any(|p| crate::ownership::glob_covers(p, tp)) {
+                    issues.push(format!(
+                        "{}: feature '{}' touchpoint '{}' is outside the group's paths ({})",
+                        id,
+                        fid,
+                        tp,
+                        g.paths.join(", ")
+                    ));
+                }
+            }
+        }
         for dep in &g.depends_on {
             if !groups.contains_key(dep) {
                 issues.push(format!("{}: depends on nonexistent group '{}'", id, dep));

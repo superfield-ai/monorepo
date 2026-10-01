@@ -765,6 +765,39 @@
     }
 
     #[test]
+    fn audit_groups_reports_overlapping_paths_and_touchpoints_outside() {
+        let mut features = HashMap::new();
+        let mut f = make_feature("f");
+        f.expected_touchpoints = vec!["crates/b/src".to_string()];
+        features.insert("f".to_string(), f);
+        let mut groups = HashMap::new();
+        let mut a = make_group("a");
+        a.children = vec![GroupChild::Feature("f".to_string())];
+        a.paths = vec!["crates/a/**".to_string()];
+        let mut b = make_group("b");
+        b.children = vec![GroupChild::Feature("f".to_string())];
+        b.paths = vec!["crates/a/src".to_string()];
+        groups.insert("a".to_string(), a);
+        groups.insert("b".to_string(), b);
+        let issues = audit_groups(&features, &groups);
+        assert!(
+            issues.iter().any(|i| i.contains("a: path 'crates/a/**' overlaps group 'b'")),
+            "{:?}",
+            issues
+        );
+        assert!(
+            issues.iter().any(|i| i.contains("feature 'f' touchpoint 'crates/b/src' is outside")),
+            "{:?}",
+            issues
+        );
+        // Groups without paths are never reported for either.
+        groups.get_mut("a").unwrap().paths.clear();
+        groups.get_mut("b").unwrap().paths.clear();
+        let issues = audit_groups(&features, &groups);
+        assert!(!issues.iter().any(|i| i.contains("path") || i.contains("outside")), "{:?}", issues);
+    }
+
+    #[test]
     fn group_position_and_bump_to_soonest_at_three_level_nesting() {
         let mut features = HashMap::new();
         features.insert("a".to_string(), make_feature("a"));
