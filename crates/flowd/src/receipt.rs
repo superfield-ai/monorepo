@@ -1,21 +1,46 @@
-//! Dedicated Ed25519 execution receipt signing and gate verification (§7.2, §7.3).
+//! Dedicated Ed25519 execution receipt signing and gate verification
+//! (`docs/flowd-transports.md` §7.2, §7.3; `signed-receipts`).
 //!
 //! Provides:
-//! - Dedicated Ed25519 key pair management (`ReceiptKey`) for the protected executor.
-//! - Distinctness validation ensuring executor key is separate from TLS certs, SSH keys, and node keys.
-//! - Domain-separated versioned canonical signing over JCS receipt payload.
-//! - Strict gate verification against allowlisted executor keys, profiles, revocation, freshness,
-//!   exact source OID/format, required step sequence, manifest semantics, and attempt cleanup state.
+//! - The dedicated receipt key ([`ReceiptKey`]): generated on first use under
+//!   the install profile's key custody path ([`default_key_path`]), mode
+//!   `0600`, never shared with TLS, the node identity key
+//!   (`forge_core::node`) or push credentials ([`check_key_distinctness`]).
+//! - Signing of the domain-separated canonical payload
+//!   (`forge_flowd_protocol::receipt_canon`) — only for an attempt whose
+//!   state machine reached `Succeeded` with cleanup confirmed
+//!   ([`ReceiptKey::sign_attempt`]).
+//! - Verification ([`verify_receipt`]) against a project's trusted key set:
+//!   an unknown or revoked key id is refused before any signature math, and
+//!   the verdict says whether the receipt can satisfy a protected gate (a
+//!   `developer`-profile receipt verifies but cannot).
+//!
+//! ## Ed25519 implementation choice
+//!
+//! The spec names `ed25519-dalek` with `verify_strict`. This workspace
+//! already links `ring` 0.17 (the lockfile has no `ed25519-dalek`), so the
+//! receipt code uses `ring::signature::ED25519` instead of adding a second
+//! Ed25519 implementation. [`verify_strict`] is the one verification entry
+//! point: it checks lengths up front and relies on `ring`'s verifier, which
+//! rejects non-canonical `S` scalars and malformed point encodings. `ring`
+//! does not additionally reject small-order public keys the way
+//! `ed25519-dalek::verify_strict` does; here every public key comes from
+//! the operator's trusted key set, not from the receipt, so a small-order
+//! key can only be verified against if an operator lists one. Neither
+//! library has been independently qualified by this repository.
 
 use forge_flowd_protocol::{
-    AttemptRecord, AttemptStepStatus, ExecutionManifest, ExecutionReceipt, ReceiptPayload,
-    ReceiptStepResult, ReceiptVerificationError, RegisteredProject, RECEIPT_ALGORITHM,
-    RECEIPT_SCHEMA,
+    AttemptRecord, AttemptStepStatus, ExecutionManifest, ExecutionReceipt, InstallProfile,
+    ReceiptPayload, ReceiptStepResult, ReceiptVerificationError, RegisteredProject,
+    RECEIPT_ALGORITHM, RECEIPT_SCHEMA,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// File name of the receipt key under the custody directory.
+pub const RECEIPT_KEY_FILE: &str = "receipt.key";
 
 /// Hex encode byte slice to lowercase hex string.
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -43,7 +68,40 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Dedicated Ed25519 signing key for protected executor (§7.2).
+/// The key id a public key gets when none is configured: `rk-` plus the
+/// first 16 hex characters of the SHA-256 of the raw public key bytes.
+pub fn derive_key_id(public_key: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, public_key);
+    format!("rk-{}", &hex_encode(digest.as_ref())[..16])
+}
+
+/// Where the receipt key lives for an install profile when `config.yaml`
+/// names none: beside `config.yaml` for a protected install (owned by the
+/// flowd account, `0600`), under the user's config dir for a developer one.
+pub fn default_key_path(profile: InstallProfile, config_path: &Path) -> PathBuf {
+    match profile {
+        InstallProfile::Protected => config_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/etc/flowd"))
+            .join(RECEIPT_KEY_FILE),
+        InstallProfile::Developer => developer_config_dir().join("flowd").join(RECEIPT_KEY_FILE),
+    }
+}
+
+fn developer_config_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return p;
+        }
+    }
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".config"))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+}
+
+/// Dedicated Ed25519 signing key for execution receipts (§7.2).
 #[derive(Clone)]
 pub struct ReceiptKey {
     key_id: String,
@@ -52,7 +110,7 @@ pub struct ReceiptKey {
 }
 
 impl ReceiptKey {
-    /// Generate a fresh random Ed25519 key pair with random 32-byte seed.
+    /// Generate a fresh random Ed25519 key pair.
     pub fn generate(key_id: impl Into<String>, issuer: impl Into<String>) -> Result<Self, String> {
         let rng = SystemRandom::new();
         let doc = Ed25519KeyPair::generate_pkcs8(&rng)
@@ -66,7 +124,7 @@ impl ReceiptKey {
         })
     }
 
-    /// Load or construct from a 32-byte raw seed.
+    /// Construct from a 32-byte raw seed.
     pub fn from_seed(
         seed: &[u8; 32],
         key_id: impl Into<String>,
@@ -81,7 +139,8 @@ impl ReceiptKey {
         })
     }
 
-    /// Load from a file on disk (supports PKCS#8 document, raw 32-byte binary seed, or 64-char hex string).
+    /// Load from a file on disk (PKCS#8 document, raw 32-byte seed, or
+    /// 64-char hex seed).
     pub fn load(
         path: &Path,
         key_id: impl Into<String>,
@@ -89,8 +148,6 @@ impl ReceiptKey {
     ) -> Result<Self, String> {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("failed to read receipt key at {}: {}", path.display(), e))?;
-
-        // 1. Try PKCS#8
         if let Ok(kp) = Ed25519KeyPair::from_pkcs8(&bytes) {
             return Ok(Self {
                 key_id: key_id.into(),
@@ -98,15 +155,11 @@ impl ReceiptKey {
                 key_pair: Arc::new(kp),
             });
         }
-
-        // 2. Try raw 32-byte seed
         if bytes.len() == 32 {
             let mut seed = [0u8; 32];
             seed.copy_from_slice(&bytes);
             return Self::from_seed(&seed, key_id, issuer);
         }
-
-        // 3. Try hex string
         if let Ok(text) = std::str::from_utf8(&bytes) {
             let trimmed = text.trim();
             if trimmed.len() == 64 {
@@ -119,11 +172,49 @@ impl ReceiptKey {
                 }
             }
         }
-
         Err(format!(
             "unrecognized Ed25519 key format at {}; expected PKCS#8, 32-byte raw seed, or 64-char hex seed",
             path.display()
         ))
+    }
+
+    /// Load the receipt key at `path`, generating it on first use.
+    ///
+    /// A new key is written as a PKCS#8 document with mode `0600` into a
+    /// `0700` directory; the key id is [`derive_key_id`] of the public key
+    /// unless `key_id` names one. A key that already exists is never
+    /// rewritten.
+    pub fn load_or_generate(
+        path: &Path,
+        key_id: Option<&str>,
+        issuer: impl Into<String>,
+    ) -> Result<(Self, bool), String> {
+        let issuer = issuer.into();
+        if path.exists() {
+            let key = Self::load(path, "", issuer)?;
+            let id = key_id
+                .map(str::to_string)
+                .unwrap_or_else(|| derive_key_id(key.public_key_bytes()));
+            return Ok((Self { key_id: id, ..key }, false));
+        }
+        let rng = SystemRandom::new();
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|e| format!("failed to generate Ed25519 key: {}", e))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create key directory {}: {e}", dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        write_private(path, doc.as_ref())?;
+        let key = Self::load(path, "", issuer)?;
+        let id = key_id
+            .map(str::to_string)
+            .unwrap_or_else(|| derive_key_id(key.public_key_bytes()));
+        Ok((Self { key_id: id, ..key }, true))
     }
 
     pub fn key_id(&self) -> &str {
@@ -144,58 +235,44 @@ impl ReceiptKey {
         hex_encode(self.public_key_bytes())
     }
 
-    /// Sign domain-separated canonical payload.
+    /// Sign the domain-separated canonical payload.
     pub fn sign_payload(
         &self,
         payload: &ReceiptPayload,
         manifest: Option<ExecutionManifest>,
     ) -> Result<ExecutionReceipt, String> {
+        forge_flowd_protocol::receipt_canon::check_versions(payload).map_err(|e| e.to_string())?;
         let msg = payload
             .signed_message()
             .map_err(|e| format!("canonicalization error: {}", e))?;
         let sig = self.key_pair.sign(&msg);
-        let sig_hex = hex_encode(sig.as_ref());
-
         Ok(ExecutionReceipt {
-            schema: payload.schema.clone(),
-            algorithm: payload.algorithm.clone(),
-            issuer: payload.issuer.clone(),
-            key_id: payload.key_id.clone(),
-            project_id: payload.project_id.clone(),
-            source_oid: payload.source_oid.clone(),
-            object_format: payload.object_format.clone(),
-            execution_id: payload.execution_id,
-            attempt_id: payload.attempt_id,
-            manifest_digest: payload.manifest_digest.clone(),
-            policy_version: payload.policy_version.clone(),
-            required_step_results: payload.required_step_results.clone(),
-            build: payload.build.clone(),
-            platform: payload.platform.clone(),
-            execution_profile: payload.execution_profile.clone(),
-            created_at: payload.created_at,
-            started_at: payload.started_at,
-            finished_at: payload.finished_at,
-            outcome: payload.outcome.clone(),
-            cleanup_confirmed: payload.cleanup_confirmed,
-            signature: sig_hex,
+            payload: payload.clone(),
+            signature: hex_encode(sig.as_ref()),
             manifest,
         })
     }
 
-    /// Construct and sign a receipt for a successfully completed and cleaned-up attempt.
+    /// Construct and sign a receipt for one whole attempt that reached
+    /// `Succeeded` with its cleanup confirmed. Any other state, or an
+    /// unconfirmed cleanup, is refused: a receipt is passing evidence.
     pub fn sign_attempt(
         &self,
         record: &AttemptRecord,
         now: u64,
         cleanup_confirmed: bool,
     ) -> Result<ExecutionReceipt, String> {
-        // Passing evidence only from a confirmed Succeeded attempt: never
-        // from Reconciling, Unknown, or anything still in flight.
         if !record.state().may_emit_success() {
             return Err(format!(
                 "refusing to sign a receipt: attempt {} is {}, not succeeded",
                 record.execution_id,
                 record.state()
+            ));
+        }
+        if !cleanup_confirmed {
+            return Err(format!(
+                "refusing to sign a receipt: attempt {} succeeded but its cleanup is not confirmed",
+                record.execution_id
             ));
         }
         let step_results: Vec<ReceiptStepResult> = record
@@ -209,18 +286,31 @@ impl ReceiptKey {
                 finished_at: s.finished_at.unwrap_or(0),
             })
             .collect();
-
+        let execution_profile = if record.execution_profile.is_empty() {
+            record.manifest.execution_profile.clone()
+        } else {
+            record.execution_profile.clone()
+        };
         let payload = ReceiptPayload {
             schema: RECEIPT_SCHEMA.to_string(),
             algorithm: RECEIPT_ALGORITHM.to_string(),
+            canon_version: forge_flowd_protocol::jcs::JCS_VERSION,
             issuer: self.issuer.clone(),
             key_id: self.key_id.clone(),
             project_id: record.project_id.clone(),
             source_oid: record.manifest.source_oid.clone(),
             object_format: record.manifest.object_format.clone(),
+            expected_trunk_oid: record
+                .manifest
+                .candidate
+                .as_ref()
+                .and_then(|c| c.destination_oid.clone())
+                .unwrap_or_default(),
             execution_id: record.execution_id,
             attempt_id: record.execution_id,
             manifest_digest: record.manifest_digest.clone(),
+            manifest_format: record.manifest.format,
+            manifest_schema: record.manifest.schema.clone(),
             policy_version: record.manifest.policy_version.clone(),
             required_step_results: step_results,
             build: record.manifest.build.clone(),
@@ -230,21 +320,42 @@ impl ReceiptKey {
                 .as_ref()
                 .map(|b| b.platform.clone())
                 .unwrap_or_else(|| "linux/amd64".to_string()),
-            execution_profile: record.manifest.execution_profile.clone(),
+            execution_profile,
+            install_profile: record.profile,
             created_at: now,
             started_at: record.started_at.unwrap_or(record.created_at),
             finished_at: record.finished_at.unwrap_or(now),
             outcome: "succeeded".to_string(),
             cleanup_confirmed,
         };
-
-        // Public manifest published alongside without secrets (§7.2)
-        let public_manifest = Some(record.manifest.clone());
-        self.sign_payload(&payload, public_manifest)
+        // Public manifest published alongside without secrets (§7.2).
+        self.sign_payload(&payload, Some(record.manifest.clone()))
     }
 }
 
-/// Validate that the receipt key is distinct from TLS credentials, trunk-push SSH key, and node pairing keys (§7.2, AC1).
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("cannot create receipt key {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("cannot write receipt key {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes)
+        .map_err(|e| format!("cannot write receipt key {}: {e}", path.display()))
+}
+
+/// Validate that the receipt key is distinct from TLS credentials, the
+/// trunk-push key, and the node identity key (§7.2).
 pub fn check_key_distinctness(
     receipt_key_path: Option<&Path>,
     tls_cert_path: Option<&Path>,
@@ -255,7 +366,6 @@ pub fn check_key_distinctness(
     let Some(rk) = receipt_key_path else {
         return Ok(());
     };
-
     let rk_canonical = rk.canonicalize().unwrap_or_else(|_| rk.to_path_buf());
     let mut others = Vec::new();
     if let Some(p) = tls_cert_path {
@@ -268,9 +378,8 @@ pub fn check_key_distinctness(
         others.push(("Trunk push SSH key", p));
     }
     if let Some(p) = node_key_path {
-        others.push(("Node pairing key", p));
+        others.push(("Node identity key", p));
     }
-
     for (desc, other) in others {
         let other_canonical = other.canonicalize().unwrap_or_else(|_| other.to_path_buf());
         if rk_canonical == other_canonical {
@@ -281,8 +390,6 @@ pub fn check_key_distinctness(
                 other.display()
             ));
         }
-
-        // Compare contents if both exist
         if let (Ok(rk_bytes), Ok(other_bytes)) = (std::fs::read(rk), std::fs::read(other)) {
             if !rk_bytes.is_empty() && rk_bytes == other_bytes {
                 return Err(format!(
@@ -294,132 +401,191 @@ pub fn check_key_distinctness(
             }
         }
     }
-
     Ok(())
 }
 
-/// Verify an execution receipt against registered project gate policy (§7.2, §7.3, AC3, AC4, AC5).
+/// Strict Ed25519 verification of `signature` over `message` under the raw
+/// 32-byte `public_key`. See the module doc for what "strict" covers here.
+pub fn verify_strict(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), String> {
+    if public_key.len() != 32 {
+        return Err(format!(
+            "public key must be 32 bytes, got {}",
+            public_key.len()
+        ));
+    }
+    if signature.len() != 64 {
+        return Err(format!(
+            "signature must be 64 bytes, got {}",
+            signature.len()
+        ));
+    }
+    UnparsedPublicKey::new(&ED25519, public_key)
+        .verify(message, signature)
+        .map_err(|_| "Ed25519 signature verification failed".to_string())
+}
+
+/// What a verified receipt establishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptVerdict {
+    pub key_id: String,
+    pub install_profile: InstallProfile,
+    /// `true` only for a receipt issued by a protected install profile; a
+    /// `developer` receipt verifies but cannot satisfy a protected gate.
+    pub satisfies_protected: bool,
+    /// `sha256:` digest of the canonical payload.
+    pub digest: String,
+}
+
+/// Verify an execution receipt against a registered project's trusted key
+/// set and gate policy (§7.2, §7.3).
+///
+/// `expected_trunk_oid`, when given, must equal the receipt's bound trunk
+/// tip unless the receipt bound none (empty).
 pub fn verify_receipt(
     receipt: &ExecutionReceipt,
     project: &RegisteredProject,
     expected_source_oid: &str,
     expected_object_format: &str,
+    expected_trunk_oid: Option<&str>,
     now: u64,
-) -> Result<(), ReceiptVerificationError> {
-    // 1. Schema check
-    if receipt.schema != RECEIPT_SCHEMA {
-        return Err(ReceiptVerificationError::UnsupportedSchema(
-            receipt.schema.clone(),
-        ));
-    }
+) -> Result<ReceiptVerdict, ReceiptVerificationError> {
+    use forge_flowd_protocol::receipt_canon::ReceiptCanonError;
+    let p = &receipt.payload;
 
-    // 2. Algorithm check
-    if receipt.algorithm != RECEIPT_ALGORITHM {
-        return Err(ReceiptVerificationError::UnsupportedAlgorithm(
-            receipt.algorithm.clone(),
-        ));
-    }
+    // 1. Versions: schema, algorithm, canonicalizer.
+    forge_flowd_protocol::receipt_canon::check_versions(p).map_err(|e| match e {
+        ReceiptCanonError::UnsupportedSchema(s) => ReceiptVerificationError::UnsupportedSchema(s),
+        ReceiptCanonError::UnsupportedAlgorithm(a) => {
+            ReceiptVerificationError::UnsupportedAlgorithm(a)
+        }
+        ReceiptCanonError::UnsupportedCanonVersion(v) => {
+            ReceiptVerificationError::UnsupportedCanonVersion(v)
+        }
+        other => ReceiptVerificationError::Canonicalization(other.to_string()),
+    })?;
 
-    // 3. Revocation check
-    if let Some(revoked) = project
-        .revoked_keys
-        .iter()
-        .find(|r| r.key_id == receipt.key_id)
-    {
+    // 2. Trusted key set: revoked first, then allowlisted; an unknown key id
+    //    is refused before any signature is examined.
+    if let Some(revoked) = project.revoked_keys.iter().find(|r| r.key_id == p.key_id) {
         return Err(ReceiptVerificationError::KeyRevoked {
             key_id: revoked.key_id.clone(),
             revoked_at: revoked.revoked_at,
             reason: revoked.reason.clone(),
         });
     }
-
-    // 4. Allowlist check
     let trusted = project
         .trusted_executors
         .iter()
-        .find(|t| t.key_id == receipt.key_id)
-        .ok_or_else(|| ReceiptVerificationError::UntrustedExecutor(receipt.key_id.clone()))?;
+        .find(|t| t.key_id == p.key_id)
+        .ok_or_else(|| ReceiptVerificationError::UntrustedExecutor(p.key_id.clone()))?;
 
-    // 5. Profile allowlist check
+    // 3. Signature, before any semantic check: nothing below is trusted
+    //    until the bytes are known to be the issuer's.
+    let pk_bytes = hex_decode(&trusted.public_key).map_err(|e| {
+        ReceiptVerificationError::InvalidSignature(format!("invalid public key hex: {}", e))
+    })?;
+    let signed_msg = receipt
+        .signed_message()
+        .map_err(|e| ReceiptVerificationError::Canonicalization(e.to_string()))?;
+    let sig_bytes = hex_decode(&receipt.signature).map_err(|e| {
+        ReceiptVerificationError::InvalidSignature(format!("invalid signature hex: {}", e))
+    })?;
+    verify_strict(&pk_bytes, &signed_msg, &sig_bytes)
+        .map_err(ReceiptVerificationError::InvalidSignature)?;
+
+    // 4. Profile allowlist.
     if !trusted.allowed_profiles.is_empty()
-        && !trusted
-            .allowed_profiles
-            .contains(&receipt.execution_profile)
+        && !trusted.allowed_profiles.contains(&p.execution_profile)
     {
         return Err(ReceiptVerificationError::DisallowedProfile {
-            profile: receipt.execution_profile.clone(),
-            key_id: receipt.key_id.clone(),
+            profile: p.execution_profile.clone(),
+            key_id: p.key_id.clone(),
         });
     }
 
-    // 6. Freshness check
+    // 5. Freshness.
     if let Some(max_age) = project.receipt_freshness_seconds {
-        // Clock skew tolerance: 300 seconds
-        if receipt.created_at > now.saturating_add(300) {
+        if p.created_at > now.saturating_add(300) {
             return Err(ReceiptVerificationError::FutureTimestamp {
-                created_at: receipt.created_at,
+                created_at: p.created_at,
                 now,
             });
         }
-        if now > receipt.created_at.saturating_add(max_age) {
+        if now > p.created_at.saturating_add(max_age) {
             return Err(ReceiptVerificationError::StaleReceipt {
-                created_at: receipt.created_at,
+                created_at: p.created_at,
                 now,
                 max_age,
             });
         }
     }
 
-    // 7. Project and object bindings
-    if receipt.project_id != project.project_id {
+    // 6. Project, candidate object and trunk bindings.
+    if p.project_id != project.project_id {
         return Err(ReceiptVerificationError::ProjectMismatch {
-            receipt_project: receipt.project_id.clone(),
+            receipt_project: p.project_id.clone(),
             expected_project: project.project_id.clone(),
         });
     }
-    if receipt.source_oid != expected_source_oid {
+    if p.source_oid != expected_source_oid {
         return Err(ReceiptVerificationError::SourceMismatch {
-            receipt_oid: receipt.source_oid.clone(),
+            receipt_oid: p.source_oid.clone(),
             expected_oid: expected_source_oid.to_string(),
         });
     }
-    if receipt.object_format != expected_object_format {
+    if p.object_format != expected_object_format {
         return Err(ReceiptVerificationError::ObjectFormatMismatch {
-            receipt_format: receipt.object_format.clone(),
+            receipt_format: p.object_format.clone(),
             expected_format: expected_object_format.to_string(),
         });
     }
+    if let Some(expected_trunk) = expected_trunk_oid {
+        if !p.expected_trunk_oid.is_empty()
+            && !expected_trunk.is_empty()
+            && p.expected_trunk_oid != expected_trunk
+        {
+            return Err(ReceiptVerificationError::TrunkMismatch {
+                receipt_trunk: p.expected_trunk_oid.clone(),
+                expected_trunk: expected_trunk.to_string(),
+            });
+        }
+    }
 
-    // 8. Outcome and cleanup checks
-    if receipt.outcome != "succeeded" {
+    // 7. Outcome and cleanup.
+    if p.outcome != "succeeded" {
         return Err(ReceiptVerificationError::OutcomeNotSucceeded(
-            receipt.outcome.clone(),
+            p.outcome.clone(),
         ));
     }
-    if !receipt.cleanup_confirmed {
+    if !p.cleanup_confirmed {
         return Err(ReceiptVerificationError::CleanupNotConfirmed);
     }
 
-    // 9. Public manifest semantics
+    // 8. The accompanying manifest against the receipt and current policy.
     let manifest = receipt
         .manifest
         .as_ref()
         .ok_or(ReceiptVerificationError::ManifestMissing)?;
-
     if !manifest.gate_eligible {
         return Err(ReceiptVerificationError::NotGateEligible);
     }
-
     let computed_digest = manifest
         .digest()
         .map_err(|e| ReceiptVerificationError::Canonicalization(e.to_string()))?;
-    if receipt.manifest_digest != computed_digest {
+    if p.manifest_digest != computed_digest {
         return Err(ReceiptVerificationError::ManifestDigestMismatch {
-            receipt_digest: receipt.manifest_digest.clone(),
+            receipt_digest: p.manifest_digest.clone(),
             computed_digest,
         });
     }
-
+    if p.manifest_format != manifest.format || p.manifest_schema != manifest.schema {
+        return Err(ReceiptVerificationError::ManifestFormatMismatch {
+            receipt_format: p.manifest_format,
+            receipt_schema: p.manifest_schema.clone(),
+            manifest_format: manifest.format,
+            manifest_schema: manifest.schema.clone(),
+        });
+    }
     if manifest.project_id != project.project_id {
         return Err(ReceiptVerificationError::ProjectMismatch {
             receipt_project: manifest.project_id.clone(),
@@ -438,14 +604,12 @@ pub fn verify_receipt(
             expected_format: expected_object_format.to_string(),
         });
     }
-
-    if receipt.policy_version != project.policy_version {
+    if p.policy_version != project.policy_version {
         return Err(ReceiptVerificationError::PolicyVersionMismatch {
-            receipt_version: receipt.policy_version.clone(),
+            receipt_version: p.policy_version.clone(),
             expected_version: project.policy_version.clone(),
         });
     }
-
     if manifest.policy_version != project.policy_version {
         return Err(ReceiptVerificationError::PolicyVersionMismatch {
             receipt_version: manifest.policy_version.clone(),
@@ -453,32 +617,28 @@ pub fn verify_receipt(
         });
     }
 
-    // 10. Required steps verification
+    // 9. Required steps: the registered sequence, from this one attempt.
     let expected_step_ids: Vec<String> = project
         .gate_workflow
         .steps
         .iter()
         .map(|s| s.id.clone())
         .collect();
-    let receipt_step_ids: Vec<String> = receipt
+    let receipt_step_ids: Vec<String> = p
         .required_step_results
         .iter()
         .map(|s| s.step_id.clone())
         .collect();
-
     if expected_step_ids != receipt_step_ids {
         return Err(ReceiptVerificationError::StepSequenceMismatch {
-            expected: expected_step_ids.clone(),
-            got: receipt_step_ids.clone(),
+            expected: expected_step_ids,
+            got: receipt_step_ids,
         });
     }
-
-    let require_command_match = project.policy_adoption.is_none()
-        || !project
-            .policy_adoption
-            .as_ref()
-            .unwrap()
-            .adopt_source_workflow;
+    let require_command_match = project
+        .policy_adoption
+        .as_ref()
+        .is_none_or(|rule| !rule.adopt_source_workflow);
     if require_command_match {
         for expected_step in &project.gate_workflow.steps {
             if let Some(m_step) = manifest.steps.iter().find(|s| s.id == expected_step.id) {
@@ -492,8 +652,7 @@ pub fn verify_receipt(
             }
         }
     }
-
-    for step in &receipt.required_step_results {
+    for step in &p.required_step_results {
         if step.status != AttemptStepStatus::Succeeded || step.exit_code != Some(0) {
             return Err(ReceiptVerificationError::StepNotSucceeded {
                 step_id: step.step_id.clone(),
@@ -503,252 +662,53 @@ pub fn verify_receipt(
         }
     }
 
-    // 11. Build provenance alignment
-    if receipt.build != manifest.build {
+    // 10. Build provenance alignment.
+    if p.build != manifest.build {
         return Err(ReceiptVerificationError::BuildProvenanceMismatch {
-            receipt_build: Box::new(receipt.build.clone()),
+            receipt_build: Box::new(p.build.clone()),
             manifest_build: Box::new(manifest.build.clone()),
         });
     }
 
-    // 12. Ed25519 signature verification
-    let pk_bytes = hex_decode(&trusted.public_key).map_err(|e| {
-        ReceiptVerificationError::InvalidSignature(format!("invalid public key hex: {}", e))
-    })?;
-    let unparsed = UnparsedPublicKey::new(&ED25519, &pk_bytes);
-    let signed_msg = receipt
-        .signed_message()
+    let digest = receipt
+        .digest()
         .map_err(|e| ReceiptVerificationError::Canonicalization(e.to_string()))?;
-    let sig_bytes = hex_decode(&receipt.signature).map_err(|e| {
-        ReceiptVerificationError::InvalidSignature(format!("invalid signature hex: {}", e))
-    })?;
+    Ok(ReceiptVerdict {
+        key_id: p.key_id.clone(),
+        install_profile: p.install_profile,
+        satisfies_protected: p.install_profile == InstallProfile::Protected,
+        digest,
+    })
+}
 
-    unparsed.verify(&signed_msg, &sig_bytes).map_err(|e| {
-        ReceiptVerificationError::InvalidSignature(format!(
-            "Ed25519 signature verification failed: {}",
-            e
-        ))
-    })?;
-
-    Ok(())
+/// [`verify_receipt`] plus the protected-gate rule: a receipt that verifies
+/// but was issued by a `developer` install cannot satisfy a protected gate.
+pub fn verify_receipt_for_gate(
+    receipt: &ExecutionReceipt,
+    project: &RegisteredProject,
+    expected_source_oid: &str,
+    expected_object_format: &str,
+    expected_trunk_oid: Option<&str>,
+    now: u64,
+    gate_profile: InstallProfile,
+) -> Result<ReceiptVerdict, ReceiptVerificationError> {
+    let verdict = verify_receipt(
+        receipt,
+        project,
+        expected_source_oid,
+        expected_object_format,
+        expected_trunk_oid,
+        now,
+    )?;
+    if gate_profile == InstallProfile::Protected && !verdict.satisfies_protected {
+        return Err(ReceiptVerificationError::InstallProfileNotProtected(
+            verdict.install_profile.as_str().to_string(),
+        ));
+    }
+    Ok(verdict)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use forge_flowd_protocol::{
-        AncestryRule, ManifestStep, OperationId, RegisteredWorkflow, RevokedKey, TrustedExecutor,
-    };
-
-    fn sample_project(key_id: &str, pk_hex: &str) -> RegisteredProject {
-        RegisteredProject {
-            project_id: "ctl".to_string(),
-            repository: "/var/lib/flowd/repos/ctl".to_string(),
-            protected_destination: "refs/heads/main".to_string(),
-            allowed_staging_refs: vec!["refs/staging/*".to_string()],
-            gate_workflow: RegisteredWorkflow {
-                name: "ci".to_string(),
-                steps: vec![
-                    ManifestStep {
-                        id: "build".to_string(),
-                        command: "cargo build".to_string(),
-                        timeout_seconds: Some(600),
-                    },
-                    ManifestStep {
-                        id: "test".to_string(),
-                        command: "cargo test".to_string(),
-                        timeout_seconds: Some(1200),
-                    },
-                ],
-            },
-            policy_adoption: None,
-            execution_profile: "ci-unprivileged".to_string(),
-            image: "rust:1.80".to_string(),
-            builder_image: "docker:cli".to_string(),
-            builder_platform: "linux/amd64".to_string(),
-            secrets: Vec::new(),
-            mounts: Vec::new(),
-            network_rules: Vec::new(),
-            allowed_parameters: Vec::new(),
-            defaults: forge_flowd_protocol::ManifestDefaults {
-                max_runtime_seconds: 3600,
-                lease_seconds: 600,
-                max_attempt_duration_seconds: 14400,
-            },
-            runtime_limits: forge_flowd_protocol::ResourceLimits::default(),
-            policy_version: "v1".to_string(),
-            allow_submodules: false,
-            trusted_executors: vec![TrustedExecutor {
-                key_id: key_id.to_string(),
-                public_key: pk_hex.to_string(),
-                allowed_profiles: vec!["ci-unprivileged".to_string()],
-            }],
-            revoked_keys: Vec::new(),
-            receipt_freshness_seconds: Some(86400),
-            ancestry_rule: Some(AncestryRule::FastForwardOrMerge),
-        }
-    }
-
-    #[test]
-    fn receipt_key_generation_signing_and_verification() {
-        let key = ReceiptKey::generate("exec-key-1", "node-1/executor").unwrap();
-        let project = sample_project("exec-key-1", &key.public_key_hex());
-
-        let source_oid = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-        let manifest = ExecutionManifest {
-            project_id: "ctl".to_string(),
-            source_oid: source_oid.to_string(),
-            object_format: "sha1".to_string(),
-            gate_eligible: true,
-            required_step_ids: vec!["build".to_string(), "test".to_string()],
-            steps: vec![
-                ManifestStep {
-                    id: "build".to_string(),
-                    command: "cargo build".to_string(),
-                    timeout_seconds: Some(600),
-                },
-                ManifestStep {
-                    id: "test".to_string(),
-                    command: "cargo test".to_string(),
-                    timeout_seconds: Some(1200),
-                },
-            ],
-            execution_profile: "ci-unprivileged".to_string(),
-            policy_version: "v1".to_string(),
-            ..ExecutionManifest::default()
-        };
-        let manifest_digest = manifest.digest().unwrap();
-
-        let payload = ReceiptPayload {
-            schema: RECEIPT_SCHEMA.to_string(),
-            algorithm: RECEIPT_ALGORITHM.to_string(),
-            issuer: key.issuer().to_string(),
-            key_id: key.key_id().to_string(),
-            project_id: "ctl".to_string(),
-            source_oid: source_oid.to_string(),
-            object_format: "sha1".to_string(),
-            execution_id: OperationId::new(),
-            attempt_id: OperationId::new(),
-            manifest_digest,
-            policy_version: "v1".to_string(),
-            required_step_results: vec![
-                ReceiptStepResult {
-                    step_id: "build".to_string(),
-                    status: AttemptStepStatus::Succeeded,
-                    exit_code: Some(0),
-                    started_at: 100,
-                    finished_at: 150,
-                },
-                ReceiptStepResult {
-                    step_id: "test".to_string(),
-                    status: AttemptStepStatus::Succeeded,
-                    exit_code: Some(0),
-                    started_at: 151,
-                    finished_at: 200,
-                },
-            ],
-            build: None,
-            platform: "linux/amd64".to_string(),
-            execution_profile: "ci-unprivileged".to_string(),
-            created_at: 210,
-            started_at: 90,
-            finished_at: 205,
-            outcome: "succeeded".to_string(),
-            cleanup_confirmed: true,
-        };
-
-        let receipt = key.sign_payload(&payload, Some(manifest)).unwrap();
-
-        // Verification succeeds
-        verify_receipt(&receipt, &project, source_oid, "sha1", 215).unwrap();
-
-        // 1. Altered signature fails
-        let mut bad_sig = receipt.clone();
-        bad_sig.signature = hex_encode(&[0xaa; 64]);
-        assert!(matches!(
-            verify_receipt(&bad_sig, &project, source_oid, "sha1", 215),
-            Err(ReceiptVerificationError::InvalidSignature(_))
-        ));
-
-        // 2. Tampered source OID fails
-        let mut tampered = receipt.clone();
-        tampered.source_oid = "0000000000000000000000000000000000000000".to_string();
-        assert!(matches!(
-            verify_receipt(&tampered, &project, source_oid, "sha1", 215),
-            Err(ReceiptVerificationError::SourceMismatch { .. })
-        ));
-
-        // 3. Stale receipt fails
-        assert!(matches!(
-            verify_receipt(&receipt, &project, source_oid, "sha1", 210 + 90000),
-            Err(ReceiptVerificationError::StaleReceipt { .. })
-        ));
-
-        // 4. Revoked key fails
-        let mut revoked_project = project.clone();
-        revoked_project.revoked_keys.push(RevokedKey {
-            key_id: "exec-key-1".to_string(),
-            revoked_at: 200,
-            reason: "emergency key rotation".to_string(),
-        });
-        assert!(matches!(
-            verify_receipt(&receipt, &revoked_project, source_oid, "sha1", 215),
-            Err(ReceiptVerificationError::KeyRevoked { .. })
-        ));
-
-        // 5. Developer mutable-workspace run (not gate-eligible) fails
-        let mut non_gate_receipt = receipt.clone();
-        let mut non_gate_manifest = non_gate_receipt.manifest.take().unwrap();
-        non_gate_manifest.gate_eligible = false;
-        non_gate_receipt.manifest = Some(non_gate_manifest);
-        assert!(matches!(
-            verify_receipt(&non_gate_receipt, &project, source_oid, "sha1", 215),
-            Err(ReceiptVerificationError::NotGateEligible)
-        ));
-
-        // 6. Cleanup not confirmed fails
-        let mut no_cleanup = receipt.clone();
-        no_cleanup.cleanup_confirmed = false;
-        assert!(matches!(
-            verify_receipt(&no_cleanup, &project, source_oid, "sha1", 215),
-            Err(ReceiptVerificationError::CleanupNotConfirmed)
-        ));
-
-        // 7. Policy version mismatch fails (e.g. updating project policy to v2)
-        let mut v2_project = project.clone();
-        v2_project.policy_version = "v2".to_string();
-        assert!(matches!(
-            verify_receipt(&receipt, &v2_project, source_oid, "sha1", 215),
-            Err(ReceiptVerificationError::PolicyVersionMismatch { .. })
-        ));
-
-        // 8. Command mismatch fails (e.g. changed test command in policy without updating version)
-        let mut modified_cmd_project = project.clone();
-        modified_cmd_project.gate_workflow.steps[1].command = "cargo test --release".to_string();
-        assert!(matches!(
-            verify_receipt(&receipt, &modified_cmd_project, source_oid, "sha1", 215),
-            Err(ReceiptVerificationError::StepCommandMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn key_distinctness_enforcement() {
-        let temp = tempfile::tempdir().unwrap();
-        let rk = temp.path().join("receipt.key");
-        let tls = temp.path().join("tls.key");
-        let ssh = temp.path().join("id_ed25519");
-
-        std::fs::write(&rk, "key-material-1").unwrap();
-        std::fs::write(&tls, "key-material-2").unwrap();
-        std::fs::write(&ssh, "key-material-1").unwrap(); // Duplicate!
-
-        // Distinct check between rk and tls passes
-        assert!(check_key_distinctness(Some(&rk), None, Some(&tls), None, None).is_ok());
-
-        // Same path fails
-        assert!(check_key_distinctness(Some(&rk), None, Some(&rk), None, None).is_err());
-
-        // Duplicate content fails
-        assert!(check_key_distinctness(Some(&rk), None, None, Some(&ssh), None).is_err());
-    }
+    include!("receipt_tests.rs");
 }

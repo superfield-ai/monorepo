@@ -966,12 +966,46 @@ impl AttemptEngine {
             )));
         }
         let object_format = self.object_format(&clone, &request.candidate_oid)?;
+        // `signed-receipts`: the destination's tip at verification time is
+        // the expected trunk the receipt binds. A destination that cannot be
+        // fetched (no tip yet) leaves the binding empty; the gate's own CAS
+        // against the live ref still applies.
+        let destination_oid = {
+            let fetch = forge_git::run_in(
+                "git",
+                &[
+                    "-C",
+                    clone_str,
+                    "fetch",
+                    &project.repository,
+                    &request.destination_ref,
+                ],
+                None,
+            );
+            if fetch.exit_ok {
+                let rev = forge_git::run_in(
+                    "git",
+                    &[
+                        "-C",
+                        clone_str,
+                        "rev-parse",
+                        "--verify",
+                        "FETCH_HEAD^{commit}",
+                    ],
+                    None,
+                );
+                rev.exit_ok.then(|| rev.stdout.trim().to_string())
+            } else {
+                None
+            }
+        };
         Ok(CandidateBinding {
             destination_ref: request.destination_ref.clone(),
             staging_ref: request.staging_ref.clone(),
             candidate_oid: request.candidate_oid.clone(),
             object_format,
             verified_at: request.now,
+            destination_oid,
         })
     }
 

@@ -1869,14 +1869,21 @@ fn attempt_succeeded_signs_and_attaches_execution_receipt() {
     assert_eq!(attempt.status, AttemptStatus::Succeeded);
 
     let receipt = attempt.receipt.expect("receipt must be attached on success");
-    assert_eq!(receipt.key_id, "exec-key-1");
-    assert_eq!(receipt.issuer, "flowd-test-node");
-    assert_eq!(receipt.source_oid, head_oid);
-    assert_eq!(receipt.outcome, "succeeded");
-    assert!(receipt.cleanup_confirmed);
+    assert_eq!(receipt.payload.key_id, "exec-key-1");
+    assert_eq!(receipt.payload.issuer, "flowd-test-node");
+    assert_eq!(receipt.payload.source_oid, head_oid);
+    assert_eq!(receipt.payload.outcome, "succeeded");
+    assert_eq!(receipt.payload.attempt_id, op_id);
+    assert_eq!(receipt.payload.install_profile, forge_flowd_protocol::InstallProfile::Developer);
+    assert!(receipt.payload.cleanup_confirmed);
 
-    crate::receipt::verify_receipt(&receipt, &project_def, &head_oid, "sha1", 1010)
-        .expect("signed receipt must pass gate verification");
+    let verdict =
+        crate::receipt::verify_receipt(&receipt, &project_def, &head_oid, "sha1", None, 1010)
+            .expect("signed receipt must pass gate verification");
+    assert!(
+        !verdict.satisfies_protected,
+        "a developer-profile engine issues receipts that verify but do not satisfy protected policy"
+    );
 }
 
 

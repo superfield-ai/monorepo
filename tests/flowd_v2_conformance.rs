@@ -11,9 +11,9 @@ use forge_flowd_client::{
     SupportMatrix,
 };
 use forge_flowd_protocol::{
-    jcs, AttemptStepStatus, BearerToken, ExecutionManifest, ManifestStep, OperationId,
-    ReceiptPayload, ReceiptStepResult, SessionContext, EXECUTION_MANIFEST_FORMAT,
-    EXECUTION_MANIFEST_SCHEMA, RECEIPT_ALGORITHM, RECEIPT_DOMAIN_PREFIX, RECEIPT_SCHEMA,
+    jcs, AttemptStepStatus, BearerToken, ExecutionManifest, ManifestStep, ReceiptStepResult,
+    SessionContext, EXECUTION_MANIFEST_FORMAT, EXECUTION_MANIFEST_SCHEMA, RECEIPT_ALGORITHM,
+    RECEIPT_DOMAIN_PREFIX, RECEIPT_SCHEMA,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -227,38 +227,28 @@ fn test_canonical_schemas_and_test_vectors() {
     assert!(manifest_canonical.contains(r#""format":1"#));
 
     // C. ExecutionReceipt canonical schema & domain separation prefix
-    assert_eq!(RECEIPT_SCHEMA, "flowd.execution-receipt.v1");
+    // (`signed-receipts`: payload v2, golden vectors pinned in
+    // `forge_flowd_protocol::receipt_canon`).
+    assert_eq!(RECEIPT_SCHEMA, "flowd.execution-receipt.v2");
     assert_eq!(RECEIPT_ALGORITHM, "ed25519");
-    assert_eq!(RECEIPT_DOMAIN_PREFIX, b"flowd.execution-receipt.v1\0");
+    assert_eq!(RECEIPT_DOMAIN_PREFIX, b"flowd.execution-receipt.v2\0");
 
-    let payload = ReceiptPayload {
-        schema: RECEIPT_SCHEMA.to_string(),
-        algorithm: RECEIPT_ALGORITHM.to_string(),
-        issuer: "executor-node-1".to_string(),
-        key_id: "key-ed25519-node-1".to_string(),
-        project_id: "ctl".to_string(),
-        source_oid: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string(),
-        object_format: "sha1".to_string(),
-        execution_id: OperationId::new(),
-        attempt_id: OperationId::new(),
-        manifest_digest: digest,
-        policy_version: "v2.0.0".to_string(),
-        required_step_results: vec![ReceiptStepResult {
-            step_id: "test".to_string(),
-            status: AttemptStepStatus::Succeeded,
-            exit_code: Some(0),
-            started_at: 1727200000,
-            finished_at: 1727200050,
-        }],
-        build: None,
-        platform: "linux-x86_64".to_string(),
-        execution_profile: "ci-unprivileged".to_string(),
-        created_at: 1727200055,
+    let mut payload = forge_flowd_protocol::receipt_canon::vectors::fixed_payload();
+    payload.manifest_digest = digest;
+    payload.policy_version = "v2.0.0".to_string();
+    payload.required_step_results = vec![ReceiptStepResult {
+        step_id: "test".to_string(),
+        status: AttemptStepStatus::Succeeded,
+        exit_code: Some(0),
         started_at: 1727200000,
         finished_at: 1727200050,
-        outcome: "succeeded".to_string(),
-        cleanup_confirmed: true,
-    };
+    }];
+    assert_eq!(
+        forge_flowd_protocol::receipt_canon::vectors::fixed_payload()
+            .digest()
+            .unwrap(),
+        forge_flowd_protocol::receipt_canon::vectors::GOLDEN_DIGEST
+    );
 
     let signed_msg = payload.signed_message().expect("signed message builds");
     assert!(signed_msg.starts_with(RECEIPT_DOMAIN_PREFIX));
