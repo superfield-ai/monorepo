@@ -155,10 +155,18 @@ Owner: `platform`, `melt`, and `ctl`.
 2. Create the monorepo forgectl plan by running the first `forgectl add-feature` from the monorepo root. There is no `init`. Add a `.forgectl.yaml` naming the workspace test command plus `bash platform/tests/git_roundtrip.sh` as the CI command. Create one group per product. Do not import anything from `ctl.plan`. See the two-instance rule in section 4.
 3. Add the dependency lint and make it part of CI.
 4. File the first three features: `melt-contribution-rule`, `melt-http-seam`, `loop-acceptance-one`.
-5. Run `loop-acceptance-one` through `workctl run --forge forgectl --vendor claude` in a sandbox, using the Claude Code CLI. It changes one line of Platform documentation. Record the run: plan revision, agent transcript location, CI result, merge commit, mirror push, and whether evidence was advisory or protected.
-6. Every gap hit in step 5 becomes a `ctl` feature. Six are already proposed in ctl's own plan, in the group `monorepo-consumer`, all awaiting ctl's triage: `workspace-release-build`, `group-path-ownership`, `path-scoped-ci`, `sparse-group-worktrees`, `product-release-tags`, and `sandboxed-cli-login`. Three dependency edges are recorded in the plan: `path-scoped-ci` and `sparse-group-worktrees` wait on `group-path-ownership`, and `product-release-tags` waits on `conditional-candidate-push`. Earlier candidates that ctl has since finished, `workctl-status` and `workctl-vendor-failover`, need no new feature. The unfinished flowd work, such as conditional candidate push and signed receipts, is already in ctl's plan.
+5. Deferred. `loop-acceptance-one` runs one documentation change through `workctl run --forge forgectl --vendor claude` in a sandbox. Do not use `workctl` here until every feature in ctl's `monorepo-consumer` group is built. Until then all work is tracked and executed through this repository's own forgectl plan, by hand.
+6. Every gap hit in step 5 becomes a `ctl` feature. Seven are proposed in ctl's own plan, in the group `monorepo-consumer`, and promoted ahead of other ready work: `workspace-release-build`, `group-path-ownership`, `path-scoped-ci`, `sparse-group-worktrees`, `product-release-tags`, `sandboxed-cli-login`, and `consumer-first-gate`. Three dependency edges are recorded in the plan: `path-scoped-ci` and `sparse-group-worktrees` wait on `group-path-ownership`, and `product-release-tags` waits on `conditional-candidate-push`. Earlier candidates that ctl has since finished, `workctl-status` and `workctl-vendor-failover`, need no new feature. The unfinished flowd work, such as conditional candidate push and signed receipts, is already in ctl's plan.
 
-Exit: one merged monorepo commit with a recorded end-to-end run and a mirror push. Until then, describe the harness as a target.
+Exit, revised: the forgectl-only loop is proven. The feature `ci-gates-script` went through claim, worktree, `sync-all`, `check-merge-ready`, and `merge-feature --no-push` on 1 October 2026, and trunk was pushed by hand. Its CI ran the fast gates in the confined CI image under a flowd daemon that runs as the developer's own user, so the evidence is advisory, not protected. The workctl exit test stays open until `loop-acceptance-one` runs.
+
+What the first run taught, and how to repeat it:
+
+- **Config on trunk first.** The gate is pinned to trunk's CI definition, so `.forgectl.yaml` and `ci/Dockerfile` had to land on trunk in a bootstrap commit before any feature could pass. ctl's `consumer-first-gate` covers this.
+- **Run from the worktree.** `sync-all` run from a feature worktree picks up that branch's config. Run it from the main checkout once trunk has the config.
+- **flowd must be running.** CI runs through flowd. Start the per-user daemon with `nohup setsid ~/superfield/ctl/target/release/flowd --config ~/.config/flowd/config.yaml &`. It listens on `/tmp/lucas-flowd/flowd.sock`. Stop it by killing that process.
+- **Merge without pushing.** flowd's push key is unusable here, so use `merge-feature <id> --no-push` and push trunk with git.
+- **Trunk setting.** `set-default-branch` needs a flowd client, so `trunk: 'main'` was written into `.forgectl.yaml` by hand.
 
 ### Stage 1: Platform becomes a Melt application
 
