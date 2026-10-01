@@ -1,13 +1,27 @@
 #!/usr/bin/env bash
 #
-# Install flowd: the `flowd` system user, the `flowd-clients` group, and
-# every path docs/technical/daemon.md §3 lists, with the ownership and mode
-# listed there. Also installs the built `flowd` binary itself.
+# Install flowd under one of two named install profiles
+# (docs/technical/daemon.md §9, `protected-install-profile`):
+#
+#   --profile protected (default): the `flowd` system user, the `flowd` and
+#       `flowd-clients` groups, every path §3 lists with the ownership and
+#       mode listed there (key custody under /etc/flowd), the built `flowd`
+#       binary, the systemd unit, and a placeholder watchdog unit. Root only.
+#   --profile developer: the same-user path lazy-spawn.md §8 calls
+#       dogfooding. No account, no root: the §3 layout is created under
+#       --prefix (required), owned by the invoking user, and flowd's own
+#       startup qualification will report `developer` for it by design.
 #
 # Usage:
 #     sudo scripts/install-flowd.sh
 #     sudo scripts/install-flowd.sh --binary target/release/flowd
 #     sudo scripts/install-flowd.sh --prefix /tmp/flowd-scratch   # testing
+#     scripts/install-flowd.sh --profile developer --prefix ~/.local/flowd
+#     scripts/install-flowd.sh --dry-run [--profile ...]   # print the plan
+#
+# --dry-run prints every account, directory, file, mode and unit the chosen
+# profile would create, as `plan: <kind> <path> <owner:group> <mode>` lines,
+# and changes nothing; it needs neither root nor a built binary.
 #
 # --prefix redirects every absolute path in §3's table under PREFIX (e.g.
 # PREFIX/etc/flowd instead of /etc/flowd) without changing who owns them —
@@ -28,9 +42,23 @@ set -euo pipefail
 
 PREFIX=""
 BINARY=""
+PROFILE="protected"
+DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --profile)
+            PROFILE="$2"
+            shift 2
+            ;;
+        --profile=*)
+            PROFILE="${1#--profile=}"
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
         --prefix)
             PREFIX="$2"
             shift 2
@@ -48,7 +76,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,25p' "$0"
+            sed -n '2,30p' "$0"
             exit 0
             ;;
         *)
@@ -58,8 +86,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$(id -u)" -ne 0 ]]; then
-    echo "install-flowd.sh: must run as root (creates a system user/group and chowns to them)" >&2
+case "$PROFILE" in
+    protected|developer) ;;
+    *)
+        echo "install-flowd.sh: unknown --profile '$PROFILE' (expected 'protected' or 'developer')" >&2
+        exit 2
+        ;;
+esac
+
+if [[ "$PROFILE" == "developer" && -z "$PREFIX" ]]; then
+    echo "install-flowd.sh: --profile developer requires --prefix (it never touches /etc, /run, /var)" >&2
+    exit 2
+fi
+
+if [[ "$DRY_RUN" -eq 0 && "$PROFILE" == "protected" && "$(id -u)" -ne 0 ]]; then
+    echo "install-flowd.sh: --profile protected must run as root (creates a system user/group and chowns to them)" >&2
     exit 1
 fi
 
@@ -67,7 +108,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -z "$BINARY" ]]; then
     BINARY="${REPO_ROOT}/target/release/flowd"
 fi
-if [[ ! -x "$BINARY" ]]; then
+if [[ "$DRY_RUN" -eq 0 && ! -x "$BINARY" ]]; then
     echo "install-flowd.sh: no built binary at '$BINARY' — run \`cargo build --release -p forge-flowd\` first, or pass --binary PATH" >&2
     exit 1
 fi
@@ -77,22 +118,74 @@ RUN_DIR="${PREFIX}/run/flowd"
 ETC_DIR="${PREFIX}/etc/flowd"
 VARLIB_DIR="${PREFIX}/var/lib/flowd"
 VARLOG_DIR="${PREFIX}/var/log/flowd"
+UNIT_DIR="${PREFIX}/etc/systemd/system"
 
 log() { echo "install-flowd.sh: $*"; }
 
-# --- users and groups (docs/technical/daemon.md §3, "Users and groups") ---
+# --- dry run: render the plan for the chosen profile and stop ---
+#
+# Every line is `plan: <kind> <path> <owner:group> <mode>`, so a test can
+# assert the protected plan names the account, the §3 table, the key custody
+# paths and both units, and the developer plan names no account and no unit.
 
-if ! getent group flowd-clients >/dev/null; then
+if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "plan: profile ${PROFILE}"
+    if [[ "$PROFILE" == "protected" ]]; then
+        OWNER="flowd"; GROUP="flowd"; CLIENTS="flowd-clients"
+        echo "plan: group flowd-clients system"
+        echo "plan: group flowd system"
+        echo "plan: user flowd system nologin groups=docker,flowd-clients"
+        echo "plan: binary ${BIN_DIR}/flowd root:root 0755"
+    else
+        OWNER="$(id -un)"; GROUP="$(id -gn)"; CLIENTS="$GROUP"
+        echo "plan: user ${OWNER} (same-user; no account created)"
+        echo "plan: binary ${BIN_DIR}/flowd ${OWNER}:${GROUP} 0755"
+    fi
+    echo "plan: dir ${RUN_DIR} ${OWNER}:${CLIENTS} 0750"
+    echo "plan: dir ${RUN_DIR}/runs ${OWNER}:${GROUP} 0770"
+    echo "plan: dir ${ETC_DIR} ${OWNER}:${GROUP} 0700"
+    echo "plan: file ${ETC_DIR}/config.yaml ${OWNER}:${GROUP} 0600"
+    echo "plan: file ${ETC_DIR}/policy.yaml ${OWNER}:${GROUP} 0600"
+    echo "plan: dir ${ETC_DIR}/secrets ${OWNER}:${GROUP} 0700"
+    echo "plan: key ${ETC_DIR}/push-key ${OWNER}:${GROUP} 0600"
+    echo "plan: dir ${VARLIB_DIR}/cache ${OWNER}:${CLIENTS} 2770"
+    echo "plan: dir ${VARLIB_DIR}/repos ${OWNER}:${GROUP} 0700"
+    echo "plan: dir ${VARLOG_DIR} ${OWNER}:${GROUP} 0750"
+    echo "plan: dir ${VARLOG_DIR}/ci ${OWNER}:${CLIENTS} 0750"
+    echo "plan: file ${VARLOG_DIR}/gate-audit.jsonl ${OWNER}:${GROUP} 0600"
+    echo "plan: file ${VARLOG_DIR}/runs.jsonl ${OWNER}:${GROUP} 0600"
+    if [[ "$PROFILE" == "protected" ]]; then
+        echo "plan: unit ${UNIT_DIR}/flowd.service root:root 0644"
+        echo "plan: unit ${UNIT_DIR}/flowd-watchdog.service root:root 0644 (placeholder)"
+    fi
+    exit 0
+fi
+
+# --- users and groups (docs/technical/daemon.md §3, "Users and groups") ---
+#
+# The developer profile creates no account: every path is owned by the
+# invoking user, which is exactly what flowd's startup qualification
+# (crates/flowd/src/profile.rs) reports as `developer`.
+
+if [[ "$PROFILE" == "developer" ]]; then
+    FLOWD_UID="$(id -u)"
+    FLOWD_GID="$(id -g)"
+    CLIENTS_GID="$FLOWD_GID"
+    ROOT_UID="$FLOWD_UID"
+    ROOT_GID="$FLOWD_GID"
+elif ! getent group flowd-clients >/dev/null; then
     log "creating group flowd-clients"
     groupadd --system flowd-clients
 fi
 
-if ! getent group flowd >/dev/null; then
+if [[ "$PROFILE" == "protected" ]] && ! getent group flowd >/dev/null; then
     log "creating group flowd"
     groupadd --system flowd
 fi
 
-if ! id -u flowd >/dev/null 2>&1; then
+if [[ "$PROFILE" == "developer" ]]; then
+    :
+elif ! id -u flowd >/dev/null 2>&1; then
     log "creating system user flowd"
     useradd --system --gid flowd --groups docker,flowd-clients \
         --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin flowd
@@ -104,11 +197,13 @@ else
     usermod --append --groups docker,flowd-clients flowd
 fi
 
-FLOWD_UID="$(id -u flowd)"
-FLOWD_GID="$(getent group flowd | cut -d: -f3)"
-CLIENTS_GID="$(getent group flowd-clients | cut -d: -f3)"
-ROOT_UID=0
-ROOT_GID=0
+if [[ "$PROFILE" == "protected" ]]; then
+    FLOWD_UID="$(id -u flowd)"
+    FLOWD_GID="$(getent group flowd | cut -d: -f3)"
+    CLIENTS_GID="$(getent group flowd-clients | cut -d: -f3)"
+    ROOT_UID=0
+    ROOT_GID=0
+fi
 
 own() { chown "$2:$3" "$1"; }
 mode() { chmod "$2" "$1"; }
@@ -150,6 +245,10 @@ if [[ ! -e "$CONFIG_YAML" ]]; then
 # Seeded by scripts/install-flowd.sh; add real capability_grants (and, once
 # later features land, network_grants/secret_grants/push) before any step
 # will be granted anything.
+# profile states the operator's intent (daemon.md §9): flowd still
+# qualifies the install itself at startup, and a protected declaration
+# that fails qualification refuses to start instead of downgrading.
+profile: ${PROFILE}
 socket: ${RUN_DIR}/flowd.sock
 cache_root: ${VARLIB_DIR}/cache
 run_root: ${RUN_DIR}/runs
@@ -206,8 +305,42 @@ for ledger in gate-audit.jsonl runs.jsonl; do
 done
 log "gate-audit.jsonl and runs.jsonl at ${VARLOG_DIR} (flowd:flowd 0600)"
 
-log "install complete."
-if [[ -z "$PREFIX" ]]; then
+# --- systemd units (protected profile only; daemon.md §9) ---
+#
+# The watchdog unit is a placeholder: daemon.md §4.1 names an external,
+# authority-controlled watchdog but no feature ships one yet. It is installed
+# with an ExecStart that fails loudly and is not enabled, so the file an
+# operator will edit exists at a known path.
+
+if [[ "$PROFILE" == "protected" ]]; then
+    mkdir -p "$UNIT_DIR"
+    install -o "$ROOT_UID" -g "$ROOT_GID" -m 0644 "${REPO_ROOT}/scripts/flowd.service" \
+        "${UNIT_DIR}/flowd.service"
+    log "unit at ${UNIT_DIR}/flowd.service (root:root 0644)"
+    WATCHDOG_UNIT="${UNIT_DIR}/flowd-watchdog.service"
+    if [[ ! -e "$WATCHDOG_UNIT" ]]; then
+        cat > "$WATCHDOG_UNIT" <<'UNIT'
+[Unit]
+Description=flowd watchdog (placeholder: docs/technical/daemon.md §4.1; no feature ships this yet)
+After=flowd.service
+
+[Service]
+Type=oneshot
+# Placeholder: starting this unit fails loudly until a watchdog feature
+# fills it in. Installed so the path is reserved.
+ExecStart=/bin/false
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    fi
+    own "$WATCHDOG_UNIT" "$ROOT_UID" "$ROOT_GID"
+    mode "$WATCHDOG_UNIT" 0644
+    log "watchdog unit placeholder at ${WATCHDOG_UNIT} (root:root 0644, not enabled)"
+fi
+
+log "install complete (profile: ${PROFILE})."
+if [[ "$PROFILE" == "protected" && -z "$PREFIX" ]]; then
     cat <<EOF
 
 Next steps:
@@ -215,7 +348,15 @@ Next steps:
      to ${CONFIG_YAML}.
   2. Add the operator's uid to flowd-clients: usermod -aG flowd-clients <uid's user>
      (and remove it from docker, per daemon.md §2/§9).
-  3. Install the unit: cp scripts/flowd.service /etc/systemd/system/flowd.service
-     systemctl daemon-reload && systemctl enable --now flowd
+  3. systemctl daemon-reload && systemctl enable --now flowd
+     flowd's first log line names the active profile; it must say
+     "install profile: protected", else it lists the failed checks.
+EOF
+elif [[ "$PROFILE" == "developer" ]]; then
+    cat <<EOF
+
+Developer install under ${PREFIX}: start flowd with
+    flowd --config ${CONFIG_YAML}
+It will report "install profile: developer" by design (no separate uid).
 EOF
 fi

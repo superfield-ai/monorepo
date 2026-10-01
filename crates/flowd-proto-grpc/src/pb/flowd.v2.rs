@@ -78,6 +78,9 @@ pub struct ServerInfo {
     pub installation: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "4")]
     pub profiles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Qualified install profile: "developer" or "protected" (daemon.md §9).
+    #[prost(string, tag = "5")]
+    pub install_profile: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OperationResult {

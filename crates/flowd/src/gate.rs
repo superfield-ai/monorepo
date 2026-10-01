@@ -705,6 +705,7 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
             },
         )
         .unwrap();
@@ -802,6 +803,7 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
             },
         )
         .unwrap();
@@ -946,6 +948,7 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
             },
         )
         .unwrap();
@@ -1082,6 +1085,7 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
             },
         )
         .unwrap();

@@ -141,6 +141,11 @@ pub struct ServerRoots {
     /// a live re-read to guard against, unlike `capability_grants`/
     /// `network_grants` themselves.
     pub default_proxy: Option<String>,
+    /// The install profile this node qualified for at startup
+    /// (`crate::profile`), stamped on every run-ledger line this server
+    /// writes. Fixed for the process's lifetime like the other fields: a
+    /// qualification is a property of how this process was started.
+    pub profile: forge_flowd_protocol::InstallProfile,
 }
 
 /// Everything re-read from `config.yaml` fresh on every connection —
@@ -704,6 +709,7 @@ fn resolve_run_step(
         // resolved, all-or-nothing).
         secrets: request.secrets.clone(),
         network: granted.network(),
+        profile: roots.profile,
     };
     if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
         eprintln!("flowd: could not append to the run ledger: {e}");

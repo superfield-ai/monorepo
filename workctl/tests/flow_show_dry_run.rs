@@ -54,6 +54,7 @@ impl ScratchFlowd {
             cache_root: dir.join("cache"),
             log_root: dir.join("log"),
             default_proxy: None,
+            profile: Default::default(),
         };
         let node_grants = forge_flowd::server::NodeGrants {
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {

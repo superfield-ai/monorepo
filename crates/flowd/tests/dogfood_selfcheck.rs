@@ -221,7 +221,21 @@ fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
     let _response: wire::RunStepResponse = serde_json::from_slice(&response_bytes).unwrap();
 
     let _ = child.kill();
-    let _ = child.wait();
+    let output = child.wait_with_output().unwrap();
+    // `protected-install-profile`: a same-user install qualifies as the
+    // developer profile, and startup says so on one line, naming the
+    // checks that keep it from being protected.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let profile_line = stderr
+        .lines()
+        .find(|line| line.starts_with("flowd: install profile: "))
+        .unwrap_or_else(|| panic!("no install profile line in stderr: {stderr}"));
+    assert!(
+        profile_line
+            .starts_with("flowd: install profile: developer (protected qualification failed: "),
+        "{profile_line}"
+    );
+    assert!(profile_line.contains("separate_uid: "), "{profile_line}");
 }
 
 /// Criterion 3, end to end: a path looser than daemon.md §3's required mode

@@ -162,6 +162,9 @@ pub struct AttemptEngine {
     /// "lease expired, slot freed" assertion is not a race against a fixed
     /// sleep under a loaded CI host.
     reaper_interval: std::time::Duration,
+    /// The install profile this node qualified for (`crate::profile`),
+    /// stamped on every attempt record this engine creates.
+    install_profile: forge_flowd_protocol::InstallProfile,
 }
 
 fn now_secs() -> u64 {
@@ -201,6 +204,7 @@ impl AttemptEngine {
             max_output_bytes: crate::output::DEFAULT_MAX_OUTPUT_BYTES,
             receipt_key: None,
             reaper_interval: std::time::Duration::from_secs(5),
+            install_profile: forge_flowd_protocol::InstallProfile::default(),
         }
     }
 
@@ -213,6 +217,13 @@ impl AttemptEngine {
     /// Inject a dedicated Ed25519 receipt signing key (§7.2).
     pub fn with_receipt_key(mut self, key: Arc<crate::receipt::ReceiptKey>) -> Self {
         self.receipt_key = Some(key);
+        self
+    }
+
+    /// Record the install profile this node qualified for at startup
+    /// (`protected-install-profile`); every attempt record carries it.
+    pub fn with_install_profile(mut self, profile: forge_flowd_protocol::InstallProfile) -> Self {
+        self.install_profile = profile;
         self
     }
 
@@ -1888,6 +1899,7 @@ impl AttemptEngine {
             output_bytes: 0,
             degraded: false,
             receipt: None,
+            profile: self.install_profile,
         };
         self.save(&record)?;
 

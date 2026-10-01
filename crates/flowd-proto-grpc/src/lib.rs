@@ -254,6 +254,7 @@ impl FlowdService {
                 build_version: env!("CARGO_PKG_VERSION").to_string(),
                 installation: installation.to_string(),
                 profiles: vec!["ci-unprivileged".to_string()],
+                profile: forge_flowd_protocol::InstallProfile::default(),
             },
             session_store,
             execution: None,
@@ -290,6 +291,13 @@ impl FlowdService {
         gate_backend: Arc<dyn forge_flowd_protocol::GateBackend>,
     ) -> Self {
         self.gate_backend = Some(gate_backend);
+        self
+    }
+
+    /// Record the install profile this node qualified for at startup
+    /// (`protected-install-profile`), reported through `GetServerInfo`.
+    pub fn with_install_profile(mut self, profile: forge_flowd_protocol::InstallProfile) -> Self {
+        self.server_info.profile = profile;
         self
     }
 

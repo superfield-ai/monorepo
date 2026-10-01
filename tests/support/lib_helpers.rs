@@ -571,6 +571,7 @@ pub fn start_scratch_flowd_granting(
         cache_root: dir.join("cache"),
         log_root: log_root.clone(),
         default_proxy: None,
+        profile: Default::default(),
     };
     let gate_ctx = forge_flowd::gate::GateContext {
         policy: vec![forge_flowd::policy::PolicyEntry {
@@ -676,6 +677,7 @@ pub fn seed_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash
             duration_ms: 1,
             secrets: vec![],
             network: false,
+            profile: Default::default(),
         },
     )
     .unwrap();

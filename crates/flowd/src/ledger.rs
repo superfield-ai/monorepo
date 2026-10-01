@@ -34,6 +34,11 @@ pub struct RunLedgerLine {
     /// file.
     pub secrets: Vec<String>,
     pub network: bool,
+    /// The install profile this node qualified for when it ran the step
+    /// (`protected-install-profile`): `developer` evidence is marked as such
+    /// in the ledger itself, so a later protected merge policy can refuse it.
+    #[serde(default)]
+    pub profile: forge_flowd_protocol::InstallProfile,
 }
 
 /// Append `line` to `<log_root>/runs.jsonl`, creating the file (mode `0600`,
@@ -232,6 +237,7 @@ mod tests {
             duration_ms: 41200,
             secrets: vec![],
             network: true,
+            profile: Default::default(),
         };
         append(&dir, &line).unwrap();
         let text = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
@@ -263,6 +269,7 @@ mod tests {
             duration_ms: 1,
             secrets: vec![],
             network: false,
+            profile: Default::default(),
         };
         append(&dir, &line("run-1")).unwrap();
         append(&dir, &line("run-2")).unwrap();
@@ -290,6 +297,7 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
             },
         )
         .unwrap();
@@ -317,6 +325,7 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
             },
         )
         .unwrap();
@@ -344,6 +353,7 @@ mod tests {
                 duration_ms: 1,
                 secrets: vec![],
                 network: false,
+                profile: Default::default(),
             },
         )
         .unwrap();

@@ -309,6 +309,57 @@ pub struct RevokeSessionResponse {
     pub descendant_count: u32,
 }
 
+/// Which install profile a flowd node actually qualified for at startup
+/// (`docs/technical/daemon.md` §9, `protected-install-profile`).
+///
+/// This is a *qualification result*, never a label copied from
+/// `config.yaml`: flowd reports `Protected` only after its startup
+/// self-check verified every protected invariant (separate `flowd` uid,
+/// socket/config/policy/push-key custody, no worker path to the runtime
+/// socket or push key). Anything else — including this repo's own
+/// same-user dogfood install — is `Developer`. Carried on every run result
+/// flowd produces so a later merge policy can refuse developer-profile
+/// evidence for a protected gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallProfile {
+    /// Same-user install: no privilege boundary between the worker and flowd.
+    #[default]
+    Developer,
+    /// Qualified protected install: a separate service account owns the
+    /// socket, config, policy and push key, and the worker has no path to them.
+    Protected,
+}
+
+impl InstallProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InstallProfile::Developer => "developer",
+            InstallProfile::Protected => "protected",
+        }
+    }
+}
+
+impl std::fmt::Display for InstallProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for InstallProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "developer" => Ok(InstallProfile::Developer),
+            "protected" => Ok(InstallProfile::Protected),
+            other => Err(format!(
+                "unknown install profile '{other}' (expected 'developer' or 'protected')"
+            )),
+        }
+    }
+}
+
 /// Server information returned by GetServerInfo.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServerInfo {
@@ -316,6 +367,10 @@ pub struct ServerInfo {
     pub build_version: String,
     pub installation: String,
     pub profiles: Vec<String>,
+    /// The install profile this node qualified for at startup
+    /// ([`InstallProfile`]); absent on the wire means `developer`.
+    #[serde(default)]
+    pub profile: InstallProfile,
 }
 
 /// Operation state returned by GetOperation/WatchOperation.
@@ -893,6 +948,11 @@ pub struct AttemptRecord {
     /// Signed execution receipt for completed attempt (§7.2).
     #[serde(default)]
     pub receipt: Option<ExecutionReceipt>,
+    /// The install profile the producing node qualified for
+    /// (`protected-install-profile`): a merge policy for a protected gate
+    /// can refuse `developer` evidence by this field alone.
+    #[serde(default)]
+    pub profile: InstallProfile,
 }
 
 impl AttemptRecord {
@@ -1391,6 +1451,7 @@ mod tests {
             build_version: "0.1.0".to_string(),
             installation: "installation-42".to_string(),
             profiles: vec!["ci-unprivileged".to_string()],
+            profile: InstallProfile::Protected,
         });
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: Response = serde_json::from_str(&json).unwrap();
@@ -1592,6 +1653,7 @@ mod tests {
             output_bytes: 0,
             degraded: false,
             receipt: None,
+            profile: InstallProfile::default(),
         };
         assert_eq!(record.next_step_id(), Some("test"));
         assert_eq!(record.next_step_index(), Some(1));
@@ -1699,5 +1761,26 @@ mod tests {
         let rev_json = serde_json::to_string(&rev_req).unwrap();
         let rev_parsed: RevokeSessionRequest = serde_json::from_str(&rev_json).unwrap();
         assert_eq!(rev_req, rev_parsed);
+    }
+
+    #[test]
+    fn install_profile_defaults_to_developer_and_roundtrips() {
+        assert_eq!(InstallProfile::default(), InstallProfile::Developer);
+        assert_eq!(
+            serde_json::to_string(&InstallProfile::Protected).unwrap(),
+            "\"protected\""
+        );
+        assert_eq!(
+            "Protected".parse::<InstallProfile>().unwrap(),
+            InstallProfile::Protected
+        );
+        assert!("isolated".parse::<InstallProfile>().is_err());
+        // A pre-profile ServerInfo (no `profile` key) reads as developer:
+        // an unlabeled node can never be mistaken for a protected one.
+        let info: ServerInfo = serde_json::from_str(
+            r#"{"protocol_version":2,"build_version":"0","installation":"i","profiles":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(info.profile, InstallProfile::Developer);
     }
 }
