@@ -81,7 +81,9 @@ fn protected_dry_run_plans_account_groups_custody_paths_and_units() {
         "plan: dir /var/lib/flowd/cache flowd:flowd-clients 2770",
         "plan: file /var/log/flowd/runs.jsonl flowd:flowd 0600",
         "plan: unit /etc/systemd/system/flowd.service root:root 0644",
-        "plan: unit /etc/systemd/system/flowd-watchdog.service root:root 0644 (placeholder)",
+        "plan: unit /etc/systemd/system/flowd-watchdog.service root:root 0644",
+        "plan: binary /usr/local/bin/flowd-watchdog root:root 0755",
+        "plan: dir /var/lib/flowd/watchdog flowd:flowd 0700",
     ] {
         assert!(
             plan.iter().any(|line| line == expected),

@@ -6,7 +6,7 @@
 #   --profile protected (default): the `flowd` system user, the `flowd` and
 #       `flowd-clients` groups, every path §3 lists with the ownership and
 #       mode listed there (key custody under /etc/flowd), the built `flowd`
-#       binary, the systemd unit, and a placeholder watchdog unit. Root only.
+#       binary, the systemd unit, and the flowd-watchdog binary + unit. Root only.
 #   --profile developer: the same-user path lazy-spawn.md §8 calls
 #       dogfooding. No account, no root: the §3 layout is created under
 #       --prefix (required), owned by the invoking user, and flowd's own
@@ -156,7 +156,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "plan: file ${VARLOG_DIR}/runs.jsonl ${OWNER}:${GROUP} 0600"
     if [[ "$PROFILE" == "protected" ]]; then
         echo "plan: unit ${UNIT_DIR}/flowd.service root:root 0644"
-        echo "plan: unit ${UNIT_DIR}/flowd-watchdog.service root:root 0644 (placeholder)"
+        echo "plan: unit ${UNIT_DIR}/flowd-watchdog.service root:root 0644"
+        echo "plan: binary ${BIN_DIR}/flowd-watchdog root:root 0755"
+        echo "plan: dir ${VARLIB_DIR}/watchdog flowd:flowd 0700"
     fi
     exit 0
 fi
@@ -307,36 +309,65 @@ log "gate-audit.jsonl and runs.jsonl at ${VARLOG_DIR} (flowd:flowd 0600)"
 
 # --- systemd units (protected profile only; daemon.md §9) ---
 #
-# The watchdog unit is a placeholder: daemon.md §4.1 names an external,
-# authority-controlled watchdog but no feature ships one yet. It is installed
-# with an ExecStart that fails loudly and is not enabled, so the file an
-# operator will edit exists at a known path.
+# The watchdog unit runs `flowd-watchdog` (`execution-watchdog`, daemon.md
+# §4.2): the authority-owned process that bounds every attempt even when
+# flowd is stuck or dead. It is installed as the same user as flowd (so flowd
+# can read the renewal token beside the socket) and is wanted by flowd.service
+# so that `systemctl enable flowd` brings it along; it does not depend on
+# flowd and keeps running across flowd restarts.
 
 if [[ "$PROFILE" == "protected" ]]; then
     mkdir -p "$UNIT_DIR"
     install -o "$ROOT_UID" -g "$ROOT_GID" -m 0644 "${REPO_ROOT}/scripts/flowd.service" \
         "${UNIT_DIR}/flowd.service"
     log "unit at ${UNIT_DIR}/flowd.service (root:root 0644)"
+    WATCHDOG_BIN_SRC="$(dirname "$BINARY")/flowd-watchdog"
+    if [[ -x "$WATCHDOG_BIN_SRC" ]]; then
+        install -o "$ROOT_UID" -g "$ROOT_GID" -m 0755 "$WATCHDOG_BIN_SRC" \
+            "${BIN_DIR}/flowd-watchdog"
+        log "binary at ${BIN_DIR}/flowd-watchdog (root:root 0755)"
+    else
+        log "warning: ${WATCHDOG_BIN_SRC} not built; ${BIN_DIR}/flowd-watchdog not installed (cargo build --release -p flowd-watchdog)"
+    fi
+    WATCHDOG_STATE="${VARLIB_DIR}/watchdog"
+    mkdir -p "$WATCHDOG_STATE"
+    own "$WATCHDOG_STATE" "$FLOWD_UID" "$FLOWD_GID"
+    mode "$WATCHDOG_STATE" 0700
+    log "watchdog registry dir at ${WATCHDOG_STATE} (flowd:flowd 0700)"
     WATCHDOG_UNIT="${UNIT_DIR}/flowd-watchdog.service"
-    if [[ ! -e "$WATCHDOG_UNIT" ]]; then
-        cat > "$WATCHDOG_UNIT" <<'UNIT'
+    cat > "$WATCHDOG_UNIT" <<'UNIT'
 [Unit]
-Description=flowd watchdog (placeholder: docs/technical/daemon.md §4.1; no feature ships this yet)
-After=flowd.service
+Description=flowd-watchdog — independent execution watchdog (docs/technical/daemon.md §4.2)
+Requires=docker.service
+After=docker.service
 
 [Service]
-Type=oneshot
-# Placeholder: starting this unit fails loudly until a watchdog feature
-# fills it in. Installed so the path is reserved.
-ExecStart=/bin/false
+User=flowd
+Group=flowd
+SupplementaryGroups=docker
+# /run/flowd is created by flowd.service's RuntimeDirectory=; the watchdog
+# puts its socket and token beside flowd's socket there.
+RuntimeDirectory=flowd
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/flowd-watchdog --socket /run/flowd/flowd-watchdog.sock --token /run/flowd/flowd-watchdog.token --registry /var/lib/flowd/watchdog/registry.json
+Restart=always
+RestartSec=1
+KillMode=mixed
+TimeoutStopSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/flowd/watchdog /run/flowd
+ProtectHome=yes
 
+# flowd wants us, we do not need flowd: an attempt stays bounded while
+# flowd is stopped, restarting, or wedged.
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target flowd.service
 UNIT
-    fi
     own "$WATCHDOG_UNIT" "$ROOT_UID" "$ROOT_GID"
     mode "$WATCHDOG_UNIT" 0644
-    log "watchdog unit placeholder at ${WATCHDOG_UNIT} (root:root 0644, not enabled)"
+    log "watchdog unit at ${WATCHDOG_UNIT} (root:root 0644; enable with: systemctl enable --now flowd-watchdog)"
 fi
 
 log "install complete (profile: ${PROFILE})."

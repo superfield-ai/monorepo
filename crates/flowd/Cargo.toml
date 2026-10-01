@@ -39,6 +39,9 @@ serde-saphyr = "1"
 # machine's cargo cache (0.2.186); Linux-only, matching this repo's targets.
 libc = "0.2"
 forge-flowd-protocol = { path = "../flowd-protocol" }
+# `execution-watchdog`: the client half of the independent watchdog process
+# (`crates/flowd-watchdog`); flowd never starts a runtime without its ack.
+flowd-watchdog = { path = "../flowd-watchdog" }
 forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
 ring = "0.17"
 tonic = { version = "0.12", features = ["tls"] }
