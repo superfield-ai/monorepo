@@ -173,7 +173,7 @@ rules:
 - {hash: 2c8d69220e89, id: DATA-D-011, kind: design_pattern, status: pending, note: ""}
 - {hash: ca5f8232e396, id: DATA-D-012, kind: design_pattern, status: pending, note: ""}
 - {hash: c5e9baf55574, id: DATA-D-013, kind: design_pattern, status: deviation, note: "layer two runs in the admin db-init job, not at app startup; see docs/decisions.md 2026-09-29"}
-- {hash: 4527709a85b6, id: DATA-D-014, kind: design_pattern, status: framework, note: "melt-data::migrate: NNN_description ids, five compatibility boxes plus rollback note enforced before any database work, pre-check, idempotent up, post-check, record only after post-check; tests on real Postgres"}
+- {hash: 4527709a85b6, id: DATA-D-014, kind: design_pattern, status: deviation, note: "superseded by the master seed policy: melt-data::seed replaces the numbered expand-then-contract chain, and melt-data::moves runs data moves as a background job; see docs/decisions.md 2026-10-01"}
 - {hash: 4fc0f92e5f53, id: DATA-D-015, kind: design_pattern, status: pending, note: ""}
 - {hash: a2724a897352, id: DATA-D-016, kind: design_pattern, status: pending, note: ""}
 - {hash: d7eca61da7e1, id: DATA-P-001, kind: principle, status: framework, note: "melt-pg::Pools requires distinct roles and databases; tested against real Postgres"}
