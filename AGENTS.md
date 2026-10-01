@@ -54,9 +54,10 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 ### When to rebuild the release binary
 
 - After merging a feature, once all three gates below are clean **and the tree
-  is clean**:
+  is clean**, build the whole promoted set (forgectl, workctl, flowd):
   ```sh
-  cargo build --release
+  cargo release-all        # alias in .cargo/config.toml; plain `cargo build --release` is equivalent via default-members
+  scripts/check-release.sh # names every release binary that differs from trunk
   ```
 - This is a judgement call, not a ritual.
 - Too rare: the plugin misses commands you already merged. A stale release
@@ -73,6 +74,18 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 - The plugin's `done` skill will not do this for you. The plugin resolves the binary and
   says so outright: building it is the operator's job. The merge is the moment
   it matters, and nothing downstream of the merge will remind you.
+
+### Promoting workctl and flowd
+
+- `workctl` and `flowd` are promoted by the same command as forgectl, and
+  all three print the trunk sha in their banner (`--version`), suffixed
+  `-dirty` when the tree was not clean.
+- Promote after a merge that touched `workctl/`, `crates/flowd*`, or any crate
+  they share (`crates/core`, `crates/flow`, `crates/ci`, `crates/agent`).
+  `scripts/check-release.sh` is the question to ask: it exits 1 and prints
+  `STALE <name>` for each of the three that differs from trunk.
+- Do not restart a running flowd daemon just to promote it. `release-all`
+  replaces the file on disk only. Restart it when the operator chooses to.
 
 ### Is the dogfood build the trunk?
 
