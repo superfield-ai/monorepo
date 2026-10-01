@@ -41,6 +41,29 @@ pub enum DurableError {
     Serialization(String),
     #[error("store locked: another process holds the lifetime lock at {}", path.display())]
     StoreLocked { path: std::path::PathBuf },
+    /// A commit's outcome is ambiguous (record renamed, directory sync
+    /// failed). Admissions are refused until the store is reopened and the
+    /// record is reconciled.
+    #[error(
+        "recovery required: commit outcome of admission record {} is ambiguous ({reason}); \
+         refusing admissions until the store is reopened",
+        record_path.display()
+    )]
+    RecoveryRequired {
+        record_path: std::path::PathBuf,
+        reason: String,
+    },
+    /// The persisted recovery marker cannot be interpreted. The store refuses
+    /// to open; a human must inspect it.
+    #[error(
+        "recovery marker {} is malformed ({reason}); refusing to open the store until a human \
+         inspects it",
+        marker_path.display()
+    )]
+    RecoveryMarkerMalformed {
+        marker_path: std::path::PathBuf,
+        reason: String,
+    },
 }
 
 impl From<DurableError> for Status {
@@ -71,6 +94,10 @@ impl From<DurableError> for Status {
                 "store locked: another process holds the lifetime lock at {}",
                 path.display()
             )),
+            err @ DurableError::RecoveryRequired { .. } => Status::unavailable(err.to_string()),
+            err @ DurableError::RecoveryMarkerMalformed { .. } => {
+                Status::failed_precondition(err.to_string())
+            }
         }
     }
 }
@@ -265,21 +292,62 @@ fn parent_sync_fault_check() -> Result<(), std::io::Error> {
     Ok(())
 }
 
+/// Failure of an atomic write, tagged with whether the rename had already
+/// landed. `renamed == false` means nothing visible changed on disk and the
+/// caller may retry. `renamed == true` means the target file is in place but
+/// its directory entry was not synced: the outcome is ambiguous across a
+/// crash.
+#[derive(Debug)]
+pub struct AtomicWriteError {
+    pub renamed: bool,
+    pub source: std::io::Error,
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.renamed {
+            write!(
+                f,
+                "parent directory sync failed after rename: {}",
+                self.source
+            )
+        } else {
+            write!(f, "{}", self.source)
+        }
+    }
+}
+
+impl std::error::Error for AtomicWriteError {}
+
 /// Atomically write data to target path using Kubelet-style rename and fsync.
 /// Writes to `<target_path>.tmp.<pid>_<counter>`, flushes, `sync_all()`,
 /// atomically renames to `<target_path>`, and syncs parent directory.
 pub fn write_atomic(target_path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    write_atomic_staged(target_path, data).map_err(|e| e.source)
+}
+
+/// [`write_atomic`] that reports whether a failure happened before or after
+/// the rename, for callers that must treat the two outcomes differently.
+pub fn write_atomic_staged(target_path: &Path, data: &[u8]) -> Result<(), AtomicWriteError> {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let pid = std::process::id();
     let counter = COUNTER.fetch_add(1, Ordering::SeqCst);
 
-    let parent = target_path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "target has no parent directory",
-        )
-    })?;
-    std::fs::create_dir_all(parent)?;
+    let before = |source: std::io::Error| AtomicWriteError {
+        renamed: false,
+        source,
+    };
+
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "target has no parent directory",
+            )
+        })
+        .map_err(before)?;
+    std::fs::create_dir_all(parent).map_err(before)?;
 
     let file_name = target_path
         .file_name()
@@ -292,22 +360,27 @@ pub fn write_atomic(target_path: &Path, data: &[u8]) -> Result<(), std::io::Erro
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&tmp_path)?;
+            .open(&tmp_path)
+            .map_err(before)?;
 
         use std::io::Write;
-        file.write_all(data)?;
-        file.flush()?;
-        file.sync_all()?;
+        file.write_all(data).map_err(before)?;
+        file.flush().map_err(before)?;
+        file.sync_all().map_err(before)?;
         drop(file);
 
-        std::fs::rename(&tmp_path, target_path)?;
+        std::fs::rename(&tmp_path, target_path).map_err(before)?;
 
         // The rename is only durable once the parent directory entry is
         // synced. A failure here must surface to the caller, otherwise a
         // lost commit could be acknowledged as success.
-        parent_sync_fault_check()?;
-        let parent_dir = std::fs::File::open(parent)?;
-        parent_dir.sync_all()?;
+        let after = |source: std::io::Error| AtomicWriteError {
+            renamed: true,
+            source,
+        };
+        parent_sync_fault_check().map_err(after)?;
+        let parent_dir = std::fs::File::open(parent).map_err(after)?;
+        parent_dir.sync_all().map_err(after)?;
 
         Ok(())
     })();

@@ -29,8 +29,8 @@
 //! stores written by the previous layout open and answer identically.
 
 use super::{
-    write_atomic, DurableConfig, DurableError, DurableStoreInner, StoredIdempotencyRecord,
-    StoredOperationRecord,
+    write_atomic, write_atomic_staged, AtomicWriteError, DurableConfig, DurableError,
+    DurableStoreInner, StoredIdempotencyRecord, StoredOperationRecord,
 };
 use forge_flowd_protocol::{EventKind, OperationEvent, OperationId, OperationStatus};
 use serde::{Deserialize, Serialize};
@@ -101,11 +101,17 @@ impl AdmissionRecord {
     }
 
     /// Write this record atomically. This is the admission commit point.
-    pub fn commit(&self, storage_dir: &Path) -> Result<(), DurableError> {
-        let data = serde_json::to_vec_pretty(self)
-            .map_err(|e| DurableError::Serialization(e.to_string()))?;
-        write_atomic(&self.path(storage_dir), &data)?;
-        Ok(())
+    ///
+    /// A failure with `renamed == false` committed nothing. A failure with
+    /// `renamed == true` is ambiguous: the record is in place but its
+    /// directory entry was not synced, so the caller must enter recovery
+    /// (see `recovery`).
+    pub fn commit(&self, storage_dir: &Path) -> Result<(), AtomicWriteError> {
+        let data = serde_json::to_vec_pretty(self).map_err(|e| AtomicWriteError {
+            renamed: false,
+            source: std::io::Error::other(format!("serialization failed: {e}")),
+        })?;
+        write_atomic_staged(&self.path(storage_dir), &data)
     }
 
     /// Derived idempotency index entry, taking terminal state from the
