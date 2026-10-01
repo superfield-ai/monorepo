@@ -37,6 +37,7 @@ pub use recovery::{RecoveryMarker, RecoveryResolution, RECOVERY_MARKER_FILE};
 pub use types::*;
 pub use validate::{Refusal, RequestPolicy, RunRequest, ValidatedRequest};
 
+use crate::status::Status;
 use forge_flowd_protocol::{
     CancelResult, CancellationResult, EventKind, OperationEvent, OperationId, OperationResult,
     OperationState, OperationStatus,
@@ -45,7 +46,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tonic::Status;
 
 /// In-memory state of DurableStore.
 #[derive(Default)]
@@ -75,11 +75,8 @@ pub struct DurableStore {
     storage_dir: PathBuf,
     audit_path: PathBuf,
     config: DurableConfig,
-    event_senders: Arc<
-        std::sync::RwLock<
-            HashMap<String, tokio::sync::broadcast::Sender<crate::pb::OperationEvent>>,
-        >,
-    >,
+    event_senders:
+        Arc<std::sync::RwLock<HashMap<String, tokio::sync::broadcast::Sender<OperationEvent>>>>,
     last_seen_wall_clock: Arc<AtomicU64>,
     clock_jump_detected: Arc<AtomicBool>,
     /// Exclusive `flock` on `<storage_dir>/store.lock`, held for the lifetime
@@ -999,11 +996,11 @@ impl DurableStore {
         // Broadcast event to active watchers
         let senders = self.event_senders.read().unwrap();
         if let Some(tx) = senders.get(&op_id.to_string()) {
-            let _ = tx.send(crate::pb::OperationEvent {
+            let _ = tx.send(OperationEvent {
                 sequence: next_seq,
                 timestamp: now,
-                kind: crate::pb::EventKind::StateChange as i32,
-                payload: serde_json::json!({ "state": new_status.as_str() }).to_string(),
+                kind: EventKind::StateChange,
+                payload: serde_json::json!({ "state": new_status.as_str() }),
             });
         }
 
@@ -1189,18 +1186,7 @@ impl DurableStore {
         // Broadcast event
         let senders = self.event_senders.read().unwrap();
         if let Some(tx) = senders.get(&op_id.to_string()) {
-            let _ = tx.send(crate::pb::OperationEvent {
-                sequence: event.sequence,
-                timestamp: event.timestamp,
-                kind: match event.kind {
-                    EventKind::Stdout => crate::pb::EventKind::Stdout as i32,
-                    EventKind::Stderr => crate::pb::EventKind::Stderr as i32,
-                    EventKind::StateChange => crate::pb::EventKind::StateChange as i32,
-                    EventKind::Progress => crate::pb::EventKind::Progress as i32,
-                    EventKind::SecretRedacted => crate::pb::EventKind::SecretRedacted as i32,
-                },
-                payload: payload.to_string(),
-            });
+            let _ = tx.send(event.clone());
         }
 
         Ok(event)
@@ -1236,7 +1222,7 @@ impl DurableStore {
     pub fn get_or_create_event_channel(
         &self,
         op_id: &OperationId,
-    ) -> tokio::sync::broadcast::Receiver<crate::pb::OperationEvent> {
+    ) -> tokio::sync::broadcast::Receiver<OperationEvent> {
         let op_key = op_id.to_string();
         {
             let senders = self.event_senders.read().unwrap();
@@ -1258,7 +1244,7 @@ impl DurableStore {
     pub fn get_sender(
         &self,
         op_id: &OperationId,
-    ) -> Option<tokio::sync::broadcast::Sender<crate::pb::OperationEvent>> {
+    ) -> Option<tokio::sync::broadcast::Sender<OperationEvent>> {
         self.event_senders
             .read()
             .unwrap()

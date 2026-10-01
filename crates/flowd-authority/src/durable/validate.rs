@@ -19,10 +19,10 @@
 //! 4. caller-supplied success, conclusion or exit status,
 //! 5. a workflow digest that is not what the authority resolved from policy.
 
+use crate::status::Status;
 use forge_flowd_protocol::{CacheMount, ExecutionSpec};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use tonic::Status;
 
 /// Capability names the authority recognizes as *requests by name*. Any
 /// payload (an argument, an image, a flag) is operator-granted policy and is
@@ -476,7 +476,7 @@ mod tests {
             reason: "nope".to_string(),
         }
         .into();
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(status.code(), crate::status::Code::PermissionDenied);
         assert!(status.message().contains("field `workspace`"));
     }
 }

@@ -2,11 +2,11 @@
 //! is ambiguous. The store refuses all admissions until a reopen reconciles
 //! the record exactly once.
 
-use forge_flowd_proto_grpc::durable::{
+use flowd_authority::durable::{
     arm_fault, disarm_faults, AdmissionRecord, DurableError, FaultKind, FaultPoint, RecoveryMarker,
     RECOVERY_MARKER_FILE,
 };
-use forge_flowd_proto_grpc::{DurableConfig, DurableStore};
+use flowd_authority::{DurableConfig, DurableStore};
 use forge_flowd_protocol::{OperationId, OperationStatus, SessionConstraints};
 use std::path::{Path, PathBuf};
 
@@ -36,7 +36,7 @@ fn admit(
     store: &DurableStore,
     token: &str,
     key: &str,
-) -> Result<(OperationId, bool, String), (tonic::Code, String)> {
+) -> Result<(OperationId, bool, String), (flowd_authority::Code, String)> {
     store
         .admit_operation(
             token,
@@ -77,7 +77,7 @@ fn trigger_ambiguous_commit(
     let (code, message) = admit(store, token, KEY).expect_err("ambiguous commit must fail");
     assert_eq!(disarm_faults().len(), 1);
 
-    assert_eq!(code, tonic::Code::Unavailable);
+    assert_eq!(code, flowd_authority::Code::Unavailable);
     assert!(message.contains("recovery required"), "{message}");
 
     let files = admission_files(dir);
@@ -123,7 +123,7 @@ fn ambiguous_commit_refuses_all_admissions_and_schedules_nothing() {
     // error while the fault is gone.
     for key in [KEY, "competing-key"] {
         let (code, message) = admit(&store, &token, key).expect_err("refused in recovery");
-        assert_eq!(code, tonic::Code::Unavailable, "{key}");
+        assert_eq!(code, flowd_authority::Code::Unavailable, "{key}");
         assert!(message.contains("recovery required"), "{key}: {message}");
     }
     // Still nothing published after the refused retries.
@@ -167,7 +167,7 @@ fn reopen_with_present_record_commits_exactly_once() {
         Some(committed)
     );
     let (code, _) = admit(&reopened, &token, "another-key").unwrap_err();
-    assert_eq!(code, tonic::Code::PermissionDenied);
+    assert_eq!(code, flowd_authority::Code::PermissionDenied);
 }
 
 #[test]
@@ -252,8 +252,8 @@ fn malformed_marker_refuses_to_open() {
         matches!(err, DurableError::RecoveryMarkerMalformed { .. }),
         "{err}"
     );
-    let status = tonic::Status::from(err);
-    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    let status = flowd_authority::Status::from(err);
+    assert_eq!(status.code(), flowd_authority::Code::FailedPrecondition);
 
     // Marker survives a refused open, so a human can inspect it.
     assert!(dir.join(RECOVERY_MARKER_FILE).exists());
@@ -284,7 +284,7 @@ fn failure_before_rename_still_allows_retry() {
 
     if let Err((code, _)) = result {
         // Only meaningful when not running as root.
-        assert_eq!(code, tonic::Code::Internal);
+        assert_eq!(code, flowd_authority::Code::Internal);
         assert!(!tmp.path().join(RECOVERY_MARKER_FILE).exists());
         assert!(admission_files(tmp.path()).is_empty());
         let (_, recovered, _) = admit(&store, &token, KEY).unwrap();

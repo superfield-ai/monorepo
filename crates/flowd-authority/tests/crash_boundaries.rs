@@ -18,12 +18,12 @@
 //! record of every family on disk, and a stale lock file from a dead process.
 //! A meta-test fails as soon as a fault point exists without a test.
 
-use forge_flowd_proto_grpc::durable::{
+use flowd_authority::durable::{
     arm_fault, disarm_faults, AdmissionRecord, Boundary, DurableError, Fault, FaultKind,
     FaultPoint, RecoveryMarker, StoredOperationRecord, StoredSession, ENOSPC,
     POLICY_GENERATION_FILE, RECOVERY_MARKER_FILE, STORE_LOCK_FILE,
 };
-use forge_flowd_proto_grpc::{DurableConfig, DurableStore};
+use flowd_authority::{DurableConfig, DurableStore};
 use forge_flowd_protocol::{OperationId, OperationStatus, SessionConstraints};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -84,7 +84,10 @@ impl Fixture {
     }
 
     /// Admit through the one-action child (control slot).
-    fn admit_one_action(&self, key: &str) -> Result<(OperationId, bool), (tonic::Code, String)> {
+    fn admit_one_action(
+        &self,
+        key: &str,
+    ) -> Result<(OperationId, bool), (flowd_authority::Code, String)> {
         self.store()
             .admit_operation(
                 &self.child_token,
@@ -101,7 +104,7 @@ impl Fixture {
     }
 
     /// Admit a run through the operator (capacity slot).
-    fn admit_run(&self, key: &str) -> Result<(OperationId, bool), (tonic::Code, String)> {
+    fn admit_run(&self, key: &str) -> Result<(OperationId, bool), (flowd_authority::Code, String)> {
         self.store()
             .admit_operation(
                 &self.operator_token,
@@ -117,7 +120,7 @@ impl Fixture {
             .map_err(|s| (s.code(), s.message().to_string()))
     }
 
-    fn revoke_child(&self) -> Result<u64, (tonic::Code, String)> {
+    fn revoke_child(&self) -> Result<u64, (flowd_authority::Code, String)> {
         self.store()
             .revoke_session(&self.operator_token, &self.child_session, false)
             .map(|(_, at, _)| at)
@@ -495,7 +498,7 @@ fn ambiguous_commit(fx: &Fixture, ctx: &str) -> AdmissionRecord {
         .admit_one_action(ONE_ACTION_KEY)
         .expect_err("ambiguous commit is refused");
     tripped(FaultPoint::AdmissionRecordBefore, FaultKind::DirectorySync);
-    assert_eq!(code, tonic::Code::Unavailable, "{ctx}: {message}");
+    assert_eq!(code, flowd_authority::Code::Unavailable, "{ctx}: {message}");
     assert!(message.contains("recovery required"), "{ctx}: {message}");
     let records = admissions_on_disk(&fx.dir);
     assert_eq!(records.len(), 1, "{ctx}: record renamed into place");
@@ -521,7 +524,7 @@ fn crash_at(point: FaultPoint) {
             arm_fault(point, crash);
             let (code, _) = fx.admit_one_action(ONE_ACTION_KEY).expect_err(&ctx);
             tripped(point, crash);
-            assert_eq!(code, tonic::Code::Internal, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::Internal, "{ctx}");
             let committed = admissions_on_disk(&fx.dir);
             if point.is_before() {
                 assert!(committed.is_empty(), "{ctx}: nothing committed");
@@ -546,7 +549,7 @@ fn crash_at(point: FaultPoint) {
             }
             // One-action credential consumed exactly once either way.
             let (code, _) = fx.admit_one_action("second-key").unwrap_err();
-            assert_eq!(code, tonic::Code::PermissionDenied, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::PermissionDenied, "{ctx}");
             assert_eq!(admissions_on_disk(&fx.dir).len(), 1, "{ctx}");
         }
 
@@ -633,7 +636,7 @@ fn crash_at(point: FaultPoint) {
                 Some(committed)
             );
             let (code, _) = fx.admit_one_action("second-key").unwrap_err();
-            assert_eq!(code, tonic::Code::PermissionDenied, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::PermissionDenied, "{ctx}");
         }
 
         // ---- session record write ---------------------------------------
@@ -641,7 +644,7 @@ fn crash_at(point: FaultPoint) {
             arm_fault(point, crash);
             let (code, _) = fx.revoke_child().expect_err(&ctx);
             tripped(point, crash);
-            assert_eq!(code, tonic::Code::Internal, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::Internal, "{ctx}");
             // Nothing advanced in memory.
             assert_eq!(fx.generation(), floor, "{ctx}");
             fx.crash();
@@ -653,7 +656,7 @@ fn crash_at(point: FaultPoint) {
                 // must have caught up with it.
                 assert_eq!(snap.generation, floor + 1, "{ctx}");
                 let (code, _) = fx.admit_one_action(ONE_ACTION_KEY).unwrap_err();
-                assert_eq!(code, tonic::Code::PermissionDenied, "{ctx}");
+                assert_eq!(code, flowd_authority::Code::PermissionDenied, "{ctx}");
             } else {
                 fx.admit_one_action(ONE_ACTION_KEY).unwrap();
             }
@@ -664,7 +667,7 @@ fn crash_at(point: FaultPoint) {
             arm_fault(point, crash);
             let (code, _) = fx.revoke_child().expect_err(&ctx);
             tripped(point, crash);
-            assert_eq!(code, tonic::Code::Internal, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::Internal, "{ctx}");
             assert_eq!(
                 policy_generation_on_disk(&fx.dir),
                 Some(if point.is_before() { floor } else { floor + 1 }),
@@ -677,7 +680,7 @@ fn crash_at(point: FaultPoint) {
             assert_eq!(snap.generation, floor + 1, "{ctx}");
             assert!(snap.sessions[&fx.child_session].0.is_some(), "{ctx}");
             let (code, _) = fx.admit_one_action(ONE_ACTION_KEY).unwrap_err();
-            assert_eq!(code, tonic::Code::PermissionDenied, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::PermissionDenied, "{ctx}");
         }
 
         // ---- recovery marker write --------------------------------------
@@ -693,7 +696,7 @@ fn crash_at(point: FaultPoint) {
             );
             // In-memory recovery mode holds regardless of the marker.
             let (code, message) = fx.admit_one_action("other-key").unwrap_err();
-            assert_eq!(code, tonic::Code::Unavailable, "{ctx}: {message}");
+            assert_eq!(code, flowd_authority::Code::Unavailable, "{ctx}: {message}");
             fx.crash();
             let snap = reopen_and_verify(&mut fx, floor, Pairing::Strict, &ctx);
             // With or without a marker the surviving record is committed.
@@ -833,7 +836,7 @@ fn write_fault_at(boundary: Boundary, kind: FaultKind) -> Option<()> {
             tripped(point, kind);
             match kind {
                 FaultKind::DiskFull => {
-                    assert_eq!(code, tonic::Code::Internal, "{ctx}: {message}");
+                    assert_eq!(code, flowd_authority::Code::Internal, "{ctx}: {message}");
                     assert!(is_enospc(&message), "{ctx}: {message}");
                     assert!(admissions_on_disk(&fx.dir).is_empty(), "{ctx}");
                     // Nothing was renamed: a retry admits fresh.
@@ -841,7 +844,7 @@ fn write_fault_at(boundary: Boundary, kind: FaultKind) -> Option<()> {
                     assert!(!recovered, "{ctx}");
                 }
                 _ => {
-                    assert_eq!(code, tonic::Code::Unavailable, "{ctx}: {message}");
+                    assert_eq!(code, flowd_authority::Code::Unavailable, "{ctx}: {message}");
                     assert_eq!(admissions_on_disk(&fx.dir).len(), 1, "{ctx}");
                 }
             }
@@ -849,7 +852,7 @@ fn write_fault_at(boundary: Boundary, kind: FaultKind) -> Option<()> {
             reopen_and_verify(&mut fx, floor, Pairing::Strict, &ctx);
             assert_eq!(admissions_on_disk(&fx.dir).len(), 1, "{ctx}");
             let (code, _) = fx.admit_one_action("second-key").unwrap_err();
-            assert_eq!(code, tonic::Code::PermissionDenied, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::PermissionDenied, "{ctx}");
         }
         Boundary::AdmissionOperation => {
             arm_fault(point, kind);
@@ -898,7 +901,7 @@ fn write_fault_at(boundary: Boundary, kind: FaultKind) -> Option<()> {
             arm_fault(point, kind);
             let (code, message) = fx.revoke_child().expect_err(&ctx);
             tripped(point, kind);
-            assert_eq!(code, tonic::Code::Internal, "{ctx}: {message}");
+            assert_eq!(code, flowd_authority::Code::Internal, "{ctx}: {message}");
             assert_eq!(fx.generation(), floor, "{ctx}");
             fx.crash();
             let snap = reopen_and_verify(&mut fx, floor, Pairing::Strict, &ctx);
@@ -910,7 +913,7 @@ fn write_fault_at(boundary: Boundary, kind: FaultKind) -> Option<()> {
             arm_fault(point, kind);
             let (code, _) = fx.revoke_child().expect_err(&ctx);
             tripped(point, kind);
-            assert_eq!(code, tonic::Code::Internal, "{ctx}");
+            assert_eq!(code, flowd_authority::Code::Internal, "{ctx}");
             fx.crash();
             let snap = reopen_and_verify(&mut fx, floor, Pairing::Strict, &ctx);
             assert_eq!(snap.generation, floor + 1, "{ctx}");
@@ -952,7 +955,7 @@ fn write_fault_at(boundary: Boundary, kind: FaultKind) -> Option<()> {
                 .map_err(|s| (s.code(), s.message().to_string()))
                 .expect_err(&ctx);
             tripped(point, kind);
-            assert_eq!(code, tonic::Code::Internal, "{ctx}: {message}");
+            assert_eq!(code, flowd_authority::Code::Internal, "{ctx}: {message}");
             assert!(is_enospc(&message), "{ctx}: {message}");
             fx.crash();
             let snap = reopen_and_verify(&mut fx, floor, Pairing::Strict, &ctx);
@@ -1120,7 +1123,7 @@ fn truncated_session_record_refuses_its_live_admissions() {
         OperationStatus::Reconciling
     );
     let (code, _) = fx.admit_one_action("after-loss").unwrap_err();
-    assert_eq!(code, tonic::Code::Unauthenticated);
+    assert_eq!(code, flowd_authority::Code::Unauthenticated);
 }
 
 #[test]
