@@ -125,22 +125,19 @@ impl Pagination {
     }
 
     /// Handle a keyboard event.
-    pub fn handle_key(
-        &mut self,
-        event: &wham_core::input::InputEvent,
-    ) -> PaginationEvent {
+    pub fn handle_key(&mut self, event: &wham_core::input::InputEvent) -> PaginationEvent {
         use wham_core::input::{InputEvent, KeyCode};
 
         match event {
             InputEvent::KeyDown { code, modifiers } => {
                 let controls = self.focusable_controls();
-                let current_pos =
-                    self.focus.and_then(|f| controls.iter().position(|c| *c == f));
+                let current_pos = self
+                    .focus
+                    .and_then(|f| controls.iter().position(|c| *c == f));
 
                 match code {
                     KeyCode::Tab | KeyCode::ArrowRight => {
-                        let forward =
-                            !matches!(code, KeyCode::Tab) || !modifiers.shift;
+                        let forward = !matches!(code, KeyCode::Tab) || !modifiers.shift;
                         if forward {
                             let next_pos = match current_pos {
                                 None => Some(0),
@@ -179,7 +176,9 @@ impl Pagination {
                     KeyCode::End => {
                         self.current_page = self.total_pages;
                         self.focus = Some(PaginationFocus::Page(self.total_pages));
-                        PaginationEvent::PageChanged { page: self.total_pages }
+                        PaginationEvent::PageChanged {
+                            page: self.total_pages,
+                        }
                     }
                     KeyCode::Enter | KeyCode::Other(_) => {
                         let is_space = matches!(code, KeyCode::Other(s) if s == " ");
@@ -190,7 +189,9 @@ impl Pagination {
                             Some(PaginationFocus::Prev) => {
                                 if self.can_go_prev() {
                                     self.current_page -= 1;
-                                    PaginationEvent::PageChanged { page: self.current_page }
+                                    PaginationEvent::PageChanged {
+                                        page: self.current_page,
+                                    }
                                 } else {
                                     PaginationEvent::None
                                 }
@@ -198,7 +199,9 @@ impl Pagination {
                             Some(PaginationFocus::Next) => {
                                 if self.can_go_next() {
                                     self.current_page += 1;
-                                    PaginationEvent::PageChanged { page: self.current_page }
+                                    PaginationEvent::PageChanged {
+                                        page: self.current_page,
+                                    }
                                 } else {
                                     PaginationEvent::None
                                 }
@@ -224,7 +227,10 @@ mod tests {
     use wham_core::input::{InputEvent, KeyCode, Modifiers};
 
     fn key_down(code: KeyCode) -> InputEvent {
-        InputEvent::KeyDown { code, modifiers: Modifiers::default() }
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     fn make_pagination() -> Pagination {

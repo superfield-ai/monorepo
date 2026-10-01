@@ -24,7 +24,11 @@ pub struct ValidationError {
     pub message: String,
 }
 
-pub fn validate_value(path: &FormPath, value: &FieldValue, rules: &[ValidationRule]) -> Vec<ValidationError> {
+pub fn validate_value(
+    path: &FormPath,
+    value: &FieldValue,
+    rules: &[ValidationRule],
+) -> Vec<ValidationError> {
     let mut errors = Vec::new();
     for rule in rules {
         match rule {

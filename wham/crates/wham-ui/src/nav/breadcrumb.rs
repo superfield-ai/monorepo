@@ -24,7 +24,9 @@ pub struct BreadcrumbItem {
 impl BreadcrumbItem {
     /// Create a crumb with the given label and href.
     pub fn new(label: impl Into<String>, href: impl Into<String>) -> Self {
-        Self { link: Link::new(label, href) }
+        Self {
+            link: Link::new(label, href),
+        }
     }
 }
 
@@ -63,7 +65,11 @@ pub struct Breadcrumb {
 impl Breadcrumb {
     /// Create a breadcrumb that shows all items.
     pub fn new() -> Self {
-        Self { items: Vec::new(), max_visible: 0, focused_index: None }
+        Self {
+            items: Vec::new(),
+            max_visible: 0,
+            focused_index: None,
+        }
     }
 
     /// Set the maximum number of visible items before truncation.
@@ -80,7 +86,11 @@ impl Breadcrumb {
 
     /// The last item is the "current page".
     pub fn current_index(&self) -> Option<usize> {
-        if self.items.is_empty() { None } else { Some(self.items.len() - 1) }
+        if self.items.is_empty() {
+            None
+        } else {
+            Some(self.items.len() - 1)
+        }
     }
 
     /// Returns the indices of the items that are currently visible.
@@ -108,10 +118,7 @@ impl Breadcrumb {
     }
 
     /// Handle a keyboard event and return what happened.
-    pub fn handle_key(
-        &mut self,
-        event: &wham_core::input::InputEvent,
-    ) -> BreadcrumbEvent {
+    pub fn handle_key(&mut self, event: &wham_core::input::InputEvent) -> BreadcrumbEvent {
         use wham_core::input::{InputEvent, KeyCode};
 
         let visible = self.visible_indices();
@@ -119,8 +126,9 @@ impl Breadcrumb {
             return BreadcrumbEvent::None;
         }
 
-        let current_vis_pos =
-            self.focused_index.and_then(|fi| visible.iter().position(|&vi| vi == fi));
+        let current_vis_pos = self
+            .focused_index
+            .and_then(|fi| visible.iter().position(|&vi| vi == fi));
 
         match event {
             InputEvent::KeyDown { code, modifiers } => match code {
@@ -186,7 +194,10 @@ mod tests {
     use wham_core::input::{InputEvent, KeyCode, Modifiers};
 
     fn key_down(code: KeyCode) -> InputEvent {
-        InputEvent::KeyDown { code, modifiers: Modifiers::default() }
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     fn make_crumb() -> Breadcrumb {
@@ -194,7 +205,10 @@ mod tests {
             .item(BreadcrumbItem::new("Home", "/"))
             .item(BreadcrumbItem::new("Products", "/products"))
             .item(BreadcrumbItem::new("Widgets", "/products/widgets"))
-            .item(BreadcrumbItem::new("Super Widget", "/products/widgets/super"))
+            .item(BreadcrumbItem::new(
+                "Super Widget",
+                "/products/widgets/super",
+            ))
     }
 
     #[test]

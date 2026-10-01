@@ -64,5 +64,10 @@ fn bench_mixed_materials(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_push_quads, bench_clear_refill, bench_mixed_materials);
+criterion_group!(
+    benches,
+    bench_push_quads,
+    bench_clear_refill,
+    bench_mixed_materials
+);
 criterion_main!(benches);

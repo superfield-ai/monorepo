@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use wham_core::state::History;
 use crate::validation::{validate_value, ValidationError, ValidationRule};
+use wham_core::state::History;
 
 /// A field identifier — an owned `String` used as a key in form paths and schemas.
 pub type FieldId = String;
@@ -188,7 +188,10 @@ pub enum FieldType {
     Select { options: Vec<String> },
     /// Nested group of sub-fields. If `repeatable` is `true`, the field holds a
     /// list of rows (each row is one instance of the sub-schema).
-    Group { fields: Vec<FieldSchema>, repeatable: bool },
+    Group {
+        fields: Vec<FieldSchema>,
+        repeatable: bool,
+    },
 }
 
 /// Schema declaration for a single form field.
@@ -284,7 +287,11 @@ impl FormSchema {
     /// Mark the named field as required by adding `ValidationRule::Required`.
     pub fn required(mut self, name: &str) -> Self {
         if let Some(field) = self.fields.iter_mut().find(|f| f.id == name) {
-            if !field.rules.iter().any(|r| matches!(r, ValidationRule::Required)) {
+            if !field
+                .rules
+                .iter()
+                .any(|r| matches!(r, ValidationRule::Required))
+            {
                 field.rules.push(ValidationRule::Required);
             }
         }
@@ -333,7 +340,11 @@ impl FormSchema {
     }
 
     /// Add a repeatable (list) field group built by the provided closure.
-    pub fn repeatable_group(mut self, name: &str, builder: impl FnOnce(FormSchema) -> FormSchema) -> Self {
+    pub fn repeatable_group(
+        mut self,
+        name: &str,
+        builder: impl FnOnce(FormSchema) -> FormSchema,
+    ) -> Self {
         let inner = builder(FormSchema::new(name));
         self.fields.push(FieldSchema {
             id: name.to_string(),
@@ -535,10 +546,9 @@ impl Form {
             }
             FieldType::Select { options } => {
                 let initial = options.first().cloned().unwrap_or_default();
-                state.fields.insert(
-                    field_path,
-                    FieldState::new(FieldValue::Selection(initial)),
-                );
+                state
+                    .fields
+                    .insert(field_path, FieldState::new(FieldValue::Selection(initial)));
             }
             FieldType::Group { fields, repeatable } => {
                 if *repeatable {
@@ -553,10 +563,9 @@ impl Form {
                         group.insert(child.id.clone(), value);
                         Self::insert_default_field(state, field_path.clone(), child);
                     }
-                    state.fields.insert(
-                        field_path,
-                        FieldState::new(FieldValue::Group(group)),
-                    );
+                    state
+                        .fields
+                        .insert(field_path, FieldState::new(FieldValue::Group(group)));
                 }
             }
         }
@@ -669,10 +678,7 @@ impl Form {
                 }
                 let base = path.push(format!("{}", idx));
                 for (key, value) in group.iter() {
-                    additions.push((
-                        base.push(key.clone()),
-                        FieldState::new(value.clone()),
-                    ));
+                    additions.push((base.push(key.clone()), FieldState::new(value.clone())));
                 }
                 list.push(group);
                 added = true;
@@ -712,12 +718,7 @@ impl Form {
         }
     }
 
-    fn collect_errors(
-        &self,
-        path: FormPath,
-        field: &FieldSchema,
-        out: &mut Vec<ValidationError>,
-    ) {
+    fn collect_errors(&self, path: FormPath, field: &FieldSchema, out: &mut Vec<ValidationError>) {
         let field_path = path.push(field.id.clone());
         match &field.field_type {
             FieldType::Group { fields, repeatable } => {
@@ -726,9 +727,14 @@ impl Form {
                         if let FieldValue::GroupList(list) = &state.value {
                             for (idx, group) in list.iter().enumerate() {
                                 for child in fields {
-                                    let child_path = field_path.push(format!("{}", idx)).push(child.id.clone());
+                                    let child_path =
+                                        field_path.push(format!("{}", idx)).push(child.id.clone());
                                     if let Some(value) = group.get(&child.id) {
-                                        out.extend(validate_value(&child_path, value, &child.rules));
+                                        out.extend(validate_value(
+                                            &child_path,
+                                            value,
+                                            &child.rules,
+                                        ));
                                     }
                                 }
                             }
@@ -761,7 +767,11 @@ impl Form {
     ///
     /// After the server responds, call [`apply_success`](Self::apply_success) or
     /// [`apply_error`](Self::apply_error) with the returned `id`.
-    pub fn start_submit(&mut self, payload: serde_json::Value, retries: u8) -> Result<FormEvent, FormEvent> {
+    pub fn start_submit(
+        &mut self,
+        payload: serde_json::Value,
+        retries: u8,
+    ) -> Result<FormEvent, FormEvent> {
         if let Err(errors) = self.validate() {
             return Err(FormEvent::ValidationFailed(errors));
         }
@@ -777,13 +787,16 @@ impl Form {
         });
         if let Some(pending) = &self.pending {
             let mut next = (*self.state).clone();
-            for (_path, field) in next.fields.iter_mut() {
+            for field in next.fields.values_mut() {
                 field.pending = true;
             }
             self.state = Arc::new(next);
             return Ok(FormEvent::SubmissionStarted(pending.id));
         }
-        Err(FormEvent::SubmissionError(id, "failed to start".to_string()))
+        Err(FormEvent::SubmissionError(
+            id,
+            "failed to start".to_string(),
+        ))
     }
 
     /// Marks the pending submission with `id` as succeeded.
@@ -794,7 +807,7 @@ impl Form {
         if let Some(pending) = &self.pending {
             if pending.id == id {
                 let mut next = (*self.state).clone();
-                for (_path, field) in next.fields.iter_mut() {
+                for field in next.fields.values_mut() {
                     field.pending = false;
                     field.dirty = false;
                 }
@@ -821,7 +834,7 @@ impl Form {
                     return FormEvent::RolledBack(id);
                 }
                 let mut next = (*self.state).clone();
-                for (_path, field) in next.fields.iter_mut() {
+                for field in next.fields.values_mut() {
                     field.pending = false;
                 }
                 self.state = Arc::new(next);
@@ -1219,7 +1232,7 @@ mod tests {
         let result = form.start_submit(serde_json::json!({}), 0);
         assert!(result.is_ok());
         // All fields should be marked pending
-        for (_p, field) in form.state.fields.iter() {
+        for field in form.state.fields.values() {
             assert!(field.pending);
         }
     }
@@ -1235,7 +1248,7 @@ mod tests {
         };
         form.apply_success(id);
         assert!(form.pending.is_none());
-        for (_p, field) in form.state.fields.iter() {
+        for field in form.state.fields.values() {
             assert!(!field.pending);
             assert!(!field.dirty);
         }
@@ -1390,7 +1403,10 @@ mod tests {
             .required("email");
 
         assert_eq!(schema.fields[0].rules.len(), 1);
-        assert!(matches!(schema.fields[0].rules[0], ValidationRule::Required));
+        assert!(matches!(
+            schema.fields[0].rules[0],
+            ValidationRule::Required
+        ));
     }
 
     #[test]
@@ -1448,7 +1464,10 @@ mod tests {
             .with_validation("email", ValidationRule::Email);
 
         assert_eq!(schema.fields[0].rules.len(), 2);
-        assert!(matches!(schema.fields[0].rules[0], ValidationRule::Required));
+        assert!(matches!(
+            schema.fields[0].rules[0],
+            ValidationRule::Required
+        ));
         assert!(matches!(schema.fields[0].rules[1], ValidationRule::Email));
     }
 
@@ -1469,12 +1488,11 @@ mod tests {
 
     #[test]
     fn builder_nested_group() {
-        let schema = FormSchema::new("test")
-            .group("profile", |s| {
-                s.field("name", FieldType::Text)
-                    .required("name")
-                    .field("email", FieldType::Text)
-            });
+        let schema = FormSchema::new("test").group("profile", |s| {
+            s.field("name", FieldType::Text)
+                .required("name")
+                .field("email", FieldType::Text)
+        });
 
         assert_eq!(schema.fields.len(), 1);
         assert_eq!(schema.fields[0].id, "profile");
@@ -1492,12 +1510,11 @@ mod tests {
 
     #[test]
     fn builder_repeatable_group() {
-        let schema = FormSchema::new("test")
-            .repeatable_group("contacts", |s| {
-                s.field("label", FieldType::Text)
-                    .required("label")
-                    .field("value", FieldType::Text)
-            });
+        let schema = FormSchema::new("test").repeatable_group("contacts", |s| {
+            s.field("label", FieldType::Text)
+                .required("label")
+                .field("value", FieldType::Text)
+        });
 
         assert_eq!(schema.fields.len(), 1);
         match &schema.fields[0].field_type {
@@ -1511,16 +1528,14 @@ mod tests {
 
     #[test]
     fn builder_default_label_matches_id() {
-        let schema = FormSchema::new("test")
-            .field("username", FieldType::Text);
+        let schema = FormSchema::new("test").field("username", FieldType::Text);
 
         assert_eq!(schema.fields[0].label, "username");
     }
 
     #[test]
     fn builder_default_placeholder_is_none() {
-        let schema = FormSchema::new("test")
-            .field("username", FieldType::Text);
+        let schema = FormSchema::new("test").field("username", FieldType::Text);
 
         assert!(schema.fields[0].placeholder.is_none());
     }
@@ -1551,13 +1566,19 @@ mod tests {
     #[test]
     fn autocomplete_hint_as_str() {
         assert_eq!(AutocompleteHint::Email.as_str(), "email");
-        assert_eq!(AutocompleteHint::CurrentPassword.as_str(), "current-password");
+        assert_eq!(
+            AutocompleteHint::CurrentPassword.as_str(),
+            "current-password"
+        );
         assert_eq!(AutocompleteHint::NewPassword.as_str(), "new-password");
         assert_eq!(AutocompleteHint::Username.as_str(), "username");
         assert_eq!(AutocompleteHint::Name.as_str(), "name");
         assert_eq!(AutocompleteHint::GivenName.as_str(), "given-name");
         assert_eq!(AutocompleteHint::FamilyName.as_str(), "family-name");
-        assert_eq!(AutocompleteHint::Custom("cc-number".into()).as_str(), "cc-number");
+        assert_eq!(
+            AutocompleteHint::Custom("cc-number".into()).as_str(),
+            "cc-number"
+        );
     }
 
     #[test]
@@ -1581,7 +1602,10 @@ mod tests {
         let password = schema.fields.iter().find(|f| f.id == "password").unwrap();
 
         assert_eq!(email.autocomplete, Some(AutocompleteHint::Email));
-        assert_eq!(password.autocomplete, Some(AutocompleteHint::CurrentPassword));
+        assert_eq!(
+            password.autocomplete,
+            Some(AutocompleteHint::CurrentPassword)
+        );
     }
 
     #[test]
@@ -1597,8 +1621,7 @@ mod tests {
 
     #[test]
     fn field_without_autocomplete_hint_defaults_to_none() {
-        let schema = FormSchema::new("test")
-            .field("username", FieldType::Text);
+        let schema = FormSchema::new("test").field("username", FieldType::Text);
         let field = schema.fields.iter().find(|f| f.id == "username").unwrap();
         assert_eq!(field.autocomplete, None);
     }

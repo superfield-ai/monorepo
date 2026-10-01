@@ -43,8 +43,7 @@ impl HitTestGrid {
         let max_y = ((entry.rect.y + entry.rect.h) / self.cell_size).floor() as isize;
         for y in min_y..=max_y {
             for x in min_x..=max_x {
-                if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height
-                {
+                if x >= 0 && y >= 0 && (x as usize) < self.width && (y as usize) < self.height {
                     let idx = y as usize * self.width + x as usize;
                     self.cells[idx].push(entry.clone());
                 }
@@ -67,4 +66,3 @@ impl HitTestGrid {
         None
     }
 }
-

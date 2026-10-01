@@ -79,5 +79,10 @@ fn bench_hash_id_standalone(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_build_form, bench_id_stack, bench_hash_id_standalone);
+criterion_group!(
+    benches,
+    bench_build_form,
+    bench_id_stack,
+    bench_hash_id_standalone
+);
 criterion_main!(benches);

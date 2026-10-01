@@ -5,16 +5,14 @@ use web_sys::HtmlCanvasElement;
 use ui_core::app::FormApp;
 use ui_core::form::Form;
 use ui_core::icon::IconPack;
-use ui_core::input::{
-    InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
-};
+use ui_core::input::{InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent};
 use ui_core::theme::Theme;
 use ui_core::types::Vec2;
 use ui_core::ui::{Ui, WidgetKind};
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::cell::RefCell;
 
 use crate::atlas::quantize_font_size;
 use crate::renderer::{resolve_text_runs, Renderer};
@@ -241,14 +239,7 @@ impl<A: FormApp> WasmRuntime<A> {
         });
     }
 
-    pub fn handle_key_down(
-        &mut self,
-        code: &str,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        meta: bool,
-    ) {
+    pub fn handle_key_down(&mut self, code: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) {
         self.events.push(InputEvent::KeyDown {
             code: KeyCode::from_code_str(code),
             modifiers: Modifiers {
@@ -260,14 +251,7 @@ impl<A: FormApp> WasmRuntime<A> {
         });
     }
 
-    pub fn handle_key_up(
-        &mut self,
-        code: &str,
-        ctrl: bool,
-        alt: bool,
-        shift: bool,
-        meta: bool,
-    ) {
+    pub fn handle_key_up(&mut self, code: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) {
         self.events.push(InputEvent::KeyUp {
             code: KeyCode::from_code_str(code),
             modifiers: Modifiers {
@@ -330,9 +314,7 @@ impl<A: FormApp> WasmRuntime<A> {
 
     /// Returns the bounding rect [x, y, w, h] of the focused widget, or `None`.
     pub fn focused_widget_rect(&self) -> Option<[f32; 4]> {
-        self.ui
-            .focused_widget_rect()
-            .map(|r| [r.x, r.y, r.w, r.h])
+        self.ui.focused_widget_rect().map(|r| [r.x, r.y, r.w, r.h])
     }
 
     /// Take the clipboard request, if any.
@@ -365,11 +347,7 @@ impl<A: FormApp> WasmRuntime<A> {
     /// Call this from JS whenever `prefers-color-scheme` changes or when the
     /// user toggles the theme manually.
     pub fn set_theme(&mut self, dark: bool) {
-        let theme = if dark {
-            Theme::dark()
-        } else {
-            Theme::light()
-        };
+        let theme = if dark { Theme::dark() } else { Theme::light() };
         *self.ui.theme_mut() = theme;
     }
 
@@ -381,14 +359,31 @@ impl<A: FormApp> WasmRuntime<A> {
     #[allow(clippy::too_many_arguments)]
     pub fn set_custom_theme(
         &mut self,
-        bg_r: f32, bg_g: f32, bg_b: f32,
-        surface_r: f32, surface_g: f32, surface_b: f32,
-        text_r: f32, text_g: f32, text_b: f32,
-        text_muted_r: f32, text_muted_g: f32, text_muted_b: f32,
-        primary_r: f32, primary_g: f32, primary_b: f32,
-        error_r: f32, error_g: f32, error_b: f32,
-        success_r: f32, success_g: f32, success_b: f32,
-        focus_ring_r: f32, focus_ring_g: f32, focus_ring_b: f32, focus_ring_a: f32,
+        bg_r: f32,
+        bg_g: f32,
+        bg_b: f32,
+        surface_r: f32,
+        surface_g: f32,
+        surface_b: f32,
+        text_r: f32,
+        text_g: f32,
+        text_b: f32,
+        text_muted_r: f32,
+        text_muted_g: f32,
+        text_muted_b: f32,
+        primary_r: f32,
+        primary_g: f32,
+        primary_b: f32,
+        error_r: f32,
+        error_g: f32,
+        error_b: f32,
+        success_r: f32,
+        success_g: f32,
+        success_b: f32,
+        focus_ring_r: f32,
+        focus_ring_g: f32,
+        focus_ring_b: f32,
+        focus_ring_a: f32,
     ) {
         use ui_core::types::Color;
         let t = self.ui.theme_mut();
@@ -399,8 +394,7 @@ impl<A: FormApp> WasmRuntime<A> {
         t.colors.primary = Color::rgba(primary_r, primary_g, primary_b, 1.0);
         t.colors.error = Color::rgba(error_r, error_g, error_b, 1.0);
         t.colors.success = Color::rgba(success_r, success_g, success_b, 1.0);
-        t.colors.focus_ring =
-            Color::rgba(focus_ring_r, focus_ring_g, focus_ring_b, focus_ring_a);
+        t.colors.focus_ring = Color::rgba(focus_ring_r, focus_ring_g, focus_ring_b, focus_ring_a);
     }
 
     // -----------------------------------------------------------------
@@ -446,7 +440,9 @@ impl<A: FormApp> WasmRuntime<A> {
         // Only update if the field exists and holds a Text value.
         if let Some(field_state) = self.form.state().get_field(&path) {
             if matches!(field_state.value, FieldValue::Text(_)) {
-                let _ = self.form.set_value(&path, FieldValue::Text(value.to_string()));
+                let _ = self
+                    .form
+                    .set_value(&path, FieldValue::Text(value.to_string()));
             }
         }
     }
@@ -495,7 +491,11 @@ impl<A: FormApp> WasmRuntime<A> {
                 }));
             }
 
-            if let ui_core::form::FieldType::Group { fields: ref children, .. } = field.field_type {
+            if let ui_core::form::FieldType::Group {
+                fields: ref children,
+                ..
+            } = field.field_type
+            {
                 let child_prefix: String = if prefix.is_empty() {
                     field.id.clone()
                 } else {

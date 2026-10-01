@@ -24,7 +24,9 @@ pub struct NavLink {
 impl NavLink {
     /// Create a nav link with the given label and href.
     pub fn new(label: impl Into<String>, href: impl Into<String>) -> Self {
-        Self { link: Link::new(label, href) }
+        Self {
+            link: Link::new(label, href),
+        }
     }
 
     /// Mark this link as the currently active page.
@@ -71,7 +73,12 @@ pub struct Navbar {
 impl Navbar {
     /// Create a new `Navbar` with no items.
     pub fn new() -> Self {
-        Self { logo: None, links: Vec::new(), actions: Vec::new(), focused_index: None }
+        Self {
+            logo: None,
+            links: Vec::new(),
+            actions: Vec::new(),
+            focused_index: None,
+        }
     }
 
     /// Set the logo / site-name label.
@@ -115,10 +122,7 @@ impl Navbar {
     /// Handle a keyboard event and return what happened.
     ///
     /// Processes `Tab`, `Shift+Tab`, `Home`, `End`, `Enter`, and `Space`.
-    pub fn handle_key(
-        &mut self,
-        event: &wham_core::input::InputEvent,
-    ) -> NavbarEvent {
+    pub fn handle_key(&mut self, event: &wham_core::input::InputEvent) -> NavbarEvent {
         use wham_core::input::{InputEvent, KeyCode};
 
         match event {
@@ -210,13 +214,19 @@ mod tests {
     use wham_core::input::{InputEvent, KeyCode, Modifiers};
 
     fn key_down(code: KeyCode) -> InputEvent {
-        InputEvent::KeyDown { code, modifiers: Modifiers::default() }
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     fn shift_tab() -> InputEvent {
         InputEvent::KeyDown {
             code: KeyCode::Tab,
-            modifiers: Modifiers { shift: true, ..Default::default() },
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
         }
     }
 

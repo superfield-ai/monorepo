@@ -32,18 +32,27 @@ pub struct TextNode {
 impl TextNode {
     /// Create a plain body text node.
     pub fn body(content: impl Into<String>) -> Self {
-        Self { content: content.into(), variant: TextVariant::Body }
+        Self {
+            content: content.into(),
+            variant: TextVariant::Body,
+        }
     }
 
     /// Create a heading text node.
     pub fn heading(content: impl Into<String>, level: u8) -> Self {
         let level = level.clamp(1, 6);
-        Self { content: content.into(), variant: TextVariant::Heading { level } }
+        Self {
+            content: content.into(),
+            variant: TextVariant::Heading { level },
+        }
     }
 
     /// Create a muted (de-emphasised) text node.
     pub fn muted(content: impl Into<String>) -> Self {
-        Self { content: content.into(), variant: TextVariant::Muted }
+        Self {
+            content: content.into(),
+            variant: TextVariant::Muted,
+        }
     }
 }
 

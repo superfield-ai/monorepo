@@ -36,7 +36,11 @@ pub struct TabItem {
 impl TabItem {
     /// Create an enabled tab item.
     pub fn new(label: impl Into<String>, panel_id: impl Into<String>) -> Self {
-        Self { label: label.into(), panel_id: panel_id.into(), disabled: false }
+        Self {
+            label: label.into(),
+            panel_id: panel_id.into(),
+            disabled: false,
+        }
     }
 
     /// Mark this tab as disabled.
@@ -146,10 +150,7 @@ impl Tabs {
     /// Handle a keyboard event and return what happened.
     ///
     /// Implements the WAI-ARIA automatic-activation tabs pattern.
-    pub fn handle_key(
-        &mut self,
-        event: &wham_core::input::InputEvent,
-    ) -> TabsEvent {
+    pub fn handle_key(&mut self, event: &wham_core::input::InputEvent) -> TabsEvent {
         use wham_core::input::{InputEvent, KeyCode};
 
         match event {
@@ -210,7 +211,10 @@ mod tests {
     use wham_core::input::{InputEvent, KeyCode, Modifiers};
 
     fn key_down(code: KeyCode) -> InputEvent {
-        InputEvent::KeyDown { code, modifiers: Modifiers::default() }
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     fn make_tabs() -> Tabs {

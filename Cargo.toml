@@ -14,6 +14,20 @@ members = [
     "crates/sf-connector",
     "crates/sf-eval",
     "crates/fastenv",
+    # Imported products. Each directory stays a product; see LICENSE.md.
+    "melt/crates/*",
+    "melt/examples/agent-graph",
+    "melt/examples/wham-demo",
+    "ccsd/crates/*",
+    "wham/crates/wham-core",
+    "wham/crates/wham-elements",
+    "wham/crates/wham-ui",
+    "wham/crates/ui-core",
+    "wham/crates/ui-wasm",
+    "wham/crates/cdp-runner",
+    "wham/crates/wham-test",
+    "studio/chord-server-rs",
+    "platform",
 ]
 
 [workspace.package]
@@ -59,3 +73,17 @@ tower-http = { version = "0.6", features = ["fs", "trace"] }
 http = "1"
 bincode = { version = "2", features = ["serde"] }
 libc = "0.2"
+
+# Wham targets WebAssembly, where size matters. Cargo honors profiles only at the
+# workspace root, so Wham's former size-first release profile is applied to its
+# crates alone. The server crates keep the default speed-first release profile.
+[profile.release.package.wham-core]
+opt-level = "z"
+[profile.release.package.wham-elements]
+opt-level = "z"
+[profile.release.package.wham-ui]
+opt-level = "z"
+[profile.release.package.ui-core]
+opt-level = "z"
+[profile.release.package.ui-wasm]
+opt-level = "z"

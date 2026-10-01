@@ -16,7 +16,9 @@ fn optimistic_submit_and_rollback() {
     };
     let mut form = Form::new(schema);
     let _ = form.set_value(&FormPath(vec!["name".into()]), FieldValue::Text("A".into()));
-    let event = form.start_submit(serde_json::json!({ "name": "A" }), 1).unwrap();
+    let event = form
+        .start_submit(serde_json::json!({ "name": "A" }), 1)
+        .unwrap();
     let submit_id = match event {
         FormEvent::SubmissionStarted(id) => id,
         _ => 0,
@@ -27,4 +29,3 @@ fn optimistic_submit_and_rollback() {
     assert!(matches!(rollback, FormEvent::RolledBack(_)));
     assert_eq!(form.state().fields().len(), original_field_count);
 }
-

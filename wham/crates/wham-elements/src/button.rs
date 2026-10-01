@@ -124,11 +124,17 @@ mod tests {
     use wham_core::input::Modifiers;
 
     fn key_down(code: KeyCode) -> InputEvent {
-        InputEvent::KeyDown { code, modifiers: Modifiers::default() }
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     fn key_up(code: KeyCode) -> InputEvent {
-        InputEvent::KeyUp { code, modifiers: Modifiers::default() }
+        InputEvent::KeyUp {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     #[test]

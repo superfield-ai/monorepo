@@ -25,7 +25,9 @@ pub struct SidebarItem {
 impl SidebarItem {
     /// Create a sidebar item with the given label and href.
     pub fn new(label: impl Into<String>, href: impl Into<String>) -> Self {
-        Self { link: Link::new(label, href) }
+        Self {
+            link: Link::new(label, href),
+        }
     }
 
     /// Mark this item as the currently active page.
@@ -52,7 +54,11 @@ pub struct SidebarSection {
 impl SidebarSection {
     /// Create an expanded section with the given title.
     pub fn new(title: impl Into<String>) -> Self {
-        Self { title: title.into(), items: Vec::new(), expanded: true }
+        Self {
+            title: title.into(),
+            items: Vec::new(),
+            expanded: true,
+        }
     }
 
     /// Start the section in a collapsed state.
@@ -74,7 +80,11 @@ impl SidebarSection {
 
     /// Number of visible items (0 if collapsed).
     pub fn visible_item_count(&self) -> usize {
-        if self.expanded { self.items.len() } else { 0 }
+        if self.expanded {
+            self.items.len()
+        } else {
+            0
+        }
     }
 }
 
@@ -86,7 +96,10 @@ pub enum SidebarEvent {
     /// A section at `section_index` was toggled.
     SectionToggled { section_index: usize },
     /// The link at `(section_index, item_index)` was followed.
-    LinkFollowed { section_index: usize, item_index: usize },
+    LinkFollowed {
+        section_index: usize,
+        item_index: usize,
+    },
     /// Focus moved to a new item.
     FocusMoved,
 }
@@ -116,7 +129,11 @@ pub struct Sidebar {
 impl Sidebar {
     /// Create an expanded sidebar with no sections.
     pub fn new() -> Self {
-        Self { collapsed: false, sections: Vec::new(), focus: None }
+        Self {
+            collapsed: false,
+            sections: Vec::new(),
+            focus: None,
+        }
     }
 
     /// Start the sidebar in a collapsed state.
@@ -146,10 +163,7 @@ impl Sidebar {
     }
 
     /// Handle a keyboard event and return what happened.
-    pub fn handle_key(
-        &mut self,
-        event: &wham_core::input::InputEvent,
-    ) -> SidebarEvent {
+    pub fn handle_key(&mut self, event: &wham_core::input::InputEvent) -> SidebarEvent {
         use wham_core::input::{InputEvent, KeyCode};
 
         if self.collapsed {
@@ -159,7 +173,9 @@ impl Sidebar {
         match event {
             InputEvent::KeyDown { code, modifiers } => {
                 let focusable = self.focusable_items();
-                let current_pos = self.focus.and_then(|f| focusable.iter().position(|x| *x == f));
+                let current_pos = self
+                    .focus
+                    .and_then(|f| focusable.iter().position(|x| *x == f));
 
                 match code {
                     KeyCode::Tab => {
@@ -214,12 +230,10 @@ impl Sidebar {
                                     SidebarEvent::None
                                 }
                             }
-                            Some(SidebarFocus::Item(si, ii)) => {
-                                SidebarEvent::LinkFollowed {
-                                    section_index: si,
-                                    item_index: ii,
-                                }
-                            }
+                            Some(SidebarFocus::Item(si, ii)) => SidebarEvent::LinkFollowed {
+                                section_index: si,
+                                item_index: ii,
+                            },
                             None => SidebarEvent::None,
                         }
                     }
@@ -243,7 +257,10 @@ mod tests {
     use wham_core::input::{InputEvent, KeyCode, Modifiers};
 
     fn key_down(code: KeyCode) -> InputEvent {
-        InputEvent::KeyDown { code, modifiers: Modifiers::default() }
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     fn make_sidebar() -> Sidebar {
@@ -289,7 +306,13 @@ mod tests {
         let mut s = make_sidebar();
         s.focus = Some(SidebarFocus::Item(0, 1));
         let ev = s.handle_key(&key_down(KeyCode::Enter));
-        assert_eq!(ev, SidebarEvent::LinkFollowed { section_index: 0, item_index: 1 });
+        assert_eq!(
+            ev,
+            SidebarEvent::LinkFollowed {
+                section_index: 0,
+                item_index: 1
+            }
+        );
     }
 
     #[test]

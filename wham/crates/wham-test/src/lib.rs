@@ -116,8 +116,9 @@ impl VisualTest {
 
     /// Execute the comparison (or snapshot update) and panic on failure.
     pub fn assert_matches(self) {
-        let update_mode =
-            std::env::var("WHAM_UPDATE_SNAPSHOTS").map(|v| v == "1").unwrap_or(false);
+        let update_mode = std::env::var("WHAM_UPDATE_SNAPSHOTS")
+            .map(|v| v == "1")
+            .unwrap_or(false);
 
         match &self.reference {
             ReferenceImage::FromPng(path) => {
@@ -128,7 +129,10 @@ impl VisualTest {
                 }
 
                 let reference_pixels = load_png(path).unwrap_or_else(|e| {
-                    panic!("wham-test: failed to load reference PNG '{}': {e}", path.display())
+                    panic!(
+                        "wham-test: failed to load reference PNG '{}': {e}",
+                        path.display()
+                    )
                 });
 
                 let expected_len = (self.size.width * self.size.height * 4) as usize;
@@ -235,23 +239,20 @@ pub fn render_to_pixels(size: Size, build: impl Fn(&mut Ui)) -> Vec<u8> {
 
 /// Render a single text run into the pixel buffer using fontdue glyph
 /// rasterization, with Porter-Duff "over" compositing and optional clipping.
-fn render_text_run(
-    font: &fontdue::Font,
-    run: &TextRun,
-    pixels: &mut Vec<u8>,
-    size: Size,
-) {
+fn render_text_run(font: &fontdue::Font, run: &TextRun, pixels: &mut Vec<u8>, size: Size) {
     let font_size = run.font_size;
     let color = run.color;
     let clip = run.clip;
 
     // Vertical centre: approximate line height from metrics.
-    let metrics = font.horizontal_line_metrics(font_size).unwrap_or(fontdue::LineMetrics {
-        ascent: font_size * 0.8,
-        descent: -(font_size * 0.2),
-        line_gap: 0.0,
-        new_line_size: font_size,
-    });
+    let metrics = font
+        .horizontal_line_metrics(font_size)
+        .unwrap_or(fontdue::LineMetrics {
+            ascent: font_size * 0.8,
+            descent: -(font_size * 0.2),
+            line_gap: 0.0,
+            new_line_size: font_size,
+        });
     let line_height = metrics.ascent - metrics.descent;
     let baseline_y = run.rect.y + (run.rect.h - line_height) * 0.5 + metrics.ascent;
 
@@ -317,10 +318,20 @@ fn render_text_run(
 
                 pixels[idx] =
                     blend_channel((color.r * 255.0) as u8, src_a, pixels[idx], dst_a, out_a);
-                pixels[idx + 1] =
-                    blend_channel((color.g * 255.0) as u8, src_a, pixels[idx + 1], dst_a, out_a);
-                pixels[idx + 2] =
-                    blend_channel((color.b * 255.0) as u8, src_a, pixels[idx + 2], dst_a, out_a);
+                pixels[idx + 1] = blend_channel(
+                    (color.g * 255.0) as u8,
+                    src_a,
+                    pixels[idx + 1],
+                    dst_a,
+                    out_a,
+                );
+                pixels[idx + 2] = blend_channel(
+                    (color.b * 255.0) as u8,
+                    src_a,
+                    pixels[idx + 2],
+                    dst_a,
+                    out_a,
+                );
                 pixels[idx + 3] = (out_a * 255.0).round() as u8;
             }
         }
@@ -360,10 +371,7 @@ fn rasterize_batch(
         // Pattern: [a, b, c, a, c, d] — index [i+5] is the 4th vertex.
         let id = tri_indices[i + 5] as usize;
 
-        if ia < vertices.len()
-            && ib < vertices.len()
-            && ic < vertices.len()
-            && id < vertices.len()
+        if ia < vertices.len() && ib < vertices.len() && ic < vertices.len() && id < vertices.len()
         {
             let va = &vertices[ia];
             let vb = &vertices[ib];
@@ -403,13 +411,7 @@ fn rasterize_batch(
 
 /// Fill an axis-aligned rectangle in the pixel buffer using Porter-Duff "over"
 /// compositing, optionally clipped.
-fn fill_rect(
-    pixels: &mut Vec<u8>,
-    size: Size,
-    rect: Rect,
-    color: Color,
-    clip: Option<Rect>,
-) {
+fn fill_rect(pixels: &mut Vec<u8>, size: Size, rect: Rect, color: Color, clip: Option<Rect>) {
     let surface_rect = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
 
     let effective = {
@@ -483,8 +485,7 @@ pub(crate) fn write_png(path: &Path, size: Size, pixels: &[u8]) -> Result<(), St
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create_dir_all failed: {e}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
         }
     }
     let file = std::fs::File::create(path)
@@ -498,8 +499,8 @@ pub(crate) fn write_png(path: &Path, size: Size, pixels: &[u8]) -> Result<(), St
 }
 
 fn load_png(path: &Path) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
     let dec = png::Decoder::new(std::io::BufReader::new(file));
     let mut reader = dec.read_info().map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
@@ -508,9 +509,12 @@ fn load_png(path: &Path) -> Result<Vec<u8>, String> {
     let raw = &buf[..info.buffer_size()];
     let rgba = match (info.color_type, info.bit_depth) {
         (png::ColorType::Rgba, png::BitDepth::Eight) => raw.to_vec(),
-        (png::ColorType::Rgb, png::BitDepth::Eight) => {
-            raw.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect()
-        }
+        (png::ColorType::Rgb, png::BitDepth::Eight) => raw
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
         _ => {
             return Err(format!(
                 "unsupported PNG format: {:?} {:?}",
@@ -700,7 +704,13 @@ impl Session {
         let text_runs = self.ui.batch().text_runs.clone();
         let quad_count = self.ui.batch().vertices.len() / 4;
         let focused_id = self.ui.focused_id();
-        FrameResult { widgets, text_runs, quad_count, a11y, focused_id }
+        FrameResult {
+            widgets,
+            text_runs,
+            quad_count,
+            a11y,
+            focused_id,
+        }
     }
 }
 
@@ -878,7 +888,11 @@ pub fn click_at(pos: Vec2) -> Vec<InputEvent> {
 pub fn type_text(text: &str) -> Vec<InputEvent> {
     use ui_core::input::TextInputEvent;
     text.chars()
-        .map(|c| InputEvent::TextInput(TextInputEvent { text: c.to_string() }))
+        .map(|c| {
+            InputEvent::TextInput(TextInputEvent {
+                text: c.to_string(),
+            })
+        })
         .collect()
 }
 
@@ -900,25 +914,46 @@ mod tests {
 
     #[test]
     fn render_produces_correct_buffer_size() {
-        let size = Size { width: 100, height: 80 };
+        let size = Size {
+            width: 100,
+            height: 80,
+        };
         let pixels = render_to_pixels(size, |_ui| {});
         assert_eq!(pixels.len(), (100 * 80 * 4) as usize);
     }
 
     #[test]
     fn render_background_is_near_white() {
-        let size = Size { width: 64, height: 64 };
+        let size = Size {
+            width: 64,
+            height: 64,
+        };
         let pixels = render_to_pixels(size, |_ui| {});
         // Light theme background is near-white; all channels should be > 200.
-        assert!(pixels[0] > 200, "expected near-white red, got {}", pixels[0]);
-        assert!(pixels[1] > 200, "expected near-white green, got {}", pixels[1]);
-        assert!(pixels[2] > 200, "expected near-white blue, got {}", pixels[2]);
+        assert!(
+            pixels[0] > 200,
+            "expected near-white red, got {}",
+            pixels[0]
+        );
+        assert!(
+            pixels[1] > 200,
+            "expected near-white green, got {}",
+            pixels[1]
+        );
+        assert!(
+            pixels[2] > 200,
+            "expected near-white blue, got {}",
+            pixels[2]
+        );
         assert_eq!(pixels[3], 255, "background alpha should be fully opaque");
     }
 
     #[test]
     fn render_with_label_widget_has_correct_size() {
-        let size = Size { width: 320, height: 240 };
+        let size = Size {
+            width: 320,
+            height: 240,
+        };
         let pixels = render_to_pixels(size, |ui| {
             ui.label("Hello");
         });
@@ -927,7 +962,10 @@ mod tests {
 
     #[test]
     fn render_with_button_widget_has_correct_size() {
-        let size = Size { width: 400, height: 300 };
+        let size = Size {
+            width: 400,
+            height: 300,
+        };
         let pixels = render_to_pixels(size, |ui| {
             ui.label("Name");
             ui.button("Submit");
@@ -941,7 +979,10 @@ mod tests {
 
     #[test]
     fn png_round_trip_preserves_pixels() {
-        let size = Size { width: 4, height: 4 };
+        let size = Size {
+            width: 4,
+            height: 4,
+        };
         let pixels = render_to_pixels(size, |_ui| {});
 
         let path = tmp_path("round_trip.png");
@@ -1001,7 +1042,10 @@ mod tests {
     fn diff_image_highlights_mismatches_in_red() {
         let actual = vec![0u8, 128, 64, 255];
         let reference = vec![255u8, 0, 0, 255];
-        let size = Size { width: 1, height: 1 };
+        let size = Size {
+            width: 1,
+            height: 1,
+        };
         let mismatches = compare_pixels(&actual, &reference, 0.0);
         let diff = build_diff_image(&actual, &reference, size, &mismatches);
         assert_eq!(diff[0], 255, "diff r should be 255");
@@ -1019,7 +1063,10 @@ mod tests {
         let path = tmp_path("update_mode_test.png");
         let _ = std::fs::remove_file(&path);
 
-        let size = Size { width: 32, height: 32 };
+        let size = Size {
+            width: 32,
+            height: 32,
+        };
         let pixels = render_to_pixels(size, |_ui| {});
         write_png(&path, size, &pixels).expect("write_png failed");
 
@@ -1033,7 +1080,10 @@ mod tests {
 
     #[test]
     fn visual_test_passes_against_self() {
-        let size = Size { width: 200, height: 150 };
+        let size = Size {
+            width: 200,
+            height: 150,
+        };
 
         // Write reference from the first render.
         let path = tmp_path("self_compare.png");
@@ -1055,7 +1105,10 @@ mod tests {
 
     #[test]
     fn visual_test_with_multiple_widgets() {
-        let size = Size { width: 400, height: 300 };
+        let size = Size {
+            width: 400,
+            height: 300,
+        };
 
         let path = tmp_path("multi_widget.png");
         let _ = std::fs::remove_file(&path);
@@ -1080,7 +1133,10 @@ mod tests {
 
     #[test]
     fn session_next_frame_captures_widgets() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.label("Hello");
             ui.button("Go");
@@ -1091,16 +1147,25 @@ mod tests {
 
     #[test]
     fn session_next_frame_captures_text_runs() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.label("Greetings");
         });
-        assert!(frame.has_text("Greetings"), "label text must appear in text runs");
+        assert!(
+            frame.has_text("Greetings"),
+            "label text must appear in text runs"
+        );
     }
 
     #[test]
     fn session_next_frame_focused_id_is_none_initially() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.button("OK");
         });
@@ -1117,7 +1182,10 @@ mod tests {
 
     #[test]
     fn assert_widget_visible_passes_for_present_widget() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.button("Visible");
         });
@@ -1128,7 +1196,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "expected widget with id")]
     fn assert_widget_visible_panics_for_absent_widget() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.button("Only");
         });
@@ -1143,7 +1214,10 @@ mod tests {
     fn assert_focused_passes_when_widget_is_focused() {
         use ui_core::input::{Modifiers, PointerButton, PointerEvent};
 
-        let mut session = Session::new(Size { width: 480, height: 320 });
+        let mut session = Session::new(Size {
+            width: 480,
+            height: 320,
+        });
 
         // Frame 1: discover button position.
         let layout = session.next_frame(vec![], 0.0, |ui| {
@@ -1169,7 +1243,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "no widget currently holds focus")]
     fn assert_focused_panics_when_nothing_focused() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.button("Idle");
         });
@@ -1192,7 +1269,10 @@ mod tests {
             FieldValue::Text("Alice".into()),
         );
 
-        let mut session = Session::new(Size { width: 480, height: 320 });
+        let mut session = Session::new(Size {
+            width: 480,
+            height: 320,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.text_input_for(&mut form, &FormPath::root().push("name"), "Name", "");
         });
@@ -1203,7 +1283,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "field 'Missing'")]
     fn assert_field_value_panics_when_field_absent() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.label("Other");
         });
@@ -1216,7 +1299,10 @@ mod tests {
 
     #[test]
     fn assert_accessible_label_passes_for_correct_name() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.button("Submit");
         });
@@ -1227,7 +1313,10 @@ mod tests {
     #[test]
     #[should_panic(expected = "accessibility node for widget")]
     fn assert_accessible_label_panics_when_node_absent() {
-        let mut session = Session::new(Size { width: 320, height: 240 });
+        let mut session = Session::new(Size {
+            width: 320,
+            height: 240,
+        });
         let frame = session.next_frame(vec![], 0.0, |ui| {
             ui.button("Real");
         });

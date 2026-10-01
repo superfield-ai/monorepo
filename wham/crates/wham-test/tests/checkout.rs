@@ -72,17 +72,47 @@ fn checkout_view(ui: &mut Ui, form: &mut Form, country: &mut String) {
     // Contact
     ui.label("Contact information");
     ui.begin_row_with(&[1.0, 1.0]);
-    ui.text_input_for(form, &FormPath::root().push("first_name"), "First name", "Jane");
-    ui.text_input_for(form, &FormPath::root().push("last_name"), "Last name", "Smith");
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("first_name"),
+        "First name",
+        "Jane",
+    );
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("last_name"),
+        "Last name",
+        "Smith",
+    );
     ui.end_row();
-    ui.text_input_for(form, &FormPath::root().push("email"), "Email address", "jane@example.com");
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("email"),
+        "Email address",
+        "jane@example.com",
+    );
 
     // Shipping
     ui.label("Shipping address");
-    ui.text_input_for(form, &FormPath::root().push("address"), "Street address", "123 Main St");
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("address"),
+        "Street address",
+        "123 Main St",
+    );
     ui.begin_row_with(&[2.0, 1.0]);
-    ui.text_input_for(form, &FormPath::root().push("city"), "City", "San Francisco");
-    ui.text_input_for(form, &FormPath::root().push("postal"), "Postal code", "94105");
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("city"),
+        "City",
+        "San Francisco",
+    );
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("postal"),
+        "Postal code",
+        "94105",
+    );
     ui.end_row();
 
     let countries = vec![
@@ -96,10 +126,20 @@ fn checkout_view(ui: &mut Ui, form: &mut Form, country: &mut String) {
 
     // Payment
     ui.label("Payment");
-    ui.text_input_for(form, &FormPath::root().push("card_number"), "Card number", "1234 5678 9012 3456");
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("card_number"),
+        "Card number",
+        "1234 5678 9012 3456",
+    );
     ui.begin_row_with(&[2.0, 1.0]);
     ui.text_input_for(form, &FormPath::root().push("expiry"), "Expiry", "MM / YY");
-    ui.text_input_for(form, &FormPath::root().push("cvv"), "CVV", "\u{2022}\u{2022}\u{2022}");
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("cvv"),
+        "CVV",
+        "\u{2022}\u{2022}\u{2022}",
+    );
     ui.end_row();
 
     ui.button("Place order \u{2014} $129.00");
@@ -111,78 +151,120 @@ fn checkout_view(ui: &mut Ui, form: &mut Form, country: &mut String) {
 
 #[test]
 fn checkout_contact_section_renders_all_fields() {
-    let size = Size { width: 640, height: 900 };
+    let size = Size {
+        width: 640,
+        height: 900,
+    };
     let mut form = Form::new(schema());
     let mut country = "United States".to_string();
 
     let (widgets, _) = run_once(size, |ui| checkout_view(ui, &mut form, &mut country));
 
-    let text_inputs: Vec<_> = widgets.iter().filter(|w| w.kind == WidgetKind::TextInput).collect();
+    let text_inputs: Vec<_> = widgets
+        .iter()
+        .filter(|w| w.kind == WidgetKind::TextInput)
+        .collect();
     // 9 text fields: first name, last name, email, address, city, postal, card, expiry, cvv
-    assert!(text_inputs.len() >= 9, "expected at least 9 text input widgets, got {}", text_inputs.len());
+    assert!(
+        text_inputs.len() >= 9,
+        "expected at least 9 text input widgets, got {}",
+        text_inputs.len()
+    );
 
-    let buttons: Vec<_> = widgets.iter().filter(|w| w.kind == WidgetKind::Button).collect();
+    let buttons: Vec<_> = widgets
+        .iter()
+        .filter(|w| w.kind == WidgetKind::Button)
+        .collect();
     assert_eq!(buttons.len(), 1, "one submit button");
 
-    let selects: Vec<_> = widgets.iter().filter(|w| w.kind == WidgetKind::Select).collect();
+    let selects: Vec<_> = widgets
+        .iter()
+        .filter(|w| w.kind == WidgetKind::Select)
+        .collect();
     assert_eq!(selects.len(), 1, "one country select");
 }
 
 #[test]
 fn checkout_two_column_name_row_has_distinct_x_positions() {
-    let size = Size { width: 640, height: 900 };
+    let size = Size {
+        width: 640,
+        height: 900,
+    };
     let mut form = Form::new(schema());
     let mut country = "United States".to_string();
 
     let (widgets, _) = run_once(size, |ui| checkout_view(ui, &mut form, &mut country));
 
-    let first_name = widgets.iter().find(|w| w.label == "First name")
+    let first_name = widgets
+        .iter()
+        .find(|w| w.label == "First name")
         .expect("First name widget not found");
-    let last_name = widgets.iter().find(|w| w.label == "Last name")
+    let last_name = widgets
+        .iter()
+        .find(|w| w.label == "Last name")
         .expect("Last name widget not found");
 
     assert_ne!(
-        first_name.rect.x as i32,
-        last_name.rect.x as i32,
+        first_name.rect.x as i32, last_name.rect.x as i32,
         "first name and last name must be at different x positions (side by side)"
     );
     assert_eq!(
-        first_name.rect.y as i32,
-        last_name.rect.y as i32,
+        first_name.rect.y as i32, last_name.rect.y as i32,
         "first name and last name must be at the same y position (same row)"
     );
 }
 
 #[test]
 fn checkout_country_select_renders_with_label() {
-    let size = Size { width: 640, height: 900 };
+    let size = Size {
+        width: 640,
+        height: 900,
+    };
     let mut form = Form::new(schema());
     let mut country = "United States".to_string();
 
     let (widgets, text_runs) = run_once(size, |ui| checkout_view(ui, &mut form, &mut country));
 
-    let select = widgets.iter().find(|w| w.label == "Country")
+    let select = widgets
+        .iter()
+        .find(|w| w.label == "Country")
         .expect("Country select widget not found");
     assert_eq!(select.kind, WidgetKind::Select);
-    assert_eq!(select.value.as_deref(), Some("United States"),
-        "initial country value should be first option");
+    assert_eq!(
+        select.value.as_deref(),
+        Some("United States"),
+        "initial country value should be first option"
+    );
 
     // The select widget renders a text run showing label + value
     let has_country_text = text_runs.iter().any(|r| r.text.contains("Country"));
-    assert!(has_country_text, "select should emit a text run containing its label");
+    assert!(
+        has_country_text,
+        "select should emit a text run containing its label"
+    );
 }
 
 #[test]
 fn checkout_submit_button_is_last_in_tab_order() {
-    let size = Size { width: 640, height: 900 };
+    let size = Size {
+        width: 640,
+        height: 900,
+    };
     let mut form = Form::new(schema());
     let mut country = "United States".to_string();
 
     let (widgets, _) = run_once(size, |ui| checkout_view(ui, &mut form, &mut country));
 
     let last = widgets.last().expect("no widgets emitted");
-    assert_eq!(last.kind, WidgetKind::Button, "last widget should be the submit button");
-    assert!(last.label.contains("Place order"), "button label should reference the action");
+    assert_eq!(
+        last.kind,
+        WidgetKind::Button,
+        "last widget should be the submit button"
+    );
+    assert!(
+        last.label.contains("Place order"),
+        "button label should reference the action"
+    );
 }
 
 #[test]
@@ -193,7 +275,14 @@ fn checkout_screenshot() {
     let form = RefCell::new(Form::new(schema()));
     let country = RefCell::new("United States".to_string());
 
-    save_screenshot("checkout", Size { width: 640, height: 1000 }, |ui| {
-        checkout_view(ui, &mut form.borrow_mut(), &mut country.borrow_mut());
-    });
+    save_screenshot(
+        "checkout",
+        Size {
+            width: 640,
+            height: 1000,
+        },
+        |ui| {
+            checkout_view(ui, &mut form.borrow_mut(), &mut country.borrow_mut());
+        },
+    );
 }

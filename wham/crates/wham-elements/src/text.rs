@@ -44,7 +44,11 @@ pub enum TextEditOp {
     /// Characters were inserted at `at` (grapheme index).
     Insert { at: usize, text: String },
     /// Characters in `[start, end)` (grapheme indices) were deleted.
-    Delete { start: usize, end: usize, text: String },
+    Delete {
+        start: usize,
+        end: usize,
+        text: String,
+    },
 }
 
 /// A grapheme-aware text buffer with caret, selection, IME composition, and undo/redo.
@@ -390,7 +394,7 @@ impl TextBuffer {
         let len = self.grapheme_len();
         let idx = grapheme_index.min(len);
         let start = self.word_start_before(idx);
-        let end   = self.word_end_after(idx);
+        let end = self.word_end_after(idx);
         self.selection = Some(Selection { start, end });
         self.caret.index = end;
     }
@@ -403,7 +407,7 @@ impl TextBuffer {
         // Walk backward to the previous newline (or BOF)
         let start = self.line_start_before(idx);
         // Walk forward to the next newline (exclusive) or EOF
-        let end   = self.line_end_after(idx);
+        let end = self.line_end_after(idx);
         self.selection = Some(Selection { start, end });
         self.caret.index = end;
     }
@@ -421,11 +425,13 @@ impl TextBuffer {
         }
         // Collect graphemes with their byte offsets so we can locate the
         // Unicode word boundaries.
-        let graphemes: Vec<(usize, &str)> =
-            self.text.grapheme_indices(true).collect();
+        let graphemes: Vec<(usize, &str)> = self.text.grapheme_indices(true).collect();
         // Convert grapheme index → byte offset
         let byte_at = |gi: usize| -> usize {
-            graphemes.get(gi).map(|(b, _)| *b).unwrap_or(self.text.len())
+            graphemes
+                .get(gi)
+                .map(|(b, _)| *b)
+                .unwrap_or(self.text.len())
         };
         // We scan leftward through word-boundary tokens produced by
         // `unicode_word_indices`.  Each token is (byte_start, word_str).
@@ -460,10 +466,12 @@ impl TextBuffer {
         if from >= len {
             return len;
         }
-        let graphemes: Vec<(usize, &str)> =
-            self.text.grapheme_indices(true).collect();
+        let graphemes: Vec<(usize, &str)> = self.text.grapheme_indices(true).collect();
         let byte_at = |gi: usize| -> usize {
-            graphemes.get(gi).map(|(b, _)| *b).unwrap_or(self.text.len())
+            graphemes
+                .get(gi)
+                .map(|(b, _)| *b)
+                .unwrap_or(self.text.len())
         };
         let target_byte = byte_at(from);
         let mut found = false;
@@ -492,8 +500,7 @@ impl TextBuffer {
         if from == 0 {
             return 0;
         }
-        let graphemes: Vec<(usize, &str)> =
-            self.text.grapheme_indices(true).collect();
+        let graphemes: Vec<(usize, &str)> = self.text.grapheme_indices(true).collect();
         let mut result = 0usize;
         for (gi, (_byte, g)) in graphemes.iter().enumerate() {
             if gi >= from {
@@ -509,8 +516,7 @@ impl TextBuffer {
     /// Grapheme index just past the end of the line containing `from` (before
     /// the newline or at EOF).
     fn line_end_after(&self, from: usize) -> usize {
-        let graphemes: Vec<(usize, &str)> =
-            self.text.grapheme_indices(true).collect();
+        let graphemes: Vec<(usize, &str)> = self.text.grapheme_indices(true).collect();
         let len = graphemes.len();
         for (gi, (_byte, g)) in graphemes.iter().enumerate() {
             if gi < from {
@@ -580,7 +586,8 @@ impl TextBuffer {
             TextEditOp::Insert { at, text } => {
                 let byte_index = self.byte_index_from_grapheme(at);
                 self.text.insert_str(byte_index, &text);
-                let graphemes_inserted = UnicodeSegmentation::graphemes(text.as_str(), true).count();
+                let graphemes_inserted =
+                    UnicodeSegmentation::graphemes(text.as_str(), true).count();
                 self.caret.index = at + graphemes_inserted;
             }
             TextEditOp::Delete { start, end, .. } => {
@@ -605,7 +612,11 @@ impl TextEditOp {
                     text: text.clone(),
                 }
             }
-            TextEditOp::Delete { start, end: _end, text } => TextEditOp::Insert {
+            TextEditOp::Delete {
+                start,
+                end: _end,
+                text,
+            } => TextEditOp::Insert {
                 at: *start,
                 text: text.clone(),
             },
@@ -1109,7 +1120,10 @@ mod tests {
 
     #[test]
     fn invert_insert_produces_delete() {
-        let op = TextEditOp::Insert { at: 0, text: "hi".into() };
+        let op = TextEditOp::Insert {
+            at: 0,
+            text: "hi".into(),
+        };
         match op.invert() {
             TextEditOp::Delete { start, end, text } => {
                 assert_eq!(start, 0);
@@ -1122,7 +1136,11 @@ mod tests {
 
     #[test]
     fn invert_delete_produces_insert() {
-        let op = TextEditOp::Delete { start: 1, end: 3, text: "ab".into() };
+        let op = TextEditOp::Delete {
+            start: 1,
+            end: 3,
+            text: "ab".into(),
+        };
         match op.invert() {
             TextEditOp::Insert { at, text } => {
                 assert_eq!(at, 1);

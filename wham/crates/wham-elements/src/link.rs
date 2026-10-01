@@ -58,7 +58,10 @@ impl Link {
     /// Process a single input event and return the resulting action.
     pub fn handle_event(&mut self, event: &InputEvent) -> LinkAction {
         match event {
-            InputEvent::KeyDown { code: KeyCode::Enter, .. } => LinkAction::Followed,
+            InputEvent::KeyDown {
+                code: KeyCode::Enter,
+                ..
+            } => LinkAction::Followed,
             _ => LinkAction::None,
         }
     }
@@ -70,7 +73,10 @@ mod tests {
     use wham_core::input::Modifiers;
 
     fn key_down(code: KeyCode) -> InputEvent {
-        InputEvent::KeyDown { code, modifiers: Modifiers::default() }
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
     }
 
     #[test]

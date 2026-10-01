@@ -181,7 +181,8 @@ impl TextAtlas {
             self.glyph_meta.clear();
             // Reset to a single clean page.
             self.pages.clear();
-            self.pages.push(AtlasPage::new(self.page_width, self.page_height));
+            self.pages
+                .push(AtlasPage::new(self.page_width, self.page_height));
             self.page_glyphs.clear();
             self.page_glyphs.push(Vec::new());
             self.generation += 1;
@@ -205,7 +206,8 @@ impl TextAtlas {
             self.glyph_meta.clear();
             // Reset to a single clean page.
             self.pages.clear();
-            self.pages.push(AtlasPage::new(self.page_width, self.page_height));
+            self.pages
+                .push(AtlasPage::new(self.page_width, self.page_height));
             self.page_glyphs.clear();
             self.page_glyphs.push(Vec::new());
             self.generation += 1;
@@ -339,10 +341,7 @@ impl TextAtlas {
     /// `(char, quantized_font_size)`. Used to populate `Ui::set_char_advance`
     /// so that platform-agnostic caret placement can use real metrics.
     pub fn advance_map(&self) -> HashMap<(char, u16), f32> {
-        self.glyphs
-            .iter()
-            .map(|(k, g)| (*k, g.advance))
-            .collect()
+        self.glyphs.iter().map(|(k, g)| (*k, g.advance)).collect()
     }
 
     /// Returns the pixel data for the first page (backwards compatibility).
@@ -408,11 +407,7 @@ impl TextAtlas {
 
             #[cfg(target_arch = "wasm32")]
             web_sys::console::log_1(
-                &format!(
-                    "TextAtlas: allocated new page {} ({}x{})",
-                    idx, pw, ph
-                )
-                .into(),
+                &format!("TextAtlas: allocated new page {} ({}x{})", idx, pw, ph).into(),
             );
             #[cfg(not(target_arch = "wasm32"))]
             eprintln!("TextAtlas: allocated new page {} ({}x{})", idx, pw, ph);
@@ -475,7 +470,7 @@ impl TextAtlas {
         );
 
         // Remove all glyphs that were on this page.
-        let keys: Vec<GlyphKey> = self.page_glyphs[page_idx].drain(..).collect();
+        let keys: Vec<GlyphKey> = std::mem::take(&mut self.page_glyphs[page_idx]);
         for key in &keys {
             self.glyphs.remove(key);
             self.glyph_meta.remove(key);

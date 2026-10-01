@@ -1,5 +1,5 @@
-use std::env;
 use serde_json::Value;
+use std::env;
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -24,7 +24,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            url: env::var("CDP_URL").unwrap_or_else(|_| "http://127.0.0.1:8000/index.html".to_string()),
+            url: env::var("CDP_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8000/index.html".to_string()),
             port: env::var("CDP_PORT")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -32,7 +33,9 @@ impl Default for Config {
             headless: env::var("CDP_HEADLESS").unwrap_or_else(|_| "1".to_string()) != "0",
             start_server: env::var("CDP_NO_SERVER").unwrap_or_else(|_| "0".to_string()) != "1",
             start_chrome: env::var("CDP_NO_CHROME").unwrap_or_else(|_| "0".to_string()) != "1",
-            screenshot_dir: env::var("CDP_SCREENSHOT_DIR").ok().map(std::path::PathBuf::from),
+            screenshot_dir: env::var("CDP_SCREENSHOT_DIR")
+                .ok()
+                .map(std::path::PathBuf::from),
         }
     }
 }
@@ -68,7 +71,11 @@ impl BrowserSession {
         };
 
         // Resolve the CDP (Chrome remote debugging) port.
-        let cdp_port = if config.port == 0 { find_free_port() } else { config.port };
+        let cdp_port = if config.port == 0 {
+            find_free_port()
+        } else {
+            config.port
+        };
 
         let (chrome, profile_dir, ws_url) = if config.start_chrome {
             let (child, dir, ws_url) =
@@ -102,12 +109,27 @@ impl BrowserSession {
         let base = self.url.split('?').next().unwrap_or(&self.url).to_string();
         let url = format!("{}?scenario={}", base, scenario);
         let mut cdp = CdpClient::new(&mut self.ws);
-        let _ = cdp.send("Page.navigate", &format!("{{\"url\":\"{}\"}}", url.replace('"', "\\\"")));
-        let _ = wait_for_eval_contains(&mut cdp, "document.readyState", "complete", Duration::from_secs(5));
-        let _ = wait_for_eval_contains(&mut cdp, "window.__app ? \"ready\" : \"\"", "ready", Duration::from_secs(5));
+        let _ = cdp.send(
+            "Page.navigate",
+            &format!("{{\"url\":\"{}\"}}", url.replace('"', "\\\"")),
+        );
+        let _ = wait_for_eval_contains(
+            &mut cdp,
+            "document.readyState",
+            "complete",
+            Duration::from_secs(5),
+        );
+        let _ = wait_for_eval_contains(
+            &mut cdp,
+            "window.__app ? \"ready\" : \"\"",
+            "ready",
+            Duration::from_secs(5),
+        );
         // Tick the app to apply the scenario and flush one rendered frame.
         for _ in 0..3 {
-            let _ = cdp.eval_void("window.__app && (window.__a11y = window.__app.frame(performance.now()))");
+            let _ = cdp.eval_void(
+                "window.__app && (window.__a11y = window.__app.frame(performance.now()))",
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
@@ -184,7 +206,11 @@ impl BrowserSession {
         let mut cdp = CdpClient::new(&mut self.ws);
         click_named(&mut cdp, "Submit Profile")?;
         thread::sleep(Duration::from_millis(1100));
-        wait_for_a11y(&mut cdp, "Server error, rolled back.", Duration::from_secs(3))?;
+        wait_for_a11y(
+            &mut cdp,
+            "Server error, rolled back.",
+            Duration::from_secs(3),
+        )?;
         Ok(())
     }
 
@@ -327,7 +353,10 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
                                  \x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\x40\x40\x40\x40\x40";
     let input = input.trim();
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let bytes: Vec<u8> = input.bytes().filter(|b| *b != b'\n' && *b != b'\r').collect();
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| *b != b'\n' && *b != b'\r')
+        .collect();
     let mut i = 0;
     while i + 3 < bytes.len() {
         let a = bytes[i] as usize;
@@ -479,7 +508,10 @@ fn start_chrome_with_retry(
     Err(last_err.unwrap_or_else(|| "chrome start failed".to_string()))
 }
 
-fn start_chrome(port: u16, headless_arg: Option<&str>) -> Result<(Child, std::path::PathBuf), String> {
+fn start_chrome(
+    port: u16,
+    headless_arg: Option<&str>,
+) -> Result<(Child, std::path::PathBuf), String> {
     let chrome_bin = find_chrome_bin().ok_or_else(|| "chrome binary not found".to_string())?;
     let profile_dir = new_profile_dir()?;
     let mut cmd = Command::new(chrome_bin);
@@ -493,7 +525,9 @@ fn start_chrome(port: u16, headless_arg: Option<&str>) -> Result<(Child, std::pa
     }
     cmd.arg("about:blank");
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let child = cmd.spawn().map_err(|e| format!("chrome start failed: {}", e))?;
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("chrome start failed: {}", e))?;
     Ok((child, profile_dir))
 }
 
@@ -548,8 +582,8 @@ fn which(bin: &str) -> Option<String> {
 fn fetch_ws_url(port: u16, target_url: &str) -> Result<String, String> {
     let list_resp = http_get("127.0.0.1", port, "/json/list")?;
     let list_body = http_body(&list_resp);
-    let list_json: Value = serde_json::from_str(list_body)
-        .map_err(|e| format!("ws list parse error: {}", e))?;
+    let list_json: Value =
+        serde_json::from_str(list_body).map_err(|e| format!("ws list parse error: {}", e))?;
     let list = list_json
         .as_array()
         .ok_or_else(|| "ws list not array".to_string())?;
@@ -617,7 +651,8 @@ fn http_get(host: &str, port: u16, path: &str) -> Result<String, String> {
 }
 
 fn http_request(host: &str, port: u16, method: &str, path: &str) -> Result<String, String> {
-    let mut stream = TcpStream::connect((host, port)).map_err(|e| format!("http connect: {}", e))?;
+    let mut stream =
+        TcpStream::connect((host, port)).map_err(|e| format!("http connect: {}", e))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| format!("http timeout: {}", e))?;
@@ -687,7 +722,10 @@ fn find_bounds(cdp: &mut CdpClient, name: &str) -> Result<Bounds, String> {
         if preview.len() > 200 {
             preview.truncate(200);
         }
-        return Err(format!("a11y node not found: {} (names: {})", name, preview));
+        return Err(format!(
+            "a11y node not found: {} (names: {})",
+            name, preview
+        ));
     }
     serde_json::from_str(&json).map_err(|e| format!("bounds parse error: {}", e))
 }
@@ -723,9 +761,9 @@ fn wait_for_eval_contains(
     let start = Instant::now();
     let mut last_err: Option<String> = None;
     while start.elapsed() < timeout {
-        if let Err(err) = cdp.eval_void(
-            "window.__app && (window.__a11y = window.__app.frame(performance.now()))",
-        ) {
+        if let Err(err) =
+            cdp.eval_void("window.__app && (window.__a11y = window.__app.frame(performance.now()))")
+        {
             last_err = Some(err);
         }
         if let Ok(value) = cdp.eval_str(expr) {
@@ -768,8 +806,8 @@ struct WebSocket {
 impl WebSocket {
     fn connect(ws_url: &str) -> Result<Self, String> {
         let (host, port, path) = parse_ws_url(ws_url)?;
-        let mut stream = TcpStream::connect((host.as_str(), port))
-            .map_err(|e| format!("ws connect: {}", e))?;
+        let mut stream =
+            TcpStream::connect((host.as_str(), port)).map_err(|e| format!("ws connect: {}", e))?;
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .map_err(|e| format!("ws timeout: {}", e))?;

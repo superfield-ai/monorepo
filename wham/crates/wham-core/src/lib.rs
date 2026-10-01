@@ -21,7 +21,9 @@ pub mod theme;
 pub mod types;
 
 pub use accessibility::{A11yNode, A11yState, A11yTree};
-pub use batch::{Batch, DrawCmd, DirtyTracker, Material, Quad, TextRun, Vertex, WidgetId, WidgetRange};
+pub use batch::{
+    Batch, DirtyTracker, DrawCmd, Material, Quad, TextRun, Vertex, WidgetId, WidgetRange,
+};
 pub use hit_test::{HitTestEntry, HitTestGrid};
 pub use input::{InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent};
 pub use state::History;

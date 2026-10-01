@@ -145,11 +145,7 @@ impl DemoApp {
             ui.label("Register");
             ui.text_input("Email", &mut self.register_email, "email@example.com");
             ui.text_input_masked("Password", &mut self.register_password, "password");
-            ui.text_input_masked(
-                "Confirm Password",
-                &mut self.register_confirm,
-                "confirm",
-            );
+            ui.text_input_masked("Confirm Password", &mut self.register_confirm, "confirm");
             let roles = vec![
                 "User".to_string(),
                 "Admin".to_string(),
@@ -225,11 +221,7 @@ impl DemoApp {
     fn build_nested(&mut self, ui: &mut Ui, timestamp_ms: f64) {
         ui.label("Nested Groups");
         ui.text_input("Full Name", &mut self.nested_name, "Jane Doe");
-        ui.text_input(
-            "Contact Email",
-            &mut self.nested_email,
-            "jane@domain.com",
-        );
+        ui.text_input("Contact Email", &mut self.nested_email, "jane@domain.com");
         if ui.button("Add Contact") {
             self.nested_contacts
                 .push((TextBuffer::new(""), TextBuffer::new("")));
@@ -261,19 +253,11 @@ impl DemoApp {
             ui.text_input("Label", label, "Work");
             ui.text_input("Email", value, "name@domain.com");
             let _ = self.nested_form.set_value(
-                &FormPath(vec![
-                    "contacts".into(),
-                    idx.to_string(),
-                    "label".into(),
-                ]),
+                &FormPath(vec!["contacts".into(), idx.to_string(), "label".into()]),
                 FieldValue::Text(label.text().to_string()),
             );
             let _ = self.nested_form.set_value(
-                &FormPath(vec![
-                    "contacts".into(),
-                    idx.to_string(),
-                    "value".into(),
-                ]),
+                &FormPath(vec!["contacts".into(), idx.to_string(), "value".into()]),
                 FieldValue::Text(value.text().to_string()),
             );
             ui.pop_id();
@@ -486,9 +470,12 @@ fn register_schema() -> FormSchema {
         .with_label("confirm", "Confirm Password")
         .required("confirm")
         .with_autocomplete("confirm", AutocompleteHint::NewPassword)
-        .field("role", FieldType::Select {
-            options: vec!["User".into(), "Admin".into(), "Viewer".into()],
-        })
+        .field(
+            "role",
+            FieldType::Select {
+                options: vec!["User".into(), "Admin".into(), "Viewer".into()],
+            },
+        )
         .with_label("role", "Role")
 }
 
@@ -497,15 +484,21 @@ fn dynamic_schema() -> FormSchema {
         .field("username", FieldType::Text)
         .with_label("username", "Username")
         .required("username")
-        .with_validation("username", ValidationRule::Regex {
-            pattern: "^[a-zA-Z0-9_]{3,16}$".into(),
-        })
+        .with_validation(
+            "username",
+            ValidationRule::Regex {
+                pattern: "^[a-zA-Z0-9_]{3,16}$".into(),
+            },
+        )
         .field("age", FieldType::Number)
         .with_label("age", "Age")
-        .with_validation("age", ValidationRule::NumberRange {
-            min: Some(13.0),
-            max: Some(120.0),
-        })
+        .with_validation(
+            "age",
+            ValidationRule::NumberRange {
+                min: Some(13.0),
+                max: Some(120.0),
+            },
+        )
         .field("bio", FieldType::Text)
         .with_label("bio", "Bio")
         .field("subscribe", FieldType::Checkbox)

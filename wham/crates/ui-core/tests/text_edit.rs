@@ -10,4 +10,3 @@ fn undo_redo_text() {
     assert!(buf.redo());
     assert_eq!(buf.text(), "hi!");
 }
-

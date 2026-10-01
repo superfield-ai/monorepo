@@ -17,8 +17,11 @@ fn required_and_email_validation() {
     let mut form = Form::new(schema);
     let _ = form.set_value(&FormPath(vec!["email".into()]), FieldValue::Text("".into()));
     let err = form.validate().unwrap_err();
-    assert!(err.len() >= 1);
+    assert!(!err.is_empty());
 
-    let _ = form.set_value(&FormPath(vec!["email".into()]), FieldValue::Text("user@example.com".into()));
+    let _ = form.set_value(
+        &FormPath(vec!["email".into()]),
+        FieldValue::Text("user@example.com".into()),
+    );
     assert!(form.validate().is_ok());
 }

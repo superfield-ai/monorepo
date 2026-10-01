@@ -2,16 +2,16 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use wham_elements::accessibility::{A11yNode, A11yRole, A11yState, A11yTree};
+use unicode_segmentation::UnicodeSegmentation;
 use wham_core::batch::{Batch, DirtyTracker, Material, Quad, TextRun, WidgetId};
 use wham_core::hit_test::{HitTestEntry, HitTestGrid};
 use wham_core::input::{InputEvent, KeyCode, PointerButton};
 use wham_core::theme::Theme;
 use wham_core::types::{Color, Rect, Vec2};
+use wham_elements::accessibility::{A11yNode, A11yRole, A11yState, A11yTree};
 use wham_elements::form::{FieldValue, Form, FormPath};
 use wham_elements::icon::{IconId, IconPack};
 use wham_elements::text::TextBuffer;
-use unicode_segmentation::UnicodeSegmentation;
 
 /// Persistent scroll state for a single scroll container, keyed by widget ID.
 #[derive(Clone, Debug)]
@@ -564,12 +564,14 @@ impl Ui {
         pressed: bool,
     ) -> bool {
         if self.dirty_tracker.is_fully_dirty() {
-            let fp = Self::compute_fingerprint(value_hash, hovered, focused, pressed, self.theme_hash());
+            let fp =
+                Self::compute_fingerprint(value_hash, hovered, focused, pressed, self.theme_hash());
             self.widget_fingerprints.insert(id, fp);
             return true;
         }
 
-        let fp = Self::compute_fingerprint(value_hash, hovered, focused, pressed, self.theme_hash());
+        let fp =
+            Self::compute_fingerprint(value_hash, hovered, focused, pressed, self.theme_hash());
         let prev = self.widget_fingerprints.get(&id).copied();
         let dirty = prev != Some(fp);
         if dirty {
@@ -597,13 +599,12 @@ impl Ui {
         }
         // Safety: prev_batch and batch are distinct fields; we read from the
         // former while writing into the latter.
-        let prev_vertices = unsafe {
-            std::slice::from_raw_parts(self.prev_batch.vertices.as_ptr(), v_len)
-        };
-        let prev_indices = unsafe {
-            std::slice::from_raw_parts(self.prev_batch.indices.as_ptr(), i_len)
-        };
-        self.batch.reuse_widget(id, prev_vertices, prev_indices, &range);
+        let prev_vertices =
+            unsafe { std::slice::from_raw_parts(self.prev_batch.vertices.as_ptr(), v_len) };
+        let prev_indices =
+            unsafe { std::slice::from_raw_parts(self.prev_batch.indices.as_ptr(), i_len) };
+        self.batch
+            .reuse_widget(id, prev_vertices, prev_indices, &range);
         true
     }
 
@@ -615,9 +616,7 @@ impl Ui {
         let c = &self.theme.colors;
         let pack = |r: f32, g: f32, b: f32, a: f32| -> u64 {
             ((r.to_bits() as u64) << 32)
-                | (g.to_bits() as u64)
-                ^ ((b.to_bits() as u64) << 16)
-                ^ (a.to_bits() as u64)
+                | (g.to_bits() as u64) ^ ((b.to_bits() as u64) << 16) ^ (a.to_bits() as u64)
         };
         pack(c.primary.r, c.primary.g, c.primary.b, c.primary.a).hash(&mut h);
         pack(c.surface.r, c.surface.g, c.surface.b, c.surface.a).hash(&mut h);
@@ -731,9 +730,13 @@ impl Ui {
         self.dirty_tracker.end_frame(&ranges);
         // Snapshot vertex/index data for next-frame geometry reuse.
         self.prev_batch.vertices.clear();
-        self.prev_batch.vertices.extend_from_slice(&self.batch.vertices);
+        self.prev_batch
+            .vertices
+            .extend_from_slice(&self.batch.vertices);
         self.prev_batch.indices.clear();
-        self.prev_batch.indices.extend_from_slice(&self.batch.indices);
+        self.prev_batch
+            .indices
+            .extend_from_slice(&self.batch.indices);
 
         A11yTree {
             root: A11yNode {
@@ -828,7 +831,12 @@ impl Ui {
         // Right edge
         self.batch.push_quad(
             Quad {
-                rect: Rect::new(rect.x + rect.w + o - t, rect.y - o + t, t, rect.h + 2.0 * o - 2.0 * t),
+                rect: Rect::new(
+                    rect.x + rect.w + o - t,
+                    rect.y - o + t,
+                    t,
+                    rect.h + 2.0 * o - 2.0 * t,
+                ),
                 uv: Rect::new(0.0, 0.0, 1.0, 1.0),
                 color,
                 flags: 0,
@@ -889,7 +897,12 @@ impl Ui {
 
             // Option text
             self.batch.text_runs.push(TextRun {
-                rect: Rect::new(item_rect.x + 8.0, item_rect.y, item_rect.w - 16.0, item_rect.h),
+                rect: Rect::new(
+                    item_rect.x + 8.0,
+                    item_rect.y,
+                    item_rect.w - 16.0,
+                    item_rect.h,
+                ),
                 text: option.clone(),
                 color: self.theme.colors.text,
                 font_size,
@@ -922,7 +935,11 @@ impl Ui {
     fn handle_keyboard_navigation(&mut self) {
         let mut tab_pressed: Option<bool> = None;
         for event in &self.events {
-            if let InputEvent::KeyDown { code: KeyCode::Tab, modifiers } = event {
+            if let InputEvent::KeyDown {
+                code: KeyCode::Tab,
+                modifiers,
+            } = event
+            {
                 tab_pressed = Some(modifiers.shift);
             }
         }
@@ -1221,10 +1238,7 @@ impl Ui {
                 self.dropdown_open = None;
             } else {
                 self.dropdown_open = Some(id);
-                self.dropdown_highlighted = options
-                    .iter()
-                    .position(|o| o == value)
-                    .unwrap_or(0);
+                self.dropdown_highlighted = options.iter().position(|o| o == value).unwrap_or(0);
             }
         }
         let is_open = self.dropdown_open == Some(id);
@@ -1270,9 +1284,10 @@ impl Ui {
                     InputEvent::TextInput(input) => {
                         // Type-ahead: jump to first option starting with typed char
                         let ch = input.text.to_lowercase();
-                        if let Some(idx) = options.iter().position(|o| {
-                            o.to_lowercase().starts_with(&ch)
-                        }) {
+                        if let Some(idx) = options
+                            .iter()
+                            .position(|o| o.to_lowercase().starts_with(&ch))
+                        {
                             self.dropdown_highlighted = idx;
                         }
                     }
@@ -1364,7 +1379,12 @@ impl Ui {
             }
             let radius = rect.h * 0.35;
             let center = rect.center();
-            let outer = Rect::new(center.x - radius, center.y - radius, radius * 2.0, radius * 2.0);
+            let outer = Rect::new(
+                center.x - radius,
+                center.y - radius,
+                radius * 2.0,
+                radius * 2.0,
+            );
             let clip = self.effective_clip();
             self.batch.push_quad(
                 Quad {
@@ -1379,7 +1399,12 @@ impl Ui {
             if *selected == idx {
                 self.batch.push_quad(
                     Quad {
-                        rect: Rect::new(center.x - radius * 0.5, center.y - radius * 0.5, radius, radius),
+                        rect: Rect::new(
+                            center.x - radius * 0.5,
+                            center.y - radius * 0.5,
+                            radius,
+                            radius,
+                        ),
                         uv: Rect::new(0.0, 0.0, 1.0, 1.0),
                         color: self.theme.colors.primary,
                         flags: 0,
@@ -1429,7 +1454,12 @@ impl Ui {
     /// Emits a password-masked text input (characters displayed as bullets).
     ///
     /// Otherwise identical to [`text_input`](Self::text_input).
-    pub fn text_input_masked(&mut self, label: &str, buffer: &mut TextBuffer, placeholder: &str) -> bool {
+    pub fn text_input_masked(
+        &mut self,
+        label: &str,
+        buffer: &mut TextBuffer,
+        placeholder: &str,
+    ) -> bool {
         self.text_input_impl(label, buffer, placeholder, false, true, 40.0 * self.scale)
     }
 
@@ -1490,7 +1520,8 @@ impl Ui {
                     _ => None,
                 })
                 .unwrap_or_default();
-            self.form_buffers.insert(path.clone(), TextBuffer::new(initial));
+            self.form_buffers
+                .insert(path.clone(), TextBuffer::new(initial));
         }
 
         // Temporarily remove the buffer so we can pass `&mut self` and
@@ -1499,7 +1530,8 @@ impl Ui {
         let before = buf.text().to_string();
 
         let scale = self.scale;
-        let clicked = self.text_input_impl(label, &mut buf, placeholder, false, masked, 40.0 * scale);
+        let clicked =
+            self.text_input_impl(label, &mut buf, placeholder, false, masked, 40.0 * scale);
 
         let after = buf.text().to_string();
 
@@ -1573,7 +1605,8 @@ impl Ui {
         if focused {
             let show_caret = (self.time_ms as u64 / 500).is_multiple_of(2);
             if show_caret {
-                let caret_pos = self.index_to_position(rect, buffer, buffer.caret().index, multiline);
+                let caret_pos =
+                    self.index_to_position(rect, buffer, buffer.caret().index, multiline);
                 let caret_rect = Rect::new(caret_pos.x, caret_pos.y, 1.5, 18.0 * self.scale);
                 self.batch.push_quad(
                     Quad {
@@ -1728,7 +1761,9 @@ impl Ui {
             if let Some(clip_rect) = clip {
                 let scroll_id = {
                     // Find the scroll container widget that matches this clip
-                    self.widgets.iter().rev()
+                    self.widgets
+                        .iter()
+                        .rev()
                         .find(|w| w.kind == WidgetKind::ScrollContainer)
                         .map(|w| (w.id, w.rect))
                 };
@@ -1763,19 +1798,13 @@ impl Ui {
                             let scroll_range = state.content_height - state.container_height;
                             let thumb_y = if scroll_range > 0.0 {
                                 container_rect.y
-                                    + (state.offset / scroll_range)
-                                        * (container_rect.h - thumb_h)
+                                    + (state.offset / scroll_range) * (container_rect.h - thumb_h)
                             } else {
                                 container_rect.y
                             };
                             self.batch.push_quad(
                                 Quad {
-                                    rect: Rect::new(
-                                        track_rect.x,
-                                        thumb_y,
-                                        track_w,
-                                        thumb_h,
-                                    ),
+                                    rect: Rect::new(track_rect.x, thumb_y, track_w, thumb_h),
                                     uv: Rect::new(0.0, 0.0, 1.0, 1.0),
                                     color: Color::rgba(0.0, 0.0, 0.0, 0.2),
                                     flags: 0,
@@ -2093,7 +2122,13 @@ impl Ui {
         buffer.grapheme_len()
     }
 
-    fn index_to_position(&self, rect: Rect, buffer: &TextBuffer, index: usize, _multiline: bool) -> Vec2 {
+    fn index_to_position(
+        &self,
+        rect: Rect,
+        buffer: &TextBuffer,
+        index: usize,
+        _multiline: bool,
+    ) -> Vec2 {
         let padding = 8.0;
         let font_size = 15.0 * self.theme.font_scale * self.scale;
         let line_height = font_size * 1.4;
@@ -2268,7 +2303,6 @@ impl Ui {
     pub fn pop_id(&mut self) {
         self.id_stack.pop();
     }
-
 }
 
 fn widget_role(kind: WidgetKind) -> A11yRole {
@@ -2440,7 +2474,12 @@ mod tests {
         // Simulate Tab press
         let tab_event = InputEvent::KeyDown {
             code: KeyCode::Tab,
-            modifiers: Modifiers { shift: false, ctrl: false, alt: false, meta: false },
+            modifiers: Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
         };
         ui.events = vec![tab_event];
         ui.end_frame();
@@ -2464,7 +2503,12 @@ mod tests {
         // Simulate Shift+Tab
         let shift_tab = InputEvent::KeyDown {
             code: KeyCode::Tab,
-            modifiers: Modifiers { shift: true, ctrl: false, alt: false, meta: false },
+            modifiers: Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
         };
         ui.events = vec![shift_tab];
         ui.end_frame();
@@ -2486,7 +2530,12 @@ mod tests {
 
         let tab_event = InputEvent::KeyDown {
             code: KeyCode::Tab,
-            modifiers: Modifiers { shift: false, ctrl: false, alt: false, meta: false },
+            modifiers: Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
         };
         ui.events = vec![tab_event];
         ui.end_frame();
@@ -2527,8 +2576,16 @@ mod tests {
         let mut buf = TextBuffer::new("secret");
         ui.text_input_masked("Password", &mut buf, "");
         // The text run should contain bullets, not the actual text
-        let text_run = ui.batch.text_runs.iter().find(|r| r.text.contains('\u{2022}')).unwrap();
-        assert_eq!(text_run.text, "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}");
+        let text_run = ui
+            .batch
+            .text_runs
+            .iter()
+            .find(|r| r.text.contains('\u{2022}'))
+            .unwrap();
+        assert_eq!(
+            text_run.text,
+            "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+        );
         assert!(!ui.batch.text_runs.iter().any(|r| r.text.contains("secret")));
     }
 
@@ -2555,7 +2612,12 @@ mod tests {
         // Simulate a left-arrow key event
         let events = vec![InputEvent::KeyDown {
             code: KeyCode::ArrowLeft,
-            modifiers: Modifiers { shift: false, ctrl: false, alt: false, meta: false },
+            modifiers: Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: false,
+                meta: false,
+            },
         }];
         ui.begin_frame(events, 800.0, 600.0, 1.0, 0.0);
         ui.text_input_masked("Password", &mut buf, "");
@@ -2571,7 +2633,11 @@ mod tests {
         let mut buf = TextBuffer::new("");
         ui.text_input_masked("Password", &mut buf, "enter password");
         // Should show placeholder, not bullets
-        assert!(ui.batch.text_runs.iter().any(|r| r.text == "enter password"));
+        assert!(ui
+            .batch
+            .text_runs
+            .iter()
+            .any(|r| r.text == "enter password"));
     }
 
     #[test]
@@ -2591,7 +2657,7 @@ mod tests {
     // Form-bound text input (text_input_for / text_input_masked_for)
     // -----------------------------------------------------------------------
 
-    use wham_elements::form::{FieldSchema, FieldType, FormSchema};
+    use wham_elements::form::{FieldType, FormSchema};
 
     fn simple_form_schema() -> FormSchema {
         FormSchema::new("test")
@@ -2940,7 +3006,11 @@ mod tests {
         let tl = &ui.batch.vertices[ring_quad_start];
         let br = &ui.batch.vertices[ring_quad_start + 2];
         let thickness = br.pos.y - tl.pos.y;
-        assert!((thickness - 3.0).abs() < 0.01, "Expected 3px thickness, got {}", thickness);
+        assert!(
+            (thickness - 3.0).abs() < 0.01,
+            "Expected 3px thickness, got {}",
+            thickness
+        );
     }
 
     #[test]
@@ -3143,7 +3213,12 @@ mod tests {
         ui.end_frame();
 
         // The label's text run should have a clip rect
-        let text_run = ui.batch.text_runs.iter().find(|r| r.text == "Inside scroll").unwrap();
+        let text_run = ui
+            .batch
+            .text_runs
+            .iter()
+            .find(|r| r.text == "Inside scroll")
+            .unwrap();
         assert!(text_run.clip.is_some());
     }
 
@@ -3162,9 +3237,12 @@ mod tests {
         ui.end_frame();
 
         // Get the container rect
-        let container_rect = ui.widgets.iter()
+        let container_rect = ui
+            .widgets
+            .iter()
             .find(|w| w.kind == WidgetKind::ScrollContainer)
-            .unwrap().rect;
+            .unwrap()
+            .rect;
 
         // Second frame: send wheel event inside the container
         let wheel = InputEvent::PointerWheel {
@@ -3181,7 +3259,10 @@ mod tests {
         ui.end_frame();
 
         let state = ui.scroll_states.get(&id).unwrap();
-        assert!(state.offset > 0.0, "Scroll offset should be > 0 after wheel event");
+        assert!(
+            state.offset > 0.0,
+            "Scroll offset should be > 0 after wheel event"
+        );
     }
 
     #[test]
@@ -3196,7 +3277,10 @@ mod tests {
         ui.end_frame();
 
         let state = ui.scroll_states.get(&id).unwrap();
-        assert!(state.content_height > 100.0, "Content should overflow container");
+        assert!(
+            state.content_height > 100.0,
+            "Content should overflow container"
+        );
         assert_eq!(state.container_height, 100.0);
     }
 
@@ -3211,8 +3295,10 @@ mod tests {
         let verts_before_end = ui.batch.vertices.len();
         ui.end_scroll();
         // end_scroll should have added scrollbar quads (track + thumb = 2 quads = 8 verts)
-        assert!(ui.batch.vertices.len() > verts_before_end,
-            "Scrollbar quads should be rendered");
+        assert!(
+            ui.batch.vertices.len() > verts_before_end,
+            "Scrollbar quads should be rendered"
+        );
     }
 
     #[test]
@@ -3252,8 +3338,12 @@ mod tests {
         ui.end_frame();
 
         let state = ui.scroll_states.get(&id).unwrap();
-        assert!(state.offset <= state.max_offset(),
-            "Offset should be clamped: offset={}, max={}", state.offset, state.max_offset());
+        assert!(
+            state.offset <= state.max_offset(),
+            "Offset should be clamped: offset={}, max={}",
+            state.offset,
+            state.max_offset()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3261,7 +3351,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn test_options() -> Vec<String> {
-        vec!["Apple".into(), "Banana".into(), "Cherry".into(), "Date".into()]
+        vec![
+            "Apple".into(),
+            "Banana".into(),
+            "Cherry".into(),
+            "Date".into(),
+        ]
     }
 
     #[test]
@@ -3430,8 +3525,7 @@ mod tests {
 
         // Expected usable width: 800 - (24 + 20) - (24 + 10) = 800 - 44 - 34 = 722
         assert_eq!(
-            ui.layout.width,
-            722.0,
+            ui.layout.width, 722.0,
             "layout width should be reduced by left and right insets"
         );
     }
@@ -3449,13 +3543,11 @@ mod tests {
         ui_zero_insets.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
 
         assert_eq!(
-            ui_no_insets.layout.cursor,
-            ui_zero_insets.layout.cursor,
+            ui_no_insets.layout.cursor, ui_zero_insets.layout.cursor,
             "zero insets must not change the layout origin"
         );
         assert_eq!(
-            ui_no_insets.layout.width,
-            ui_zero_insets.layout.width,
+            ui_no_insets.layout.width, ui_zero_insets.layout.width,
             "zero insets must not change the layout width"
         );
     }

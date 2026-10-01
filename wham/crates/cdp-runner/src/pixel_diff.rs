@@ -103,9 +103,7 @@ pub fn compare_screenshot(
             name,
             baseline_path.display()
         );
-        println!(
-            "[visual-regression] Run with CDP_UPDATE_BASELINES=1 to generate baselines."
-        );
+        println!("[visual-regression] Run with CDP_UPDATE_BASELINES=1 to generate baselines.");
         return Ok(None);
     }
 
@@ -126,8 +124,7 @@ pub fn compare_screenshot(
         // Size mismatch: write debug images and fail.
         let actual_debug = output_dir.join(format!("{}_actual.png", name));
         let baseline_debug = output_dir.join(format!("{}_baseline.png", name));
-        std::fs::create_dir_all(output_dir)
-            .map_err(|e| format!("create output dir: {}", e))?;
+        std::fs::create_dir_all(output_dir).map_err(|e| format!("create output dir: {}", e))?;
         std::fs::write(&actual_debug, actual_png_bytes)
             .map_err(|e| format!("write actual: {}", e))?;
         std::fs::copy(&baseline_path, &baseline_debug)
@@ -153,11 +150,7 @@ pub fn compare_screenshot(
                 diff_img.put_pixel(x, y, image::Rgba([255, 0, 255, 255]));
             } else {
                 // Dim copy of the actual pixel for context.
-                diff_img.put_pixel(
-                    x,
-                    y,
-                    image::Rgba([ap[0] / 3, ap[1] / 3, ap[2] / 3, 255]),
-                );
+                diff_img.put_pixel(x, y, image::Rgba([ap[0] / 3, ap[1] / 3, ap[2] / 3, 255]));
             }
         }
     }
@@ -172,8 +165,7 @@ pub fn compare_screenshot(
 
     if diff_ratio > threshold {
         // Write debug artifacts.
-        std::fs::create_dir_all(output_dir)
-            .map_err(|e| format!("create output dir: {}", e))?;
+        std::fs::create_dir_all(output_dir).map_err(|e| format!("create output dir: {}", e))?;
 
         let actual_debug = output_dir.join(format!("{}_actual.png", name));
         let baseline_debug = output_dir.join(format!("{}_baseline.png", name));
@@ -187,9 +179,16 @@ pub fn compare_screenshot(
             .save(&diff_debug)
             .map_err(|e| format!("write diff: {}", e))?;
 
-        println!("[visual-regression] FAIL '{}': {:.4}% pixels differ (threshold: {:.4}%)",
-            name, diff_ratio * 100.0, threshold * 100.0);
-        println!("[visual-regression]   baseline: {}", baseline_debug.display());
+        println!(
+            "[visual-regression] FAIL '{}': {:.4}% pixels differ (threshold: {:.4}%)",
+            name,
+            diff_ratio * 100.0,
+            threshold * 100.0
+        );
+        println!(
+            "[visual-regression]   baseline: {}",
+            baseline_debug.display()
+        );
         println!("[visual-regression]   actual:   {}", actual_debug.display());
         println!("[visual-regression]   diff:     {}", diff_debug.display());
 
@@ -206,8 +205,7 @@ pub fn compare_screenshot(
     let diff_image_path = if diff_pixels > 0 {
         // Even if below threshold, save the diff for informational purposes.
         let diff_debug = output_dir.join(format!("{}_diff.png", name));
-        std::fs::create_dir_all(output_dir)
-            .map_err(|e| format!("create output dir: {}", e))?;
+        std::fs::create_dir_all(output_dir).map_err(|e| format!("create output dir: {}", e))?;
         diff_img
             .save(&diff_debug)
             .map_err(|e| format!("write diff: {}", e))?;

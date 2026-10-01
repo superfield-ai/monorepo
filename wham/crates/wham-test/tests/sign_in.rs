@@ -27,7 +27,12 @@ fn schema() -> FormSchema {
 
 fn render(ui: &mut ui_core::ui::Ui, form: &mut Form) {
     ui.label("Welcome back");
-    ui.text_input_for(form, &FormPath::root().push("email"), "Email", "you@example.com");
+    ui.text_input_for(
+        form,
+        &FormPath::root().push("email"),
+        "Email",
+        "you@example.com",
+    );
     ui.text_input_masked_for(form, &FormPath::root().push("password"), "Password", "");
     ui.button("Sign in");
 }
@@ -38,43 +43,76 @@ fn render(ui: &mut ui_core::ui::Ui, form: &mut Form) {
 
 #[test]
 fn sign_in_emits_correct_widget_tree() {
-    let mut session = Session::new(Size { width: 480, height: 640 });
+    let mut session = Session::new(Size {
+        width: 480,
+        height: 640,
+    });
     let mut form = Form::new(schema());
 
     let frame = session.next_frame(vec![], 0.0, |ui| render(ui, &mut form));
 
     assert_eq!(frame.count_kind(WidgetKind::Label), 1, "one heading label");
-    assert_eq!(frame.count_kind(WidgetKind::TextInput), 2, "email + password inputs");
+    assert_eq!(
+        frame.count_kind(WidgetKind::TextInput),
+        2,
+        "email + password inputs"
+    );
     assert_eq!(frame.count_kind(WidgetKind::Button), 1, "one submit button");
 }
 
 #[test]
 fn sign_in_placeholder_text_is_rendered() {
-    let mut session = Session::new(Size { width: 480, height: 640 });
+    let mut session = Session::new(Size {
+        width: 480,
+        height: 640,
+    });
     let mut form = Form::new(schema());
 
     let frame = session.next_frame(vec![], 0.0, |ui| render(ui, &mut form));
 
-    assert!(frame.has_text("Welcome back"), "heading must appear in text runs");
-    assert!(frame.has_text("you@example.com"), "email placeholder must appear");
+    assert!(
+        frame.has_text("Welcome back"),
+        "heading must appear in text runs"
+    );
+    assert!(
+        frame.has_text("you@example.com"),
+        "email placeholder must appear"
+    );
     assert!(frame.has_text("Sign in"), "button label must appear");
 }
 
 #[test]
 fn sign_in_button_fires_on_click() {
-    let mut session = Session::new(Size { width: 480, height: 640 });
+    let mut session = Session::new(Size {
+        width: 480,
+        height: 640,
+    });
     let mut form = Form::new(schema());
 
     // Frame 1: render to discover the button's position.
     let layout = session.next_frame(vec![], 0.0, |ui| render(ui, &mut form));
-    let btn_center = layout.widget("Sign in").expect("button not found").rect.center();
+    let btn_center = layout
+        .widget("Sign in")
+        .expect("button not found")
+        .rect
+        .center();
 
     // Frame 2: click the button.
     let mut fired = false;
     session.next_frame(click_at(btn_center), 16.0, |ui| {
         ui.label("Welcome back");
-        ui.text_input_for(&mut form, &FormPath::root().push("email"), "Email", "you@example.com");
-        ui.text_input_masked_for(&mut form, &FormPath::root().push("password"), "Password", "");
+        ui.text_input_for(
+            &mut form,
+            &FormPath::root().push("email"),
+            "Email",
+            "you@example.com",
+        );
+        ui.text_input_masked_for(
+            &mut form,
+            &FormPath::root().push("password"),
+            "Password",
+            "",
+        );
         fired = ui.button("Sign in");
     });
 
@@ -83,7 +121,10 @@ fn sign_in_button_fires_on_click() {
 
 #[test]
 fn sign_in_password_field_masks_input() {
-    let mut session = Session::new(Size { width: 480, height: 640 });
+    let mut session = Session::new(Size {
+        width: 480,
+        height: 640,
+    });
     let mut form = Form::new(schema());
 
     // Pre-fill the password via the form model before the first render.
@@ -108,22 +149,34 @@ fn sign_in_password_field_masks_input() {
 
 #[test]
 fn sign_in_typing_email_syncs_to_form() {
-    let mut session = Session::new(Size { width: 480, height: 640 });
+    let mut session = Session::new(Size {
+        width: 480,
+        height: 640,
+    });
     let mut form = Form::new(schema());
 
     // Frame 1: render to get the email input's position.
     let layout = session.next_frame(vec![], 0.0, |ui| render(ui, &mut form));
-    let email_center = layout.widget("Email").expect("email widget not found").rect.center();
+    let email_center = layout
+        .widget("Email")
+        .expect("email widget not found")
+        .rect
+        .center();
 
     // Frame 2: click the email field to focus it.
     session.next_frame(click_at(email_center), 16.0, |ui| render(ui, &mut form));
 
     // Frame 3: type an email address character by character.
-    session.next_frame(type_text("alice@example.com"), 32.0, |ui| render(ui, &mut form));
+    session.next_frame(type_text("alice@example.com"), 32.0, |ui| {
+        render(ui, &mut form)
+    });
 
     // The form model must now reflect the typed value.
     let path = FormPath::root().push("email");
-    let field = form.state().get_field(&path).expect("email field missing from form state");
+    let field = form
+        .state()
+        .get_field(&path)
+        .expect("email field missing from form state");
     match &field.value {
         FieldValue::Text(s) => assert_eq!(s, "alice@example.com"),
         other => panic!("expected FieldValue::Text, got {:?}", other),
@@ -137,10 +190,20 @@ fn sign_in_screenshot() {
     use wham_test::{save_screenshot, Size};
 
     let mut form = Form::new(schema());
-    form.set_value(&FormPath::root().push("email"), FieldValue::Text("alice@example.com".into()));
+    form.set_value(
+        &FormPath::root().push("email"),
+        FieldValue::Text("alice@example.com".into()),
+    );
 
     let form = RefCell::new(form);
-    save_screenshot("sign_in", Size { width: 480, height: 640 }, |ui| {
-        render(ui, &mut form.borrow_mut());
-    });
+    save_screenshot(
+        "sign_in",
+        Size {
+            width: 480,
+            height: 640,
+        },
+        |ui| {
+            render(ui, &mut form.borrow_mut());
+        },
+    );
 }

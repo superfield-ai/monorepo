@@ -12,4 +12,3 @@ fn accessibility_tree_contains_widgets() {
     let nodes = tree.flatten();
     assert!(nodes.len() >= 3);
 }
-

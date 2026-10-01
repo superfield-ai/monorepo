@@ -82,8 +82,16 @@ impl Theme {
         let t = t.clamp(0.0, 1.0);
         Theme {
             font_scale: lerp(a.font_scale, b.font_scale, t),
-            high_contrast: if t < 0.5 { a.high_contrast } else { b.high_contrast },
-            reduced_motion: if t < 0.5 { a.reduced_motion } else { b.reduced_motion },
+            high_contrast: if t < 0.5 {
+                a.high_contrast
+            } else {
+                b.high_contrast
+            },
+            reduced_motion: if t < 0.5 {
+                a.reduced_motion
+            } else {
+                b.reduced_motion
+            },
             transition_progress: t,
             colors: ThemeColors {
                 background: lerp_color(a.colors.background, b.colors.background, t),

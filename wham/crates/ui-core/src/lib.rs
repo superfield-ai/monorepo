@@ -41,13 +41,17 @@ pub mod ui;
 // Re-export wham-core primitives
 pub use wham_core::batch::{Batch, DrawCmd, Material, Quad, TextRun, Vertex};
 pub use wham_core::hit_test::{HitTestEntry, HitTestGrid};
-pub use wham_core::input::{InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent};
+pub use wham_core::input::{
+    InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
+};
 pub use wham_core::state::History;
 pub use wham_core::theme::{Theme, ThemeColors};
 pub use wham_core::types::{Color, Rect, Vec2};
 
 // Re-export wham-elements (form model, text editing, validation, accessibility)
-pub use wham_elements::accessibility::{A11yNode, A11yNodeEl, A11yRole, A11yState, A11yTree, A11yTreeEl};
+pub use wham_elements::accessibility::{
+    A11yNode, A11yNodeEl, A11yRole, A11yState, A11yTree, A11yTreeEl,
+};
 pub use wham_elements::form::{
     AutocompleteHint, FieldId, FieldSchema, FieldState, FieldType, FieldValue, Form, FormEvent,
     FormPath, FormSchema, FormState, PendingSubmission,
@@ -114,16 +118,16 @@ pub mod validation {
 pub mod prelude {
     pub use crate::accessibility::{A11yNode, A11yRole, A11yState, A11yTree};
     pub use crate::app::FormApp;
-    pub use wham_core::batch::{Batch, DrawCmd, Quad, TextRun, Vertex};
-    pub use crate::icon::{IconId, IconPack};
     pub use crate::form::{
         AutocompleteHint, FieldId, FieldSchema, FieldType, FieldValue, Form, FormEvent, FormPath,
         FormSchema,
     };
-    pub use wham_core::input::{InputEvent, KeyCode, Modifiers};
+    pub use crate::icon::{IconId, IconPack};
     pub use crate::text::TextBuffer;
-    pub use wham_core::theme::Theme;
-    pub use wham_core::types::{Color, Rect, Vec2};
     pub use crate::ui::Ui;
     pub use crate::validation::{ValidationError, ValidationRule};
+    pub use wham_core::batch::{Batch, DrawCmd, Quad, TextRun, Vertex};
+    pub use wham_core::input::{InputEvent, KeyCode, Modifiers};
+    pub use wham_core::theme::Theme;
+    pub use wham_core::types::{Color, Rect, Vec2};
 }

@@ -269,14 +269,8 @@ impl Batch {
             flags,
         });
 
-        self.indices.extend_from_slice(&[
-            base,
-            base + 1,
-            base + 2,
-            base,
-            base + 2,
-            base + 3,
-        ]);
+        self.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 
         let count = 6;
         if let Some(last) = self.commands.last_mut() {
@@ -659,7 +653,10 @@ mod tests {
 
             // Widget 2's y-position must reflect this frame's value.
             let r2 = &cur_batch.widget_ranges()[&2];
-            assert_eq!(cur_batch.vertices[r2.vertex_start].pos.y, 40.0 + frame as f32);
+            assert_eq!(
+                cur_batch.vertices[r2.vertex_start].pos.y,
+                40.0 + frame as f32
+            );
 
             prev_batch = cur_batch;
         }
@@ -671,7 +668,11 @@ mod tests {
         // not explicitly marked dirty must return is_dirty == true.
         let tracker = DirtyTracker::default();
         for id in [0u64, 1, 42, u64::MAX] {
-            assert!(tracker.is_dirty(id), "expected id {} to be dirty on first frame", id);
+            assert!(
+                tracker.is_dirty(id),
+                "expected id {} to be dirty on first frame",
+                id
+            );
         }
     }
 }

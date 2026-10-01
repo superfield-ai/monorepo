@@ -47,7 +47,6 @@ pub struct Renderer {
     // When adding a new uniform or attribute to a shader, add its cached
     // location field here and populate it in `cache_locations()`.
     // -----------------------------------------------------------------------
-
     /// `u_resolution` — canvas size in pixels; set once per frame.
     uloc_resolution: Option<WebGlUniformLocation>,
     /// `u_material` — selects solid / text-atlas / icon-atlas mode.
@@ -84,7 +83,6 @@ pub struct Renderer {
     // Minimum number of quads in a DrawCmd before the instanced path is
     // chosen over the regular per-vertex path.
     // -----------------------------------------------------------------------
-
     /// Shader program for instanced solid-quad drawing.
     inst_program: WebGlProgram,
     /// Per-instance attribute buffer: [x, y, w, h, r, g, b, a] × N instances.
@@ -122,7 +120,9 @@ impl Renderer {
         // Create the initial texture for page 0.
         let tex = create_atlas_texture(&gl)?;
         let atlas_textures = vec![tex];
-        let icon_texture = gl.create_texture().ok_or_else(|| JsValue::from_str("no icon texture"))?;
+        let icon_texture = gl
+            .create_texture()
+            .ok_or_else(|| JsValue::from_str("no icon texture"))?;
 
         let mut renderer = Self {
             gl,
@@ -200,7 +200,10 @@ impl Renderer {
             let tex = create_atlas_texture(&self.gl)?;
             self.atlas_textures.push(tex);
         }
-        self.icon_texture = self.gl.create_texture().ok_or_else(|| JsValue::from_str("no icon texture"))?;
+        self.icon_texture = self
+            .gl
+            .create_texture()
+            .ok_or_else(|| JsValue::from_str("no icon texture"))?;
 
         self.gl.use_program(Some(&self.program));
         self.gl.enable(Gl::BLEND);
@@ -235,20 +238,20 @@ impl Renderer {
         let prog = &self.program;
 
         self.uloc_resolution = gl.get_uniform_location(prog, "u_resolution");
-        self.uloc_material   = gl.get_uniform_location(prog, "u_material");
+        self.uloc_material = gl.get_uniform_location(prog, "u_material");
         self.uloc_text_atlas = gl.get_uniform_location(prog, "u_text_atlas");
         self.uloc_icon_atlas = gl.get_uniform_location(prog, "u_icon_atlas");
 
-        self.aloc_pos   = gl.get_attrib_location(prog, "a_pos")   as u32;
-        self.aloc_uv    = gl.get_attrib_location(prog, "a_uv")    as u32;
+        self.aloc_pos = gl.get_attrib_location(prog, "a_pos") as u32;
+        self.aloc_uv = gl.get_attrib_location(prog, "a_uv") as u32;
         self.aloc_color = gl.get_attrib_location(prog, "a_color") as u32;
         self.aloc_flags = gl.get_attrib_location(prog, "a_flags") as u32;
 
         // Instanced program locations.
         let inst_prog = &self.inst_program;
         self.inst_uloc_resolution = gl.get_uniform_location(inst_prog, "u_resolution");
-        self.inst_aloc_local_pos  = gl.get_attrib_location(inst_prog, "a_local_pos")  as u32;
-        self.inst_aloc_inst_rect  = gl.get_attrib_location(inst_prog, "a_inst_rect")  as u32;
+        self.inst_aloc_local_pos = gl.get_attrib_location(inst_prog, "a_local_pos") as u32;
+        self.inst_aloc_inst_rect = gl.get_attrib_location(inst_prog, "a_inst_rect") as u32;
         self.inst_aloc_inst_color = gl.get_attrib_location(inst_prog, "a_inst_color") as u32;
     }
 
@@ -327,10 +330,14 @@ impl Renderer {
 
             // Initialize the new texture with the page's pixel data.
             self.gl.bind_texture(Gl::TEXTURE_2D, Some(&tex));
-            self.gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
-            self.gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::LINEAR as i32);
-            self.gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
-            self.gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
+            self.gl
+                .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
+            self.gl
+                .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::LINEAR as i32);
+            self.gl
+                .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
+            self.gl
+                .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
             let data = self.atlas.page_pixels(page_idx);
             self.gl
                 .tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
@@ -471,9 +478,7 @@ impl Renderer {
         // 1. dirty tracker is present and reports a partial-dirty frame.
         // 2. The new data fits within the GPU buffer already allocated for
         //    this slot (i.e. the vertex/index counts did not grow).
-        let use_partial = dirty
-            .map(|t| !t.is_fully_dirty())
-            .unwrap_or(false)
+        let use_partial = dirty.map(|t| !t.is_fully_dirty()).unwrap_or(false)
             && total_floats <= self.vbo_capacity_floats[slot]
             && total_indices <= self.ibo_capacity_indices[slot];
 
@@ -597,7 +602,7 @@ impl Renderer {
         const INSTANCED_THRESHOLD_QUADS: u32 = 4;
 
         // Pre-collect commands to avoid borrow issues inside the loop.
-        let commands: Vec<_> = batch.commands.iter().cloned().collect();
+        let commands: Vec<_> = batch.commands.to_vec();
         let vertices = batch.vertices.clone();
         let indices = batch.indices.clone();
 
@@ -731,10 +736,10 @@ impl Renderer {
         gl.enable_vertex_attrib_array(self.inst_aloc_local_pos);
         gl.vertex_attrib_pointer_with_i32(
             self.inst_aloc_local_pos,
-            2,         // components (x, y)
+            2, // components (x, y)
             Gl::FLOAT,
             false,
-            2 * 4,     // stride: 2 floats
+            2 * 4, // stride: 2 floats
             0,
         );
         gl.vertex_attrib_divisor(self.inst_aloc_local_pos, 0); // per-vertex
@@ -771,8 +776,8 @@ impl Renderer {
         gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&self.unit_quad_ibo));
         gl.draw_elements_instanced_with_i32(
             Gl::TRIANGLES,
-            6,                    // indices per instance (unit quad)
-            Gl::UNSIGNED_SHORT,   // unit_quad_ibo uses u16
+            6,                  // indices per instance (unit quad)
+            Gl::UNSIGNED_SHORT, // unit_quad_ibo uses u16
             0,
             actual_quads as i32,
         );
@@ -808,7 +813,7 @@ impl Renderer {
 /// batch and the atlas texture upload happens only once per frame.
 pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
     // Take the text runs out of the batch to avoid borrow conflicts.
-    let text_runs: Vec<TextRun> = batch.text_runs.drain(..).collect();
+    let text_runs: Vec<TextRun> = std::mem::take(&mut batch.text_runs);
 
     // First pass: ensure all glyphs are cached (rasterization).
     for run in &text_runs {
@@ -828,10 +833,13 @@ pub fn resolve_text_runs(batch: &mut Batch, atlas: &mut TextAtlas) {
                 continue;
             }
             // Glyph is guaranteed to be cached from the first pass.
-            let glyph = atlas.get_cached_glyph(ch, font_size).cloned().unwrap_or_else(|| {
-                // Fallback: rasterize on demand (should not happen).
-                atlas.ensure_glyph(ch, font_size)
-            });
+            let glyph = atlas
+                .get_cached_glyph(ch, font_size)
+                .cloned()
+                .unwrap_or_else(|| {
+                    // Fallback: rasterize on demand (should not happen).
+                    atlas.ensure_glyph(ch, font_size)
+                });
             let rect = Rect::new(
                 x + glyph.bearing.x,
                 y - glyph.size.y + glyph.bearing.y,
@@ -864,10 +872,18 @@ fn create_gpu_resources(
     gl: &Gl,
 ) -> Result<(WebGlProgram, [WebGlBuffer; 2], [WebGlBuffer; 2]), JsValue> {
     let program = link_program(gl, VERT_SHADER, FRAG_SHADER)?;
-    let vbo_a = gl.create_buffer().ok_or_else(|| JsValue::from_str("no vbo_a"))?;
-    let vbo_b = gl.create_buffer().ok_or_else(|| JsValue::from_str("no vbo_b"))?;
-    let ibo_a = gl.create_buffer().ok_or_else(|| JsValue::from_str("no ibo_a"))?;
-    let ibo_b = gl.create_buffer().ok_or_else(|| JsValue::from_str("no ibo_b"))?;
+    let vbo_a = gl
+        .create_buffer()
+        .ok_or_else(|| JsValue::from_str("no vbo_a"))?;
+    let vbo_b = gl
+        .create_buffer()
+        .ok_or_else(|| JsValue::from_str("no vbo_b"))?;
+    let ibo_a = gl
+        .create_buffer()
+        .ok_or_else(|| JsValue::from_str("no ibo_a"))?;
+    let ibo_b = gl
+        .create_buffer()
+        .ok_or_else(|| JsValue::from_str("no ibo_b"))?;
     Ok((program, [vbo_a, vbo_b], [ibo_a, ibo_b]))
 }
 
@@ -881,11 +897,15 @@ fn create_instanced_resources(
     let inst_program = link_program(gl, INST_VERT_SHADER, INST_FRAG_SHADER)?;
 
     // Per-instance attribute buffer — initially empty, grown each frame.
-    let inst_attr_vbo = gl.create_buffer().ok_or_else(|| JsValue::from_str("no inst_attr_vbo"))?;
+    let inst_attr_vbo = gl
+        .create_buffer()
+        .ok_or_else(|| JsValue::from_str("no inst_attr_vbo"))?;
 
     // Unit quad: four corners of a [0,1]×[0,1] quad.
     // Layout: x, y (2 floats per vertex, 4 vertices = 8 floats total).
-    let unit_quad_vbo = gl.create_buffer().ok_or_else(|| JsValue::from_str("no unit_quad_vbo"))?;
+    let unit_quad_vbo = gl
+        .create_buffer()
+        .ok_or_else(|| JsValue::from_str("no unit_quad_vbo"))?;
     gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&unit_quad_vbo));
     let unit_vertices: [f32; 8] = [
         0.0, 0.0, // top-left
@@ -899,7 +919,9 @@ fn create_instanced_resources(
     }
 
     // Unit quad indices: two triangles (0,1,2) and (0,2,3).
-    let unit_quad_ibo = gl.create_buffer().ok_or_else(|| JsValue::from_str("no unit_quad_ibo"))?;
+    let unit_quad_ibo = gl
+        .create_buffer()
+        .ok_or_else(|| JsValue::from_str("no unit_quad_ibo"))?;
     gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&unit_quad_ibo));
     let unit_indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
     unsafe {
@@ -912,7 +934,8 @@ fn create_instanced_resources(
 
 /// Create a single atlas texture with standard parameters.
 fn create_atlas_texture(gl: &Gl) -> Result<WebGlTexture, JsValue> {
-    gl.create_texture().ok_or_else(|| JsValue::from_str("no texture"))
+    gl.create_texture()
+        .ok_or_else(|| JsValue::from_str("no texture"))
 }
 
 fn compile_shader(gl: &Gl, source: &str, shader_type: u32) -> Result<WebGlShader, JsValue> {

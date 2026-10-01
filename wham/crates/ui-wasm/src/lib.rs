@@ -17,7 +17,12 @@ pub struct WasmApp {
 #[wasm_bindgen]
 impl WasmApp {
     #[wasm_bindgen(constructor)]
-    pub fn new(canvas: HtmlCanvasElement, width: f32, height: f32, scale: f32) -> Result<WasmApp, JsValue> {
+    pub fn new(
+        canvas: HtmlCanvasElement,
+        width: f32,
+        height: f32,
+        scale: f32,
+    ) -> Result<WasmApp, JsValue> {
         let app = DemoApp::new();
         let runtime = WasmRuntime::new(&canvas, width, height, scale, app)?;
         Ok(Self { runtime })
@@ -70,20 +75,60 @@ impl WasmApp {
         self.runtime.frame(timestamp_ms)
     }
 
-    pub fn handle_pointer_down(&mut self, x: f32, y: f32, button: u16, ctrl: bool, alt: bool, shift: bool, meta: bool) {
-        self.runtime.handle_pointer_down(x, y, button, ctrl, alt, shift, meta);
+    pub fn handle_pointer_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) {
+        self.runtime
+            .handle_pointer_down(x, y, button, ctrl, alt, shift, meta);
     }
 
-    pub fn handle_pointer_up(&mut self, x: f32, y: f32, button: u16, ctrl: bool, alt: bool, shift: bool, meta: bool) {
-        self.runtime.handle_pointer_up(x, y, button, ctrl, alt, shift, meta);
+    pub fn handle_pointer_up(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) {
+        self.runtime
+            .handle_pointer_up(x, y, button, ctrl, alt, shift, meta);
     }
 
-    pub fn handle_pointer_move(&mut self, x: f32, y: f32, ctrl: bool, alt: bool, shift: bool, meta: bool) {
-        self.runtime.handle_pointer_move(x, y, ctrl, alt, shift, meta);
+    pub fn handle_pointer_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) {
+        self.runtime
+            .handle_pointer_move(x, y, ctrl, alt, shift, meta);
     }
 
-    pub fn handle_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, ctrl: bool, alt: bool, shift: bool, meta: bool) {
-        self.runtime.handle_wheel(x, y, dx, dy, ctrl, alt, shift, meta);
+    pub fn handle_wheel(
+        &mut self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) {
+        self.runtime
+            .handle_wheel(x, y, dx, dy, ctrl, alt, shift, meta);
     }
 
     pub fn handle_key_down(&mut self, code: &str, ctrl: bool, alt: bool, shift: bool, meta: bool) {
@@ -161,24 +206,58 @@ impl WasmApp {
     #[allow(clippy::too_many_arguments)]
     pub fn set_custom_theme(
         &mut self,
-        bg_r: f32, bg_g: f32, bg_b: f32,
-        surface_r: f32, surface_g: f32, surface_b: f32,
-        text_r: f32, text_g: f32, text_b: f32,
-        text_muted_r: f32, text_muted_g: f32, text_muted_b: f32,
-        primary_r: f32, primary_g: f32, primary_b: f32,
-        error_r: f32, error_g: f32, error_b: f32,
-        success_r: f32, success_g: f32, success_b: f32,
-        focus_ring_r: f32, focus_ring_g: f32, focus_ring_b: f32, focus_ring_a: f32,
+        bg_r: f32,
+        bg_g: f32,
+        bg_b: f32,
+        surface_r: f32,
+        surface_g: f32,
+        surface_b: f32,
+        text_r: f32,
+        text_g: f32,
+        text_b: f32,
+        text_muted_r: f32,
+        text_muted_g: f32,
+        text_muted_b: f32,
+        primary_r: f32,
+        primary_g: f32,
+        primary_b: f32,
+        error_r: f32,
+        error_g: f32,
+        error_b: f32,
+        success_r: f32,
+        success_g: f32,
+        success_b: f32,
+        focus_ring_r: f32,
+        focus_ring_g: f32,
+        focus_ring_b: f32,
+        focus_ring_a: f32,
     ) {
         self.runtime.set_custom_theme(
-            bg_r, bg_g, bg_b,
-            surface_r, surface_g, surface_b,
-            text_r, text_g, text_b,
-            text_muted_r, text_muted_g, text_muted_b,
-            primary_r, primary_g, primary_b,
-            error_r, error_g, error_b,
-            success_r, success_g, success_b,
-            focus_ring_r, focus_ring_g, focus_ring_b, focus_ring_a,
+            bg_r,
+            bg_g,
+            bg_b,
+            surface_r,
+            surface_g,
+            surface_b,
+            text_r,
+            text_g,
+            text_b,
+            text_muted_r,
+            text_muted_g,
+            text_muted_b,
+            primary_r,
+            primary_g,
+            primary_b,
+            error_r,
+            error_g,
+            error_b,
+            success_r,
+            success_g,
+            success_b,
+            focus_ring_r,
+            focus_ring_g,
+            focus_ring_b,
+            focus_ring_a,
         );
     }
 
