@@ -603,7 +603,7 @@ mod tests {
     fn connect_respects_zero_deadline() {
         let options = ConnectOptions {
             host: "127.0.0.1".into(),
-            port: 5432,
+            port: 1, // never dialed: the zero deadline expires first
             user: "postgres".into(),
             password: Redacted::new(String::new()),
             database: "postgres".into(),
