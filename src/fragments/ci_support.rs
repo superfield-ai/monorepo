@@ -452,9 +452,57 @@ fn run_node_command(
                     println!("Nacked {task}: {winner} holds it. Not started.");
                     CommandOutcome::refused()
                 }
+                Ok(forge_core::claim_ack::ClaimOutcome::Refused { reason }) => {
+                    println!("Refused {task}: {reason}. Not started.");
+                    CommandOutcome::refused()
+                }
                 Err(why) => {
                     eprintln!("Error: {}", why);
                     CommandOutcome::failed()
+                }
+            }
+        }
+
+        NodeCommands::ClaimOwner { action, peers } => {
+            let Some(self_node) = node_id_or_refuse(&key_path) else {
+                return CommandOutcome::refused();
+            };
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation.");
+                return CommandOutcome::refused();
+            };
+            let signer = node::Signer::for_config(config);
+            let result = match action {
+                ClaimOwnerAction::Show => {
+                    match forge_core::claim_owner::read(&store) {
+                        Some(c) => println!("epoch {}: owner {}", c.epoch, c.owner),
+                        None => println!("No claim owner configured."),
+                    }
+                    return CommandOutcome::ok();
+                }
+                ClaimOwnerAction::Set { owner } => {
+                    forge_core::claim_owner::configure(&store, &owner, &signer)
+                }
+                ClaimOwnerAction::Handover { to } => match parse_peers(&peers) {
+                    Ok(ps) => {
+                        let also: Vec<PathBuf> = ps
+                            .iter()
+                            .filter(|p| p.node_id == to)
+                            .map(|p| p.store.clone())
+                            .collect();
+                        forge_core::claim_owner::handover(&store, &self_node, &to, &also, &signer)
+                    }
+                    Err(why) => Err(why),
+                },
+            };
+            match result {
+                Ok(c) => {
+                    println!("Claim owner is {} in epoch {}.", c.owner, c.epoch);
+                    CommandOutcome::ok()
+                }
+                Err(why) => {
+                    println!("Refused: {why}");
+                    CommandOutcome::refused()
                 }
             }
         }

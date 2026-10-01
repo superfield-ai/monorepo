@@ -132,7 +132,7 @@ pub fn write_entry(
 
 /// [`crate::plan::lock::hold`], with its refusal flattened to a plain
 /// message — every caller here already returns `Result<_, String>`.
-fn hold_write_lock(store: &Path) -> Result<crate::plan::lock::PlanLock, String> {
+pub(crate) fn hold_write_lock(store: &Path) -> Result<crate::plan::lock::PlanLock, String> {
     crate::plan::lock::hold(store).map_err(|e| match e {
         crate::plan::lock::Refusal::Busy(m) | crate::plan::lock::Refusal::Broken(m) => m,
     })
@@ -180,7 +180,7 @@ pub fn remove_entry(
 /// `git add <rel> && git commit`, signed, skipping the commit when the add
 /// left nothing staged — the same "nothing changed" shape
 /// `crate::plan::mod::save` treats as success rather than as an empty commit.
-fn commit(
+pub(crate) fn commit(
     store: &Path,
     rel: &str,
     signer: &crate::node::Signer,

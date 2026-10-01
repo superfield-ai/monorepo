@@ -237,6 +237,10 @@ pub enum ClaimOutcome {
     /// from every peer it was pushed to by the time this is returned — §5
     /// step 5: "delete the ref, re-select. No work was started."
     Nacked { winner: String },
+    /// The project's claim-owner rule (`crate::claim_owner`) refused the
+    /// attempt before anything was written: not the owner, owner unreachable,
+    /// or a stale epoch. Only possible when an owner is configured.
+    Refused { reason: String },
 }
 
 /// The claimant-side facts that stay the same across every peer asked in one
@@ -341,6 +345,16 @@ pub fn attempt_claim(req: &ClaimRequest) -> Result<ClaimOutcome, String> {
     let now = req.now;
     let ack_timeout_secs = req.ack_timeout_secs;
     let lease_secs = req.lease_secs;
+
+    let owner_peers: Vec<(String, PathBuf)> = peers
+        .iter()
+        .map(|p| (p.node_id.clone(), p.store.clone()))
+        .collect();
+    if let Err(why) = crate::claim_owner::authorize(self_store, self_node, &owner_peers) {
+        return Ok(ClaimOutcome::Refused {
+            reason: why.to_string(),
+        });
+    }
 
     let record = ClaimRecord {
         agent: agent.to_string(),
