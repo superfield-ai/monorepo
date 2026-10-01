@@ -757,6 +757,37 @@ pub fn ordering_keys(
     keys
 }
 
+/// Every *open* feature's ordering inputs, in comparator order, with no
+/// eligibility filter at all — the total tie-break order the legacy selector
+/// would pick in if everything were eligible at once.
+///
+/// This is what the group-to-rank migration preview (`crate::migrate`) reads
+/// to assign explicit ranks: [`ordering_keys`] only ranks what is selectable
+/// right now, and a rank has to be assigned to blocked work too, in the
+/// place the legacy scorer would have put it. Same `plan_score`, same
+/// comparator, so the order here is the selector's and not a second guess
+/// at it.
+pub fn open_ordering_keys(
+    features: &HashMap<String, Feature>,
+    groups: &HashMap<String, Group>,
+) -> Vec<OrderingKey> {
+    let sorted_leaf_ids = sorted_leaf_group_ids(features, groups);
+    let mut keys: Vec<OrderingKey> = features
+        .iter()
+        .filter(|(_, f)| !f.status.is_done())
+        .filter_map(|(id, f)| {
+            plan_score(features, groups, &sorted_leaf_ids, id).map(|plan_order| OrderingKey {
+                id: id.clone(),
+                bumped: f.bumped_now,
+                priority_rank: f.priority_rank,
+                plan_order,
+            })
+        })
+        .collect();
+    crate::rank::sort_keys(&mut keys);
+    keys
+}
+
 /// The ready set in the order the forge would actually pick from it: bumped
 /// and eligible first, then `priority_rank`, then plan score, tie-broken by id.
 ///

@@ -592,6 +592,36 @@ pub enum Commands {
         barrier: String,
     },
 
+    /// Read-only preview of migrating group scheduling (`Group.depends_on`,
+    /// leaf-group order) to explicit `priority_rank` values plus barriers.
+    /// Runs the actual legacy selector and the proposed plan side by side
+    /// over simulated completions; exit 6 if any divergence lacks a recorded
+    /// resolution. Never writes to the plan store.
+    MigrateGroups {
+        /// Required: this command only previews. Applying is a later command.
+        #[arg(long)]
+        preview: bool,
+        /// Read the plan files as they were at this plan-store commit
+        /// (`git show`), instead of the checkout.
+        #[arg(long)]
+        at: Option<String>,
+        /// Dump the proposed ranks, barriers, diagnostics and divergences as
+        /// YAML to this file (outside the plan store).
+        #[arg(long, value_name = "FILE")]
+        write_plan: Option<std::path::PathBuf>,
+        /// A YAML file `resolutions: {<diagnostic-id>: <text>}` recording the
+        /// operator's decision for each ambiguity.
+        #[arg(long, value_name = "FILE")]
+        resolutions: Option<std::path::PathBuf>,
+        /// Complete at most this many legacy picks in the simulation;
+        /// default runs until the legacy selector has nothing left.
+        #[arg(long)]
+        steps: Option<usize>,
+        /// `select-batch`'s speculative width for the wave comparison.
+        #[arg(long, default_value_t = 2)]
+        max_speculative: usize,
+    },
+
     // --- Query commands ---
     ShowReady,
     ShowWaterfall,
