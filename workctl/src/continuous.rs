@@ -159,6 +159,11 @@ enum DispatchOutcome {
     /// on reload — not this feature's fault, and not this run's to report;
     /// just skip it this cycle.
     TakenByAnother,
+    /// `workctl-vendor-failover`: the round ended with every vendor in the
+    /// policy's breaker open. Not a stall and not this feature's fault:
+    /// park it with `ParkReason::VendorExhausted` until the earliest vendor
+    /// is eligible again, no backoff counter, no needs-operator.
+    VendorExhausted { next_eligible_at: u64, detail: String },
 }
 
 /// Everything `dispatch_one_unit` needs, owned rather than borrowed — it
@@ -284,6 +289,18 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
         &caller,
         &execs,
     );
+    // Cause before symptom: a round that ended because every vendor is open
+    // would otherwise read as "no progress" and count toward needs-operator,
+    // when what it needs is a wait until a vendor reopens.
+    if let Some(next_eligible_at) = vendor_policy::policy_exhausted_until(&db_path, &cfg.vendor, now_secs()) {
+        return DispatchOutcome::VendorExhausted {
+            next_eligible_at,
+            detail: format!(
+                "vendor exhausted: every vendor in policy {:?} has an open breaker; next eligible at {}",
+                cfg.vendor, next_eligible_at
+            ),
+        };
+    }
     if !round.worked.contains(&feature_id) {
         return DispatchOutcome::NoProgress("the agent round did not complete cleanly".to_string());
     }
@@ -526,12 +543,14 @@ fn classify_refusal(reason: &str) -> ParkReason {
     let lower = reason.to_ascii_lowercase();
     let capability_exit = format!("exit {}:", forge_core::exit::EXIT_CAPABILITY);
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
-    if lower.contains(&capability_exit) || has(&["capabilit", "policy", "denied", "not granted", "no grant"]) {
+    // Vendor exhaustion first: its message names the vendor *policy*, which
+    // must not read as a flowd policy denial.
+    if has(&["quota", "rate limit", "rate-limit", "429", "exhausted the vendor", "vendor exhausted"]) {
+        ParkReason::VendorExhausted
+    } else if lower.contains(&capability_exit) || has(&["capabilit", "policy", "denied", "not granted", "no grant"]) {
         ParkReason::PolicyDenied
     } else if has(&["no longer in the plan", "invalid spec", "spec is", "is a draft", "draft feature"]) {
         ParkReason::InvalidSpec
-    } else if has(&["quota", "rate limit", "rate-limit", "429", "exhausted the vendor", "vendor exhausted"]) {
-        ParkReason::VendorExhausted
     } else if has(&["not runnable", "could not run", "taken by another", "busy", "holding it"]) {
         ParkReason::Busy
     } else {
@@ -617,6 +636,22 @@ fn park_feature(
     now: u64,
     on_event: &mut impl FnMut(&ContinuousEvent),
 ) -> u64 {
+    let policy = reason.default_policy(ctx.base_secs, ctx.probe_secs);
+    park_feature_with_policy(ctx, feature_id, reason, detail, now, policy, on_event)
+}
+
+/// `park_feature` with the retry policy chosen by the caller — for a
+/// `VendorExhausted` park, whose retry time is the breaker's own
+/// next-eligible time rather than a reason-shaped backoff.
+fn park_feature_with_policy(
+    ctx: &ParkCtx,
+    feature_id: &str,
+    reason: ParkReason,
+    detail: &str,
+    now: u64,
+    policy: RetryPolicy,
+    on_event: &mut impl FnMut(&ContinuousEvent),
+) -> u64 {
     let feature = ctx.db.features.get(feature_id);
     let fingerprint = refusal_fingerprint(feature, reason, detail);
     let exec_id = ctx
@@ -626,7 +661,6 @@ fn park_feature(
         .flatten()
         .map(|r| r.exec_id)
         .filter(|e| !e.is_empty());
-    let policy = reason.default_policy(ctx.base_secs, ctx.probe_secs);
     match ctx.parking.park(
         feature_id,
         exec_id,
@@ -742,8 +776,8 @@ fn run_continuous(
     shutdown: &std::sync::atomic::AtomicBool,
     mut on_event: impl FnMut(&ContinuousEvent),
 ) -> CommandOutcome {
-    if db.vendor_get(&cfg.vendor).is_none() {
-        println!("Vendor not found: {}. Run `workctl vendor list`.", cfg.vendor);
+    if let Err(e) = vendor_policy::resolve_policy(db, &cfg.vendor) {
+        println!("{}", e);
         return CommandOutcome::refused();
     }
     if db.flow_get(&cfg.flow).is_none() {
@@ -936,6 +970,25 @@ fn run_continuous(
                     ParkReason::Busy,
                     "taken by another caller's live claim",
                     now_secs(),
+                    &mut on_event,
+                );
+            }
+            TimeoutOutcome::Done(DispatchOutcome::VendorExhausted { next_eligible_at, detail }) => {
+                // Not a stall: nothing about the feature is wrong, every
+                // vendor is simply out. The record carries the breaker's own
+                // next-eligible time, and the slow probe covers it being
+                // wrong. `pick_candidate` honours it like any parked record.
+                retry_state.remove(&feature_id);
+                park_feature_with_policy(
+                    &park_ctx,
+                    &feature_id,
+                    ParkReason::VendorExhausted,
+                    &detail,
+                    now_secs(),
+                    RetryPolicy::NotBefore {
+                        at_secs: next_eligible_at,
+                        probe_secs: cfg.park_probe.as_secs().max(1),
+                    },
                     &mut on_event,
                 );
             }
