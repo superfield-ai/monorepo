@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod breaker;
+pub mod policy;
 pub mod presets;
 
 /// Placeholder replaced by the prompt under [`PromptDelivery::Arg`].

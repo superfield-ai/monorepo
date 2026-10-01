@@ -427,6 +427,7 @@ pub fn recovery_condition(p: &ParkedRecord, now: u64) -> String {
         RetryPolicy::AwaitPolicyRevision { .. } => format!("policy revision, or probe {wait}"),
         RetryPolicy::AwaitSpecRevision { .. } => format!("spec revision, or probe {wait}"),
         RetryPolicy::AwaitInputsOrOperator { .. } => format!("changed inputs or operator, or probe {wait}"),
+        RetryPolicy::NotBefore { .. } => format!("vendor eligible again {wait}"),
     }
 }
 
