@@ -13,6 +13,13 @@ fn read(rel: &str) -> String {
 }
 
 fn head() -> String {
+    // Same source as the script: inside the CI container git cannot reach the
+    // gitdir, so the override carries the sha (see crates/core/build.rs).
+    if let Ok(o) = std::env::var("FORGE_GIT_COMMIT_OVERRIDE") {
+        if !o.is_empty() {
+            return o.trim_end_matches("-dirty").trim_end_matches("-unknown").to_string();
+        }
+    }
     let out = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(root())

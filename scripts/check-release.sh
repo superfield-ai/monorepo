@@ -11,7 +11,13 @@
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dir="${1:-$root/target/release}"
-head="$(git -C "$root" rev-parse --short HEAD)" || { echo "not a git checkout" >&2; exit 2; }
+# FORGE_GIT_COMMIT_OVERRIDE is how a confined container (whose worktree .git
+# points at an unreachable gitdir) learns the trunk sha; see crates/core/build.rs.
+if [ -n "${FORGE_GIT_COMMIT_OVERRIDE:-}" ]; then
+  head="${FORGE_GIT_COMMIT_OVERRIDE%-dirty}"; head="${head%-unknown}"
+else
+  head="$(git -C "$root" rev-parse --short HEAD)" || { echo "not a git checkout" >&2; exit 2; }
+fi
 stale=0
 for bin in forgectl workctl flowd; do
   path="$dir/$bin"
