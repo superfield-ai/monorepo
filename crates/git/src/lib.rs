@@ -863,6 +863,65 @@ pub fn queued_arbiter_merges() -> Vec<String> {
         .collect()
 }
 
+/// Words a failed `merge-feature` carries so the caller can react without
+/// parsing prose: the destination moved, so the tested candidate is void.
+pub const RETEST_REQUIRED_MARKER: &str = "retest required";
+/// Words a failed `merge-feature` carries when a push may or may not have
+/// landed. The caller must inspect the destination, never retry blind.
+pub const PUSH_UNKNOWN_MARKER: &str = "outcome Unknown";
+
+/// The argv (after `git`) of the one compare-and-swap ref update: push the
+/// exact object `oid` to `dest_ref`, succeeding only while the remote still
+/// holds `expected_old`. The source side is the full object id, never a
+/// branch name, so what lands is exactly the candidate that was verified.
+pub fn cas_push_args(remote: &str, oid: &str, dest_ref: &str, expected_old: &str) -> Vec<String> {
+    vec![
+        "push".to_string(),
+        format!("--force-with-lease={dest_ref}:{expected_old}"),
+        remote.to_string(),
+        format!("{oid}:{dest_ref}"),
+    ]
+}
+
+/// The object id a `git ls-remote <remote> <ref>` reply names for `dest_ref`
+/// exactly. `None` when the reply holds no such ref.
+pub fn parse_ls_remote(out: &str, dest_ref: &str) -> Option<String> {
+    out.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        let oid = it.next()?;
+        (it.next()? == dest_ref).then(|| oid.to_string())
+    })
+}
+
+/// What an inspection of the destination says about a push whose reply was
+/// lost or which reported failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestinationState {
+    /// The destination holds the pushed object: the push landed.
+    Landed,
+    /// The destination still holds the expected old object: nothing landed.
+    Untouched,
+    /// The destination holds some other object: it moved under us.
+    Moved(String),
+    /// The destination could not be read: the outcome is not known.
+    Unknown,
+}
+
+/// Classify one destination observation against a push of `new_oid` over
+/// `expected_old`. `observed` is `None` when the inspection itself failed.
+pub fn classify_destination(
+    observed: Option<&str>,
+    new_oid: &str,
+    expected_old: &str,
+) -> DestinationState {
+    match observed {
+        Some(o) if o == new_oid => DestinationState::Landed,
+        Some(o) if o == expected_old => DestinationState::Untouched,
+        Some(o) => DestinationState::Moved(o.to_string()),
+        None => DestinationState::Unknown,
+    }
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_1e26de7f() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -1456,5 +1515,54 @@ mod tests {
             other => panic!("a push to a nonexistent remote should fail: {:?}", other),
         }
         let _ = std::fs::remove_dir_all(&repo);
+    }
+}
+
+#[cfg(test)]
+mod conditional_push_tests {
+    use super::*;
+
+    #[test]
+    fn cas_args_push_the_exact_object_with_the_expected_old_ref() {
+        let a = cas_push_args("arbiter", "abc123", "refs/heads/main", "old999");
+        assert_eq!(
+            a,
+            vec![
+                "push",
+                "--force-with-lease=refs/heads/main:old999",
+                "arbiter",
+                "abc123:refs/heads/main"
+            ]
+        );
+    }
+
+    #[test]
+    fn ls_remote_parse_matches_the_exact_ref_only() {
+        let out = "1111\trefs/heads/main-old\n2222\trefs/heads/main\n";
+        assert_eq!(
+            parse_ls_remote(out, "refs/heads/main").as_deref(),
+            Some("2222")
+        );
+        assert_eq!(parse_ls_remote("", "refs/heads/main"), None);
+    }
+
+    #[test]
+    fn destination_classification_has_four_distinct_states() {
+        assert_eq!(
+            classify_destination(Some("n"), "n", "o"),
+            DestinationState::Landed
+        );
+        assert_eq!(
+            classify_destination(Some("o"), "n", "o"),
+            DestinationState::Untouched
+        );
+        assert_eq!(
+            classify_destination(Some("x"), "n", "o"),
+            DestinationState::Moved("x".into())
+        );
+        assert_eq!(
+            classify_destination(None, "n", "o"),
+            DestinationState::Unknown
+        );
     }
 }

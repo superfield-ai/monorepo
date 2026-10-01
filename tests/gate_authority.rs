@@ -468,8 +468,13 @@ fn a_push_flowd_rejects_because_trunk_moved_reports_error_and_exits_failed() {
     );
     assert!(!stdout(&out).contains("Merged"), "{}", stdout(&out));
     assert!(
-        stderr(&out).contains("sync-all") || stderr(&out).contains("rejected"),
+        stderr(&out).contains("retest required") && stderr(&out).contains("nothing was pushed"),
         "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("recorded CI result is void"),
+        "trunk movement must void the recorded CI so the feature is retested: {}",
         stderr(&out)
     );
 

@@ -170,6 +170,22 @@ pub(super) fn execute(
                 Ok(out) => out,
                 Err(failure) => {
                     eprintln!("{}", failure.message());
+                    // Trunk moved under the tested candidate: the CI verdict
+                    // no longer describes what would land, so the feature
+                    // must be tested again before it can merge.
+                    if let Some(f) = db.features.get_mut(&id) {
+                        if void_tested_candidate(
+                            &mut f.ci_checks_green,
+                            &mut f.ci_head_sha,
+                            failure.message(),
+                        ) {
+                            eprintln!(
+                                "{}: the recorded CI result is void; run CI again, then retry merge-feature.",
+                                id
+                            );
+                            return CommandOutcome::with_code(failure.exit_code()).and_changed();
+                        }
+                    }
                     return CommandOutcome::with_code(failure.exit_code());
                 }
             };
@@ -1036,5 +1052,42 @@ pub(super) fn execute(
             &path,
         )),
         _ => unreachable!("completion command dispatcher called for another domain"),
+    }
+}
+
+/// When flowd reports the destination moved, void the feature's recorded CI
+/// result so `check_merge_ready` demands a retest. Returns whether it did.
+fn void_tested_candidate(green: &mut bool, ci_sha: &mut Option<String>, message: &str) -> bool {
+    if !message.contains(forge_git::RETEST_REQUIRED_MARKER) {
+        return false;
+    }
+    *green = false;
+    *ci_sha = None;
+    true
+}
+
+#[cfg(test)]
+mod conditional_push_caller_tests {
+    use super::*;
+
+    #[test]
+    fn a_trunk_moved_failure_voids_ci_so_the_feature_must_be_retested() {
+        let (mut green, mut sha) = (true, Some("abc".to_string()));
+        let msg = format!(
+            "trunk moved; candidate rebuild and {}",
+            forge_git::RETEST_REQUIRED_MARKER
+        );
+        assert!(void_tested_candidate(&mut green, &mut sha, &msg));
+        assert!(!green);
+        assert!(sha.is_none());
+    }
+
+    #[test]
+    fn an_unknown_push_state_does_not_void_ci_and_is_never_a_retest() {
+        let (mut green, mut sha) = (true, Some("abc".to_string()));
+        let msg = format!("lost reply; {}", forge_git::PUSH_UNKNOWN_MARKER);
+        assert!(!void_tested_candidate(&mut green, &mut sha, &msg));
+        assert!(green);
+        assert!(sha.is_some());
     }
 }

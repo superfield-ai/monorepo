@@ -188,10 +188,14 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
             0,
         )
     });
+    // The loser's tested candidate is void: its recorded CI result is
+    // dropped (a change to save) so it must be retested.
     assert!(
-        !out_b.is_dirty(),
-        "the loser's rejected push must not be reported as a change"
+        out_b.is_dirty(),
+        "the loser's recorded CI result must be voided so it is retested"
     );
+    assert!(!db_b.features["b"].ci_checks_green);
+    assert!(db_b.features["b"].ci_head_sha.is_none());
     assert_eq!(
         out_b.exit_code(),
         forge_core::exit::EXIT_FAILED,
