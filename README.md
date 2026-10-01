@@ -8,6 +8,28 @@ It is built for companies with more than $10M in annual revenue that do not hire
 
 ---
 
+## Repository layout
+
+This repository is a monorepo with one Cargo workspace. The plan of record is [`docs/engineering-strategy.md`](docs/engineering-strategy.md). Work is tracked in the repository's own forgectl plan. GitHub is a backup mirror.
+
+| Directory   | Purpose                                                                 |
+| ----------- | ----------------------------------------------------------------------- |
+| `melt/`     | Application framework that owns its stack: HTTP, QUIC, data, auth, jobs |
+| `platform/` | Hosted Superfield service. Closed source. First customer of Melt        |
+| `ccsd/`     | Credential daemon: sealed secret store, execution proxy, approvals      |
+| `chord/`    | Normative contract for server-driven UI                                 |
+| `studio/`   | Chord server, client, and Vamp harness                                  |
+| `wham/`     | GPU-rendered canvas forms UI in Rust and WebAssembly                    |
+| `crates/`   | The Forge: `sf-*` crates, plus `nexum`, `sharp`, and `fastenv`          |
+
+`ctl` (`forgectl`, `workctl`, `flowd`) and `blueprint` live in separate repositories.
+
+**Licensing.** `platform/` is proprietary and unpublished. Every other product is MIT or Apache-2.0 at the licensee's option. See [`LICENSE.md`](LICENSE.md). No open product may depend on `platform/`.
+
+The sections below describe the Forge, the on-prem appliance in `crates/`.
+
+---
+
 ## Phase 1 — The Appliance
 
 Superfield ships as a self-contained **appliance**: a single `superfield` binary that a company installs on infrastructure it controls — no cloud account and **no GitHub** (see `docs/technical-requirements.md`). The target install experience is an on-prem NAS/firewall appliance: a signed, checksummed release an IT generalist runs and administers through Studio. That installer is a **planned requirement, not yet shipped** — today the binary is built from source via the developer path below. The binary is the Forge described in [`docs/prd.md`](docs/prd.md): the knowledge base, project management, and CI orchestration in one process, backed by one store.
