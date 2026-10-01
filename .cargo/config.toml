@@ -9,3 +9,8 @@
 # and were never near the limit.
 [env]
 RUST_MIN_STACK = "16777216"
+
+# One command builds the whole promoted set (forgectl, workctl, flowd) in
+# release. `scripts/check-release.sh` reports which of them differ from trunk.
+[alias]
+release-all = "build --release -p forgectl -p workctl -p forge-flowd"
