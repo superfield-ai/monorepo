@@ -5,6 +5,7 @@
 //! for what flowd is; this crate's module doc comments say what
 //! `flowd-bound-scaffold` specifically ported/built/deferred.
 
+pub mod attempt_state;
 pub mod bootstrap;
 pub mod capability;
 pub mod config;

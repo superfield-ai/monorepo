@@ -13,7 +13,10 @@ use uuid::Uuid;
 /// RFC 8785 JCS canonicalization — the versioned restricted representation
 /// both caller intent and resolved execution manifests are serialized
 /// through (§7.1). See the module doc for the selection record.
+pub mod attempt_state;
 pub mod jcs;
+
+pub use attempt_state::{AttemptState, StopCause};
 
 /// Unique identifier for an operation admitted by flowd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -965,9 +968,53 @@ pub struct AttemptRecord {
     /// can refuse `developer` evidence by this field alone.
     #[serde(default)]
     pub profile: InstallProfile,
+    /// The explicit lifecycle state (`AttemptState`). `None` only on records
+    /// written before the state machine existed; [`AttemptRecord::state`]
+    /// infers those from the legacy `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<AttemptState>,
+    /// Every lifecycle state this attempt has been in, oldest first: the
+    /// durable trail of the transitions that were persisted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_history: Vec<AttemptState>,
 }
 
 impl AttemptRecord {
+    /// The lifecycle state, inferred from the legacy `status` and the step
+    /// list for records that predate the persisted field.
+    pub fn state(&self) -> AttemptState {
+        if let Some(state) = self.lifecycle {
+            return state;
+        }
+        let next = self.next_step_index().unwrap_or(self.steps.len());
+        match self.status {
+            AttemptStatus::Preparing => AttemptState::Preparing,
+            AttemptStatus::Ready => AttemptState::Ready { next_step: next },
+            AttemptStatus::RunningStep => AttemptState::Running { step: next },
+            AttemptStatus::Finalizing => AttemptState::Finalizing,
+            AttemptStatus::Succeeded => AttemptState::Succeeded,
+            AttemptStatus::Failed => AttemptState::Failed,
+            AttemptStatus::Cancelled => AttemptState::Cancelled,
+            AttemptStatus::Cancelling => AttemptState::Stopping {
+                cause: StopCause::Cancelled,
+            },
+            AttemptStatus::Abandoned => AttemptState::TimedOut,
+            AttemptStatus::Reconciling => AttemptState::Reconciling {
+                since: self.updated_at,
+                budget_seconds: 0,
+                resumable: false,
+                cause: None,
+            },
+            AttemptStatus::Unknown => AttemptState::Unknown,
+        }
+    }
+
+    /// The manifest step index the attempt is at: the running step, or the
+    /// next one to accept.
+    pub fn current_step_index(&self) -> Option<usize> {
+        self.state().step_index().or_else(|| self.next_step_index())
+    }
+
     /// Index of the next step the attempt accepts: the first step that is
     /// not terminal. Only exactly this step may be submitted next.
     pub fn next_step_index(&self) -> Option<usize> {
@@ -1666,6 +1713,8 @@ mod tests {
             degraded: false,
             receipt: None,
             profile: InstallProfile::default(),
+            lifecycle: None,
+            lifecycle_history: Vec::new(),
         };
         assert_eq!(record.next_step_id(), Some("test"));
         assert_eq!(record.next_step_index(), Some(1));
