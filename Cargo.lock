@@ -5126,8 +5126,11 @@ dependencies = [
  "bytes",
  "http 1.4.1",
  "http-body-util",
+ "melt-core",
  "melt-http",
+ "melt-pg",
  "melt-quic",
+ "melt-runtime",
  "rcgen",
  "tokio",
 ]

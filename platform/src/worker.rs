@@ -10,11 +10,14 @@ use melt_quic::{Call, Identity, Server, Trust};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::registry::Registry;
 use crate::wire::{clean_line, read_head, valid_component, MAX_HEAD};
 
 pub struct Config {
     pub root: PathBuf,
     pub git_backend: PathBuf,
+    /// When set, repositories are registered in Postgres and unknown ones are refused.
+    pub registry: Option<Arc<Registry>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -79,6 +82,25 @@ async fn repo_create(config: &Config, mut call: Call) {
 }
 
 async fn create(config: &Config, owner: &str, name: &str) -> u16 {
+    let Some(registry) = config.registry.clone() else {
+        return create_on_disk(config, owner, name).await;
+    };
+    let (o, n) = (owner.to_string(), name.to_string());
+    let reg = registry.clone();
+    match tokio::task::spawn_blocking(move || reg.register(&o, &n)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return 409,
+        _ => return 500,
+    }
+    let status = create_on_disk(config, owner, name).await;
+    if status != 201 {
+        let (o, n) = (owner.to_string(), name.to_string());
+        let _ = tokio::task::spawn_blocking(move || registry.unregister(&o, &n)).await;
+    }
+    status
+}
+
+async fn create_on_disk(config: &Config, owner: &str, name: &str) -> u16 {
     let owner_dir = config.root.join("repos").join(owner);
     if tokio::fs::create_dir_all(&owner_dir).await.is_err() {
         return 500;
@@ -109,10 +131,17 @@ async fn create(config: &Config, owner: &str, name: &str) -> u16 {
     }
 }
 
+/// An error answer in the `git.backend` shape: an empty header block, then the message.
+async fn reject(responder: melt_quic::Responder, status: u16, msg: &[u8]) {
+    let mut body = b"\n\n".to_vec();
+    body.extend_from_slice(msg);
+    let _ = responder.respond(status, &body).await;
+}
+
 async fn git_backend(config: &Config, call: Call) {
     let (mut recv, responder) = call.split();
     let Ok((head, rest)) = read_head(&mut recv).await else {
-        let _ = responder.respond(400, b"bad request header").await;
+        reject(responder, 400, b"bad request header").await;
         return;
     };
     let mut fields = head.split('\t');
@@ -124,8 +153,22 @@ async fn git_backend(config: &Config, call: Call) {
         fields.next().unwrap_or(""),
     );
     if !matches!(method, "GET" | "POST") || !valid_repo_path(&config.root, path) {
-        let _ = responder.respond(404, b"not found").await;
+        reject(responder, 404, b"not found").await;
         return;
+    }
+    if let Some(registry) = config.registry.clone() {
+        let mut parts = path.trim_start_matches('/').splitn(3, '/');
+        let owner = parts.next().unwrap_or("").to_string();
+        let repo = parts
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(".git")
+            .to_string();
+        let known = tokio::task::spawn_blocking(move || registry.exists(&owner, &repo)).await;
+        if !matches!(known, Ok(Ok(true))) {
+            reject(responder, 404, b"not found").await;
+            return;
+        }
     }
     let mut cmd = Command::new(&config.git_backend);
     cmd.env_clear()
@@ -146,11 +189,11 @@ async fn git_backend(config: &Config, call: Call) {
         .kill_on_drop(true)
         .spawn()
     else {
-        let _ = responder.respond(502, b"backend failed to start").await;
+        reject(responder, 502, b"backend failed to start").await;
         return;
     };
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = responder.respond(502, b"backend pipes unavailable").await;
+        reject(responder, 502, b"backend pipes unavailable").await;
         return;
     };
 
@@ -171,19 +214,19 @@ async fn git_backend(config: &Config, call: Call) {
             break found;
         }
         if buf.len() > MAX_HEAD {
-            let _ = responder.respond(502, b"backend header too large").await;
+            reject(responder, 502, b"backend header too large").await;
             return;
         }
         match stdout.read(&mut chunk).await {
             Ok(0) | Err(_) => {
-                let _ = responder.respond(502, b"backend ended early").await;
+                reject(responder, 502, b"backend ended early").await;
                 return;
             }
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
     let Some((status, headers)) = parse_cgi_head(&buf[..boundary.0]) else {
-        let _ = responder.respond(502, b"backend header malformed").await;
+        reject(responder, 502, b"backend header malformed").await;
         return;
     };
     let Ok(mut out) = responder.start(status).await else {
