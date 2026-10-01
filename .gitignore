@@ -21,3 +21,6 @@ packages/control/apps/tests/**/__screenshots__/
 
 # Rust build output.
 target/
+
+# Agent session cache
+.agents/cache/
