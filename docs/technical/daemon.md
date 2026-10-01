@@ -623,15 +623,19 @@ fresh green run.
 
 Implemented under `flowd-v2-peer-receipts-protected-push` (completing `flowd-transports.md` §7.2, §7.3):
 
-1. **Receipt generation and signing:**
-   - Dedicated Ed25519 signing key (`receipt_key` in `config.yaml`), verified by `check_key_distinctness` to never share key material or paths with TLS credentials, trunk-push SSH keys, or node pairing keys.
-   - Signs domain-separated canonical payload (`RECEIPT_DOMAIN_PREFIX = b"flowd.execution-receipt.v1\0"` + JCS canonical bytes).
-   - Binds issuer, key ID, project, source OID & format, execution & attempt IDs, resolved manifest digest, policy version, ordered required step results, build/image provenance, platform, execution profile, timestamps, final outcome, and attempt cleanup state.
+1. **Receipt generation and signing (`signed-receipts`):**
+   - Dedicated Ed25519 receipt key, distinct from TLS, the node identity key (`forge_core::node`) and the push credential (`check_key_distinctness` refuses to start on a shared path or shared bytes). Path: `receipt_key` in `config.yaml`, else the install profile's key custody path — protected: `/etc/flowd/receipt.key` beside `config.yaml` (flowd account, `0600`); developer: `$XDG_CONFIG_HOME/flowd/receipt.key` (`~/.config/flowd/receipt.key`). Generated on first start as PKCS#8, `0600` in a `0700` directory; never rewritten. The key id is `rk-` + the first 16 hex of SHA-256 of the public key; startup logs key id, path and public key for the operator to copy into `trusted_executors`.
+   - Issued only from `Succeeded` with cleanup confirmed (`ReceiptKey::sign_attempt`; `attempt_state::finalize`): no other state can produce a receipt.
+   - Signs the domain-separated canonical payload: `flowd.execution-receipt.v2` + NUL + the RFC 8785 JCS bytes of the payload (`forge_flowd_protocol::receipt_canon`, canonicalizer `JCS_VERSION` pinned in the payload). Payload text from outside the process is parsed with duplicate-key and unknown-field rejection; every field is required (absent is an error, `expected_trunk_oid = ""` and `build = null` are the explicit "not bound" spellings). No secret values.
+   - Binds: project, candidate object id and format, expected trunk tip (the destination's tip at candidate verification), execution and attempt ids, full manifest digest + format + schema, policy revision, ordered required step results, build provenance, platform, execution profile, install profile, issuer and receipt key id, timestamps, outcome and cleanup state. One receipt covers one whole attempt: step successes from different attempts cannot be assembled.
+   - Implementation: `ring` 0.17 `ED25519` (already in the lockfile; `ed25519-dalek` was not added). `receipt::verify_strict` is the only verifier; see the module doc for what it covers relative to dalek's `verify_strict`. Not independently qualified.
+   - Golden vectors (canonical bytes, digest, signature under a fixed test key) are pinned in `receipt_canon` and `receipt_tests.rs`; canonicalization drift fails CI.
    - Public manifest published alongside without secrets.
 2. **Gate verification:**
-   - Evaluates project `trusted_executors` and `revoked_keys`.
-   - Rejects untrusted keys, revoked keys, disallowed profiles, stale receipts (beyond `receipt_freshness_seconds`), future timestamps, and mismatched project/source/format.
+   - The verifier takes the project's trusted key set (`trusted_executors`, `revoked_keys`): an unknown or revoked key id is refused before the signature is examined; a valid signature from an unknown key never passes.
+   - Rejects a bad signature, disallowed profiles, stale receipts (beyond `receipt_freshness_seconds`), future timestamps, mismatched project/source/format/trunk, manifest digest or format mismatch, and policy revision mismatch.
    - Requires full step sequence from **one single successful attempt** (no stitching retries or nodes).
+   - Protected gate rule: on a node that qualified as `protected`, `merge-feature` always requires a verified receipt, and a receipt whose `install_profile` is `developer` verifies but is refused (`InstallProfileNotProtected`). A developer node requires a receipt only when the project names trusted executors, and accepts developer receipts there.
 3. **Protected push & destination CAS:**
    - Verifies target ref matches project `protected_destination` (full ref, e.g. `refs/heads/main`).
    - Verifies configured ancestry rule (`fast_forward_or_merge`, `fast_forward_only`, or `exact_parent`) in flowd's private clone.
@@ -777,8 +781,8 @@ The qualified profile is carried on everything flowd reports or produces:
 `GetServerInfo`'s `profile` field (`flowd-protocol`'s `InstallProfile`,
 `install_profile` on the gRPC `ServerInfo`), every `runs.jsonl` line (§7.3,
 `profile`), and every v2 `AttemptRecord`. Absent on the wire or in an old
-record means `developer`. Signed receipts do not exist yet; a later merge
-policy refuses developer-profile evidence for a protected gate by this field.
+record means `developer`, and every signed receipt's `install_profile`
+(§7.4): a protected gate refuses developer-profile receipts by this field.
 
 Upgrade: replace the binary, `systemctl restart flowd`. In-flight run
 steps finish (`KillMode=mixed` + `TimeoutStopSec`); new connections are

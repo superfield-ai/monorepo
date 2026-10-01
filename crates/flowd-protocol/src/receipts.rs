@@ -1,19 +1,17 @@
 //! Execution receipts, peer evidence bindings, and protected push types (§7.2, §7.3).
 
-use crate::jcs;
-use crate::{AttemptStepStatus, BuildProvenance, ExecutionManifest, OperationId};
+use crate::receipt_canon::{self, ReceiptCanonError};
+use crate::{AttemptStepStatus, BuildProvenance, ExecutionManifest, InstallProfile, OperationId};
 use serde::{Deserialize, Serialize};
 
-/// Schema name of canonical execution receipts (§7.2).
-pub const RECEIPT_SCHEMA: &str = "flowd.execution-receipt.v1";
+/// Schema name of canonical execution receipts (`receipt_canon`).
+pub use crate::receipt_canon::RECEIPT_SCHEMA;
+
+/// Domain separation prefix for receipt signatures (`receipt_canon`).
+pub use crate::receipt_canon::RECEIPT_DOMAIN_PREFIX;
 
 /// Algorithm for execution receipt signatures (§7.2).
 pub const RECEIPT_ALGORITHM: &str = "ed25519";
-
-/// Domain separation prefix for receipt signatures (§7.2:
-/// "Sign a domain-separated canonical payload (for example
-/// flowd.execution-receipt.v1 followed by a NUL byte and the JCS payload)").
-pub const RECEIPT_DOMAIN_PREFIX: &[u8] = b"flowd.execution-receipt.v1\0";
 
 /// One policy-designated step result bound into an execution receipt (§7.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,30 +24,51 @@ pub struct ReceiptStepResult {
     pub finished_at: u64,
 }
 
-/// The canonical receipt payload before signature (§7.2).
+/// The canonical receipt payload before signature (`signed-receipts`).
 ///
-/// Binds issuer and key ID, project, source object and object format, execution
-/// and attempt IDs, resolved manifest digest, policy version, ordered required
-/// step results, build/image provenance and platform, execution profile,
-/// timestamps, final outcome, and attempt cleanup state.
+/// Covers one whole attempt: project, candidate object, expected trunk tip,
+/// attempt id, the full resolved manifest (digest, format and schema),
+/// ordered required step results, platform, execution profile, install
+/// profile, policy revision and the issuer's receipt key id. Every field is
+/// required; see `receipt_canon` for the absent/default rules and the
+/// duplicate/unknown-field rejection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiptPayload {
+    /// [`RECEIPT_SCHEMA`]: context string and payload version.
     pub schema: String,
+    /// [`RECEIPT_ALGORITHM`].
     pub algorithm: String,
+    /// [`crate::jcs::JCS_VERSION`] the payload was canonicalized under.
+    pub canon_version: u32,
+    /// The issuing installation.
     pub issuer: String,
+    /// The issuer's receipt key id; the verifier resolves it in the
+    /// project's trusted key set and refuses any key not listed there.
     pub key_id: String,
     pub project_id: String,
+    /// The candidate object (commit) the attempt tested.
     pub source_oid: String,
     pub object_format: String,
+    /// The protected destination's tip the candidate was verified against.
+    /// Empty when the attempt verified no candidate binding.
+    pub expected_trunk_oid: String,
     pub execution_id: OperationId,
     pub attempt_id: OperationId,
+    /// Digest of the full resolved manifest (`ExecutionManifest::digest`).
     pub manifest_digest: String,
+    pub manifest_format: u32,
+    pub manifest_schema: String,
+    /// The policy revision the manifest was resolved under.
     pub policy_version: String,
+    /// Every required step of this one attempt, in manifest order.
     pub required_step_results: Vec<ReceiptStepResult>,
     pub build: Option<BuildProvenance>,
     pub platform: String,
     pub execution_profile: String,
+    /// The install profile the issuing node qualified for: a `developer`
+    /// receipt verifies but never satisfies a protected gate.
+    pub install_profile: InstallProfile,
     pub created_at: u64,
     pub started_at: u64,
     pub finished_at: u64,
@@ -59,46 +78,27 @@ pub struct ReceiptPayload {
 
 impl ReceiptPayload {
     /// JCS canonical representation of the receipt payload.
-    pub fn canonical_json(&self) -> Result<String, jcs::JcsError> {
-        let value =
-            serde_json::to_value(self).map_err(|e| jcs::JcsError::Unsupported(e.to_string()))?;
-        jcs::canonicalize_restricted(&value)
+    pub fn canonical_json(&self) -> Result<String, ReceiptCanonError> {
+        receipt_canon::canonical_json(self)
     }
 
     /// Domain-separated message signed by the dedicated Ed25519 key.
-    pub fn signed_message(&self) -> Result<Vec<u8>, jcs::JcsError> {
-        let canonical = self.canonical_json()?;
-        let mut msg = Vec::with_capacity(RECEIPT_DOMAIN_PREFIX.len() + canonical.len());
-        msg.extend_from_slice(RECEIPT_DOMAIN_PREFIX);
-        msg.extend_from_slice(canonical.as_bytes());
-        Ok(msg)
+    pub fn signed_message(&self) -> Result<Vec<u8>, ReceiptCanonError> {
+        receipt_canon::signed_message(self)
+    }
+
+    /// `sha256:` digest of the canonical payload bytes.
+    pub fn digest(&self) -> Result<String, ReceiptCanonError> {
+        receipt_canon::payload_digest(self)
     }
 }
 
-/// A signed complete-attempt execution receipt issued by a protected executor (§7.2).
+/// A signed complete-attempt execution receipt (§7.2, `signed-receipts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionReceipt {
-    pub schema: String,
-    pub algorithm: String,
-    pub issuer: String,
-    pub key_id: String,
-    pub project_id: String,
-    pub source_oid: String,
-    pub object_format: String,
-    pub execution_id: OperationId,
-    pub attempt_id: OperationId,
-    pub manifest_digest: String,
-    pub policy_version: String,
-    pub required_step_results: Vec<ReceiptStepResult>,
-    pub build: Option<BuildProvenance>,
-    pub platform: String,
-    pub execution_profile: String,
-    pub created_at: u64,
-    pub started_at: u64,
-    pub finished_at: u64,
-    pub outcome: String,
-    pub cleanup_confirmed: bool,
+    /// The signed payload, exactly as canonicalized.
+    pub payload: ReceiptPayload,
     /// Hex-encoded Ed25519 signature over `RECEIPT_DOMAIN_PREFIX` + canonical JCS payload.
     pub signature: String,
     /// The public manifest published alongside the receipt, without secrets (§7.2).
@@ -107,37 +107,21 @@ pub struct ExecutionReceipt {
 }
 
 impl ExecutionReceipt {
-    pub fn payload(&self) -> ReceiptPayload {
-        ReceiptPayload {
-            schema: self.schema.clone(),
-            algorithm: self.algorithm.clone(),
-            issuer: self.issuer.clone(),
-            key_id: self.key_id.clone(),
-            project_id: self.project_id.clone(),
-            source_oid: self.source_oid.clone(),
-            object_format: self.object_format.clone(),
-            execution_id: self.execution_id,
-            attempt_id: self.attempt_id,
-            manifest_digest: self.manifest_digest.clone(),
-            policy_version: self.policy_version.clone(),
-            required_step_results: self.required_step_results.clone(),
-            build: self.build.clone(),
-            platform: self.platform.clone(),
-            execution_profile: self.execution_profile.clone(),
-            created_at: self.created_at,
-            started_at: self.started_at,
-            finished_at: self.finished_at,
-            outcome: self.outcome.clone(),
-            cleanup_confirmed: self.cleanup_confirmed,
-        }
+    pub fn payload(&self) -> &ReceiptPayload {
+        &self.payload
     }
 
-    pub fn canonical_payload_json(&self) -> Result<String, jcs::JcsError> {
-        self.payload().canonical_json()
+    pub fn canonical_payload_json(&self) -> Result<String, ReceiptCanonError> {
+        self.payload.canonical_json()
     }
 
-    pub fn signed_message(&self) -> Result<Vec<u8>, jcs::JcsError> {
-        self.payload().signed_message()
+    pub fn signed_message(&self) -> Result<Vec<u8>, ReceiptCanonError> {
+        self.payload.signed_message()
+    }
+
+    /// `sha256:` digest of the canonical payload bytes.
+    pub fn digest(&self) -> Result<String, ReceiptCanonError> {
+        self.payload.digest()
     }
 }
 
@@ -297,6 +281,24 @@ pub enum ReceiptVerificationError {
     OutcomeNotSucceeded(String),
     #[error("canonicalization error: {0}")]
     Canonicalization(String),
+    #[error("unsupported canonicalization version: {0}")]
+    UnsupportedCanonVersion(u32),
+    #[error(
+        "expected trunk mismatch: receipt bound '{receipt_trunk}', gate expects '{expected_trunk}'"
+    )]
+    TrunkMismatch {
+        receipt_trunk: String,
+        expected_trunk: String,
+    },
+    #[error("manifest format mismatch: receipt has {receipt_format}/'{receipt_schema}', manifest has {manifest_format}/'{manifest_schema}'")]
+    ManifestFormatMismatch {
+        receipt_format: u32,
+        receipt_schema: String,
+        manifest_format: u32,
+        manifest_schema: String,
+    },
+    #[error("receipt was issued by a '{0}' install profile and cannot satisfy a protected gate")]
+    InstallProfileNotProtected(String),
 }
 
 #[cfg(test)]
@@ -306,67 +308,22 @@ mod tests {
     #[test]
     fn execution_receipt_and_push_record_roundtrip() {
         let op_id = OperationId::new();
-        let payload = ReceiptPayload {
-            schema: RECEIPT_SCHEMA.to_string(),
-            algorithm: RECEIPT_ALGORITHM.to_string(),
-            issuer: "node-1/executor".to_string(),
-            key_id: "exec-key-1".to_string(),
-            project_id: "ctl".to_string(),
-            source_oid: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string(),
-            object_format: "sha1".to_string(),
-            execution_id: op_id,
-            attempt_id: op_id,
-            manifest_digest: "sha256:abc123".to_string(),
-            policy_version: "v1".to_string(),
-            required_step_results: vec![ReceiptStepResult {
-                step_id: "test".to_string(),
-                status: AttemptStepStatus::Succeeded,
-                exit_code: Some(0),
-                started_at: 100,
-                finished_at: 120,
-            }],
-            build: None,
-            platform: "linux/amd64".to_string(),
-            execution_profile: "ci-unprivileged".to_string(),
-            created_at: 130,
-            started_at: 95,
-            finished_at: 125,
-            outcome: "succeeded".to_string(),
-            cleanup_confirmed: true,
-        };
-
+        let payload = crate::receipt_canon::vectors::fixed_payload();
         let msg = payload.signed_message().unwrap();
         assert!(msg.starts_with(RECEIPT_DOMAIN_PREFIX));
         assert!(msg.len() > RECEIPT_DOMAIN_PREFIX.len());
 
         let receipt = ExecutionReceipt {
-            schema: payload.schema.clone(),
-            algorithm: payload.algorithm.clone(),
-            issuer: payload.issuer.clone(),
-            key_id: payload.key_id.clone(),
-            project_id: payload.project_id.clone(),
-            source_oid: payload.source_oid.clone(),
-            object_format: payload.object_format.clone(),
-            execution_id: payload.execution_id,
-            attempt_id: payload.attempt_id,
-            manifest_digest: payload.manifest_digest.clone(),
-            policy_version: payload.policy_version.clone(),
-            required_step_results: payload.required_step_results.clone(),
-            build: payload.build.clone(),
-            platform: payload.platform.clone(),
-            execution_profile: payload.execution_profile.clone(),
-            created_at: payload.created_at,
-            started_at: payload.started_at,
-            finished_at: payload.finished_at,
-            outcome: payload.outcome.clone(),
-            cleanup_confirmed: payload.cleanup_confirmed,
+            payload,
             signature: "deadbeef".to_string(),
             manifest: None,
         };
-
         let json = serde_json::to_string(&receipt).unwrap();
         let parsed: ExecutionReceipt = serde_json::from_str(&json).unwrap();
         assert_eq!(receipt, parsed);
+        // An unknown field at the receipt level is refused too.
+        let json = json.replacen("\"signature\"", "\"extra\":1,\"signature\"", 1);
+        assert!(serde_json::from_str::<ExecutionReceipt>(&json).is_err());
 
         let push = PushRecord {
             push_id: op_id,

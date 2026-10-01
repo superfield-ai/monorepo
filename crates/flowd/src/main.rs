@@ -428,6 +428,45 @@ fn main() -> ExitCode {
         .clone()
         .unwrap_or_else(|| "installation-42".to_string());
 
+    // `signed-receipts`: the dedicated receipt key, generated on first use
+    // under the install profile's key custody path and never shared with
+    // the TLS key or the push credential. Only a `Succeeded` attempt is
+    // ever signed with it (`receipt::ReceiptKey::sign_attempt`).
+    let receipt_key_path = config
+        .receipt_key
+        .clone()
+        .unwrap_or_else(|| forge_flowd::receipt::default_key_path(install_profile, &config_path));
+    if let Err(message) = forge_flowd::receipt::check_key_distinctness(
+        Some(&receipt_key_path),
+        config.tls_cert.as_deref(),
+        config.tls_key.as_deref(),
+        config.push.as_ref().map(|p| p.key.as_path()),
+        None,
+    ) {
+        eprintln!("flowd: refusing to start: {message}");
+        return ExitCode::FAILURE;
+    }
+    let receipt_key = match forge_flowd::receipt::ReceiptKey::load_or_generate(
+        &receipt_key_path,
+        None,
+        installation.clone(),
+    ) {
+        Ok((key, created)) => {
+            eprintln!(
+                "flowd: receipt key {} at {} ({}; public key {})",
+                key.key_id(),
+                receipt_key_path.display(),
+                if created { "generated" } else { "loaded" },
+                key.public_key_hex()
+            );
+            std::sync::Arc::new(key)
+        }
+        Err(message) => {
+            eprintln!("flowd: refusing to start: receipt key: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let durable = forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_dir,
         &installation,
@@ -487,6 +526,7 @@ fn main() -> ExitCode {
             legacy_listener_mode: Some(legacy_mode),
             session_store: gate_session_store.clone(),
             execution_profiles: gate_execution_profiles.clone(),
+            install_profile,
             ..forge_flowd::gate::GateContext::default()
         }
     };
@@ -576,6 +616,7 @@ fn main() -> ExitCode {
             )
             .with_install_profile(install_profile)
             .with_execution_profiles(execution_profiles.clone())
+            .with_receipt_key(std::sync::Arc::clone(&receipt_key))
             .with_attempt_watchdog(attempt_watchdog),
         );
 

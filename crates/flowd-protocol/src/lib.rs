@@ -655,6 +655,11 @@ pub struct CandidateBinding {
     pub candidate_oid: String,
     pub object_format: String,
     pub verified_at: u64,
+    /// The destination ref's tip at verification time — the expected trunk
+    /// a receipt binds (`signed-receipts`). `None` on bindings written
+    /// before the field existed or when the destination had no tip yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_oid: Option<String>,
 }
 
 /// The resolved execution manifest — the authority-owned record of *what*
@@ -738,6 +743,7 @@ impl ExecutionManifest {
     }
 }
 
+pub mod receipt_canon;
 pub mod receipts;
 pub use receipts::*;
 

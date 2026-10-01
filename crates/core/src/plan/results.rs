@@ -701,57 +701,12 @@ mod tests {
         let root = scratch("receipt-transport");
         let node_a = bootstrapped_store(&root);
 
-        let op_id = OperationId::new();
-        let payload = ReceiptPayload {
-            schema: RECEIPT_SCHEMA.to_string(),
-            algorithm: RECEIPT_ALGORITHM.to_string(),
-            issuer: "node-1/executor".to_string(),
-            key_id: "exec-key-1".to_string(),
-            project_id: "ctl".to_string(),
-            source_oid: "sha-test-12345".to_string(),
-            object_format: "sha1".to_string(),
-            execution_id: op_id,
-            attempt_id: op_id,
-            manifest_digest: "sha256:manifest123".to_string(),
-            policy_version: "v1".to_string(),
-            required_step_results: vec![ReceiptStepResult {
-                step_id: "ci".to_string(),
-                status: AttemptStepStatus::Succeeded,
-                exit_code: Some(0),
-                started_at: 10,
-                finished_at: 20,
-            }],
-            build: None,
-            platform: "linux/amd64".to_string(),
-            execution_profile: "ci-unprivileged".to_string(),
-            created_at: 25,
-            started_at: 8,
-            finished_at: 22,
-            outcome: "succeeded".to_string(),
-            cleanup_confirmed: true,
-        };
-
+        // The fixed golden payload (`receipt_canon::vectors`), rebound to
+        // this test's source object; only transport is under test here.
+        let mut payload = receipt_canon::vectors::fixed_payload();
+        payload.source_oid = "sha-test-12345".to_string();
         let receipt = ExecutionReceipt {
-            schema: payload.schema.clone(),
-            algorithm: payload.algorithm.clone(),
-            issuer: payload.issuer.clone(),
-            key_id: payload.key_id.clone(),
-            project_id: payload.project_id.clone(),
-            source_oid: payload.source_oid.clone(),
-            object_format: payload.object_format.clone(),
-            execution_id: payload.execution_id,
-            attempt_id: payload.attempt_id,
-            manifest_digest: payload.manifest_digest.clone(),
-            policy_version: payload.policy_version.clone(),
-            required_step_results: payload.required_step_results.clone(),
-            build: payload.build.clone(),
-            platform: payload.platform.clone(),
-            execution_profile: payload.execution_profile.clone(),
-            created_at: payload.created_at,
-            started_at: payload.started_at,
-            finished_at: payload.finished_at,
-            outcome: payload.outcome.clone(),
-            cleanup_confirmed: payload.cleanup_confirmed,
+            payload,
             signature: "ed25519-signature-hex-1234".to_string(),
             manifest: None,
         };

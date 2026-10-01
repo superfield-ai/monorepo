@@ -34,6 +34,10 @@ pub struct GateContext {
     /// evidence from an attempt whose profile is unknown or unbounded is
     /// refused for a protected gate (`crate::profile_limits::gate_evidence_check`).
     pub execution_profiles: crate::profile_limits::ExecutionProfiles,
+    /// The install profile this node qualified for (`signed-receipts`): a
+    /// protected node's `merge-feature` is a protected gate, which requires
+    /// a verified receipt from a protected issuer. Absent means `developer`.
+    pub install_profile: forge_flowd_protocol::InstallProfile,
 }
 
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
@@ -191,10 +195,31 @@ fn resolve_merge_feature(
     };
     let reg_project = ctx.registered_projects.get(&request.project);
 
-    // If registered project has trusted executors, verify execution receipt! (§7.2, §7.3)
+    // A protected gate (this node qualified as protected) always requires a
+    // verified receipt from a protected issuer; a developer gate requires
+    // one when the project names trusted executors (§7.2, §7.3,
+    // `signed-receipts`).
+    let protected_gate = ctx.install_profile == forge_flowd_protocol::InstallProfile::Protected;
     let mut receipt_digest = None;
+    if protected_gate && reg_project.is_none() {
+        let reason = format!(
+            "protected gate: project {} is not registered in policy.yaml, so no trusted receipt \
+             key set exists to verify evidence for {head_sha}",
+            request.project
+        );
+        audit(
+            log_root,
+            uid,
+            pid,
+            request,
+            "refused",
+            &reason,
+            Some(policy_entry),
+        );
+        return GateResponse::Refused { reason, fix: None };
+    }
     if let Some(rp) = reg_project {
-        if !rp.trusted_executors.is_empty() {
+        if protected_gate || !rp.trusted_executors.is_empty() {
             let mut found_receipt: Option<forge_flowd_protocol::ExecutionReceipt> = None;
 
             if let Some(val) = request.args.get("receipt_json").and_then(|v| v.as_str()) {
@@ -235,7 +260,7 @@ fn resolve_merge_feature(
             if let Some(receipt) = &found_receipt {
                 if let Err(why) = crate::profile_limits::gate_evidence_check(
                     &ctx.execution_profiles,
-                    &receipt.execution_profile,
+                    &receipt.payload.execution_profile,
                 ) {
                     profile_refusal = Some(why);
                     found_receipt = None;
@@ -272,24 +297,32 @@ fn resolve_merge_feature(
                 return GateResponse::Refused { reason, fix: None };
             };
 
-            if let Err(e) = crate::receipt::verify_receipt(&receipt, rp, head_sha, "sha1", _now) {
-                let reason = format!("execution receipt verification failed: {e}");
-                audit(
-                    log_root,
-                    uid,
-                    pid,
-                    request,
-                    "refused",
-                    &reason,
-                    Some(policy_entry),
-                );
-                return GateResponse::Refused { reason, fix: None };
-            }
-
-            receipt_digest = receipt
-                .canonical_payload_json()
-                .ok()
-                .map(|c| forge_flowd_protocol::jcs::digest(&c));
+            let expected_trunk = (!expected_trunk_sha.is_empty()).then_some(expected_trunk_sha);
+            let verdict = match crate::receipt::verify_receipt_for_gate(
+                &receipt,
+                rp,
+                head_sha,
+                "sha1",
+                expected_trunk,
+                _now,
+                ctx.install_profile,
+            ) {
+                Ok(verdict) => verdict,
+                Err(e) => {
+                    let reason = format!("execution receipt verification failed: {e}");
+                    audit(
+                        log_root,
+                        uid,
+                        pid,
+                        request,
+                        "refused",
+                        &reason,
+                        Some(policy_entry),
+                    );
+                    return GateResponse::Refused { reason, fix: None };
+                }
+            };
+            receipt_digest = Some(verdict.digest);
         }
     }
 
@@ -1163,14 +1196,18 @@ mod tests {
         let payload = forge_flowd_protocol::ReceiptPayload {
             schema: forge_flowd_protocol::RECEIPT_SCHEMA.to_string(),
             algorithm: forge_flowd_protocol::RECEIPT_ALGORITHM.to_string(),
+            canon_version: forge_flowd_protocol::jcs::JCS_VERSION,
             issuer: "node-1".to_string(),
             key_id: "exec-key-1".to_string(),
             project_id: "ctl".to_string(),
             source_oid: head_sha.clone(),
             object_format: "sha1".to_string(),
+            expected_trunk_oid: String::new(),
             execution_id: op_id,
             attempt_id: op_id,
             manifest_digest,
+            manifest_format: manifest.format,
+            manifest_schema: manifest.schema.clone(),
             policy_version: "v1".to_string(),
             required_step_results: vec![forge_flowd_protocol::ReceiptStepResult {
                 step_id: "ci".to_string(),
@@ -1182,6 +1219,7 @@ mod tests {
             build: None,
             platform: "linux/amd64".to_string(),
             execution_profile: "ci-unprivileged".to_string(),
+            install_profile: forge_flowd_protocol::InstallProfile::Protected,
             created_at: now - 5,
             started_at: now - 40,
             finished_at: now - 5,
