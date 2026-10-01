@@ -368,6 +368,11 @@ pub struct CiSection {
     /// The one-step special case, and the only form anything runs today.
     #[serde(default)]
     pub command: String,
+    /// A CI command per plan group (`path-scoped-ci`). `run-ci` runs the
+    /// commands of the groups a diff touches, plus their dependents; `command`
+    /// stays the default for a diff no group owns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::ci_queue::CiGroupCommand>,
     /// The `ci.command` twin of [`CiStep::capabilities`].
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -728,6 +733,14 @@ impl ProjectConfig {
         }
         no_empty_entries(&self.peers, "peers", file)?;
         no_empty_entries(&self.ci.required_checks, "ci.required_checks", file)?;
+        for entry in &self.ci.groups {
+            if entry.group.trim().is_empty() || entry.command.trim().is_empty() {
+                return Err(format!(
+                    "{} has a 'ci.groups' entry with an empty 'group' or 'command'.",
+                    file
+                ));
+            }
+        }
         for step in &self.ci.workflow {
             if step.name.is_empty() || step.run.is_empty() {
                 return Err(format!(

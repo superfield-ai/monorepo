@@ -369,6 +369,7 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
                     tests_executed: 0,
                     recorded_at: req.now,
                     receipt: None,
+                    selection: Vec::new(),
                 };
                 results::write_step_result(req.plan_store, &record)?;
                 Ok(WorkerOutcome::Ran {

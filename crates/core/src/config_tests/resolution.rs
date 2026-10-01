@@ -1322,3 +1322,18 @@ fn sweep_dead_scratch_dirs_18d5b9ae() {
         }
     }
 }
+
+#[test]
+fn ci_groups_round_trip_and_refuse_an_empty_command() {
+    let text = "ci:\n  command: cargo test\n  groups:\n    - group: core\n      command: cargo test -p core\n";
+    let project = ProjectConfig::parse(text).unwrap();
+    assert_eq!(project.ci.groups.len(), 1);
+    assert_eq!(project.ci.groups[0].group, "core");
+    assert_eq!(project.ci.groups[0].command, "cargo test -p core");
+    let again = ProjectConfig::parse(&project.render().unwrap()).unwrap();
+    assert_eq!(again.ci.groups, project.ci.groups);
+    let bad = "ci:\n  groups:\n    - group: core\n      command: \"\"\n";
+    assert!(ProjectConfig::parse(bad).is_err());
+    // A file with no groups renders without the key.
+    assert!(!ProjectConfig::default().render().unwrap().contains("groups"));
+}

@@ -312,6 +312,180 @@ fn sweep_dead_scratch_dirs_c3c9a6c2() {
     }
 }
 
+// ---------------------------------------------------------------------
+// Path-scoped CI (`path-scoped-ci`): which commands a diff selects.
+// ---------------------------------------------------------------------
+
+/// One `.forgectl.yaml` `ci.groups` entry: the CI command for one plan group.
+/// The group's paths and its dependencies are the plan's (`Group::paths`,
+/// `Group::depends_on`); only the command lives in the project file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiGroupCommand {
+    pub group: String,
+    pub command: String,
+}
+
+/// A group as selection sees it: ownership and dependencies from the plan,
+/// command from the manifest. An empty `command` means the group has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupScope {
+    pub id: String,
+    pub paths: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub command: String,
+}
+
+/// One command a run executed (or must have executed) and why it was chosen.
+/// `group` is `None` for the project's default command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiSelection {
+    pub group: Option<String>,
+    pub command: String,
+    pub reason: String,
+}
+
+/// Join plan groups with the manifest's per-group commands.
+pub fn group_scopes<'a>(
+    groups: impl IntoIterator<Item = &'a crate::types::Group>,
+    commands: &[CiGroupCommand],
+) -> Vec<GroupScope> {
+    let mut out: Vec<GroupScope> = groups
+        .into_iter()
+        .map(|g| GroupScope {
+            id: g.id.clone(),
+            paths: g.paths.clone(),
+            depends_on: g.depends_on.clone(),
+            command: commands
+                .iter()
+                .find(|c| c.group == g.id)
+                .map(|c| c.command.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// The commands a diff selects.
+///
+/// A group is selected when one of its paths covers a changed file, and
+/// then, transitively, every group that `depends_on` a selected group. Each
+/// selected group that has a command contributes it, once. The default
+/// command is selected when the diff is empty, when it touches no group
+/// path, when it touches a path no group owns (a shared file can break any
+/// group, so a scoped run may not skip it), or when no selected group has a
+/// command. A result with no commands at all means nothing is configured.
+///
+/// Pure on purpose: the gate calls this with the policy-pinned manifest and
+/// compares, so it must never see the candidate's own definition.
+pub fn select_ci_commands(
+    groups: &[GroupScope],
+    default_command: &str,
+    changed: &[String],
+) -> Vec<CiSelection> {
+    let mut selected: std::collections::BTreeMap<String, String> = Default::default();
+    let mut unowned: Option<String> = None;
+    for path in changed {
+        let mut owned = false;
+        for g in groups {
+            if g.paths
+                .iter()
+                .any(|glob| crate::ownership::glob_covers(glob, path))
+            {
+                owned = true;
+                selected
+                    .entry(g.id.clone())
+                    .or_insert_with(|| format!("paths: {path} is under {}", g.id));
+            }
+        }
+        if !owned && unowned.is_none() {
+            unowned = Some(path.clone());
+        }
+    }
+    loop {
+        let mut grew = false;
+        for g in groups {
+            if selected.contains_key(&g.id) {
+                continue;
+            }
+            if let Some(dep) = g.depends_on.iter().find(|d| selected.contains_key(*d)) {
+                selected.insert(g.id.clone(), format!("depends on {dep}"));
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out: Vec<CiSelection> = Vec::new();
+    for g in groups {
+        let Some(reason) = selected.get(&g.id) else {
+            continue;
+        };
+        if g.command.is_empty() || out.iter().any(|s| s.command == g.command) {
+            continue;
+        }
+        out.push(CiSelection {
+            group: Some(g.id.clone()),
+            command: g.command.clone(),
+            reason: reason.clone(),
+        });
+    }
+    let default_reason = if let Some(path) = unowned {
+        Some(format!("default: {path} is owned by no group"))
+    } else if out.is_empty() {
+        Some("default: no group command selected by this diff".to_string())
+    } else {
+        None
+    };
+    if let Some(reason) = default_reason {
+        if !default_command.is_empty() && !out.iter().any(|s| s.command == default_command) {
+            out.push(CiSelection {
+                group: None,
+                command: default_command.to_string(),
+                reason,
+            });
+        }
+    }
+    out
+}
+
+/// The gate's half of `path-scoped-ci`: a recorded selection is accepted only
+/// when it names exactly the commands the pinned manifest selects for the
+/// same diff. The reasons are not compared; they are prose.
+pub fn verify_ci_selection(
+    pinned_groups: &[GroupScope],
+    pinned_default: &str,
+    changed: &[String],
+    recorded: &[CiSelection],
+) -> Result<(), String> {
+    let expected = select_ci_commands(pinned_groups, pinned_default, changed);
+    let missing: Vec<&str> = expected
+        .iter()
+        .filter(|e| !recorded.iter().any(|r| r.command == e.command))
+        .map(|e| e.command.as_str())
+        .collect();
+    let extra: Vec<&str> = recorded
+        .iter()
+        .filter(|r| !expected.iter().any(|e| e.command == r.command))
+        .map(|r| r.command.as_str())
+        .collect();
+    if missing.is_empty() && extra.is_empty() {
+        return Ok(());
+    }
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("omits {}", missing.join("; ")));
+    }
+    if !extra.is_empty() {
+        parts.push(format!("ran unselected {}", extra.join("; ")));
+    }
+    Err(format!(
+        "recorded CI selection does not match the pinned manifest: {}",
+        parts.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +876,94 @@ mod tests {
             String::from_utf8_lossy(&worktree.stderr)
         );
         let _ = record;
+    }
+
+    fn scope(id: &str, path: &str, deps: &[&str], cmd: &str) -> GroupScope {
+        GroupScope {
+            id: id.to_string(),
+            paths: vec![path.to_string()],
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            command: cmd.to_string(),
+        }
+    }
+
+    /// Three groups, one dependency: `web` depends on `core`.
+    fn fixture() -> Vec<GroupScope> {
+        vec![
+            scope("core", "crates/core", &[], "test-core"),
+            scope("tools", "tools", &[], "test-tools"),
+            scope("web", "web", &["core"], "test-web"),
+        ]
+    }
+
+    fn cmds(sel: &[CiSelection]) -> Vec<&str> {
+        sel.iter().map(|s| s.command.as_str()).collect()
+    }
+
+    fn paths(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn selection_follows_the_diff_and_the_dependents() {
+        let g = fixture();
+        let one = select_ci_commands(&g, "test-all", &paths(&["tools/a.sh"]));
+        assert_eq!(cmds(&one), ["test-tools"]);
+        // A change in core also selects web, which depends on it.
+        let dep = select_ci_commands(&g, "test-all", &paths(&["crates/core/src/x.rs"]));
+        assert_eq!(cmds(&dep), ["test-core", "test-web"]);
+        assert_eq!(dep[1].reason, "depends on core");
+        assert!(dep[0].reason.contains("crates/core/src/x.rs"));
+        // web alone does not select core.
+        let web = select_ci_commands(&g, "test-all", &paths(&["web/index.ts"]));
+        assert_eq!(cmds(&web), ["test-web"]);
+        let two = select_ci_commands(&g, "test-all", &paths(&["tools/a", "web/b"]));
+        assert_eq!(cmds(&two), ["test-tools", "test-web"]);
+    }
+
+    #[test]
+    fn a_diff_outside_every_group_runs_the_default() {
+        let g = fixture();
+        let sel = select_ci_commands(&g, "test-all", &paths(&["README.md"]));
+        assert_eq!(cmds(&sel), ["test-all"]);
+        assert_eq!(sel[0].group, None);
+        assert!(sel[0].reason.contains("README.md"));
+        assert_eq!(cmds(&select_ci_commands(&g, "test-all", &[])), ["test-all"]);
+        // A shared file next to a group change still runs the default.
+        let mixed = select_ci_commands(&g, "test-all", &paths(&["tools/a", "Cargo.lock"]));
+        assert_eq!(cmds(&mixed), ["test-tools", "test-all"]);
+    }
+
+    #[test]
+    fn gate_rejects_a_selection_that_omits_a_dependent() {
+        let g = fixture();
+        let changed = paths(&["crates/core/src/x.rs"]);
+        let honest = select_ci_commands(&g, "test-all", &changed);
+        assert!(verify_ci_selection(&g, "test-all", &changed, &honest).is_ok());
+        let omitting = vec![honest[0].clone()];
+        let err = verify_ci_selection(&g, "test-all", &changed, &omitting).unwrap_err();
+        assert!(err.contains("omits test-web"), "{err}");
+        // Padding with a command the manifest did not select is refused too.
+        let mut padded = honest.clone();
+        padded.push(CiSelection {
+            group: None,
+            command: "true".to_string(),
+            reason: "x".to_string(),
+        });
+        assert!(verify_ci_selection(&g, "test-all", &changed, &padded).is_err());
+    }
+
+    #[test]
+    fn a_candidate_that_drops_the_dependency_cannot_shrink_the_selection() {
+        // The pinned manifest declares web -> core. A candidate's own copy
+        // drops the edge, so its selection omits web. The gate recomputes
+        // from the pinned copy and refuses.
+        let pinned = fixture();
+        let mut candidate = fixture();
+        candidate[2].depends_on.clear();
+        let changed = paths(&["crates/core/src/x.rs"]);
+        let claimed = select_ci_commands(&candidate, "test-all", &changed);
+        assert_eq!(cmds(&claimed), ["test-core"]);
+        assert!(verify_ci_selection(&pinned, "test-all", &changed, &claimed).is_err());
     }
 }

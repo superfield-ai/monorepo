@@ -74,6 +74,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "disk_headroom",
             "docker_args",
             "env",
+            "groups",
             "image",
             "max_concurrent",
             "memory_headroom",
@@ -89,6 +90,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         "ci.workflow[]",
         &["cache", "capabilities", "name", "run", "secrets"],
     ),
+    ("ci.groups[]", &["command", "group"]),
     ("sandbox", &["image"]),
     ("sparse", &["shared"]),
 ];
