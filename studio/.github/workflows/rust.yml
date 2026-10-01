@@ -9,7 +9,7 @@
 #     vectors under chord/conformance/vectors/verdict/ and hard-fails if zero
 #     vectors are discovered (never a silent green),
 #   - `--test no_shared_code`, the structural guard proving zero shared
-#     code/import surface with fabric/, testkit/, or chord-server-ts/, and
+#     code/import surface with fabric/, testkit/, or the retired chord-server-ts/, and
 #   - `--test ws_conformance` (issue #72): in-crate integration tests over a
 #     REAL `/ws` connection to the axum + tokio-tungstenite server, covering
 #     join->state (nine keys), spec-op mutation+rebroadcast, denied

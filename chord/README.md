@@ -27,7 +27,6 @@ reconciled with it.
 Exactly one contract, consumed **identically** by three independent
 implementations — none of which lives in this directory:
 
-- **`chord-server-ts/`** — the reference TypeScript server.
 - **`chord-server-rs/`** — the independent Rust server + validator.
 - **`chord-client-js/`** — the Alpine.js + HTML-templates client (replaces the
   retired Lit `fabric/`).
@@ -52,7 +51,7 @@ a build choice, it does not.
 - Contents: `schema.json` (spec wire format), `capabilities.json` (now-normative
   capability registry), `frames.md` (transport frames), and
   `conformance/VECTOR-FORMAT.md` (golden-vector format).
-- Consumed identically by `chord-server-ts`, `chord-server-rs`, and
+- Consumed identically by `chord-server-rs` and
   `chord-client-js`; the server is always the authority boundary.
 - Conformance is provable from these artifacts alone — no reference-code import
   required.

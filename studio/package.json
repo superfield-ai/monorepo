@@ -8,7 +8,6 @@
     "studio": "bun studio/bin/studio.ts",
     "demo": "bun studio/bin/studio.ts --prompt-file examples/markdown-editor/prompt.md --no-publish",
     "server": "bun server/index.ts",
-    "chord-server-ts": "bun chord-server-ts/bin/chord-server.ts",
     "eval": "bun examples/markdown-editor/tests/flagship.ts",
     "eval:report": "bun examples/markdown-editor/tests/flagship.ts --report",
     "eval:console": "bun examples/operator-console/tests/flagship.ts",

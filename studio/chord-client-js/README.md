@@ -100,8 +100,7 @@ at it with the additive `clientPath` launch option (defaulting to
 const harness = await Harness.launch({ baseUrl, clientPath: '/chord-client-js/index.html' });
 ```
 
-The parity gate is `test/chord-client-js-conformance.test.ts` — the client-side symmetric
-case of `test/chord-server-ts-conformance.test.ts`. It boots the real server + a headless
+The parity gate is `test/chord-client-js-conformance.test.ts`. It boots the real server + a headless
 browser serving this client and grades the three frozen golden vectors
 (`baseline` / `nav-surface` / `invalid-nav`) green:
 

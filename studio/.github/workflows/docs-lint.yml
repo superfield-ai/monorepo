@@ -12,7 +12,7 @@
 # reconciled naming already landed in docs/protocol.md — no doc may use the
 # old descriptive name ("the Superfield UI protocol") as its sole term without
 # also introducing Chord, and none may overclaim the shipped chord-server-rs
-# server (#86/#90) as the sole/production server, superseding chord-server-ts.
+# server (#86/#90) as the sole/production server.
 #
 # Issue #103: ci.yml's `test` job carries the same paths-ignore, so a PR that
 # touches only docs/architecture.md and/or docs/prd.md never runs the vitest
@@ -71,7 +71,7 @@ jobs:
           # chord-server-rs shipped (#86/#90): a real, tested crate with a required
           # rust.yml CI job, passing the flagship conformance vectors over /ws. Docs
           # may name it as shipped — they must not overclaim it as the sole/only/
-          # production server, superseding the reference chord-server-ts.
+          # production server.
           for f in README.md docs/whitepaper.md RUNNING.md; do
             if grep -Eqi 'chord-server-rs[^.]{0,60}\b(the )?(sole|only|production)\b[^.]{0,20}server|\b(the )?(sole|only|production)\b[^.]{0,20}server[^.]{0,60}chord-server-rs' "$f"; then
               echo "FAIL: $f overclaims chord-server-rs as the sole/production server"
