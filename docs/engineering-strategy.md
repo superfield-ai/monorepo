@@ -114,6 +114,14 @@ The Blueprint commit is local to the `blueprint` repository. Pushing it notifies
 
 ## 4. The loop
 
+### Two forgectl instances
+
+`ctl` runs its own forgectl instance and its own plan, `ctl.plan`, to manage ctl's work. This repository runs a separate instance with its own plan directory. The two never share state, never import each other's features, and never overlap in scope. A finding about the harness that comes out of this repository's loop is filed as a feature in ctl's plan by ctl's own process, not copied between plans. A change that needs work on both sides is two features, one in each plan.
+
+### Agent vendor
+
+`workctl` drives the Claude Code CLI as its vendor, using `--vendor claude`. It does not use Claude API access or an API token. The CLI authenticates with the developer's own login, and no API key is set in the environment or in repository secrets. This applies to the development harness only. The Forge's own evaluation workflow, `eval-tier2-nightly.yml`, is separate product code that reads `SF_LLM_API_KEY`. That secret is not set, so the nightly workflow currently has no key.
+
 ```text
 Platform customer outcome
   -> acceptance case written in Platform (what the agent does, what it observes)
@@ -142,10 +150,10 @@ Each stage names the customer outcome, the owning product for the gap, and the e
 Owner: `platform`, `melt`, and `ctl`.
 
 1. Done: `melt`, `platform`, `studio`, `ccsd`, and `wham` are imported with `git subtree add` and merged to `main`. The Chord contract is a top-level `chord`, with a symlink at `studio/chord`. Melt's remediation branch is merged. The Cargo workspaces are unified. `scripts/check-product-deps.py` and `scripts/check-licenses.py` run in CI. The old repositories are renamed with a `-moved` suffix, made private, and archived.
-2. Create the monorepo forgectl plan by running the first `forgectl add-feature` from the monorepo root. There is no `init`. Add a `.forgectl.yaml` naming the workspace test command plus `bash platform/tests/git_roundtrip.sh` as the CI command. Create one group per product. Import the open features from `ctl.plan` that belong to products, not to the harness.
+2. Create the monorepo forgectl plan by running the first `forgectl add-feature` from the monorepo root. There is no `init`. Add a `.forgectl.yaml` naming the workspace test command plus `bash platform/tests/git_roundtrip.sh` as the CI command. Create one group per product. Do not import anything from `ctl.plan`. See the two-instance rule in section 4.
 3. Add the dependency lint and make it part of CI.
 4. File the first three features: `melt-contribution-rule`, `melt-http-seam`, `loop-acceptance-one`.
-5. Run `loop-acceptance-one` through `workctl run --forge forgectl` in a sandbox. It changes one line of Platform documentation. Record the run: plan revision, agent transcript location, CI result, merge commit, mirror push, and whether evidence was advisory or protected.
+5. Run `loop-acceptance-one` through `workctl run --forge forgectl --vendor claude` in a sandbox, using the Claude Code CLI. It changes one line of Platform documentation. Record the run: plan revision, agent transcript location, CI result, merge commit, mirror push, and whether evidence was advisory or protected.
 6. Every gap hit in step 5 becomes a `ctl` feature. The known candidates are `flowd-v2-served`, `durable-parking`, `workctl-status`, `install-path-tested`, plus three the monorepo shape needs: `ci-workflow-dag-fanout` for path-scoped CI, sparse worktrees per plan group, and per-product release tags pushed by `flowd`.
 
 Exit: one merged monorepo commit with a recorded end-to-end run and a mirror push. Until then, describe the harness as a target.
