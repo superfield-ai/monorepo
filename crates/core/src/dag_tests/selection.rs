@@ -37,6 +37,7 @@
             adhoc: false,
             bumped_now: false,
             priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,
@@ -1481,4 +1482,206 @@
         assert_eq!(c.priority_rank, -2);
         assert!(c.plan_order > explanation.ordering[2].plan_order, "c sits in the later group");
         assert_eq!(c.explain(), format!("c: bump=none rank=-2 plan_order={} tie-break=id", c.plan_order));
+    }
+
+    // --- Milestone barriers ---
+
+    fn barrier(id: &str, prereqs: &[&str]) -> crate::barrier::Barrier {
+        crate::barrier::Barrier::new(id, id, prereqs.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// A barrier is a readiness gate like a dependency: the dependent is not
+    /// in the ready set, not in the ordering, and not a pick until every
+    /// prerequisite is done. A bare group map carries no barriers, so the
+    /// same plan without them is wide open — which is also what keeps every
+    /// pre-barrier call site above meaning what it meant.
+    #[test]
+    fn a_barrier_holds_a_feature_back_until_its_prerequisites_are_done() {
+        let mut features = HashMap::new();
+        features.insert("a".to_string(), make_feature("a"));
+        features.insert("b".to_string(), make_feature("b"));
+        let mut z = make_feature("z");
+        z.barriers = vec!["after-ab".to_string()];
+        features.insert("z".to_string(), z);
+        let groups: HashMap<String, Group> = HashMap::new();
+        let mut barriers = HashMap::new();
+        barriers.insert("after-ab".to_string(), barrier("after-ab", &["a", "b"]));
+        let gated = crate::barrier::Gated {
+            groups: &groups,
+            barriers: &barriers,
+        };
+
+        let mut ready = ready_features(&features, &gated);
+        ready.sort();
+        assert_eq!(ready, vec!["a".to_string(), "b".to_string()]);
+        assert!(!ready_ordered(&features, &gated, &[], None, 0).contains(&"z".to_string()));
+        assert!(!select_batch(&features, &gated, &[], None, 0, 2).contains(&"z".to_string()));
+        // Without the barrier map, nothing holds z.
+        assert!(ready_features(&features, &groups).contains(&"z".to_string()));
+
+        features.get_mut("a").unwrap().status = FeatureStatus::Merged;
+        assert!(!ready_features(&features, &gated).contains(&"z".to_string()));
+        features.get_mut("b").unwrap().status = FeatureStatus::Wontfix;
+        assert_eq!(ready_features(&features, &gated), vec!["z".to_string()]);
+        assert_eq!(select_next(&features, &gated, &[], None, 0), Some("z".to_string()));
+    }
+
+    /// `--explain` names the barrier, by id, as the reason a feature that is
+    /// otherwise in order (not done, dependencies closed, group clear) is not
+    /// ready. It is not in `ready_features`, so without this arm it would be
+    /// silently absent — the one thing an operator asking "why is phase B
+    /// not starting" cannot work with.
+    #[test]
+    fn select_batch_explain_names_the_open_barrier() {
+        let mut features = HashMap::new();
+        features.insert("a".to_string(), touching(make_feature("a"), &["src/a.rs"]));
+        let mut z = touching(make_feature("z"), &["src/z.rs"]);
+        z.parallel_safe = true;
+        z.barriers = vec!["m".to_string()];
+        features.insert("z".to_string(), z);
+        let groups: HashMap<String, Group> = HashMap::new();
+        let mut barriers = HashMap::new();
+        barriers.insert("m".to_string(), barrier("m", &["a"]));
+        let gated = crate::barrier::Gated {
+            groups: &groups,
+            barriers: &barriers,
+        };
+
+        let explanation = select_batch_explain(&features, &gated, &[], None, 0, 2);
+        assert_eq!(explanation.picks, vec!["a".to_string()]);
+        let z_skip = explanation
+            .skipped
+            .iter()
+            .find(|s| s.feature_id == "z")
+            .expect("z is explained");
+        assert_eq!(
+            z_skip.reason,
+            ExplainReason::BarrierOpen {
+                barrier: "m".to_string()
+            }
+        );
+        assert_eq!(z_skip.to_string(), "z: waiting on barrier m (not complete)");
+        assert!(!explanation.ordering.iter().any(|k| k.id == "z"));
+        assert_eq!(
+            dominant_skip_cause(&explanation.skipped),
+            Some(("waiting on a barrier".to_string(), 1))
+        );
+    }
+
+    /// The property the whole design rests on: a barrier is a copy of a
+    /// group's features at creation. Renaming the group, moving it under a
+    /// new parent and adding a feature to it afterwards change neither the
+    /// barrier nor what it holds back.
+    #[test]
+    fn reparenting_and_renaming_groups_after_a_barrier_is_created_changes_nothing() {
+        let mut features = HashMap::new();
+        for id in ["a", "late", "z"] {
+            features.insert(id.to_string(), make_feature(id));
+        }
+        features.get_mut("z").unwrap().barriers = vec!["after-phase-a".to_string()];
+        let mut groups = HashMap::new();
+        let mut phase_a = make_group("phase-a");
+        phase_a.children = vec![GroupChild::Feature("a".to_string())];
+        groups.insert("phase-a".to_string(), phase_a);
+
+        let snapshot = crate::barrier::descendant_feature_ids(&groups, "phase-a");
+        let mut barriers = HashMap::new();
+        barriers.insert(
+            "after-phase-a".to_string(),
+            crate::barrier::Barrier::new("after-phase-a", "after phase A", snapshot),
+        );
+        features.get_mut("a").unwrap().status = FeatureStatus::Merged;
+        let before = {
+            let gated = crate::barrier::Gated {
+                groups: &groups,
+                barriers: &barriers,
+            };
+            assert!(ready_features(&features, &gated).contains(&"z".to_string()));
+            barriers["after-phase-a"].clone()
+        };
+
+        // Now rename, reparent, and grow the group.
+        groups.get_mut("phase-a").unwrap().name = "Phase A (renamed)".to_string();
+        groups
+            .get_mut("phase-a")
+            .unwrap()
+            .children
+            .push(GroupChild::Feature("late".to_string()));
+        let mut release = make_group("release");
+        release.children = vec![GroupChild::Group("phase-a".to_string())];
+        groups.insert("release".to_string(), release);
+
+        let gated = crate::barrier::Gated {
+            groups: &groups,
+            barriers: &barriers,
+        };
+        assert_eq!(barriers["after-phase-a"], before);
+        assert!(
+            ready_features(&features, &gated).contains(&"z".to_string()),
+            "`late` joined the group after the snapshot, so it is not a prerequisite"
+        );
+        assert_eq!(
+            crate::barrier::descendant_feature_ids(&groups, "phase-a").len(),
+            2,
+            "the group did change; the barrier did not follow it"
+        );
+    }
+
+    /// A feature listed by two groups is one unit of work: it is dispatched
+    /// once, and a rollup counts it once.
+    #[test]
+    fn duplicate_membership_never_duplicates_dispatch_or_completion() {
+        let mut features = HashMap::new();
+        features.insert("shared".to_string(), touching(make_feature("shared"), &["src/s.rs"]));
+        features.insert("other".to_string(), touching(make_feature("other"), &["src/o.rs"]));
+        let mut groups = HashMap::new();
+        let mut g1 = make_group("g1");
+        g1.children = vec![
+            GroupChild::Feature("shared".to_string()),
+            GroupChild::Feature("shared".to_string()),
+        ];
+        g1.completion = CompletionRule::NOfM(2);
+        let mut g2 = make_group("g2");
+        g2.children = vec![
+            GroupChild::Feature("shared".to_string()),
+            GroupChild::Feature("other".to_string()),
+        ];
+        groups.insert("g1".to_string(), g1);
+        groups.insert("g2".to_string(), g2);
+
+        let picks = select_batch(&features, &groups, &[], None, 0, 4);
+        assert_eq!(
+            picks.iter().filter(|p| *p == "shared").count(),
+            1,
+            "{picks:?}"
+        );
+        let ordered = ready_ordered(&features, &groups, &[], None, 0);
+        assert_eq!(ordered.iter().filter(|p| *p == "shared").count(), 1);
+
+        features.get_mut("shared").unwrap().status = FeatureStatus::Merged;
+        assert!(
+            !group_complete(&features, &groups, "g1"),
+            "one distinct feature done is one, not two, toward n-of-m"
+        );
+        assert!(!group_complete(&features, &groups, "g2"));
+        features.get_mut("other").unwrap().status = FeatureStatus::Merged;
+        assert!(group_complete(&features, &groups, "g2"));
+    }
+
+    /// The empty cases, spelled out: All is vacuously complete, Any is not,
+    /// and an n-of-m of zero is not a threshold anyone meant.
+    #[test]
+    fn empty_group_completion_is_explicit() {
+        let features = HashMap::new();
+        let mut groups = HashMap::new();
+        groups.insert("all".to_string(), make_group("all"));
+        let mut any = make_group("any");
+        any.completion = CompletionRule::AnyChildDone;
+        groups.insert("any".to_string(), any);
+        let mut zero = make_group("zero");
+        zero.completion = CompletionRule::NOfM(0);
+        groups.insert("zero".to_string(), zero);
+        assert!(group_complete(&features, &groups, "all"));
+        assert!(!group_complete(&features, &groups, "any"));
+        assert!(!group_complete(&features, &groups, "zero"));
     }

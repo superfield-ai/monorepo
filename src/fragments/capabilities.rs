@@ -225,6 +225,12 @@ capability_families! {
         // A rank reorders the plan the same way a bump does, so it is gated
         // the same way.
         SetPriorityRank,
+        // A barrier is a scheduling gate: creating one and pointing a feature
+        // at it re-decide what may run when, the same as `add-dependency`.
+        // `show-barrier`/`list-barriers` are queries and stay ungated.
+        AddBarrier,
+        SetFeatureBarrier,
+        RemoveFeatureBarrier,
         // `set-status` is safe to leave ungated because it is forward-only and
         // takes only `wontfix`: an agent may drop work from the plan, never put
         // it back. `reopen` is exactly that inverse — a decision a human made
@@ -333,6 +339,8 @@ capability_families! {
         ShowChecklist,
         ListGroups,
         ShowGroup,
+        ListBarriers,
+        ShowBarrier,
         ShowReady,
         ShowWaterfall,
         ShowPlan,

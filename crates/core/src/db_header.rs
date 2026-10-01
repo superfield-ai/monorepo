@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::barrier::Barrier;
 use crate::dag;
 use crate::model::{FeatureKind, FeatureStatus, GateVerdict};
 use crate::types::{
@@ -57,6 +58,10 @@ fn truncate_chars(s: &str, max: usize) -> String {
 pub struct Database {
     pub features: HashMap<String, Feature>,
     pub groups: HashMap<String, Group>,
+    /// Milestone barriers, keyed by id. See [`crate::barrier`]. `#[serde(default)]`
+    /// so an export taken before barriers existed still imports.
+    #[serde(default)]
+    pub barriers: HashMap<String, Barrier>,
     /// The CI command, as the plan store used to hold it.
     ///
     /// The **legacy layer**, below every layer in [`crate::config`] and above

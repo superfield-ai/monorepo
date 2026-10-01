@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::barrier::{Barrier, BarrierCondition};
 use crate::dag;
 use crate::db::Database;
 use crate::model::{
@@ -73,10 +74,12 @@ fn is_false(value: &bool) -> bool {
 /// change: older files upgrade forward, newer files still load.
 ///
 /// History: 2 added the archive keys; 3 added `priority_rank` to feature
-/// files. A v2 feature file has no `priority_rank` key and upgrades forward
+/// files; 4 added `barriers` to feature files and the `barriers/<id>.yaml`
+/// family. A v2 feature file has no `priority_rank` key and upgrades forward
 /// through [`FeatureFileV0`] at rank 0, which is the rank every feature had
-/// before the key existed.
-pub const PLAN_FORMAT_VERSION: u32 = 3;
+/// before the key existed; a v3 file has no `barriers` key and upgrades
+/// forward waiting on nothing, which is what every feature did before.
+pub const PLAN_FORMAT_VERSION: u32 = 4;
 
 // --- plan.yaml ---
 
@@ -165,6 +168,11 @@ pub struct FeatureFileV1 {
     /// the key — or a v2 file read through the ancestor — load at rank 0.
     #[serde(default)]
     pub priority_rank: i64,
+    /// Milestone barriers this feature waits on, by id; see
+    /// [`crate::barrier`]. Absent from every file before format version 4,
+    /// and `#[serde(default)]` reads those as waiting on nothing.
+    #[serde(default)]
+    pub barriers: Vec<String>,
     pub spec_quality: Option<String>,
     pub adhoc: bool,
     pub bumped_now: bool,
@@ -229,6 +237,8 @@ pub struct FeatureFileV0 {
     #[serde(default)]
     pub priority_rank: i64,
     #[serde(default)]
+    pub barriers: Vec<String>,
+    #[serde(default)]
     pub spec_quality: Option<String>,
     #[serde(default)]
     pub adhoc: bool,
@@ -274,6 +284,7 @@ impl FeatureFileV0 {
                 .unwrap_or_else(|| FeatureKind::Feature.to_string()),
             risk: self.risk,
             priority_rank: self.priority_rank,
+            barriers: self.barriers,
             spec_quality: self.spec_quality,
             adhoc: self.adhoc,
             bumped_now: self.bumped_now,
@@ -339,6 +350,7 @@ impl FeatureFileV1 {
             kind: feature.kind.to_string(),
             risk: feature.risk,
             priority_rank: feature.priority_rank,
+            barriers: feature.barriers.clone(),
             spec_quality: feature.spec_quality.clone(),
             adhoc: feature.adhoc,
             bumped_now: feature.bumped_now,
@@ -433,6 +445,7 @@ impl FeatureFileV1 {
             kind,
             risk: self.risk,
             priority_rank: self.priority_rank,
+            barriers: self.barriers,
             expected_touchpoints: self.expected_touchpoints,
             test_surfaces: self.test_surfaces,
             adhoc: self.adhoc,
@@ -850,6 +863,75 @@ fn group_child(child: &ChildRef) -> Option<GroupChild> {
         "group" => Some(GroupChild::Group(child.id.clone())),
         _ => None,
     }
+}
+
+// --- barriers/<id>.yaml ---
+
+/// One milestone barrier, as it is written down. Barriers are never
+/// archived: a complete barrier is still the gate its dependents name, and
+/// its file stays where it is.
+///
+/// This struct is its own ancestor: it was born at format version 4 with
+/// every key `#[serde(default)]`, so a file from any earlier or later version
+/// reads through the same shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BarrierFile {
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// Sorted and distinct, because the model holds a `BTreeSet`.
+    #[serde(default)]
+    pub prerequisites: Vec<String>,
+    /// `all-complete`; see [`BarrierCondition::as_str`].
+    #[serde(default = "default_barrier_condition")]
+    pub condition: String,
+}
+
+fn default_barrier_condition() -> String {
+    BarrierCondition::AllComplete.as_str().to_string()
+}
+
+impl BarrierFile {
+    pub fn from_barrier(barrier: &Barrier) -> Self {
+        BarrierFile {
+            format_version: PLAN_FORMAT_VERSION,
+            id: barrier.id.clone(),
+            name: barrier.name.clone(),
+            prerequisites: barrier.prerequisites.iter().cloned().collect(),
+            condition: barrier.condition.as_str().to_string(),
+        }
+    }
+
+    /// Rebuild a `Barrier`, checking the body `id` against the file's name.
+    pub fn into_barrier(self, file_id: &str) -> Result<Barrier, String> {
+        if self.id != file_id {
+            return Err(format!(
+                "the plan file for '{}' carries id '{}' — a plan file's name and its \
+                 `id` key must agree. A `git mv` that renamed the file without \
+                 renaming the barrier is the usual cause; fix whichever one is wrong.",
+                file_id, self.id
+            ));
+        }
+        let condition = BarrierCondition::parse(&self.condition)
+            .map_err(|e| format!("plan file for '{}': {}", file_id, e))?;
+        Ok(Barrier {
+            id: self.id,
+            name: self.name,
+            prerequisites: self.prerequisites.into_iter().collect(),
+            condition,
+        })
+    }
+
+    pub fn path(&self) -> PathBuf {
+        entity_path("barriers", &self.id, None)
+    }
+}
+
+pub fn read_barrier_file(text: &str) -> Result<FileRead<BarrierFile>, String> {
+    read_versioned::<BarrierFile, BarrierFile>(text)
 }
 
 // --- Outcomes ---
@@ -1297,6 +1379,12 @@ pub fn render(
         }
         validate_entity_id("group", id)?;
         let file = GroupFileV1::from_group(group, completed.groups.get(id).copied());
+        out.insert(file.path(), yaml::emit(&file)?);
+    }
+    let barriers: BTreeMap<&String, &Barrier> = db.barriers.iter().collect();
+    for (id, barrier) in barriers {
+        validate_entity_id("barrier", id)?;
+        let file = BarrierFile::from_barrier(barrier);
         out.insert(file.path(), yaml::emit(&file)?);
     }
     Ok(out)

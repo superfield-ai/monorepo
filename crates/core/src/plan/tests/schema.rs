@@ -75,6 +75,7 @@
             kind: FeatureKind::DevScout,
             risk: 8,
             priority_rank: -2,
+            barriers: vec!["after-storage".to_string()],
             expected_touchpoints: vec![
                 "crates/core/src/db.rs".to_string(),
                 "crates/core/src/plan/".to_string(),
@@ -439,7 +440,7 @@
         assert!(parsed.completion_guessed);
 
         let old = text
-            .replace("format_version: 3", "format_version: 1")
+            .replace("format_version: 4", "format_version: 1")
             .replace("completion_guessed: true\n", "");
         let upgraded = match read_feature_file(&old).unwrap() {
             FileRead::Upgraded(file) => file,
@@ -711,13 +712,13 @@
 
     /// The same guarantee for a file already at the *current* format
     /// version, which is the ordinary case right after upgrading to this
-    /// feature: every existing feature file has `format_version: 3` already
+    /// feature: every existing feature file has `format_version: 4` already
     /// and simply has never had a `checklist:` key written. `#[serde(default)]`
     /// on [`FeatureFileV1::checklist`] is what makes this parse as
     /// `FileRead::Current` rather than falling back to the v0 ancestor.
     #[test]
     fn a_current_version_file_with_no_checklist_key_still_reads_its_criteria() {
-        let text = "format_version: 3\n\
+        let text = "format_version: 4\n\
                     id: 'old-feature'\n\
                     problem: 'a feature that predates the checklist key'\n\
                     branch_name: 'feature/old-feature'\n\
@@ -755,7 +756,7 @@
         let mut text =
             yaml::emit(&FeatureFileV1::from_feature(&populated_feature(), None).unwrap())
                 .unwrap()
-                .replace("format_version: 3", "format_version: 99");
+                .replace("format_version: 4", "format_version: 99");
         text.push_str("owner: 'someone'\nblast_radius: 4\n");
 
         match read_feature_file(&text).unwrap() {
@@ -829,7 +830,7 @@
         // The same file at a version this build owns is corruption, and still
         // refuses. "Skip it" is a licence a newer version earns, not one that
         // bad syntax earns.
-        let ours = text.replace("format_version: 99", "format_version: 3");
+        let ours = text.replace("format_version: 99", "format_version: 4");
         assert!(
             read_feature_file(&ours).is_err(),
             "a merge key at our own version is corruption, not a skip"
@@ -841,7 +842,7 @@
     /// next save would write out as the truth.
     #[test]
     fn a_corrupt_file_at_our_own_version_is_an_error() {
-        let err = read_feature_file("format_version: 3\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
+        let err = read_feature_file("format_version: 4\nid: 'x'\nrisk: [1, 2\n").unwrap_err();
         assert!(
             err.contains("-->") && err.contains('^'),
             "the caret diagnostic must survive verbatim:\n{}",
@@ -857,7 +858,7 @@
         let text = yaml::emit(&PlanFile::from_database(&db)).unwrap();
         assert_eq!(
             text,
-            "format_version: 3\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
+            "format_version: 4\nci_command: 'cargo test --workspace'\ndefault_branch: 'trunk'\n"
         );
 
         let mut back = Database::new();
@@ -1013,7 +1014,7 @@
         assert!(text.contains("priority_rank: 7\n"), "{text}");
 
         let newer = text
-            .replace("format_version: 3", "format_version: 99")
+            .replace("format_version: 4", "format_version: 99")
             .replace("priority_rank: 7\n", "priority_rank: 7\nblast_radius: 2\n");
         match read_feature_file(&newer).unwrap() {
             FileRead::Newer {
@@ -1051,4 +1052,150 @@
         assert_eq!(parsed, file);
         assert_eq!(yaml::emit(&parsed).unwrap(), text);
         assert_eq!(parsed.into_feature("plan-file-format").unwrap().priority_rank, -12);
+    }
+
+    // --- Milestone barriers ---
+
+    /// A barrier file round-trips, with the prerequisite set rendered sorted
+    /// and distinct, and reads back byte-stably.
+    #[test]
+    fn a_barrier_file_round_trips() {
+        let barrier = Barrier::new(
+            "after-storage",
+            "after the storage phase",
+            ["zeta", "alpha", "alpha"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        );
+        let file = BarrierFile::from_barrier(&barrier);
+        assert_eq!(file.path(), PathBuf::from("barriers/after-storage.yaml"));
+        let text = yaml::emit(&file).unwrap();
+        assert_eq!(
+            text,
+            "format_version: 4\nid: 'after-storage'\nname: 'after the storage phase'\n\
+             prerequisites:\n- 'alpha'\n- 'zeta'\ncondition: 'all-complete'\n"
+        );
+        let read = match read_barrier_file(&text).unwrap() {
+            FileRead::Current(f) => f,
+            other => panic!("a current file is current: {:?}", other),
+        };
+        assert_eq!(read.into_barrier("after-storage").unwrap(), barrier);
+
+        // New -> old: a later version with keys this build has no name for
+        // still loads here, and the store will not rewrite it.
+        let newer = text
+            .replace("format_version: 4", "format_version: 99")
+            .replace("condition: 'all-complete'\n", "condition: 'all-complete'\nphase: 2\n");
+        match read_barrier_file(&newer).unwrap() {
+            FileRead::Newer {
+                file,
+                format_version,
+            } => {
+                assert_eq!(format_version, 99);
+                assert_eq!(file.into_barrier("after-storage").unwrap(), barrier);
+            }
+            other => panic!("a newer file must load: {:?}", other),
+        }
+        // A body id that disagrees with the file name is refused, like a
+        // feature's or a group's.
+        match read_barrier_file(&text).unwrap() {
+            FileRead::Current(f) => assert!(f.into_barrier("elsewhere").is_err()),
+            other => panic!("{:?}", other),
+        }
+        // A condition this build does not know is a plan-file error.
+        let odd = text.replace("'all-complete'", "'some'");
+        match read_barrier_file(&odd).unwrap() {
+            FileRead::Current(f) => assert!(f.into_barrier("after-storage").is_err()),
+            other => panic!("{:?}", other),
+        }
+    }
+
+    /// Old -> new: a v3 feature file has no `barriers` key and upgrades
+    /// forward waiting on nothing, with every key that was there still read.
+    #[test]
+    fn a_v3_feature_file_upgrades_forward_waiting_on_no_barrier() {
+        let text = "format_version: 3\n\
+                    id: 'pre-barrier'\n\
+                    problem: 'written before barriers existed'\n\
+                    branch_name: 'feature/pre-barrier'\n\
+                    kind: 'feature'\n\
+                    risk: 4\n\
+                    priority_rank: -3\n\
+                    spec_quality: null\n\
+                    adhoc: false\n\
+                    bumped_now: false\n\
+                    parallel_safe: false\n\
+                    parallel_group: null\n\
+                    dependencies: []\n\
+                    acceptance_criteria: []\n\
+                    test_plan: []\n\
+                    agent_handoff: ''\n\
+                    expected_touchpoints: []\n\
+                    test_surfaces: []\n";
+        let file = match read_feature_file(text).unwrap() {
+            FileRead::Upgraded(f) => f,
+            other => panic!("a v3 file must upgrade forward: {:?}", other),
+        };
+        assert_eq!(file.format_version, PLAN_FORMAT_VERSION);
+        assert!(file.barriers.is_empty());
+        let feature = file.into_feature("pre-barrier").unwrap();
+        assert!(feature.barriers.is_empty());
+        assert_eq!(feature.priority_rank, -3, "the keys that were there still read");
+    }
+
+    /// New -> old for the feature file: a later version carrying `barriers`
+    /// loads here with them, and a current file without the key is current
+    /// and waits on nothing.
+    #[test]
+    fn a_newer_feature_file_with_barriers_keeps_them() {
+        let feature = Feature {
+            barriers: vec!["m1".to_string(), "m2".to_string()],
+            ..populated_feature()
+        };
+        let file = FeatureFileV1::from_feature(&feature, None).unwrap();
+        let text = yaml::emit(&file).unwrap();
+        assert!(text.contains("barriers:\n- 'm1'\n- 'm2'\n"), "{text}");
+        let newer = text.replace("format_version: 4", "format_version: 99");
+        match read_feature_file(&newer).unwrap() {
+            FileRead::Newer { file, .. } => {
+                assert_eq!(
+                    file.into_feature("plan-file-format").unwrap().barriers,
+                    vec!["m1".to_string(), "m2".to_string()]
+                );
+            }
+            other => panic!("a newer file must load: {:?}", other),
+        }
+        let without_key = text.replace("barriers:\n- 'm1'\n- 'm2'\n", "");
+        match read_feature_file(&without_key).unwrap() {
+            FileRead::Current(file) => assert!(file.barriers.is_empty()),
+            other => panic!("a current file without the key is current: {:?}", other),
+        }
+    }
+
+    /// `render` writes every barrier into its own file family, beside the
+    /// features and groups, and never into the archive.
+    #[test]
+    fn render_writes_barriers_in_their_own_family() {
+        let mut db = Database::new();
+        let feature = populated_feature();
+        db.features.insert(feature.id.clone(), feature);
+        db.barriers.insert(
+            "after-storage".to_string(),
+            Barrier::new(
+                "after-storage",
+                "after storage",
+                ["plan-file-format".to_string()].into_iter().collect(),
+            ),
+        );
+        let out = render(&db, &CompletedAt::default(), &Dormancy::default()).unwrap();
+        let text = &out[&PathBuf::from("barriers/after-storage.yaml")];
+        assert!(text.contains("- 'plan-file-format'\n"), "{text}");
+        assert!(!out.keys().any(|p| p.starts_with("archive") && p.to_string_lossy().contains("barriers")));
+        let mut bad = Database::new();
+        bad.barriers.insert(
+            "../x".to_string(),
+            Barrier::new("../x", "x", BTreeSet::new()),
+        );
+        assert!(render(&bad, &CompletedAt::default(), &Dormancy::default()).is_err());
     }

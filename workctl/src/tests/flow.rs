@@ -1315,6 +1315,7 @@ steps:
             adhoc: false,
             bumped_now: false,
             priority_rank: 0,
+            barriers: Vec::new(),
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,

@@ -1,0 +1,11 @@
+# libtest runs each #[test] on a thread with a 2 MiB stack by default.
+# `Cli::command()` — the clap derive over the ~150-variant `Commands` enum —
+# builds the whole command tree in one unoptimized frame, and at the current
+# command count that frame no longer fits in 2 MiB: every test that calls
+# `Cli::command()` or `Cli::try_parse_from` in-process (capability_gating,
+# claim_lease, cli_dispatch, plan_view, plugin_command_surface) aborted with a
+# stack overflow the moment five more subcommands were added. libtest sizes
+# its threads from this variable; the binaries parse on the 8 MiB main thread
+# and were never near the limit.
+[env]
+RUST_MIN_STACK = "16777216"
