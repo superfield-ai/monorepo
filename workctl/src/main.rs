@@ -62,4 +62,5 @@ mod tests {
     include!("tests/forge_binary.rs");
     include!("tests/continuous.rs");
     include!("tests/resumable_workers.rs");
+    include!("tests/claim_execution_map.rs");
 }
