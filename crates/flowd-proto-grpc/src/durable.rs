@@ -30,10 +30,12 @@ pub mod pushes;
 pub mod recovery;
 pub mod sessions;
 pub mod types;
+pub mod validate;
 pub use admission::{AdmissionRecord, ConsumedOneAction, ReservedResources};
 pub use policy::{INITIAL_POLICY_GENERATION, POLICY_GENERATION_FILE};
 pub use recovery::{RecoveryMarker, RecoveryResolution, RECOVERY_MARKER_FILE};
 pub use types::*;
+pub use validate::{Refusal, RequestPolicy, RunRequest, ValidatedRequest};
 
 use forge_flowd_protocol::{
     CancelResult, CancellationResult, EventKind, OperationEvent, OperationId, OperationResult,
@@ -59,6 +61,10 @@ struct DurableStoreInner {
     /// revocation (which advances it) and an admission (which records it)
     /// can never interleave. See `policy`.
     policy_generation: u64,
+    /// What the authority resolved from policy for request validation
+    /// (`validate`). Lives inside the mutation lock so a policy change and an
+    /// admission can never interleave.
+    request_policy: validate::RequestPolicy,
 }
 
 /// Atomic File-per-Object Checkpointing Store for flowd v2.
@@ -495,13 +501,130 @@ impl DurableStore {
         // one-action consumption, and the idempotency insert, so concurrent
         // admissions linearize.
         let mut inner = self.inner.write().unwrap();
+        self.admit_locked(
+            &mut inner,
+            now,
+            token,
+            required_action,
+            project_id,
+            idempotency_key,
+            canonical_request_digest,
+            method,
+            spec_json,
+            is_run,
+        )
+    }
 
+    /// Replace what the authority resolved from policy for request
+    /// validation. Taken under the mutation lock, so no admission is checked
+    /// against a half-applied policy.
+    pub fn set_request_policy(&self, policy: validate::RequestPolicy) {
+        self.inner.write().unwrap().request_policy = policy;
+    }
+
+    /// The current request validation policy.
+    pub fn request_policy(&self) -> validate::RequestPolicy {
+        self.inner.read().unwrap().request_policy.clone()
+    }
+
+    /// The authority's entry point for every run and step request: validate
+    /// under the mutation lock, audit a refusal through the durable audit
+    /// append (its failure is this call's failure), then admit under the
+    /// same lock. A refusal is `PERMISSION_DENIED` naming the field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_run_request(
+        &self,
+        token: &str,
+        required_action: &str,
+        idempotency_key: &str,
+        canonical_request_digest: &str,
+        method: &str,
+        request: validate::RunRequest,
+        is_run: bool,
+    ) -> Result<(validate::ValidatedRequest, OperationId, bool, String), Status> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        self.check_clock(now)?;
+
+        let mut inner = self.inner.write().unwrap();
+        let validated = match validate::validate_request(&inner.request_policy, request) {
+            Ok(validated) => validated,
+            Err(refusal) => {
+                // The refusing session is named when the credential resolves;
+                // an unknown credential is still audited, as "unauthenticated".
+                let (session_id, parent) = match Self::resolve_token_locked(&inner, token, now) {
+                    Ok((session, _)) => (
+                        session.session_id.clone(),
+                        session.parent_session_id.clone(),
+                    ),
+                    Err(_) => ("unauthenticated".to_string(), None),
+                };
+                let audit = AuditRecord {
+                    session_id,
+                    issuing_controller: parent,
+                    delegation_id: None,
+                    policy_version: inner.policy_generation,
+                    request_digest: canonical_request_digest.to_string(),
+                    peer_identity: None,
+                    executor: self.installation.clone(),
+                    operation_id: String::new(),
+                    method: method.to_string(),
+                    outcome: refusal.audit_outcome(),
+                    timestamp: now,
+                };
+                self.append_audit_locked(&mut inner, audit)
+                    .map_err(Status::from)?;
+                return Err(Status::from(refusal));
+            }
+        };
+        let spec_json = serde_json::to_string(validated.spec()).unwrap_or_default();
+        let project_id = validated.spec().project_id.clone();
+        let (op_id, recovered, session_id) = self.admit_locked(
+            &mut inner,
+            now,
+            token,
+            required_action,
+            Some(&project_id),
+            idempotency_key,
+            canonical_request_digest,
+            method,
+            &spec_json,
+            is_run,
+        )?;
+        Ok((validated, op_id, recovered, session_id))
+    }
+
+    /// Only the session that began an attempt may read or cancel it.
+    pub fn authorize_attempt_access(
+        &self,
+        session_id: &str,
+        record_session_id: &str,
+    ) -> Result<(), Status> {
+        validate::check_attempt_owner(session_id, record_session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_locked(
+        &self,
+        inner: &mut DurableStoreInner,
+        now: u64,
+        token: &str,
+        required_action: &str,
+        project_id: Option<&str>,
+        idempotency_key: &str,
+        canonical_request_digest: &str,
+        method: &str,
+        spec_json: &str,
+        is_run: bool,
+    ) -> Result<(OperationId, bool, String), Status> {
         // 0. An ambiguous earlier commit refuses every admission, including
         //    idempotent retries, until the store is reopened and reconciled.
-        recovery::check_locked(&inner).map_err(Status::from)?;
+        recovery::check_locked(inner).map_err(Status::from)?;
 
-        let (session, _) = Self::resolve_token_locked(&inner, token, now)?;
-        Self::check_hierarchy_locked(&inner, &session, now)?;
+        let (session, _) = Self::resolve_token_locked(inner, token, now)?;
+        Self::check_hierarchy_locked(inner, &session, now)?;
         // Every check below is performed against this generation. A
         // revocation can only advance it by taking the same write lock, so it
         // cannot move before the commit below; the assertion before the
@@ -582,7 +705,7 @@ impl DurableStore {
 
         if is_run {
             // Check session subtree quota
-            let session_sub_runs = self.subtree_active_runs_locked(&inner, &session_id);
+            let session_sub_runs = self.subtree_active_runs_locked(inner, &session_id);
             if let Some(max_runs) = session.constraints.max_concurrent_runs {
                 if session_sub_runs >= max_runs as usize {
                     return Err(Status::resource_exhausted(
@@ -595,7 +718,7 @@ impl DurableStore {
             let mut curr_pid = session.parent_session_id.clone();
             while let Some(pid) = curr_pid {
                 if let Some(parent_sess) = inner.sessions.get(&pid) {
-                    let parent_sub_runs = self.subtree_active_runs_locked(&inner, &pid);
+                    let parent_sub_runs = self.subtree_active_runs_locked(inner, &pid);
                     if let Some(max_runs) = parent_sess.constraints.max_concurrent_runs {
                         if parent_sub_runs >= max_runs as usize {
                             return Err(Status::resource_exhausted(
@@ -696,7 +819,7 @@ impl DurableStore {
                 // admission until a reopen reconciles the record. Nothing is
                 // published, so no effect is scheduled for it.
                 let err = recovery::enter_locked(
-                    &mut inner,
+                    inner,
                     &self.storage_dir,
                     &record.path(&self.storage_dir),
                     &e.to_string(),
@@ -711,7 +834,7 @@ impl DurableStore {
         // 2. Publish to every in-memory index while still holding the lock.
         //    From here on the admission is a fact; derived writes may only
         //    lag behind and are repaired on restart.
-        admission::publish_locked(&mut inner, &record, op_record.clone(), &self.config);
+        admission::publish_locked(inner, &record, op_record.clone(), &self.config);
 
         // 3. Derived operation lifecycle file.
         let op_path = self
@@ -751,7 +874,7 @@ impl DurableStore {
             outcome: outcome_str.to_string(),
             timestamp: now,
         };
-        if let Err(e) = self.append_audit_locked(&mut inner, audit) {
+        if let Err(e) = self.append_audit_locked(inner, audit) {
             tracing::warn!(
                 operation_id = %op_id,
                 error = %e,
@@ -759,7 +882,6 @@ impl DurableStore {
             );
         }
 
-        drop(inner);
         Ok((op_id, false, session_id))
     }
 

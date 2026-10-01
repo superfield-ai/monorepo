@@ -102,12 +102,24 @@ pub struct ExecutionSpec {
     /// Commands to execute.
     pub commands: Vec<String>,
     /// Environment variables.
+    ///
+    /// Deprecated as caller input (`authority-request-validation`): the
+    /// wire field stays for compatibility, but the authority forwards only
+    /// names on the execution profile's explicit allowlist and refuses any
+    /// other entry by name. Send an empty map.
     pub env: HashMap<String, String>,
-    /// Capability requests (e.g., ["network"]).
+    /// Capability requests by bare name (e.g., ["network"]).
+    ///
+    /// Deprecated for anything but a bare name: docker arguments, images
+    /// and flags are operator grants; a value-carrying entry is refused.
     pub capabilities: Vec<String>,
     /// Secret names requested.
     pub secrets: Vec<String>,
     /// Cache mounts requested.
+    ///
+    /// Deprecated as caller input: mounts are registered policy. The
+    /// authority refuses any mount it did not register for the project.
+    /// Send an empty list.
     pub cache: Vec<CacheMount>,
     /// Maximum runtime in seconds.
     pub max_runtime_seconds: u64,

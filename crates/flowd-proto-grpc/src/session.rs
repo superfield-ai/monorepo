@@ -207,6 +207,38 @@ impl SessionStore {
         )
     }
 
+    /// Validate a run or step request against authority policy, audit any
+    /// refusal, and durably admit it, all under one mutation lock.
+    pub fn admit_run_request(
+        &self,
+        token: &str,
+        required_action: &str,
+        idempotency_key: &str,
+        canonical_request_digest: &str,
+        request: crate::durable::RunRequest,
+        is_run: bool,
+    ) -> Result<(crate::durable::ValidatedRequest, OperationId, bool, String), Status> {
+        self.durable.admit_run_request(
+            token,
+            required_action,
+            idempotency_key,
+            canonical_request_digest,
+            required_action,
+            request,
+            is_run,
+        )
+    }
+
+    /// Only the session that began an attempt may read or cancel it.
+    pub fn authorize_attempt_access(
+        &self,
+        session_id: &str,
+        record_session_id: &str,
+    ) -> Result<(), Status> {
+        self.durable
+            .authorize_attempt_access(session_id, record_session_id)
+    }
+
     /// Release reserved capacity.
     pub fn release_capacity(&self, session_id: &str) -> Result<(), DurableError> {
         self.durable.release_capacity(session_id)

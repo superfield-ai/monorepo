@@ -10,7 +10,10 @@ mod convert;
 use convert::{execution_state_from_record, non_empty};
 pub mod durable;
 pub mod session;
-pub use durable::{AuditRecord, DurableConfig, DurableError, DurableStore};
+pub use durable::{
+    AuditRecord, DurableConfig, DurableError, DurableStore, Refusal, RequestPolicy, RunRequest,
+    ValidatedRequest,
+};
 pub use forge_flowd_protocol::{
     BearerToken, CacheMount, CancelResult, CancellationResult, ExecutionSpec, ExecutionState,
     GateAction, LeaseRenewal, OneActionBinding, OperationEvent, OperationId, OperationResult,
@@ -667,12 +670,18 @@ impl Flowd for FlowdService {
             let step_id = inner.step_id;
             let backend = self.execution_backend_required()?.clone();
 
-            let (op_id, recovered, session_id) = self.session_store.admit_operation(
+            // The domain validates the decoded step request and admits it
+            // under one lock; the adapter only relays the outcome.
+            let (_validated, op_id, recovered, session_id) = self.session_store.admit_run_request(
                 &token,
                 "run.submit",
-                Some(&spec.project_id),
                 &format!("{}:step:{}", idempotency_key, step_id),
                 &canonical_digest,
+                RunRequest {
+                    spec,
+                    step_id: Some(step_id.clone()),
+                    ..RunRequest::default()
+                },
                 false,
             )?;
             if recovered {
@@ -835,17 +844,29 @@ impl Flowd for FlowdService {
             &inner.candidate_oid,
         )?;
 
-        // Durable admission: reserves one execution slot (run capacity) and
-        // the session quota, or returns RESOURCE_EXHAUSTED without creating
-        // pending work. Identical retries recover the original admission.
-        let (execution_id, recovered, session_id) = self.session_store.admit_operation(
-            &token,
-            "run.submit",
-            Some(&spec.project_id),
-            &idempotency_key,
-            &canonical_digest,
-            true,
-        )?;
+        // Authority validation and durable admission under one lock: the
+        // domain refuses host paths, docker arguments, environment
+        // forwarding, caller-supplied success and altered digests by name,
+        // then reserves one execution slot (run capacity) and the session
+        // quota, or returns RESOURCE_EXHAUSTED without creating pending
+        // work. Identical retries recover the original admission.
+        let (validated, execution_id, recovered, session_id) =
+            self.session_store.admit_run_request(
+                &token,
+                "run.submit",
+                &idempotency_key,
+                &canonical_digest,
+                RunRequest {
+                    spec,
+                    workspace: inner.workspace,
+                    destination_ref: inner.destination_ref,
+                    staging_ref: inner.staging_ref,
+                    candidate_oid: inner.candidate_oid,
+                    step_id: None,
+                },
+                true,
+            )?;
+        let spec = validated.spec().clone();
 
         if recovered {
             let backend_clone = backend.clone();
@@ -885,13 +906,15 @@ impl Flowd for FlowdService {
             }
         };
 
+        // The intent is built only from what the authority validated.
+        let validated = validated.into_request();
         let intent = forge_flowd_protocol::BeginExecutionIntent {
-            spec,
+            spec: validated.spec,
             idempotency_key: idempotency_key.clone(),
-            workspace: non_empty(inner.workspace),
-            destination_ref: non_empty(inner.destination_ref),
-            staging_ref: non_empty(inner.staging_ref),
-            candidate_oid: non_empty(inner.candidate_oid),
+            workspace: non_empty(validated.workspace),
+            destination_ref: non_empty(validated.destination_ref),
+            staging_ref: non_empty(validated.staging_ref),
+            candidate_oid: non_empty(validated.candidate_oid),
             session_id,
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -949,11 +972,8 @@ impl Flowd for FlowdService {
             .await
             .map_err(|e| Status::internal(format!("task join error: {}", e)))?
             .map_err(Self::status_from_protocol_error)?;
-        if record.session_id != auth_ctx.session_id {
-            return Err(Status::permission_denied(
-                "this session does not own the execution attempt",
-            ));
-        }
+        self.session_store
+            .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
         Ok(TonicResponse::new(GetExecutionResponse {
             state: Some(execution_state_from_record(record)),
             error: None,
@@ -981,11 +1001,8 @@ impl Flowd for FlowdService {
             .await
             .map_err(|e| Status::internal(format!("task join error: {}", e)))?
             .map_err(Self::status_from_protocol_error)?;
-        if record.session_id != auth_ctx.session_id {
-            return Err(Status::permission_denied(
-                "this session does not own the execution attempt",
-            ));
-        }
+        self.session_store
+            .authorize_attempt_access(&auth_ctx.session_id, &record.session_id)?;
         let status = tokio::task::spawn_blocking(move || backend.cancel_attempt(execution_id))
             .await
             .map_err(|e| Status::internal(format!("task join error: {}", e)))?
