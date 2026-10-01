@@ -211,3 +211,13 @@ entries:
     summary: 1 rules deprecated
     rules:
     - DATA-D-014
+- version: 10
+  date: '2026-10-01'
+  changes:
+  - action: modified
+    summary: 4 rules modified
+    rules:
+    - DATA-C-037
+    - DATA-C-038
+    - DATA-D-017
+    - DATA-D-018

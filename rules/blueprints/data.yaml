@@ -967,10 +967,12 @@ rules:
       catalogue, and build indexes on large tables CONCURRENTLY outside the transaction; (6)
       apply grants for every role; (7) write the declared schema version into the schema_version
       table in the same transaction and commit. Removing a column or table is not part of the
-      additive path. A removal appears in the seed only inside a block guarded by the recorded
-      data-migration version, after the data migration that retires the object has completed.
-      Reproducibility is verified by running the seed on an empty database and on a database
-      built from each supported earlier release, then comparing schema-only dumps.
+      additive path. A removal appears in the seed only inside a guarded block that first checks
+      the object is empty: a column holds no non-null value, or a table has no rows. If the
+      check fails, the block raises an error and the Job aborts the rollout. Emptiness, not a
+      version number, is the gate. The background migration worker empties the old shape in an
+      earlier release. Reproducibility is verified by running the seed on an empty database and
+      on a database built from each supported earlier release, then comparing schema-only dumps.
     problem: |
       Numbered migration chains encode history, not state. The schema of an environment depends
       on which files ran, in which order, with which data present. Chains mix creating tables,
@@ -1013,10 +1015,10 @@ rules:
       retry or a crash never double-applies. Between batches the worker throttles on replication
       lag and lock waits, and it can be paused or stopped at any batch boundary. The application
       reads and writes both the old and the new shape until the operation records completion in
-      a data_migrations table. Only then may the seed's guarded removal block retire the old
-      shape. The worker connects with a dedicated migration role scoped to the tables the
-      operation touches, issued as a short-lived credential and revoked at completion. AI task
-      workers still hold no database credentials (see WORKER-C-002).
+      a data_migrations table. The worker then clears the old shape, and only once it is empty
+      may a later seed release remove it. The worker connects with a dedicated migration role
+      scoped to the tables the operation touches, issued as a short-lived credential and revoked
+      at completion. AI task workers still hold no database credentials (see WORKER-C-002).
     problem: |
       Backfills inside a migration hold long transactions and locks, block the deployment gate,
       fail all-or-nothing, and cannot be paused. They tie application availability to the
@@ -1674,8 +1676,9 @@ rules:
       Any second schema migration has a written justification. Running the seed twice on an
       empty database changes nothing the second time. Running it on a database built from each
       supported earlier release produces a schema-only dump identical to the dump from an empty
-      database. The seed contains no statement that reads or updates row data. The declared
-      schema version is written to schema_version in the same transaction.
+      database. The seed contains no statement that reads or updates row data. Every removal
+      block checks that the column or table is empty first and fails loudly if it is not. The
+      declared schema version is written to schema_version in the same transaction.
     links:
       - {target: "ad68f9264f8a", rel: verifies}
       - {target: "65dcfa1538d1", rel: verifies}
@@ -1692,8 +1695,8 @@ rules:
       startup. It checks the recorded schema version before each batch and stops on a mismatch.
       It uses bounded keyset batches in short transactions with a journaled cursor. Each batch
       is idempotent, and a test kills the worker mid-run and resumes it. It throttles on
-      replication lag and lock waits. It records completion in data_migrations before any
-      guarded removal runs.
+      replication lag and lock waits. It records completion in data_migrations and clears the
+      old shape, so the seed's removal check finds it empty.
     links:
       - {target: "cc182cc17b86", rel: verifies}
       - {target: "ded55ed06aef", rel: verifies}
