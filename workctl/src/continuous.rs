@@ -121,7 +121,19 @@ struct ContinuousConfig {
     /// `workctl`'s own, tighter "don't immediately re-run the same busted
     /// attempt" guard.
     cooldown: std::time::Duration,
+    /// `workctl-parking`: how often a parked feature whose refusal inputs
+    /// have *not* changed is re-probed anyway — the bounded cover for a
+    /// policy/spec revision this harness cannot observe directly. Also the
+    /// cap on `Busy`'s jittered backoff. Never a tight loop: one attempt per
+    /// probe interval at most.
+    park_probe: std::time::Duration,
 }
+
+/// `ContinuousConfig::park_probe`'s default: fifteen minutes. Long enough
+/// that an unchanged permanent refusal costs one cheap probe a quarter-hour,
+/// short enough that an operator who fixed a policy out of band and told
+/// nobody still sees the feature move within one coffee break.
+const DEFAULT_PARK_PROBE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// What one attempted unit of work amounted to, for the loop's bookkeeping.
 /// Distinct from `BatchReport`'s per-round accounting: this is the verdict
@@ -484,6 +496,168 @@ enum ContinuousEvent {
     /// at startup reconciliation — never from anything a prior process or
     /// model conversation said.
     Reconciled { id: String, state: RecoveryState },
+    /// `workctl-parking`: a refused or busy feature now has a durable parked
+    /// record saying why it waits and when it may next be tried.
+    Parked {
+        id: String,
+        reason: ParkReason,
+        fingerprint: String,
+        retry_after_secs: u64,
+    },
+    /// A parked feature was admitted back into selection, and why.
+    Resumed { id: String, trigger: ResumeTrigger },
+}
+
+/// Map a refusal's text to a typed [`ParkReason`]. Text-shaped on purpose:
+/// the refusals this loop sees arrive as strings from `merge_feature`'s
+/// two-check contract and from the forge's stderr, and the exit codes they
+/// embed (`exit 3` is `EXIT_CAPABILITY`) are the most reliable signal in
+/// them. Anything unrecognized is `Unknown`, which parks under the slow
+/// probe — never a tight retry.
+fn classify_refusal(reason: &str) -> ParkReason {
+    let lower = reason.to_ascii_lowercase();
+    let capability_exit = format!("exit {}:", forge_core::exit::EXIT_CAPABILITY);
+    let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    if lower.contains(&capability_exit) || has(&["capabilit", "policy", "denied", "not granted", "no grant"]) {
+        ParkReason::PolicyDenied
+    } else if has(&["no longer in the plan", "invalid spec", "spec is", "is a draft", "draft feature"]) {
+        ParkReason::InvalidSpec
+    } else if has(&["quota", "rate limit", "rate-limit", "429", "exhausted the vendor", "vendor exhausted"]) {
+        ParkReason::VendorExhausted
+    } else if has(&["not runnable", "could not run", "taken by another", "busy", "holding it"]) {
+        ParkReason::Busy
+    } else {
+        ParkReason::Unknown
+    }
+}
+
+/// A stable digest of everything about a feature's *spec* that an operator
+/// would edit to fix an `InvalidSpec` refusal. Changing any of it changes the
+/// fingerprint, which resumes the parked feature at once.
+fn spec_revision(feature: &Feature) -> String {
+    parking_store::fingerprint(&[
+        &feature.problem,
+        &feature.acceptance_criteria.join("\n"),
+        &feature.test_plan.join("\n"),
+        &feature.agent_handoff,
+        &feature.expected_touchpoints.join("\n"),
+        &feature.dependencies.join("\n"),
+        &feature.draft.to_string(),
+    ])
+}
+
+/// The observable inputs a `Spin` is stuck on: the same fields `progress_of`
+/// compares, plus the spec. If none of these moved, re-running the agent
+/// round is expected to spin identically.
+fn inputs_revision(feature: &Feature) -> String {
+    parking_store::fingerprint(&[
+        &spec_revision(feature),
+        &feature.status.to_string(),
+        feature.branch_sha.as_deref().unwrap_or(""),
+        &feature.ci_checks_green.to_string(),
+        &feature.review_verdict.to_string(),
+        &feature.mergeable.to_string(),
+        &feature.branch_behind.to_string(),
+    ])
+}
+
+/// The causal fingerprint of one refusal, per reason. `detail` is the
+/// refusal text for the reasons whose cause lives outside anything this
+/// harness can read (a flowd policy, a vendor's quota): for those a changed
+/// *message* is the only locally visible revision, and the slow probe covers
+/// the rest. For `InvalidSpec` and `Spin`/`Unknown` the inputs are the
+/// feature's own fields, which this loop reloads every cycle.
+fn refusal_fingerprint(feature: Option<&Feature>, reason: ParkReason, detail: &str) -> String {
+    let id = feature.map(|f| f.id.as_str()).unwrap_or("");
+    match reason {
+        ParkReason::Busy | ParkReason::VendorExhausted => parking_store::fingerprint(&[id, reason.as_str()]),
+        ParkReason::PolicyDenied => parking_store::fingerprint(&[id, reason.as_str(), &strip_digits(detail)]),
+        ParkReason::InvalidSpec => {
+            let rev = feature.map(spec_revision).unwrap_or_default();
+            parking_store::fingerprint(&[id, reason.as_str(), &rev])
+        }
+        ParkReason::Spin | ParkReason::Unknown => {
+            let rev = feature.map(inputs_revision).unwrap_or_default();
+            parking_store::fingerprint(&[id, reason.as_str(), &rev])
+        }
+    }
+}
+
+/// Refusal text with digits removed, so a message that embeds a pid, a
+/// timestamp, or an attempt count still fingerprints as the same refusal.
+fn strip_digits(text: &str) -> String {
+    text.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// Everything `park_feature` needs beyond the refusal itself.
+struct ParkCtx<'a> {
+    db: &'a Database,
+    execs: &'a ExecutionStore,
+    parking: &'a ParkingStore,
+    base_secs: u64,
+    probe_secs: u64,
+}
+
+/// Durably park `feature_id` for `reason`, emitting `Parked`. Returns the
+/// record's `retry_after` so a caller that cannot persist (a store error) can
+/// still fall back to an in-memory exclusion of the same length.
+fn park_feature(
+    ctx: &ParkCtx,
+    feature_id: &str,
+    reason: ParkReason,
+    detail: &str,
+    now: u64,
+    on_event: &mut impl FnMut(&ContinuousEvent),
+) -> u64 {
+    let feature = ctx.db.features.get(feature_id);
+    let fingerprint = refusal_fingerprint(feature, reason, detail);
+    let exec_id = ctx
+        .execs
+        .get(feature_id)
+        .ok()
+        .flatten()
+        .map(|r| r.exec_id)
+        .filter(|e| !e.is_empty());
+    let policy = reason.default_policy(ctx.base_secs, ctx.probe_secs);
+    match ctx.parking.park(
+        feature_id,
+        exec_id,
+        reason,
+        fingerprint.clone(),
+        now,
+        policy,
+        Some(detail.to_string()),
+    ) {
+        Ok(record) => {
+            let retry_after = record.retry_after();
+            on_event(&ContinuousEvent::Parked {
+                id: feature_id.to_string(),
+                reason,
+                fingerprint,
+                retry_after_secs: retry_after.saturating_sub(now),
+            });
+            retry_after
+        }
+        Err(e) => {
+            eprintln!("[run] could not park {}: {}", feature_id, e);
+            now.saturating_add(ctx.probe_secs.max(1))
+        }
+    }
+}
+
+/// Whether `feature_id`'s parked record (if any) admits it at `now`, given
+/// the fingerprint its current inputs produce. `Ok(None)` means not parked.
+fn parking_trigger(
+    db: &Database,
+    parking: &ParkingStore,
+    feature_id: &str,
+    now: u64,
+) -> Option<(ParkedRecord, Option<ResumeTrigger>)> {
+    let record = parking.get(feature_id).ok().flatten()?;
+    let detail = record.evidence.clone().unwrap_or_default();
+    let current = refusal_fingerprint(db.features.get(feature_id), record.reason, &detail);
+    let trigger = record.resume_trigger(now, &current);
+    Some((record, trigger))
 }
 
 /// One eligible candidate: the primary pick from `select_next`, widened with
@@ -497,10 +671,19 @@ fn pick_candidate(
     needs_operator: &HashMap<String, String>,
     retry_state: &HashMap<String, RetryState>,
     execs: &ExecutionStore,
+    parking: &ParkingStore,
 ) -> Option<String> {
     let eligible = |id: &str| -> bool {
-        if needs_operator.contains_key(id) {
-            return false;
+        // `workctl-parking`: a parked feature is admitted only by its own
+        // resumption trigger (changed inputs, elapsed backoff, or the slow
+        // probe) — never by this process having merely forgotten about it.
+        // A feature that is needs-operator but somehow *not* parked (the
+        // parking write failed) stays excluded for this run, as before.
+        match parking_trigger(db, parking, id, now) {
+            Some((_, None)) => return false,
+            Some((_, Some(_))) => {}
+            None if needs_operator.contains_key(id) => return false,
+            None => {}
         }
         let past_backoff = match retry_state.get(id) {
             Some(state) => now >= state.retry_after,
@@ -584,6 +767,7 @@ fn run_continuous(
     );
 
     let execution_store = ExecutionStore::at(db_path);
+    let parking = ParkingStore::at(db_path);
     reconcile_executions_on_startup(
         db,
         caller,
@@ -630,9 +814,15 @@ fn run_continuous(
         }
 
         let now = now_secs();
-        let Some(feature_id) =
-            pick_candidate(db, caller, now, &needs_operator, &retry_state, &execution_store)
-        else {
+        let Some(feature_id) = pick_candidate(
+            db,
+            caller,
+            now,
+            &needs_operator,
+            &retry_state,
+            &execution_store,
+            &parking,
+        ) else {
             on_event(&ContinuousEvent::NoReadyWork);
             idle_cycles += 1;
             if let Some(max_idle) = cfg.max_idle {
@@ -652,6 +842,23 @@ fn run_continuous(
         };
         idle_cycles = 0;
         units_done += 1;
+
+        if let Some((_, Some(trigger))) = parking_trigger(db, &parking, &feature_id, now) {
+            // Admitted past a parked record: say why, and let it be reported
+            // afresh if it refuses again (a re-park renews the record).
+            needs_operator.remove(&feature_id);
+            on_event(&ContinuousEvent::Resumed {
+                id: feature_id.clone(),
+                trigger,
+            });
+        }
+        let park_ctx = ParkCtx {
+            db,
+            execs: &execution_store,
+            parking: &parking,
+            base_secs: cfg.idle_timeout.as_secs().max(1),
+            probe_secs: cfg.park_probe.as_secs().max(1),
+        };
 
         on_event(&ContinuousEvent::Dispatching {
             id: feature_id.clone(),
@@ -681,7 +888,12 @@ fn run_continuous(
                 // just that it has not checked in *yet*.
                 let _ = execution_store.mark_stalled(&feature_id);
                 record_no_progress(
-                    &AbandonCtx { db_path, execs: &execution_store, cooldown_secs: cfg.cooldown.as_secs() },
+                    &AbandonCtx {
+                        db_path,
+                        execs: &execution_store,
+                        cooldown_secs: cfg.cooldown.as_secs(),
+                        park: &park_ctx,
+                    },
                     &feature_id,
                     "exceeded the per-unit-of-work timeout".to_string(),
                     &mut no_progress,
@@ -700,19 +912,34 @@ fn run_continuous(
                 // something else meanwhile — a short, fixed pause using the
                 // idle-recheck cadence is enough to make that a non-issue
                 // without inventing a second timing knob.
-                let state = retry_state.entry(feature_id.clone()).or_default();
-                state.retry_after = now_secs() + cfg.idle_timeout.as_secs().max(1);
+                // `workctl-parking`: that pause is now the durable `Busy`
+                // record's own jittered backoff, so a restart does not
+                // forget it either.
+                park_feature(
+                    &park_ctx,
+                    &feature_id,
+                    ParkReason::Busy,
+                    "taken by another caller's live claim",
+                    now_secs(),
+                    &mut on_event,
+                );
             }
             TimeoutOutcome::Done(DispatchOutcome::Progressed) => {
                 retry_state.remove(&feature_id);
                 no_progress.remove(&feature_id);
+                let _ = parking.release(&feature_id);
                 on_event(&ContinuousEvent::Progressed {
                     id: feature_id.clone(),
                 });
             }
             TimeoutOutcome::Done(DispatchOutcome::NoProgress(reason)) => {
                 record_no_progress(
-                    &AbandonCtx { db_path, execs: &execution_store, cooldown_secs: cfg.cooldown.as_secs() },
+                    &AbandonCtx {
+                        db_path,
+                        execs: &execution_store,
+                        cooldown_secs: cfg.cooldown.as_secs(),
+                        park: &park_ctx,
+                    },
                     &feature_id,
                     reason,
                     &mut no_progress,
@@ -739,7 +966,8 @@ fn run_continuous(
                         id: feature_id.clone(),
                         reason: msg.clone(),
                     });
-                    needs_operator.insert(feature_id.clone(), msg);
+                    needs_operator.insert(feature_id.clone(), msg.clone());
+                    park_feature(&park_ctx, &feature_id, classify_refusal(&msg), &msg, now_secs(), &mut on_event);
                 } else {
                     let delay = cfg.backoff.delay_for(state.attempts);
                     state.retry_after = now_secs() + delay.as_secs();
@@ -756,7 +984,15 @@ fn run_continuous(
                     id: feature_id.clone(),
                     reason: reason.clone(),
                 });
-                needs_operator.insert(feature_id.clone(), reason);
+                needs_operator.insert(feature_id.clone(), reason.clone());
+                park_feature(
+                    &park_ctx,
+                    &feature_id,
+                    classify_refusal(&reason),
+                    &reason,
+                    now_secs(),
+                    &mut on_event,
+                );
                 abandon_execution(db_path, &execution_store, &feature_id, now_secs(), cfg.cooldown.as_secs());
             }
         }
@@ -771,6 +1007,24 @@ fn run_continuous(
         }
         trouble = trouble.then(CommandOutcome::failed());
     }
+    // The durable side of the same report: what is parked, why, and when it
+    // is next probed — the record a restarted `workctl run` will honor.
+    if let Ok(parked) = parking.all() {
+        if !parked.is_empty() {
+            println!("\nParked features ({}):", parking.data_path().display());
+            for r in &parked {
+                println!(
+                    "  {}: {} (fingerprint {}, attempt {}, next probe at {}){}",
+                    r.feature_id,
+                    r.reason.as_str(),
+                    r.fingerprint,
+                    r.attempts,
+                    r.retry_after(),
+                    r.evidence.as_deref().map(|e| format!(" — {}", e)).unwrap_or_default()
+                );
+            }
+        }
+    }
 
     trouble
 }
@@ -784,6 +1038,7 @@ struct AbandonCtx<'a> {
     db_path: &'a Path,
     execs: &'a ExecutionStore,
     cooldown_secs: u64,
+    park: &'a ParkCtx<'a>,
 }
 
 /// Shared by the `NoProgress` and per-unit-timeout paths: both count against
@@ -814,7 +1069,14 @@ fn record_no_progress(
             id: feature_id.to_string(),
             reason: msg.clone(),
         });
-        needs_operator.insert(feature_id.to_string(), msg);
+        needs_operator.insert(feature_id.to_string(), msg.clone());
+        // A spin is a spin unless the round's own reason names a vendor
+        // budget problem, which wants a backoff rather than a wait-for-input.
+        let reason_kind = match classify_refusal(&reason) {
+            ParkReason::VendorExhausted => ParkReason::VendorExhausted,
+            _ => ParkReason::Spin,
+        };
+        park_feature(abandon.park, feature_id, reason_kind, &msg, now_secs(), on_event);
         abandon_execution(abandon.db_path, abandon.execs, feature_id, now_secs(), abandon.cooldown_secs);
     }
 }
@@ -992,6 +1254,26 @@ fn print_continuous_event(event: &ContinuousEvent) {
                 RecoveryState::Expired => "expired — claim cleared, available for redispatch",
             };
             println!("[run] reconciled {}: {}", id, label)
+        }
+        ContinuousEvent::Parked {
+            id,
+            reason,
+            fingerprint,
+            retry_after_secs,
+        } => println!(
+            "[run] parked {} ({}, fingerprint {}): next probe in {}s",
+            id,
+            reason.as_str(),
+            fingerprint,
+            retry_after_secs
+        ),
+        ContinuousEvent::Resumed { id, trigger } => {
+            let why = match trigger {
+                ResumeTrigger::InputsChanged => "its refusal inputs changed",
+                ResumeTrigger::BackoffElapsed => "its backoff elapsed",
+                ResumeTrigger::ProbeDue => "its periodic probe is due",
+            };
+            println!("[run] resumed {}: {}", id, why)
         }
     }
 }
