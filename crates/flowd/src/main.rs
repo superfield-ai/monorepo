@@ -90,6 +90,11 @@ fn main() -> ExitCode {
         }
     };
 
+    // Which flowd this is, for the `flowd.instance` label every container
+    // spawned below carries and startup reconciliation filters on — pinned
+    // before anything can spawn or reconcile (`forge_flowd::reconcile`).
+    forge_flowd::reconcile::install_instance_id(&config.run_root);
+
     // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
     // on every start, owned by the unit's `Group=flowd` — not the
     // `flowd-clients` group §3 lists, since `RuntimeDirectory=` has no

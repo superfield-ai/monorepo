@@ -215,24 +215,53 @@ fn kill_and_reap(mut child: Child) {
     let _ = child.wait();
 }
 
+/// `docker run -d` a retained container labeled `flowd.run` plus a
+/// `flowd.instance` value no flowd in this suite derives — i.e. one owned by
+/// a different flowd. Returns the full container id; the caller removes it.
+fn run_foreign_flowd_container() -> String {
+    let output = Command::new("docker")
+        .args([
+            "run",
+            "-d",
+            "--label",
+            &format!(
+                "{}=foreign-{}",
+                forge_flowd::reconcile::RUN_LABEL_KEY,
+                unique_suffix()
+            ),
+            "--label",
+            &format!(
+                "{}=another-flowd-instance",
+                forge_flowd::reconcile::INSTANCE_LABEL_KEY
+            ),
+            "alpine:3",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .expect("docker run");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn container_exists(id: &str) -> bool {
+    let output = Command::new("docker")
+        .args(["ps", "-aq", "--filter", &format!("id={id}")])
+        .output()
+        .unwrap();
+    !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+}
+
 /// A real, spawned `flowd` process runs `reconcile_orphans` at startup
-/// (`daemon.md` §8) — `docker ps --filter label=flowd.run` (any value) →
-/// remove each. That match is deliberately unscoped: on a real host, only
-/// one `flowd` ever runs at a time, so "any value" is exactly right. This
-/// test binary, though, is not the only thing racing this repo's shared
-/// nested-`dockerd` CI sandbox: `crates/flowd/src/reconcile.rs`'s own unit
-/// test binary also creates a `flowd.run`-labeled container and expects it
-/// to still be there a moment later. `cargo test --workspace` runs these
-/// two test binaries as separate OS processes, sometimes concurrently, so
-/// without coordination a real `flowd` spawned here can reconcile away the
-/// unit test's container mid-test (reproduced directly against this
-/// feature's own containerized CI gate). A cross-process advisory lock —
-/// `flock` on a fixed, well-known path both binaries agree on — is the
-/// actual fix: an in-process `Mutex` cannot reach across the process
-/// boundary the way `flock` does. Held for a whole test's duration (from
-/// before the first `spawn_flowd` call through teardown), not just around
-/// the spawn itself, since the real flowd process keeps running host-side
-/// reconciliation-adjacent state for the test's whole lifetime.
+/// (`daemon.md` §8) — `docker ps --filter label=flowd.run --filter
+/// label=flowd.instance=<its id>` → remove each. The instance label (derived
+/// from the process's `run_root`) means a flowd spawned here never matches
+/// `crates/flowd/src/reconcile.rs`'s unit-test containers (a different,
+/// per-process instance value) nor the CI container this suite may itself
+/// be running inside. The `flock` below predates that scoping and is kept
+/// as belt-and-braces: it serializes real-flowd starts against the unit
+/// tests on a fixed, well-known path both binaries agree on, held for a
+/// whole test's duration.
 fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
     let path = {
         sweep_dead_scratch_dirs_7f9a14d1();
@@ -477,10 +506,28 @@ fn a_second_flowd_racing_the_first_never_attempts_its_own_proxy() {
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
 
     let install = build_scratch_install("race");
+
+    // A `flowd.run`-labeled container some *other* flowd owns (a different
+    // `flowd.instance` value) — the shape of the CI container this suite
+    // itself runs inside when flowd is the CI runner. The real flowd spawned
+    // below runs `reconcile_orphans` at startup; it must leave this alone.
+    // Checked here rather than in the curl-gated tests so it runs on any
+    // host with docker at all.
+    let foreign = run_foreign_flowd_container();
+
     let first = spawn_flowd(&install);
-    if !wait_for_socket(&install.socket_path, Duration::from_secs(15)) {
+    let bound = wait_for_socket(&install.socket_path, Duration::from_secs(15));
+    let foreign_survived = container_exists(&foreign);
+    let _ = Command::new("docker").args(["rm", "-f", &foreign]).output();
+    if !bound {
+        kill_and_reap(first);
         panic!("first flowd never bound its socket");
     }
+    assert!(
+        foreign_survived,
+        "a real flowd's startup reconciliation removed a flowd.run container another flowd \
+         instance owns"
+    );
 
     let second_output = Command::new(flowd_binary())
         .arg("--config")
