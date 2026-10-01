@@ -139,6 +139,45 @@ Legacy listener modes:
 - `legacy_uid`: Visibly legacy UID-gated path. Cannot make v2 enforcement claims, and cannot share
   protected trunk-push credentials or receipt signing keys that belong to external authorities.
 
+Cutover from UID-derived authority (`retire-v1-uid-authority`):
+
+Nothing changes until the operator opts in. With neither key below set, a
+`legacy_uid` listener keeps matching `policy.yaml` on the caller's uid, and
+flowd prints a startup line saying UID authority is active with no expiry.
+`/etc/flowd/config.yaml` has two settings:
+
+```yaml
+legacy_migration:
+  expires_at: 1793000000   # unix seconds; UID authority ends here
+uid_authority: allowed     # default; `retired` turns it off now
+```
+
+- `legacy_migration.expires_at` bounds the migration period. At and after
+  that time the legacy listener is `session_routed`, with no restart needed
+  (config is re-read per request). `0` is refused at load.
+- `uid_authority: retired` ends UID-derived authority at once. A `legacy_uid`
+  listener becomes `session_routed`, so every unix request needs a valid
+  session token. A `disabled` listener stays disabled. Combining `retired`
+  with an explicit `legacy_listener: legacy_uid` is refused at load.
+
+Procedure:
+
+1. Set `legacy_migration.expires_at` to the planned cutover time. Reload
+   nothing: flowd re-reads config per request.
+2. Qualify each client: it connects with a session token (v2 client or a
+   `session_token` on unix requests) and passes its gate run.
+3. When every client is qualified, set `uid_authority: retired`. Rollback is
+   setting it back to `allowed`, which only works before `expires_at` passes.
+4. Confirm with a unix request that carries no token: it is refused with
+   `missing or invalid session token`.
+
+Clients never downgrade on their own: after a TLS or authentication failure
+the client refuses by name (`implicit_v1_downgrade_refused`) even inside the
+migration period. Choosing v1 on purpose needs an unexpired migration period
+(`v1_migration_expired` / `v1_not_permitted` otherwise). The gate's `merge-feature`
+push credential is withheld from a `legacy_uid` listener and restored once the
+listener is `session_routed`, so retire UID authority before relying on it.
+
 Downgrade and fallback prohibition:
 v2 authenticated failures never retry against a legacy v1 endpoint, and unavailable external
 authorities never automatically fall back to local developer daemons.

@@ -473,6 +473,8 @@ fn test_configuration_and_deployment_isolation() {
         installation: Some("test-inst".to_string()),
         durable_root: None,
         legacy_listener: Some(LegacyListenerMode::LegacyUid),
+        legacy_migration: None,
+        uid_authority: Default::default(),
         deployment_profile: Some("isolated_local".to_string()),
         profile: None,
         execution_profiles: vec![],

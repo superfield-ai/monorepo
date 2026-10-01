@@ -19,7 +19,10 @@ use tokio_rustls::rustls::ClientConfig as RustlsClientConfig;
 use tokio_rustls::rustls::RootCertStore;
 
 pub mod downgrade;
-pub use downgrade::{DowngradeDecision, DowngradeMatrix, DowngradeScenario, FallbackPolicy};
+pub use downgrade::{
+    DowngradeDecision, DowngradeMatrix, DowngradeScenario, FallbackPolicy, V1Migration,
+    IMPLICIT_DOWNGRADE_REFUSED,
+};
 
 pub mod qualification;
 
@@ -315,6 +318,10 @@ pub enum ClientError {
     /// `control_plane.control_rpc_deadline_secs`, ...).
     #[error("{0}")]
     BudgetExceeded(String),
+    /// A v1 transport use was refused by name
+    /// (`downgrade::IMPLICIT_DOWNGRADE_REFUSED` and friends).
+    #[error("{0}")]
+    DowngradeRefused(String),
 }
 
 impl From<tokio_rustls::rustls::Error> for ClientError {

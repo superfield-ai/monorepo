@@ -164,6 +164,8 @@ fn test_absence_of_superseded_security_and_operational_assumptions() {
         installation: Some(DEFAULT_FLOWD_INSTALLATION.to_string()),
         durable_root: None,
         legacy_listener: Some(LegacyListenerMode::LegacyUid),
+        legacy_migration: None,
+        uid_authority: Default::default(),
         deployment_profile: Some("isolated_local".to_string()),
         profile: None,
         execution_profiles: vec![],

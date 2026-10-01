@@ -287,6 +287,10 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Some(line) = config.legacy_authority_diagnostic(forge_flowd::config::unix_now()) {
+        eprintln!("{line}");
+    }
+
     let listener = if config.is_legacy_listener_disabled() {
         eprintln!("flowd: legacy UID listener is disabled (isolated v2 mode)");
         None
@@ -505,7 +509,7 @@ fn main() -> ExitCode {
         let loaded_cfg = load_flowd_config(&gate_config_path).ok();
         let legacy_mode = loaded_cfg
             .as_ref()
-            .map(|c| c.effective_legacy_listener_mode())
+            .map(|c| c.effective_legacy_listener_mode_at(forge_flowd::config::unix_now()))
             .unwrap_or(forge_flowd::config::LegacyListenerMode::LegacyUid);
         let (raw_push, repos_root) = loaded_cfg
             .map(|c| (c.push, c.repos_root))
