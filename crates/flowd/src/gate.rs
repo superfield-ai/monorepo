@@ -122,6 +122,111 @@ pub fn resolve_gate(
     }
 }
 
+/// Workflow hashes of every passing run recorded for `sha` under `project`.
+fn recorded_passing_hashes(log_root: &Path, project: &str, sha: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(log_root.join("runs.jsonl")) else {
+        return Vec::new();
+    };
+    let mut hashes: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("project").and_then(|x| x.as_str()) == Some(project)
+            && v.get("sha").and_then(|x| x.as_str()) == Some(sha)
+            && v.get("exit_code").and_then(|x| x.as_i64()) == Some(0)
+        {
+            if let Some(h) = v.get("workflow_hash").and_then(|x| x.as_str()) {
+                if !hashes.iter().any(|e| e == h) {
+                    hashes.push(h.to_string());
+                }
+            }
+        }
+    }
+    hashes
+}
+
+/// The refusal for a `merge-feature` with no matching passing run. When the
+/// commit does have a passing run under a *different* workflow hash, the text
+/// names both hashes and the config file each came from.
+fn workflow_mismatch_reason(
+    request: &GateRequest,
+    log_root: &Path,
+    head_sha: &str,
+    workflow_hash: &str,
+) -> String {
+    let others = recorded_passing_hashes(log_root, &request.project, head_sha);
+    if others.is_empty() {
+        return format!(
+            "flowd has no passing run for {head_sha} under workflow hash {workflow_hash}; run \
+             `forgectl sync-all {}`",
+            request.feature_id
+        );
+    }
+    let source = request
+        .args
+        .get("workflow_source")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("a config file merge-feature did not name");
+    format!(
+        "flowd has a passing run for {head_sha}, but under a different workflow hash. \
+         merge-feature expects {workflow_hash}, computed from {source} in the checkout that \
+         ran merge-feature (the trunk checkout's config). The recorded run used {}, computed \
+         from the CI config of the checkout that ran the CI (usually the feature worktree's \
+         own config file; flowd's ledger records the hash, not a path). The two configs \
+         differ. The gate is pinned to the merging checkout's config and this is not bypassed: \
+         commit the CI config to trunk first (`forgectl bootstrap-ci` for a new repository), \
+         then run `forgectl sync-all {}` from the checkout that will merge.",
+        others.join(", "),
+        request.feature_id
+    )
+}
+
+/// Whether the push key is usable for this request's arbiter remote. Only an
+/// ssh remote uses `push.key`; a local path or `file://` remote never does.
+fn check_push_credential(
+    request: &GateRequest,
+    ctx: &GateContext,
+    push: &crate::config::PushConfig,
+) -> Result<(), String> {
+    let _ = ctx;
+    let caller_repo = request
+        .args
+        .get("repo")
+        .and_then(|v| v.as_str())
+        .unwrap_or(request.repo.as_str());
+    let url = crate::merge::discover_remote_url(Path::new(caller_repo), &push.remote);
+    let is_ssh = url.starts_with("ssh://")
+        || (!url.contains("://")
+            && !url.starts_with('/')
+            && !url.starts_with('.')
+            && url.contains(':'));
+    if !is_ssh {
+        return Ok(());
+    }
+    let usable = std::fs::metadata(&push.key)
+        .map_err(|e| e.to_string())
+        .and_then(|m| {
+            if m.is_file() {
+                std::fs::File::open(&push.key)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("not a regular file".to_string())
+            }
+        });
+    usable.map_err(|cause| {
+        format!(
+            "the push credential {} is unusable ({cause}); nothing was merged. Fix the key \
+             (flowd's push: block in /etc/flowd/config.yaml) or merge locally with \
+             `forgectl merge-feature {} --no-push`",
+            push.key.display(),
+            request.feature_id
+        )
+    })
+}
+
 /// `merge-feature`'s own extra precondition and its real work — §7.1's first
 /// table row.
 #[allow(clippy::too_many_arguments)]
@@ -158,11 +263,7 @@ fn resolve_merge_feature(
         .unwrap_or_default();
 
     if !crate::ledger::has_passing_run(log_root, &request.project, head_sha, workflow_hash) {
-        let reason = format!(
-            "flowd has no passing run for {head_sha} under workflow hash {workflow_hash}; run \
-             `forgectl sync-all {}`",
-            request.feature_id
-        );
+        let reason = workflow_mismatch_reason(request, log_root, head_sha, workflow_hash);
         audit(
             log_root,
             uid,
@@ -193,6 +294,22 @@ fn resolve_merge_feature(
             message: reason,
         };
     };
+
+    // Check the push credential before anything is merged: a key that cannot
+    // be read would otherwise fail only after the private clone and the merge
+    // work (`consumer-first-gate`).
+    if let Err(reason) = check_push_credential(request, ctx, push) {
+        audit(
+            log_root,
+            uid,
+            pid,
+            request,
+            "refused",
+            &reason,
+            Some(policy_entry),
+        );
+        return GateResponse::Refused { reason, fix: None };
+    }
     let reg_project = ctx.registered_projects.get(&request.project);
 
     // A protected gate (this node qualified as protected) always requires a
@@ -768,6 +885,105 @@ mod tests {
             }
             other => panic!("expected Refused, got {other:?}"),
         }
+        std::fs::remove_dir_all(&log_root).ok();
+    }
+
+    fn ledger_line(sha: &str, hash: &str) -> crate::ledger::RunLedgerLine {
+        crate::ledger::RunLedgerLine {
+            ts: crate::ledger::now_ts(),
+            run_id: "run-1".to_string(),
+            uid: 1000,
+            project: "ctl".to_string(),
+            sha: sha.to_string(),
+            workflow_hash: hash.to_string(),
+            step_id: "ci".to_string(),
+            exit_code: Some(0),
+            duration_ms: 1,
+            secrets: vec![],
+            network: false,
+            profile: Default::default(),
+            execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+        }
+    }
+
+    /// `consumer-first-gate` criterion 2: a run recorded under another hash
+    /// is refused with a message naming both hashes and the config file the
+    /// merging side's hash came from.
+    #[test]
+    fn a_workflow_hash_mismatch_names_both_hashes_and_the_config_file() {
+        let log_root = scratch_dir("hash-mismatch");
+        crate::ledger::append(&log_root, &ledger_line("deadbeef", "recordedhash")).unwrap();
+        let ctx = GateContext {
+            policy: vec![entry(1000, &["merge-feature"])],
+            ..Default::default()
+        };
+        let mut req = base_request("merge-feature");
+        req.args = serde_json::json!({
+            "head_sha": "deadbeef",
+            "branch": "feature/f1",
+            "workflow_hash": "trunkhash",
+            "workflow_source": "/repo/.forgectl.yaml",
+            "expected_trunk_sha": "cafef00d",
+            "trunk": "main",
+        });
+        match resolve_gate(req, &ctx, &log_root, 1000, 1, 0) {
+            forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
+                assert!(reason.contains("recordedhash"), "{reason}");
+                assert!(reason.contains("trunkhash"), "{reason}");
+                assert!(reason.contains("/repo/.forgectl.yaml"), "{reason}");
+                assert!(reason.contains("different workflow hash"), "{reason}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&log_root).ok();
+    }
+
+    /// `consumer-first-gate` criterion 5: an unusable push key for an ssh
+    /// arbiter refuses before any merge, and suggests `--no-push`.
+    #[test]
+    fn an_unusable_push_key_refuses_before_merging_and_suggests_no_push() {
+        let log_root = scratch_dir("bad-push-key");
+        let caller_repo = log_root.join("caller");
+        std::fs::create_dir_all(&caller_repo).unwrap();
+        sh(&caller_repo, &["init", "-q", "-b", "main"]);
+        sh(
+            &caller_repo,
+            &["remote", "add", "arbiter", "git@example.invalid:o/r.git"],
+        );
+        crate::ledger::append(&log_root, &ledger_line("deadbeef", "hash1")).unwrap();
+        let repos_root = log_root.join("repos");
+        let ctx = GateContext {
+            policy: vec![entry(1000, &["merge-feature"])],
+            push: Some(PushConfig {
+                remote: "arbiter".to_string(),
+                key: PathBuf::from("/nonexistent/push-key"),
+                git_identity: "flowd <flowd@test-node>".to_string(),
+            }),
+            repos_root: repos_root.clone(),
+            ..GateContext::default()
+        };
+        let mut req = base_request("merge-feature");
+        req.repo = caller_repo.display().to_string();
+        req.args = serde_json::json!({
+            "head_sha": "deadbeef",
+            "branch": "feature/f1",
+            "workflow_hash": "hash1",
+            "expected_trunk_sha": "cafef00d",
+            "trunk": "main",
+        });
+        match resolve_gate(req, &ctx, &log_root, 1000, 1, 0) {
+            forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
+                assert!(reason.contains("push credential"), "{reason}");
+                assert!(reason.contains("/nonexistent/push-key"), "{reason}");
+                assert!(reason.contains("--no-push"), "{reason}");
+                assert!(reason.contains("nothing was merged"), "{reason}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        assert!(
+            !repos_root.exists(),
+            "no private clone may be made before the refusal"
+        );
         std::fs::remove_dir_all(&log_root).ok();
     }
 

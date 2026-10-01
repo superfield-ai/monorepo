@@ -428,6 +428,7 @@ capability_families! {
         AuditGates,
         AdhocStatus,
         SetCiCommand,
+        BootstrapCi,
         ShowCiCommand,
         ShowDefaultBranch,
         ShowCapabilities,

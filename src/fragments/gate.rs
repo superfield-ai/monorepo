@@ -99,7 +99,10 @@ impl GateFailure {
                 exit_code: forge_core::exit::EXIT_REFUSED,
             },
             ClientError::Protocol(ProtocolError::Unavailable(msg)) => GateFailure {
-                message: format!("flowd is not running: {msg}"),
+                message: format!(
+                    "flowd is not running: {msg}\n  {}",
+                    forge_core::bound::DEV_DAEMON_HINT
+                ),
                 exit_code: forge_core::exit::EXIT_REFUSED,
             },
             ClientError::Protocol(ProtocolError::Cancelling(msg)) => GateFailure {
@@ -137,7 +140,10 @@ impl GateFailure {
                     || msg_lower.contains("connection reset")
                 {
                     GateFailure {
-                        message: format!("flowd is not running: {msg}"),
+                        message: format!(
+                    "flowd is not running: {msg}\n  {}",
+                    forge_core::bound::DEV_DAEMON_HINT
+                ),
                         exit_code: forge_core::exit::EXIT_REFUSED,
                     }
                 } else {
@@ -207,6 +213,13 @@ fn gate_feature_id(command: &Commands) -> String {
             command_name(other)
         ),
     }
+}
+
+/// Whether this node's configuration names a flowd at all (a socket or an
+/// endpoint set by some layer above the built-in default). A node that names
+/// none has no protected executor.
+pub fn node_names_a_flowd(config: &forge_core::config::Config) -> bool {
+    config.flowd_socket.is_set() || config.flowd_endpoint.is_set()
 }
 
 /// Send one `gate` request to flowd and translate the answer.
@@ -390,6 +403,11 @@ pub fn gate_precheck(
             }
         )
     {
+        return Ok(());
+    }
+    // `set-default-branch` on a node that names no flowd has no protected
+    // executor to ask, so it needs no flowd client (`consumer-first-gate`).
+    if matches!(command, Commands::SetDefaultBranch { .. }) && !node_names_a_flowd(config) {
         return Ok(());
     }
     let cmd_name = gate_command_name(command);

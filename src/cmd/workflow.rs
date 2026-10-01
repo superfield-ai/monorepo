@@ -34,6 +34,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::ReleaseClaim { .. }
             | Commands::PlanPosition { .. }
             | Commands::StatusSummary
+            | Commands::BootstrapCi { .. }
     )
 }
 
@@ -709,8 +710,103 @@ pub(super) fn execute(
             );
             CommandOutcome::ok()
         }
+        Commands::BootstrapCi { command } => bootstrap_ci(db, &command),
         _ => unreachable!("workflow command dispatcher called for another domain"),
     }
+}
+
+/// The trailer `bootstrap-ci` stamps on the commit it makes. It is the evidence
+/// that marks the commit as a bootstrap rather than a gated merge.
+pub(crate) const BOOTSTRAP_TRAILER: &str = "Forgectl-Bootstrap: first-ci-config";
+
+/// `bootstrap-ci <command>`: land a new repository's first CI config on trunk
+/// (`consumer-first-gate`). The gate is pinned to trunk's CI definition, so a
+/// repository with none has nothing to pin to. This refuses the moment trunk
+/// already has a `ci.command`, so it cannot be used to replace a pinned one.
+fn bootstrap_ci(db: &mut Database, command: &str) -> CommandOutcome {
+    if command.trim().is_empty() {
+        eprintln!("bootstrap-ci needs a non-empty CI command.");
+        return CommandOutcome::refused();
+    }
+    let Some(root) = db.config().project_root.clone() else {
+        eprintln!("bootstrap-ci edits .forgectl.yaml at the repository root: run it inside the repository.");
+        return CommandOutcome::refused();
+    };
+    let trunk = db.effective_default_branch().to_string();
+    let git = |args: &[&str]| {
+        forge_git::run(
+            "git",
+            &["-C", &root.display().to_string()]
+                .iter()
+                .chain(args.iter())
+                .copied()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let head = git(&["symbolic-ref", "--short", "HEAD"]);
+    let current = head.stdout.trim().to_string();
+    if !head.exit_ok || current != trunk {
+        eprintln!(
+            "bootstrap-ci commits on trunk: check out '{}' first (this checkout is on '{}').",
+            trunk,
+            if current.is_empty() {
+                "no branch"
+            } else {
+                &current
+            }
+        );
+        return CommandOutcome::refused();
+    }
+    let dirty = git(&["status", "--porcelain"]);
+    if !dirty.stdout.trim().is_empty() {
+        eprintln!("bootstrap-ci needs a clean trunk checkout: commit or stash first.");
+        return CommandOutcome::refused();
+    }
+    let name = forge_core::config::PROJECT_CONFIG_NAME;
+    let shown = git(&["show", &format!("{}:{}", trunk, name)]);
+    if shown.exit_ok {
+        let has_ci = forge_core::config::ProjectConfig::parse(&shown.stdout)
+            .map(|c| !c.ci.command.trim().is_empty())
+            .unwrap_or(true);
+        if has_ci {
+            eprintln!(
+                "bootstrap-ci refused: trunk '{}' already has a CI command in {}. The gate is \
+                 pinned to it; change it through the normal gate, not a bootstrap.",
+                trunk, name
+            );
+            return CommandOutcome::refused();
+        }
+    }
+    let path =
+        match forge_core::config::update_project(&root, |p| p.ci.command = command.to_string()) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                return CommandOutcome::failed();
+            }
+        };
+    let add = git(&["add", name]);
+    let commit = git(&[
+        "commit",
+        "-m",
+        "bootstrap: first CI config",
+        "-m",
+        BOOTSTRAP_TRAILER,
+    ]);
+    if !add.exit_ok || !commit.exit_ok {
+        eprintln!(
+            "bootstrap-ci wrote {} but could not commit it: {}",
+            path.display(),
+            commit.stderr.trim()
+        );
+        return CommandOutcome::failed();
+    }
+    let sha = git(&["rev-parse", "HEAD"]).stdout.trim().to_string();
+    println!(
+        "Bootstrapped trunk '{}' with CI command '{}' in {} ({}). Marked: {}",
+        trunk, command, name, sha, BOOTSTRAP_TRAILER
+    );
+    CommandOutcome::ok()
 }
 
 /// `lease-batch --json`'s whole output: one object naming the overall

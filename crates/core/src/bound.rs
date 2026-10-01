@@ -536,6 +536,15 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// How to start flowd with no systemd unit: the per-user development daemon
+/// (`docs/technical/daemon.md` §9.2, `lazy-spawn.md` §8). Appended to every
+/// "flowd is not running" refusal so the message is not only about the system
+/// service.
+pub const DEV_DAEMON_HINT: &str = "No system service? Start the per-user development daemon: \
+    `scripts/install-flowd.sh --profile developer --prefix ~/.local/flowd`, then \
+    `flowd --config ~/.local/flowd/etc/flowd/config.yaml &` (or set FLOWD_BIN to a built flowd \
+    and re-run: the client starts it itself). See docs/technical/daemon.md section 9.2.";
+
 /// The fixed refusal `docs/technical/daemon.md` §4 specifies for a socket
 /// flowd is not listening on: "Socket unreachable ... is a refusal by the
 /// client, before any request." `caller_command` is the command name to name
@@ -547,9 +556,10 @@ fn unreachable_message(
 ) -> String {
     format!(
         "flowd is not running or not reachable at {} ({io_error}).\n  This command needs it: {}.\n  \
-         Check: systemctl status flowd; is this uid in group flowd-clients?",
+         Check: systemctl status flowd; is this uid in group flowd-clients?\n  {}",
         socket_path.display(),
-        caller_command
+        caller_command,
+        DEV_DAEMON_HINT
     )
 }
 
@@ -1086,6 +1096,8 @@ mod tests {
                 assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
                 assert!(msg.contains("forgectl ci-exec"), "{}", msg);
                 assert!(msg.contains("systemctl status flowd"), "{}", msg);
+                assert!(msg.contains("per-user development daemon"), "{}", msg);
+                assert!(msg.contains("--profile developer"), "{}", msg);
             }
             other => panic!("expected Unreachable, got {other:?}"),
         }
