@@ -125,6 +125,25 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // `protected-install-profile` (`daemon.md` §9): the active install
+    // profile is what this process can prove about itself right now, never
+    // `config.yaml`'s `profile:` label. One line names the result and, for
+    // developer, every protected check that failed. A config that *declares*
+    // protected and does not qualify is refused rather than downgraded.
+    let qualification =
+        forge_flowd::profile::qualify_real(&config_path, &config.run_root, &config.socket);
+    eprintln!("{}", qualification.diagnostic_line());
+    let install_profile = qualification.profile;
+    if config.profile == Some(forge_flowd_protocol::InstallProfile::Protected)
+        && install_profile != forge_flowd_protocol::InstallProfile::Protected
+    {
+        eprintln!(
+            "flowd: refusing to start: config.yaml declares `profile: protected` but this \
+             install did not qualify as protected (see the failed checks above)"
+        );
+        return ExitCode::FAILURE;
+    }
+
     let durable_dir = config
         .durable_root
         .clone()
@@ -330,6 +349,7 @@ fn main() -> ExitCode {
         cache_root: config.cache_root.clone(),
         log_root: config.log_root.clone(),
         default_proxy,
+        profile: install_profile,
     };
     let idle_timeout = std::time::Duration::from_secs(config.idle_timeout_secs);
     let socket_path = config.socket.clone();
@@ -474,12 +494,15 @@ fn main() -> ExitCode {
                 .expect("durable store"),
             )
         });
-        let engine = std::sync::Arc::new(forge_flowd::execution::AttemptEngine::new(
-            projects,
-            std::sync::Arc::clone(&engine_durable),
-            config.repos_root.clone(),
-            config.run_root.clone(),
-        ));
+        let engine = std::sync::Arc::new(
+            forge_flowd::execution::AttemptEngine::new(
+                projects,
+                std::sync::Arc::clone(&engine_durable),
+                config.repos_root.clone(),
+                config.run_root.clone(),
+            )
+            .with_install_profile(install_profile),
+        );
 
         if let Err(e) = engine.reconcile() {
             eprintln!("flowd: failed to reconcile attempts: {}", e);
@@ -498,7 +521,8 @@ fn main() -> ExitCode {
             session_store_instance.clone(),
         )
         .with_execution_backend(engine)
-        .with_gate_backend(gate_engine);
+        .with_gate_backend(gate_engine)
+        .with_install_profile(install_profile);
         let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance);
 
         eprintln!("flowd: v2 authority listening on {} (TLS)", addr);

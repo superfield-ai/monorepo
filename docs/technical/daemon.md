@@ -547,8 +547,12 @@ implying more.
 ```json
 {"ts":"2026-09-03T19:12:15Z","run_id":"20260903T191215Z-abc","uid":1000,
  "project":"ctl","sha":"6926e543","workflow_hash":"9f3c…","step_id":"ci",
- "exit_code":0,"duration_ms":41200,"secrets":["registry-token"],"network":true}
+ "exit_code":0,"duration_ms":41200,"secrets":["registry-token"],"network":true,
+ "profile":"protected"}
 ```
+
+`profile` is the install profile the node qualified for when it ran the
+step (§9.1); a line without it is `developer` evidence.
 
 This is what makes `merge-feature` a boundary rather than a permission
 check: flowd ran the CI, flowd knows whether it passed, and flowd holds the
@@ -668,6 +672,57 @@ Install (once, as root; `flowd-bound-scaffold` ships this as
 `RuntimeDirectory`; add the operator's uid to `flowd-clients`; remove it
 from `docker`; `systemctl enable --now flowd`. Then write `config.yaml` and
 `policy.yaml`.
+
+### 9.1 Install profiles (`protected-install-profile`)
+
+Two named install profiles exist, and `scripts/install-flowd.sh --profile
+<name>` lays down one or the other:
+
+| Profile | Installer does | Who runs flowd |
+|---|---|---|
+| `protected` (default) | creates the `flowd` user and the `flowd`/`flowd-clients` groups; every §3 path with its owner and mode; key custody under `/etc/flowd` (`push-key`, `secrets/`, `0600`/`0700` `flowd:flowd`); installs `/etc/systemd/system/flowd.service` and a disabled `flowd-watchdog.service` placeholder (§4.1 names the watchdog; no feature ships it yet). Root only. | the `flowd` account, under systemd |
+| `developer` | the same-user path of [`lazy-spawn.md`](lazy-spawn.md) §8: the §3 layout under a required `--prefix`, owned by the invoking user, no account, no unit, no root. | the invoking user, usually lazy-spawned |
+
+`--dry-run` prints the plan for either profile (`plan: <kind> <path>
+<owner:group> <mode>` lines) without root, a built binary, or any change to
+the host.
+
+**The active profile is qualified, never declared.** `config.yaml` has a
+`profile:` field (`developer` or `protected`), but it only states intent.
+At startup, after the §3 self-check, flowd runs the protected qualification
+(`crates/flowd/src/profile.rs`) and reports `protected` only if every named
+check holds:
+
+| Check | Protected invariant |
+|---|---|
+| `separate_uid` | the process runs as the resolved `flowd` account, which is not root |
+| `service_groups` | groups `flowd` and `flowd-clients` both resolve |
+| `socket_dir_custody` | `/run/flowd/` is `flowd:flowd-clients`, `0750` or stricter |
+| `socket_custody` | `/run/flowd/flowd.sock`, if present, is `flowd:flowd-clients`, `0660` or stricter |
+| `config_custody` | `config.yaml` is `flowd:flowd`, `0600` or stricter |
+| `policy_custody` | `policy.yaml` is `flowd:flowd`, `0600` or stricter |
+| `push_key_custody` | `push-key` is `flowd:flowd`, `0600` or stricter |
+| `worker_isolation` | the worker (any `flowd-clients` member other than `flowd`) has no path to the socket except through its group, and none to the push key: nothing on the way to the socket is world-accessible, the key is readable by its owner only, is not in the worker group, and is not a symlink |
+
+Anything else is `developer`, including this repo's own same-user dogfood
+install. Startup prints exactly one line naming the result:
+
+```
+flowd: install profile: protected (8 protected checks passed)
+flowd: install profile: developer (protected qualification failed: separate_uid: no `flowd` system account resolves on this host; ...)
+```
+
+A config that declares `profile: protected` and does not qualify refuses to
+start (after printing that line) rather than downgrading silently; a config
+that declares nothing or `developer` still reports `protected` when the
+checks pass. A label can raise nothing and lower nothing.
+
+The qualified profile is carried on everything flowd reports or produces:
+`GetServerInfo`'s `profile` field (`flowd-protocol`'s `InstallProfile`,
+`install_profile` on the gRPC `ServerInfo`), every `runs.jsonl` line (§7.3,
+`profile`), and every v2 `AttemptRecord`. Absent on the wire or in an old
+record means `developer`. Signed receipts do not exist yet; a later merge
+policy refuses developer-profile evidence for a protected gate by this field.
 
 Upgrade: replace the binary, `systemctl restart flowd`. In-flight run
 steps finish (`KillMode=mixed` + `TimeoutStopSec`); new connections are

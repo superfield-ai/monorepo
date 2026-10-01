@@ -51,6 +51,8 @@ message ServerInfo {
   string build_version = 2;
   string installation = 3;
   repeated string profiles = 4;
+  // Qualified install profile: "developer" or "protected" (daemon.md §9).
+  string install_profile = 5;
 }
 
 message OperationResult {

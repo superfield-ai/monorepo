@@ -161,6 +161,7 @@ fn test_legacy_listener_modes() {
         cache_root: temp_dir.join("cache"),
         log_root: temp_dir.join("log"),
         default_proxy: None,
+        profile: Default::default(),
     };
     std::fs::create_dir_all(&roots.cache_root).unwrap();
     std::fs::create_dir_all(&roots.run_root).unwrap();
@@ -473,6 +474,7 @@ fn test_configuration_and_deployment_isolation() {
         durable_root: None,
         legacy_listener: Some(LegacyListenerMode::LegacyUid),
         deployment_profile: Some("isolated_local".to_string()),
+        profile: None,
     };
 
     let dummy_path = Path::new("/etc/flowd/config.yaml");
