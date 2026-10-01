@@ -22,6 +22,8 @@ pub mod downgrade;
 pub use downgrade::{DowngradeDecision, DowngradeMatrix, DowngradeScenario, FallbackPolicy};
 
 pub mod qualification;
+
+pub mod trust;
 pub use qualification::{
     ContainerBridgeProvisioner, DeploymentChecks, DeploymentProfile, DeploymentReport,
     DeploymentVerifier, EndpointError, LauncherPolicy, LauncherRefusal, LoopbackKind,
@@ -1228,6 +1230,22 @@ pub fn build_tls_config(ca_cert_pem: &[u8]) -> Result<RustlsClientConfig, Client
         .with_no_client_auth();
 
     Ok(config)
+}
+
+/// Build a one-way TLS client config from raw DER anchors (used by
+/// [`trust::TrustStore::tls_config`]). An invalid anchor is an error, never
+/// skipped.
+pub(crate) fn build_tls_config_from_der(
+    anchors: impl IntoIterator<Item = Vec<u8>>,
+) -> Result<RustlsClientConfig, ClientError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut root_store = RootCertStore::empty();
+    for der in anchors {
+        root_store.add(CertificateDer::from(der))?;
+    }
+    Ok(RustlsClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth())
 }
 
 /// Build a TLS client config for mutual authentication (legacy prototype).
