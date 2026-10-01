@@ -1,3 +1,135 @@
-//! HTTP/1.1 server and client. Replaces axum and reqwest.
+//! HTTP server for melt applications, built on `hyper` and `rustls`.
 //!
-//! Scaffold only: no behavior is implemented yet.
+//! Melt buys the protocol (hyper, rustls, tokio) and owns the layers above it: a thin router,
+//! middleware for request ids, W3C trace context, bearer authentication, and rate limiting,
+//! and health endpoints. There is no axum and no tower (blueprint ARCH-D-002). Bodies are
+//! streamed in both directions, so a handler can pass a request body straight through to a
+//! response, as git smart HTTP needs.
+
+mod middleware;
+mod router;
+mod server;
+mod tls;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+
+pub use bytes::Bytes;
+pub use http::{header, Method, StatusCode};
+pub use hyper::body::Incoming;
+
+pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
+pub use router::Router;
+pub use server::{Server, ServerError};
+pub use tls::{TlsConfig, TlsError};
+
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty, Full};
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// A streaming body in either direction.
+pub type Body = BoxBody<Bytes, BoxError>;
+pub type Response = http::Response<Body>;
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+pub type Handler = Arc<dyn Fn(Request) -> BoxFuture<Response> + Send + Sync>;
+
+/// W3C Trace Context for one request (`traceparent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceContext {
+    pub trace_id: String,
+    /// The span this server created for the request.
+    pub span_id: String,
+    /// The caller's span, when the request carried a valid `traceparent`.
+    pub parent_span_id: Option<String>,
+    pub sampled: bool,
+}
+
+impl TraceContext {
+    pub fn traceparent(&self) -> String {
+        format!(
+            "00-{}-{}-{}",
+            self.trace_id,
+            self.span_id,
+            if self.sampled { "01" } else { "00" }
+        )
+    }
+}
+
+/// Per-request state that middleware fills in and handlers read.
+#[derive(Debug, Clone)]
+pub struct Ctx {
+    pub request_id: String,
+    pub trace: TraceContext,
+    pub peer: Option<SocketAddr>,
+    /// Set by `bearer_auth` after the token verifies.
+    pub claims: Option<melt_auth::token::Claims>,
+    pub params: Vec<(String, String)>,
+}
+
+pub struct Request {
+    pub head: http::request::Parts,
+    pub body: Incoming,
+    pub ctx: Ctx,
+}
+
+impl Request {
+    /// A path parameter from the matched route, such as `:repo` or `*rest`.
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.ctx
+            .params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn path(&self) -> &str {
+        self.head.uri.path()
+    }
+
+    pub fn method(&self) -> &Method {
+        &self.head.method
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+}
+
+/// The rest of the chain, as seen from one middleware.
+pub struct Next(pub(crate) Handler);
+
+impl Next {
+    pub fn run(self, req: Request) -> BoxFuture<Response> {
+        (self.0)(req)
+    }
+}
+
+/// A middleware wraps the rest of the chain. It may answer without calling `next`.
+pub type Middleware = Arc<dyn Fn(Request, Next) -> BoxFuture<Response> + Send + Sync>;
+
+pub fn full(data: impl Into<Bytes>) -> Body {
+    Full::new(data.into())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+pub fn empty() -> Body {
+    Empty::new().map_err(|never| match never {}).boxed()
+}
+
+/// Forward a request body unchanged as a response body, without buffering it.
+pub fn stream(body: Incoming) -> Body {
+    body.map_err(|e| Box::new(e) as BoxError).boxed()
+}
+
+pub fn text(status: StatusCode, msg: &str) -> Response {
+    let mut res = http::Response::new(full(msg.to_string()));
+    *res.status_mut() = status;
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    res
+}
