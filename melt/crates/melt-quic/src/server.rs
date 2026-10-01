@@ -163,15 +163,36 @@ impl Call {
 
     /// Send a complete response and end the stream.
     pub async fn respond(self, status: u16, body: &[u8]) -> Result<()> {
-        let mut w = self.start_response(status).await?;
+        Responder { send: self.send }.respond(status, body).await
+    }
+
+    /// Send the status frame and return a writer for a streamed body.
+    pub async fn start_response(self, status: u16) -> Result<ResponseWriter> {
+        Responder { send: self.send }.start(status).await
+    }
+
+    /// Separate the request body from the response, so one task can read the body
+    /// while another writes the response.
+    pub fn split(self) -> (RecvStream, Responder) {
+        (self.recv, Responder { send: self.send })
+    }
+}
+
+/// The response half of a call.
+pub struct Responder {
+    send: SendStream,
+}
+
+impl Responder {
+    pub async fn respond(self, status: u16, body: &[u8]) -> Result<()> {
+        let mut w = self.start(status).await?;
         w.write_all(body)
             .await
             .map_err(|e| Error::Closed(e.to_string()))?;
         w.finish().await
     }
 
-    /// Send the status frame and return a writer for a streamed body.
-    pub async fn start_response(mut self, status: u16) -> Result<ResponseWriter> {
+    pub async fn start(mut self, status: u16) -> Result<ResponseWriter> {
         write_response_head(&mut self.send, status).await?;
         Ok(ResponseWriter { send: self.send })
     }

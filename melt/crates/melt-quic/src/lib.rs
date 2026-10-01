@@ -25,12 +25,12 @@ mod server;
 
 use std::fmt;
 
-pub use client::{Client, Connection, OutCall, Reply};
+pub use client::{read_status, Client, Connection, OutCall, Reply};
 pub use frame::{RequestHead, TraceContext, MAX_OP_LEN};
 pub use identity::{Identity, Trust};
 pub use peer::Peer;
 pub use quinn::{RecvStream, SendStream};
-pub use server::{Call, Server, ServerConnection};
+pub use server::{Call, Responder, ResponseWriter, Server, ServerConnection};
 
 /// The ALPN protocol id. A peer that does not offer it cannot connect.
 pub const ALPN: &[u8] = b"melt-quic/1";
