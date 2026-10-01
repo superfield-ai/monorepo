@@ -456,6 +456,7 @@ fn crashed_running_attempt(
     );
     let engine = AttemptEngine::new(projects.clone(), Arc::clone(&durable), root.join("repos"), root.join("runs"))
         .with_runtime_supervisor(Arc::new(FakeSupervisor::new()))
+        .with_step_runner(Arc::new(ScriptStepRunner::new()))
         .with_clock(Arc::new(|| 1000));
     let begun = engine
         .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())
@@ -493,6 +494,7 @@ fn restarted_at(
     let engine = AttemptEngine::new(projects, durable, root.join("repos"), root.join("runs"))
         .with_runtime_supervisor(Arc::clone(&supervisor) as Arc<dyn crate::attempt_state::RuntimeSupervisor>)
         .with_docker_probe(Arc::new(|| true))
+        .with_step_runner(Arc::new(ScriptStepRunner::new()))
         .with_reconcile_budget(budget)
         .with_clock(Arc::new(move || now));
     (engine, supervisor)
@@ -613,6 +615,7 @@ fn restart_adopts_a_ready_attempt_as_resumable_and_the_next_step_continues_it() 
     );
     let engine_a = AttemptEngine::new(projects.clone(), Arc::clone(&durable), root.join("repos"), root.join("runs"))
         .with_runtime_supervisor(Arc::new(FakeSupervisor::new()))
+        .with_step_runner(Arc::new(ScriptStepRunner::new()))
         .with_clock(Arc::new(|| 1000));
     let begun = engine_a
         .begin(&begin_intent("ctl", &oid, vec![]), OperationId::new(), OperationId::new())

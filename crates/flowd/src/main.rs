@@ -149,6 +149,46 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // `execution-profiles-limits`: the named profiles every attempt runs
+    // under, what this runtime can enforce of them, and how many `ci-small`
+    // attempts this host fits after the authority reserve. Logged, never
+    // hard-coded: a fixed slot count that oversubscribes is the failure
+    // this line exists to prevent.
+    let execution_profiles = match forge_flowd::profile_limits::ExecutionProfiles::from_config(
+        &config.execution_profiles,
+    ) {
+        Ok(profiles) => profiles,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    {
+        use forge_flowd::execution::StepRunner;
+        let capabilities = forge_flowd::execution::ConfinedStepRunner.capabilities();
+        eprintln!(
+            "flowd: execution profiles {}; runtime enforces pids-limit={} storage-quota={} ({})",
+            execution_profiles.names().join(", "),
+            capabilities.pids_limit,
+            capabilities.storage_quota,
+            capabilities.detail
+        );
+        for name in execution_profiles.names() {
+            if let Err(why) =
+                forge_flowd::profile_limits::admit(&execution_profiles, name, &capabilities)
+            {
+                eprintln!("flowd: {why}");
+            }
+        }
+        let host = forge_flowd::profile_limits::HostCapacity::measure(&config.run_root);
+        let hint = forge_flowd::profile_limits::concurrency_hint(
+            host,
+            config.authority_reserve,
+            &forge_flowd::profile_limits::ci_small(),
+        );
+        eprintln!("flowd: host capacity for ci-small: {hint}");
+    }
+
     let durable_dir = config
         .durable_root
         .clone()
@@ -400,6 +440,7 @@ fn main() -> ExitCode {
     let gate_policy_path = policy_path.clone();
     let gate_session_store = shared_session_store.clone();
     let gate_durable = durable.clone();
+    let gate_execution_profiles = execution_profiles.clone();
     let gate_context_for_request = move || {
         let policy_cfg = forge_flowd::config::load_policy_config(&gate_policy_path);
         let policy = policy_cfg
@@ -438,6 +479,7 @@ fn main() -> ExitCode {
             durable: gate_durable.clone(),
             legacy_listener_mode: Some(legacy_mode),
             session_store: gate_session_store.clone(),
+            execution_profiles: gate_execution_profiles.clone(),
             ..forge_flowd::gate::GateContext::default()
         }
     };
@@ -506,7 +548,8 @@ fn main() -> ExitCode {
                 config.repos_root.clone(),
                 config.run_root.clone(),
             )
-            .with_install_profile(install_profile),
+            .with_install_profile(install_profile)
+            .with_execution_profiles(execution_profiles.clone()),
         );
 
         if let Err(e) = engine.reconcile() {

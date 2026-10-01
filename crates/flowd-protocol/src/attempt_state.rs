@@ -25,6 +25,10 @@ pub enum StopCause {
     /// Final cleanup of a finished attempt failed; no passing evidence may
     /// be issued for it.
     CleanupFailed,
+    /// Cumulative retained output exceeded the execution profile's
+    /// `output_retained_bytes` (`execution-profiles-limits`). Execution is
+    /// stopped and this is recorded only after confirmed termination.
+    OutputLimitExceeded,
 }
 
 impl StopCause {
@@ -37,6 +41,7 @@ impl StopCause {
             Self::LeaseExpired => "lease_expired",
             Self::Superseded => "superseded",
             Self::CleanupFailed => "cleanup_failed",
+            Self::OutputLimitExceeded => "output_limit_exceeded",
         }
     }
 }

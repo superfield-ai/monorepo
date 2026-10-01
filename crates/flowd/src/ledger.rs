@@ -39,6 +39,12 @@ pub struct RunLedgerLine {
     /// in the ledger itself, so a later protected merge policy can refuse it.
     #[serde(default)]
     pub profile: forge_flowd_protocol::InstallProfile,
+    /// The named execution profile whose limits confined the step
+    /// (`execution-profiles-limits`); the v1 `run_step` path, confined by
+    /// the caller's sandbox rather than a profile, records
+    /// `crate::profile_limits::UNPROFILED`.
+    #[serde(default)]
+    pub execution_profile: String,
 }
 
 /// Append `line` to `<log_root>/runs.jsonl`, creating the file (mode `0600`,
@@ -238,6 +244,7 @@ mod tests {
             secrets: vec![],
             network: true,
             profile: Default::default(),
+            execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
         };
         append(&dir, &line).unwrap();
         let text = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
@@ -270,6 +277,7 @@ mod tests {
             secrets: vec![],
             network: false,
             profile: Default::default(),
+            execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
         };
         append(&dir, &line("run-1")).unwrap();
         append(&dir, &line("run-2")).unwrap();
@@ -298,6 +306,7 @@ mod tests {
                 secrets: vec![],
                 network: false,
                 profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             },
         )
         .unwrap();
@@ -326,6 +335,7 @@ mod tests {
                 secrets: vec![],
                 network: false,
                 profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             },
         )
         .unwrap();
@@ -354,6 +364,7 @@ mod tests {
                 secrets: vec![],
                 network: false,
                 profile: Default::default(),
+                execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             },
         )
         .unwrap();

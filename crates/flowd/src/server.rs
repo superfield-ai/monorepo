@@ -686,6 +686,16 @@ fn resolve_run_step(
     // caller can opt out of.
     let scrubbed_stdout = secrets::scrub(&spawned.stdout, &resolved_secrets);
     let mut stderr = secrets::scrub(&spawned.stderr, &resolved_secrets);
+    if spawned.output_exhausted {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "{}: retained output exceeded {} bytes; the step was stopped\n",
+            crate::output::OUTPUT_LIMIT_EXCEEDED,
+            crate::output::DEFAULT_MAX_OUTPUT_BYTES
+        ));
+    }
     if let Some(warning) = cache_warning {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
@@ -710,6 +720,7 @@ fn resolve_run_step(
         secrets: request.secrets.clone(),
         network: granted.network(),
         profile: roots.profile,
+        execution_profile: crate::profile_limits::UNPROFILED.to_string(),
     };
     if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
         eprintln!("flowd: could not append to the run ledger: {e}");

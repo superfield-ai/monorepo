@@ -68,6 +68,7 @@ impl StepRunner for TestRunner {
             } else {
                 Some(command.to_string())
             },
+            output_exhausted: false,
         })
     }
 }
