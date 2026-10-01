@@ -1,0 +1,72 @@
+{
+  "name": "collab-markdown",
+  "runtimeVersion": "1",
+  "entities": [
+    {
+      "name": "Document",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "title", "type": "text", "required": true },
+        { "name": "body", "type": "markdown" },
+        { "name": "headings", "type": "list", "of": "text" }
+      ]
+    }
+  ],
+  "session": { "shared": true, "model": "document" },
+  "views": {
+    "editor": { "type": "editor", "entity": "Document", "fields": ["title", "body"] },
+    "docList": { "type": "list", "entity": "Document", "columns": ["title"], "rowAction": "open" }
+  },
+  "surfaces": {
+    "desktop": {
+      "component": "stack",
+      "props": { "direction": "row", "gap": "lg", "align": "stretch" },
+      "children": [
+        {
+          "component": "list",
+          "bind": "session.documents",
+          "props": { "columns": ["title"], "rowAction": "open", "label": "Documents", "width": "narrow" }
+        },
+        {
+          "component": "stack",
+          "props": { "direction": "column", "gap": "sm", "grow": true },
+          "children": [
+            { "component": "markdown-editor", "bind": "Document.body", "props": { "label": "Editor" } },
+            { "component": "action", "action": "save", "props": { "label": "Save", "variant": "primary" } }
+          ]
+        },
+        {
+          "component": "markdown-preview",
+          "bind": "Document.body",
+          "props": { "label": "Preview", "grow": true }
+        }
+      ]
+    },
+    "mobile": {
+      "component": "stack",
+      "props": { "direction": "column", "gap": "sm", "density": "compact" },
+      "children": [
+        { "component": "heading", "props": { "text": "Documents", "level": 2 } },
+        {
+          "component": "list",
+          "bind": "session.documents",
+          "props": { "columns": ["title"], "rowAction": "open", "density": "compact" }
+        },
+        { "component": "markdown-editor", "bind": "Document.body", "props": { "label": "Edit", "density": "compact" } },
+        { "component": "action", "action": "save", "props": { "label": "Save", "variant": "primary", "fullWidth": true } },
+        { "component": "markdown-preview", "bind": "Document.body", "props": { "label": "Preview", "collapsible": true } }
+      ]
+    }
+  },
+  "actions": [
+    { "name": "save", "capability": "entity.save", "entity": "Document" },
+    { "name": "steer", "capability": "studio.steer" },
+    { "name": "publish", "capability": "studio.publish" }
+  ],
+  "roles": {
+    "viewer": ["editor", "docList"],
+    "editor": ["editor", "docList", "save"],
+    "reviewer": ["editor", "docList", "steer"],
+    "operator": ["editor", "docList", "steer", "publish"]
+  }
+}

@@ -1,0 +1,45 @@
+# ADR 0002: Provider credentials and broker trust
+
+**Status:** Proposed — provider sandbox validation pending.
+**Date:** 2026-09-28
+**Scope:** [PRD P1–P3](../prd.md), review findings 4 and 9.
+
+## Context
+
+The core cannot both avoid networking/vendor parsing and directly run arbitrary provider mint APIs. Provider TTL and revocation semantics also differ from a local lease. An application JWT may authorize more than a particular installation-token request.
+
+## Decision
+
+Separate a trusted provider broker from disposable execution guards. Core retains root key material and offers only typed, policy-checked provider authentication operations tied to a durable mint intent. The broker handles TLS/SDK/JSON and transient provider authorization; it receives no KEK. It is in the trusted computing base because provider authentication and response interpretation can exceed one lease's authority. Isolate brokers by provider identity/UID, with fixed endpoints and constrained upstream accounts. A generic arbitrary signing endpoint is forbidden.
+
+Proposed conceptual adapter contract (not an implemented Rust API):
+
+- `capabilities(identity)` returns supported scopes, minimum/maximum lifetime, revocation mode, rotation support, and authentication authority.
+- `mint(intent)` takes operation ID, configured identity, normalized requested scope, requested upstream lifetime, and deadline; returns secret bytes in a protected buffer, actual expiry/scope, provider handle, and assurance about scope validation.
+- `revoke(handle, operation_id)` returns confirmed, pending, unsupported, or failed, including provider propagation limits.
+- `inspect(handle)` reconciles ambiguous outcomes where supported.
+- `stage_rotation`, `canary`, `retire` are optional capabilities with explicit unsupported errors.
+
+Calls have bounded timeouts and cancellation. Never put secrets in Debug/Display/error text. No shared mutable SDK client may bypass per-identity limits. Idempotency applies only where the provider supports it; non-idempotent mint timeouts produce an unknown outcome and maximum possible exposure window. Core validates normalized broker results against the reserved intent, but cannot independently prove a lying broker's upstream claims; sandbox conformance and broker trust are necessary.
+
+| Reference adapter | Authentication boundary | Expiry and revocation |
+|---|---|---|
+| GitHub App installation token | Core signs a bounded App JWT; trusted broker exchanges it for selected installation/repository permissions. The App JWT itself has broader mint authority than the returned token. | Installation tokens expire after one hour; record provider response expiry. Requesting a five-minute local lease does not shorten upstream token validity. Implement provider token revocation and report outcome. |
+| AWS STS AssumeRole | Core constructs/signs only the configured STS request; broker transports it. Role/session policy constrains resulting permissions. Do not expose a general AWS request signer. | AssumeRole supports a minimum 900-second duration. Treat individual immediate revocation as unsupported unless a tested adapter demonstrates otherwise; broader provider controls may affect multiple sessions. |
+
+Use GitHub App as the first real proxy integration and AWS STS as the second contract validation. An AWS execution path additionally needs a separately validated SigV4 injection adapter; generic header injection is not sufficient. SSH certificates and database users are later adapters, not claimed support.
+
+For both adapters, store `local_expires_at` and `provider_expires_at` separately. Local default lease is five minutes, but policy must explicitly allow the provider exposure window (e.g. one hour for the GitHub reference path). If it does not, reject issuance rather than truncate reported expiry. Local revocation immediately denies subsequent managed authorization; it does not assert that a copied token is invalid upstream. Guard exit requests revocation, while provider status and residual expiry remain visible.
+
+## Consequences and alternatives
+
+This expands trust beyond the sealed core, explicitly replacing the original claim that all network-facing processes hold only narrow leases. Putting SDKs in core would instead enlarge core's parser/network surface. Unconstrained signing or giving roots to disposable guards would defeat the boundary. Providers without constrained expiring derivatives are Tier 0 candidates only, unless a new reviewed design supplies suitable semantics.
+
+## Validation
+
+Mock fixtures for shape/error handling plus live sandbox tests for both providers: allowed scope, escalation refusal, provider TTL, expiry, duplicate/ambiguous mint, provider revocation, core audit before release, and no root exposure to execution guards. Demonstrate the broker's broader authority in the threat model rather than assuming away that risk.
+
+## Primary references
+
+- [GitHub installation token generation and expiry](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+- [AWS AssumeRole duration and session policy](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html)

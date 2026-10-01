@@ -1,0 +1,7 @@
+[package]
+name = "melt-flow"
+description = "Graph runner speaking the flowd wire protocol. Replaces LangGraph and Temporal."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

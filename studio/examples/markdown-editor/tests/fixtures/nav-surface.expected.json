@@ -1,0 +1,42 @@
+{
+  "verdict": "accept",
+  "diagnosticKinds": [],
+  "accessibility": {
+    "outline": {
+      "present": true,
+      "role": null,
+      "accessibleName": null,
+      "entryCount": 4,
+      "entryRole": "button",
+      "entriesOperable": true
+    },
+    "fallback": {
+      "present": false,
+      "kind": null
+    }
+  },
+  "capabilityIntents": [
+    {
+      "token": "entity.save",
+      "target": "Document"
+    },
+    {
+      "token": "view.navigate",
+      "target": "Document"
+    }
+  ],
+  "propagation": {
+    "crossActor": true,
+    "stateChange": "nav.headingId",
+    "surfacePropagated": true,
+    "operatedBySecondActor": true,
+    "roundTrip": true,
+    "observedValue": "h2",
+    "journey": {
+      "targetEntryIndex": 1,
+      "targetEntryText": "Overview",
+      "expectedValue": "h2",
+      "ops": ["A:spec-op", "server:broadcast", "B:nav@targetEntryIndex", "server:broadcast", "A:observe"]
+    }
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "name": "operator-console-shell",
+  "runtimeVersion": "1",
+  "entities": [
+    {
+      "name": "Task",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "title", "type": "text", "required": true },
+        { "name": "status", "type": "enum", "options": ["defined", "running", "graded", "closed"] }
+      ]
+    },
+    {
+      "name": "Variant",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "name", "type": "text", "required": true },
+        { "name": "quality", "type": "number" },
+        { "name": "completeness", "type": "number" },
+        { "name": "status", "type": "enum", "options": ["created", "observed", "graded", "retained", "dropped"] }
+      ]
+    },
+    {
+      "name": "Grade",
+      "fields": [
+        { "name": "id", "type": "id" },
+        { "name": "variantId", "type": "id" },
+        { "name": "axis", "type": "enum", "options": ["quality", "completeness"] },
+        { "name": "score", "type": "number" },
+        { "name": "evidence", "type": "text" }
+      ]
+    }
+  ],
+  "surfaces": {
+    "desktop": {
+      "component": "stack",
+      "props": { "direction": "column", "gap": "md" },
+      "children": [
+        { "component": "heading", "props": { "text": "Operator Console", "level": 1 } },
+        { "component": "text", "props": { "text": "Booting the operator console…", "muted": true } }
+      ]
+    }
+  },
+  "actions": [
+    { "name": "save", "capability": "entity.save" },
+    { "name": "promote", "capability": "surface.promote", "entity": "Variant" }
+  ],
+  "roles": {
+    "operator": ["save", "promote"]
+  }
+}

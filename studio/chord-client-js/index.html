@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Superfield — Chord Client (Alpine)</title>
+
+    <!--
+      NO BUILD STEP (architecture §2). The browser loads ES modules directly. The
+      retired Lit fabric client mapped the "lit" specifier here; this Alpine client maps
+      only "alpinejs" (served from /node_modules as a plain, self-contained ESM bundle).
+      Everything else the runtime imports is relative ("../chord-runtime-js/*.js",
+      "./*.js"), so it resolves without a map. The framework-neutral core (validator /
+      registry / compat / store) is REUSED verbatim from ../chord-runtime-js (relocated
+      from the retired fabric/ by #74) — only the Lit rendering is rewritten here as
+      Alpine + HTML <template>s.
+    -->
+    <script type="importmap">
+      {
+        "imports": {
+          "alpinejs": "/node_modules/alpinejs/dist/module.esm.js"
+        }
+      }
+    </script>
+
+    <link rel="stylesheet" href="/chord-client-js/styles.css" />
+  </head>
+  <body>
+    <a class="sf-skip" href="#app">Skip to content</a>
+
+    <!-- Alpine-bound, visually-hidden status live-region. Alpine is the reactive host
+         for this page (it replaces Lit): $store.sf is updated on every publish(), and
+         the render loop itself is driven by an Alpine effect over $store.sf.tick. -->
+    <div
+      class="sf-sr"
+      x-data
+      aria-live="polite"
+      x-text="$store.sf ? ('surface ' + $store.sf.healMode + ' — render ' + $store.sf.renderCount + ($store.sf.ok ? ' — ok' : ' — ' + $store.sf.diagnostics + ' diagnostics')) : ''"
+    ></div>
+
+    <!-- The runtime compiles the active surface into this host. Marked x-ignore so
+         Alpine leaves the dynamically-mounted surface alone (the primitives manage
+         their own reactive updates via the runtime's refreshBindings). The
+         ?session/?actor/?role/?seed/?token query params are read by runtime.js. -->
+    <main id="app" role="main" aria-label="Application surface" x-ignore></main>
+
+    <!-- ==================================================================
+         The 19 primitive <template>s, keyed on the protocol §3.4 component
+         names (registry.COMPONENT_NAMES). The runtime clones the matching
+         shell for each surface node and fills it (see primitives.js). Text is
+         ALWAYS written via textContent / text nodes — NEVER innerHTML of
+         untrusted spec/document content (C5 no-raw-HTML).
+         ================================================================== -->
+    <div id="sf-templates" hidden aria-hidden="true">
+      <!-- layout: container / stack / grid expose a slot for compiled children -->
+      <template id="sf-t-container">
+        <div data-sf-component="container">
+          <section class="sf-box" role="group">
+            <p class="sf-label" data-hook="label" hidden></p>
+            <div class="sf-slot" data-hook="slot"></div>
+          </section>
+        </div>
+      </template>
+      <template id="sf-t-stack">
+        <div data-sf-component="stack" data-hook="slot"></div>
+      </template>
+      <template id="sf-t-grid">
+        <div data-sf-component="grid" data-hook="slot"></div>
+      </template>
+
+      <!-- text -->
+      <template id="sf-t-text"><p data-sf-component="text"></p></template>
+      <template id="sf-t-heading"><div data-sf-component="heading" role="heading"></div></template>
+      <template id="sf-t-badge"><span data-sf-component="badge"><span class="sf-badge" role="status" data-hook="text"></span></span></template>
+
+      <!-- collections -->
+      <template id="sf-t-key-value"><div data-sf-component="key-value"></div></template>
+      <template id="sf-t-list"><div data-sf-component="list"></div></template>
+      <template id="sf-t-data-table"><div data-sf-component="data-table"></div></template>
+
+      <!-- nav. outline HOST carries NO role/aria-label (mirrors the Lit <sf-outline>
+           host): the accessible <nav role=navigation> + aria-label live INSIDE, so
+           the conformance probe reads role=null / accessibleName=null off the host,
+           exactly as it did for fabric. -->
+      <template id="sf-t-outline"><div data-sf-component="outline"></div></template>
+      <template id="sf-t-tree"><div data-sf-component="tree"></div></template>
+      <template id="sf-t-timeline"><div data-sf-component="timeline"></div></template>
+
+      <!-- chart -->
+      <template id="sf-t-chart"><div data-sf-component="chart"></div></template>
+
+      <!-- markdown -->
+      <template id="sf-t-markdown-editor"><div data-sf-component="markdown-editor"></div></template>
+      <template id="sf-t-markdown-preview"><div data-sf-component="markdown-preview"></div></template>
+
+      <!-- form -->
+      <template id="sf-t-form"><div data-sf-component="form"></div></template>
+      <template id="sf-t-field"><div data-sf-component="field"></div></template>
+
+      <!-- controls -->
+      <template id="sf-t-action"><div data-sf-component="action"></div></template>
+      <template id="sf-t-placeholder"><div data-sf-component="placeholder"></div></template>
+    </div>
+
+    <script type="module" src="/chord-client-js/runtime.js"></script>
+  </body>
+</html>

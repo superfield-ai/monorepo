@@ -38,13 +38,14 @@ services:
   migrate:
     # Run migrations against the dev Postgres instance.
     # docker compose run --rm migrate
-    image: oven/bun:1
+    image: rust:1
     working_dir: /app
     environment:
       DATABASE_URL: postgres://superfield:superfield@db:5432/superfield
+      CARGO_TARGET_DIR: /tmp/target
     volumes:
       - .:/app:ro
-    command: ["bun", "packages/db/migrate.ts", "up"]
+    command: ["cargo", "run", "--quiet", "-p", "superfield", "--", "migrate"]
     depends_on:
       db:
         condition: service_healthy

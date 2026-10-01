@@ -43,11 +43,11 @@ GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pus
 |---|---|---|
 | `monorepo` | `melt`, `platform`, `chord` (normative contract), `studio` (Rust Chord server, client, Vamp), `ccsd`, `fastenv`, `sharp`, `nexum`, `wham`, one Cargo workspace | One forgectl plan, one group per product |
 | `ctl` | `forgectl`, `workctl`, `flowd` | Its own plan, released by tag, pinned by the monorepo |
-| `blueprint` | Rules, validator, audit model research | Its own plan, released by tag, pinned by the monorepo |
+| `blueprint` | Rules, validator, audit model research | Own repository and plan. Not mounted here. |
 
-`ctl` stays external because the harness must not live inside the tree it manages. A broken commit there would break the tool needed to fix it. `blueprint` stays external because it is consumed as versioned rule data with its own research track. Everything Melt compiles against, including `wham`, is inside the workspace.
+`ctl` stays external because the harness must not live inside the tree it manages. A broken commit there would break the tool needed to fix it. `blueprint` stays external because it is consumed as rule data with its own research track. This repository holds no copy and no pointer. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
 
-The move into `monorepo` uses `git filter-repo` so each product keeps its history. The same change deletes `packages/`, `orchestrator/`, `sf-connector`, `sf-notify`, `sf-cli`, and the `superfield` single-binary crate. `sf-serve`, `sf-auth`, `sf-db`, and `sf-deploy` stay until their shapes are lifted into Melt, then they go. `chord-server-ts` retires once `chord-server-rs` passes the full vector set. The standalone `fastenv`, `credd`, and `platform` repositories are archived after import.
+The move into `monorepo` uses `git subtree add`, so each product keeps its history under its own directory. `git-filter-repo` is not installed here and is not needed. Imported on 30 September 2026 on branch `consolidate-superfield`: `melt`, `platform`, `ccsd`, `wham`, and `studio`. Each is its own Cargo workspace root until a feature unifies them. Cleanup decision: `sf-connector` and `sf-notify` have no dependents today, but `docs/architecture.md` presents them as the PRD-required connector and notification seams. They stay until the owner decides to drop those seams. `sf-cli` and the `superfield` single-binary crate stay, because the daemon and `superfield migrate` use them. The retired TypeScript layer in `packages/` and `orchestrator/` is deleted. `sharp` now ships its own `ts-bridge/` for TypeScript semantic merge, and `superfield migrate` replaces the TypeScript migrator. The Studio web control panel (`packages/control`) was retired with it and is replaced by Chord surfaces rendered by Wham. The Bun, Vitest, ESLint, and Prettier configuration and the workflows that served only them are gone. Branch protection on GitHub still lists six deleted contexts, so a repository admin must update it.
 
 Inside the workspace a dependency lint reads each product's allowed dependencies and fails CI on any other link. That is how "Melt links no sibling crate" stays a test instead of a convention.
 
@@ -95,7 +95,7 @@ Rules that keep the loop honest:
 - A design, a stub, or a canned gRPC reply is not implementation evidence.
 - Local `flowd` under the developer's uid produces advisory evidence only. Say so in the plan record.
 - A lost outcome is `Unknown`, never success.
-- The monorepo pins `ctl` and `blueprint` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
+- The monorepo pins `ctl` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
 - Keep `tests/git_roundtrip.sh` green through every migration.
 
 ## 5. Sequence
@@ -106,7 +106,7 @@ Each stage names the customer outcome, the owning product for the gap, and the e
 
 Owner: `platform`, `melt`, and `ctl`.
 
-1. Import `melt`, `platform`, `studio`, `ccsd`, and `wham` into `monorepo` with `git filter-repo`. Delete the retired TypeScript layer and the dead `sf-*` crates in the same change. Make the workspace build. Archive the source repositories.
+1. Import `melt`, `platform`, `studio`, `ccsd`, and `wham` into `monorepo` with `git subtree add`. Done on branch `consolidate-superfield`, not yet merged. Also done: the Chord contract moved to a top-level `chord`, with a symlink at `studio/chord` so the studio code keeps working. Melt's review-remediation branch is merged. The Melt Wham demo is back in the Melt workspace. `scripts/check-product-deps.py` fails CI when a Cargo path dependency crosses a product boundary, and only Melt may link Wham. Still open: unify the Cargo workspaces. Unification is not mechanical. Melt and CCSD are Apache-2.0 and the root is unlicensed, so workspace inheritance would relicense them. One lockfile would also force every product onto one set of dependency versions. Decide licensing and version policy first. Until then each product is its own workspace, and one CI command runs each. Archive the source repositories last, after the owner approves.
 2. Create the monorepo forgectl plan by running the first `forgectl add-feature` from the monorepo root. There is no `init`. Add a `.forgectl.yaml` naming the workspace test command plus `bash platform/tests/git_roundtrip.sh` as the CI command. Create one group per product. Import the open features from `ctl.plan` that belong to products, not to the harness.
 3. Add the dependency lint and make it part of CI.
 4. File the first three features: `melt-contribution-rule`, `melt-http-seam`, `loop-acceptance-one`.
@@ -189,7 +189,7 @@ Every feature in the monorepo, `ctl`, or `blueprint` plan that Platform depends 
 
 1. Which Platform customer action and observable outcome does it serve?
 2. Which part is Platform policy, which is reusable Melt behaviour, and which lower tool owns the missing capability?
-3. Which other features, and which `ctl` or `blueprint` tags, block it?
+3. Which other features, and which `ctl` tag, block it?
 4. What end-to-end test proves it, including authority and failure behaviour?
 5. Was the work executed through `workctl` and `flowd`, and was the evidence advisory or protected?
 
@@ -199,9 +199,30 @@ A feature that cannot answer question 5 with "protected" is not a release featur
 
 - Claim the dogfood loop is active before Stage 0 exits.
 - Claim CCSD-backed identity before CCSD has code and a verified CLI release.
-- Depend on an unmerged branch or an untagged `ctl` or `blueprint` revision as a release path.
+- Depend on an unmerged branch or an untagged `ctl` revision as a release path.
 - Open pull requests or issues on GitHub. The forge is `forgectl`; GitHub is a mirror.
 - Copy a sibling's stub into Platform or Melt to close a milestone.
 - Rewrite TLS, cryptography, JSON, HTTP, QUIC, or another mature ubiquitous library. Buy small, own the layers above.
 - Frame JavaScript UI frameworks as the alternative to Wham. Wham is the starting point.
 - Extend a review remediation branch indefinitely instead of merging and filing the remainder.
+
+## Appendix: customer milestones
+
+Platform's customer-facing milestones, merged here from the former `platform/docs/plan.md`. Each must be usable by itself. The stages in section 5 say in what order the upstream work unblocks them. M0B is Stage 0 and the start of Stage 1. M1 is Stage 2. M1B and M2 are Stage 3. M3, M5, and M6 are Stage 4. M4, M7, and M8 are Stage 5. M9 is Stage 6.
+
+| Milestone | Deliverable | Exit gate |
+|---|---|---|
+| M0 — local Git forge | Create a bare repo; authenticated push and fetch on loopback; explicit development limits | End-to-end push and clone of the same commit; unauthorized access rejected |
+| M0B — engineering bootstrap | Align Melt's framework role and upstream contribution rules; create Platform's forgectl plan; configure workctl and flowd; identify Melt migrations for the M0 Git prototype | One small Platform change runs through plan, agent execution, CI evidence, and merge; its upstream and Platform revisions are recorded |
+| M1 — agent onboarding | Browser installation key and deterministic pairing URL; agent discovery document; signed CLI release; CCSD key integration; one-time challenge claim; principal and recovery | Claimed agent can authenticate with proof of possession; replay, conflicting key, expired address, and lost-browser recovery are exercised |
+| M1B — usage billing | Metered price catalog and idempotent ledger; pay-as-you-go checkout; optional $10 repayable advance eligibility and acceptance | Replayed work bills once, no subscription charges exist, ineligible accounts can pay as they go, and accepted advances show amount owed |
+| M2 — hosted Git ingress | Tenant identity, repo ACLs, TLS edge, streaming Git transport, quotas, durable audit, backup/restore, protected refs | Cross-tenant denial, push/fetch recovery, and abuse/size tests on deployed infrastructure |
+| M3 — projects and service requests | Stable IDs, source SHA pinning, idempotent audit/CI/task/deploy requests, status and artifacts | Retries do not duplicate work; every result resolves to exact source and policy versions |
+| M4 — Blueprint audit | Deterministic rule evaluation first; evidence viewer; agent-assisted review with grounded rule retrieval | A known fixture produces correct rule IDs and source locations; model findings are labeled and reproducible |
+| M5 — CI and forge | `flowd` protected execution, `forgectl` plan/gates, stand-alone CI product path | Green result tied to exact SHA and workflow digest; stale/replayed claims rejected |
+| M6 — on-demand tasks | FastEnv start/stop, resource limits, artifacts, CCSD grants, supported agent CLI images | Isolated task completes, expires, and cannot reach another project or unauthorized secret |
+| M7 — app hosting | OCI, Postgres, and FastEnv service modes; health, rollback, telemetry; Melt manifest | Deployment survives restart, rolls back, and exposes tenant-scoped telemetry |
+| M8 — generative company UI | Versioned API and Chord catalogs, agent-authored specs, Vamp publication gate, role-scoped rendering | A company-specific surface passes schema, action, cross-actor, accessibility, and mobile/desktop checks; unprivileged actions fail |
+| M9 — expert model | Blueprint-derived distillation and evaluations, with explicit training rights | Grounded answers cite versioned rules and pass architecture evaluation; tenant data policy verified |
+
+M0 is implemented only as a local development prototype. M1, M1B, and M2 are release barriers before accepting customer code at `superfield.co`. The M1 design cannot be claimed CCSD-backed until CCSD provides the key operation and a verified CLI release exists.

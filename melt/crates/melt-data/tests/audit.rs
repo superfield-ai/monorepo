@@ -1,0 +1,383 @@
+//! Audit-first access against real Postgres: the entry exists before the data is touched, and if it
+//! cannot be written the access is refused.
+
+use melt_core::Redacted;
+use melt_cred::kms::Kms;
+use melt_data::audit::{apply_audit, AuditLog};
+use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::registry::{Accessor, DataError, Registry};
+use melt_data::schema::apply_app;
+use melt_pg::{ConnectOptions, Connection, Pool};
+use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: user.into(),
+        password: Redacted::new(pw.into()),
+        database: db.into(),
+        timeout: Some(Duration::from_secs(30)),
+    }
+}
+
+struct Env {
+    pg: TestPg,
+    audit: Arc<AuditLog>,
+}
+
+impl Env {
+    fn new() -> Env {
+        let pg = start();
+        let roles = default_roles()
+            .into_iter()
+            .map(|r| (r, Redacted::new("pw".to_string())))
+            .collect();
+        run(&InitPlan {
+            admin: opts(&pg, USER, &pg.password, DATABASE),
+            roles,
+        })
+        .unwrap();
+        apply_app(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap(),
+        )
+        .unwrap();
+        apply_audit(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+        )
+        .unwrap();
+        let kms = Arc::new(Kms::new(vec![(1, [8u8; 32])]).unwrap());
+        let audit = Arc::new(AuditLog::new(
+            Pool::new(opts(&pg, "audit_w", "pw", "superfield_audit"), 2),
+            kms,
+        ));
+        Env { pg, audit }
+    }
+
+    fn registry(&self, audit: Arc<AuditLog>) -> Registry {
+        Registry::new(
+            Pool::new(opts(&self.pg, "app_rw", "pw", "superfield_app"), 3),
+            audit,
+        )
+    }
+
+    /// Audit rows as the admin sees them: (action, actor_id, actor_kind, resource_type, result).
+    fn audit_rows(&self) -> Vec<Vec<Option<String>>> {
+        let mut c =
+            Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_audit"))
+                .unwrap();
+        c.query("select action, actor_id, actor_kind, resource_type, result, resource_id from audit_log order by id", &[]).unwrap().rows
+    }
+
+    fn app_admin(&self) -> Connection {
+        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_app")).unwrap()
+    }
+}
+
+fn analyst() -> Accessor {
+    Accessor::user("analyst-7", Some("quarterly review of churned accounts"))
+}
+
+/// An audit log whose store is unreachable.
+fn broken_audit(env: &Env) -> Arc<AuditLog> {
+    let mut o = opts(&env.pg, "audit_w", "pw", "superfield_audit");
+    o.port = 1;
+    Arc::new(AuditLog::new(
+        Pool::new(o, 1),
+        Arc::new(Kms::new(vec![(1, [8u8; 32])]).unwrap()),
+    ))
+}
+
+#[test]
+fn every_access_is_recorded_before_it_returns() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
+    let id = reg
+        .create(&analyst(), "note", &json!({"t":"x"}), None)
+        .unwrap();
+    reg.get(&analyst(), &id).unwrap().unwrap();
+    assert!(reg
+        .update(&Accessor::agent("bot-1", None), &id, &json!({"t":"y"}), 1)
+        .unwrap());
+    reg.reencrypt_stale(&Accessor::system("rotation"), "note")
+        .unwrap();
+
+    let rows = env.audit_rows();
+    let summary: Vec<(String, String, String, String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].clone().unwrap(),
+                r[1].clone().unwrap(),
+                r[2].clone().unwrap(),
+                r[3].clone().unwrap(),
+                r[4].clone().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary[1..4],
+        [
+            (
+                "create".into(),
+                "analyst-7".into(),
+                "user".into(),
+                "note".into(),
+                "allowed".into()
+            ),
+            (
+                "read".into(),
+                "analyst-7".into(),
+                "user".into(),
+                "note".into(),
+                "allowed".into()
+            ),
+            (
+                "update".into(),
+                "bot-1".into(),
+                "agent".into(),
+                "note".into(),
+                "allowed".into()
+            ),
+        ]
+    );
+    assert_eq!(
+        rows[1][5].as_deref(),
+        Some(id.as_str()),
+        "the entry names the resource"
+    );
+    // reencrypt_stale on a type with nothing sensitive does no work and writes no entry.
+    assert_eq!(summary.len(), 4);
+}
+
+#[test]
+fn justifications_are_encrypted_in_the_audit_store() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
+    let id = reg.create(&analyst(), "note", &json!({}), None).unwrap();
+    reg.get(&analyst(), &id).unwrap();
+
+    let mut c =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let all = c
+        .query(
+            "select string_agg(coalesce(justification, ''), '|') from audit_log",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert!(
+        !all.contains("quarterly review") && !all.contains("churned"),
+        "no plaintext reason at rest: {all}"
+    );
+    let stored = c
+        .query(
+            "select justification from audit_log where action = 'read'",
+            &[],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    assert_eq!(
+        env.audit.open_justification(&stored).unwrap(),
+        "quarterly review of churned accounts"
+    );
+}
+
+#[test]
+fn if_the_audit_store_is_down_access_is_refused_and_nothing_happens() {
+    let env = Env::new();
+    let good = env.registry(env.audit.clone());
+    good.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
+    let id = good
+        .create(&analyst(), "note", &json!({"t":"original"}), None)
+        .unwrap();
+    let rows_before = env.audit_rows().len();
+
+    let blind = env.registry(broken_audit(&env));
+    assert!(
+        matches!(
+            blind.get(&analyst(), &id),
+            Err(DataError::AuditUnavailable(_))
+        ),
+        "read refused"
+    );
+    assert!(
+        matches!(
+            blind.create(&analyst(), "note", &json!({"t":"new"}), None),
+            Err(DataError::AuditUnavailable(_))
+        ),
+        "create refused"
+    );
+    assert!(
+        matches!(
+            blind.update(&analyst(), &id, &json!({"t":"changed"}), 1),
+            Err(DataError::AuditUnavailable(_))
+        ),
+        "update refused"
+    );
+
+    // Nothing was created or changed, and no audit row appeared from the failed attempts.
+    let mut app = env.app_admin();
+    assert_eq!(
+        app.query("select count(*)::int from entities", &[])
+            .unwrap()
+            .rows[0][0]
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        app.query("select properties->>'t', version::text from entities", &[])
+            .unwrap()
+            .rows[0],
+        vec![Some("original".into()), Some("1".into())]
+    );
+    assert_eq!(env.audit_rows().len(), rows_before);
+}
+
+#[test]
+fn probing_for_ids_leaves_a_denied_trace() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    let ghost = "00000000-0000-0000-0000-000000000001";
+    assert!(reg.get(&analyst(), ghost).unwrap().is_none());
+    let rows = env.audit_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0][0].as_deref(),
+            rows[0][3].as_deref(),
+            rows[0][4].as_deref(),
+            rows[0][5].as_deref()
+        ),
+        (Some("read"), Some("unknown"), Some("denied"), Some(ghost))
+    );
+}
+
+#[test]
+fn the_entry_exists_even_when_the_read_itself_then_fails() {
+    let env = Env::new();
+    let kms = Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap());
+    let reg = env.registry(env.audit.clone()).with_kms(kms);
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "person",
+        &json!({"type":"object"}),
+        &["ssn"],
+        Some("key-person"),
+    )
+    .unwrap();
+    let id = reg
+        .create(&analyst(), "person", &json!({"ssn":"x"}), None)
+        .unwrap();
+    env.app_admin().query("update entities set properties = jsonb_set(properties, '{ssn}', '\"plain\"') where id = $1::uuid", &[Some(&id)]).unwrap();
+    assert!(matches!(
+        reg.get(&analyst(), &id),
+        Err(DataError::Corrupt(_))
+    ));
+    let reads: Vec<_> = env
+        .audit_rows()
+        .into_iter()
+        .filter(|r| r[0].as_deref() == Some("read"))
+        .collect();
+    assert_eq!(reads.len(), 1, "the failed read was audited first");
+}
+
+#[test]
+fn the_audit_role_cannot_read_edit_or_erase_its_own_log() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
+    reg.create(&analyst(), "note", &json!({}), None).unwrap();
+    let mut w = Connection::connect(&opts(&env.pg, "audit_w", "pw", "superfield_audit")).unwrap();
+    for sql in [
+        "select * from audit_log",
+        "update audit_log set actor_id = 'someone-else'",
+        "delete from audit_log",
+        "truncate audit_log",
+        "drop table audit_log",
+    ] {
+        assert_eq!(
+            w.query(sql, &[]).err().unwrap().sqlstate(),
+            Some("42501"),
+            "{sql}"
+        );
+    }
+    assert_eq!(env.audit_rows().len(), 2, "the log is intact");
+}
+
+#[test]
+fn a_worker_acting_for_a_person_records_both() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
+    let worker = Accessor::worker("worker-3", "user-9", Some("nightly export"));
+    let id = reg.create(&worker, "note", &json!({}), None).unwrap();
+    reg.get(&worker, &id).unwrap();
+    reg.get(&Accessor::user("user-9", None), &id).unwrap();
+
+    let mut c =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let rows = c
+        .query(
+            "select action, actor_id, actor_kind, on_behalf_of from audit_log order by id",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    let text = |r: &Vec<Option<String>>| -> Vec<String> {
+        r.iter()
+            .map(|c| c.clone().unwrap_or_else(|| "-".into()))
+            .collect()
+    };
+    assert_eq!(text(&rows[1]), ["create", "worker-3", "worker", "user-9"]);
+    assert_eq!(text(&rows[2]), ["read", "worker-3", "worker", "user-9"]);
+    assert_eq!(
+        text(&rows[3]),
+        ["read", "user-9", "user", "-"],
+        "a person acting for themselves has no on_behalf_of"
+    );
+}

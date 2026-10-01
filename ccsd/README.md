@@ -1,0 +1,42 @@
+# CCSD — Credential Daemon
+
+CCSD is a proposed self-hosted credential system for developers, CI, and teams running potentially compromised tools or AI agents. It combines an encrypted store, an execution proxy, out-of-band leak monitoring, and multi-human approval.
+
+**Status, 28 September 2026:** design and Rust workspace scaffolding only. The six `credd-*` crates contain module comments, not implemented features. There is no runnable daemon, supported deployment, release, or executable test suite. The documents below specify intended behavior and release gates; they are not evidence of security guarantees.
+
+## Product and deployment
+
+The first milestone is a Linux development workflow: import a sandbox credential, authorize a command, inject an expiring provider credential through a per-run proxy, record its use, and stop local use on expiry or revocation. Provider expiry and remote revocation remain provider-specific.
+
+One eventual distribution can launch several processes: a privileged core, disposable execution and monitor guards, and narrowly trusted provider/identity services where required. The core has no network listener. An adapter handling provider authentication is a different trust boundary from a disposable guard.
+
+Development mode requires no external storage, key service, or database server: a local file audit sink and software sealing backend suffice. Calling a cloud API still requires that provider. Hardened deployment adds operator-managed sealing, off-host immutable audit retention, and, for remote callers, workload identity infrastructure. Linux is the first isolation target; macOS is a later convenience target with explicitly weaker isolation.
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| [Product requirements](docs/prd.md) | Users, scope, acceptance criteria, and delivery stages |
+| [Architecture](docs/architecture.md) | Components, trust boundaries, data ownership, protocol, and invariants |
+| [Security design](docs/DESIGN.md) | Threat model, controls, and residual risks |
+| [Decision records](docs/adr/README.md) | Concrete proposed protocols and tradeoffs |
+| [Harness-first testing design](docs/testing-design.md) | Application, CI, developer, shard, and isolated-agent acceptance scenarios |
+| [Engineering plan](docs/plan.md) | Dependency order and evidence required to complete each milestone |
+| [Validation and release policy](docs/CI.md) | Required checks and production release gates |
+| [Review and disposition](docs/code-reviews/2026-09-18-200107-nemotron-3-ultra.md) | Original review and current status of every finding |
+
+The PRD owns product scope, the architecture owns component boundaries, and ADRs own detailed protocol decisions. Security design explains their consequences. Conflicting changes must update these documents together.
+
+## Positioning
+
+CCSD aims to provide one seamless credential-management product across applications, CI, developer operations and isolated agents. It includes its own vault and credential brokerage; iron-proxy, Bitwarden and other external credential-management products are not required. Protocol/provider adapters extend the same policy, audit and lifecycle model. Hermes is limited prior art for a subset of execution-proxy workflows, not the boundary of CCSD’s intended coverage.
+
+CCSD focuses on the credential boundary around local tools and node workloads. It is not a general agent runtime or a fleet-wide secret distribution service. Existing credential stores and execution frameworks inform the design; this repository does not yet offer a deployable alternative to them.
+
+## Name and package names
+
+The name comes from the Portuguese interjection “Cruz, credo, sai demônio!” The product is CCSD; existing Rust packages retain their `credd-*` names until an explicit code migration. Examples in design documents describe future interfaces.
+
+## License
+
+Workspace package metadata declares Apache-2.0. A root license file and release notices still need to be added before distribution; see the release gate in [CI.md](docs/CI.md).

@@ -1,0 +1,9 @@
+{
+  "name": "sharp-tsserver-bridge",
+  "private": true,
+  "type": "module",
+  "description": "Sharp's TypeScript semantic-merge helper. Sharp spawns tsserver-bridge.ts over stdio.",
+  "dependencies": {
+    "typescript": "^5.0.0"
+  }
+}

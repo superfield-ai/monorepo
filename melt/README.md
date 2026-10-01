@@ -1,0 +1,30 @@
+# melt
+
+A reference implementation of a business application that owns its whole stack, in Rust.
+
+**Status, 30 September 2026:** M0 is complete and later milestones are in progress. The conformance ledger lists 1,372 blueprint rules: 253 framework, 7 scaffold, 11 lint, 2 deviation, 250 not applicable, and 849 pending. `melt-pg`, `melt-cred`, `melt-auth`, `melt-data`, `melt-queue`, `melt-worker`, `melt-etl`, `melt-telemetry`, `melt-runbook`, and `melt-cli` have working implementations; `melt-http`, `melt-ui`, and `melt-flow` remain stubs. See the [engineering plan](docs/engineering-plan.md) for milestone scope.
+
+## Why
+
+Agents make software cheap to write. A vendor dependency now costs more than it saves. melt keeps protocols (OCI, OTLP, W3C Trace Context, HTTP/1.1) and drops vendors (Docker, Vault, Datadog, Redis, axum). Sibling superfield repos such as [fastenv](../fastenv), [ccsd](../ccsd), and [ctl](../ctl) are read as patterns and rewritten here, never linked and never sent pull requests.
+
+## Crates
+
+| Concern | Vendor dropped | melt crate |
+|---|---|---|
+| Container runtime | Docker, Kubernetes | `melt-runtime` |
+| Secrets | HashiCorp Vault, Bitwarden | `melt-cred` |
+| Telemetry | Datadog, Grafana, OTel Collector | `melt-telemetry` |
+| External probes | Checkly, Pingdom | `melt-probe` |
+| Task queue and workers | Redis, RabbitMQ, SQS | `melt-queue`, `melt-worker` |
+| HTTP | axum, reqwest | `melt-http` |
+| Agent graphs | LangGraph, Temporal | `melt-flow` |
+| Web pages and server-driven UI | none, wham is the starting point | `melt-ui`, with [wham](../wham) as the exemplar wasm renderer in `examples/wham-demo` |
+
+## Docs
+
+- [Architecture](docs/architecture.md): principles, pattern sources, crates.
+- [Engineering plan](docs/engineering-plan.md): every crate, every milestone, and how melt satisfies the superfield blueprint.
+- [Engineering handbook](docs/engineering-handbook.md): coding rules and bad patterns.
+- [Plan](docs/plan.md): premise, rules, and the vendor replacement table.
+- [Dependencies](docs/deps.md): the budget and the named exceptions.

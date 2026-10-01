@@ -6,14 +6,12 @@ on:
     paths-ignore:
       - "**/*.md"
       - "docs/**"
-      - "blueprint"
       - ".github/workflows/**"
   pull_request:
     branches: [main]
     paths-ignore:
       - "**/*.md"
       - "docs/**"
-      - "blueprint"
       - ".github/workflows/**"
 
 concurrency:
@@ -21,45 +19,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  typecheck:
-    name: Typecheck
-    runs-on: [self-hosted, Linux, X64]
-    container:
-      image: ghcr.io/superfield-ai/ci-runner:latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-
-  lint:
-    name: Lint
-    runs-on: [self-hosted, Linux, X64]
-    container:
-      image: ghcr.io/superfield-ai/ci-runner:latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - run: bun install --frozen-lockfile
-      - run: bun run lint
-
-  format:
-    name: Format
-    runs-on: [self-hosted, Linux, X64]
-    container:
-      image: ghcr.io/superfield-ai/ci-runner:latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - run: bun install --frozen-lockfile
-      - run: bun run format:check
-
   coverage-truth:
     name: Coverage truth
     runs-on: [self-hosted, Linux, X64]
@@ -85,6 +44,10 @@ jobs:
               || pip3 install --quiet tomli \
               || pip install --quiet tomli
           fi
+      - name: Enforce product dependency boundaries
+        run: |
+          python3 scripts/check-product-deps.py --selftest
+          python3 scripts/check-product-deps.py
       - name: Validate executed-coverage truth table
         run: scripts/check-coverage-truth.sh
       - name: Self-test the coverage-truth validator

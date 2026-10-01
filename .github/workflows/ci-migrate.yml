@@ -4,24 +4,22 @@ on:
   push:
     branches: [main]
     paths:
-      - "packages/db/migrate.ts"
-      - "packages/db/migrator.ts"
-      - "packages/db/migrations/**"
       - "crates/sf-db/migrations/**"
       - "crates/sf-auth/src/migrations/**"
       - "crates/nexum/migrations/**"
       - "crates/sharp/migrations/**"
+      - "crates/sf-db/src/migrate.rs"
+      - "crates/superfield/src/main.rs"
       - ".github/workflows/ci-migrate.yml"
   pull_request:
     branches: [main]
     paths:
-      - "packages/db/migrate.ts"
-      - "packages/db/migrator.ts"
-      - "packages/db/migrations/**"
       - "crates/sf-db/migrations/**"
       - "crates/sf-auth/src/migrations/**"
       - "crates/nexum/migrations/**"
       - "crates/sharp/migrations/**"
+      - "crates/sf-db/src/migrate.rs"
+      - "crates/superfield/src/main.rs"
       - ".github/workflows/ci-migrate.yml"
 
 concurrency:
@@ -55,33 +53,19 @@ jobs:
       DATABASE_URL: postgres://superfield:superfield@postgres:5432/superfield
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          token: ${{ secrets.BLUEPRINT_SYNC_TOKEN }}
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Run migrate up on clean database
-        run: bun packages/db/migrate.ts up
+      - name: Run migrate on clean database
+        run: cargo run --quiet -p superfield -- migrate
 
-      - name: Verify migrate status shows all applied
+      - name: Verify migrate is idempotent
         run: |
-          output=$(bun packages/db/migrate.ts status)
+          output=$(cargo run --quiet -p superfield -- migrate)
           echo "$output"
-          # Match "pending" as the status column value (surrounded by whitespace).
-          # The summary line prints "N pending)" — the closing parenthesis prevents
-          # a false positive, so this grep only fires on actual pending row entries.
-          if echo "$output" | grep -qE "\spending\s"; then
-            echo "ERROR: Some migrations are still pending after migrate up"
+          # A second run applies nothing and says so.
+          if [ "$output" != "migrations: up to date" ]; then
+            echo "ERROR: second migrate run applied migrations or failed"
             exit 1
-          fi
-
-      - name: Verify migrate up is idempotent
-        run: |
-          output=$(bun packages/db/migrate.ts up)
-          echo "$output"
-          # Idempotent run should report no pending migrations
-          if echo "$output" | grep -qv "no pending migrations"; then
-            echo "Second migrate up completed (idempotency verified)"
           fi

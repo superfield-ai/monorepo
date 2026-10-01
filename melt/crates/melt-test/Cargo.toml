@@ -1,0 +1,11 @@
+[package]
+name = "melt-test"
+description = "Golden fixtures recorded from live traffic, drift and staleness checks, replay, and the no-mocks lint."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+melt-telemetry = { path = "../melt-telemetry" }
+serde_json = "1"

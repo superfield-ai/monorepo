@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://superfield.studio/fabric/capabilities.json",
+  "title": "Superfield Capability Registry",
+  "description": "The normative capability registry (docs/protocol.md §7): each capability token mapped to its effect + required authority. A pure-JSON artifact served alongside fabric/schema.json under the /fabric static root, parseable by a plain JSON.parse in any language. It is the normative source of record for the bounded capability vocabulary; fabric/registry.js CAPABILITIES is its isomorphic mirror (kept in exact sync by test/capability-registry.test.ts, not by a runtime import — preserving registry.js's import-free no-DOM contract). This artifact is DESCRIPTIVE: it declares which authority a capability requires; it never GRANTS authority. The authoritative server remains the sole authority boundary (C6) — the registry cannot widen who may effect a capability. `privileged` marks the write/steer/publish capabilities the studio token-gates (server-ext GATED_CAPABILITIES); a client MUST NOT effect a capability locally (it emits an intent; the server applies or denies it, §7/§8).",
+  "registryVersion": "1",
+  "capabilities": [
+    {
+      "token": "entity.save",
+      "effect": "Persist an entity to authoritative state — the baseline save button; backs the doc-op (edit a document body) and spec-op (reshape the application surface) wire operations.",
+      "requiredAuthority": "A role granted an action carrying entity.save under the server's PINNED baseline authority (never the mutable active spec). Effected only by the authoritative server (C6); the client emits an intent, the server applies or denies it.",
+      "privileged": true
+    },
+    {
+      "token": "view.navigate",
+      "effect": "Move the shared cursor / navigation to a target view (e.g. outline -> editor). Backs the nav wire operation.",
+      "requiredAuthority": "A role granted an action carrying view.navigate under the server's PINNED baseline authority. Non-privileged: it neither writes authoritative state nor steers/publishes, so it is never token-gated.",
+      "privileged": false
+    },
+    {
+      "token": "surface.promote",
+      "effect": "Operator Console affordance: promote a variant's surface as the shown surface of record for a session.",
+      "requiredAuthority": "A role granted an action carrying surface.promote under the server's PINNED baseline authority. Descriptive only — the promotion effect is performed by studio tooling, never granted by this registry (C17).",
+      "privileged": false
+    },
+    {
+      "token": "studio.steer",
+      "effect": "Direct the running agent via the studio side-channel — the chat / annotate / steer intents (§10). Interpreted entirely by the studio tooling; the framework only whitelists the token name (C17).",
+      "requiredAuthority": "A role granted an action carrying studio.steer under the server's PINNED baseline authority; on a session with a registered token the actor MUST authenticate before it is honored (§8.3).",
+      "privileged": true
+    },
+    {
+      "token": "studio.publish",
+      "effect": "Commit a steered preview as the version of record — the operator-gated commit intent (§10, C15). Interpreted entirely by the studio tooling; the framework only whitelists the token name (C17).",
+      "requiredAuthority": "A role granted an action carrying studio.publish under the server's PINNED baseline authority; on a session with a registered token the actor MUST authenticate before it is honored (§8.3).",
+      "privileged": true
+    }
+  ]
+}

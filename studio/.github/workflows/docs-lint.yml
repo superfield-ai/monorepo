@@ -1,0 +1,99 @@
+# Docs Lint — the doc-correctness gate for the Chord (protocol) / Vamp
+# (harness) naming cleanup (issue #75).
+#
+# ci.yml's `test` job is CI_CLASS: system-correctness and carries
+# `paths-ignore: ['**.md', '**.txt']`, so a docs-only PR triggers zero checks
+# there. doc-correctness is the one class the taxonomy requires to run on a
+# docs-only PR (docs/CI-TAXONOMY.md §4), so it lives in its own workflow,
+# scoped to docs paths, with no draft guard.
+#
+# These are reproducible structural greps, not manual review: README.md,
+# docs/whitepaper.md, and RUNNING.md must stay internally consistent with the
+# reconciled naming already landed in docs/protocol.md — no doc may use the
+# old descriptive name ("the Superfield UI protocol") as its sole term without
+# also introducing Chord, and none may overclaim the shipped chord-server-rs
+# server (#86/#90) as the sole/production server, superseding chord-server-ts.
+#
+# Issue #103: ci.yml's `test` job carries the same paths-ignore, so a PR that
+# touches only docs/architecture.md and/or docs/prd.md never runs the vitest
+# doc drift-guards (test/docs-chord-server-rs-status.test.ts, issue #99;
+# test/no-stale-contracts-backlink.test.ts, issue #46) pre-merge — only the
+# nightly cron eventually catches a regression, after it has already merged.
+# This job's own path trigger already covers docs/**, so invoking those two
+# guards here (in addition to ci.yml's own nightly + non-docs-path coverage)
+# closes the gap without widening ci.yml's paths-ignore or duplicating drafts
+# gating: this workflow already runs with no draft guard.
+name: Docs Lint
+
+env:
+  CI_CLASS: doc-correctness
+
+on:
+  pull_request:
+    paths: ['**.md', '**.txt', 'docs/**']
+  push:
+    branches: [main]
+    paths: ['**.md', '**.txt', 'docs/**']
+  schedule:
+    - cron: '0 7 * * *'
+
+concurrency:
+  group: docs-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-lint:
+    name: docs-lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: README names both Chord (protocol) and Vamp (harness)
+        run: grep -qi 'chord' README.md && grep -qi 'vamp' README.md
+
+      - name: Whitepaper names Chord
+        run: grep -qi 'chord' docs/whitepaper.md
+
+      - name: No doc uses the old descriptive name without also naming Chord
+        run: |
+          set -euo pipefail
+          for f in README.md docs/whitepaper.md RUNNING.md; do
+            if grep -qi 'the Superfield UI protocol' "$f"; then
+              grep -qi 'chord' "$f" \
+                || { echo "FAIL: $f uses the old descriptive name without introducing Chord"; exit 1; }
+            fi
+          done
+          echo "OK: no doc uses the old descriptive name as its sole term"
+
+      - name: Structural non-overclaim — chord-server-rs is not presented as the sole/production server
+        run: |
+          set -euo pipefail
+          # chord-server-rs shipped (#86/#90): a real, tested crate with a required
+          # rust.yml CI job, passing the flagship conformance vectors over /ws. Docs
+          # may name it as shipped — they must not overclaim it as the sole/only/
+          # production server, superseding the reference chord-server-ts.
+          for f in README.md docs/whitepaper.md RUNNING.md; do
+            if grep -Eqi 'chord-server-rs[^.]{0,60}\b(the )?(sole|only|production)\b[^.]{0,20}server|\b(the )?(sole|only|production)\b[^.]{0,20}server[^.]{0,60}chord-server-rs' "$f"; then
+              echo "FAIL: $f overclaims chord-server-rs as the sole/production server"
+              exit 1
+            fi
+          done
+          echo "OK: no doc overclaims chord-server-rs as the sole/production server"
+
+      # Issue #103: run the two vitest doc drift-guards here too, so a docs-only PR
+      # to docs/architecture.md or docs/prd.md (which never triggers ci.yml's `test`
+      # job, gated by paths-ignore: ['**.md', '**.txt']) still gets a pre-merge signal
+      # instead of waiting for ci.yml's nightly cron. Both guards are pure,
+      # deterministic, offline fs/git-grep checks (no server, no browser, no model),
+      # so only bun + deps are needed here — not the full ci.yml `test` job's Rust
+      # binary build or Playwright Chromium install.
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Doc drift-guards — chord-server-rs status + no stale contracts back-links (issue #103)
+        run: bunx vitest run test/docs-chord-server-rs-status.test.ts test/no-stale-contracts-backlink.test.ts

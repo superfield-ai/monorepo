@@ -1,0 +1,20 @@
+[package]
+name = "melt-example-wham-demo"
+description = "Example: one wham form rendered from a server-sent form model and from local wasm state, with a toggle."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.melt]
+# The demo is a shell until the adapter is written. Its two wham crates are wired and named here so the build proves they resolve.
+unused-ok = ["ui-core", "ui-wasm"]
+
+[dependencies]
+# wham is a sibling superfield repo (github.com/superfield-ai/wham), imported, not rewritten.
+# ui-core is host-side: form model, immediate-mode widgets, FormApp trait. No browser deps.
+ui-core = { path = "../../../wham/crates/ui-core" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# WebGL2 renderer and wasm-bindgen glue, only for the browser build.
+ui-wasm = { path = "../../../wham/crates/ui-wasm" }

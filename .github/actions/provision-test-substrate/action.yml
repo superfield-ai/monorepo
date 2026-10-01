@@ -27,8 +27,8 @@
 #      `.github/workflows/embedder-coverage.yml` (issue #760) is the working
 #      pattern — a `pgvector/pgvector:pg16` SERVICE, `DATABASE_URL=
 #      postgres://superfield:superfield@postgres:5432/superfield`, a /dev/tcp
-#      reachability probe, `bun install --frozen-lockfile`, then
-#      `bun packages/db/migrate.ts up` to apply the FULL migration set
+#      reachability probe, then
+#      `cargo run -p superfield -- migrate` to apply the FULL migration set
 #      (public -> auth -> nexum -> sharp -> orchestrator; the orchestrator dir
 #      is now registered via crates/sf-db/src/migrate.rs and the TS migrator).
 #
@@ -125,23 +125,17 @@ runs:
         echo "FAIL: ${host}:${port} not reachable from the job container" >&2
         exit 1
 
-    # ── Apply the full migration set with the unified bun migrator ────────────
-    # `bun install --frozen-lockfile` then `bun packages/db/migrate.ts up`
-    # applies public -> auth -> nexum -> sharp -> orchestrator (the SAME migrator
-    # crates/sf-db/src/migrate.rs mirrors), creating the schema the DB-gated
+    # ── Apply the full migration set with the Rust migrator ────────────
+    # `superfield migrate` (crates/sf-db/src/migrate.rs)
+    # applies public -> auth -> nexum -> sharp -> orchestrator (the Rust migrator), creating the schema the DB-gated
     # tests assert against (workspaces, nexum.*, auth.*, sharp.*, orchestrator.*,
     # blocks.embedding vector(384)). A migration failure aborts the job.
-    - name: Install bun deps
-      if: inputs.mode == 'provision'
-      shell: bash
-      run: bun install --frozen-lockfile
-
     - name: Apply migrations (migrate up)
       if: inputs.mode == 'provision'
       shell: bash
       env:
         DATABASE_URL: ${{ inputs.database-url }}
-      run: bun packages/db/migrate.ts up
+      run: cargo run --quiet -p superfield -- migrate
 
     # ── Make the governed weights present OFFLINE (reuse #760's action) ───────
     # The merged composite action restores/populates the hf-hub cache keyed on

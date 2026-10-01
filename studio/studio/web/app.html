@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Superfield Studio — App</title>
+
+    <!--
+      ISOMORPHIC APP WRAPPER (protocol §13, arch Decision 17, PRD §41). STUDIO TOOLING,
+      not the reference client: this shell wraps the REAL framework app (embedded from
+      /chord-client-js/) and
+      lets an operator move between the LIVE session and any saved CHECKPOINT in one
+      place. There is no separate preview code path — "live", "preview", and "checkpoint"
+      are the SAME /ws session model differing only by which version of record `seed`s
+      them (§5). Selecting a checkpoint just opens a fresh session seeded from that
+      published fixture; the embedded app is as interactive as the live one.
+
+      Operator controls (steer / commit) are SIDE-CHANNEL intents (§5/§10): they carry no
+      authority (C6) and are token-gated. This wrapper opens ONE control socket joined to
+      the LIVE session as `operator`, presenting the per-session token (?token); a
+      tokenless load is downgraded to `watch` by the server, so the shell still VIEWS live
+      + checkpoints read-only but steer/commit are denied. The token stays in THIS page —
+      it is never propagated into the embedded (viewer, read-only) app iframe.
+
+      Dependency-free vanilla JS, no build step, no imports (matches the reference
+      client's + watch's no-build stance). All server/checkpoint text is rendered as
+      textContent, never HTML.
+    -->
+    <style>
+      :root { color-scheme: dark; }
+      html, body { margin: 0; height: 100%; }
+      body {
+        display: flex; flex-direction: column;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #0b0d12; color: #e6e9ef;
+      }
+      header {
+        display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+        padding: 10px 16px; background: #141821; border-bottom: 1px solid #232a36;
+      }
+      header .title { font-weight: 600; }
+      header .session { color: #9aa4b2; font-variant-numeric: tabular-nums; }
+      header label { font-size: 13px; color: #9aa4b2; display: flex; align-items: center; gap: 6px; }
+      header select {
+        background: #0e1117; color: #e6e9ef; border: 1px solid #232a36;
+        border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 13px; max-width: 320px;
+      }
+      header select:hover { border-color: #33507e; }
+      header button#forkBtn {
+        background: #1142b8; color: #fff; border: 0; border-radius: 6px; padding: 5px 10px;
+        font: inherit; font-size: 13px; cursor: pointer;
+      }
+      header button#forkBtn:hover { background: #1650db; }
+      header button#forkBtn:disabled { background: #2a2f3a; color: #6b7280; cursor: not-allowed; }
+      header .links { display: flex; gap: 12px; font-size: 13px; margin-left: auto; }
+      header a { color: #6ea8fe; text-decoration: none; }
+      header a:hover { text-decoration: underline; }
+      .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid #232a36; }
+      .badge.live { color: #3ddc84; border-color: #205a3a; }
+      .badge.checkpoint { color: #ffd166; border-color: #6b5a1e; }
+      .stage { flex: 1; display: flex; min-height: 0; }
+      main { flex: 1; display: flex; min-width: 0; background: #06070a; }
+      iframe#app { flex: 1; border: 0; background: #fff; }
+      /* Operator panel (steer + commit). Present but inert without a valid token. */
+      aside#ops {
+        width: 340px; flex: none; display: flex; flex-direction: column; gap: 12px;
+        background: #0e1117; border-left: 1px solid #232a36; padding: 14px; box-sizing: border-box;
+      }
+      #ops h2 {
+        font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+        color: #9aa4b2; margin: 0 0 2px; font-weight: 600;
+      }
+      #ops .group { display: flex; flex-direction: column; gap: 6px; }
+      #ops textarea, #ops input[type="text"] {
+        background: #0b0d12; color: #e6e9ef; border: 1px solid #232a36; border-radius: 6px;
+        padding: 7px 9px; font: inherit; font-size: 13px; resize: vertical;
+      }
+      #ops textarea { min-height: 62px; }
+      #ops button {
+        background: #1142b8; color: #fff; border: 0; border-radius: 6px; padding: 8px 12px;
+        font: inherit; font-size: 13px; cursor: pointer;
+      }
+      #ops button:hover { background: #1650db; }
+      #ops button.commit { background: #2a7d4f; }
+      #ops button.commit:hover { background: #33965f; }
+      #ops button.armed { background: #b8431e; }
+      #ops button.armed:hover { background: #d1541f; }
+      #ops button:disabled { background: #2a2f3a; color: #6b7280; cursor: not-allowed; }
+      #ops .hint { font-size: 12px; color: #6b7280; line-height: 1.45; }
+      #ops .oplog {
+        margin-top: auto; border-top: 1px solid #232a36; padding-top: 8px;
+        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: #cfd6e0; max-height: 30%; overflow: auto;
+      }
+      #ops .oplog .line { margin: 0 0 4px; white-space: pre-wrap; word-break: break-word; }
+      #ops .oplog .line.error { color: #ff7a7a; }
+      #ops .oplog .line.ok { color: #3ddc84; }
+      /* #4 operator<->agent chat transcript (mounted into #ops-transcript). */
+      #ops-transcript .xlog {
+        border: 1px solid #232a36; border-radius: 6px; background: #0b0d12;
+        padding: 6px 8px; max-height: 200px; overflow: auto;
+        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #ops-transcript .xline { margin: 0 0 5px; white-space: pre-wrap; word-break: break-word; color: #cfd6e0; }
+      #ops-transcript .xline .who { color: #6ea8fe; margin-right: 6px; }
+      #ops-transcript .xline.agent .who { color: #9ad0ff; }
+      #ops-transcript .xempty { color: #5b6675; }
+      #ops-transcript .xrow { display: flex; gap: 6px; }
+      #ops-transcript .xrow input[type="text"] { flex: 1; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="title">Superfield Studio</span>
+      <span class="session" id="sessionLabel">session:</span>
+      <span class="badge live" id="sourceBadge">live</span>
+      <!-- Source picker: LIVE session + every saved version of record (list-checkpoints,
+           §5). Selecting a checkpoint reseeds a fresh session from that fixture. -->
+      <label>view
+        <select id="sourcePicker" aria-label="Choose the app source (live or a saved checkpoint)">
+          <option value="">Live session</option>
+        </select>
+      </label>
+      <!-- #6: fork the SELECTED checkpoint into a NEW EDITABLE live session (§10.1).
+           Operator-gated (needs the token); inert/disabled without it. -->
+      <button id="forkBtn" type="button"
+              title="Start a new editable, agent-driven session seeded from the selected checkpoint">
+        New editable session
+      </button>
+      <span class="links">
+        <a id="watchLink" href="#">open watch</a>
+        <a id="rawLink" href="#" target="_blank" rel="noopener">open raw app ↗</a>
+      </span>
+    </header>
+    <div class="stage">
+      <main>
+        <!-- The REAL framework app, embedded read-only (viewer). Its src carries the
+             session + optional seed; NEVER the operator token (kept in the parent). -->
+        <iframe id="app" title="Application surface" src="about:blank"></iframe>
+      </main>
+      <aside id="ops">
+        <div class="group">
+          <h2>Steer the agent</h2>
+          <textarea id="steerText" placeholder="e.g. use a tree, not a flat list" aria-label="Steer instruction"></textarea>
+          <button id="steerBtn" type="button">Send steer</button>
+          <div class="hint">Redirects the running agent (studio.steer). Non-authoritative — it re-runs generation on the live session.</div>
+        </div>
+        <div class="group">
+          <h2>Commit a version of record</h2>
+          <input id="commitName" type="text" placeholder="checkpoint name (optional, e.g. v2)" aria-label="Checkpoint name" />
+          <button id="commitBtn" class="commit" type="button">Commit live app</button>
+          <div class="hint">Publishes the LIVE session's current app to the project fixtures (studio.publish, C15). Blank name overwrites <code>baseline</code>. The server never writes — studio/bin does.</div>
+        </div>
+        <!--
+          DISJOINT per-feature mount slots (issue #8 operator-panel seam). Each gated
+          operator-interaction feature owns EXACTLY ONE container and appends only to
+          it, so parallel features never edit each other's markup or the shared steer/
+          commit groups above. Add a new feature's slot as a new empty sibling here.
+            #ops-annotate   -> #2 DOM picker / annotate producer surface
+            #ops-transcript -> #4 operator<->agent chat transcript
+          Empty + inert until a feature mounts into it (no behaviour today).
+        -->
+        <div class="group feature-slot" id="ops-annotate">
+          <!--
+            #2 DOM element picker (annotate PRODUCER). Arms a picker over the embedded
+            same-origin app iframe: while armed, hovering highlights a node (via a PARENT
+            overlay box — the iframe DOM is never mutated, PRD §4/C6) and clicking a node
+            computes a stable CSS-path target ref and sends {t:'annotate', session, target,
+            text} over the EXISTING operator control socket (the shared send() path). The
+            operator token stays in this parent page; it is never put in the iframe URL.
+          -->
+          <h2>Annotate an element</h2>
+          <input id="annotateNote" type="text" placeholder="note (e.g. rename this heading)" aria-label="Annotation note" />
+          <button id="annotateBtn" type="button">Pick element</button>
+          <div class="hint">Arms a picker: hover the app to highlight a node, then click it to attach your note (studio.steer). The embedded app stays a read-only viewer.</div>
+        </div>
+        <!-- #4 operator<->agent chat transcript. Append-only + auto-scrolling. Operator
+             text is sent as a `chat` side-channel intent over the EXISTING /ws control
+             socket (studio.steer-gated); mirrored chat-mirror frames (own + agent) are
+             appended here. ALL transcript text is inserted as a TEXT NODE, never HTML
+             (agent text is untrusted, §8). -->
+        <div class="group feature-slot" id="ops-transcript">
+          <h2>Chat with the agent</h2>
+          <div class="xlog" id="transcriptLog" aria-live="polite"><span class="xempty">no messages yet…</span></div>
+          <div class="xrow">
+            <input id="chatText" type="text" placeholder="message the agent" aria-label="Chat message" />
+            <button id="chatBtn" type="button">Send</button>
+          </div>
+          <div class="hint">Sends a <code>chat</code> intent (studio.steer). Denied without a valid token; non-authoritative (never mutates the app, C6).</div>
+        </div>
+        <div class="oplog" id="oplog" aria-live="polite"></div>
+      </aside>
+    </div>
+
+    <script>
+      // ---- read identity from the URL --------------------------------------------
+      const params = new URLSearchParams(location.search);
+      const session = params.get('session') || 'studio';
+      const actor = params.get('actor') || 'you';
+      // The per-session token gates the privileged operator role (§10). Present only in
+      // this parent page; never handed to the embedded viewer app.
+      const token = params.get('token') || '';
+
+      document.getElementById('sessionLabel').textContent = 'session: ' + session;
+      document.getElementById('watchLink').href =
+        '/studio/watch.html?session=' + encodeURIComponent(session);
+
+      const pickerEl = document.getElementById('sourcePicker');
+      const badgeEl = document.getElementById('sourceBadge');
+      const iframeEl = document.getElementById('app');
+      const rawLinkEl = document.getElementById('rawLink');
+      const steerText = document.getElementById('steerText');
+      const steerBtn = document.getElementById('steerBtn');
+      const commitName = document.getElementById('commitName');
+      const commitBtn = document.getElementById('commitBtn');
+      const annotateNote = document.getElementById('annotateNote');
+      const annotateBtn = document.getElementById('annotateBtn');
+      const forkBtn = document.getElementById('forkBtn');
+      const oplog = document.getElementById('oplog');
+      const chatText = document.getElementById('chatText');
+      const chatBtn = document.getElementById('chatBtn');
+      const transcriptLog = document.getElementById('transcriptLog');
+
+      function logLine(cls, text) {
+        const line = document.createElement('div');
+        line.className = 'line' + (cls ? ' ' + cls : '');
+        line.textContent = text; // untrusted server text -> textContent, never HTML
+        oplog.appendChild(line);
+        while (oplog.childElementCount > 100) oplog.removeChild(oplog.firstChild);
+        oplog.scrollTop = oplog.scrollHeight;
+      }
+
+      // #4 append one chat line to the transcript. The message text is UNTRUSTED (an
+      // agent-origin reply can echo wire-derived content, §8), so it is inserted as a
+      // TEXT NODE — never HTML. The text node is the line's LAST child (an XSS payload
+      // renders verbatim; no element is ever created from it).
+      let transcriptLines = 0;
+      function appendChat(who, text) {
+        if (typeof text !== 'string' || !transcriptLog) return;
+        if (!transcriptLines) transcriptLog.innerHTML = '';
+        const line = document.createElement('div');
+        // A message from anyone other than the local operator is treated as agent-origin
+        // for styling; identity/authority is decided server-side (this is display only).
+        line.className = 'xline' + (who && who === actor ? '' : ' agent');
+        const whoEl = document.createElement('span');
+        whoEl.className = 'who';
+        whoEl.textContent = (who || 'agent') + ':';
+        line.appendChild(whoEl);
+        // The message is the line's LAST child and is the EXACT untrusted text (no
+        // decoration), so an HTML/script payload renders verbatim as a text node.
+        line.appendChild(document.createTextNode(text));
+        transcriptLog.appendChild(line);
+        transcriptLines += 1;
+        while (transcriptLog.childElementCount > 500) transcriptLog.removeChild(transcriptLog.firstChild);
+        transcriptLog.scrollTop = transcriptLog.scrollHeight;
+      }
+
+      // ---- point the embedded app at the selected source -------------------------
+      // Live == the running session (no seed). A checkpoint == a FRESH session seeded
+      // from that published fixture (the isomorphic model: one session, differing only by
+      // seed). The embedded app always joins as a read-only VIEWER; the operator drives
+      // via the side-channel controls, not by hand-editing (PRD §4).
+      function appUrlFor(sourceName) {
+        const p = new URLSearchParams();
+        if (sourceName) {
+          // Deterministic per-checkpoint session id so re-selecting reuses the session.
+          p.set('session', session + '--cp-' + sourceName);
+          p.set('seed', sourceName);
+        } else {
+          p.set('session', session);
+        }
+        p.set('actor', actor + '-view');
+        p.set('role', 'viewer');
+        return '/chord-client-js/index.html?' + p.toString();
+      }
+
+      function showSource(sourceName) {
+        // Switching the embedded source reloads the iframe (a fresh document), so cancel
+        // any in-flight pick — its listeners live on the OUTGOING document.
+        if (typeof disarmPicker === 'function') disarmPicker();
+        const url = appUrlFor(sourceName);
+        iframeEl.src = url;
+        rawLinkEl.href = url;
+        if (sourceName) {
+          badgeEl.textContent = 'checkpoint: ' + sourceName;
+          badgeEl.className = 'badge checkpoint';
+        } else {
+          badgeEl.textContent = 'live';
+          badgeEl.className = 'badge live';
+        }
+      }
+
+      pickerEl.addEventListener('change', () => showSource(pickerEl.value));
+
+      // Human-friendly, deterministic formatters for the #5 checkpoint label. Pure
+      // (no DOM, no locale surprises): relative age from an ms-epoch mtime, and a
+      // binary-unit size from a byte count. Both are textContent-only helpers.
+      function formatRelativeTime(msEpoch) {
+        const deltaSec = Math.max(0, Math.round((Date.now() - msEpoch) / 1000));
+        if (deltaSec < 60) return 'just now';
+        const mins = Math.round(deltaSec / 60);
+        if (mins < 60) return mins + 'm ago';
+        const hours = Math.round(mins / 60);
+        if (hours < 24) return hours + 'h ago';
+        const days = Math.round(hours / 24);
+        return days + 'd ago';
+      }
+      function formatBytes(bytes) {
+        if (bytes < 1024) return bytes + ' B';
+        const units = ['KB', 'MB', 'GB', 'TB'];
+        let val = bytes / 1024;
+        let i = 0;
+        while (val >= 1024 && i < units.length - 1) { val /= 1024; i++; }
+        return (val < 10 ? val.toFixed(1) : Math.round(val)) + ' ' + units[i];
+      }
+
+      // Per-option builder for the source picker (issue #8 seam). Owns the DISJOINT
+      // parts of ONE checkpoint <option> row: today just value + label textContent.
+      // #5 extends the LABEL (append mtime/size to textContent); #6 hangs a fork /
+      // new-session control off the SAME row — each feature touches its own part, so
+      // they extend this builder without colliding. Untrusted names -> textContent only.
+      function buildCheckpointOption(cp) {
+        const opt = document.createElement('option');
+        opt.value = cp.name;
+        opt.textContent = cp.name + (cp.name === 'baseline' ? ' (baseline)' : '');
+        // #5 SLOT: append checkpoint mtime/size to opt.textContent here. The wire
+        // fields are numeric (mtime = ms epoch, bytes = fixture size, §5); ignore
+        // anything non-finite so a legacy name-only entry still renders. textContent
+        // only — the label stays plain text, never HTML (untrusted-name invariant).
+        const meta = [];
+        if (typeof cp.mtime === 'number' && isFinite(cp.mtime)) meta.push(formatRelativeTime(cp.mtime));
+        if (typeof cp.bytes === 'number' && isFinite(cp.bytes)) meta.push(formatBytes(cp.bytes));
+        if (meta.length) opt.textContent += ' — ' + meta.join(', ');
+        // #6 SLOT: mark this row as a FORKABLE version of record (keyed on cp.name) so
+        // the "New editable session" control can fork the selected checkpoint into a
+        // fresh agent-driven live session (server forkSession, §10.1). The Live row
+        // ('') carries no checkpoint and so is never forkable — you fork a saved version
+        // of record, not the mutable live session. Untrusted name -> data attr only.
+        if (cp.name) opt.dataset.checkpoint = cp.name;
+        return opt;
+      }
+
+      // Populate the picker from {t:"checkpoint-list"} (§5, read-only). Preserves the
+      // current selection; untrusted names -> textContent + value only.
+      function renderCheckpoints(list) {
+        const current = pickerEl.value;
+        const rows = Array.isArray(list) ? list.slice() : [];
+        rows.sort((a, b) => String(a && a.name).localeCompare(String(b && b.name)));
+        // Rebuild: always keep the Live option first.
+        pickerEl.innerHTML = '';
+        const liveOpt = document.createElement('option');
+        liveOpt.value = '';
+        liveOpt.textContent = 'Live session';
+        pickerEl.appendChild(liveOpt);
+        for (const cp of rows) {
+          if (!cp || typeof cp.name !== 'string') continue;
+          pickerEl.appendChild(buildCheckpointOption(cp));
+        }
+        // Restore selection if it still exists.
+        if ([...pickerEl.options].some((o) => o.value === current)) pickerEl.value = current;
+      }
+
+      // ---- operator control socket (join LIVE session as operator) ---------------
+      // ONE socket, bound to the live session for the page's lifetime. It carries the
+      // token so the server keeps the operator role (else it is downgraded to watch and
+      // steer/commit are denied — the view still works). Reconnects with backoff.
+      const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws';
+      let ws = null;
+      let joined = false;
+      let reconnectMs = 500;
+
+      function setControlsEnabled(on) {
+        steerBtn.disabled = !on;
+        commitBtn.disabled = !on;
+        annotateBtn.disabled = !on;
+        chatBtn.disabled = !on; // #4 chat rides the same joined control socket
+        forkBtn.disabled = !on; // forking is operator-gated too (§10.1)
+      }
+      setControlsEnabled(false);
+
+      // ---- single socket onmessage dispatch (issue #8 seam) ----------------------
+      // ONE place every inbound control frame is routed, keyed by msg.t. Each feature
+      // adds a DISJOINT branch here (a new msg.t -> handler entry) without editing any
+      // existing branch. Existing branches (checkpoint-list / denied / error / agent-log)
+      // are unchanged. EXTENSION POINT: #4 adds a mirrored-chat branch that appends to
+      // #ops-transcript; any future intent-driven client frame adds its own key.
+      const socketHandlers = {
+        'checkpoint-list': (msg) => renderCheckpoints(msg.checkpoints),
+        'denied': (msg) => logLine('error', 'denied: ' + (msg.op || '') + ' — ' + (msg.reason || '')),
+        'error': (msg) => logLine('error', 'error: ' + (msg.reason || '')),
+        'agent-log': (msg) => {
+          if (typeof msg.text === 'string') {
+            logLine(msg.level === 'error' ? 'error' : msg.level === 'info' ? 'ok' : '', msg.text);
+          }
+        },
+        // #4 DISJOINT branch: a mirrored chat line (operator's own or the agent's
+        // reply) appended to the append-only transcript. Untrusted agent text -> text
+        // node (appendChat), never HTML (§8).
+        'chat-mirror': (msg) => {
+          if (typeof msg.text === 'string') appendChat(msg.actor, msg.text);
+        },
+        // #6: the server minted a NEW editable session seeded from a checkpoint and sent
+        // its OPERATOR token to us ONLY (a secret, never broadcast, §10.1). Open it as
+        // operator by navigating THIS wrapper to the new session — the token rides the
+        // PARENT app.html url only. The embedded app iframe still joins as a tokenless
+        // viewer (appUrlFor never adds a token), so the token never reaches the
+        // read-only surface (C6/§10).
+        'session-forked': (msg) => {
+          if (!msg || typeof msg.session !== 'string' || typeof msg.token !== 'string') return;
+          const p = new URLSearchParams();
+          p.set('session', msg.session);
+          p.set('actor', actor);
+          p.set('token', msg.token);
+          logLine('ok', 'new editable session ready: ' + msg.session + ' (seed ' + (msg.seed || 'baseline') + ') — opening…');
+          location.href = '/studio/app.html?' + p.toString();
+        },
+        // '<feature frame>': (msg) => { ... }  // <- new DISJOINT branch goes here
+      };
+      function dispatchSocketMessage(msg) {
+        const handler = socketHandlers[msg.t];
+        if (handler) handler(msg);
+      }
+
+      function connect() {
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        socket.addEventListener('open', () => {
+          reconnectMs = 500;
+          const joinFrame = { t: 'join', session, actor, role: 'operator' };
+          if (token) joinFrame.token = token;
+          socket.send(JSON.stringify(joinFrame));
+          joined = true;
+          setControlsEnabled(true);
+          // Ask for the saved versions of record to populate the picker.
+          socket.send(JSON.stringify({ t: 'list-checkpoints' }));
+          logLine('', token ? 'connected as operator.' : 'connected (no token — view only; steer/commit will be denied).');
+        });
+        socket.addEventListener('message', (ev) => {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          if (!msg || typeof msg !== 'object') return;
+          // Route through the single dispatch (checkpoint-list populates the picker;
+          // denied/error surface refusals so a wrong/absent token is never a silent
+          // no-op; agent-log tails the oplog).
+          dispatchSocketMessage(msg);
+        });
+        socket.addEventListener('close', () => {
+          joined = false;
+          setControlsEnabled(false);
+          // A dropped socket cancels an in-flight pick: its listeners live on the iframe
+          // document, but the shared send() path is dead until we re-join.
+          disarmPicker();
+          setTimeout(connect, reconnectMs);
+          reconnectMs = Math.min(reconnectMs * 2, 5000);
+        });
+        socket.addEventListener('error', () => { try { socket.close(); } catch {} });
+      }
+
+      function send(obj) {
+        if (ws && joined) { try { ws.send(JSON.stringify(obj)); return true; } catch {} }
+        return false;
+      }
+
+      steerBtn.addEventListener('click', () => {
+        const text = steerText.value.trim();
+        if (!text) return;
+        if (send({ t: 'steer', session, text })) {
+          logLine('ok', 'steer sent: ' + text.slice(0, 80));
+          steerText.value = '';
+        }
+      });
+
+      // #4 send an operator chat message as a `chat` side-channel intent over the
+      // EXISTING /ws control socket (studio.steer-gated). The server records it and
+      // mirrors it back as a chat-mirror frame, which appendChat renders — so the
+      // operator's own line appears via the same path as the agent's replies (no
+      // optimistic local echo, keeping order/authority server-decided).
+      function sendChat() {
+        const text = chatText.value.trim();
+        if (!text) return;
+        if (send({ t: 'chat', session, text })) chatText.value = '';
+      }
+      chatBtn.addEventListener('click', sendChat);
+      chatText.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); sendChat(); }
+      });
+
+      commitBtn.addEventListener('click', () => {
+        const name = commitName.value.trim();
+        const frame = { t: 'commit', session };
+        if (name) frame.name = name;
+        if (send(frame)) logLine('ok', 'commit sent' + (name ? ' as ' + name : ' (baseline)') + ' — publishing…');
+      });
+
+      // ---- #2 DOM element picker (annotate producer) -----------------------------
+      // Arms a click-to-target picker over the embedded SAME-ORIGIN app iframe. While
+      // armed, hovering draws a highlight box in THIS parent page (positioned over the
+      // hovered node) — the iframe DOM is never injected into or mutated, so it stays a
+      // read-only viewer (PRD §4/C6). Clicking a node computes a stable CSS-path target
+      // ref and sends {t:'annotate', session, target, text} through the SHARED send()
+      // over the SINGLE joined operator socket (no new socket; the token stays here).
+      let picking = false;
+
+      // A fixed-position highlight box drawn in the PARENT over the hovered iframe node.
+      const hilite = document.createElement('div');
+      hilite.style.cssText =
+        'position:fixed;pointer-events:none;z-index:9999;display:none;' +
+        'border:2px solid #6ea8fe;background:rgba(110,168,254,0.15);box-sizing:border-box;';
+      document.body.appendChild(hilite);
+
+      // Build a stable CSS path for `el` within the iframe document: prefer an id anchor,
+      // else disambiguate each ancestor by :nth-of-type. Returns '' for a non-element.
+      function cssPathFor(el) {
+        if (!el || el.nodeType !== 1) return '';
+        const parts = [];
+        let node = el;
+        const root = el.ownerDocument && el.ownerDocument.documentElement;
+        while (node && node.nodeType === 1 && node !== root) {
+          if (node.id) {
+            parts.unshift('#' + (window.CSS && CSS.escape ? CSS.escape(node.id) : node.id));
+            break; // an id is unique within the document — a stable anchor, stop here.
+          }
+          let sel = node.tagName.toLowerCase();
+          const parent = node.parentElement;
+          if (parent) {
+            const sameTag = Array.prototype.filter.call(
+              parent.children, (c) => c.tagName === node.tagName);
+            if (sameTag.length > 1) sel += ':nth-of-type(' + (sameTag.indexOf(node) + 1) + ')';
+          }
+          parts.unshift(sel);
+          node = node.parentElement;
+        }
+        return parts.join(' > ');
+      }
+
+      function positionHilite(node) {
+        if (!node || node.nodeType !== 1 || typeof node.getBoundingClientRect !== 'function') {
+          hilite.style.display = 'none';
+          return;
+        }
+        const ir = iframeEl.getBoundingClientRect();
+        const r = node.getBoundingClientRect();
+        hilite.style.left = ir.left + r.left + 'px';
+        hilite.style.top = ir.top + r.top + 'px';
+        hilite.style.width = r.width + 'px';
+        hilite.style.height = r.height + 'px';
+        hilite.style.display = 'block';
+      }
+
+      function onPickerMove(ev) { if (picking) positionHilite(ev.target); }
+
+      function onPickerClick(ev) {
+        if (!picking) return;
+        // Read-only viewer: swallow the click so the embedded app never acts on it.
+        ev.preventDefault();
+        ev.stopPropagation();
+        const target = cssPathFor(ev.target);
+        const text = annotateNote.value.trim();
+        if (!target) { logLine('error', 'annotate: could not resolve a target element.'); return; }
+        if (!text) { logLine('error', 'annotate: add a note first, then pick.'); annotateNote.focus(); return; }
+        if (send({ t: 'annotate', session, target, text })) {
+          logLine('ok', 'annotate sent: ' + target + ' — ' + text.slice(0, 60));
+          annotateNote.value = '';
+        }
+        disarmPicker(); // one annotation per arm — re-arm to pick another.
+      }
+
+      // contentDocument is reachable because the app iframe is SAME-ORIGIN (/chord-client-js/…).
+      function pickerDoc() {
+        try { return iframeEl.contentDocument; } catch { return null; }
+      }
+
+      function armPicker() {
+        const doc = pickerDoc();
+        if (!doc) { logLine('error', 'annotate: app not loaded yet.'); return; }
+        picking = true;
+        annotateBtn.textContent = 'Cancel pick';
+        annotateBtn.classList.add('armed');
+        doc.addEventListener('mousemove', onPickerMove, true);
+        doc.addEventListener('click', onPickerClick, true);
+        logLine('', 'picker armed — hover the app and click an element.');
+      }
+
+      function disarmPicker() {
+        picking = false;
+        annotateBtn.textContent = 'Pick element';
+        annotateBtn.classList.remove('armed');
+        hilite.style.display = 'none';
+        const doc = pickerDoc();
+        if (doc) {
+          doc.removeEventListener('mousemove', onPickerMove, true);
+          doc.removeEventListener('click', onPickerClick, true);
+        }
+      }
+
+      annotateBtn.addEventListener('click', () => { picking ? disarmPicker() : armPicker(); });
+
+      // #6: fork the SELECTED checkpoint into a NEW editable live session (§10.1). The
+      // forkable name comes from the selected option's #6 dataset (the Live row carries
+      // none, so it is not forkable). The server authenticates the fork against our
+      // operator token, mints the new session + its OWN token, and replies
+      // `session-forked` to us only (handled above). We NEVER send our own token in the
+      // fork frame — the socket is already authenticated by the join.
+      forkBtn.addEventListener('click', () => {
+        const opt = pickerEl.selectedOptions && pickerEl.selectedOptions[0];
+        const from = (opt && opt.dataset && opt.dataset.checkpoint) || '';
+        if (!from) {
+          logLine('error', 'select a saved checkpoint to fork into a new editable session');
+          return;
+        }
+        if (send({ t: 'fork', session, from })) {
+          logLine('ok', 'forking a new editable session from ' + from + '…');
+        }
+      });
+
+      // ---- boot ------------------------------------------------------------------
+      showSource(''); // start on the live session
+      connect();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,121 @@
+# CI — the repository's test-executing gate.
+#
+# Until now "CI" was the local suite only; the deterministic merge gate
+# (merge-ready.sh) requires at least one green check, and the test-coverage policy
+# (skills/_shared/test-coverage-policy.md, invariant #4) requires a *test-executing*
+# job for every language present. This workflow provides exactly that for the
+# TypeScript-run-by-bun stack: it type-checks AND runs the full vitest suite (which
+# executes real runtime behaviour — the server, the Playwright harness, and
+# cross-actor journeys).
+#
+# CI_CLASS is declared machine-readably in the `env` block below (system-correctness):
+# the vitest suite drives the real server + Playwright cross-actor journeys, i.e.
+# integration/e2e, so it defers to ready-for-review and skips drafts. It is a required
+# context for branch protection. The runner convention makes "0 tests collected" RED:
+# vitest.config.js sets passWithNoTests:false, so exit 0 always implies >0 tests ran
+# (invariant #2).
+name: CI
+
+# Machine-parseable CI taxonomy class (ci-taxonomy-lint.sh reads this env field).
+env:
+  CI_CLASS: system-correctness
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['**.md', '**.txt']
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', '**.txt']
+  # Nightly full sweep (system-correctness sweep coverage).
+  schedule:
+    - cron: '0 7 * * *'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    # system-correctness defers to ready-for-review: run on push/schedule and on
+    # non-draft PRs, skip while the PR is still a draft.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # test/chord-server-rs-conformance.test.ts (run below by `vitest run`, part
+      # of THIS suite) spawns the compiled chord-server-rs binary as a real
+      # subprocess. rust.yml's ws-endpoint-conformance job builds it too, but
+      # that is a separate workflow run with no artifact sharing — this job
+      # must produce its own binary. Same cache key pattern as rust.yml so
+      # both workflows can reuse a warm cache.
+      - name: Cache cargo registry + target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            chord-server-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('chord-server-rs/Cargo.lock') }}
+
+      - name: Build chord-server-rs binary (required by test/chord-server-rs-conformance.test.ts)
+        run: cargo build --manifest-path chord-server-rs/Cargo.toml --locked --release --bin chord-server
+
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # The vitest suite drives a real headless Chromium via the Playwright harness
+      # (vamp/harness.ts) — install the browser + its OS deps so those tests
+      # actually execute in CI (not skip). LLM is forced off (SF_LLM_PROVIDER=off in
+      # vitest.config.js) so the suite is deterministic and keyless.
+      - name: Install Playwright Chromium
+        run: bunx playwright install --with-deps chromium
+
+      # Reproducible docs gate for the shipped MCP profile (issue #25). The design's
+      # retired MVP integration-contracts doc was folded into docs/protocol.md in #19,
+      # so the §13 profile row + §8.5 enumeration live in protocol.md. This asserts the
+      # profile is documented as SHIPPED and enumerates its resource URIs + tool names —
+      # no manual review, a stale/removed doc turns the build RED.
+      - name: Docs — MCP profile enumerated as shipped (protocol.md §13/§8.5)
+        run: |
+          set -euo pipefail
+          doc=docs/protocol.md
+          # The §13 MCP profile row must no longer describe the profile as unbuilt.
+          if grep -nE '^\| \*\*MCP\*\*' "$doc" | grep -qiE 'not built|designed, not built|No MCP server ships'; then
+            echo "FAIL: the §13 MCP profile row still says the profile is not built"; exit 1
+          fi
+          # The resource URIs and tool names are the profile's public contract.
+          grep -q 'superfield://ladder/rung3/schema' "$doc"
+          grep -q 'superfield://ladder/rung4/spec' "$doc"
+          for tool in emit-spec apply-action observe; do
+            grep -q "$tool" "$doc"
+          done
+          echo "OK: MCP profile documented as shipped with resource URIs + tool names"
+
+      # docs/protocol.md §10 no longer describes the standalone conformance runner as
+      # planned (issue #23): the "planned" phrasing must be gone and the shipped
+      # invocation string must be present. A reproducible grep, no manual review.
+      - name: Protocol §10 conformance-runner doc invariant
+        run: |
+          if [ "$(grep -c 'shipping a standalone conformance runner' docs/protocol.md)" -ne 0 ]; then
+            echo "docs/protocol.md still describes the standalone runner as planned"; exit 1
+          fi
+          grep -q 'bun vamp/conformance-runner.ts' docs/protocol.md \
+            || { echo "docs/protocol.md §10 is missing the shipped conformance-runner invocation"; exit 1; }
+
+      - name: Typecheck (tsc --noEmit, must be clean)
+        run: bunx tsc --noEmit
+
+      # passWithNoTests:false in vitest.config.js => "no tests collected" is RED, so a
+      # green here is real evidence the diff was exercised (test-coverage invariant #2).
+      - name: Test (vitest run, >0 tests executed)
+        run: bunx vitest run

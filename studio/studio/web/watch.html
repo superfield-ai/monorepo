@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Superfield Studio — Watch</title>
+
+    <!--
+      LIVE-WATCH SURFACE (protocol §13, C14). This page is OBSERVE-ONLY: it joins the
+      session with role "watch" and only RECEIVES the agent browser's screencast frames
+      ({t:"frame"}). It carries NO authority — it never sends a mutating op, and the
+      server denies one from a watch-role client anyway. Dependency-free vanilla JS, no
+      build step, no imports (matches the reference client's no-build stance).
+    -->
+    <style>
+      :root { color-scheme: dark; }
+      html, body { margin: 0; height: 100%; }
+      body {
+        display: flex; flex-direction: column;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        background: #0b0d12; color: #e6e9ef;
+      }
+      header {
+        display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+        padding: 10px 16px; background: #141821; border-bottom: 1px solid #232a36;
+      }
+      header .title { font-weight: 600; }
+      header .session { color: #9aa4b2; font-variant-numeric: tabular-nums; }
+      /* Multi-session switcher (Phase 5b): populated from the list-sessions registry
+         (§5) and polled for liveness; selecting a session repoints this watch. */
+      header select#sessionPicker {
+        background: #0e1117; color: #e6e9ef; border: 1px solid #232a36;
+        border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 13px;
+        max-width: 320px;
+      }
+      header select#sessionPicker:hover { border-color: #33507e; }
+      header .status { margin-left: auto; font-size: 13px; color: #9aa4b2; }
+      header .status.live { color: #3ddc84; }
+      header a { color: #6ea8fe; text-decoration: none; }
+      header a:hover { text-decoration: underline; }
+      .links { display: flex; gap: 12px; font-size: 13px; }
+      .stage { flex: 1; display: flex; min-height: 0; }
+      main {
+        flex: 1; display: flex; align-items: center; justify-content: center;
+        background: #06070a; padding: 16px; box-sizing: border-box; min-width: 0;
+      }
+      #frame {
+        max-width: 100%; max-height: 100%;
+        background: #06070a; border: 1px solid #232a36; border-radius: 8px;
+      }
+      .empty { color: #5b6675; font-size: 14px; }
+      /* CoT / activity panel (protocol §8.2 agent-stream / agent-log, architecture §5). */
+      aside#cot {
+        width: 360px; flex: none; display: flex; flex-direction: column;
+        background: #0e1117; border-left: 1px solid #232a36;
+      }
+      #cot .cot-head {
+        padding: 9px 12px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+        color: #9aa4b2; border-bottom: 1px solid #232a36;
+      }
+      #cot .cot-log {
+        flex: 1; overflow: auto; padding: 8px 12px;
+        font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #cot .line { white-space: pre-wrap; word-break: break-word; margin: 0 0 5px; color: #cfd6e0; }
+      #cot .line .tag { color: #5b6675; margin-right: 6px; }
+      #cot .line.error { color: #ff7a7a; }
+      #cot .line.warn { color: #ffd166; }
+      #cot .line.cot { color: #9ad0ff; }
+      #cot .cot-empty { color: #5b6675; }
+      /* #4 operator<->agent chat transcript — VIEW-ONLY here (watch carries no
+         authority, C14). Append-only, auto-scrolling; agent text as text nodes (§8). */
+      aside#transcript {
+        width: 320px; flex: none; display: flex; flex-direction: column;
+        background: #0e1117; border-left: 1px solid #232a36;
+      }
+      #transcript .tx-head {
+        padding: 9px 12px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+        color: #9aa4b2; border-bottom: 1px solid #232a36;
+      }
+      #transcript .tx-log {
+        flex: 1; overflow: auto; padding: 8px 12px;
+        font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      #transcript .tx-line { white-space: pre-wrap; word-break: break-word; margin: 0 0 5px; color: #cfd6e0; }
+      #transcript .tx-line .who { color: #6ea8fe; margin-right: 6px; }
+      #transcript .tx-empty { color: #5b6675; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="title">Superfield Studio — Watch</span>
+      <span class="session" id="sessionLabel">session:</span>
+      <!-- Session switcher (Phase 5b): the studio can drive MANY concurrent sessions
+           (--tasks/--concurrency, §10); this lists the live ones and switches between
+           them without leaving the page. Observe-only — switching just re-points the
+           watch socket; it never gains authority (C14). -->
+      <select id="sessionPicker" aria-label="Switch watched session"></select>
+      <span class="links">
+        <a id="liveLink" href="#">open live (editor)</a>
+        <a id="previewLink" href="#">open app</a>
+      </span>
+      <span class="status" id="status">connecting…</span>
+    </header>
+    <div class="stage">
+      <main>
+        <!-- hidden until the first real frame arrives, so the browser never shows a
+             broken-image icon for an empty src while we wait (protocol §13). -->
+        <img id="frame" alt="Live screencast of the agent's browser" style="display: none" />
+        <span class="empty" id="empty">waiting for the first frame…</span>
+      </main>
+      <!-- CoT / activity panel: the agent's chain-of-thought + driver log, streamed
+           to every watcher (agent-stream / agent-log, §5/§8 accepted exfiltration). -->
+      <aside id="cot">
+        <div class="cot-head">agent activity</div>
+        <div class="cot-log" id="cotLog"><span class="cot-empty">no agent activity yet…</span></div>
+      </aside>
+      <!-- #4 operator<->agent chat transcript, VIEW-ONLY (append-only). Mirrored
+           chat-mirror frames are appended; message text is inserted as a TEXT NODE
+           (untrusted agent text, §8) — never HTML. -->
+      <aside id="transcript">
+        <div class="tx-head">operator ↔ agent chat</div>
+        <div class="tx-log" id="txLog"><span class="tx-empty">no messages yet…</span></div>
+      </aside>
+    </div>
+
+    <script>
+      // ---- read the session from the URL (observe-only; no authority) -------------
+      const params = new URLSearchParams(location.search);
+      // Mutable: the switcher (Phase 5b) re-points this watch to another live session.
+      let session = params.get('session') || 'studio';
+
+      const statusEl = document.getElementById('status');
+      const frameEl = document.getElementById('frame');
+      const emptyEl = document.getElementById('empty');
+      const pickerEl = document.getElementById('sessionPicker');
+      const watchId = 'watch-' + Math.random().toString(36).slice(2, 8);
+      let frames = 0;
+
+      // Reflect the current session in the label + the live/preview links. Served from
+      // /studio/; the reference app lives at /chord-client-js/, so links are absolute
+      // app-shell paths.
+      function applySession() {
+        document.getElementById('sessionLabel').textContent = 'session:';
+        document.getElementById('liveLink').href =
+          '/chord-client-js/index.html?session=' + encodeURIComponent(session) + '&actor=you&role=editor';
+        // The isomorphic app wrapper (Phase 6): view the live session AND any saved
+        // checkpoint in one operable place (no `-preview` session hack). Read-only from
+        // here — steer/commit need the per-session token, which the watch page lacks.
+        document.getElementById('previewLink').href =
+          '/studio/app.html?session=' + encodeURIComponent(session);
+      }
+      applySession();
+
+      // If a frame's data URL fails to decode, say so instead of showing a silent
+      // broken-image icon (this is how we'd notice a malformed frame on the wire).
+      frameEl.addEventListener('error', () => {
+        if (!frames) return; // ignore the empty initial src
+        statusEl.textContent = 'frame decode error';
+        statusEl.classList.remove('live');
+      });
+
+      // ---- CoT / activity panel --------------------------------------------------
+      // Append agent-stream / agent-log lines. The agent text is UNTRUSTED (it can
+      // echo wire-derived content, §8), so it is inserted as a TEXT node — never HTML.
+      const cotLog = document.getElementById('cotLog');
+      let cotLines = 0;
+      function appendCot(cls, tag, text) {
+        if (typeof text !== 'string' || !text || !cotLog) return;
+        if (!cotLines) cotLog.innerHTML = '';
+        const line = document.createElement('div');
+        line.className = 'line' + (cls ? ' ' + cls : '');
+        const tagEl = document.createElement('span');
+        tagEl.className = 'tag';
+        tagEl.textContent = tag;
+        line.appendChild(tagEl);
+        line.appendChild(document.createTextNode(text));
+        cotLog.appendChild(line);
+        cotLines += 1;
+        while (cotLog.childElementCount > 500) cotLog.removeChild(cotLog.firstChild); // cap growth
+        cotLog.scrollTop = cotLog.scrollHeight;
+      }
+
+      // ---- #4 chat transcript (VIEW-ONLY) ----------------------------------------
+      // Append mirrored chat lines. Message text is UNTRUSTED (agent replies can echo
+      // wire-derived content, §8), so it is inserted as a TEXT node — never HTML.
+      const txLog = document.getElementById('txLog');
+      let txLines = 0;
+      function appendChat(who, text) {
+        if (typeof text !== 'string' || !txLog) return;
+        if (!txLines) txLog.innerHTML = '';
+        const line = document.createElement('div');
+        line.className = 'tx-line';
+        const whoEl = document.createElement('span');
+        whoEl.className = 'who';
+        whoEl.textContent = (who || 'agent') + ':';
+        line.appendChild(whoEl);
+        // exact untrusted text as the line's LAST child (payload renders verbatim).
+        line.appendChild(document.createTextNode(text));
+        txLog.appendChild(line);
+        txLines += 1;
+        while (txLog.childElementCount > 500) txLog.removeChild(txLog.firstChild);
+        txLog.scrollTop = txLog.scrollHeight;
+      }
+
+      // ---- session switcher (Phase 5b): render the live registry ------------------
+      // Populated from {t:"session-list"} (§5, read-only). Always includes the current
+      // session even if the registry has not listed it yet, so the picker never appears
+      // to "lose" the session being watched. Untrusted labels -> textContent, never HTML.
+      function renderSessions(list) {
+        if (!pickerEl) return;
+        const rows = Array.isArray(list) ? list.slice() : [];
+        if (!rows.some((s) => s && s.id === session)) rows.unshift({ id: session });
+        rows.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        pickerEl.innerHTML = '';
+        for (const s of rows) {
+          if (!s || typeof s.id !== 'string') continue;
+          const opt = document.createElement('option');
+          opt.value = s.id;
+          // id (label) — with a live marker for a session already streaming frames.
+          let text = s.id;
+          if (s.label && s.label !== s.id) text += ' — ' + s.label;
+          const marks = [];
+          if (s.hasFrame) marks.push('●');
+          if (typeof s.watchers === 'number' && s.watchers > 0) marks.push('👁' + s.watchers);
+          if (marks.length) text += '  ' + marks.join(' ');
+          opt.textContent = text;
+          if (s.id === session) opt.selected = true;
+          pickerEl.appendChild(opt);
+        }
+      }
+
+      // Reset the visual surface (frame + CoT) — used when switching sessions so stale
+      // pixels/CoT from the previous session never bleed into the next.
+      function resetSurface() {
+        frames = 0;
+        frameEl.removeAttribute('src');
+        frameEl.style.display = 'none';
+        if (emptyEl) emptyEl.style.display = '';
+        cotLines = 0;
+        if (cotLog) cotLog.innerHTML = '<span class="cot-empty">no agent activity yet…</span>';
+        txLines = 0; // #4 clear the transcript so a prior session's chat never bleeds in
+        if (txLog) txLog.innerHTML = '<span class="tx-empty">no messages yet…</span>';
+      }
+
+      // ---- raw WebSocket to the server; join as a watch-role observer -------------
+      // Reconnects automatically (e.g. when the studio is restarted) with a short backoff.
+      const wsUrl =
+        (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws';
+      let ws = null;
+      let reconnectMs = 500;
+      let pollTimer = null;
+
+      function connect() {
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        // Every handler ignores a socket that is no longer the current one (a stale
+        // connection from a prior session/switch), so an in-flight frame can never paint
+        // over the session we switched to.
+        const stale = () => socket !== ws;
+
+        socket.addEventListener('open', () => {
+          if (stale()) return;
+          reconnectMs = 500;
+          statusEl.textContent = frames ? 'live' : 'connected — waiting for frames';
+          socket.send(JSON.stringify({ t: 'join', session, actor: watchId, role: 'watch' }));
+          // Ask for the live registry now + poll it for liveness (§5). list-sessions is a
+          // read-only query answered regardless of join, so the same watch socket serves it.
+          const askSessions = () => { if (!stale()) socket.send(JSON.stringify({ t: 'list-sessions' })); };
+          askSessions();
+          clearInterval(pollTimer);
+          pollTimer = setInterval(askSessions, 3000);
+        });
+
+        socket.addEventListener('message', (ev) => {
+          if (stale()) return;
+          let msg;
+          try {
+            msg = JSON.parse(ev.data);
+          } catch {
+            return;
+          }
+          // Only watch-role clients receive {t:"frame"} frames (protocol §8.2).
+          if (msg && msg.t === 'frame' && typeof msg.data === 'string') {
+            frameEl.src = msg.data;
+            frameEl.style.display = '';
+            if (emptyEl) emptyEl.style.display = 'none';
+            frames += 1;
+            statusEl.textContent = 'live';
+            statusEl.classList.add('live');
+          }
+          // The live session registry (§5) — populate/refresh the switcher.
+          if (msg && msg.t === 'session-list') {
+            renderSessions(msg.sessions);
+          }
+          // Agent chain-of-thought / tokens — streamed to every watcher (§5/§8).
+          if (msg && msg.t === 'agent-stream' && typeof msg.text === 'string') {
+            appendCot(msg.kind === 'cot' ? 'cot' : '', msg.kind || 'token', msg.text);
+          }
+          // Structured agent/driver log lines (generation lifecycle, errors).
+          if (msg && msg.t === 'agent-log' && typeof msg.text === 'string') {
+            appendCot(msg.level || 'info', msg.level || 'log', msg.text);
+          }
+          // #4 mirrored operator/agent chat line — append to the view-only transcript.
+          if (msg && msg.t === 'chat-mirror' && typeof msg.text === 'string') {
+            appendChat(msg.actor, msg.text);
+          }
+        });
+
+        socket.addEventListener('close', () => {
+          if (stale()) return; // a socket we deliberately dropped on switch — no reconnect
+          clearInterval(pollTimer);
+          statusEl.textContent = 'disconnected — reconnecting…';
+          statusEl.classList.remove('live');
+          setTimeout(connect, reconnectMs);
+          reconnectMs = Math.min(reconnectMs * 2, 5000); // capped backoff
+        });
+        socket.addEventListener('error', () => {
+          try { socket.close(); } catch {} // triggers the reconnect path above
+        });
+      }
+
+      // Re-point this watch to another live session: update links, clear the surface, and
+      // reconnect a fresh socket bound to the new session. Purely observe-only (C14).
+      function switchSession(next) {
+        if (!next || next === session) return;
+        session = next;
+        applySession();
+        resetSurface();
+        statusEl.textContent = 'switching…';
+        statusEl.classList.remove('live');
+        clearInterval(pollTimer);
+        const old = ws;
+        ws = null; // makes the old socket's handlers stale (no reconnect, no stray paint)
+        try { if (old) old.close(); } catch {}
+        connect();
+      }
+      if (pickerEl) pickerEl.addEventListener('change', () => switchSession(pickerEl.value));
+
+      connect();
+    </script>
+  </body>
+</html>
