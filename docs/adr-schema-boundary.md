@@ -164,13 +164,13 @@ Examples:
 
 ### Component migration paths
 
-| Component         | Source migration path                                              |
-| ----------------- | ------------------------------------------------------------------ |
-| Sharp (Rust)      | `crates/sharp/migrations/`                                         |
-| Nexum (Rust)      | `crates/nexum/migrations/`                                         |
-| Auth (Rust)       | `crates/sf-auth/src/migrations/`                                   |
-| Orchestrator      | `orchestrator/migrations/` (current — `0001_gardening_cursor.sql`) |
-| Substrate / sf-db | `crates/sf-db/migrations/`                                         |
+| Component         | Source migration path                                                |
+| ----------------- | -------------------------------------------------------------------- |
+| Sharp (Rust)      | `crates/sharp/migrations/`                                           |
+| Nexum (Rust)      | `crates/nexum/migrations/`                                           |
+| Auth (Rust)       | `crates/sf-auth/src/migrations/`                                     |
+| Orchestrator      | `crates/sf-loop/migrations/` (current — `0001_gardening_cursor.sql`) |
+| Substrate / sf-db | `crates/sf-db/migrations/`                                           |
 
 ---
 
@@ -238,11 +238,11 @@ schema layout does not constrain embedding dimensionality or model selection.
   `nexum.page_revisions`) reference; the cross-cutting `orchestrator` cursor
   migration sorts last because it depends only on the component schemas
   existing. Since #762 the appliance runner **does** walk
-  `orchestrator/migrations/` as the final `COMPONENT_DIRS` entry.
+  `crates/sf-loop/migrations/` as the final `COMPONENT_DIRS` entry.
   _(Corrected 2026-07-02: the previously stated
   `auth → nexum → sharp → orchestrator` order contradicted the runner and
   would fail on FK dependencies. Corrected again 2026-07-03: the 2026-07-02
-  text said the runner does not walk `orchestrator/migrations/`, which #762
+  text said the runner does not walk `crates/sf-loop/migrations/`, which #762
   made false — see Amendments below.)_
 - Future components add a row to the schema namespace table above and a new
   migrations directory before writing any DDL.
@@ -290,9 +290,9 @@ Correction applied following the 2026-07-03 open-tensions review
 
 - **Migration order (Consequences), orchestrator inclusion.** The 2026-07-02
   amendment stated that the appliance runner does not walk
-  `orchestrator/migrations/`. That predates #762: the runner's
+  `crates/sf-loop/migrations/`. That predates #762: the runner's
   `COMPONENT_DIRS` (`crates/sf-db/src/migrate.rs`) now includes
-  `orchestrator/migrations/` as its final entry, so the canonical order is
+  `crates/sf-loop/migrations/` as its final entry, so the canonical order is
   **`sf-db → sf-auth → nexum → sharp → orchestrator`** and the appliance
   creates its own `orchestrator.gardening_cursor` table. `docs/architecture.md`
   (§Single-Instance Database Schema Layout) owns the order; this ADR continues

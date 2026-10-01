@@ -119,8 +119,10 @@ const COMPONENT_DIRS: &[(&str, &[&str])] = &[
     // appliance boot must apply this migration too — without it the loop cannot
     // commit a cursor and the eval observer polls a non-existent relation
     // forever (issue #762). It is a cross-cutting concern that depends only on
-    // the component schemas existing, so it sorts last.
-    ("orchestrator", &["orchestrator", "migrations"]),
+    // the component schemas existing, so it sorts last. The SQL lives with the
+    // loop that owns the cursor; the component id stays `orchestrator` so
+    // databases that already applied it are unaffected.
+    ("orchestrator", &["crates", "sf-loop", "migrations"]),
 ];
 
 /// Resolve the repository root used to locate the component migration SQL.
@@ -315,7 +317,7 @@ mod tests {
         scaffold(
             &tmp,
             &[
-                ("orchestrator/migrations", "0001_cursor.sql", "-- cursor"),
+                ("crates/sf-loop/migrations", "0001_cursor.sql", "-- cursor"),
                 ("crates/sharp/migrations", "0001_sharp.sql", "-- sharp"),
                 ("crates/nexum/migrations", "0001_nexum.sql", "-- nexum"),
                 ("crates/sf-auth/src/migrations", "0001_auth.sql", "-- auth"),
