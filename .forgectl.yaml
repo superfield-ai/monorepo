@@ -1,0 +1,29 @@
+format_version: 1
+forge_protocol_version: 1
+trunk: 'main'
+plan_path: ''
+arbiter: ''
+peers: []
+ci:
+  command: 'bash scripts/ci-gates.sh fast'
+  capabilities: ['network']
+  cache:
+    - name: cargo-registry
+      paths:
+        - /usr/local/cargo/registry
+    - name: cargo-git
+      paths:
+        - /usr/local/cargo/git
+    - name: target
+      paths:
+        - /workspace/target
+  workflow: []
+  required_checks: []
+  image: 'dockerfile:ci/Dockerfile:.'
+  env: []
+  docker_args:
+    - -e
+    - CARGO_TARGET_DIR=/workspace/target
+  require_test_evidence: false
+sandbox:
+  image: ''
