@@ -17,7 +17,10 @@ fn head() -> String {
     // gitdir, so the override carries the sha (see crates/core/build.rs).
     if let Ok(o) = std::env::var("FORGE_GIT_COMMIT_OVERRIDE") {
         if !o.is_empty() {
-            return o.trim_end_matches("-dirty").trim_end_matches("-unknown").to_string();
+            return o
+                .trim_end_matches("-dirty")
+                .trim_end_matches("-unknown")
+                .to_string();
         }
     }
     let out = Command::new("git")
@@ -100,7 +103,10 @@ fn check_names_exactly_the_stale_binary() {
     let (ok, out) = check(&d);
     assert!(!ok, "{out}");
     assert!(out.contains("STALE   workctl"), "{out}");
-    assert!(!out.contains("STALE   forgectl") && !out.contains("STALE   flowd"), "{out}");
+    assert!(
+        !out.contains("STALE   forgectl") && !out.contains("STALE   flowd"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -111,7 +117,10 @@ fn check_treats_dirty_and_missing_as_stale() {
     // flowd absent
     let (ok, out) = check(&d);
     assert!(!ok, "{out}");
-    assert!(out.contains("STALE   forgectl") && out.contains("STALE   flowd"), "{out}");
+    assert!(
+        out.contains("STALE   forgectl") && out.contains("STALE   flowd"),
+        "{out}"
+    );
     assert!(!out.contains("STALE   workctl"), "{out}");
 }
 
