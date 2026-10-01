@@ -209,12 +209,12 @@ assert_match "INV3 states doc-grep/lint/compile are not coverage (testing-invari
 assert_match "INV3 states doc-grep/lint/compile are not coverage (agent-warnings)" \
   "are \*\*not\*\* coverage" "$AGENT_WARN"
 
-# Invariant 4 — Required checks must cover the languages present (a per-language
+# Invariant 4 — CI must cover the languages present (a per-language
 # test-executing job in the required contexts).
 assert_match "INV4 required-checks-cover-languages named (testing-invariants)" \
-  "required checks must cover the languages present" "$TESTING_INV"
+  "CI must cover the languages present" "$TESTING_INV"
 assert_match "INV4 required-checks-cover-languages named (agent-warnings)" \
-  "required checks must cover the languages present" "$AGENT_WARN"
+  "CI must cover the languages present" "$AGENT_WARN"
 assert_match "INV4 names a per-language test-executing job (testing-invariants)" \
   "test-executing.*job" "$TESTING_INV"
 assert_match "INV4 names a per-language test-executing job (agent-warnings)" \

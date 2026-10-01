@@ -11,8 +11,7 @@ name: Manifest gate
 # its verdict, and is hermetic (no DB / network / model weights). Per the CI
 # taxonomy a feature-correctness job runs on draft AND ready-for-review PRs and
 # is bypassed on docs-only diffs (paths-ignore below) — so there is no draft
-# guard. The job `name:` is the registered required-status context (mirrored in
-# scripts/required-status-contexts.txt); keep it STABLE.
+# guard. The job `name:` is checked by a fastenv test; keep it STABLE.
 
 env:
   CI_CLASS: feature-correctness
@@ -39,9 +38,7 @@ concurrency:
 
 jobs:
   manifest-lint:
-    # The required-context name. Keep STABLE: it is registered verbatim in main's
-    # required_status_checks (mirrored in scripts/required-status-contexts.txt),
-    # so renaming it silently drops the protection.
+    # Keep STABLE: a fastenv test asserts this workflow declares this job name.
     name: Manifest gate (lint-manifest)
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 20

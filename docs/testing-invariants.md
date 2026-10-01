@@ -58,15 +58,14 @@ behaviour (a model, an endpoint, a migration, a background job). At least one
 check must _execute the behaviour and assert on it_, in a CI job that actually
 runs on the PR.
 
-## 4. Required checks must cover the languages present
+## 4. CI must cover the languages present
 
 If a repo has Rust (or Go, or any compiled/tested language), a
-**test-executing** job for that language must be in the required
-branch-protection contexts — not just a build/compile job. "Compiles but never
-runs tests" is a coverage hole. The subsystem-test-job-presence guardrail
-(`scripts/check-test-job-presence.sh`, issue #767) enforces this seam, using
-`coverage-truth.toml` and `scripts/check-coverage-truth.sh` as the
-unit-to-test-job mapping source.
+**test-executing** job for that language must run in CI — not just a
+build/compile job. "Compiles but never runs tests" is a coverage hole.
+`coverage-truth.toml` and `scripts/check-coverage-truth.sh` enforce this seam by
+mapping each unit to the workflow that executes its tests. GitHub branch
+protection is not part of the contract, because GitHub is a backup mirror.
 
 ## The decisive question
 

@@ -466,19 +466,17 @@ mod manifest_lint {
         }
 
         /// AC4 structural check: the manifest-lint gate workflow exists, runs the
-        /// `lint-manifest` binary, and its stable job name is registered as a
-        /// required context. Reads via CARGO_MANIFEST_DIR (compile-time absolute)
+        /// `lint-manifest` binary, and keeps its stable job name. Reads via CARGO_MANIFEST_DIR (compile-time absolute)
         /// so it is CWD-independent; a missing file FAILS loudly (never skips).
         #[test]
-        fn manifest_lint_gate_job_is_present_and_required() {
-            // The stable job name == the registered required-context identity.
+        fn manifest_lint_gate_job_is_present() {
+            // The stable job name of the gate.
             const JOB_NAME: &str = "Manifest gate (lint-manifest)";
 
             let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
                 .join("..");
             let workflow = repo_root.join(".github/workflows/manifest-lint.yml");
-            let contexts = repo_root.join("scripts/required-status-contexts.txt");
 
             let wf = std::fs::read_to_string(&workflow).unwrap_or_else(|e| {
                 panic!("manifest-lint workflow must exist at {workflow:?}: {e}")
@@ -490,14 +488,6 @@ mod manifest_lint {
             assert!(
                 wf.contains(JOB_NAME),
                 "manifest-lint.yml must declare the stable job name '{JOB_NAME}'"
-            );
-
-            let ctx = std::fs::read_to_string(&contexts).unwrap_or_else(|e| {
-                panic!("required-status-contexts.txt must exist at {contexts:?}: {e}")
-            });
-            assert!(
-                ctx.lines().any(|l| l.trim() == JOB_NAME),
-                "required-status-contexts.txt must list the gate job name '{JOB_NAME}'"
             );
         }
     }

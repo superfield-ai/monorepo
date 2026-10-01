@@ -177,9 +177,8 @@ green job as proof the diff ran.
 3. **Runtime behaviour needs an executed-in-CI assertion.** Doc-grep, lint,
    type-check, format, and compile are **not** coverage for a model, endpoint,
    migration, or background job.
-4. **Required checks must cover the languages present.** Every language present
-   has a **test-executing** job in the required branch-protection contexts, not
-   just a build job (`scripts/check-test-job-presence.sh`, #767).
+4. **CI must cover the languages present.** Every language present has a
+   **test-executing** job, not just a build job (`scripts/check-coverage-truth.sh`).
 
 ## Curated nextest filterset hides a real DB-test failure class (#765/#764/#789)
 

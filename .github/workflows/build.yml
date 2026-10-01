@@ -52,31 +52,6 @@ jobs:
         run: scripts/check-coverage-truth.sh
       - name: Self-test the coverage-truth validator
         run: tests/coverage-truth-selftest.sh
-      # Subsystem-test-job-presence guardrail (issue #767): every executed
-      # subsystem must run in a REQUIRED status context and each language present
-      # must have a required executing job. This "Coverage truth" job is ITSELF a
-      # required status context (issue #790) — it is listed in main's
-      # required_status_checks and scripts/required-status-contexts.txt — so the
-      # guardrail actually gates merges. It stays satisfiable on every PR shape
-      # because build.yml path-ignores docs/** and .github/workflows/**, and the
-      # always-on required-status-bypass reporter (issue #788) posts a skipped
-      # success for "Coverage truth" on docs-only and workflow-only PRs (no #753
-      # deadlock). The self-test proves it actually rejects a missing/non-required
-      # job (loud, never silently skipped).
-      - name: Assert every subsystem has a required executing test job
-        run: scripts/check-test-job-presence.sh
-      - name: Self-test the test-job-presence guardrail
-        run: tests/test-job-presence-selftest.sh
-      # Required-status-bypass mechanism (issue #788): assert the
-      # required-status-contexts.txt <-> workflow mapping is in lockstep and the
-      # docs-only / workflow-only / code skip decision is correct. Runs in this
-      # existing required job so the bypass logic is covered on every code PR
-      # (the self-test needs PyYAML; the CI image ships it, else the reporter
-      # workflow installs it the same way).
-      - name: Validate the required-status-bypass mapping
-        run: python3 scripts/skipped-required-contexts.py --validate
-      - name: Self-test the required-status-bypass decision
-        run: tests/skipped-required-contexts-selftest.sh
       # Tier-2 nightly eval gate (issue #864): proves
       # scripts/eval-tier2-nightly-gate.sh actually enforces its four red
       # conditions (any red scenario, zero scenarios executed, budget breach,

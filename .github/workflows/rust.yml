@@ -12,11 +12,8 @@ name: Rust
 # (embedder-coverage.yml): `paths-ignore` for pure docs/text only, so the
 # required Rust test context reports on every code/workflow PR. (Pure docs-only
 # PRs — paths-ignored here — are made satisfiable by the always-on
-# required-status-bypass.yml reporter (#788, which resolved blocker #753): it
-# posts skipped-success for the required Rust contexts that did not trigger, so
-# docs-only PRs are no longer deadlocked. The canonical required set is the
-# contexts listed in scripts/required-status-contexts.txt (11 today), the
-# in-repo mirror of main's branch protection.)
+# retired required-status reporter.) GitHub is a backup mirror with short-term CI.
+# Job names are not mirrored anywhere, so renaming one is safe.
 on:
   push:
     branches: [main]
@@ -427,17 +424,10 @@ jobs:
   # guarantee is proven by tests that actually run in a required check rather
   # than only asserted in a doc comment.
   #
-  # REQUIRED CONTEXT: the job `name:` below is registered in
-  # scripts/required-status-contexts.txt (the in-repo mirror of main's required
-  # branch-protection contexts). Draft-gated + the rust.yml
-  # `paths-ignore: ["**.md","**.txt"]` trigger mirror the other required heavy
-  # Rust jobs, so the context reports on every code/workflow PR (pure docs-only
-  # PRs, paths-ignored here, are made satisfiable by the always-on
-  # required-status-bypass.yml reporter, #788).
+  # Draft-gated + the rust.yml `paths-ignore: ["**.md","**.txt"]` trigger mirror
+  # the other heavy Rust jobs.
   sharp-merge-guarantee:
-    # The required context name. Keep STABLE: it is registered verbatim in
-    # scripts/required-status-contexts.txt / main's required_status_checks, so
-    # renaming it silently drops the protection.
+    # The job name. Branch protection on main may list it, so rename with care.
     name: Sharp merge-guarantee (compile-gate refusal + scenarios)
     # Draft-gated like the other test-execution jobs (a skipped required check
     # counts as success; re-runs for real on `ready_for_review`).
@@ -603,11 +593,7 @@ jobs:
   #   1. The gate is a NO-OP PASS when the diff touches no Rust package — TS-only
   #      / workflow-only PRs go green (check-coverage-delta.sh exits 0).
   #   2. Draft-gated + the rust.yml `paths-ignore: ["**.md","**.txt"]` trigger
-  #      mirror the other required heavy Rust jobs, so the context reports on
-  #      every code/workflow PR (pure docs-only PRs, paths-ignored here, are made
-  #      satisfiable by the always-on required-status-bypass.yml reporter (#788,
-  #      which resolved blocker #753), same as the other contexts in
-  #      scripts/required-status-contexts.txt).
+  #      mirror the other heavy Rust jobs.
   coverage-delta:
     # The required context name. Keep STABLE: registered verbatim in main's
     # required_status_checks; renaming silently drops the protection.
