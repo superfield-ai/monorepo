@@ -129,6 +129,127 @@ pub struct ExecutionRecord {
     /// again next cycle". Criterion 6.
     #[serde(default)]
     pub stalled: bool,
+    /// `workctl-claim-execution-map`: the runtime identity of the process
+    /// driving this attempt — pid *plus* its start time and host, plus a
+    /// per-spawn nonce — written before any worker is spawned, so a
+    /// restarted supervisor can tell "still running" from "that pid now
+    /// belongs to something else". A PID alone is never identity: see
+    /// [`RuntimeIdentity::liveness`].
+    #[serde(default)]
+    pub runtime: Option<RuntimeIdentity>,
+    /// Set by startup reconciliation once `runtime` was checked and found
+    /// dead: the attempt is marked for recovery, and `try_claim` no longer
+    /// treats its (possibly fresh) checkpoint as a sign of life.
+    #[serde(default)]
+    pub worker_dead_at: Option<u64>,
+    /// Set once the attempt was told to stop mutating because its claim was
+    /// lost (`run_batch`'s per-round renewal found it held by someone else,
+    /// or lapsed). Durable so a reader never has to infer it from the claim
+    /// and the record disagreeing.
+    #[serde(default)]
+    pub stop: Option<StopReason>,
+}
+
+/// Why a live attempt was told to stop mutating. Recorded on the mapping,
+/// not acted on by killing anything: the agent call under way is bounded on
+/// its own, and `run_batch` simply issues no further round for the feature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopReason {
+    /// The forge-side claim is now held by a different caller.
+    ClaimTakenBy { holder: String, at: u64 },
+    /// The forge-side claim lapsed, was released, or is no longer ours and
+    /// nobody else holds it either — still not ours to keep writing under.
+    ClaimLost { at: u64 },
+}
+
+/// The identity of the process that spawned (or is) a worker. `pid` alone
+/// is reused by the OS; `started` (as `ps -o lstart=` prints it, an opaque
+/// token) pins it to one incarnation, `host` scopes both to the machine
+/// they mean anything on, and `nonce` distinguishes two spawns by the same
+/// process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeIdentity {
+    pub pid: u32,
+    pub started: Option<String>,
+    pub host: String,
+    pub nonce: String,
+    pub spawned_at: u64,
+}
+
+/// What a liveness check against a [`RuntimeIdentity`] can conclude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    /// The pid is alive *and* still the incarnation recorded.
+    Live,
+    /// The pid is gone, or now belongs to a different incarnation.
+    Dead,
+    /// Recorded on another host (or with no host at all): a pid check here
+    /// says nothing about it, so callers fall back to checkpoint age.
+    Unverifiable,
+}
+
+static SPAWN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl RuntimeIdentity {
+    /// This process, as the worker's runtime, with a fresh nonce.
+    pub fn this_process(now: u64) -> Self {
+        let pid = std::process::id();
+        let seq = SPAWN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let random = {
+            use std::hash::{BuildHasher, Hasher};
+            std::collections::hash_map::RandomState::new().build_hasher().finish()
+        };
+        RuntimeIdentity {
+            pid,
+            started: crate::process_start_time(pid),
+            host: local_host(),
+            nonce: format!("{pid:x}-{now:x}-{seq:x}-{random:016x}"),
+            spawned_at: now,
+        }
+    }
+
+    /// Whether `self` names the calling process (any spawn of it).
+    pub fn is_this_process(&self) -> bool {
+        self.pid == std::process::id()
+            && self.host == local_host()
+            && (self.started.is_none() || self.started == crate::process_start_time(self.pid))
+    }
+
+    /// Check the recorded process against the live OS: alive and the same
+    /// start time means `Live`; anything verifiable that fails means `Dead`.
+    pub fn liveness(&self) -> Liveness {
+        if self.host.is_empty() || self.host != local_host() {
+            return Liveness::Unverifiable;
+        }
+        if crate::process_matches(self.pid, self.started.as_deref()) {
+            Liveness::Live
+        } else {
+            Liveness::Dead
+        }
+    }
+
+    /// A worker that is verifiably running somewhere other than the calling
+    /// process — the one thing a new writer must never be started beside.
+    pub fn is_live_elsewhere(&self) -> bool {
+        !self.is_this_process() && self.liveness() == Liveness::Live
+    }
+}
+
+/// This machine's name, as `/etc/hostname` or `hostname` report it; empty
+/// when neither answers, which `liveness` reads as "cannot verify".
+pub fn local_host() -> String {
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let h = h.trim();
+        if !h.is_empty() {
+            return h.to_string();
+        }
+    }
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 /// The three ways a restarted supervisor may read a persisted
@@ -155,6 +276,34 @@ pub enum RecoveryState {
     /// claimant resumes real progress instead of redoing it — see
     /// `resumable_exec_id` in `governance.rs`.
     Expired,
+    /// `workctl-claim-execution-map`: the record's runtime identity checks
+    /// out against a live process on this host that is not us. Adopted: left
+    /// alone and kept out of selection — never a second writer beside it.
+    Adopted,
+    /// The record's runtime identity names a process that is gone (or a
+    /// different incarnation of the same pid). Marked for recovery:
+    /// `worker_dead_at` set, the claim it held released, its execution kept
+    /// so the next dispatch resumes rather than redoes it.
+    Dead,
+}
+
+/// [`classify`] with the runtime's liveness already checked. A verified
+/// runtime answer wins over checkpoint age in both directions: a live process
+/// with a stale checkpoint is still live, and a dead process with a fresh
+/// checkpoint is still dead. `None`/`Unverifiable` falls back to the durable
+/// checkpoint rule.
+pub fn classify_with_liveness(
+    record: &ExecutionRecord,
+    claim: &forge_core::ClaimState,
+    now: u64,
+    stall_timeout_secs: u64,
+    liveness: Option<Liveness>,
+) -> RecoveryState {
+    match liveness {
+        Some(Liveness::Live) => RecoveryState::Adopted,
+        Some(Liveness::Dead) => RecoveryState::Dead,
+        Some(Liveness::Unverifiable) | None => classify(record, claim, now, stall_timeout_secs),
+    }
 }
 
 /// Classify one record purely from durable facts: `claim`
@@ -282,13 +431,35 @@ impl ExecutionStore {
         now: u64,
         stall_timeout_secs: u64,
     ) -> Result<bool, String> {
+        self.try_claim_as(feature_id, owner, now, stall_timeout_secs, RuntimeIdentity::this_process(now))
+    }
+
+    /// [`try_claim`](Self::try_claim) with an explicit runtime identity for
+    /// the would-be worker. `workctl-claim-execution-map`: a record whose
+    /// recorded runtime is verifiably live on this host and is not the
+    /// caller refuses the grant *whatever* the owner string says — two
+    /// `workctl run` processes under the same `$FORGECTL_AGENT` are still two
+    /// writers. A record already found dead (`worker_dead_at`) no longer
+    /// counts its checkpoint as fresh. On a grant the new runtime identity is
+    /// written here, before the caller spawns anything.
+    pub fn try_claim_as(
+        &self,
+        feature_id: &str,
+        owner: &str,
+        now: u64,
+        stall_timeout_secs: u64,
+        runtime: RuntimeIdentity,
+    ) -> Result<bool, String> {
         self.with_locked(|records| {
             let existing = records.get(feature_id).cloned();
             if let Some(existing) = &existing {
+                if existing.runtime.as_ref().is_some_and(|rt| rt.is_live_elsewhere()) {
+                    return false;
+                }
                 if existing.owner != owner {
                     let in_cooldown = existing.cooldown_until.is_some_and(|until| now < until);
-                    let checkpoint_fresh =
-                        now.saturating_sub(existing.last_checkpoint_at) < stall_timeout_secs;
+                    let checkpoint_fresh = existing.worker_dead_at.is_none()
+                        && now.saturating_sub(existing.last_checkpoint_at) < stall_timeout_secs;
                     if in_cooldown || checkpoint_fresh {
                         return false;
                     }
@@ -308,8 +479,41 @@ impl ExecutionStore {
                     last_checkpoint_at: now,
                     cooldown_until: None,
                     stalled: false,
+                    runtime: Some(runtime),
+                    worker_dead_at: None,
+                    stop: None,
                 },
             );
+            true
+        })
+    }
+
+    /// Startup reconciliation found this record's runtime dead: mark it for
+    /// recovery. The record (and its `exec_id`) survives so the next dispatch
+    /// resumes it; `stalled` is set so a reader sees it is known-stopped, not
+    /// merely quiet. No-op if nothing is on file.
+    pub fn mark_worker_dead(&self, feature_id: &str, now: u64) -> Result<bool, String> {
+        self.with_locked(|records| {
+            let Some(record) = records.get_mut(feature_id) else {
+                return false;
+            };
+            record.worker_dead_at = Some(now);
+            record.stalled = true;
+            true
+        })
+    }
+
+    /// The attempt lost its claim: record why, durably, so the mapping says
+    /// the worker was told to stop. Idempotent — a second call keeps the
+    /// first reason. No-op if nothing is on file.
+    pub fn record_stop(&self, feature_id: &str, reason: StopReason) -> Result<bool, String> {
+        self.with_locked(|records| {
+            let Some(record) = records.get_mut(feature_id) else {
+                return false;
+            };
+            if record.stop.is_none() {
+                record.stop = Some(reason);
+            }
             true
         })
     }
