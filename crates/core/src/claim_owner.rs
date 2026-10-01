@@ -336,7 +336,7 @@ mod tests {
                 owner: "b".into()
             }
         );
-        assert_eq!(read(&b), Some(next));
+        assert_eq!(read(&b), Some(next.clone()));
         // The old owner no longer grants alone: without the new owner it is refused.
         let old = claim(&a, "a", "t", &[]);
         assert!(matches!(old, ClaimOutcome::Refused { .. }), "{old:?}");
