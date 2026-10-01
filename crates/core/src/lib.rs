@@ -12,6 +12,7 @@ mod dag;
 mod db;
 pub mod exit;
 mod lease_batch;
+pub mod migrate;
 mod model;
 pub mod node;
 pub mod pairing;
