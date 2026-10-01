@@ -122,6 +122,8 @@ The Blueprint commit is local to the `blueprint` repository. Pushing it notifies
 
 `workctl` drives the Claude Code CLI as its vendor, using `--vendor claude`. It does not use Claude API access or an API token. The CLI authenticates with the developer's own login, and no API key is set in the environment or in repository secrets. This applies to the development harness only. The Forge's own evaluation workflow, `eval-tier2-nightly.yml`, is separate product code that reads `SF_LLM_API_KEY`. That secret is not set, so the nightly workflow currently has no key.
 
+Release binaries for this repository come from ctl trunk, not from this repo. On 1 October 2026 `forgectl` and `workctl` were built from ctl commit `b45af96`, clean, in `~/superfield/ctl/target/release`. Point at them with `FORGECTL_BIN=~/superfield/ctl/target/release/forgectl` and the same directory on the `PATH` for `workctl`. `flowd` was not rebuilt, because a daemon runs from that binary. A plain `cargo build --release` in ctl builds only `forgectl`, so build `workctl` with `cargo build --release -p workctl`. The `claude` vendor preset runs `claude -p --output-format json --dangerously-skip-permissions`, so an unattended run has no permission prompts. Until `sandboxed-cli-login` lands, a sandboxed run cannot reach the CLI login, and an unsandboxed run needs a human watching.
+
 ```text
 Platform customer outcome
   -> acceptance case written in Platform (what the agent does, what it observes)
@@ -154,7 +156,7 @@ Owner: `platform`, `melt`, and `ctl`.
 3. Add the dependency lint and make it part of CI.
 4. File the first three features: `melt-contribution-rule`, `melt-http-seam`, `loop-acceptance-one`.
 5. Run `loop-acceptance-one` through `workctl run --forge forgectl --vendor claude` in a sandbox, using the Claude Code CLI. It changes one line of Platform documentation. Record the run: plan revision, agent transcript location, CI result, merge commit, mirror push, and whether evidence was advisory or protected.
-6. Every gap hit in step 5 becomes a `ctl` feature. The known candidates are `flowd-v2-served`, `durable-parking`, `workctl-status`, `install-path-tested`, plus three the monorepo shape needs: `ci-workflow-dag-fanout` for path-scoped CI, sparse worktrees per plan group, and per-product release tags pushed by `flowd`.
+6. Every gap hit in step 5 becomes a `ctl` feature. Six are already proposed in ctl's own plan, in the group `monorepo-consumer`, all awaiting ctl's triage: `workspace-release-build`, `group-path-ownership`, `path-scoped-ci`, `sparse-group-worktrees`, `product-release-tags`, and `sandboxed-cli-login`. The dependencies between them are written in each handoff. They are not recorded as plan edges, because adding an edge needs ctl's `replan` capability, which agents do not hold. Earlier candidates that ctl has since finished, `workctl-status` and `workctl-vendor-failover`, need no new feature. The unfinished flowd work, such as conditional candidate push and signed receipts, is already in ctl's plan.
 
 Exit: one merged monorepo commit with a recorded end-to-end run and a mirror push. Until then, describe the harness as a target.
 
