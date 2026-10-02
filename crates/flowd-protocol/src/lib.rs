@@ -388,6 +388,11 @@ pub struct ServerInfo {
     /// ([`InstallProfile`]); absent on the wire means `developer`.
     #[serde(default)]
     pub profile: InstallProfile,
+    /// Workflow `format_version:` values this executor runs
+    /// (`workflow-version-envelope-wiring`).  Absent on the wire (an older
+    /// peer) reads as empty: the legacy, unversioned grammar only.
+    #[serde(default)]
+    pub workflow_format_versions: Vec<u32>,
 }
 
 /// Operation state returned by GetOperation/WatchOperation.
@@ -1589,6 +1594,7 @@ mod tests {
             installation: "installation-42".to_string(),
             profiles: vec!["ci-unprivileged".to_string()],
             profile: InstallProfile::Protected,
+            workflow_format_versions: vec![1],
         });
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: Response = serde_json::from_str(&json).unwrap();

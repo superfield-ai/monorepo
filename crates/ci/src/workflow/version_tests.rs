@@ -27,3 +27,28 @@ fn legacy_and_current_versions_pass_and_others_are_refused() {
     let err = check_workflow_version(&future, &caps).unwrap_err();
     assert!(err.contains('9') && err.contains("[1]"), "{err}");
 }
+
+#[test]
+fn step_parser_refuses_a_version_the_executor_lacks_and_passes_current() {
+    use crate::exec::{parse_step_yaml, parse_step_yaml_for};
+    let yaml = format!("format_version: 1\nmode: scheduled\nname: n\n{STEP}");
+    let lacking = ExecutorCapabilities {
+        workflow_format_versions: vec![2],
+    };
+    let err = parse_step_yaml_for(&yaml, &lacking).unwrap_err();
+    assert!(
+        err.contains("needs format_version Some(1)") && err.contains("executor supports [2]"),
+        "{err}"
+    );
+    parse_step_yaml_for(&yaml, &ExecutorCapabilities::current()).unwrap();
+    parse_step_yaml(&yaml).unwrap();
+}
+
+#[test]
+fn unversioned_step_runs_on_an_executor_advertising_nothing() {
+    use crate::exec::parse_step_yaml_for;
+    let none = ExecutorCapabilities {
+        workflow_format_versions: Vec::new(),
+    };
+    parse_step_yaml_for(&format!("name: l\n{STEP}"), &none).unwrap();
+}

@@ -296,6 +296,8 @@ impl FlowdService {
                 installation: installation.to_string(),
                 profiles: vec!["ci-unprivileged".to_string()],
                 profile: forge_flowd_protocol::InstallProfile::default(),
+                workflow_format_versions: forge_flowd_protocol::ExecutorCapabilities::current()
+                    .workflow_format_versions,
             },
             session_store,
             execution: None,
