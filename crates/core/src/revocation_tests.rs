@@ -328,10 +328,13 @@ fn a_re_enrolled_node_cannot_resurrect_a_revoked_key() {
     // The node leaves the roster and enrolls again claiming the same key.
     crate::roster::remove_entry(&store, "node-a", &signer(), "test: drop").unwrap();
     enroll(&store, "node-a");
-    assert!(et::record_node(&store, "node-a", vec!["rk-1".into()], 2, &signer()).is_err());
+    assert!(et::record_node(&store, "node-a", vec!["rk-1".into()], 2, "", &signer()).is_err());
     assert!(trust_again(&store).is_err());
     // A fresh key is fine.
-    et::record_node(&store, "node-a", vec!["rk-2".into()], 2, &signer()).unwrap();
+    let g2 = et::policy_commit_for_generation(&store, 2)
+        .unwrap()
+        .unwrap();
+    et::record_node(&store, "node-a", vec!["rk-2".into()], 2, &g2, &signer()).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -354,7 +357,7 @@ fn a_store_with_no_revocations_behaves_as_before() {
     assert!(list(&store).unwrap().is_empty());
     assert_eq!(latest_generation(&store).unwrap(), 0);
     material_gate(&store, "any", KIND_GRANT, "g").unwrap();
-    et::record_node(&store, "n", vec!["rk".into()], 0, &signer()).unwrap();
+    et::record_node(&store, "n", vec!["rk".into()], 0, "", &signer()).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -1434,6 +1434,21 @@ pub enum ExecutorTrustAction {
         authorities: Vec<String>,
         #[arg(long)]
         generation: u64,
+        /// The id of the policy commit that wrote `--generation` (see
+        /// `git log` of executor-trust/policy.yaml). Required above zero.
+        #[arg(long, default_value = "")]
+        proof: String,
+    },
+    /// Set the receipt bindings the gate enforces: policy revision, pinned
+    /// manifest digest and freshness window. Raises the generation.
+    Bind {
+        #[arg(long, default_value = "")]
+        policy_version: String,
+        #[arg(long, default_value = "")]
+        manifest_digest: String,
+        /// Seconds a receipt stays fresh after it finished (0 means no limit).
+        #[arg(long, default_value_t = 0)]
+        freshness_secs: u64,
     },
     /// Fleet inventory against the roster: who acknowledged the current
     /// generation. A node with no record is unknown, never revoked.

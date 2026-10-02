@@ -92,6 +92,10 @@ pub struct WorkerRequest<'a> {
     pub work_root: &'a Path,
     pub log_root: &'a Path,
     pub now: u64,
+    /// This node's receipt key, when it holds one. With an executor trust
+    /// policy in the plan store, a successful and cleanly finished step gets
+    /// a receipt signed with it; with none the result carries no receipt.
+    pub receipt_key: Option<&'a forge_flowd::receipt::ReceiptKey>,
     pub ack_timeout_secs: u64,
     pub lease_secs: u64,
     /// State dir for capacity observation (same as `config.state_dir`).
@@ -383,20 +387,7 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
                 })
             }
             Ok(crate::exec::CiExecResult::Ran(report)) => {
-                let record = StepResultFile {
-                    format_version: results::RESULT_FORMAT_VERSION,
-                    sha: job.sha.clone(),
-                    workflow: job.workflow.clone(),
-                    workflow_hash: job.workflow_hash.clone(),
-                    image: job.image.clone().unwrap_or_default(),
-                    step: job.step.id.clone(),
-                    conclusion: report.conclusion.clone(),
-                    tests_collected: 0,
-                    tests_executed: 0,
-                    recorded_at: req.now,
-                    receipt: None,
-                    selection: Vec::new(),
-                };
+                let record = ran_record(req.plan_store, req.receipt_key, job, req.now, &report);
                 results::write_step_result(req.plan_store, &record)?;
                 Ok(WorkerOutcome::Ran {
                     job_id: job.job_id.clone(),
@@ -416,6 +407,45 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             considered,
             reasons: capacity_reasons,
         })
+    }
+}
+
+/// The result a worker records for a job that ran. The receipt is signed
+/// only for a policy-bearing store, a green step, a confirmed cleanup and a
+/// node that holds a key (`executor-trust-receipts-producer`); every other
+/// case records `receipt: None`, the shape written before receipts existed.
+pub(crate) fn ran_record(
+    plan_store: &Path,
+    receipt_key: Option<&forge_flowd::receipt::ReceiptKey>,
+    job: &ci_queue::QueuedJob,
+    now: u64,
+    report: &crate::exec::CiExecReport,
+) -> StepResultFile {
+    let receipt = crate::receipt_producer::receipt_for_result(
+        plan_store,
+        receipt_key,
+        &crate::receipt_producer::FinishedStep {
+            sha: &job.sha,
+            step: &job.step.id,
+            succeeded: report.conclusion.is_success(),
+            cleanup_confirmed: report.cleaned_up,
+            started_at: now.saturating_sub(report.duration_secs),
+            finished_at: now,
+        },
+    );
+    StepResultFile {
+        format_version: results::RESULT_FORMAT_VERSION,
+        sha: job.sha.clone(),
+        workflow: job.workflow.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        image: job.image.clone().unwrap_or_default(),
+        step: job.step.id.clone(),
+        conclusion: report.conclusion.clone(),
+        tests_collected: 0,
+        tests_executed: 0,
+        recorded_at: now,
+        receipt,
+        selection: Vec::new(),
     }
 }
 
@@ -610,6 +640,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -659,6 +690,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1001,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -730,6 +762,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -791,6 +824,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -849,6 +883,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -921,6 +956,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir,
@@ -994,6 +1030,7 @@ mod tests {
             work_root: &full_work,
             log_root: &full_logs,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &full_state,
@@ -1024,6 +1061,7 @@ mod tests {
             work_root: &open_work,
             log_root: &open_logs,
             now: 1001,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &open_state,
@@ -1086,6 +1124,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir,
@@ -1174,6 +1213,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),
@@ -1268,6 +1308,7 @@ mod tests {
             work_root: &work_root,
             log_root: &log_root,
             now: 1000,
+            receipt_key: None,
             ack_timeout_secs: 5,
             lease_secs: 600,
             state_dir: &state_dir_for(&slot_dir),

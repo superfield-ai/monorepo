@@ -339,6 +339,132 @@ impl ReceiptKey {
     }
 }
 
+/// What a node asserts about one CI step it ran itself, outside a flowd
+/// execution attempt (`executor-trust-receipts-producer`).
+#[derive(Debug, Clone)]
+pub struct CiStepClaim<'a> {
+    pub project_id: &'a str,
+    /// The commit the step ran against.
+    pub source_oid: &'a str,
+    /// The gated step's name (`ci` for the local path).
+    pub step_id: &'a str,
+    pub execution_profile: &'a str,
+    pub policy_version: &'a str,
+    pub started_at: u64,
+    pub finished_at: u64,
+}
+
+/// Sign a receipt for one CI step that succeeded with its cleanup confirmed,
+/// through [`ReceiptKey::sign_attempt`] (no second signing path). A failed
+/// step or an unconfirmed cleanup is refused, so no passing evidence exists
+/// for either.
+pub fn sign_ci_step(
+    key: &ReceiptKey,
+    claim: &CiStepClaim<'_>,
+    succeeded: bool,
+    cleanup_confirmed: bool,
+    now: u64,
+) -> Result<ExecutionReceipt, String> {
+    use forge_flowd_protocol::{
+        AttemptState, AttemptStatus, AttemptStep, AttemptStepStatus, ManifestStep, OperationId,
+    };
+    let (state, status, step_status, exit) = if succeeded {
+        (
+            AttemptState::Succeeded,
+            AttemptStatus::Succeeded,
+            AttemptStepStatus::Succeeded,
+            0,
+        )
+    } else {
+        (
+            AttemptState::Failed,
+            AttemptStatus::Failed,
+            AttemptStepStatus::Failed,
+            1,
+        )
+    };
+    let manifest = ExecutionManifest {
+        project_id: claim.project_id.to_string(),
+        source_oid: claim.source_oid.to_string(),
+        workflow: claim.step_id.to_string(),
+        required_step_ids: vec![claim.step_id.to_string()],
+        steps: vec![ManifestStep {
+            id: claim.step_id.to_string(),
+            command: String::new(),
+            timeout_seconds: None,
+        }],
+        execution_profile: claim.execution_profile.to_string(),
+        policy_version: claim.policy_version.to_string(),
+        ..ExecutionManifest::default()
+    };
+    let id = OperationId::new();
+    let record = AttemptRecord {
+        execution_id: id,
+        preparation_operation_id: id,
+        session_id: String::new(),
+        project_id: claim.project_id.to_string(),
+        status,
+        intent_digest: String::new(),
+        manifest_digest: manifest.digest().map_err(|e| e.to_string())?,
+        manifest,
+        workspace: String::new(),
+        slot: 0,
+        steps: vec![AttemptStep {
+            step_id: claim.step_id.to_string(),
+            command: String::new(),
+            status: step_status,
+            exit_code: Some(exit),
+            started_at: Some(claim.started_at),
+            finished_at: Some(claim.finished_at),
+            failed_command: None,
+            operation_id: None,
+        }],
+        created_at: claim.started_at,
+        updated_at: claim.finished_at,
+        started_at: Some(claim.started_at),
+        finished_at: Some(claim.finished_at),
+        failure_reason: None,
+        lease_until: None,
+        absolute_deadline: None,
+        active_watchdog_id: None,
+        output_bytes: 0,
+        degraded: false,
+        receipt: None,
+        profile: InstallProfile::Protected,
+        execution_profile: claim.execution_profile.to_string(),
+        stop_cause: None,
+        lifecycle: Some(state),
+        lifecycle_history: Vec::new(),
+        runtime_name: None,
+    };
+    key.sign_attempt(&record, now, cleanup_confirmed)
+}
+
+impl ReceiptKey {
+    /// Load an existing key file and derive its key id from the public key.
+    /// Never creates a file: a node without a key simply has none.
+    pub fn load_existing(path: &Path, issuer: impl Into<String>) -> Result<Self, String> {
+        let key = Self::load(path, "", issuer)?;
+        let id = derive_key_id(key.public_key_bytes());
+        Ok(Self { key_id: id, ..key })
+    }
+}
+
+/// Environment variable naming this node's receipt key file for CI producers.
+pub const NODE_RECEIPT_KEY_ENV: &str = "FORGECTL_RECEIPT_KEY";
+
+/// The node's receipt key for a CI producer: loaded from the file named by
+/// [`NODE_RECEIPT_KEY_ENV`], `None` when unset, missing or unreadable. Never
+/// generates a key and never looks in a default location.
+pub fn node_receipt_key(issuer: &str) -> Option<ReceiptKey> {
+    let path = std::env::var_os(NODE_RECEIPT_KEY_ENV)?;
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return None;
+    }
+    ReceiptKey::load_existing(&path, issuer).ok()
+}
+
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;

@@ -47,6 +47,29 @@ pub struct TrustPolicy {
     pub executors: Vec<TrustedExecutor>,
     #[serde(default)]
     pub revoked: Vec<RevokedKey>,
+    /// The policy revision every accepted receipt must name. Empty means the
+    /// project does not bind receipts to a revision.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_version: String,
+    /// The pinned manifest digest every accepted receipt must carry. Empty
+    /// means no manifest is pinned (the optional accessor returns `None`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pinned_manifest_digest: String,
+    /// A receipt whose `finished_at` is older than this many seconds is
+    /// stale. Zero means no freshness window.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub freshness_window_secs: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl TrustPolicy {
+    /// The pinned manifest digest, when the policy pins one.
+    pub fn pinned_manifest(&self) -> Option<&str> {
+        Some(self.pinned_manifest_digest.as_str()).filter(|d| !d.is_empty())
+    }
 }
 
 /// One node's row in the fleet inventory.
@@ -165,6 +188,33 @@ pub fn trust_executor(
     })
 }
 
+/// Set the optional receipt bindings the gate enforces: the policy revision,
+/// the pinned manifest digest (empty clears it) and the freshness window in
+/// seconds (zero clears it). Raises the generation.
+pub fn set_bindings(
+    store: &Path,
+    policy_version: &str,
+    pinned_manifest_digest: &str,
+    freshness_window_secs: u64,
+    signer: &crate::node::Signer,
+) -> Result<TrustPolicy, String> {
+    if read_policy(store)?.is_none() {
+        return Err("no executor trust policy is configured".to_string());
+    }
+    update_policy(
+        store,
+        "",
+        signer,
+        "executor-trust: set receipt bindings",
+        |p| {
+            p.policy_version = policy_version.to_string();
+            p.pinned_manifest_digest = pinned_manifest_digest.to_string();
+            p.freshness_window_secs = freshness_window_secs;
+            Ok(())
+        },
+    )
+}
+
 /// Revoke `key_id`: it leaves the trusted list and stays listed as revoked.
 pub fn revoke_executor(
     store: &Path,
@@ -190,14 +240,43 @@ pub fn revoke_executor(
     })
 }
 
+/// The commit in the plan store's history that wrote policy `generation`, or
+/// `None` when no commit did. This is the proof a node must present to
+/// acknowledge that generation: only a node that fetched the signed policy
+/// commit can name it.
+pub fn policy_commit_for_generation(
+    store: &Path,
+    generation: u64,
+) -> Result<Option<String>, String> {
+    let rel = policy_rel();
+    let log = crate::plan::git::output(store, &["log", "--format=%H", "--", &rel])?;
+    for commit in log.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let spec = format!("{commit}:{rel}");
+        let Ok(text) = crate::plan::git::output(store, &["show", &spec]) else {
+            continue;
+        };
+        if let Ok(p) = yaml::parse::<TrustPolicy>(&text) {
+            if p.generation == generation {
+                return Ok(Some(commit.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Record that `node` enrolled `authorities` and acknowledged policy
 /// `generation`. Acknowledging a generation the policy has not reached is
 /// refused: the inventory records what a node saw, not what it hopes for.
+/// A non-zero generation also needs `proof`: the id of the policy commit that
+/// wrote it ([`policy_commit_for_generation`]), so a node cannot claim a
+/// generation it never saw. An unproven claim is refused with the reason
+/// named.
 pub fn record_node(
     store: &Path,
     node: &str,
     authorities: Vec<String>,
     generation: u64,
+    proof: &str,
     signer: &crate::node::Signer,
 ) -> Result<FleetEntry, String> {
     if node.trim().is_empty() {
@@ -220,6 +299,21 @@ pub fn record_node(
         return Err(format!(
             "generation {generation} is ahead of the policy (generation {current})"
         ));
+    }
+    if generation > 0 {
+        let expected = policy_commit_for_generation(store, generation)?
+            .ok_or_else(|| format!("no policy commit wrote generation {generation}"))?;
+        let given = proof.trim();
+        if given.is_empty() {
+            return Err(format!(
+                "generation {generation} is unproven: give the id of the policy commit that wrote it"
+            ));
+        }
+        if !given.eq_ignore_ascii_case(&expected) {
+            return Err(format!(
+                "generation {generation} is unproven: {given} is not the policy commit that wrote it"
+            ));
+        }
     }
     let mut entry = read_node(store, node).unwrap_or(FleetEntry {
         node: node.to_string(),
@@ -315,10 +409,15 @@ pub enum Refusal {
 /// Order matters and matches flowd's verifier: versions, then revoked, then
 /// allowlisted, then the signature, then every semantic binding. Nothing past
 /// the signature is believed until the bytes are known to be the key's.
+///
+/// `step` is the gated step the receipt must name and `now` is the clock the
+/// freshness window is read against.
 pub fn verify(
     policy: &TrustPolicy,
     receipt: &ExecutionReceipt,
     source_oid: &str,
+    step: &str,
+    now: u64,
 ) -> Result<(), String> {
     let p = &receipt.payload;
     forge_flowd_protocol::receipt_canon::check_versions(p).map_err(|e| e.to_string())?;
@@ -376,6 +475,33 @@ pub fn verify(
             return Err("manifest does not match the signed digest".to_string());
         }
     }
+    if !policy.policy_version.is_empty() && p.policy_version != policy.policy_version {
+        return Err(format!(
+            "receipt policy version {} is not the policy's {}",
+            p.policy_version, policy.policy_version
+        ));
+    }
+    let names_step = p.required_step_results.iter().any(|r| {
+        r.step_id == step && r.status == forge_flowd_protocol::AttemptStepStatus::Succeeded
+    });
+    if !names_step {
+        return Err(format!(
+            "receipt step results do not name a succeeded step {step}"
+        ));
+    }
+    if let Some(pinned) = policy.pinned_manifest() {
+        if p.manifest_digest != pinned {
+            return Err("receipt manifest digest is not the pinned manifest".to_string());
+        }
+    }
+    if policy.freshness_window_secs > 0
+        && p.finished_at.saturating_add(policy.freshness_window_secs) < now
+    {
+        return Err(format!(
+            "receipt is stale: finished at {}, window {}s, now {now}",
+            p.finished_at, policy.freshness_window_secs
+        ));
+    }
     Ok(())
 }
 
@@ -385,12 +511,14 @@ pub fn gate_result(
     policy: Option<&TrustPolicy>,
     receipt: Option<&ExecutionReceipt>,
     source_oid: &str,
+    step: &str,
+    now: u64,
 ) -> Result<(), Refusal> {
     let Some(policy) = policy else {
         return Ok(());
     };
     let receipt = receipt.ok_or(Refusal::Missing)?;
-    verify(policy, receipt, source_oid).map_err(Refusal::Untrusted)
+    verify(policy, receipt, source_oid, step, now).map_err(Refusal::Untrusted)
 }
 
 /// Merge-gate reasons for a feature whose branch is at `sha`: one per kind of
@@ -403,6 +531,20 @@ pub fn merge_blockers(
     key: &crate::plan::results::ResultKey,
     steps: &[String],
 ) -> Vec<&'static str> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    merge_blockers_at(store, key, steps, now)
+}
+
+/// [`merge_blockers`] against an explicit clock.
+pub fn merge_blockers_at(
+    store: &Path,
+    key: &crate::plan::results::ResultKey,
+    steps: &[String],
+    now: u64,
+) -> Vec<&'static str> {
     let mut out = Vec::new();
     let policy = match read_policy(store) {
         Ok(None) => return out,
@@ -412,7 +554,7 @@ pub fn merge_blockers(
     for step in steps {
         let result = crate::plan::results::read_step_result(store, key, step);
         let receipt = result.as_ref().and_then(|r| r.receipt.as_ref());
-        let reason = match gate_result(policy.as_ref(), receipt, &key.sha) {
+        let reason = match gate_result(policy.as_ref(), receipt, &key.sha, step, now) {
             Ok(()) => continue,
             Err(Refusal::Missing) => "executor-receipt-missing",
             Err(Refusal::Untrusted(_)) => "executor-receipt-untrusted",

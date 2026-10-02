@@ -17,6 +17,7 @@ use forge_flowd_protocol::receipt_canon::vectors::fixed_payload;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::path::PathBuf;
 
+const NOW: u64 = 1_000;
 const SHA: &str = "c0ffee0000000000000000000000000000000001";
 
 struct Keys {
@@ -50,6 +51,17 @@ fn receipt(k: &Keys, sha: &str) -> ExecutionReceipt {
     payload.key_id = k.id.clone();
     payload.source_oid = sha.to_string();
     payload.project_id = "ctl".to_string();
+    // The steps any gated name in these tests may ask for.
+    payload.required_step_results = ["ci", "build", "test"]
+        .iter()
+        .map(|id| forge_flowd_protocol::ReceiptStepResult {
+            step_id: id.to_string(),
+            status: forge_flowd_protocol::AttemptStepStatus::Succeeded,
+            exit_code: Some(0),
+            started_at: 100,
+            finished_at: 150,
+        })
+        .collect();
     let sig = k.pair.sign(&payload.signed_message().unwrap());
     ExecutionReceipt {
         payload,
@@ -205,26 +217,28 @@ fn receipt_must_verify_not_merely_exist() {
     trust_executor(&store, "ctl", trusted(&good, &["ci-small"]), &signer()).unwrap();
     let policy = read_policy(&store).unwrap().unwrap();
     let ok = receipt(&good, SHA);
-    assert!(verify(&policy, &ok, SHA).is_ok());
+    assert!(verify(&policy, &ok, SHA, "ci", NOW).is_ok());
 
     // Another commit.
-    assert!(verify(&policy, &ok, "other")
+    assert!(verify(&policy, &ok, "other", "ci", NOW)
         .unwrap_err()
         .contains("commit"));
     // Tampered payload under the right key id: signature no longer matches.
     let mut forged = ok.clone();
     forged.payload.finished_at += 1;
-    assert!(verify(&policy, &forged, SHA)
+    assert!(verify(&policy, &forged, SHA, "ci", NOW)
         .unwrap_err()
         .contains("signature"));
     // Signed by a different key but claiming the trusted id.
     let mut imposter = receipt(&keys("rk-good"), SHA);
     imposter.payload.key_id = good.id.clone();
-    assert!(verify(&policy, &imposter, SHA).is_err());
+    assert!(verify(&policy, &imposter, SHA, "ci", NOW).is_err());
     // Profile outside the allowlist.
     let mut p2 = policy.clone();
     p2.executors[0].allowed_profiles = vec!["other-profile".to_string()];
-    assert!(verify(&p2, &ok, SHA).unwrap_err().contains("profile"));
+    assert!(verify(&p2, &ok, SHA, "ci", NOW)
+        .unwrap_err()
+        .contains("profile"));
     // Developer install.
     let mut dev = ok.clone();
     dev.payload.install_profile = forge_flowd_protocol::InstallProfile::Developer;
@@ -232,17 +246,21 @@ fn receipt_must_verify_not_merely_exist() {
         .pair
         .sign(&dev.payload.signed_message().unwrap())
         .as_ref());
-    assert!(verify(&policy, &dev, SHA)
+    assert!(verify(&policy, &dev, SHA, "ci", NOW)
         .unwrap_err()
         .contains("protected"));
     // Wrong project.
     let mut p3 = policy.clone();
     p3.project_id = "other".to_string();
-    assert!(verify(&p3, &ok, SHA).unwrap_err().contains("project"));
+    assert!(verify(&p3, &ok, SHA, "ci", NOW)
+        .unwrap_err()
+        .contains("project"));
     // Revoked.
     revoke_executor(&store, &good.id, "leaked", 5, &signer()).unwrap();
     let revoked = read_policy(&store).unwrap().unwrap();
-    assert!(verify(&revoked, &ok, SHA).unwrap_err().contains("revoked"));
+    assert!(verify(&revoked, &ok, SHA, "ci", NOW)
+        .unwrap_err()
+        .contains("revoked"));
     assert!(trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -334,7 +352,8 @@ fn unknown_nodes_are_incomplete_coverage_not_revoked() {
         )
         .unwrap();
     }
-    record_node(&store, "node-a", vec![good.id.clone()], 1, &s).unwrap();
+    let g1 = policy_commit_for_generation(&store, 1).unwrap().unwrap();
+    record_node(&store, "node-a", vec![good.id.clone()], 1, &g1, &s).unwrap();
     let c = coverage(&store).unwrap();
     let standing = |c: &Coverage, id: &str| c.nodes.iter().find(|n| n.0 == id).unwrap().1;
     assert_eq!(standing(&c, "node-a"), NodeStanding::Current);
@@ -350,9 +369,10 @@ fn unknown_nodes_are_incomplete_coverage_not_revoked() {
         NodeStanding::Behind
     );
     // A node cannot acknowledge a generation that does not exist yet.
-    assert!(record_node(&store, "node-a", vec![], 9, &s).is_err());
-    record_node(&store, "node-a", vec![], 2, &s).unwrap();
-    record_node(&store, "node-b", vec![], 2, &s).unwrap();
+    assert!(record_node(&store, "node-a", vec![], 9, "x", &s).is_err());
+    let g2 = policy_commit_for_generation(&store, 2).unwrap().unwrap();
+    record_node(&store, "node-a", vec![], 2, &g2, &s).unwrap();
+    record_node(&store, "node-b", vec![], 2, &g2, &s).unwrap();
     assert!(coverage(&store).unwrap().complete());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -374,7 +394,7 @@ fn a_corrupt_policy_file_fails_closed_and_names_the_file() {
     // Mutations and the fleet view refuse too, rather than starting afresh.
     assert!(trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).is_err());
     assert!(revoke_executor(&store, "rk-good", "x", 1, &signer()).is_err());
-    assert!(record_node(&store, "n", vec![], 0, &signer()).is_err());
+    assert!(record_node(&store, "n", vec![], 0, "", &signer()).is_err());
     assert!(coverage(&store).is_err());
 
     // An unreadable file (a directory in its place) is the same refusal.
@@ -386,5 +406,105 @@ fn a_corrupt_policy_file_fails_closed_and_names_the_file() {
     std::fs::remove_dir(&path).unwrap();
     assert!(read_policy(&store).unwrap().is_none());
     assert!(blockers(&store, &[]).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A receipt re-signed after `edit`, so only the edited binding can fail.
+fn resigned(
+    k: &Keys,
+    r: &ExecutionReceipt,
+    edit: impl FnOnce(&mut forge_flowd_protocol::ReceiptPayload),
+) -> ExecutionReceipt {
+    let mut payload = r.payload.clone();
+    edit(&mut payload);
+    let sig = k.pair.sign(&payload.signed_message().unwrap());
+    ExecutionReceipt {
+        payload,
+        signature: hex(sig.as_ref()),
+        manifest: None,
+    }
+}
+
+#[test]
+fn verify_rejects_each_skipped_binding_with_its_own_reason() {
+    let (root, store) = scratch("bindings");
+    let good = keys("rk-good");
+    trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).unwrap();
+    let base = read_policy(&store).unwrap().unwrap();
+    let ok = receipt(&good, SHA);
+    assert!(verify(&base, &ok, SHA, "ci", NOW).is_ok());
+
+    // Policy version.
+    let mut versioned = base.clone();
+    versioned.policy_version = "v9".to_string();
+    let e = verify(&versioned, &ok, SHA, "ci", NOW).unwrap_err();
+    assert!(e.contains("policy version"), "{e}");
+    let mut same = base.clone();
+    same.policy_version = ok.payload.policy_version.clone();
+    assert!(verify(&same, &ok, SHA, "ci", NOW).is_ok());
+
+    // Step sequence: the gated step must be named, and succeeded.
+    let e = verify(&base, &ok, SHA, "lint", NOW).unwrap_err();
+    assert!(e.contains("step"), "{e}");
+    let failed_step = resigned(&good, &ok, |p| {
+        p.required_step_results[0].status = forge_flowd_protocol::AttemptStepStatus::Failed;
+    });
+    assert!(verify(&base, &failed_step, SHA, "ci", NOW)
+        .unwrap_err()
+        .contains("step"));
+
+    // Pinned manifest digest.
+    let mut pinned = base.clone();
+    pinned.pinned_manifest_digest = "sha256:other".to_string();
+    let e = verify(&pinned, &ok, SHA, "ci", NOW).unwrap_err();
+    assert!(e.contains("pinned"), "{e}");
+    pinned.pinned_manifest_digest = ok.payload.manifest_digest.clone();
+    assert!(verify(&pinned, &ok, SHA, "ci", NOW).is_ok());
+    assert_eq!(base.pinned_manifest(), None);
+
+    // Freshness: finished_at is 205.
+    let mut fresh = base.clone();
+    fresh.freshness_window_secs = 100;
+    assert!(verify(&fresh, &ok, SHA, "ci", 300).is_ok());
+    let e = verify(&fresh, &ok, SHA, "ci", 306).unwrap_err();
+    assert!(e.contains("stale"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bindings_are_set_through_the_signed_policy_and_raise_the_generation() {
+    let (root, store) = scratch("setbind");
+    assert!(set_bindings(&store, "v1", "", 0, &signer()).is_err());
+    trust_executor(&store, "ctl", trusted(&keys("rk-a"), &[]), &signer()).unwrap();
+    let p = set_bindings(&store, "v1", "sha256:abc", 60, &signer()).unwrap();
+    assert_eq!(p.generation, 2);
+    assert_eq!(p.pinned_manifest(), Some("sha256:abc"));
+    assert_eq!(read_policy(&store).unwrap().unwrap(), p);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_node_cannot_acknowledge_a_generation_it_cannot_prove() {
+    let (root, store) = scratch("proof");
+    let s = signer();
+    trust_executor(&store, "ctl", trusted(&keys("rk-one"), &[]), &s).unwrap();
+    trust_executor(&store, "ctl", trusted(&keys("rk-two"), &[]), &s).unwrap();
+    let g1 = policy_commit_for_generation(&store, 1).unwrap().unwrap();
+    let g2 = policy_commit_for_generation(&store, 2).unwrap().unwrap();
+    assert_ne!(g1, g2);
+    assert_eq!(policy_commit_for_generation(&store, 3).unwrap(), None);
+
+    // No proof, a made-up proof and another generation's proof are refused.
+    let e = record_node(&store, "node-a", vec![], 2, "", &s).unwrap_err();
+    assert!(e.contains("unproven"), "{e}");
+    let e = record_node(&store, "node-a", vec![], 2, "deadbeef", &s).unwrap_err();
+    assert!(e.contains("unproven"), "{e}");
+    let e = record_node(&store, "node-a", vec![], 2, &g1, &s).unwrap_err();
+    assert!(e.contains("unproven"), "{e}");
+    assert!(read_node(&store, "node-a").is_none());
+
+    // The right commit is accepted.
+    let entry = record_node(&store, "node-a", vec![], 2, &g2, &s).unwrap();
+    assert_eq!(entry.acknowledged_generation, 2);
     let _ = std::fs::remove_dir_all(&root);
 }

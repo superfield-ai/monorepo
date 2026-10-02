@@ -1072,6 +1072,8 @@ fn run_ci_worker(
 
     let headroom = forge_ci::capacity::headroom_from_config(config);
     let pessimistic = forge_ci::capacity::pessimistic_from_config(config);
+    // Loaded only from the file `FORGECTL_RECEIPT_KEY` names; never created.
+    let receipt_key = forge_ci::receipt_producer::node_key(&self_node);
     let request = forge_ci::worker::WorkerRequest {
         plan_store: &store,
         self_node: &self_node,
@@ -1086,6 +1088,7 @@ fn run_ci_worker(
         work_root: &work_root,
         log_root: &log_root,
         now,
+        receipt_key: receipt_key.as_ref(),
         ack_timeout_secs: args.ack_timeout_secs,
         lease_secs: args.lease_secs,
         state_dir: &config.state_dir.value,
@@ -1819,8 +1822,15 @@ fn executor_trust_command(
                 .unwrap_or(0);
             done(et::revoke_executor(store, &key_id, &reason, now, signer))
         }
-        A::Record { node, authorities, generation } => {
-            match et::record_node(store, &node, authorities, generation, signer) {
+        A::Bind { policy_version, manifest_digest, freshness_secs } => done(et::set_bindings(
+            store,
+            &policy_version,
+            &manifest_digest,
+            freshness_secs,
+            signer,
+        )),
+        A::Record { node, authorities, generation, proof } => {
+            match et::record_node(store, &node, authorities, generation, &proof, signer) {
                 Ok(e) => {
                     println!("Recorded {}: generation {}.", e.node, e.acknowledged_generation);
                     CommandOutcome::ok()

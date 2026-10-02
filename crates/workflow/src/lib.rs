@@ -14,6 +14,53 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// The `ci` step result `run_ci` records. Carries an executor receipt only
+/// when the plan store has an executor trust policy, the run was green and
+/// this node holds a receipt key (`executor-trust-receipts-producer`);
+/// otherwise the record is the one written before receipts existed.
+pub(crate) fn ci_step_record(
+    store: &std::path::Path,
+    key: &forge_core::plan::results::ResultKey,
+    ci: &forge_ci::CiResult,
+    ended_at: u64,
+    started_at: u64,
+    selection: &[forge_core::ci_queue::CiSelection],
+    receipt_key: Option<&forge_flowd::receipt::ReceiptKey>,
+) -> forge_core::plan::results::StepResultFile {
+    // The local run leaves nothing of its own behind to clean up: it ran in
+    // the feature's existing worktree or a checkout it restored.
+    let receipt = forge_ci::receipt_producer::receipt_for_result(
+        store,
+        receipt_key,
+        &forge_ci::receipt_producer::FinishedStep {
+            sha: &key.sha,
+            step: "ci",
+            succeeded: ci.green,
+            cleanup_confirmed: true,
+            started_at,
+            finished_at: ended_at,
+        },
+    );
+    forge_core::plan::results::StepResultFile {
+        format_version: forge_core::plan::results::RESULT_FORMAT_VERSION,
+        sha: key.sha.clone(),
+        workflow: key.workflow.clone(),
+        workflow_hash: key.workflow_hash.clone(),
+        image: key.image.clone(),
+        step: "ci".to_string(),
+        conclusion: if ci.green {
+            forge_core::StepConclusion::Success
+        } else {
+            forge_core::StepConclusion::Failure
+        },
+        tests_collected: ci.tests_collected,
+        tests_executed: ci.tests_executed,
+        recorded_at: ended_at,
+        receipt,
+        selection: selection.to_vec(),
+    }
+}
+
 pub fn sync_branch(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let f = db
         .features
@@ -574,24 +621,16 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 workflow_hash: db.config().ci_cost_workflow_hash(),
                 image: db.effective_ci_image().to_string(),
             };
-            let record = forge_core::plan::results::StepResultFile {
-                format_version: forge_core::plan::results::RESULT_FORMAT_VERSION,
-                sha: key.sha.clone(),
-                workflow: key.workflow.clone(),
-                workflow_hash: key.workflow_hash.clone(),
-                image: key.image.clone(),
-                step: "ci".to_string(),
-                conclusion: if ci.green {
-                    forge_core::StepConclusion::Success
-                } else {
-                    forge_core::StepConclusion::Failure
-                },
-                tests_collected: ci.tests_collected,
-                tests_executed: ci.tests_executed,
-                recorded_at: ended_at,
-                receipt: None,
-                selection: selection.clone(),
-            };
+            let receipt_key = forge_ci::receipt_producer::node_key("forgectl-local");
+            let record = ci_step_record(
+                &store,
+                &key,
+                &ci,
+                ended_at,
+                started_at,
+                &selection,
+                receipt_key.as_ref(),
+            );
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
             }
@@ -821,4 +860,5 @@ mod tests {
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");
     include!("tests/scope.rs");
+    include!("tests/receipt.rs");
 }

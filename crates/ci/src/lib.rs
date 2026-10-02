@@ -7,6 +7,7 @@ pub mod exec;
 pub mod lazy_spawn;
 pub mod log;
 pub mod manifest;
+pub mod receipt_producer;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
