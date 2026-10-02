@@ -14,9 +14,11 @@ use uuid::Uuid;
 /// both caller intent and resolved execution manifests are serialized
 /// through (§7.1). See the module doc for the selection record.
 pub mod attempt_state;
+pub mod executor_capabilities;
 pub mod jcs;
 
 pub use attempt_state::{AttemptState, StopCause};
+pub use executor_capabilities::{ExecutorCapabilities, SUPPORTED_WORKFLOW_FORMAT_VERSIONS};
 
 /// Unique identifier for an operation admitted by flowd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

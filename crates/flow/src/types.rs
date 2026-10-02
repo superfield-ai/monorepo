@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 // The two-level result model is `forge-core`'s, re-exported rather than
 // redeclared here. A second copy of an enum is how this crate ended up with a
@@ -8,6 +9,12 @@ pub use forge_core::{CacheMount, FlowTrigger, StepConclusion, StepKind, StepOutc
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Flow {
+    /// The `format_version:` envelope. `None` is the legacy grammar.
+    #[serde(default)]
+    pub format_version: Option<u32>,
+    /// The explicit execution mode of a versioned file. `None` for legacy.
+    #[serde(default)]
+    pub mode: Option<FlowMode>,
     pub name: String,
     pub steps: Vec<FlowStep>,
     /// Default vendor for this flow when it's nest-run as `@skill:<id>` from
@@ -19,6 +26,27 @@ pub struct Flow {
     /// larger event catalogue.
     #[serde(default)]
     pub triggers: Vec<FlowTrigger>,
+}
+
+/// How a versioned workflow executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowMode {
+    Routed,
+    Scheduled,
+}
+
+impl FromStr for FlowMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "routed" => Ok(FlowMode::Routed),
+            "scheduled" => Ok(FlowMode::Scheduled),
+            other => Err(format!(
+                "mode: unknown mode '{other}' (expected routed or scheduled)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,4 +1,4 @@
-use crate::types::{Flow, FlowBranch, FlowExpect, FlowStep, FlowTrigger};
+use crate::types::{Flow, FlowBranch, FlowExpect, FlowMode, FlowStep, FlowTrigger};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -6,6 +6,15 @@ use std::str::FromStr;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlowYaml {
+    /// Version envelope. Absent means the legacy grammar.
+    #[serde(default)]
+    pub format_version: Option<u32>,
+    /// Execution mode, `routed` or `scheduled`. Required with `format_version`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Inert namespace: read, never interpreted, never executed.
+    #[serde(default)]
+    pub extensions: Option<serde_json::Value>,
     pub name: String,
     #[serde(default)]
     pub steps: Vec<StepYaml>,
@@ -408,7 +417,10 @@ impl TryFrom<FlowYaml> for Flow {
             })
             .collect();
 
+        let (format_version, mode) = parse_envelope(yaml.format_version, yaml.mode)?;
         Ok(Flow {
+            format_version,
+            mode,
             name: yaml.name,
             steps: steps?,
             vendor: yaml.vendor,
@@ -422,6 +434,7 @@ impl TryFrom<FlowYaml> for Flow {
 /// malformed YAML and unknown keys, while semantic errors get the step's
 /// source line from the lightweight locator below.
 pub fn parse_flow_yaml_named(yaml_text: &str, path: &str) -> Result<Flow, String> {
+    check_format_version(yaml_text, path)?;
     let parsed: FlowYaml =
         serde_saphyr::from_str(yaml_text).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
 
@@ -588,6 +601,47 @@ pub fn parse_flow_yaml(yaml_text: &str) -> Result<Flow, String> {
     parse_flow_yaml_named(yaml_text, "<flow>")
 }
 
+/// Versions of the workflow grammar this build parses.  A file with no
+/// `format_version` is the legacy grammar and is always accepted.
+pub const SUPPORTED_FORMAT_VERSIONS: &[u32] = &[1];
+
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default)]
+    format_version: Option<u32>,
+}
+
+/// Look at `format_version` alone, before the strict parse, so a file from a
+/// newer grammar is refused as "unsupported version" rather than as a
+/// confusing unknown-field error.  Callers fold over many files and skip the
+/// one that errors.
+fn check_format_version(yaml_text: &str, path: &str) -> Result<(), String> {
+    let probe: Option<VersionProbe> = serde_saphyr::from_str(yaml_text).ok();
+    match probe.and_then(|p| p.format_version) {
+        Some(v) if !SUPPORTED_FORMAT_VERSIONS.contains(&v) => Err(format!(
+            "{path}: unsupported format_version {v} (supported: {SUPPORTED_FORMAT_VERSIONS:?}; omit it for the legacy grammar)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn parse_envelope(
+    version: Option<u32>,
+    mode: Option<String>,
+) -> Result<(Option<u32>, Option<FlowMode>), String> {
+    match (version, mode) {
+        (None, None) => Ok((None, None)),
+        (None, Some(_)) => Err(
+            "mode: requires format_version: (a file without a version is the legacy grammar)"
+                .into(),
+        ),
+        (Some(_), None) => {
+            Err("mode: is required when format_version: is set (routed or scheduled)".into())
+        }
+        (Some(v), Some(m)) => Ok((Some(v), Some(m.parse()?))),
+    }
+}
+
 fn parse_triggers(raw: Option<TriggersYaml>) -> Result<Vec<FlowTrigger>, String> {
     raw.map(TriggersYaml::names)
         .transpose()?
@@ -621,6 +675,8 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
     let parsed: FlowYaml =
         serde_saphyr::from_str(yaml).map_err(|e| format!("{path}: YAML parse error: {e}"))?;
     let Flow {
+        format_version,
+        mode,
         name,
         steps: original_steps,
         vendor,
@@ -697,6 +753,8 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
         }
     }
     let mut result = Flow {
+        format_version,
+        mode,
         name,
         steps,
         vendor,
@@ -1257,4 +1315,9 @@ mod tests {
         .unwrap();
         assert_eq!(flow.steps[0].secrets, vec!["registry-token".to_string()]);
     }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    include!("parse_envelope_tests.rs");
 }
