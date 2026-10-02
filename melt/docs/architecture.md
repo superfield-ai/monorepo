@@ -49,7 +49,7 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | `melt-runbook` | built | Validation, step catalog, sealed records, and execution engine. |
 | `melt-flow` | stub | Flowd graph runner is pending. |
 | `melt-test` | partial | Fixture recorder, shape comparison, and test lint. Conformance and replay harnesses are pending. |
-| `melt-cli` | partial | `new`, `doctor`, `check`, `prune report`, and runbook commands. `migrate`, `deploy`, and `conformance` are pending. |
+| `melt-cli` | partial | `new`, `doctor`, `check`, `migrate`, `prune report`, and runbook commands. `deploy` and `conformance` are pending. |
 
 ## Server-driven UI (planned)
 
