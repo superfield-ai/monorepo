@@ -26,6 +26,7 @@ pub mod proxy;
 pub mod receipt;
 pub mod reconcile;
 pub mod release;
+pub mod revocation;
 pub mod runtime_identity;
 pub mod secrets;
 pub mod selfcheck;

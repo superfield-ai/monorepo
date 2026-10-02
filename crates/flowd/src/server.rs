@@ -494,6 +494,20 @@ fn resolve_run_step(
     // matching names) is safe to do ahead of the sandbox-null check: nothing
     // sensitive leaves flowd's own process until `write_secret_dir` below,
     // which runs only once a real container is known to exist.
+    // `revoke-everywhere`: a revoked secret, or one whose freshness lease ran
+    // out, is refused before its source is read. A damaged state file refuses.
+    let revocation_state = roots.log_root.join(crate::revocation::STATE_FILE);
+    let now = crate::control_plane::unix_now();
+    for name in &request.secrets {
+        if let Err(reason) = crate::revocation::check_delivery(
+            &revocation_state,
+            forge_core::revocation::KIND_SECRET,
+            name,
+            now,
+        ) {
+            return RunStepResponse::Refused { reason, fix: None };
+        }
+    }
     let resolved_secrets = if request.secrets.is_empty() {
         Vec::new()
     } else {
@@ -834,5 +848,7 @@ fn apply_granted_capabilities(
 mod grants_inventory_tests;
 #[cfg(test)]
 mod release_tests;
+#[cfg(test)]
+mod revocation_tests;
 #[cfg(test)]
 mod tests;
