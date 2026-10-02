@@ -5,13 +5,6 @@ use crate::catalog::{CatalogStep, CATALOG};
 use crate::model::{Env, Flow, Kind, Step};
 use std::collections::BTreeMap;
 
-fn receipt_hours(id: &str) -> &'static str {
-    match id {
-        "stage:baseline" | "stage:preflight-live" | "prod:baseline" | "prod:preflight-live" => "2",
-        _ => "48",
-    }
-}
-
 fn step_for(c: &CatalogStep) -> Step {
     let mut env = BTreeMap::new();
     env.insert("MELT_STEP_KIND".to_string(), c.kind.name().to_string());
@@ -29,7 +22,8 @@ fn step_for(c: &CatalogStep) -> Step {
         );
         env.insert(
             "MELT_TTL_HOURS".to_string(),
-            receipt_hours(c.id).to_string(),
+            // The design's lifetime for this step. Steps it leaves open get 48 hours.
+            c.max_receipt_hours.unwrap_or(48).to_string(),
         );
     }
     let mut needs: Vec<String> = c.after.iter().map(|s| s.to_string()).collect();

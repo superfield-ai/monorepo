@@ -305,3 +305,9 @@ Choice: `keyfile::load` resolves the path, opens the resolved file with `O_NOFOL
 Alternatives: keep refusing symlinks and require `subPath` mounts. Keep one constant context for every justification.
 Reason: the documented deployment is a Secret volume, and refusing every link made startup fail there. The checks that matter run on the final file. A justification sealed under one constant context could be copied onto another audit row and still open, which would let someone move a reason to a different entry. Rows written before this change do not open under the new context. The audit database holds no production rows yet.
 Mutation testing: not run on the new code yet.
+
+## 2026-10-02: runbook secrets arrive by name, and every refusal is an event
+Choice: a step's `secrets` list names secrets in lowercase with dashes. The engine passes each to the command as an environment variable in upper case with dashes as underscores (`cutover-token` becomes `CUTOVER_TOKEN`), read from the engine's own environment, where the node's secret store puts it. A secret that is not set fails the step before the command starts. Every event carries the operator. Events that end something carry an outcome (`passed`, `skipped`, `failed`, `attested`, `restored`, `refused`). A refusal from `step`, `gate`, or `attest` writes a `refused` event on a best-effort basis, because the refusal is already the answer. A receipt for a catalog step cannot outlive the design's cap (2 or 48 hours).
+Alternatives: pass the whole parent environment. Leave refusals out of the log.
+Reason: the child process runs with a cleared environment so nothing leaks to it, which also meant a declared secret could never arrive. Naming each one keeps the allowlist. Without refusals in the log, a blocked or probing attempt left no trace. Whether workctl delivers secrets as environment variables was not checked. This is the engine's side only.
+Mutation testing: not run on the new code yet.

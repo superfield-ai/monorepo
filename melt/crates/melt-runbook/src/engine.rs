@@ -92,6 +92,8 @@ pub struct Engine<'a> {
     pub sink: Box<dyn EventSink + 'a>,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub limits: Limits,
+    /// Who ran the command, for the event log. A person's id, or the name of a script.
+    pub operator: String,
 }
 
 fn step_env(step: &Step) -> Option<Env> {
@@ -140,11 +142,39 @@ impl<'a> Engine<'a> {
         detail: Option<&str>,
         elapsed: Option<Duration>,
     ) -> Result<(), String> {
+        self.event_with(kind, step, detail, elapsed, None)
+    }
+
+    /// Every event names the operator. An event that ends something also names its outcome:
+    /// `passed`, `skipped`, `failed`, `attested`, `restored`, or `refused`.
+    fn event_with(
+        &mut self,
+        kind: &str,
+        step: &Step,
+        detail: Option<&str>,
+        elapsed: Option<Duration>,
+        outcome: Option<&str>,
+    ) -> Result<(), String> {
         let ev = json!({
             "ts": (self.clock)(), "event": kind, "runbook": self.flow.name, "digest": self.digest, "step": step.id,
-            "env": step_env(step).map(Env::name), "node": self.node_name, "detail": detail, "duration_ms": elapsed.map(|d| d.as_millis() as u64),
+            "env": step_env(step).map(Env::name), "node": self.node_name, "operator": self.operator,
+            "detail": detail, "outcome": outcome, "duration_ms": elapsed.map(|d| d.as_millis() as u64),
         });
         self.sink.emit(&ev)
+    }
+
+    /// A refusal is an event too. The step may not exist, so this does not need one. It is best effort: a refusal
+    /// is already the answer, and a dead log must not change it.
+    fn log_refusal(&mut self, action: &str, id: &str, outcome: &Outcome) {
+        if let Outcome::Refused(why) = outcome {
+            let env = self.find(id).and_then(step_env).map(Env::name);
+            let ev = json!({
+                "ts": (self.clock)(), "event": "refused", "action": action, "runbook": self.flow.name, "digest": self.digest,
+                "step": id, "env": env, "node": self.node_name, "operator": self.operator,
+                "detail": why, "outcome": "refused", "duration_ms": null,
+            });
+            let _ = self.sink.emit(&ev);
+        }
     }
 
     /// The earlier environment must have finished this digest before this one starts (run-time half of the promotion rule).
@@ -244,6 +274,20 @@ impl<'a> Engine<'a> {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         child_env.push(("TARGET_DIGEST".into(), self.digest.clone()));
+        // A declared secret reaches the command by name: `db-admin-password` arrives as `DB_ADMIN_PASSWORD`, read from
+        // this process's environment, where the node's secret store put it. A secret that is not there stops the step
+        // before the command starts, so it never runs half configured.
+        for secret in &step.secrets {
+            let name = secret.to_uppercase().replace('-', "_");
+            match std::env::var(&name) {
+                Ok(value) => child_env.push((name, value)),
+                Err(_) => {
+                    return Err(format!(
+                        "the declared secret {secret} is not in the environment as {name}"
+                    ))
+                }
+            }
+        }
         if let Ok(path) = std::env::var("PATH") {
             child_env.push(("PATH".into(), path));
         }
@@ -409,15 +453,22 @@ impl<'a> Engine<'a> {
                         "rollback succeeded but could not be recorded: {e}"
                     ));
                 }
-                let _ = self.event("rollback:end", rb, Some("restored the prior digest"), None);
+                let _ = self.event_with(
+                    "rollback:end",
+                    rb,
+                    Some("restored the prior digest"),
+                    None,
+                    Some("restored"),
+                );
                 Outcome::RolledBack("rolled back to the prior digest".into())
             }
             Ok(o) => {
-                let _ = self.event(
+                let _ = self.event_with(
                     "rollback:end",
                     rb,
                     Some(&format!("FAILED {}", Self::describe(&o))),
                     None,
+                    Some("failed"),
                 );
                 Outcome::Blocked(format!("the rollback failed too: {}", Self::describe(&o)))
             }
@@ -427,6 +478,12 @@ impl<'a> Engine<'a> {
 
     /// Run one check, receipt, or run step.
     pub fn run_step(&mut self, id: &str) -> Outcome {
+        let outcome = self.run_step_inner(id);
+        self.log_refusal("step", id, &outcome);
+        outcome
+    }
+
+    fn run_step_inner(&mut self, id: &str) -> Outcome {
         let Some(step) = self.find(id) else {
             return Outcome::Refused(format!("no step {id:?} in this runbook"));
         };
@@ -489,11 +546,12 @@ impl<'a> Engine<'a> {
         if kind == Kind::Receipt {
             match self.receipt_hit(step, &depends) {
                 Ok(true) => {
-                    let _ = self.event(
+                    let _ = self.event_with(
                         "step:end",
                         step,
                         Some("receipt valid, skipped"),
                         Some(started.elapsed()),
+                        Some("skipped"),
                     );
                     return Outcome::SkippedByReceipt;
                 }
@@ -552,7 +610,13 @@ impl<'a> Engine<'a> {
                             Outcome::Blocked(message)
                         };
                     }
-                    let _ = self.event("step:end", step, Some("passed"), Some(started.elapsed()));
+                    let _ = self.event_with(
+                        "step:end",
+                        step,
+                        Some("passed"),
+                        Some(started.elapsed()),
+                        Some("passed"),
+                    );
                     return Outcome::Passed;
                 }
                 Ok(o) => last = Self::describe(&o),
@@ -562,11 +626,12 @@ impl<'a> Engine<'a> {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        let _ = self.event(
+        let _ = self.event_with(
             "step:end",
             step,
             Some(&format!("FAILED {last}")),
             Some(started.elapsed()),
+            Some("failed"),
         );
         if self.triggers_rollback(step) {
             return match self.rollback() {
@@ -583,6 +648,12 @@ impl<'a> Engine<'a> {
 
     /// A gate: passes once a live attestation exists for this digest, and parks otherwise.
     pub fn run_gate(&mut self, id: &str) -> Outcome {
+        let outcome = self.run_gate_inner(id);
+        self.log_refusal("gate", id, &outcome);
+        outcome
+    }
+
+    fn run_gate_inner(&mut self, id: &str) -> Outcome {
         let Some(step) = self.find(id) else {
             return Outcome::Refused(format!("no step {id:?} in this runbook"));
         };
@@ -622,6 +693,12 @@ impl<'a> Engine<'a> {
 
     /// Record a person's decision on a gate. It applies to this digest only.
     pub fn attest(&mut self, id: &str, by: &Attestor, detail: &str) -> Outcome {
+        let outcome = self.attest_inner(id, by, detail);
+        self.log_refusal("attest", id, &outcome);
+        outcome
+    }
+
+    fn attest_inner(&mut self, id: &str, by: &Attestor, detail: &str) -> Outcome {
         let Some(step) = self.find(id) else {
             return Outcome::Refused(format!("no step {id:?} in this runbook"));
         };
@@ -653,11 +730,12 @@ impl<'a> Engine<'a> {
             return Outcome::Refused(e);
         }
         if self
-            .event(
+            .event_with(
                 "attest",
                 step,
                 Some(&format!("{}: {}", by.id, detail)),
                 None,
+                Some("attested"),
             )
             .is_err()
         {

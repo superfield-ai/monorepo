@@ -153,11 +153,25 @@ impl FileStore {
             )
             .map_err(|_| StoreError::BadName("could not seal the record"))?;
         // Write to a temporary name and rename, so a reader never sees half a record.
-        let tmp = path.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(sealed.as_bytes())?;
-        f.sync_all()?;
+        // The temporary name is unique to this write, so two writers of one record never share a file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let written = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(sealed.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         fs::rename(&tmp, &path)?;
+        // Make the rename durable, so a crash cannot lose a record the engine already acted on.
+        fs::File::open(&self.dir).and_then(|d| d.sync_all())?;
         Ok(())
     }
 

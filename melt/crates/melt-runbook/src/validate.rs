@@ -245,13 +245,18 @@ fn check_meta(ctx: &mut Ctx<'_>, step: &Step) -> Option<Kind> {
             Some(d) if !d.trim().is_empty() && d.split_whitespace().all(valid_repo_glob) => {}
             _ => ctx.bad("a receipt step needs MELT_DEPENDS_ON: space-separated repo:glob entries with no absolute paths and no .."),
         }
+        let cap = catalog::find(&step.id)
+            .and_then(|c| c.max_receipt_hours)
+            .unwrap_or(720);
         match step
             .env
             .get("MELT_TTL_HOURS")
             .and_then(|t| t.parse::<u32>().ok())
         {
-            Some(1..=720) => {}
-            _ => ctx.bad("a receipt step needs MELT_TTL_HOURS from 1 to 720"),
+            Some(h) if (1..=cap).contains(&h) => {}
+            _ => ctx.bad(format!(
+                "a receipt step needs MELT_TTL_HOURS from 1 to {cap}"
+            )),
         }
     } else {
         for k in ["MELT_DEPENDS_ON", "MELT_TTL_HOURS", "MELT_ARTIFACTS"] {

@@ -421,6 +421,38 @@ fn receipts_need_dependencies_a_bounded_lifetime_and_sane_globs() {
     let mut f = ok_flow();
     step(&mut f, "ci:rehearse").env.remove("MELT_TTL_HOURS");
     assert!(has(&f, "MELT_TTL_HOURS from 1 to 720"));
+    // A step the design fixes at 2 or 48 hours cannot be given a longer life, whatever a runbook says.
+    for (id, cap) in [
+        ("stage:baseline", 2),
+        ("stage:preflight-live", 2),
+        ("prod:baseline", 2),
+        ("prod:preflight-live", 2),
+        ("stage:backup-restore-proof", 48),
+        ("stage:rehearse-twin", 48),
+        ("stage:rehearse-rollback", 48),
+    ] {
+        let mut f = ok_flow();
+        step(&mut f, id)
+            .env
+            .insert("MELT_TTL_HOURS".into(), (cap + 1).to_string());
+        assert!(has(&f, &format!("from 1 to {cap}")), "{id} over {cap}");
+        let mut f = ok_flow();
+        step(&mut f, id)
+            .env
+            .insert("MELT_TTL_HOURS".into(), cap.to_string());
+        assert!(!has(&f, "MELT_TTL_HOURS"), "{id} at {cap}");
+        let mut f = ok_flow();
+        step(&mut f, id)
+            .env
+            .insert("MELT_TTL_HOURS".into(), "1".into());
+        assert!(!has(&f, "MELT_TTL_HOURS"), "{id} shorter is fine");
+    }
+    // Steps the design leaves open keep the general limit.
+    let mut f = ok_flow();
+    step(&mut f, "ci:rehearse")
+        .env
+        .insert("MELT_TTL_HOURS".into(), "720".into());
+    assert!(!has(&f, "MELT_TTL_HOURS"));
     // Receipt-only settings on a non-receipt step.
     let mut f = ok_flow();
     step(&mut f, "ci:code-readiness")
