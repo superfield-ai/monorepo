@@ -914,6 +914,8 @@ fn sweep_dead_scratch_dirs_7dbc1fbf() {
 #[cfg(test)]
 mod login_tests;
 
+pub mod egress;
+
 #[cfg(test)]
 mod tests {
     use super::*;

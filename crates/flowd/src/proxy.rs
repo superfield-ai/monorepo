@@ -123,11 +123,11 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// container is on `egress_network`, a docker-local bridge, so any real
 /// client should arrive in milliseconds; this bounds how long a hung or
 /// malicious client can tie up a handler thread.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long dialing the real destination may take before this proxy gives
 /// up. Generous — the destination is the open internet, not a local bridge.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Caps how many bytes this proxy will buffer looking for the end of an
 /// HTTP request head, or for a complete TLS `ClientHello` — both are
@@ -342,7 +342,7 @@ fn handle_connect(mut client: TcpStream, target: &str, leftover: &[u8], allowed:
 /// not a parseable TLS `ClientHello` carrying an SNI extension within that
 /// budget: a proxy that cannot verify the real destination must not
 /// silently allow it.
-fn peek_sni(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<String> {
+pub(crate) fn peek_sni(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<String> {
     if let Some(sni) = parse_client_hello_sni(buf) {
         return Some(sni);
     }
@@ -385,7 +385,7 @@ fn peek_sni(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<String> {
 /// `server_name_list<1..2^16-1>` — a list of `(name_type: u8, length: u16,
 /// name)`; `name_type == 0` is `host_name`, a UTF-8 (in practice ASCII)
 /// hostname.
-fn parse_client_hello_sni(buf: &[u8]) -> Option<String> {
+pub(crate) fn parse_client_hello_sni(buf: &[u8]) -> Option<String> {
     if buf.len() < 5 || buf[0] != 0x16 {
         return None;
     }
@@ -559,7 +559,7 @@ fn handle_plain_http(
 /// this function returns once both directions have finished (one side
 /// closing ends the whole relay, matching `io::copy`'s own EOF-terminates
 /// behavior).
-fn relay(mut client: TcpStream, mut upstream: TcpStream) {
+pub(crate) fn relay(mut client: TcpStream, mut upstream: TcpStream) {
     let mut upstream_reader = match upstream.try_clone() {
         Ok(u) => u,
         Err(_) => return,
@@ -584,7 +584,7 @@ fn relay(mut client: TcpStream, mut upstream: TcpStream) {
 /// returned buffer may hold bytes past the blank line too (whatever the
 /// same underlying `read()` call happened to return); [`find_double_crlf`]
 /// is what splits head from that leftover.
-fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+pub(crate) fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -608,7 +608,7 @@ fn read_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
 /// The index of the first byte *after* the first `"\r\n\r\n"` in `buf`, if
 /// any — `buf[..idx]` is the head (including its own terminating blank
 /// line), `buf[idx..]` is whatever the caller already read past it.
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
@@ -619,7 +619,7 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
 /// `registry.npmjs.org`, `github.com`, ...) are all plain hostnames, and
 /// this proxy fails closed (returns `None`, denying) rather than
 /// mis-parsing anything it does not understand.
-fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
+pub(crate) fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
     if s.starts_with('[') {
         return None; // IPv6 literal — not handled, see doc comment above.
     }
@@ -635,7 +635,7 @@ fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
 /// target — either absolute-form (`http://host[:port]/path`, what a proper
 /// forward-proxy client sends) or origin-form (`/path`, tolerated by
 /// falling back to the request's own `Host` header).
-fn parse_http_target(target: &str, head_str: &str) -> Option<(String, u16, String)> {
+pub(crate) fn parse_http_target(target: &str, head_str: &str) -> Option<(String, u16, String)> {
     if let Some(rest) = target
         .strip_prefix("http://")
         .or_else(|| target.strip_prefix("HTTP://"))

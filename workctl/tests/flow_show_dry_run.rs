@@ -69,6 +69,7 @@ impl ScratchFlowd {
                 step: "granted".to_string(),
                 proxy: Some(String::new()),
                 allow: vec![],
+                allow_private: vec![],
             }],
             egress_network: "bridge".to_string(),
             secret_grants: Vec::new(),
