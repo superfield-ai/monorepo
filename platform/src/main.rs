@@ -2,6 +2,7 @@
 //! separate process and reaches it over melt-quic with mutual TLS. The worker holds no token.
 
 mod edge;
+mod keys;
 mod pki;
 mod registry;
 mod seed;
@@ -153,10 +154,16 @@ async fn run_api() -> BoxResult<()> {
 
     let identity = Identity::from_pem(pki.api.cert_pem.as_bytes(), pki.api.key_pem.as_bytes())?;
     let trust = Trust::from_ca_pem(pki.ca_pem.as_bytes())?;
+    let signing = keys::load_or_create(&data_root().await?)?;
+    let verifier = Arc::new(melt_auth::token::Verifier::new(vec![(
+        keys::KEY_ID.to_string(),
+        *signing.verifying_key(),
+    )]));
     let api = Arc::new(edge::Api {
         link: edge::Link::new(Client::new(&identity, &trust)?, worker_addr),
+        issuer: Arc::new(melt_auth::token::Issuer::new(signing, keys::KEY_ID)),
     });
-    let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token));
+    let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("platform development server listening on http://{bind}");
     // Holding `stdin` open keeps the worker alive. Dropping it when this process exits stops the worker.

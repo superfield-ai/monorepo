@@ -200,22 +200,41 @@ fn request(port: u16, raw: &str) -> String {
     out
 }
 
+/// Mint an agent token with the bootstrap token, over the real edge.
+fn mint(port: u16, scopes: &str) -> String {
+    let body = format!("{{\"sub\":\"tester\",\"scopes\":[{scopes}]}}");
+    let res = request(
+        port,
+        &format!(
+            "POST /v1/tokens HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(res.starts_with("HTTP/1.1 201"), "{res}");
+    let start = res.find("\"token\":\"").expect("a token in the reply") + 9;
+    res[start..].split('"').next().unwrap().to_string()
+}
+
+const ALL_SCOPES: &str = "\"repo:create\",\"git:read\",\"git:write\"";
+
 fn create(port: u16, name: &str) -> String {
+    let token = mint(port, ALL_SCOPES);
     let body = format!("{{\"owner\":\"acme\",\"name\":\"{name}\"}}");
     request(
         port,
         &format!(
-            "POST /v1/repos HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /v1/repos HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         ),
     )
 }
 
 fn refs(port: u16, name: &str) -> String {
+    let token = mint(port, ALL_SCOPES);
     request(
         port,
         &format!(
-            "GET /git/acme/{name}.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+            "GET /git/acme/{name}.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\r\n"
         ),
     )
 }

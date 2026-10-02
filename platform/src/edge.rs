@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{channel::Channel, BodyExt, Limited};
+use melt_auth::token::{IssueRequest, Issuer, TokenKind, Verifier};
 use melt_http::{
-    full, header, text, BoxError, Method, Middleware, Next, Request, Response, Router, StatusCode,
+    bearer_auth, full, header, text, BoxError, Method, Middleware, Next, Request, Response, Router,
+    StatusCode,
 };
 use melt_quic::{read_status, Client, Connection, OutCall, TraceContext};
 use tokio::sync::Mutex;
@@ -46,8 +48,19 @@ impl Link {
     }
 }
 
+/// Create a repository.
+pub const SCOPE_REPO_CREATE: &str = "repo:create";
+/// Clone and fetch.
+pub const SCOPE_GIT_READ: &str = "git:read";
+/// Push.
+pub const SCOPE_GIT_WRITE: &str = "git:write";
+const ALLOWED_SCOPES: [&str; 3] = [SCOPE_REPO_CREATE, SCOPE_GIT_READ, SCOPE_GIT_WRITE];
+const DEFAULT_TOKEN_SECS: u64 = 3600;
+
 pub struct Api {
     pub link: Link,
+    /// Signs the tokens `POST /v1/tokens` mints.
+    pub issuer: Arc<Issuer>,
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
@@ -65,18 +78,55 @@ fn authorized(req: &Request, token: &str) -> bool {
         .is_some_and(|candidate| token_matches(candidate, token))
 }
 
-fn bearer(token: String) -> Middleware {
-    Arc::new(move |req: Request, next: Next| {
-        if req.path() == "/health" || authorized(&req, &token) {
-            next.run(req)
-        } else {
-            Box::pin(async { text(StatusCode::UNAUTHORIZED, "unauthorized") })
+/// Authentication for the whole edge.
+///
+/// - `/health` is open.
+/// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
+///   other thing: it cannot create a repository or touch Git.
+/// - Everything else needs a `melt-auth` ES256 token that has not expired. The handler then checks its scope.
+pub fn auth_layer(bootstrap: &str, verifier: Arc<Verifier>) -> Middleware {
+    let bootstrap = bootstrap.to_string();
+    let tokens = bearer_auth(verifier, None);
+    Arc::new(move |req: Request, next: Next| match req.path() {
+        "/health" => next.run(req),
+        "/v1/tokens" => {
+            if authorized(&req, &bootstrap) {
+                next.run(req)
+            } else {
+                Box::pin(async { text(StatusCode::UNAUTHORIZED, "unauthorized") })
+            }
         }
+        _ => tokens(req, next),
     })
 }
 
-pub fn auth_layer(token: &str) -> Middleware {
-    bearer(token.to_string())
+/// 403 unless the verified token carries `scope`.
+fn require_scope(req: &Request, scope: &str) -> Option<Response> {
+    let held = req
+        .ctx
+        .claims
+        .as_ref()
+        .is_some_and(|c| c.scopes.iter().any(|s| s == scope || s == "*"));
+    (!held).then(|| text(StatusCode::FORBIDDEN, "forbidden"))
+}
+
+/// The scope a Git request needs. Fetching reads. Pushing writes. Anything else is treated as the stronger of the
+/// two for its method, so an unknown path never gets a weaker check.
+fn git_scope(method: &Method, rest: &str, query: &str) -> &'static str {
+    let service = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("service="))
+        .unwrap_or("");
+    if rest.ends_with("/git-receive-pack") || service == "git-receive-pack" {
+        SCOPE_GIT_WRITE
+    } else if rest.ends_with("/git-upload-pack")
+        || service == "git-upload-pack"
+        || *method == Method::GET
+    {
+        SCOPE_GIT_READ
+    } else {
+        SCOPE_GIT_WRITE
+    }
 }
 
 fn trace_of(req: &Request) -> TraceContext {
@@ -84,9 +134,10 @@ fn trace_of(req: &Request) -> TraceContext {
 }
 
 pub fn router(api: Arc<Api>) -> Router {
-    let (a, b, c) = (api.clone(), api.clone(), api);
+    let (a, b, c, d) = (api.clone(), api.clone(), api.clone(), api);
     Router::new()
         .get("/health", |_| async { text(StatusCode::OK, "") })
+        .post("/v1/tokens", move |req| mint_token(d.clone(), req))
         .post("/v1/repos", move |req| create_repo(a.clone(), req))
         .get("/git/*path", move |req| git(b.clone(), req))
         .post("/git/*path", move |req| git(c.clone(), req))
@@ -104,7 +155,69 @@ fn json_field(body: &str, field: &str) -> Option<String> {
     (!value.contains('\\')).then(|| value.to_string())
 }
 
+/// `POST /v1/tokens` with `{"sub": "agent-1", "scopes": ["git:read"], "ttl_secs": 3600}`. Only the bootstrap token
+/// reaches this. It mints an agent token, capped by `melt-auth` at 24 hours.
+async fn mint_token(api: Arc<Api>, req: Request) -> Response {
+    let Ok(collected) = Limited::new(req.body, 4096).collect().await else {
+        return text(StatusCode::BAD_REQUEST, "bad body");
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&collected.to_bytes()) else {
+        return text(StatusCode::BAD_REQUEST, "the body must be JSON");
+    };
+    let Some(sub) = doc
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .filter(|s| valid_component(s))
+    else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "sub must be 1 to 64 safe characters",
+        );
+    };
+    let Some(scopes) = doc.get("scopes").and_then(|v| v.as_array()).and_then(|a| {
+        a.iter()
+            .map(|s| s.as_str().filter(|s| ALLOWED_SCOPES.contains(s)))
+            .collect::<Option<Vec<&str>>>()
+    }) else {
+        return text(
+            StatusCode::BAD_REQUEST,
+            "scopes must be a list of repo:create, git:read, git:write",
+        );
+    };
+    if scopes.is_empty() {
+        return text(StatusCode::BAD_REQUEST, "a token needs at least one scope");
+    }
+    let ttl = match doc.get("ttl_secs") {
+        None => DEFAULT_TOKEN_SECS,
+        Some(v) => match v.as_u64() {
+            Some(t) => t,
+            None => return text(StatusCode::BAD_REQUEST, "ttl_secs must be a whole number"),
+        },
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let issue = IssueRequest::new(TokenKind::Agent, sub, ttl, now).scopes(&scopes);
+    match api.issuer.issue(&issue) {
+        Ok((token, claims)) => {
+            let body = serde_json::json!({ "token": token, "expires_at": claims.exp, "scopes": claims.scopes });
+            let mut res = http::Response::new(full(body.to_string()));
+            *res.status_mut() = StatusCode::CREATED;
+            res.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+            res
+        }
+        Err(e) => text(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
 async fn create_repo(api: Arc<Api>, req: Request) -> Response {
+    if let Some(denied) = require_scope(&req, SCOPE_REPO_CREATE) {
+        return denied;
+    }
     let trace = trace_of(&req);
     let Ok(collected) = Limited::new(req.body, 4096).collect().await else {
         return text(StatusCode::BAD_REQUEST, "bad body");
@@ -161,6 +274,9 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let query = req.head.uri.query().unwrap_or("").to_string();
+    if let Some(denied) = require_scope(&req, git_scope(req.method(), &path, &query)) {
+        return denied;
+    }
     let content_type = req.header("content-type").unwrap_or("").to_string();
     let length = req.header("content-length").unwrap_or("").to_string();
     let method = req.method().to_string();

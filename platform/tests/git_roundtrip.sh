@@ -29,14 +29,25 @@ curl -fsS "$base/health" >/dev/null
 unauthorized=$(curl -s -o /dev/null -w '%{http_code}' "$base/git/acme/blank.git/info/refs?service=git-upload-pack")
 test "$unauthorized" = 401
 
+# The bootstrap token only mints credentials. Everything else needs a minted agent token.
+AGENT_TOKEN=$(curl -fsS -X POST "$base/v1/tokens" \
+  -H "Authorization: Bearer $PLATFORM_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"sub":"roundtrip","scopes":["repo:create","git:read","git:write"]}' |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+bootstrap_create=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/v1/repos" \
+  -H "Authorization: Bearer $PLATFORM_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"owner":"acme","name":"nope"}')
+test "$bootstrap_create" = 401
+
 create_repo() {
   curl -fsS -X POST "$base/v1/repos" \
-    -H "Authorization: Bearer $PLATFORM_TOKEN" \
+    -H "Authorization: Bearer $AGENT_TOKEN" \
     -H 'Content-Type: application/json' \
     -d "{\"owner\":\"acme\",\"name\":\"$1\"}" >/dev/null
 }
 git_auth() {
-  git -c "http.extraHeader=Authorization: Bearer $PLATFORM_TOKEN" "$@"
+  git -c "http.extraHeader=Authorization: Bearer $AGENT_TOKEN" "$@"
 }
 
 # Greenfield: the empty remote exists before the first checkout or commit.
