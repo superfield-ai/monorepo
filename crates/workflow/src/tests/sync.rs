@@ -516,11 +516,10 @@
         // succeeds inside the real confined container.
         let mut db_granted = Database::new();
         db_granted.add_feature(feature("x", "feature/x"));
-        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
-            capability: forge_flowd::capability::ContainerCapability::Network,
-            step: String::new(),
-            expires_at: None,
-        }]);
+        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant::unexpiring(
+            forge_flowd::capability::ContainerCapability::Network,
+            "",
+        )]);
         set_ci_command_with_capabilities(&mut db_granted, probe, &["network"], &granted_socket);
         let granted_msg = run_ci(&mut db_granted, "x").unwrap();
         let granted_green = db_granted.features["x"].ci_checks_green;
@@ -599,11 +598,10 @@
 
         let mut db_populate = Database::new();
         db_populate.add_feature(feature("x", "feature/x"));
-        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
-            capability: forge_flowd::capability::ContainerCapability::Network,
-            step: String::new(),
-            expires_at: None,
-        }]);
+        let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant::unexpiring(
+            forge_flowd::capability::ContainerCapability::Network,
+            "",
+        )]);
         set_ci_command_with_cache(
             &mut db_populate,
             "wget -q -O /cache/config.json --timeout=5 https://index.crates.io/config.json",

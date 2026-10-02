@@ -182,6 +182,15 @@ pub struct CapabilityGrant {
 }
 
 impl CapabilityGrant {
+    /// A grant with no expiry, for `step` (empty means every step).
+    pub fn unexpiring(capability: ContainerCapability, step: &str) -> Self {
+        CapabilityGrant {
+            capability,
+            step: step.to_string(),
+            expires_at: None,
+        }
+    }
+
     fn matches(&self, capability: &ContainerCapability, step_id: &str, now: u64) -> bool {
         self.capability.same_kind(capability)
             && (self.step.is_empty() || self.step == step_id)
