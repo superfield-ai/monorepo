@@ -178,6 +178,17 @@ pub fn pin_policy_from_trunk(
     pin_policy_from_text(trunk_ref, &oid, &text, spec)
 }
 
+/// The `pinned_policy:` YAML block a flowd project entry takes, rendered
+/// from `policy`. It parses back through flowd's `RegisteredProjectYaml`.
+pub fn render_pinned_policy_yaml(policy: &PinnedPolicy) -> Result<String, String> {
+    let mut map = serde_yaml::Mapping::new();
+    map.insert(
+        serde_yaml::Value::String("pinned_policy".to_string()),
+        serde_yaml::to_value(policy).map_err(|e| e.to_string())?,
+    );
+    serde_yaml::to_string(&map).map_err(|e| e.to_string())
+}
+
 /// The identity of the candidate a manifest is built for.
 #[derive(Debug, Clone)]
 pub struct CandidateInputs {

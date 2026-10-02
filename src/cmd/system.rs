@@ -89,6 +89,82 @@ fn export_envelope(
     }))
 }
 
+struct PinPolicyArgs {
+    repo: Option<PathBuf>,
+    trunk_ref: String,
+    profile: String,
+    object_format: String,
+    policy_version: String,
+    secrets: Vec<String>,
+    candidate: Option<String>,
+    project_id: String,
+}
+
+/// `forgectl pin-policy`: the policy at the trunk ref, as the YAML block a
+/// flowd project entry takes, optionally after checking a candidate against
+/// it. Output is YAML on stdout only. A refusal prints the `ManifestError`
+/// text on stderr and exits non-zero.
+fn run_pin_policy(args: &PinPolicyArgs) -> CommandOutcome {
+    let repo = match &args.repo {
+        Some(p) => p.clone(),
+        None => match std::env::current_dir() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("pin-policy: cannot resolve the working directory: {e}");
+                return CommandOutcome::failed();
+            }
+        },
+    };
+    let repo = repo.to_string_lossy().to_string();
+    let mut secret_versions = std::collections::BTreeMap::new();
+    for pair in &args.secrets {
+        match pair.split_once('=') {
+            Some((name, version)) if !name.is_empty() && !version.is_empty() => {
+                secret_versions.insert(name.to_string(), version.to_string());
+            }
+            _ => {
+                eprintln!("pin-policy: --secret takes NAME=VERSION, got {pair:?}");
+                return CommandOutcome::failed();
+            }
+        }
+    }
+    let spec = forge_ci::manifest::PinSpec {
+        object_format: args.object_format.clone(),
+        execution_profile: args.profile.clone(),
+        policy_version: args.policy_version.clone(),
+        secret_versions,
+    };
+    let policy = match forge_ci::manifest::pin_policy_from_trunk(&repo, &args.trunk_ref, &spec) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("pin-policy: {e}");
+            return CommandOutcome::failed();
+        }
+    };
+    if let Some(sha) = &args.candidate {
+        if let Err(e) = forge_ci::manifest::build_manifest_for_commit(
+            &repo,
+            &policy,
+            &args.project_id,
+            &repo,
+            sha,
+        ) {
+            eprintln!("pin-policy: candidate {sha} refused: {e}");
+            return CommandOutcome::failed();
+        }
+    }
+    match forge_ci::manifest::render_pinned_policy_yaml(&policy) {
+        Ok(text) => {
+            print!("{text}");
+            CommandOutcome::ok()
+        }
+        Err(e) => {
+            eprintln!("pin-policy: {e}");
+            CommandOutcome::failed()
+        }
+    }
+}
+
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
@@ -103,6 +179,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::Import { .. }
             | Commands::GhMap
             | Commands::Shell
+            | Commands::PinPolicy { .. }
     )
 }
 
@@ -116,6 +193,26 @@ pub(super) fn execute(
         Commands::Ci { command } => run_ci_command(db, command, now),
 
         Commands::Node { command } => run_node_command(db.config(), command, now),
+
+        Commands::PinPolicy {
+            repo,
+            trunk_ref,
+            profile,
+            object_format,
+            policy_version,
+            secrets,
+            candidate,
+            project_id,
+        } => run_pin_policy(&PinPolicyArgs {
+            repo,
+            trunk_ref: trunk_ref.unwrap_or_else(|| db.effective_default_branch().to_string()),
+            profile,
+            object_format,
+            policy_version,
+            secrets,
+            candidate,
+            project_id,
+        }),
 
         Commands::PeerStatus => run_peer_status(db.config(), now),
 
