@@ -358,7 +358,10 @@ impl Fixture {
         let flowd_socket = root.join("flowd.sock");
         std::fs::write(
             xdg.join("forgectl").join("config.yaml"),
-            format!("flowd:\n  socket: {}\n", flowd_socket.display()),
+            format!(
+                "flowd:\n  socket: {}\n  v1_migration_expires_at: 4102444800\n",
+                flowd_socket.display()
+            ),
         )
         .unwrap();
 

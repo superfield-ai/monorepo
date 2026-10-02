@@ -577,6 +577,10 @@ pub struct FlowdSection {
     pub token: String,
     #[serde(default)]
     pub tls_domain: String,
+    /// Unix seconds at which the explicit v1 (unix socket) migration period
+    /// ends. `0` means unset. Global layer only.
+    #[serde(default)]
+    pub v1_migration_expires_at: u64,
 }
 
 /// This node's identity on disk.
@@ -1144,6 +1148,8 @@ pub struct Config {
     pub flowd_credential_file: Resolved<Option<PathBuf>>,
     pub flowd_token: Resolved<Option<String>>,
     pub flowd_tls_domain: Resolved<Option<String>>,
+    /// `flowd.v1_migration_expires_at`: when the v1 migration period ends.
+    pub flowd_v1_migration_expires_at: Resolved<Option<u64>>,
     // Facts about the resolution rather than keys of it.
     pub project_root: Option<PathBuf>,
     pub project_file: Option<PathBuf>,
@@ -1211,6 +1217,7 @@ impl Default for Config {
             flowd_credential_file: Resolved::default_of(None),
             flowd_token: Resolved::default_of(None),
             flowd_tls_domain: Resolved::default_of(None),
+            flowd_v1_migration_expires_at: Resolved::default_of(None),
             project_root: None,
             project_file: None,
             global_file: None,
@@ -1623,6 +1630,12 @@ fn apply_global(config: &mut Config, global: &GlobalConfig) {
     if !global.flowd.tls_domain.is_empty() {
         config.flowd_tls_domain = Resolved {
             value: Some(global.flowd.tls_domain.clone()),
+            layer: Layer::Global,
+        };
+    }
+    if global.flowd.v1_migration_expires_at != 0 {
+        config.flowd_v1_migration_expires_at = Resolved {
+            value: Some(global.flowd.v1_migration_expires_at),
             layer: Layer::Global,
         };
     }

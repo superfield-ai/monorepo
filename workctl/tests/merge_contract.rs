@@ -137,7 +137,10 @@ impl ScratchFlowd {
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::write(
             config_dir.join("config.yaml"),
-            format!("flowd:\n  socket: {}\n", self.socket.display()),
+            format!(
+                "flowd:\n  socket: {}\n  v1_migration_expires_at: 4102444800\n",
+                self.socket.display()
+            ),
         )
         .unwrap();
         xdg

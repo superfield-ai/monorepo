@@ -109,6 +109,7 @@ pub(crate) const GLOBAL_SECTIONS: &[(&str, &[&str])] = &[
             "tls_domain",
             "token",
             "trust_file",
+            "v1_migration_expires_at",
         ],
     ),
     (

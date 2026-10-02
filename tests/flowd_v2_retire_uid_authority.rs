@@ -505,3 +505,219 @@ fn test_configuration_and_deployment_isolation() {
     });
     assert!(validate_flowd_config(&cfg, dummy_path).is_err());
 }
+
+// --- retire-v1-uid-authority-wiring: the v1 gate path and the broken-TLS fixture ---
+
+use forge_core::config::{Env, GlobalConfig, Overrides, ProjectConfig};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+const FAR_FUTURE: u64 = 4_102_444_800;
+
+/// A unix socket that counts connections and answers none of them.
+struct CountingSocket {
+    path: PathBuf,
+    accepts: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl CountingSocket {
+    fn new(dir: &Path) -> Self {
+        let path = dir.join("v1.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind v1 socket");
+        listener.set_nonblocking(true).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (a, s) = (accepts.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        a.fetch_add(1, Ordering::SeqCst);
+                        drop(conn);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        CountingSocket {
+            path,
+            accepts,
+            stop,
+        }
+    }
+
+    fn accepts(&self) -> usize {
+        // Give the accept loop a moment to observe a connection that was made.
+        std::thread::sleep(Duration::from_millis(100));
+        self.accepts.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingSocket {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Run `forgectl set-default-branch main` (a gate-family command that reaches
+/// flowd before any plan store is read) under a scratch operator config.
+fn run_gate(dir: &Path, global_yaml: &str) -> Output {
+    let xdg = dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("forgectl")).unwrap();
+    std::fs::write(xdg.join("forgectl/config.yaml"), global_yaml).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .arg("--db")
+        .arg(dir.join("p.plan"))
+        .args(["set-default-branch", "main"])
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env_remove("FORGECTL_CAPS")
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("FORGECTL_DB")
+        .env_remove("FLOWD_SOCKET")
+        .env_remove("FLOWD_ENDPOINT")
+        .output()
+        .expect("forgectl must run")
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn v1_gate_without_a_migration_expiry_is_refused_and_never_connects() {
+    let dir = make_scratch_dir("v1n");
+    let v1 = CountingSocket::new(&dir);
+    let out = run_gate(&dir, &format!("flowd:\n  socket: {}\n", v1.path.display()));
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(6), "{said}");
+    assert!(said.contains("v1_not_permitted"), "{said}");
+    assert!(said.contains("flowd.v1_migration_expires_at"), "{said}");
+    assert_eq!(v1.accepts(), 0, "the v1 socket must never be opened");
+}
+
+#[test]
+fn v1_gate_with_a_past_migration_expiry_is_refused_and_never_connects() {
+    let dir = make_scratch_dir("v1p");
+    let v1 = CountingSocket::new(&dir);
+    let out = run_gate(
+        &dir,
+        &format!(
+            "flowd:\n  socket: {}\n  v1_migration_expires_at: 1000\n",
+            v1.path.display()
+        ),
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(6), "{said}");
+    assert!(said.contains("v1_migration_expired"), "{said}");
+    assert!(said.contains("flowd.v1_migration_expires_at"), "{said}");
+    assert_eq!(v1.accepts(), 0, "the v1 socket must never be opened");
+}
+
+#[test]
+fn v1_gate_with_a_future_migration_expiry_still_uses_the_socket() {
+    let dir = make_scratch_dir("v1f");
+    let v1 = CountingSocket::new(&dir);
+    let out = run_gate(
+        &dir,
+        &format!(
+            "flowd:\n  socket: {}\n  v1_migration_expires_at: {FAR_FUTURE}\n",
+            v1.path.display()
+        ),
+    );
+    let said = text(&out);
+    assert!(
+        !said.contains("v1_not_permitted") && !said.contains("v1_migration_expired"),
+        "{said}"
+    );
+    assert_eq!(v1.accepts(), 1, "{said}");
+}
+
+#[test]
+fn broken_tls_endpoint_fails_closed_and_the_v1_socket_sees_nothing() {
+    let dir = make_scratch_dir("tls");
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/flowd-client/tests/fixtures");
+    let cert = std::fs::read_to_string(fixtures.join("impostor_server.crt")).unwrap();
+    let key = std::fs::read_to_string(fixtures.join("impostor_server.key")).unwrap();
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let port = std_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let svc = FlowdService::new(DEFAULT_FLOWD_INSTALLATION);
+            let _ = tonic::transport::Server::builder()
+                .tls_config(
+                    tonic::transport::ServerTlsConfig::new()
+                        .identity(tonic::transport::Identity::from_pem(cert, key)),
+                )
+                .unwrap()
+                .add_service(svc.create_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+    });
+    let v1 = CountingSocket::new(&dir);
+    let trust = fixtures.join("ca.crt");
+    let out = run_gate(
+        &dir,
+        &format!(
+            "flowd:\n  socket: {}\n  v1_migration_expires_at: {FAR_FUTURE}\n  endpoint: https://localhost:{port}\n  tls_domain: localhost\n  trust_file: {}\n  token: t\n",
+            v1.path.display(),
+            trust.display()
+        ),
+    );
+    let said = text(&out);
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("TLS") || said.to_lowercase().contains("certificate"),
+        "{said}"
+    );
+    assert_eq!(
+        v1.accepts(),
+        0,
+        "no fallback to v1 after a v2 TLS error: {said}"
+    );
+}
+
+#[test]
+fn migration_expiry_key_is_global_only_and_listed_when_mistyped() {
+    let g = GlobalConfig::parse("flowd:\n  v1_migration_expires_at: 4102444800\n").unwrap();
+    let cfg = forge_core::config::resolve(
+        &Overrides::default(),
+        &Env::from_pairs(&[]),
+        None,
+        Some(&g),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cfg.flowd_v1_migration_expires_at.value, Some(FAR_FUTURE));
+    let unset = forge_core::config::resolve(
+        &Overrides::default(),
+        &Env::from_pairs(&[]),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(unset.flowd_v1_migration_expires_at.value, None);
+
+    let err = ProjectConfig::parse("flowd:\n  v1_migration_expires_at: 1\n").unwrap_err();
+    assert!(err.contains("global-only"), "{err}");
+
+    let err = GlobalConfig::parse("flowd:\n  v1_migration_expiry: 1\n").unwrap_err();
+    assert!(err.contains("v1_migration_expires_at"), "{err}");
+}

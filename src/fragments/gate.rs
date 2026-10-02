@@ -239,6 +239,14 @@ pub fn send_gate(
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
     if config.is_flowd_v1() {
+        // Explicit, bounded v1 migration: refuse before the unix socket is
+        // ever opened unless `flowd.v1_migration_expires_at` is set and in
+        // the future.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        authorize_v1_gate(config, now)?;
         let repo = if let Some(r) = args.get("repo").and_then(|v| v.as_str()) {
             PathBuf::from(r)
         } else {
@@ -262,6 +270,29 @@ pub fn send_gate(
     } else {
         send_gate_v2(config, command, feature_id, args)
     }
+}
+
+/// The v1 gate path's migration check, with the clock passed in.
+///
+/// The refusal text names the global config key to set.
+pub fn authorize_v1_gate(
+    config: &forge_core::config::Config,
+    now: u64,
+) -> Result<(), GateFailure> {
+    let migration = config
+        .flowd_v1_migration_expires_at
+        .value
+        .map(|expires_at| forge_flowd_client::V1Migration { expires_at });
+    forge_flowd_client::FallbackPolicy::authorize_v1(None, migration, now).map_err(|e| {
+        GateFailure {
+            message: format!(
+                "{e}\n  The v1 unix-socket gate path needs an unexpired migration period: set \
+                 flowd.v1_migration_expires_at (unix seconds, global config) or set flowd.endpoint \
+                 to use v2"
+            ),
+            exit_code: forge_core::exit::EXIT_REFUSED,
+        }
+    })
 }
 
 pub fn send_gate_v2(
