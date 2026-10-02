@@ -252,6 +252,26 @@ fn a_surface_that_never_emitted_blocks_the_verdict_and_is_named() {
 }
 
 #[test]
+fn a_feature_in_use_is_active_even_when_one_of_its_surfaces_is_silent_or_new() {
+    let env = Env::new();
+    // Used for real on the UI surface. The API surface never emitted anything.
+    env.declare("busy", &TWO);
+    env.recorder()
+        .record("busy", "button:export", NOW - DAY, false)
+        .unwrap();
+    // Used for real, with one surface declared inside the window.
+    env.declare("fresh", &[("button:a", SurfaceKind::Ui)]);
+    env.declare_at("fresh", &[("GET /a", SurfaceKind::Api)], NOW - 5 * DAY);
+    env.recorder()
+        .record("fresh", "button:a", NOW - DAY, false)
+        .unwrap();
+    let r = env.report(&[], &[], &[]);
+    assert!(r.blocked.is_empty(), "{:?}", r.blocked);
+    assert!(r.candidates.is_empty());
+    assert_eq!(r.active, vec!["busy".to_string(), "fresh".to_string()]);
+}
+
+#[test]
 fn one_kind_of_surface_is_not_enough_evidence() {
     let env = Env::new();
     env.declare(

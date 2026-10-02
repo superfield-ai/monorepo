@@ -146,6 +146,10 @@ pub fn run(plan: &InitPlan) -> Result<(), InitError> {
         if !names.insert(&s.role) || !dbs.insert(&s.database) {
             return Err(InitError::NotSeparated);
         }
+        // A role named like the admin would have its own account altered to NOSUPERUSER.
+        if s.role == plan.admin.user || s.database == plan.admin.database {
+            return Err(InitError::NotSeparated);
+        }
     }
     let mut admin = Connection::connect(&plan.admin)?;
     for (spec, password) in &plan.roles {
@@ -174,6 +178,13 @@ pub fn run(plan: &InitPlan) -> Result<(), InitError> {
             in_db.batch_execute(&sql)?;
         }
     }
+    // The admin database, such as `postgres`, is open to PUBLIC by default. Close it, so a runtime role can log in
+    // to its own database and nothing else. The admin owns it and keeps its access.
+    let admin_db =
+        quote_ident(&plan.admin.database).map_err(|_| InitError::BadValue("database"))?;
+    admin.batch_execute(&format!(
+        "REVOKE CONNECT ON DATABASE {admin_db} FROM PUBLIC"
+    ))?;
     Ok(())
 }
 
@@ -221,6 +232,31 @@ mod tests {
         };
         let sql = cluster_sql(&bad, "pw", false, false).unwrap().join(";");
         assert!(sql.contains("\"x\"\"; drop database y; --\""));
+    }
+
+    #[test]
+    fn a_role_that_is_the_admin_or_a_database_that_is_the_admin_database_is_refused() {
+        let admin = |user: &str, db: &str| ConnectOptions {
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: user.into(),
+            password: Redacted::new("x".into()),
+            database: db.into(),
+            timeout: None,
+        };
+        let role = default_roles()[0].clone();
+        for plan in [
+            InitPlan {
+                admin: admin(&role.role, "postgres"),
+                roles: vec![(role.clone(), Redacted::new("a".into()))],
+            },
+            InitPlan {
+                admin: admin("root", &role.database),
+                roles: vec![(role.clone(), Redacted::new("a".into()))],
+            },
+        ] {
+            assert!(matches!(run(&plan), Err(InitError::NotSeparated)));
+        }
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub enum DataError {
     /// The entity does not satisfy its type's schema.
     Invalid(Vec<Violation>),
     UnknownType(String),
+    /// No entity has this id, or it belongs to another tenant than the one asked for.
+    NotFound,
     /// The type has sensitive properties and field encryption is not available.
     EncryptionRequired(String),
     /// The stored row could not be read back as expected. Points at a corrupt registry.
@@ -48,6 +50,7 @@ impl fmt::Display for DataError {
                 v[0].message
             ),
             DataError::UnknownType(t) => write!(f, "unknown entity type {t:?}"),
+            DataError::NotFound => f.write_str("no such entity"),
             DataError::EncryptionRequired(t) => write!(
                 f,
                 "type {t:?} has sensitive properties and field encryption is not available"
@@ -82,6 +85,8 @@ pub struct Entity {
     pub entity_type: String,
     pub properties: Value,
     pub version: i64,
+    /// The tenant the entity was created for, if any.
+    pub tenant_id: Option<String>,
 }
 
 /// Who is asking, and why. Every registry call needs one, because every call is audited first.
@@ -375,13 +380,18 @@ impl Registry {
         Ok(id)
     }
 
-    fn entity_type_of(&self, id: &str) -> Result<String, DataError> {
+    /// The type of the entity with this id. With `tenant`, an entity of another tenant is reported as missing, so one
+    /// tenant cannot tell that another's id exists.
+    fn entity_type_of(&self, id: &str, tenant: Option<&str>) -> Result<String, DataError> {
         let mut c = self.pool.get(self.wait)?;
-        let t = c.query("select type from entities where id = $1::uuid", &[Some(id)])?;
+        let t = c.query(
+            "select type from entities where id = $1::uuid and ($2::uuid is null or tenant_id = $2::uuid)",
+            &[Some(id), tenant],
+        )?;
         t.rows
             .first()
             .and_then(|r| r[0].clone())
-            .ok_or_else(|| DataError::UnknownType(id.to_string()))
+            .ok_or(DataError::NotFound)
     }
 
     /// Replace an entity's properties. `expected_version` makes it an optimistic-lock update:
@@ -393,11 +403,37 @@ impl Registry {
         properties: &Value,
         expected_version: i64,
     ) -> Result<bool, DataError> {
+        self.update_inner(who, id, properties, expected_version, None)
+    }
+
+    /// Like `update`, but only for an entity of `tenant`. An entity of another tenant is `NotFound`.
+    pub fn update_in_tenant(
+        &self,
+        who: &Accessor,
+        tenant: &str,
+        id: &str,
+        properties: &Value,
+        expected_version: i64,
+    ) -> Result<bool, DataError> {
+        let tenant = uuid::Uuid::parse_str(tenant)
+            .map_err(|_| DataError::BadInput("tenant id must be a UUID"))?
+            .to_string();
+        self.update_inner(who, id, properties, expected_version, Some(&tenant))
+    }
+
+    fn update_inner(
+        &self,
+        who: &Accessor,
+        id: &str,
+        properties: &Value,
+        expected_version: i64,
+        tenant: Option<&str>,
+    ) -> Result<bool, DataError> {
         let canonical_id = uuid::Uuid::parse_str(id)
             .map_err(|_| DataError::BadInput("entity id must be a UUID"))?
             .to_string();
         let id = canonical_id.as_str();
-        let entity_type = self.entity_type_of(id)?;
+        let entity_type = self.entity_type_of(id, tenant)?;
         let ty = self.load_type(&entity_type)?;
         let crypto = self.crypto(&ty, &entity_type)?;
         let violations = ty.schema.validate(properties);
@@ -420,9 +456,32 @@ impl Registry {
     /// and if it cannot be written the read is refused. A lookup for an id that does not exist is audited
     /// too, as denied, so probing for ids leaves a trace.
     pub fn get(&self, who: &Accessor, id: &str) -> Result<Option<Entity>, DataError> {
-        let entity_type = match self.entity_type_of(id) {
+        self.get_inner(who, id, None)
+    }
+
+    /// Like `get`, but only for an entity of `tenant`. An entity of another tenant reads as missing, and the probe
+    /// is audited as denied.
+    pub fn get_in_tenant(
+        &self,
+        who: &Accessor,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<Entity>, DataError> {
+        let tenant = uuid::Uuid::parse_str(tenant)
+            .map_err(|_| DataError::BadInput("tenant id must be a UUID"))?
+            .to_string();
+        self.get_inner(who, id, Some(&tenant))
+    }
+
+    fn get_inner(
+        &self,
+        who: &Accessor,
+        id: &str,
+        tenant: Option<&str>,
+    ) -> Result<Option<Entity>, DataError> {
+        let entity_type = match self.entity_type_of(id, tenant) {
             Ok(t) => t,
-            Err(DataError::UnknownType(_)) => {
+            Err(DataError::NotFound) => {
                 self.audit_first(who, "read", "unknown", id, AuditResult::Denied)?;
                 return Ok(None);
             }
@@ -430,7 +489,7 @@ impl Registry {
         };
         self.audit_first(who, "read", &entity_type, id, AuditResult::Allowed)?;
         let mut c = self.pool.get(self.wait)?;
-        let r = c.query("select id::text, type, properties::text, version::text from entities where id = $1::uuid", &[Some(id)])?;
+        let r = c.query("select id::text, type, properties::text, version::text, tenant_id::text from entities where id = $1::uuid", &[Some(id)])?;
         drop(c);
         let Some(row) = r.rows.first() else {
             return Ok(None);
@@ -450,6 +509,7 @@ impl Registry {
             version: col(3)?
                 .parse()
                 .map_err(|_| DataError::Corrupt("bad version"))?,
+            tenant_id: row[4].clone(),
         }))
     }
 

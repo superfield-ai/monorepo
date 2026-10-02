@@ -2,8 +2,10 @@
 //! PRUNE-P-005, PRUNE-P-007, PRUNE-D-003, PRUNE-C-002, PRUNE-C-004, PRUNE-C-005, PRUNE-C-006).
 //!
 //! Stage two creates a flag that is enabled, with a notice date and a scheduled disable date at least 30 days later.
-//! Stage three is the scheduler flipping it to disabled on that date. Stage four is code removal, allowed only after the
-//! silence period with no escalation, and the flag is then archived, never deleted. Every change writes an append-only
+//! Stage three is the scheduler flipping it to disabled on that date, unless a complaint made since the notice is still
+//! unresolved. Stage four is code removal, allowed only after the silence period with no unresolved complaint, and the
+//! flag is then archived, never deleted. A person resolves a complaint with `resolve_escalation`, or sets a new schedule
+//! with `reschedule`, which also moves the notice date so older complaints no longer count. Every change writes an append-only
 //! event in the same transaction as the change, so a state without its history cannot exist.
 //!
 //! Times are unix seconds. Only a human with the `flags:write` scope changes a flag. The scheduler is the one exception,
@@ -18,6 +20,15 @@ pub const SCOPE_WRITE: &str = "flags:write";
 pub const MIN_NOTICE_DAYS: u64 = 30;
 pub const MIN_SILENCE_DAYS: u64 = 30;
 const DAY: u64 = 86_400;
+
+/// True when a complaint made at or after `notice_at` has no `escalation_resolved` event after it. `{name}` and
+/// `{notice}` are SQL expressions for the flag's name and notice time.
+fn unresolved_escalation(name: &str, notice: &str) -> String {
+    format!(
+        "exists (select 1 from feature_flag_events e where e.name = {name} and e.action = 'escalation' and e.at >= {notice}
+           and not exists (select 1 from feature_flag_events r where r.name = e.name and r.action = 'escalation_resolved' and r.id > e.id))"
+    )
+}
 
 pub const FLAGS_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS feature_flags (
@@ -36,11 +47,21 @@ pub const FLAGS_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS feature_flag_events (
         id      BIGSERIAL PRIMARY KEY,
         name    TEXT NOT NULL,
-        action  TEXT NOT NULL CHECK (action IN ('created', 'disabled', 'reenabled', 'escalation', 'archived')),
+        action  TEXT NOT NULL CHECK (action IN ('created', 'disabled', 'reenabled', 'escalation', 'escalation_resolved', 'rescheduled', 'archived')),
         actor   TEXT NOT NULL,
         at      BIGINT NOT NULL,
         detail  TEXT
     )",
+    // A table made before `escalation_resolved` and `rescheduled` existed carries the narrower check. Widen it, so
+    // the same program converges every starting point. No row changes.
+    "DO $widen$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'feature_flag_events_action_check'
+                   AND pg_get_constraintdef(oid) NOT LIKE '%escalation_resolved%') THEN
+            ALTER TABLE feature_flag_events DROP CONSTRAINT feature_flag_events_action_check;
+            ALTER TABLE feature_flag_events ADD CONSTRAINT feature_flag_events_action_check
+                CHECK (action IN ('created', 'disabled', 'reenabled', 'escalation', 'escalation_resolved', 'rescheduled', 'archived'));
+        END IF;
+    END $widen$",
     "CREATE INDEX IF NOT EXISTS feature_flag_events_name ON feature_flag_events (name, id)",
     "CREATE OR REPLACE FUNCTION flags_immutable() RETURNS trigger AS $$
      BEGIN RAISE EXCEPTION 'feature flag rows are never deleted and history is append-only'; END $$ LANGUAGE plpgsql",
@@ -82,7 +103,7 @@ pub enum RemovalBlock {
     NotDisabled,
     /// The silence period has not passed.
     SilenceRunning,
-    /// A complaint was recorded since the flag was disabled.
+    /// A complaint made since the notice is still unresolved.
     Escalated,
 }
 
@@ -265,14 +286,16 @@ impl Flags {
         }))
     }
 
-    /// Stage three. Disable every enabled flag whose date has come, and start its silence period. Safe to run at any
-    /// time and from many processes. Returns the flags it flipped.
+    /// Stage three. Disable every enabled flag whose date has come, and start its silence period. A flag with an
+    /// unresolved complaint made since its notice stays enabled until a person resolves the complaint or reschedules it.
+    /// Safe to run at any time and from many processes. Returns the flags it flipped.
     pub fn run_scheduled(&self) -> Result<Vec<String>, FlagError> {
         let now = (self.clock)();
         self.tx(|c| {
+            let blocked = unresolved_escalation("feature_flags.name", "feature_flags.notice_at");
             let r = c.query(
-                "update feature_flags set state = 'disabled', disabled_at = $1::bigint, removal_eligible_at = $1::bigint + silence_days::bigint * 86400
-                 where state = 'enabled' and scheduled_disable_at is not null and scheduled_disable_at <= $1::bigint returning name",
+                &format!("update feature_flags set state = 'disabled', disabled_at = $1::bigint, removal_eligible_at = $1::bigint + silence_days::bigint * 86400
+                 where state = 'enabled' and scheduled_disable_at is not null and scheduled_disable_at <= $1::bigint and not {blocked} returning name"),
                 &[Some(&now.to_string())],
             )?;
             let names: Vec<String> = r.rows.into_iter().filter_map(|row| row[0].clone()).collect();
@@ -299,7 +322,75 @@ impl Flags {
         })
     }
 
-    /// Record a complaint. While one stands since the last disable, code removal is blocked.
+    /// Set a new schedule for an enabled flag, for example after `reenable` cleared the old one. The notice date moves
+    /// too, so a complaint made before the new notice no longer counts. The same 30 day rules as `create_deprecation` apply.
+    pub fn reschedule(
+        &self,
+        who: &Approver,
+        name: &str,
+        notice_at: u64,
+        scheduled_disable_at: u64,
+    ) -> Result<(), FlagError> {
+        require(who)?;
+        if scheduled_disable_at < notice_at.saturating_add(MIN_NOTICE_DAYS * DAY) {
+            return Err(FlagError::Invalid(
+                "the disable date must be at least 30 days after the notice",
+            ));
+        }
+        let now = (self.clock)();
+        if notice_at < now {
+            return Err(FlagError::Invalid("notice date cannot be in the past"));
+        }
+        self.tx(|c| {
+            let r = c.query(
+                "update feature_flags set notice_at = $2::bigint, scheduled_disable_at = $3::bigint where name = $1 and state = 'enabled'",
+                &[Some(name), Some(&notice_at.to_string()), Some(&scheduled_disable_at.to_string())],
+            )?;
+            if r.affected() != Some(1) {
+                return Err(FlagError::WrongState("only an enabled flag can be rescheduled"));
+            }
+            Self::event(c, name, "rescheduled", &who.id, now, Some(&format!("notice {notice_at}, disable at {scheduled_disable_at}")))
+        })
+    }
+
+    /// Resolve every complaint recorded so far on a flag. A complaint blocks disabling and code removal until a person
+    /// resolves it, with a note saying why it is settled.
+    pub fn resolve_escalation(
+        &self,
+        who: &Approver,
+        name: &str,
+        note: &str,
+    ) -> Result<(), FlagError> {
+        require(who)?;
+        if note.trim().is_empty() || note.len() > 2000 {
+            return Err(FlagError::Invalid(
+                "resolving a complaint needs a note of up to 2000 characters",
+            ));
+        }
+        let now = (self.clock)();
+        self.tx(|c| {
+            let row = c.query(
+                "select notice_at::text from feature_flags where name = $1 for update",
+                &[Some(name)],
+            )?;
+            let notice = row.rows.first().ok_or(FlagError::NotFound)?[0]
+                .clone()
+                .unwrap_or_default();
+            let open = c.query(
+                &format!(
+                    "select 1 where {}",
+                    unresolved_escalation("$1", "$2::bigint")
+                ),
+                &[Some(name), Some(&notice)],
+            )?;
+            if open.rows.is_empty() {
+                return Err(FlagError::WrongState("there is no unresolved complaint"));
+            }
+            Self::event(c, name, "escalation_resolved", &who.id, now, Some(note))
+        })
+    }
+
+    /// Record a complaint. While one stands unresolved since the notice, the flag is not disabled and code removal is blocked.
     pub fn escalate(&self, who: &Approver, name: &str, detail: &str) -> Result<(), FlagError> {
         require(who)?;
         if detail.trim().is_empty() || detail.len() > 2000 {
@@ -327,7 +418,7 @@ impl Flags {
     }
 
     fn removal_verdict(&self, flag: &Flag) -> Result<(), FlagError> {
-        let (Some(disabled_at), Some(eligible)) = (flag.disabled_at, flag.removal_eligible_at)
+        let (Some(_disabled_at), Some(eligible)) = (flag.disabled_at, flag.removal_eligible_at)
         else {
             return Err(FlagError::RemovalBlocked(RemovalBlock::NotDisabled));
         };
@@ -338,8 +429,11 @@ impl Flags {
             return Err(FlagError::RemovalBlocked(RemovalBlock::SilenceRunning));
         }
         let r = self.pool.get(self.wait)?.query(
-            "select 1 from feature_flag_events where name = $1 and action = 'escalation' and at >= $2::bigint limit 1",
-            &[Some(&flag.name), Some(&disabled_at.to_string())],
+            &format!(
+                "select 1 where {}",
+                unresolved_escalation("$1", "$2::bigint")
+            ),
+            &[Some(&flag.name), Some(&flag.notice_at.to_string())],
         )?;
         if !r.rows.is_empty() {
             return Err(FlagError::RemovalBlocked(RemovalBlock::Escalated));
@@ -353,14 +447,14 @@ impl Flags {
         let now = (self.clock)();
         self.tx(|c| {
             let current = c.query(
-                "select state, disabled_at::text, removal_eligible_at::text from feature_flags where name = $1 for update",
+                "select state, notice_at::text, removal_eligible_at::text from feature_flags where name = $1 for update",
                 &[Some(name)],
             )?;
             let row = current.rows.first().ok_or(FlagError::NotFound)?;
             if row[0].as_deref() != Some("disabled") {
                 return Err(FlagError::RemovalBlocked(RemovalBlock::NotDisabled));
             }
-            let disabled_at = row[1].as_deref().and_then(|n| n.parse::<u64>().ok())
+            let notice_at = row[1].as_deref().and_then(|n| n.parse::<u64>().ok())
                 .ok_or(FlagError::RemovalBlocked(RemovalBlock::NotDisabled))?;
             let eligible = row[2].as_deref().and_then(|n| n.parse::<u64>().ok())
                 .ok_or(FlagError::RemovalBlocked(RemovalBlock::NotDisabled))?;
@@ -368,8 +462,8 @@ impl Flags {
                 return Err(FlagError::RemovalBlocked(RemovalBlock::SilenceRunning));
             }
             let complaints = c.query(
-                "select 1 from feature_flag_events where name = $1 and action = 'escalation' and at >= $2::bigint limit 1",
-                &[Some(name), Some(&disabled_at.to_string())],
+                &format!("select 1 where {}", unresolved_escalation("$1", "$2::bigint")),
+                &[Some(name), Some(&notice_at.to_string())],
             )?;
             if !complaints.rows.is_empty() {
                 return Err(FlagError::RemovalBlocked(RemovalBlock::Escalated));

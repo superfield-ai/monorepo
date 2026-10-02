@@ -67,6 +67,11 @@ fn init_creates_separated_roles_and_is_idempotent() {
                 .expect("cross-database login must fail");
             assert_eq!(e.sqlstate(), Some("42501"), "{user} -> {other}: {e}");
         }
+        // Nor can it log in to the admin database, which is open to everyone by default.
+        let e = login(&pg, user, pw, DATABASE)
+            .err()
+            .expect("a runtime role must not reach the admin database");
+        assert_eq!(e.sqlstate(), Some("42501"), "{user} -> {DATABASE}: {e}");
     }
 
     // Runtime roles cannot escalate.

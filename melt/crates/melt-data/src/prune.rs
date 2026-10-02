@@ -371,6 +371,12 @@ pub fn report(
                 .push((feature, "lookback window must be at least one day".into()));
             continue;
         }
+        // Real use in the window settles it, whatever else is unknown. A feature in use is never a candidate,
+        // so a silent or recently added surface must not hide that behind a "blocked" verdict.
+        if entry.surfaces.iter().any(|s| s.count > 0) {
+            out.active.push(feature);
+            continue;
+        }
         if !all_seen {
             out.blocked.push((
                 feature,
@@ -391,10 +397,6 @@ pub fn report(
         }
         if youngest_declared > window_start || youngest_first_event > window_start {
             out.blocked.push((feature, "a surface was declared or first observed inside the lookback window, so the window is not fully observed".into()));
-            continue;
-        }
-        if entry.surfaces.iter().any(|s| s.count > 0) {
-            out.active.push(feature);
             continue;
         }
         let notes: Vec<_> = annotations

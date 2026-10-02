@@ -381,3 +381,118 @@ fn a_worker_acting_for_a_person_records_both() {
         "a person acting for themselves has no on_behalf_of"
     );
 }
+
+/// The read is audited before the properties are fetched. The app role is limited to the columns the lookup
+/// needs, so a registry that fetched first would fail with a permission error instead of an audit refusal.
+#[test]
+fn the_audit_entry_is_written_before_any_property_is_fetched() {
+    let env = Env::new();
+    let good = env.registry(env.audit.clone());
+    good.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
+    let id = good
+        .create(&analyst(), "note", &json!({"t":"secret"}), None)
+        .unwrap();
+
+    let mut admin =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    admin
+        .batch_execute(
+            "REVOKE SELECT ON entities FROM app_rw;
+             GRANT SELECT (id, type, tenant_id) ON entities TO app_rw",
+        )
+        .unwrap();
+
+    let blind = env.registry(broken_audit(&env));
+    match blind.get(&analyst(), &id) {
+        Err(DataError::AuditUnavailable(_)) => {}
+        other => panic!("the audit must come first, got {other:?}"),
+    }
+    // With the audit working, the same read now reaches the fetch and is refused by the database.
+    assert!(matches!(good.get(&analyst(), &id), Err(DataError::Pg(_))));
+}
+
+#[test]
+fn a_missing_id_is_not_found_and_one_tenants_entity_reads_as_missing_to_another() {
+    let env = Env::new();
+    let reg = env.registry(env.audit.clone());
+    reg.register_type(
+        &Accessor::system("schema-test"),
+        "note",
+        &json!({"type":"object"}),
+        &[],
+        None,
+    )
+    .unwrap();
+    let tenant_a = "00000000-0000-0000-0000-00000000000a";
+    let tenant_b = "00000000-0000-0000-0000-00000000000b";
+    let id = reg
+        .create(&analyst(), "note", &json!({"t":"a's"}), Some(tenant_a))
+        .unwrap();
+
+    // The entity records its tenant, and the owner reads and updates it.
+    let own = reg
+        .get_in_tenant(&analyst(), tenant_a, &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(own.tenant_id.as_deref(), Some(tenant_a));
+    assert_eq!(
+        reg.get(&analyst(), &id)
+            .unwrap()
+            .unwrap()
+            .tenant_id
+            .as_deref(),
+        Some(tenant_a)
+    );
+    assert!(reg
+        .update_in_tenant(&analyst(), tenant_a, &id, &json!({"t":"changed"}), 1)
+        .unwrap());
+
+    // Another tenant sees nothing, and cannot change it. The probe is audited as denied.
+    let denied_before = env
+        .audit_rows()
+        .iter()
+        .filter(|r| r[4].as_deref() == Some("denied"))
+        .count();
+    assert!(reg
+        .get_in_tenant(&analyst(), tenant_b, &id)
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        reg.update_in_tenant(&analyst(), tenant_b, &id, &json!({"t":"stolen"}), 2),
+        Err(DataError::NotFound)
+    ));
+    let denied_after = env
+        .audit_rows()
+        .iter()
+        .filter(|r| r[4].as_deref() == Some("denied"))
+        .count();
+    assert_eq!(
+        denied_after,
+        denied_before + 1,
+        "the read probe leaves a denied entry"
+    );
+    let still = reg.get(&analyst(), &id).unwrap().unwrap();
+    assert_eq!(still.properties, json!({"t":"changed"}));
+
+    // A missing id is NotFound for an update, and not an unknown type.
+    assert!(matches!(
+        reg.update(
+            &analyst(),
+            "00000000-0000-0000-0000-0000000000ff",
+            &json!({}),
+            1
+        ),
+        Err(DataError::NotFound)
+    ));
+    assert!(matches!(
+        reg.get_in_tenant(&analyst(), "not-a-uuid", &id),
+        Err(DataError::BadInput(_))
+    ));
+}
