@@ -7,7 +7,7 @@ end-to-end tests against a live model — CLI or endpoint — are slow, expensiv
 non-deterministic, and require credentials in CI. This document describes the
 three-layer test strategy that keeps the codebase well-tested without paying
 that price on every commit. The layers below are documented against the
-TypeScript harness where they originated; the same strategy applies at the
+TypeScript harness, where they originated. The same strategy applies at the
 appliance's executor seam.
 
 ## Three layers
