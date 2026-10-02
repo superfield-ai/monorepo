@@ -313,6 +313,7 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
             &mut db,
             Commands::Claim {
                 id: "r".to_string(),
+                peers: Vec::new(),
             },
             Some("tester"),
             1000,

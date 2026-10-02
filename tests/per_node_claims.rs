@@ -344,6 +344,144 @@ fn release_agent_claims_only_touches_the_named_agent() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `claim-owner-epoch-wiring`, end to end: set an owner, show it from both
+/// nodes, hand over, and the old owner's `node claim` is refused with the
+/// refused exit code and nothing held.
+#[test]
+fn the_old_owner_is_refused_after_a_handover() {
+    let root = scratch("owner-handover");
+    let nodes = build(&root, &["alice", "bob"]);
+    let (alice, bob) = (&nodes[0], &nodes[1]);
+
+    for n in [alice, bob] {
+        let set = n.forgectl(&["node", "claim-owner", "set", &alice.id]);
+        assert!(set.status.success(), "{}{}", stdout(&set), stderr(&set));
+    }
+    for n in [alice, bob] {
+        let shown = n.forgectl(&["node", "claim-owner", "show"]);
+        assert!(
+            stdout(&shown).contains(&format!("epoch 1: owner {}", alice.id)),
+            "{}",
+            stdout(&shown)
+        );
+    }
+    // The owner grants.
+    let held = alice.forgectl(&["node", "claim", "t-before"]);
+    assert!(held.status.success(), "{}{}", stdout(&held), stderr(&held));
+
+    let handed = alice.forgectl(&[
+        "node",
+        "claim-owner",
+        "handover",
+        &bob.id,
+        "--peer",
+        &peer_flag(bob),
+    ]);
+    assert!(
+        handed.status.success(),
+        "{}{}",
+        stdout(&handed),
+        stderr(&handed)
+    );
+    for n in [alice, bob] {
+        let shown = n.forgectl(&["node", "claim-owner", "show"]);
+        assert!(
+            stdout(&shown).contains(&format!("epoch 2: owner {}", bob.id)),
+            "{}",
+            stdout(&shown)
+        );
+    }
+
+    let old = alice.forgectl(&["node", "claim", "t-after"]);
+    assert_eq!(
+        old.status.code(),
+        Some(forge_core::exit::EXIT_REFUSED),
+        "{}{}",
+        stdout(&old),
+        stderr(&old)
+    );
+    assert!(stdout(&old).contains("Refused t-after"), "{}", stdout(&old));
+    let who = alice.forgectl(&["node", "who-holds", "t-after"]);
+    assert!(stdout(&who).contains("unclaimed"), "{}", stdout(&who));
+
+    // The new owner grants.
+    let new = bob.forgectl(&["node", "claim", "t-after", "--peer", &peer_flag(alice)]);
+    assert!(new.status.success(), "{}{}", stdout(&new), stderr(&new));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn add_feature(n: &Node, id: &str) {
+    let out = n.forgectl(&[
+        "add-feature",
+        id,
+        "a thing",
+        &format!("feature/{id}"),
+        "--risk",
+        "3",
+    ]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+}
+
+/// The plain `forgectl claim` applies the owner rule: on a node that is not
+/// the owner and cannot reach it, the claim is refused with the refusal text
+/// and the feature stays unclaimed.
+#[test]
+fn plain_claim_is_refused_on_a_non_owner_node() {
+    let root = scratch("plain-refused");
+    let nodes = build(&root, &["alice", "bob"]);
+    let (alice, bob) = (&nodes[0], &nodes[1]);
+    add_feature(bob, "ff");
+    let set = bob.forgectl(&["node", "claim-owner", "set", &alice.id]);
+    assert!(set.status.success(), "{}", stdout(&set));
+
+    let out = bob.forgectl(&["claim", "ff"]);
+    assert_eq!(
+        out.status.code(),
+        Some(forge_core::exit::EXIT_REFUSED),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("is unreachable; no new claims"),
+        "{}",
+        stdout(&out)
+    );
+    let shown = bob.forgectl(&["show-feature", "ff"]);
+    assert!(
+        !stdout(&shown).contains("claimed by"),
+        "a refused claim must leave the feature unclaimed: {}",
+        stdout(&shown)
+    );
+
+    // With the owner reachable and agreeing, the same node may claim.
+    let set = alice.forgectl(&["node", "claim-owner", "set", &alice.id]);
+    assert!(set.status.success(), "{}", stdout(&set));
+    let ok = bob.forgectl(&["claim", "ff", "--peer", &peer_flag(alice)]);
+    assert!(ok.status.success(), "{}{}", stdout(&ok), stderr(&ok));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// With no claim owner recorded, plain `claim` is unchanged: it claims and
+/// prints the same lines, and `--peer` is not consulted.
+#[test]
+fn plain_claim_without_an_owner_claims_as_before() {
+    let root = scratch("plain-no-owner");
+    let nodes = build(&root, &["alice"]);
+    let alice = &nodes[0];
+    add_feature(alice, "ff");
+
+    let out = alice.forgectl(&["claim", "ff"]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(!stdout(&out).contains("Refused"), "{}", stdout(&out));
+    let shown = alice.forgectl(&["show-feature", "ff"]);
+    assert!(stdout(&shown).contains("claimed by"), "{}", stdout(&shown));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_1d31f7c1() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

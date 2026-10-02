@@ -1123,6 +1123,27 @@ fn run_ci_worker(
             }
             CommandOutcome::ok()
         }
+        Ok(forge_ci::worker::WorkerOutcome::Refused {
+            considered,
+            job_id,
+            reason,
+        }) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ran": false,
+                        "refused": true,
+                        "job_id": job_id,
+                        "reason": reason,
+                        "considered": considered,
+                    })
+                );
+            } else {
+                println!("ci-worker: refused {job_id}: {reason}. Nothing was run.");
+            }
+            CommandOutcome::refused()
+        }
         Ok(forge_ci::worker::WorkerOutcome::NoCapacity { considered, reasons }) => {
             if args.json {
                 println!(

@@ -124,6 +124,18 @@ pub enum WorkerOutcome {
     /// The claim is released before this is returned, so the job is not
     /// stuck holding a claim nobody is running.
     ClaimedButCouldNotRun { job_id: String, reason: String },
+    /// The project's claim-owner rule refused this node's claim on `job_id`
+    /// (`forge_core::claim_owner`): not the owner, owner unreachable, or a
+    /// stale epoch. The job was skipped and nothing was run or written. This
+    /// is not a nack from a peer: no peer holds the job, this node is simply
+    /// not allowed to grant claims, which is a fact about the node and
+    /// applies to every job. The pass stops here rather than ask again for
+    /// each remaining candidate.
+    Refused {
+        considered: usize,
+        job_id: String,
+        reason: String,
+    },
     /// Matching work exists, but this node's just-observed resources cannot
     /// admit it.  Crucially this is returned without writing a claim, leaving
     /// the job for a peer with room.
@@ -283,13 +295,25 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             lease_secs: req.lease_secs,
         })?;
 
-        let ClaimOutcome::Held { .. } = claim_outcome else {
-            // Nacked: somebody else already holds this job (or is still
-            // being asked). Move to the next candidate — a `ci-worker` pass
-            // exists to make progress on *a* job, not to camp on the first
-            // one it happened to look at.
-            continue;
-        };
+        match claim_outcome {
+            ClaimOutcome::Held { .. } => {}
+            ClaimOutcome::Nacked { .. } => {
+                // Nacked: somebody else already holds this job (or is still
+                // being asked). Move to the next candidate — a `ci-worker`
+                // pass exists to make progress on *a* job, not to camp on the
+                // first one it happened to look at.
+                continue;
+            }
+            ClaimOutcome::Refused { reason } => {
+                // The owner rule is about this node, not this job: every other
+                // candidate would be refused the same way.
+                return Ok(WorkerOutcome::Refused {
+                    considered,
+                    job_id: job.job_id.clone(),
+                    reason,
+                });
+            }
+        }
 
         // Claim-time re-check: capacity read at poll time is stale by the time
         // the claim lands (different node's answer, or this node's own load
@@ -1097,5 +1121,66 @@ mod tests {
         crate::capacity::remove_disk_reservation(&disk_dir, "defeat");
         let _ = std::fs::remove_dir_all(&slot_dir);
         let _ = std::fs::remove_dir_all(&work_root);
+    }
+
+    /// A node that is not the project's claim owner is refused before
+    /// anything is written: the pass reports the refusal reason (not a nack,
+    /// not idle), writes no claim, and never runs the job. Needs no docker:
+    /// the job must not reach execution.
+    #[test]
+    fn a_non_owner_node_reports_the_refusal_and_does_not_run_the_job() {
+        let repo = code_repo("refused-repo");
+        let sha = head(&repo);
+        let store = plan_store("refused-store");
+        let (slot_dir, work_root, log_root) = worker_dirs("refused-dirs");
+
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+        })
+        .expect("enqueue with no peers must succeed");
+        let signer = forge_core::node::Signer::for_key(Path::new("/nonexistent/worker-test-key"));
+        forge_core::claim_owner::configure(&store, "boss", &signer).unwrap();
+
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            flowd_socket: &test_flowd_socket(),
+            cache_root: &work_root.join("cache"),
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .expect("a refusal is an outcome, not an error");
+
+        match outcome {
+            WorkerOutcome::Refused { job_id, reason, .. } => {
+                assert!(reason.contains("boss"), "reason names the owner: {reason}");
+                assert!(
+                    claim_ack::candidates_for(&store, &job_id).is_empty(),
+                    "a refused claim must write nothing"
+                );
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
     }
 }
