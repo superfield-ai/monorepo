@@ -19,6 +19,7 @@ use tokio_rustls::rustls::ClientConfig as RustlsClientConfig;
 use tokio_rustls::rustls::RootCertStore;
 
 pub mod downgrade;
+pub mod grants;
 pub use downgrade::{
     DowngradeDecision, DowngradeMatrix, DowngradeScenario, FallbackPolicy, V1Migration,
     IMPLICIT_DOWNGRADE_REFUSED,
