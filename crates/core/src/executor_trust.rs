@@ -85,7 +85,7 @@ pub fn read_policy(store: &Path) -> Result<Option<TrustPolicy>, String> {
         .map_err(|e| format!("could not parse {}: {e}", path.display()))
 }
 
-fn write_file<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
+pub(crate) fn write_file<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
     store: &Path,
     rel: &str,
     value: &T,
@@ -93,6 +93,17 @@ fn write_file<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
     subject: &str,
 ) -> Result<(), String> {
     let _guard = crate::roster::hold_write_lock(store)?;
+    write_file_locked(store, rel, value, signer, subject)
+}
+
+/// [`write_file`] for a caller that already holds the plan write lock.
+pub(crate) fn write_file_locked<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
+    store: &Path,
+    rel: &str,
+    value: &T,
+    signer: &crate::node::Signer,
+    subject: &str,
+) -> Result<(), String> {
     crate::roster::ensure_live_checkout(store)?;
     let abs = store.join(rel);
     if let Some(parent) = abs.parent() {
@@ -193,6 +204,18 @@ pub fn record_node(
         return Err("node id is empty".to_string());
     }
     let current = read_policy(store)?.map(|p| p.generation).unwrap_or(0);
+    // A re-enrolled node cannot resurrect a revoked authority: a key named by
+    // the policy's revoked list or by a revoke-everywhere record is refused.
+    let policy_revoked = read_policy(store)?.map(|p| p.revoked).unwrap_or_default();
+    for a in &authorities {
+        if policy_revoked.iter().any(|r| &r.key_id == a)
+            || crate::revocation::is_revoked(store, crate::revocation::KIND_EXECUTOR_KEY, a)?
+        {
+            return Err(format!(
+                "authority {a} is revoked; enroll a new key instead"
+            ));
+        }
+    }
     if generation > current {
         return Err(format!(
             "generation {generation} is ahead of the policy (generation {current})"

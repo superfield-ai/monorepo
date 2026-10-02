@@ -515,6 +515,14 @@ fn run_node_command(
             executor_trust_command(&store, action, &forge_core::node::Signer::for_config(config))
         }
 
+        NodeCommands::Revoke { action } => {
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation.");
+                return CommandOutcome::refused();
+            };
+            revoke_command(&store, action, &forge_core::node::Signer::for_config(config))
+        }
+
         NodeCommands::ReleaseAgentClaims { agent } => {
             let Some(self_node) = node_id_or_refuse(&key_path) else {
                 return CommandOutcome::refused();

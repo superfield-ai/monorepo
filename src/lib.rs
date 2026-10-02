@@ -1399,6 +1399,80 @@ pub enum ExecutorTrustAction {
     Fleet,
 }
 
+/// Actions of `forgectl node revoke`.
+#[derive(Subcommand, Debug)]
+pub enum RevokeAction {
+    /// Persist a revocation and its target set (every roster and fleet node
+    /// plus each `--target`). Does not claim anything is revoked yet.
+    Issue {
+        /// `executor-key`, `grant` or `secret`.
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Freshness lease for a higher-risk secret: an unacknowledged node
+        /// counts as contained once this many seconds have passed.
+        #[arg(long)]
+        lease_secs: Option<u64>,
+        /// Extra node to require an acknowledgement from (repeatable).
+        #[arg(long = "target")]
+        targets: Vec<String>,
+    },
+    /// Report acknowledged, unreachable, failed, pending and lease-expired
+    /// targets separately. Exits non-zero while incomplete.
+    Status { id: String },
+    /// Every revocation and whether it is complete.
+    List,
+    /// Record a node's acknowledgement (what its authority returned).
+    Ack {
+        id: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        applied_generation: u64,
+        #[arg(long, default_value_t = 0)]
+        sessions_revoked: u32,
+        #[arg(long, default_value_t = 0)]
+        runs_cancelled: u32,
+        /// The authority did not deny new use of the subject.
+        #[arg(long)]
+        not_denied: bool,
+    },
+    /// Record that a node could not be reached.
+    Unreachable {
+        id: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long, default_value = "")]
+        detail: String,
+    },
+    /// Record that a node answered and did not apply the order.
+    Fail {
+        id: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long, default_value = "")]
+        detail: String,
+    },
+    /// A node installs the latest revocation generation (a new node does this
+    /// before it is sent any material).
+    Install {
+        #[arg(long)]
+        node: String,
+    },
+    /// May this node be sent this subject? Exits non-zero when not.
+    Gate {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        subject: String,
+    },
+}
+
 /// The `forgectl node` group: this node's key, and what is built on it.
 #[derive(Subcommand, Debug)]
 pub enum NodeCommands {
@@ -1565,6 +1639,13 @@ pub enum NodeCommands {
         #[command(subcommand)]
         action: ExecutorTrustAction,
     },
+    /// Revoke a key, grant or secret across every enrolled node, tracking
+    /// which nodes acknowledged. An unreachable node is pending, never
+    /// revoked.
+    Revoke {
+        #[command(subcommand)]
+        action: RevokeAction,
+    },
     /// Delete every claim this node's own namespace holds whose recorded
     /// agent is `agent` — "a node releases the claims of any local agent
     /// that dies" (§5). This node's own refs only: a node has no way to
@@ -1649,6 +1730,7 @@ pub fn execute_command(
 }
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
+include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");
 include!("fragments/view_support.rs");
 include!("fragments/runtime.rs");
