@@ -1073,7 +1073,7 @@ rules:
 - {hash: 49694d18f98b, id: PRUNE-A-004, kind: antipattern, status: pending, note: ""}
 - {hash: fdf787257fb4, id: PRUNE-AR-001, kind: architecture, status: pending, note: ""}
 - {hash: 4d57f8e54c9f, id: PRUNE-C-001, kind: checklist, status: pending, note: ""}
-- {hash: 01398d6cad24, id: PRUNE-C-002, kind: checklist, status: framework, note: "melt-data::flags creates the feature_flags table with every PRUNE-D-003 column plus an append-only history; disabling is a scheduled job that flips and records once"}
+- {hash: 01398d6cad24, id: PRUNE-C-002, kind: checklist, status: scaffold, note: "melt-data::flags creates the feature_flags table with every PRUNE-D-003 column plus an append-only history, and run_scheduled flips and records once. Nothing outside the tests calls run_scheduled yet, so no job disables a flag; a complaint since the notice now stops the disable until a person resolves it"}
 - {hash: 57e7cbd5c6f6, id: PRUNE-C-003, kind: checklist, status: framework, note: "annotations need depends_on and a real reviewed_at; one older than 180 days blocks pruning and protection until reviewed"}
 - {hash: da1407058697, id: PRUNE-C-004, kind: checklist, status: framework, note: "the disable date must be at least 30 days after the notice, checked in code and by a table constraint"}
 - {hash: 2c18d779967e, id: PRUNE-C-005, kind: checklist, status: framework, note: "removal_check refuses until removal_eligible_at has passed and while any escalation since the disable stands; tested at the boundary second"}

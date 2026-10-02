@@ -2,7 +2,7 @@
 
 A reference implementation of a business application that owns its whole stack, in Rust.
 
-**Status, 30 September 2026:** M0 is complete and later milestones are in progress. The conformance ledger lists 1,372 blueprint rules: 252 framework, 7 scaffold, 11 lint, 3 deviation, 250 not applicable, and 849 pending. `melt-pg`, `melt-cred`, `melt-auth`, `melt-data`, `melt-queue`, `melt-worker`, `melt-etl`, `melt-telemetry`, `melt-runbook`, and `melt-cli` have working implementations; `melt-http` serves HTTP on hyper and rustls, `melt-quic` carries internal calls over QUIC with mutual TLS; `melt-ui` and `melt-flow` remain stubs. See the [engineering plan](docs/engineering-plan.md) for milestone scope.
+**Status, 30 September 2026:** M0 is complete and later milestones are in progress. The conformance ledger lists 1,372 blueprint rules: 251 framework, 8 scaffold, 11 lint, 3 deviation, 250 not applicable, and 849 pending. `melt-pg`, `melt-cred`, `melt-auth`, `melt-data`, `melt-queue`, `melt-worker`, `melt-etl`, `melt-telemetry`, `melt-runbook`, and `melt-cli` have working implementations; `melt-http` serves HTTP on hyper and rustls, `melt-quic` carries internal calls over QUIC with mutual TLS; `melt-ui` and `melt-flow` remain stubs. See the [engineering plan](docs/engineering-plan.md) for milestone scope.
 
 ## Why
 

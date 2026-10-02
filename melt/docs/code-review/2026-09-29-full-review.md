@@ -234,3 +234,4 @@ Checked items below were implemented and covered by focused regression tests in 
 - [x] Follow-up review: `new-queue-2`.
 - [x] Follow-up review: `new-runbook-10`.
 - [x] Follow-up review: `new-auth-1`, `new-auth-7`.
+- [x] Follow-up review: `new-data-1`, `new-data-2` (a complaint since the notice stops the disable until resolved, and `reschedule` and `resolve_escalation` exist), `new-data-4` (docs and ledger now say what exists), `new-data-6`, `new-data-7`, `new-data-8`, `new-data-9`, `new-data-10`, `new-data-11`. `new-data-12` and `new-data-13` are closed because `melt-data/src/migrate.rs` was removed by the master seed.

@@ -217,18 +217,140 @@ fn a_complaint_after_the_disable_blocks_removal_and_a_reenable_restarts_the_cloc
 }
 
 #[test]
-fn an_old_complaint_from_before_the_disable_does_not_block_removal() {
+fn a_complaint_during_the_notice_period_stops_the_disable_until_it_is_resolved() {
     let env = Env::new();
     let f = env.flags();
     deprecate(&env, "aged");
     env.set_time(T0 + 10 * DAY);
     f.escalate(&person(), "aged", "asked during the notice period")
         .unwrap();
+
+    // The date comes and the flag stays on. Nothing is disabled behind the complaint's back.
+    env.set_time(T0 + 31 * DAY);
+    assert_eq!(f.run_scheduled().unwrap(), Vec::<String>::new());
+    assert!(f.is_enabled("aged").unwrap());
+
+    // A person settles it, and the overdue disable then runs.
+    f.resolve_escalation(&person(), "aged", "finance moved to the new report")
+        .unwrap();
+    assert_eq!(f.run_scheduled().unwrap(), vec!["aged".to_string()]);
+    env.set_time(T0 + 62 * DAY);
+    f.removal_check("aged")
+        .expect("a resolved complaint does not block removal");
+    assert_eq!(
+        f.history("aged").unwrap(),
+        vec![
+            "created:alice",
+            "escalation:alice",
+            "escalation_resolved:alice",
+            "disabled:scheduler"
+        ]
+    );
+}
+
+#[test]
+fn a_complaint_made_after_the_resolution_blocks_again() {
+    let env = Env::new();
+    let f = env.flags();
+    deprecate(&env, "again");
+    env.set_time(T0 + 5 * DAY);
+    f.escalate(&person(), "again", "first").unwrap();
+    f.resolve_escalation(&person(), "again", "settled").unwrap();
+    env.set_time(T0 + 6 * DAY);
+    f.escalate(&person(), "again", "second").unwrap();
+    env.set_time(T0 + 31 * DAY);
+    assert_eq!(f.run_scheduled().unwrap(), Vec::<String>::new());
+    // Nothing to resolve means resolving is refused.
+    f.resolve_escalation(&person(), "again", "settled").unwrap();
+    assert!(matches!(
+        f.resolve_escalation(&person(), "again", "settled again"),
+        Err(FlagError::WrongState(_))
+    ));
+    assert!(matches!(
+        f.resolve_escalation(&person(), "no-such-flag", "x"),
+        Err(FlagError::NotFound)
+    ));
+    assert!(matches!(
+        f.resolve_escalation(&person(), "again", "  "),
+        Err(FlagError::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_reenabled_flag_can_be_rescheduled_and_old_complaints_no_longer_count() {
+    let env = Env::new();
+    let f = env.flags();
+    deprecate(&env, "second-chance");
     env.set_time(T0 + 31 * DAY);
     f.run_scheduled().unwrap();
-    env.set_time(T0 + 61 * DAY);
-    f.removal_check("aged")
-        .expect("only complaints since the disable count");
+    env.set_time(T0 + 40 * DAY);
+    f.escalate(&person(), "second-chance", "still needed")
+        .unwrap();
+    f.reenable(&person(), "second-chance").unwrap();
+
+    // Re-enabled with no schedule: it can be scheduled again, with the same 30 day rules.
+    let now = T0 + 41 * DAY;
+    env.set_time(now);
+    assert!(matches!(
+        f.reschedule(&person(), "second-chance", now, now + 10 * DAY),
+        Err(FlagError::Invalid(_))
+    ));
+    assert!(matches!(
+        f.reschedule(&person(), "second-chance", now - DAY, now + 40 * DAY),
+        Err(FlagError::Invalid(_))
+    ));
+    f.reschedule(&person(), "second-chance", now, now + 30 * DAY)
+        .unwrap();
+    let flag = f.get("second-chance").unwrap().unwrap();
+    assert_eq!(
+        (flag.notice_at, flag.scheduled_disable_at),
+        (now, Some(now + 30 * DAY))
+    );
+
+    // The old complaint predates the new notice, so it does not stop this disable or its removal.
+    env.set_time(now + 31 * DAY);
+    assert_eq!(
+        f.run_scheduled().unwrap(),
+        vec!["second-chance".to_string()]
+    );
+    env.set_time(now + 62 * DAY);
+    f.removal_check("second-chance").unwrap();
+
+    // Only an enabled flag can be rescheduled.
+    assert!(matches!(
+        f.reschedule(&person(), "second-chance", now + 70 * DAY, now + 110 * DAY),
+        Err(FlagError::WrongState(_))
+    ));
+}
+
+#[test]
+fn a_table_made_before_the_new_events_existed_is_widened_without_losing_rows() {
+    let env = Env::new();
+    deprecate(&env, "kept");
+    let mut admin =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    // The earlier release's narrower check.
+    admin
+        .batch_execute(
+            "ALTER TABLE feature_flag_events DROP CONSTRAINT feature_flag_events_action_check;
+             ALTER TABLE feature_flag_events ADD CONSTRAINT feature_flag_events_action_check
+                 CHECK (action IN ('created', 'disabled', 'reenabled', 'escalation', 'archived'))",
+        )
+        .unwrap();
+    apply(&mut admin).unwrap();
+    apply(&mut admin).unwrap();
+
+    let f = env.flags();
+    f.escalate(&person(), "kept", "x").unwrap();
+    f.resolve_escalation(&person(), "kept", "settled").unwrap();
+    assert_eq!(
+        f.history("kept").unwrap(),
+        vec![
+            "created:alice",
+            "escalation:alice",
+            "escalation_resolved:alice"
+        ]
+    );
 }
 
 #[test]
