@@ -144,6 +144,16 @@ Rules that keep the loop honest:
 - The monorepo pins `ctl` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
 - Keep `tests/git_roundtrip.sh` green through every migration.
 
+### Roles
+
+Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: CI, the forgectl review verdict, and `merge-feature` decide what lands. The coordinator merges any feature that passes them, locally with `--no-push`. The owner's role is limited to three things:
+
+- Decisions only the owner can make, such as OD-1 to OD-4 for FastEnv and the license and pricing choices.
+- Capabilities and credentials the loop cannot grant itself, such as the `gate` capability, push keys, and GitHub branch protection.
+- Direction, meaning this document.
+
+A feature whose criteria say "owner-approved" is the exception. Write such a criterion only for a real owner decision.
+
 ## 5. Sequence
 
 The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Work that belongs to `ctl` or `blueprint` is filed in their plans, not here. The `anomaly` group holds the telemetry work.
