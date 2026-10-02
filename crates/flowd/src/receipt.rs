@@ -235,6 +235,12 @@ impl ReceiptKey {
         hex_encode(self.public_key_bytes())
     }
 
+    /// Sign arbitrary caller-framed bytes (the release-tag receipt frames its
+    /// own domain-separated message). Returns the raw signature, hex-encoded.
+    pub fn sign_bytes(&self, message: &[u8]) -> String {
+        hex_encode(self.key_pair.sign(message).as_ref())
+    }
+
     /// Sign the domain-separated canonical payload.
     pub fn sign_payload(
         &self,
