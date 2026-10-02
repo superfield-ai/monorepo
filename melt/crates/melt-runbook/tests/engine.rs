@@ -35,6 +35,9 @@ struct Lab {
 
 impl Lab {
     fn new(tag: &str) -> Lab {
+        // The cutover steps declare `cutover-token`. The node's secret store would put it in the environment.
+        static SECRETS: std::sync::Once = std::sync::Once::new();
+        SECRETS.call_once(|| std::env::set_var("CUTOVER_TOKEN", "test-cutover-secret"));
         let dir = std::env::temp_dir().join(format!("melt-runbook-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("repo/crates")).unwrap();
@@ -62,6 +65,7 @@ impl Lab {
                 timeout: Duration::from_secs(20),
                 max_output: 4096,
             },
+            operator: "test-operator".into(),
         }
     }
 
@@ -1382,4 +1386,156 @@ fn changing_runbook_content_invalidates_prior_completions() {
             .run_step("ci:code-readiness"),
         Outcome::Failed(_)
     ));
+}
+
+#[test]
+fn a_declared_secret_reaches_the_command_by_name_and_a_missing_one_stops_the_step() {
+    let lab = Lab::new("secrets");
+    let script = lab.dir.join("check-secret.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\ntest \"$PROBE_TOKEN\" = \"probe-value\" && echo ok > \"$0.ran\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut flow = flow_of_trues();
+    set_cmd(
+        &mut flow,
+        "ci:code-readiness",
+        &script.display().to_string(),
+    );
+    flow.steps
+        .iter_mut()
+        .find(|s| s.id == "ci:code-readiness")
+        .unwrap()
+        .secrets = vec!["probe-token".into()];
+
+    // The secret is not set: the step fails before the command starts, and the message names it.
+    std::env::remove_var("PROBE_TOKEN");
+    let out = lab
+        .engine(&flow, Env::Ci, DIGEST)
+        .run_step("ci:code-readiness");
+    assert!(
+        matches!(&out, Outcome::Failed(m) if m.contains("probe-token") && m.contains("PROBE_TOKEN")),
+        "{out:?}"
+    );
+    assert!(!lab.dir.join("check-secret.sh.ran").exists());
+
+    // Set, it arrives as PROBE_TOKEN, and the command sees the value.
+    std::env::set_var("PROBE_TOKEN", "probe-value");
+    assert_eq!(
+        lab.engine(&flow, Env::Ci, DIGEST)
+            .run_step("ci:code-readiness"),
+        Outcome::Passed
+    );
+    assert!(lab.dir.join("check-secret.sh.ran").exists());
+    // The value never lands in the event log.
+    let log = fs::read_to_string(lab.dir.join("events.jsonl")).unwrap();
+    assert!(!log.contains("probe-value"), "{log}");
+    std::env::remove_var("PROBE_TOKEN");
+}
+
+#[test]
+fn every_event_names_the_operator_and_every_refusal_and_ending_is_logged_with_an_outcome() {
+    let lab = Lab::new("operator-events");
+    let flow = flow_of_trues();
+
+    // A refusal: a step that does not exist, a wrong-node step, and a gate run as a step.
+    let mut engine = lab.engine(&flow, Env::Ci, DIGEST);
+    assert!(matches!(
+        engine.run_step("ci:no-such-step"),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        engine.run_step("stage:baseline"),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        engine.run_gate("ci:code-readiness"),
+        Outcome::Refused(_)
+    ));
+    assert!(matches!(
+        engine.attest("ci:code-readiness", &human(&[]), "no"),
+        Outcome::Refused(_)
+    ));
+    // A pass.
+    assert_eq!(engine.run_step("ci:code-readiness"), Outcome::Passed);
+
+    let events = lab.events();
+    let refused: Vec<_> = events.iter().filter(|e| e["event"] == "refused").collect();
+    assert_eq!(refused.len(), 4, "{events:#?}");
+    let actions: Vec<_> = refused
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["step", "step", "gate", "attest"]);
+    assert!(refused
+        .iter()
+        .all(|e| e["outcome"] == "refused" && e["detail"].is_string()));
+    assert_eq!(
+        refused[1]["env"], "stage",
+        "a refusal of a real step names its environment"
+    );
+    let end = events
+        .iter()
+        .find(|e| e["event"] == "step:end" && e["step"] == "ci:code-readiness")
+        .unwrap();
+    assert_eq!(end["outcome"], "passed");
+    for e in &events {
+        assert_eq!(e["operator"], "test-operator", "{e}");
+    }
+}
+
+#[test]
+fn concurrent_writers_of_one_record_never_share_a_temporary_file_and_leave_none_behind() {
+    let lab = Lab::new("store-race");
+    let dir = lab.dir.join("records");
+    let store = Arc::new(FileStore::new(&dir, lab.kms.clone()).unwrap());
+    let record = |who: &str| Record {
+        kind: RecordKind::Attestation,
+        runbook: "app-upgrade".into(),
+        digest: DIGEST.into(),
+        step: "stage:report".into(),
+        flow_hash: "h".into(),
+        depends_hash: None,
+        created_at: T0,
+        expires_at: None,
+        node: "n".into(),
+        who: Some(who.into()),
+        detail: Some("looked fine".into()),
+    };
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let store = store.clone();
+            let rec = record(&format!("writer-{t}"));
+            std::thread::spawn(move || {
+                for _ in 0..25 {
+                    store.put(&rec).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    // One record file, no temporary leftovers, and whichever writer won, the record opens.
+    let names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with(".rec"), "{names:?}");
+    let got = store
+        .get(
+            RecordKind::Attestation,
+            "app-upgrade",
+            DIGEST,
+            "stage:report",
+        )
+        .unwrap()
+        .unwrap();
+    assert!(got.who.unwrap().starts_with("writer-"));
 }

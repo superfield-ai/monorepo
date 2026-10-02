@@ -43,6 +43,9 @@ pub struct CatalogStep {
     pub after: &'static [&'static str],
     /// Carries `if: failure()`: it runs only when the step before it failed.
     pub on_failure: bool,
+    /// The longest a receipt for this step may live, in hours, where the design fixes one (2 for a baseline or a
+    /// live preflight, 48 for a proof or a rehearsal). A runbook may choose a shorter life, never a longer one.
+    pub max_receipt_hours: Option<u32>,
 }
 
 const fn s(id: &'static str, env: Env, kind: Kind, after: &'static [&'static str]) -> CatalogStep {
@@ -53,6 +56,15 @@ const fn s(id: &'static str, env: Env, kind: Kind, after: &'static [&'static str
         cutover: false,
         after,
         on_failure: false,
+        max_receipt_hours: None,
+    }
+}
+
+/// A receipt step whose lifetime the design caps.
+const fn r(id: &'static str, env: Env, after: &'static [&'static str], hours: u32) -> CatalogStep {
+    CatalogStep {
+        max_receipt_hours: Some(hours),
+        ..s(id, env, Kind::Receipt, after)
     }
 }
 
@@ -82,30 +94,30 @@ pub const CATALOG: &[CatalogStep] = &[
         Kind::Receipt,
         &["ci:compat-fixtures", "ci:image-provenance"],
     ),
-    s("stage:baseline", Env::Stage, Kind::Receipt, &[]),
-    s(
+    r("stage:baseline", Env::Stage, &[], 2),
+    r(
         "stage:backup-restore-proof",
         Env::Stage,
-        Kind::Receipt,
         &["stage:baseline"],
+        48,
     ),
-    s(
+    r(
         "stage:preflight-live",
         Env::Stage,
-        Kind::Receipt,
         &["stage:backup-restore-proof"],
+        2,
     ),
-    s(
+    r(
         "stage:rehearse-twin",
         Env::Stage,
-        Kind::Receipt,
         &["stage:backup-restore-proof"],
+        48,
     ),
-    s(
+    r(
         "stage:rehearse-rollback",
         Env::Stage,
-        Kind::Receipt,
         &["stage:rehearse-twin"],
+        48,
     ),
     s(
         "stage:report",
@@ -113,18 +125,18 @@ pub const CATALOG: &[CatalogStep] = &[
         Kind::Gate,
         &["stage:preflight-live", "stage:rehearse-rollback"],
     ),
-    s("prod:baseline", Env::Prod, Kind::Receipt, &[]),
+    r("prod:baseline", Env::Prod, &[], 2),
     s(
         "prod:backup-snapshot",
         Env::Prod,
         Kind::Check,
         &["prod:baseline"],
     ),
-    s(
+    r(
         "prod:preflight-live",
         Env::Prod,
-        Kind::Receipt,
         &["prod:backup-snapshot"],
+        2,
     ),
     CatalogStep {
         cutover: true,
@@ -211,6 +223,19 @@ mod tests {
                     c.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn receipt_lifetimes_are_two_or_forty_eight_hours_where_the_design_fixes_them() {
+        let capped: Vec<(&str, u32)> = CATALOG
+            .iter()
+            .filter_map(|c| c.max_receipt_hours.map(|h| (c.id, h)))
+            .collect();
+        assert_eq!(capped.len(), 7);
+        for (id, hours) in capped {
+            assert!(matches!(hours, 2 | 48), "{id}: {hours}");
+            assert_eq!(find(id).unwrap().kind, Kind::Receipt, "{id}");
         }
     }
 

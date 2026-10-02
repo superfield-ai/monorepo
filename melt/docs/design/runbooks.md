@@ -151,44 +151,25 @@ A flow run is resumable and idempotent. Re-running with the same digest picks up
 
 ## Attestation
 
-`melt runbook attest <file> <step-id> --detail "..."` records a human decision for an `actor: operator` step. The record carries the operator's identity from `melt-auth`, the digest, and a timestamp, and is written through the audit-first path. `prod:authorize-cutover` requires the `cutover` scope. An agent token can never attest it (AUTH-P-003, DEPLOY-P-012). Attestation of a step expires with the digest it named.
+`melt runbook attest <step-id> --note "..."` records a human decision for a gate step. The record carries the operator's identity from `melt-auth`, the digest, and a timestamp, and is written through the audit-first path. `prod:authorize-cutover` requires the `cutover` scope. An agent token can never attest it (AUTH-P-003, DEPLOY-P-012). Attestation of a step expires with the digest it named.
 
 ## Commands
 
 | Command | Does |
 |---|---|
 | `melt runbook validate <file>` | parse and apply every refusal |
-| `melt runbook preview <file> --from X --to Y` | render the plan and mark which steps have valid receipts |
+| `melt runbook emit <name>` | print a complete valid exemplar runbook for `<name>`, to start from |
+| `melt runbook todo <step-id>` | what an unedited placeholder step runs: it says to set `MELT_CMD`, and exits 1 |
 | `melt runbook step <id>` | what a workctl step calls: check, receipt, or run semantics |
 | `melt runbook gate <id>` | what a workctl gate step calls: parked until attested |
-| `melt runbook attest <file> <step> --detail "..."` | record an operator decision |
-| `melt runbook status` | list runs, parked gates, and receipt expiry |
-| `melt runbook emit` | record a hand-followed runbook into the same event log |
-| `melt new-upgrade <from> <to>` | copy the exemplar and re-derive `depends_on` |
+| `melt runbook attest <id> --note "..."` | record an operator decision |
+| `melt runbook status` | one line per step: passed, attested, expired, or waiting |
+| `melt new-upgrade <name>` | write `runbooks/<name>.yaml` from the exemplar |
 
-The environment is not a flag. It is the node label workctl matches, so `env:prod` steps only run on prod nodes.
-
-## Where it runs
-
-- **CI** registers a ci node with label `env:ci`. On every release candidate it starts the flow with `workctl`. The three ci receipts are a required check in the ruleset (`bypass_actors: []`).
-- **Stage and prod** have their own workctl nodes with `env:stage` and `env:prod,role:cutover`. flowd on each node confines each step and writes its audit line.
-- An orchestrating agent may run any step except an operator gate. Prod credentials are minted per operation with a short TTL and minimal scope (DEPLOY-P-020). A static kubeconfig is refused.
-
-## Keeping docs and YAML in sync
-
-`docs/runbooks/*.md` name each step in a fenced block tagged `step`. A test in `melt-test` fails on any step a doc names that no file has, and on any file step no doc names. `melt check` runs it.
-
-## What melt generates
-
-`melt new` writes `runbooks/{initialization,deployment}.yaml`, `runbooks/upgrades/README.md`, and the exemplar `runbooks/upgrades/v0.0.x-to-v0.1.x.yaml` with the fixed catalog. It also writes `docs/runbooks/upgrade.md` with the step blocks and the doc-drift test.
-
-## Out of scope
-
-- Cluster provisioning and host bootstrap (DEPLOY-P-013, DEPLOY-P-019). That is `melt deploy init` and belongs to M9.
-- Choosing a single orchestrator for containers. `melt-runtime` and the manifest emitter cover it.
-- Any change to ctl. This design needs none, so nothing is sent to it.
-- Runtime detection of API and DB version skew. The compatibility rules and fixtures cover it for now.
+Not built: `melt runbook preview`, a command that records a hand-followed runbook into the event log, dotted command names, and `melt new` writing the runbook files (the table in "What melt generates" is the target).
 
 ## Implementation status
 
-`crates/melt-runbook` has the model, the fixed catalog, `validate`, and the exemplar. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`. The `melt runbook step` and `gate` commands, receipts, attestations, and the event log are not built yet.
+`crates/melt-runbook` has the model, the fixed catalog (with the design's receipt lifetimes, 2 or 48 hours), `validate`, the exemplar, the sealed record store, and the engine behind `melt runbook step`, `gate`, and `attest`. `melt runbook status` and `validate` are in `melt-cli`. The engine writes an event for every start, end, refusal, rollback, and attestation, each with the operator and an outcome. A step's declared `secrets` reach its command as environment variables named in upper case with dashes as underscores. It uses `serde` and `serde-saphyr` (the YAML parser workctl uses), so the file is parsed by a reviewed library and unknown fields are refused by `deny_unknown_fields`.
+
+Not built, though "What robotmoney taught us" describes them as the pattern: the three runbook kinds (`initialization`, `deployment`, `upgrade`), `allow_production`, and the doc-drift test. A runbook today is one file of the `upgrade` shape, and a production step needs no extra flag. `melt runbook preview` and the hand-followed recorder are not built either.

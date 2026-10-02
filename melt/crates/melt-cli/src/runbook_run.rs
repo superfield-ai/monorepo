@@ -97,6 +97,7 @@ fn engine<'a>(
     s: &Settings,
     flow: &'a Flow,
     kms: Arc<melt_cred::kms::Kms>,
+    operator: &str,
 ) -> Result<Engine<'a>, String> {
     let pairs: Vec<(&str, &Path)> = s
         .repos
@@ -116,6 +117,7 @@ fn engine<'a>(
             timeout: std::time::Duration::from_secs(60 * 60),
             ..Limits::default()
         },
+        operator: operator.to_string(),
     })
 }
 
@@ -151,8 +153,12 @@ pub fn execute(
     let settings = Settings::read(get)?;
     let (flow, kms) = open(&settings)?;
     match (sub, step) {
-        ("step", Some(id)) => Ok(report(&engine(&settings, &flow, kms)?.run_step(id))),
-        ("gate", Some(id)) => Ok(report(&engine(&settings, &flow, kms)?.run_gate(id))),
+        ("step", Some(id)) => Ok(report(
+            &engine(&settings, &flow, kms, &operator.id)?.run_step(id),
+        )),
+        ("gate", Some(id)) => Ok(report(
+            &engine(&settings, &flow, kms, &operator.id)?.run_gate(id),
+        )),
         ("attest", Some(id)) => {
             let note = args
                 .iter()
@@ -165,7 +171,7 @@ pub fn execute(
                 scopes: operator.scopes.clone(),
             };
             Ok(report(
-                &engine(&settings, &flow, kms)?.attest(id, &by, note),
+                &engine(&settings, &flow, kms, &operator.id)?.attest(id, &by, note),
             ))
         }
         ("status", None) => status(&settings, &flow, kms),
@@ -217,6 +223,9 @@ mod tests {
 
     impl Rig {
         fn new(tag: &str) -> Rig {
+            // The cutover steps declare `cutover-token`, which the node's secret store would put in the environment.
+            static SECRETS: std::sync::Once = std::sync::Once::new();
+            SECRETS.call_once(|| std::env::set_var("CUTOVER_TOKEN", "test-cutover-secret"));
             let dir = std::env::temp_dir().join(format!("melt-run-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
