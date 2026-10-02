@@ -5,7 +5,7 @@
 //! sensitive keys). The URL loses its credentials, query, and fragment. The shape is taken from the scrubbed body.
 
 use crate::shape::{drift, shape_of, Drift, Shape};
-use melt_telemetry::scrub::{scrub_str, scrub_value};
+use anomaly::scrub::{scrub_str, scrub_value};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs;

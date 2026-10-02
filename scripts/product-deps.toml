@@ -12,6 +12,6 @@
 # Apache-2.0. Leaving it out of every allow list enforces that.
 
 [allow]
-melt = ["wham"]
+melt = ["wham", "anomaly"]
 # Platform is Melt's first customer. It may link Melt crates, never the other way round.
 platform = ["melt"]

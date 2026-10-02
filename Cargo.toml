@@ -15,6 +15,7 @@ members = [
     "crates/sf-eval",
     "crates/fastenv",
     # Imported products. Each directory stays a product; see LICENSE.md.
+    "anomaly/crates/*",
     "melt/crates/*",
     "melt/examples/agent-graph",
     "melt/examples/wham-demo",

@@ -1,9 +1,9 @@
 //! Run one probe and report it.
 
-use crate::def::{Check, ProbeDef};
-use melt_telemetry::bridge::RowSink;
-use melt_telemetry::model::{LogRow, Row, SpanRow};
-use melt_telemetry::trace::TraceContext;
+use crate::bridge::RowSink;
+use crate::model::{LogRow, Row, SpanRow};
+use crate::probe::def::{Check, ProbeDef};
+use crate::trace::TraceContext;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -192,7 +192,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::def::sample;
+    use crate::probe::def::sample;
     use std::cell::{Cell, RefCell};
     use std::sync::Mutex;
 
