@@ -628,7 +628,6 @@ fn resolve_run_step(
             &crate::secret_delivery::trust_partition(
                 crate::profile_limits::UNPROFILED,
                 !request.secrets.is_empty(),
-                &sandbox.network,
             ),
         );
         let (mounts, warnings) = forge_core::cache::prepare_mounts(

@@ -201,12 +201,13 @@ fn a_builder_holding_credentials_or_the_socket_is_refused() {
 #[test]
 fn caches_are_partitioned_by_project_and_trust_profile() {
     let root = Path::new("/cache");
-    let a = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("ci-small", true, "none"));
-    let b = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("ci-small", false, "none"));
-    let c = sd::partitioned_cache_root(root, "other", &sd::trust_partition("ci-small", true, "none"));
-    let d = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("dev", true, "none"));
-    let e = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("ci-small", true, "egress"));
-    let all = [&a, &b, &c, &d, &e];
+    let a = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("ci-small", true));
+    let b = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("ci-small", false));
+    let c = sd::partitioned_cache_root(root, "other", &sd::trust_partition("ci-small", true));
+    let d = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("dev", true));
+    let e = sd::partitioned_cache_root(root, "ctl", &sd::trust_partition("ci-small", false));
+    assert_eq!(b, e);
+    let all = [&a, &b, &c, &d];
     for (i, x) in all.iter().enumerate() {
         for y in &all[i + 1..] {
             assert_ne!(x, y);
@@ -214,7 +215,10 @@ fn caches_are_partitioned_by_project_and_trust_profile() {
     }
     // A hostile project name cannot climb out or alias a real one.
     let evil = sd::partitioned_cache_root(root, "../etc", "t");
-    assert!(evil.starts_with(root) && !evil.to_string_lossy().contains(".."));
+    assert!(evil.starts_with(root));
+    assert!(evil.components().all(|c| !matches!(c, std::path::Component::ParentDir)));
+    let dots = sd::partitioned_cache_root(root, "..", "t");
+    assert!(dots.components().all(|c| !matches!(c, std::path::Component::ParentDir)), "{dots:?}");
     assert_ne!(sd::partitioned_cache_root(root, "a/b", "t"), sd::partitioned_cache_root(root, "a_b", "t"));
 }
 

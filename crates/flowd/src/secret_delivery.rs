@@ -217,43 +217,20 @@ pub fn prepare_step(
 }
 
 /// The trust partition a step's caches live in.
-pub fn trust_partition(profile_name: &str, has_secrets: bool, network: &str) -> String {
+///
+/// Secret-holding and secret-free steps never share a cache. Network is not
+/// part of the key: a networked and a confined run of one step share their
+/// cache by design (the `ci.cache` contract).
+pub fn trust_partition(profile_name: &str, has_secrets: bool) -> String {
     format!(
-        "{}-{}-{}",
-        sanitize(profile_name),
-        if has_secrets { "secrets" } else { "nosecrets" },
-        if network_enabled(network) {
-            "net"
-        } else {
-            "nonet"
-        }
+        "{}-{}",
+        forge_core::cache::partition_component(profile_name),
+        if has_secrets { "secrets" } else { "nosecrets" }
     )
 }
 
-fn sanitize(part: &str) -> String {
-    let cleaned: String = part
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned == part && !cleaned.is_empty() {
-        return cleaned;
-    }
-    // A changed name must not collide with the name it was changed to.
-    let hash = part.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    });
-    format!("{cleaned}-{hash:016x}")
-}
-
 /// `root/<project>/<trust partition>`: caches never cross a project or a
-/// trust profile. Components are sanitized, so a project name cannot climb
-/// out of the root.
+/// trust profile (`forge_core::cache::partition_root`).
 pub fn partitioned_cache_root(root: &Path, project: &str, trust: &str) -> PathBuf {
-    root.join(sanitize(project)).join(sanitize(trust))
+    forge_core::cache::partition_root(root, project, trust)
 }
