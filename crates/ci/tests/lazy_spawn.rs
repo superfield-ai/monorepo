@@ -150,6 +150,7 @@ fn run_step_args<'a>(
         project: "",
         sha: "",
         workflow_hash: "",
+        workflow_source: "",
     }
 }
 

@@ -81,6 +81,8 @@ pub struct RunLedgerContext<'a> {
     pub project: &'a str,
     pub sha: &'a str,
     pub workflow_hash: &'a str,
+    /// The config file `workflow_hash` came from; empty when unknown.
+    pub workflow_source: &'a str,
 }
 
 /// How much of a run step's captured output survives into its outcome.
@@ -903,6 +905,7 @@ impl RunExecutor {
             project: ledger.project,
             sha: ledger.sha,
             workflow_hash: ledger.workflow_hash,
+            workflow_source: ledger.workflow_source,
         };
         // `flowd-lazy-spawn`: give a cold socket one chance to become a warm
         // one before `bound::run_step`'s own connect attempt — see
@@ -1612,6 +1615,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             project: request.project,
             sha: request.sha,
             workflow_hash: request.workflow_hash,
+            workflow_source: "",
         },
     );
     let ended = now_secs();

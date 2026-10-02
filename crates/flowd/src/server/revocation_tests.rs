@@ -48,6 +48,7 @@ fn request() -> RunStepRequest {
         project: "ctl".to_string(),
         sha: String::new(),
         workflow_hash: String::new(),
+        workflow_source: String::new(),
         dry_run: false,
         session_token: None,
     }

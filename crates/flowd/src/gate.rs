@@ -130,12 +130,19 @@ pub fn resolve_gate(
     }
 }
 
-/// Workflow hashes of every passing run recorded for `sha` under `project`.
-fn recorded_passing_hashes(log_root: &Path, project: &str, sha: &str) -> Vec<String> {
+/// Every passing run recorded for `sha` under `project`, as the workflow hash
+/// plus the config file that hash was computed from. The source is `None` for
+/// a line an older flowd wrote (no `workflow_source` key): it was never
+/// recorded and is never guessed.
+fn recorded_passing_hashes(
+    log_root: &Path,
+    project: &str,
+    sha: &str,
+) -> Vec<(String, Option<String>)> {
     let Ok(text) = std::fs::read_to_string(log_root.join("runs.jsonl")) else {
         return Vec::new();
     };
-    let mut hashes: Vec<String> = Vec::new();
+    let mut runs: Vec<(String, Option<String>)> = Vec::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -145,13 +152,25 @@ fn recorded_passing_hashes(log_root: &Path, project: &str, sha: &str) -> Vec<Str
             && v.get("exit_code").and_then(|x| x.as_i64()) == Some(0)
         {
             if let Some(h) = v.get("workflow_hash").and_then(|x| x.as_str()) {
-                if !hashes.iter().any(|e| e == h) {
-                    hashes.push(h.to_string());
+                let source = v
+                    .get("workflow_source")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(existing) = runs
+                    .iter_mut()
+                    .find(|(eh, es)| eh == h && (es.is_none() || *es == source))
+                {
+                    if existing.1.is_none() {
+                        existing.1 = source;
+                    }
+                } else {
+                    runs.push((h.to_string(), source));
                 }
             }
         }
     }
-    hashes
+    runs
 }
 
 /// The refusal for a `merge-feature` with no matching passing run. When the
@@ -177,22 +196,29 @@ fn workflow_mismatch_reason(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("a config file merge-feature did not name");
+    let recorded = others
+        .iter()
+        .map(|(hash, src)| match src {
+            Some(path) => format!("{hash} (computed from {path})"),
+            None => format!("{hash} (source not recorded: written by an older flowd)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "flowd has a passing run for {head_sha}, but under a different workflow hash. \
          merge-feature expects {workflow_hash}, computed from {source} in the checkout that \
-         ran merge-feature (the trunk checkout's config). The recorded run used {}, computed \
-         from the CI config of the checkout that ran the CI (usually the feature worktree's \
-         own config file; flowd's ledger records the hash, not a path). The two configs \
-         differ. The gate is pinned to the merging checkout's config and this is not bypassed: \
-         commit the CI config to trunk first (`forgectl bootstrap-ci` for a new repository), \
-         then run `forgectl sync-all {}` from the checkout that will merge.",
-        others.join(", "),
+         ran merge-feature (the trunk checkout's config). The recorded run used {recorded}. \
+         The two configs differ. The gate is pinned to the merging checkout's config and this \
+         is not bypassed: commit the CI config to trunk first (`forgectl bootstrap-ci` for a \
+         new repository), then run `forgectl sync-all {}` from the checkout that will merge.",
         request.feature_id
     )
 }
 
-/// Whether the push key is usable for this request's arbiter remote. Only an
-/// ssh remote uses `push.key`; a local path or `file://` remote never does.
+/// Whether the push credential is usable for this request's arbiter remote.
+/// An ssh remote uses `push.key`; an http(s) remote is probed with a
+/// non-interactive `git push --dry-run`; a local path or `file://` remote
+/// never needs a credential and is never probed.
 fn check_push_credential(
     request: &GateRequest,
     ctx: &GateContext,
@@ -210,6 +236,16 @@ fn check_push_credential(
             && !url.starts_with('/')
             && !url.starts_with('.')
             && url.contains(':'));
+    if crate::push_probe::is_http_remote(&url) {
+        return crate::push_probe::probe_http_push(Path::new(caller_repo), &url).map_err(|cause| {
+            format!(
+                "the push credential for remote '{}' ({url}) was refused ({cause}); nothing was \
+                 merged. Fix the credential flowd pushes with or merge locally with \
+                 `forgectl merge-feature {} --no-push`",
+                push.remote, request.feature_id
+            )
+        });
+    }
     if !is_ssh {
         return Ok(());
     }
@@ -1182,6 +1218,7 @@ mod tests {
             network: false,
             profile: Default::default(),
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: Some("/worktree/.forgectl.yaml".to_string()),
         }
     }
 
@@ -1210,6 +1247,10 @@ mod tests {
                 assert!(reason.contains("recordedhash"), "{reason}");
                 assert!(reason.contains("trunkhash"), "{reason}");
                 assert!(reason.contains("/repo/.forgectl.yaml"), "{reason}");
+                assert!(
+                    reason.contains("recordedhash (computed from /worktree/.forgectl.yaml)"),
+                    "{reason}"
+                );
                 assert!(reason.contains("different workflow hash"), "{reason}");
             }
             other => panic!("expected Refused, got {other:?}"),
@@ -1285,6 +1326,7 @@ mod tests {
                 network: false,
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
             },
         )
         .unwrap();
@@ -1384,6 +1426,7 @@ mod tests {
                 network: false,
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
             },
         )
         .unwrap();
@@ -1530,6 +1573,7 @@ mod tests {
                 network: false,
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
             },
         )
         .unwrap();
@@ -1669,6 +1713,7 @@ mod tests {
                 network: false,
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
             },
         )
         .unwrap();

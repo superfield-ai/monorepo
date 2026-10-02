@@ -122,6 +122,9 @@ pub struct RunStepArgs<'a> {
     /// `ci_cost_workflow_hash()`, for the same ledger line; empty on the same
     /// terms as `sha`.
     pub workflow_hash: &'a str,
+    /// The config file `workflow_hash` came from, for the same ledger line;
+    /// empty when unknown.
+    pub workflow_source: &'a str,
 }
 
 /// One finished, already-scrubbed run — `docs/technical/daemon.md` §4's
@@ -240,6 +243,12 @@ pub mod wire {
         pub sha: String,
         #[serde(default)]
         pub workflow_hash: String,
+        /// `consumer-first-gate-gaps`: the config file `workflow_hash` was
+        /// computed from, recorded in the run ledger so a hash-mismatch
+        /// refusal can name it. Optional on the wire: an older client omits
+        /// it, and an empty value is never written to the ledger.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub workflow_source: String,
         /// `workctl-flow-show-dry-run`: when true, flowd performs only the
         /// first three steps of its real `run_step` sequence (peer check,
         /// capability/secret/network grant resolution, building the
@@ -633,6 +642,7 @@ pub fn run_step(
         project: args.project.to_string(),
         sha: args.sha.to_string(),
         workflow_hash: args.workflow_hash.to_string(),
+        workflow_source: args.workflow_source.to_string(),
         dry_run: false,
         session_token: None,
     };
@@ -744,6 +754,7 @@ pub fn dry_run(
         project: args.project.to_string(),
         sha: String::new(),
         workflow_hash: String::new(),
+        workflow_source: String::new(),
         dry_run: true,
         session_token: None,
     };
@@ -971,6 +982,7 @@ mod tests {
             project: "",
             sha: "",
             workflow_hash: "",
+            workflow_source: "",
         }
     }
 

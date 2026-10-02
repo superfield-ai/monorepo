@@ -45,6 +45,11 @@ pub struct RunLedgerLine {
     /// `crate::profile_limits::UNPROFILED`.
     #[serde(default)]
     pub execution_profile: String,
+    /// `consumer-first-gate-gaps`: the config file `workflow_hash` was
+    /// computed from. Appended last so existing fields keep their order, and
+    /// omitted when unknown: a line written by an older flowd has no such key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_source: Option<String>,
 }
 
 /// Append `line` to `<log_root>/runs.jsonl`, creating the file (mode `0600`,
@@ -245,6 +250,7 @@ mod tests {
             network: true,
             profile: Default::default(),
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: None,
         };
         append(&dir, &line).unwrap();
         let text = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
@@ -278,6 +284,7 @@ mod tests {
             network: false,
             profile: Default::default(),
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: None,
         };
         append(&dir, &line("run-1")).unwrap();
         append(&dir, &line("run-2")).unwrap();
@@ -307,6 +314,7 @@ mod tests {
                 network: false,
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
             },
         )
         .unwrap();
@@ -336,6 +344,7 @@ mod tests {
                 network: false,
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
             },
         )
         .unwrap();
@@ -365,6 +374,7 @@ mod tests {
                 network: false,
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+                workflow_source: None,
             },
         )
         .unwrap();

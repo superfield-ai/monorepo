@@ -412,10 +412,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         .unwrap_or_else(|| "unknown".to_string());
     let ctx_sha = branch_sha.clone().unwrap_or_default();
     let workflow_hash = db.config().ci_cost_workflow_hash();
+    let workflow_source = db.config().ci_command.layer.describe(db.config());
     let ledger_ctx = forge_ci::exec::RunLedgerContext {
         project: &project,
         sha: &ctx_sha,
         workflow_hash: &workflow_hash,
+        workflow_source: &workflow_source,
     };
     let checked_out_here = worktree.is_none();
     if checked_out_here && !forge_git::git_checkout(&branch) {
