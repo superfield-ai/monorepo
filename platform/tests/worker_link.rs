@@ -33,6 +33,21 @@ fn request(port: u16, raw: &str) -> String {
     out
 }
 
+/// Mint an agent token with the bootstrap token, over the real edge.
+fn mint(port: u16, scopes: &str) -> String {
+    let body = format!("{{\"sub\":\"tester\",\"scopes\":[{scopes}]}}");
+    let res = request(
+        port,
+        &format!(
+            "POST /v1/tokens HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(res.starts_with("HTTP/1.1 201"), "{res}");
+    let start = res.find("\"token\":\"").expect("a token in the reply") + 9;
+    res[start..].split('"').next().unwrap().to_string()
+}
+
 fn start() -> Api {
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -118,10 +133,11 @@ fn api_reaches_a_separate_tokenless_worker_over_quic() {
     let api_pid = api.child.id();
 
     // Creating a repository is the worker's job. The 201 proves the call crossed the link.
+    let token = mint(api.port, "\"repo:create\",\"git:read\"");
     let created = request(
         api.port,
         &format!(
-            "POST /v1/repos HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{{\"owner\":\"acme\",\"name\":\"link\"}}"
+            "POST /v1/repos HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 29\r\n\r\n{{\"owner\":\"acme\",\"name\":\"link\"}}"
         ),
     );
     assert!(created.starts_with("HTTP/1.1 201"), "{created}");
