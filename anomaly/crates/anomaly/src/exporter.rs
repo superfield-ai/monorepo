@@ -5,10 +5,13 @@
 //! passes, on `flush`, and on shutdown. If the queue is full the oldest row is dropped and counted.
 //! If a write fails the rows go back to the front of the queue for the next attempt.
 //!
+//! The queue and the writer thread are the same for every destination. A [`Sink`] is where a batch goes:
+//! the episodes [`Store`] in Postgres, or an OTLP/HTTP endpoint through [`crate::otlp::OtlpHttp`].
+//!
 //! The disable guard builds no store and no thread, so it writes zero rows (OBS-D-004).
 
 use crate::model::Row;
-use crate::store::Store;
+use crate::store::{Store, Written};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -73,13 +76,62 @@ struct Shared {
     cfg: ExporterConfig,
 }
 
+/// What became of one batch handed to a [`Sink`].
+///
+/// `retry` holds the rows the sink did not accept and that should be offered again. It is empty when
+/// everything was either written or rejected. `error` is set when the attempt failed; the exporter counts it
+/// as a flush error and backs off before the next batch.
+#[derive(Debug, Default)]
+pub struct Delivery {
+    pub written: Written,
+    /// Rows the sink refused for good: invalid rows, or rows a receiver will never accept.
+    pub rejected: usize,
+    pub retry: Vec<Row>,
+    pub error: Option<String>,
+}
+
+impl Delivery {
+    /// Nothing was accepted. Every row goes back to the queue.
+    pub fn failed(rows: Vec<Row>, error: impl Into<String>) -> Delivery {
+        Delivery {
+            retry: rows,
+            error: Some(error.into()),
+            ..Delivery::default()
+        }
+    }
+}
+
+/// Where a batch goes. The sink validates and scrubs the rows it is given.
+pub trait Sink: Send + 'static {
+    fn write(&self, rows: Vec<Row>) -> Delivery;
+}
+
+impl Sink for Store {
+    fn write(&self, rows: Vec<Row>) -> Delivery {
+        match Store::write(self, &rows) {
+            Ok((written, rejected)) => Delivery {
+                written,
+                rejected,
+                ..Delivery::default()
+            },
+            Err(e) => Delivery::failed(rows, e.to_string()),
+        }
+    }
+}
+
 pub struct Exporter {
     shared: Option<Arc<Shared>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Exporter {
+    /// Buffer rows for the episodes store in Postgres.
     pub fn start(store: Store, cfg: ExporterConfig) -> Exporter {
+        Exporter::start_with(store, cfg)
+    }
+
+    /// Buffer rows for any sink, such as an OTLP/HTTP endpoint.
+    pub fn start_with(sink: impl Sink, cfg: ExporterConfig) -> Exporter {
         let capacity = cfg.capacity.max(1);
         let cfg = ExporterConfig {
             capacity,
@@ -101,7 +153,7 @@ impl Exporter {
         let worker = shared.clone();
         let handle = std::thread::Builder::new()
             .name("melt-telemetry-exporter".into())
-            .spawn(move || run(&worker, &store))
+            .spawn(move || run(&worker, &sink))
             .expect("spawn exporter thread");
         Exporter {
             shared: Some(shared),
@@ -203,7 +255,7 @@ impl Drop for Exporter {
     }
 }
 
-fn run(sh: &Shared, store: &Store) {
+fn run(sh: &Shared, sink: &dyn Sink) {
     let mut failures_in_a_row = 0u32;
     loop {
         let batch: Vec<Row> = {
@@ -235,43 +287,41 @@ fn run(sh: &Shared, store: &Store) {
             batch
         };
 
-        let result = store.write(&batch);
+        let taken = batch.len();
+        let delivery = sink.write(batch);
         let mut st = sh.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.in_flight -= batch.len();
-        match result {
-            Ok((written, rejected)) => {
-                failures_in_a_row = 0;
-                sh.counters
-                    .written_spans
-                    .fetch_add(written.spans as u64, Ordering::Relaxed);
-                sh.counters
-                    .written_logs
-                    .fetch_add(written.logs as u64, Ordering::Relaxed);
-                sh.counters
-                    .rejected
-                    .fetch_add(rejected as u64, Ordering::Relaxed);
+        st.in_flight -= taken;
+        sh.counters
+            .written_spans
+            .fetch_add(delivery.written.spans as u64, Ordering::Relaxed);
+        sh.counters
+            .written_logs
+            .fetch_add(delivery.written.logs as u64, Ordering::Relaxed);
+        sh.counters
+            .rejected
+            .fetch_add(delivery.rejected as u64, Ordering::Relaxed);
+        if delivery.error.is_none() && delivery.retry.is_empty() {
+            failures_in_a_row = 0;
+        } else {
+            sh.counters.flush_errors.fetch_add(1, Ordering::Relaxed);
+            failures_in_a_row += 1;
+            if st.shutdown {
+                // An unavailable sink cannot drain the rest of the queue during shutdown.
+                sh.counters.dropped.fetch_add(
+                    (delivery.retry.len() + st.queue.len()) as u64,
+                    Ordering::Relaxed,
+                );
+                st.queue.clear();
+                sh.drained.notify_all();
+                return;
             }
-            Err(_) => {
-                sh.counters.flush_errors.fetch_add(1, Ordering::Relaxed);
-                failures_in_a_row += 1;
-                if st.shutdown {
-                    // An unavailable store cannot drain the rest of the queue during shutdown.
-                    sh.counters
-                        .dropped
-                        .fetch_add((batch.len() + st.queue.len()) as u64, Ordering::Relaxed);
-                    st.queue.clear();
-                    sh.drained.notify_all();
-                    return;
-                } else {
-                    // Requeue at the front, then drop the oldest rows if that overfills the queue.
-                    for row in batch.into_iter().rev() {
-                        st.queue.push_front(row);
-                    }
-                    while st.queue.len() > sh.cfg.capacity {
-                        st.queue.pop_front();
-                        sh.counters.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+            // Requeue at the front, then drop the oldest rows if that overfills the queue.
+            for row in delivery.retry.into_iter().rev() {
+                st.queue.push_front(row);
+            }
+            while st.queue.len() > sh.cfg.capacity {
+                st.queue.pop_front();
+                sh.counters.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
         if st.queue.is_empty() && st.in_flight == 0 {
