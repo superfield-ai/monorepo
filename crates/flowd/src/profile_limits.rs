@@ -62,6 +62,34 @@ pub struct ExecutionProfile {
     /// Cumulative stdout+stderr retained per attempt; exceeding it stops
     /// execution ([`forge_flowd_protocol::StopCause::OutputLimitExceeded`]).
     pub output_retained_bytes: u64,
+    /// `secret-identity-delivery`: the uid the step container runs as. The
+    /// authority picks it here; it is never read from worktree ownership.
+    /// `None` means the authority's own effective uid.
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// The gid counterpart of [`ExecutionProfile::uid`].
+    #[serde(default)]
+    pub gid: Option<u32>,
+    /// The one explicit permission that lets a step hold a secret and a
+    /// network at the same time. Off unless the operator writes it.
+    #[serde(default)]
+    pub allow_network_with_secrets: bool,
+    /// How a step's secrets reach the container.
+    #[serde(default)]
+    pub secret_delivery: SecretDelivery,
+}
+
+/// How secrets are handed to a step container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretDelivery {
+    /// Environment variables (the delivery before `secret-identity-delivery`;
+    /// kept so existing deployments keep working).
+    #[default]
+    Env,
+    /// Read-only, ephemeral files under `/run/secrets`, removed once the
+    /// container's termination is confirmed.
+    File,
 }
 
 impl ExecutionProfile {
@@ -130,6 +158,10 @@ pub fn ci_small() -> ExecutionProfile {
         workspace_bytes: 10 * GIB,
         attempt_deadline: 30 * 60,
         output_retained_bytes: 64 * MIB,
+        uid: None,
+        gid: None,
+        allow_network_with_secrets: false,
+        secret_delivery: SecretDelivery::Env,
     }
 }
 

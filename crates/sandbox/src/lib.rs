@@ -915,6 +915,10 @@ fn sweep_dead_scratch_dirs_7dbc1fbf() {
 mod login_tests;
 
 pub mod egress;
+pub mod identity;
+
+#[cfg(test)]
+mod identity_tests;
 
 #[cfg(test)]
 mod tests {

@@ -311,7 +311,16 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     // prepare_mounts` before the container starts, from the same
     // `cache_root` this test passes as `roots.cache`, so its existence is
     // proof the workflow has moved past step "first" and reached "second".
-    let signal_dir = forge_core::cache::host_dir(&roots.cache, "second", "signal", "").join("p0");
+    // The flowd cache root is partitioned by project and trust profile
+    // (`secret-identity-delivery`); this step holds no secret and the
+    // v1 path is unprofiled.
+    let signal_dir = forge_core::cache::host_dir(
+        &forge_core::cache::partition_root(&roots.cache, "test-project", "unprofiled-nosecrets"),
+        "second",
+        "signal",
+        "",
+    )
+    .join("p0");
 
     let repo_dir = repo.dir.clone();
     let log_root = roots.log.clone();

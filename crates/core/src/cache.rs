@@ -193,6 +193,26 @@ pub fn host_dir(cache_root: &Path, step_id: &str, mount_name: &str, resolved_key
         .join(sanitize(resolved_key))
 }
 
+/// One path component of a cache partition. A name that had to be changed
+/// carries a hash of the original, so two different names never alias.
+pub fn partition_component(part: &str) -> String {
+    let cleaned = sanitize(part);
+    if cleaned == part && part != "." && part != ".." {
+        return cleaned;
+    }
+    let hash = part.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
+    format!("{cleaned}-{hash:016x}")
+}
+
+/// `root/<project>/<trust partition>` (`secret-identity-delivery`): caches
+/// never cross a project or a trust profile.
+pub fn partition_root(root: &Path, project: &str, trust: &str) -> PathBuf {
+    root.join(partition_component(project))
+        .join(partition_component(trust))
+}
+
 fn sanitize(segment: &str) -> String {
     let cleaned: String = segment
         .chars()

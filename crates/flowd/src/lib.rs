@@ -28,6 +28,7 @@ pub mod reconcile;
 pub mod release;
 pub mod revocation;
 pub mod runtime_identity;
+pub mod secret_delivery;
 pub mod secrets;
 pub mod selfcheck;
 pub mod server;
