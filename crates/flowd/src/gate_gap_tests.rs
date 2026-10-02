@@ -295,10 +295,10 @@ fn an_http_remote_that_rejects_authentication_refuses_and_suggests_no_push() {
     );
     assert!(reason.contains("push credential"), "{reason}");
     assert!(reason.contains("'arbiter'"), "{reason}");
-    assert!(
-        reason.contains("could not read Username") || reason.contains("Authentication failed"),
-        "{reason}"
-    );
+    // The cause is git's own wording and varies by version; the product
+    // guarantees only that a cause is given and that nothing was merged.
+    assert!(reason.contains("was refused ("), "{reason}");
+    assert!(reason.contains("nothing was merged"), "{reason}");
     assert!(reason.contains("--no-push"), "{reason}");
     assert!(
         !ctx.repos_root.exists(),
