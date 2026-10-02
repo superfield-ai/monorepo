@@ -167,6 +167,8 @@ impl AppState {
                 installation: installation.to_string(),
                 profiles: vec!["ci-unprivileged".to_string()],
                 profile: forge_flowd_protocol::InstallProfile::default(),
+                workflow_format_versions: forge_flowd_protocol::ExecutorCapabilities::current()
+                    .workflow_format_versions,
             },
             session_ctx: None,
         }
@@ -447,5 +449,22 @@ mod tests {
     fn app_state_constructs() {
         let state = AppState::new("installation-42");
         assert_eq!(state.server_info.installation, "installation-42");
+    }
+
+    #[tokio::test]
+    async fn server_info_json_carries_workflow_format_versions() {
+        let state = AppState::new("installation-42");
+        let v = state.handle_get_server_info().await.unwrap();
+        let expected = forge_flowd_protocol::ExecutorCapabilities::current();
+        assert_eq!(
+            v["workflow_format_versions"],
+            serde_json::json!(expected.workflow_format_versions)
+        );
+        assert_eq!(v["workflow_format_versions"], serde_json::json!([1]));
+        // An older server omits the field: it still parses, as legacy only.
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("workflow_format_versions");
+        let parsed: ServerInfo = serde_json::from_value(old).unwrap();
+        assert!(parsed.workflow_format_versions.is_empty());
     }
 }

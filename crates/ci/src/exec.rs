@@ -1348,7 +1348,21 @@ pub struct ParsedStep {
 }
 
 pub fn parse_step_yaml(yaml_text: &str) -> Result<ParsedStep, String> {
+    parse_step_yaml_for(
+        yaml_text,
+        &forge_flowd_protocol::ExecutorCapabilities::current(),
+    )
+}
+
+/// [`parse_step_yaml`] against an explicit executor capability list: a flow
+/// whose `format_version` the executor does not advertise is refused with the
+/// `check_workflow_version` message.  An unversioned flow always passes.
+pub fn parse_step_yaml_for(
+    yaml_text: &str,
+    caps: &forge_flowd_protocol::ExecutorCapabilities,
+) -> Result<ParsedStep, String> {
     let flow = forge_flow::parse_flow_yaml(yaml_text)?;
+    crate::workflow::check_workflow_version(&flow, caps)?;
     if flow.steps.len() != 1 {
         return Err(format!(
             "ci-exec runs one step, and this definition has {}",

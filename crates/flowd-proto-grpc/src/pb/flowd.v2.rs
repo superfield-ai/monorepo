@@ -81,6 +81,10 @@ pub struct ServerInfo {
     /// Qualified install profile: "developer" or "protected" (daemon.md §9).
     #[prost(string, tag = "5")]
     pub install_profile: ::prost::alloc::string::String,
+    /// Supported workflow format_version values (workflow-version-envelope-wiring).
+    /// Absent from an older peer: reads as the legacy grammar only.
+    #[prost(uint32, repeated, tag = "6")]
+    pub workflow_format_versions: ::prost::alloc::vec::Vec<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OperationResult {

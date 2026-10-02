@@ -19,6 +19,7 @@ impl From<ServerInfo> for pb::ServerInfo {
             installation: s.installation,
             profiles: s.profiles,
             install_profile: s.profile.as_str().to_string(),
+            workflow_format_versions: s.workflow_format_versions,
         }
     }
 }
@@ -33,6 +34,7 @@ impl From<pb::ServerInfo> for ServerInfo {
             // Unknown or empty on the wire reads as developer: a peer can
             // never be promoted to protected by an unrecognised label.
             profile: s.install_profile.parse().unwrap_or_default(),
+            workflow_format_versions: s.workflow_format_versions,
         }
     }
 }

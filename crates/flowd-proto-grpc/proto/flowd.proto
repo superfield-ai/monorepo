@@ -53,6 +53,9 @@ message ServerInfo {
   repeated string profiles = 4;
   // Qualified install profile: "developer" or "protected" (daemon.md §9).
   string install_profile = 5;
+  // Supported workflow format_version values (workflow-version-envelope-wiring).
+  // Absent from an older peer: reads as the legacy grammar only.
+  repeated uint32 workflow_format_versions = 6;
 }
 
 message OperationResult {
