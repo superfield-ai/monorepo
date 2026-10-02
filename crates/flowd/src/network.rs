@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 /// `network_grants` (`docs/technical/daemon.md` §5.1). Required, in addition
 /// to a `network` `CapabilityGrant`, before a step's `network` request is
 /// granted anything at all.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NetworkGrant {
     /// The step id this grant applies to; empty grants it to every step —
     /// the same wildcard convention `CapabilityGrant::step` uses.
@@ -66,6 +66,11 @@ pub struct NetworkGrant {
     /// actually decides what that connection may reach.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Hostnames from `allow` that may resolve to private, loopback,
+    /// link-local or metadata addresses (`egress-policy-proxy`). Anything
+    /// else resolving there is refused at connect time.
+    #[serde(default)]
+    pub allow_private: Vec<String>,
 }
 
 impl NetworkGrant {
@@ -136,6 +141,7 @@ mod tests {
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }];
         assert!(resolve("fetch", &grants).is_ok());
         assert!(resolve("anything-else", &grants).is_ok());
@@ -147,6 +153,7 @@ mod tests {
             step: "fetch".to_string(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }];
         assert!(resolve("fetch", &grants).is_ok());
         let err = resolve("other", &grants).unwrap_err();
@@ -181,6 +188,7 @@ mod tests {
             step: "publish".to_string(),
             proxy: Some("http://proxy:3129".to_string()),
             allow: vec!["registry.npmjs.org".to_string()],
+            ..Default::default()
         }];
         let err = resolve("fetch", &grants).unwrap_err();
         assert!(err.contains("fetch"), "{}", err);
@@ -254,6 +262,7 @@ mod tests {
                 step: "fetch".to_string(),
                 proxy: None,
                 allow: vec!["index.crates.io".to_string()],
+                ..Default::default()
             },
             NetworkGrant {
                 step: "publish".to_string(),
@@ -262,11 +271,13 @@ mod tests {
                     "registry.npmjs.org".to_string(),
                     "index.crates.io".to_string(),
                 ],
+                ..Default::default()
             },
             NetworkGrant {
                 step: "custom".to_string(),
                 proxy: Some("http://operator-proxy:3128".to_string()),
                 allow: vec!["should-not-appear.example".to_string()],
+                ..Default::default()
             },
         ];
         let mut allowed = self_provisioned_allowlist(&grants);

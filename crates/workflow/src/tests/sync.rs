@@ -32,6 +32,7 @@
                 // byte (see its own doc comment above).
                 proxy: Some(String::new()),
                 allow: vec![],
+                allow_private: vec![],
             })
             .collect()
     }

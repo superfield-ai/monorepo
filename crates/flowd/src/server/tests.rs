@@ -206,6 +206,7 @@ fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_ne
         step: String::new(),
         proxy: Some("http://forgectl-egress-proxy:3128".to_string()),
         allow: vec!["index.crates.io".to_string()],
+        ..Default::default()
     };
     let cfg = apply_granted_capabilities(
         SandboxConfig {
@@ -367,6 +368,7 @@ fn a_capability_with_no_container_is_refused() {
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "forgectl-egress",
     );
@@ -460,6 +462,7 @@ fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "forgectl-egress",
     );
@@ -645,6 +648,7 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
             step: String::new(),
             proxy: Some("http://example-proxy.invalid:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "bridge",
     );
@@ -768,6 +772,7 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
             step: String::new(),
             proxy: Some(format!("http://{proxy_name}:8080")),
             allow: vec![],
+            ..Default::default()
         }],
         &network_name,
     );
@@ -950,6 +955,7 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
         step: String::new(),
         proxy: Some("http://proxy:3128".to_string()),
         allow: vec![],
+        ..Default::default()
     }];
     let grants = NodeGrants {
         capability_grants,
@@ -1401,6 +1407,7 @@ fn a_granted_dry_run_request_answers_would_run_with_the_built_sandbox() {
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
+            ..Default::default()
         }],
         "forgectl-egress",
     );
