@@ -1359,6 +1359,46 @@ pub enum ClaimOwnerAction {
     Handover { to: String },
 }
 
+/// Actions of `forgectl node executor-trust`.
+#[derive(Subcommand, Debug)]
+pub enum ExecutorTrustAction {
+    /// Print the merge policy's trusted and revoked executor keys.
+    Show,
+    /// Trust an executor receipt key for the project. Raises the generation.
+    Trust {
+        /// Project id every accepted receipt must be bound to.
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        key_id: String,
+        /// Hex-encoded 32-byte Ed25519 public key.
+        #[arg(long)]
+        public_key: String,
+        /// Execution profile the key may attest (repeatable; none means any).
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+    },
+    /// Revoke a key. Raises the generation.
+    Revoke {
+        #[arg(long)]
+        key_id: String,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Record a node's enrolled authorities and acknowledged generation.
+    Record {
+        #[arg(long)]
+        node: String,
+        #[arg(long = "authority")]
+        authorities: Vec<String>,
+        #[arg(long)]
+        generation: u64,
+    },
+    /// Fleet inventory against the roster: who acknowledged the current
+    /// generation. A node with no record is unknown, never revoked.
+    Fleet,
+}
+
 /// The `forgectl node` group: this node's key, and what is built on it.
 #[derive(Subcommand, Debug)]
 pub enum NodeCommands {
@@ -1517,6 +1557,13 @@ pub enum NodeCommands {
         action: ClaimOwnerAction,
         #[arg(long = "peer", global = true)]
         peers: Vec<String>,
+    },
+    /// Manage which executor receipt keys the merge gate trusts, and the
+    /// fleet inventory of who acknowledged the policy. With a policy set, a
+    /// green CI result needs a receipt from a trusted key.
+    ExecutorTrust {
+        #[command(subcommand)]
+        action: ExecutorTrustAction,
     },
     /// Delete every claim this node's own namespace holds whose recorded
     /// agent is `agent` — "a node releases the claims of any local agent

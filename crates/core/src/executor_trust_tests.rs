@@ -1,0 +1,355 @@
+//! Tests for `executor-trust-receipts`: the gate trusts only named executor
+//! keys, receipts are verified where the gate consumes them, and the fleet
+//! inventory reports silence as unknown rather than revoked.
+
+use super::*;
+use crate::config::{Config, Layer, Resolved};
+use crate::node::Signer;
+use crate::plan::git;
+use crate::plan::results::{
+    read_step_result, write_step_result, ResultKey, StepResultFile, RESULT_FORMAT_VERSION,
+    WORKFLOW_NAME,
+};
+use crate::plan::test_support::scratch_name;
+use crate::types::StepConclusion;
+use crate::Database;
+use forge_flowd_protocol::receipt_canon::vectors::fixed_payload;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use std::path::PathBuf;
+
+const SHA: &str = "c0ffee0000000000000000000000000000000001";
+
+struct Keys {
+    pair: Ed25519KeyPair,
+    id: String,
+}
+
+fn keys(id: &str) -> Keys {
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    Keys {
+        pair: Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+        id: id.to_string(),
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn trusted(k: &Keys, profiles: &[&str]) -> TrustedExecutor {
+    TrustedExecutor {
+        key_id: k.id.clone(),
+        public_key: hex(k.pair.public_key().as_ref()),
+        allowed_profiles: profiles.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn receipt(k: &Keys, sha: &str) -> ExecutionReceipt {
+    let mut payload = fixed_payload();
+    payload.key_id = k.id.clone();
+    payload.source_oid = sha.to_string();
+    payload.project_id = "ctl".to_string();
+    let sig = k.pair.sign(&payload.signed_message().unwrap());
+    ExecutionReceipt {
+        payload,
+        signature: hex(sig.as_ref()),
+        manifest: None,
+    }
+}
+
+fn scratch(name: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(scratch_name(&format!("forgectl-etr-{name}")));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = root.join("proj.plan");
+    Database::new().save(&store).unwrap();
+    (root, store)
+}
+
+fn config(store: &std::path::Path, required: &[&str]) -> Config {
+    Config {
+        required_checks: Resolved {
+            value: required.iter().map(|s| s.to_string()).collect(),
+            layer: Layer::Project,
+        },
+        store_path: Some(store.to_path_buf()),
+        ..Config::default()
+    }
+}
+
+fn put_result(store: &std::path::Path, cfg: &Config, step: &str, rc: Option<ExecutionReceipt>) {
+    write_step_result(
+        store,
+        &StepResultFile {
+            format_version: RESULT_FORMAT_VERSION,
+            sha: SHA.to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: cfg.ci_cost_workflow_hash(),
+            image: cfg.effective_ci_image().to_string(),
+            step: step.to_string(),
+            conclusion: StepConclusion::Success,
+            tests_collected: 0,
+            tests_executed: 0,
+            recorded_at: 1,
+            receipt: rc,
+            selection: Vec::new(),
+        },
+    )
+    .unwrap();
+}
+
+fn blockers(store: &std::path::Path, required: &[&str]) -> Vec<&'static str> {
+    let cfg = config(store, required);
+    let f = feature("x");
+    feature_blockers(&cfg, Some(&f))
+}
+
+fn feature(id: &str) -> crate::types::Feature {
+    crate::types::Feature {
+        archived_at: None,
+        id: id.to_string(),
+        problem: "p".to_string(),
+        branch_name: format!("feature/{id}"),
+        status: crate::model::FeatureStatus::Specced,
+        acceptance_criteria: Vec::new(),
+        checklist: Vec::new(),
+        test_plan: Vec::new(),
+        agent_handoff: String::new(),
+        dependencies: Vec::new(),
+        parallel_safe: false,
+        parallel_group: None,
+        kind: crate::model::FeatureKind::Feature,
+        risk: 1,
+        expected_touchpoints: Vec::new(),
+        test_surfaces: Vec::new(),
+        branch_sha: Some(SHA.to_string()),
+        merge_commit: None,
+        draft: false,
+        mergeable: false,
+        branch_behind: false,
+        adhoc: false,
+        bumped_now: false,
+        priority_rank: 0,
+        barriers: Vec::new(),
+        claimed_by: None,
+        claimed_at: None,
+        ci_checks_green: false,
+        ci_tests_collected: 0,
+        ci_tests_executed: 0,
+        ci_head_sha: None,
+        ci_run_id: None,
+        review_verdict: crate::model::GateVerdict::None,
+        review_head_sha: None,
+        spec_quality: None,
+        ci_output: None,
+    }
+}
+
+fn signer() -> Signer {
+    Signer::default()
+}
+
+#[test]
+fn no_policy_means_the_gate_is_unchanged() {
+    let (root, store) = scratch("nopolicy");
+    let cfg = config(&store, &[]);
+    put_result(&store, &cfg, "ci", None);
+    assert!(blockers(&store, &[]).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn plan_paired_untrusted_executor_receipt_fails_the_gate() {
+    let (root, store) = scratch("untrusted");
+    let good = keys("rk-good");
+    let paired = keys("rk-paired-node");
+    trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).unwrap();
+    let cfg = config(&store, &[]);
+
+    // No receipt at all (what a paired node's result looks like today).
+    put_result(&store, &cfg, "ci", None);
+    assert_eq!(blockers(&store, &[]), vec!["executor-receipt-missing"]);
+
+    // A well-formed receipt from a key the policy does not name.
+    put_result(&store, &cfg, "ci", Some(receipt(&paired, SHA)));
+    assert_eq!(blockers(&store, &[]), vec!["executor-receipt-untrusted"]);
+
+    // The named key satisfies it.
+    put_result(&store, &cfg, "ci", Some(receipt(&good, SHA)));
+    assert!(blockers(&store, &[]).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn every_required_check_needs_a_trusted_receipt() {
+    let (root, store) = scratch("required");
+    let good = keys("rk-good");
+    trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).unwrap();
+    let cfg = config(&store, &["build", "test"]);
+    put_result(&store, &cfg, "build", Some(receipt(&good, SHA)));
+    put_result(&store, &cfg, "test", None);
+    assert_eq!(
+        blockers(&store, &["build", "test"]),
+        vec!["executor-receipt-missing"]
+    );
+    put_result(&store, &cfg, "test", Some(receipt(&good, SHA)));
+    assert!(blockers(&store, &["build", "test"]).is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn receipt_must_verify_not_merely_exist() {
+    let (root, store) = scratch("verify");
+    let good = keys("rk-good");
+    trust_executor(&store, "ctl", trusted(&good, &["ci-small"]), &signer()).unwrap();
+    let policy = read_policy(&store).unwrap();
+    let ok = receipt(&good, SHA);
+    assert!(verify(&policy, &ok, SHA).is_ok());
+
+    // Another commit.
+    assert!(verify(&policy, &ok, "other")
+        .unwrap_err()
+        .contains("commit"));
+    // Tampered payload under the right key id: signature no longer matches.
+    let mut forged = ok.clone();
+    forged.payload.finished_at += 1;
+    assert!(verify(&policy, &forged, SHA)
+        .unwrap_err()
+        .contains("signature"));
+    // Signed by a different key but claiming the trusted id.
+    let mut imposter = receipt(&keys("rk-good"), SHA);
+    imposter.payload.key_id = good.id.clone();
+    assert!(verify(&policy, &imposter, SHA).is_err());
+    // Profile outside the allowlist.
+    let mut p2 = policy.clone();
+    p2.executors[0].allowed_profiles = vec!["other-profile".to_string()];
+    assert!(verify(&p2, &ok, SHA).unwrap_err().contains("profile"));
+    // Developer install.
+    let mut dev = ok.clone();
+    dev.payload.install_profile = forge_flowd_protocol::InstallProfile::Developer;
+    dev.signature = hex(good
+        .pair
+        .sign(&dev.payload.signed_message().unwrap())
+        .as_ref());
+    assert!(verify(&policy, &dev, SHA)
+        .unwrap_err()
+        .contains("protected"));
+    // Wrong project.
+    let mut p3 = policy.clone();
+    p3.project_id = "other".to_string();
+    assert!(verify(&p3, &ok, SHA).unwrap_err().contains("project"));
+    // Revoked.
+    revoke_executor(&store, &good.id, "leaked", 5, &signer()).unwrap();
+    let revoked = read_policy(&store).unwrap();
+    assert!(verify(&revoked, &ok, SHA).unwrap_err().contains("revoked"));
+    assert!(trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn receipts_are_verified_on_the_node_that_consumes_them() {
+    let (root, node_a) = scratch("transport");
+    let good = keys("rk-good");
+    trust_executor(&node_a, "ctl", trusted(&good, &[]), &signer()).unwrap();
+    let cfg = config(&node_a, &[]);
+    put_result(&node_a, &cfg, "ci", Some(receipt(&good, SHA)));
+
+    let node_b = root.join("node-b");
+    let bare = crate::plan::bare_dir(&node_a);
+    git::output(
+        &root,
+        &[
+            "clone",
+            "--quiet",
+            bare.to_str().unwrap(),
+            node_b.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    // Node B read the receipt out of git and the policy out of git.
+    let key = ResultKey {
+        sha: SHA.to_string(),
+        workflow: WORKFLOW_NAME.to_string(),
+        workflow_hash: cfg.ci_cost_workflow_hash(),
+        image: cfg.effective_ci_image().to_string(),
+    };
+    assert!(read_step_result(&node_b, &key, "ci")
+        .unwrap()
+        .receipt
+        .is_some());
+    assert!(blockers(&node_b, &[]).is_empty());
+
+    // Flip one byte of the synced result on B: consumption must refuse it.
+    let path = node_b.join(format!("ci/{SHA}/{}/ci.yaml", key.dir_name()));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("finished_at: 205")
+            || text.contains("finished_at: '205'")
+            || text.contains("\"205\"")
+    );
+    let tampered = text.replace("205", "206");
+    std::fs::write(&path, tampered).unwrap();
+    assert_eq!(blockers(&node_b, &[]), vec!["executor-receipt-untrusted"]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn database_gate_reports_the_receipt_reason() {
+    let (root, store) = scratch("dbgate");
+    let good = keys("rk-good");
+    trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).unwrap();
+    let cfg = config(&store, &[]);
+    put_result(&store, &cfg, "ci", None);
+    let mut db = Database::new();
+    db.set_config(cfg.clone());
+    db.add_feature(feature("x"));
+    assert!(db
+        .check_merge_ready("x")
+        .contains(&"executor-receipt-missing"));
+    put_result(&store, &cfg, "ci", Some(receipt(&good, SHA)));
+    assert!(!db
+        .check_merge_ready("x")
+        .contains(&"executor-receipt-missing"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unknown_nodes_are_incomplete_coverage_not_revoked() {
+    let (root, store) = scratch("fleet");
+    let good = keys("rk-good");
+    let s = signer();
+    trust_executor(&store, "ctl", trusted(&good, &[]), &s).unwrap();
+    for id in ["node-a", "node-b"] {
+        crate::roster::write_entry(
+            &store,
+            &crate::roster::RosterEntry {
+                id: id.to_string(),
+                label: String::new(),
+                url: "u".to_string(),
+                pubkey: "ssh-ed25519 AAAA".to_string(),
+            },
+            &s,
+            "test: add peer",
+        )
+        .unwrap();
+    }
+    record_node(&store, "node-a", vec![good.id.clone()], 1, &s).unwrap();
+    let c = coverage(&store);
+    let standing = |c: &Coverage, id: &str| c.nodes.iter().find(|n| n.0 == id).unwrap().1;
+    assert_eq!(standing(&c, "node-a"), NodeStanding::Current);
+    assert_eq!(standing(&c, "node-b"), NodeStanding::Unknown);
+    assert!(!c.complete());
+    // Unknown is not a key revocation: the policy revoked nothing.
+    assert!(read_policy(&store).unwrap().revoked.is_empty());
+
+    // A policy change leaves the acknowledged node behind.
+    trust_executor(&store, "ctl", trusted(&keys("rk-two"), &[]), &s).unwrap();
+    assert_eq!(standing(&coverage(&store), "node-a"), NodeStanding::Behind);
+    // A node cannot acknowledge a generation that does not exist yet.
+    assert!(record_node(&store, "node-a", vec![], 9, &s).is_err());
+    record_node(&store, "node-a", vec![], 2, &s).unwrap();
+    record_node(&store, "node-b", vec![], 2, &s).unwrap();
+    assert!(coverage(&store).complete());
+    let _ = std::fs::remove_dir_all(&root);
+}

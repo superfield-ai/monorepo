@@ -873,6 +873,8 @@ fn slot_value(slot: &str) -> &'static str {
         "<VERDICT>" => "none",
         "<RISK>" => "5",
         "<RANK>" => "-1",
+        // `node executor-trust record --generation` takes a policy generation.
+        "<GENERATION>" => "1",
         // `--safe` and `--parallel` take an explicit true/false rather than
         // being valueless flags, so the slot is a real argument.
         "<SAFE>" | "<PARALLEL>" => "false",
