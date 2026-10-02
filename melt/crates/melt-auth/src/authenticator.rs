@@ -7,7 +7,7 @@
 //! once on every process (AUTH-C-026). Delegated tokens are single use: the first use records the token in the
 //! revocation table with an atomic insert, so a replay or a race has exactly one winner.
 
-use crate::token::{Claims, TokenError, TokenKind, Verifier};
+use crate::token::{Claims, TokenError, TokenKind, Verifier, CLOCK_SKEW_SECS};
 use melt_pg::{PgError, Pool};
 use std::collections::HashMap;
 use std::fmt;
@@ -205,9 +205,11 @@ impl RevocationStore {
         Ok(r.affected() == Some(1))
     }
 
-    /// Remove rows for tokens that have expired anyway. They can no longer verify, so nothing is lost.
+    /// Remove rows for tokens that have expired anyway. They can no longer verify, so nothing is lost. A verifier
+    /// whose clock runs behind could still accept a token for up to `CLOCK_SKEW_SECS` after its expiry, so a row
+    /// is kept that long past its token's expiry.
     pub fn purge_expired(&self, now: u64) -> Result<usize, PgError> {
-        let n = now.to_string();
+        let n = now.saturating_sub(CLOCK_SKEW_SECS).to_string();
         Ok(self
             .pool
             .get(self.wait)?

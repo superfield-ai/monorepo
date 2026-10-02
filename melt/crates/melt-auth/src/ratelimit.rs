@@ -59,6 +59,9 @@ struct Bucket {
     last: Instant,
 }
 
+/// The longest wait a limiter reports. About 136 years.
+const MAX_RETRY: Duration = Duration::from_secs(u32::MAX as u64);
+
 /// A token bucket per key.
 pub struct RateLimiter {
     cfg: BucketConfig,
@@ -88,9 +91,11 @@ impl RateLimiter {
             b.tokens -= 1.0;
             Decision::Allowed
         } else {
+            // A tiny refill rate makes the wait enormous or infinite. Cap it, since a panic here would
+            // take down whatever called the limiter.
             let wait = (1.0 - b.tokens) / self.cfg.refill_per_sec;
             Decision::Denied {
-                retry_after: Duration::from_secs_f64(wait),
+                retry_after: Duration::try_from_secs_f64(wait).unwrap_or(MAX_RETRY),
             }
         }
     }
@@ -175,7 +180,10 @@ impl FailureTracker {
         if now.saturating_duration_since(f.last) >= self.cfg.reset_after {
             return Decision::Allowed;
         }
-        let ready_at = f.last + self.delay_after(f.count);
+        let delay = self.delay_after(f.count);
+        let Some(ready_at) = f.last.checked_add(delay) else {
+            return Decision::Denied { retry_after: delay };
+        };
         if now >= ready_at {
             Decision::Allowed
         } else {
@@ -853,5 +861,41 @@ mod tests {
             Duration::from_secs(16),
             "the account wait, not the shorter address wait"
         );
+    }
+
+    #[test]
+    fn a_tiny_refill_rate_reports_a_capped_wait_instead_of_panicking() {
+        let t0 = Instant::now();
+        let l = RateLimiter::new(BucketConfig {
+            capacity: 1,
+            refill_per_sec: 1e-300,
+            max_keys: 10,
+        });
+        assert!(l.check("k", t0).is_allowed());
+        let Decision::Denied { retry_after } = l.check("k", t0) else {
+            panic!("the bucket is empty")
+        };
+        assert_eq!(retry_after, MAX_RETRY);
+    }
+
+    #[test]
+    fn a_clock_that_goes_backwards_never_shortens_the_failure_delay() {
+        let t0 = Instant::now() + Duration::from_secs(1000);
+        let g = FailureTracker::new(DelayConfig {
+            free_failures: 0,
+            base: Duration::from_secs(10),
+            max: Duration::from_secs(300),
+            ..DelayConfig::default()
+        });
+        g.record_failure("k", t0);
+        let Decision::Denied { retry_after } = g.check("k", t0) else {
+            panic!("delayed")
+        };
+        // A later failure stamped earlier must not move the clock back.
+        g.record_failure("k", t0 - Duration::from_secs(500));
+        let Decision::Denied { retry_after: after } = g.check("k", t0) else {
+            panic!("still delayed")
+        };
+        assert!(after >= retry_after, "{after:?} < {retry_after:?}");
     }
 }

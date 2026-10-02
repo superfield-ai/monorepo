@@ -274,9 +274,9 @@ impl SupportRecovery {
             "insert into recovery_approvals (request_id, operator, approved_at) values ($1::uuid, $2, $3::bigint) on conflict do nothing",
             &[Some(id), Some(&who.sub), Some(&now.to_string())],
         )?;
-        if stored.affected() != Some(1) {
-            return Err(FlowError::Weak("this operator has already approved"));
-        }
+        // A repeat approval adds nothing, and it still tries to finish. If an earlier call stored the approval and then
+        // failed in `finish`, a retry must not be locked out as "already approved".
+        let _repeat = stored.affected() != Some(1);
         let grant = self.finish(id)?;
         let status = self.status(id)?.ok_or(FlowError::Weak("no such request"))?;
         Ok((status, grant))
@@ -303,8 +303,10 @@ impl SupportRecovery {
         if approvals < self.required {
             return Ok(None);
         }
+        // Ready to complete. This entry says the attempt started. The outcome is recorded below, so racing callers
+        // that lose the claim do not leave a "completed" row for a grant they did not file.
         self.audit_entry(
-            "recovery.support.completed",
+            "recovery.support.completing",
             "system",
             &user_id,
             AuditResult::Allowed,
@@ -318,6 +320,13 @@ impl SupportRecovery {
                 &[Some(id), Some(&now.to_string())],
             )?;
             if claimed.affected() != Some(1) {
+                let _ = self.audit_entry(
+                    "recovery.support.completed",
+                    "system",
+                    &user_id,
+                    AuditResult::Denied,
+                    Some(format!("request {id}: another caller completed it first")),
+                );
                 return Ok(None);
             }
             let devices = self
@@ -331,6 +340,19 @@ impl SupportRecovery {
             c.query(
                 "update recovery_requests set grant_id = $2::uuid where id = $1::uuid",
                 &[Some(id), Some(&grant.id)],
+            )?;
+            // The old recovery shard must not outlive the recovery: whoever holds the lost phrase could otherwise
+            // take the account later. The person enrolls a new one after signing in with the grant.
+            c.query(
+                "delete from recovery_shards where user_id = $1",
+                &[Some(&user_id)],
+            )?;
+            self.audit_entry(
+                "recovery.support.completed",
+                "system",
+                &user_id,
+                AuditResult::Allowed,
+                Some(format!("request {id}, grant {}", grant.id)),
             )?;
             for d in &devices {
                 if self

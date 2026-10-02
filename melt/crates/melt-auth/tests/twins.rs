@@ -3,7 +3,9 @@
 use melt_auth::authenticator::{
     apply as apply_auth, AuthError, Authenticator, Environment, Principal, RevocationStore,
 };
-use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
+use melt_auth::token::{
+    generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier, CLOCK_SKEW_SECS,
+};
 use melt_auth::twins::{apply as apply_twins, TwinError, TwinTokens, SCOPE_ISSUE};
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
@@ -145,7 +147,7 @@ fn a_production_credential_is_useless_inside_a_twin() {
 }
 
 #[test]
-fn a_wrong_environment_never_consumes_or_caches_a_token() {
+fn a_wrong_environment_never_consumes_a_delegated_token() {
     let env = Env::new();
     // A delegated token minted inside a twin, presented to production first: refused without being burned.
     let (tok, claims) = env
@@ -401,4 +403,113 @@ fn twin_management_is_audited_first_and_refused_when_the_audit_store_is_down() {
         .rows[0][0]
         .clone();
     assert_eq!(n.as_deref(), Some("0"), "nothing was minted");
+}
+
+#[test]
+fn a_torn_down_twin_is_on_record_and_nothing_more_is_minted_for_it() {
+    let env = Env::new();
+    let alice = env.person(TokenKind::User, &[SCOPE_ISSUE, "sim:run"]);
+    let twins = env.twins();
+    twins
+        .issue(
+            &alice,
+            "twin-9",
+            TokenKind::User,
+            "requester",
+            &["sim:run"],
+            1800,
+        )
+        .unwrap();
+    assert_eq!(twins.teardown(&alice, "twin-9").unwrap(), 1);
+    // Tearing down again is harmless and revokes nothing new.
+    assert_eq!(twins.teardown(&alice, "twin-9").unwrap(), 0);
+
+    assert!(matches!(
+        twins.issue(
+            &alice,
+            "twin-9",
+            TokenKind::User,
+            "requester",
+            &["sim:run"],
+            1800
+        ),
+        Err(TwinError::Forbidden(_))
+    ));
+    // Other twins are unaffected.
+    assert!(twins
+        .issue(
+            &alice,
+            "twin-10",
+            TokenKind::User,
+            "requester",
+            &["sim:run"],
+            1800
+        )
+        .is_ok());
+    let mut admin =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let rows = admin
+        .query("select twin_id, torn_down_by from twin_teardowns", &[])
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("twin-9".to_string()),
+            Some("requester".to_string())
+        ]]
+    );
+}
+
+#[test]
+fn twin_token_rows_are_purged_only_after_the_skew_margin() {
+    let env = Env::new();
+    let alice = env.person(TokenKind::User, &[SCOPE_ISSUE]);
+    let twins = env.twins();
+    let (_, claims) = twins
+        .issue(&alice, "twin-p", TokenKind::User, "requester", &[], 600)
+        .unwrap();
+    assert_eq!(twins.purge_expired(claims.exp).unwrap(), 0);
+    assert_eq!(
+        twins.purge_expired(claims.exp + CLOCK_SKEW_SECS).unwrap(),
+        0
+    );
+    assert_eq!(
+        twins
+            .purge_expired(claims.exp + CLOCK_SKEW_SECS + 1)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_user_twin_token_seen_in_the_wrong_environment_is_refused_every_time() {
+    let env = Env::new();
+    let alice = env.person(TokenKind::User, &[SCOPE_ISSUE, "sim:run"]);
+    let (tok, claims) = env
+        .twins()
+        .issue(
+            &alice,
+            "twin-1",
+            TokenKind::User,
+            "requester",
+            &["sim:run"],
+            1800,
+        )
+        .unwrap();
+    let production = env.auth(Environment::Production);
+    for _ in 0..3 {
+        assert!(matches!(
+            production.authenticate(&tok),
+            Err(AuthError::Forbidden(_))
+        ));
+    }
+    // Revoking it changes nothing for production: still refused as forbidden, never as accepted from a cache.
+    RevocationStore::new(env.pool())
+        .revoke(&claims.jti, claims.exp, "test")
+        .unwrap();
+    assert!(matches!(
+        production.authenticate(&tok),
+        Err(AuthError::Forbidden(_)) | Err(AuthError::Revoked)
+    ));
 }

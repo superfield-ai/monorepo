@@ -454,6 +454,12 @@ fn racing_recoveries_with_the_right_phrase_produce_exactly_one_grant() {
     assert_eq!(wins, 1);
     assert_eq!(env.count("recovery_grants"), 1);
     assert_eq!(dev.revoked.lock().unwrap().len(), 1);
+    // One "succeeded" entry for the one grant. The five that lost the race are recorded as failed.
+    let audit = env.audit_actions();
+    let count = |want: &str| audit.iter().filter(|a| a.as_str() == want).count();
+    assert_eq!(count("recovery.succeeded:ada:allowed"), 1, "{audit:?}");
+    assert_eq!(count("recovery.verified:ada:allowed"), 6, "{audit:?}");
+    assert_eq!(count("recovery.failed:ada:denied"), 5, "{audit:?}");
 }
 
 #[test]
@@ -508,11 +514,11 @@ fn a_shard_replaced_while_a_recovery_is_in_flight_is_not_spent_by_it() {
     let env = Env::new();
     let svc = Arc::new(env.service(devices()));
     let old = enrolled(&env, &svc);
-    // Hold the recovery between verification and completion by stalling the success audit entry.
+    // Hold the recovery between verification and completion by stalling the verified audit entry.
     audit_admin(&env)
         .batch_execute(
             "create function stall() returns trigger language plpgsql as $$ begin perform pg_sleep(3); return new; end $$;
-             create trigger stall before insert on audit_log for each row when (new.action = 'recovery.succeeded') execute function stall();",
+             create trigger stall before insert on audit_log for each row when (new.action = 'recovery.verified') execute function stall();",
         )
         .unwrap();
     let racing = {
