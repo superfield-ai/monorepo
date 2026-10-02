@@ -1,0 +1,854 @@
+//! OTLP/HTTP receiver (blueprint OBS-P-001, OBS-P-003, OBS-D-001). Accepts standard OTLP traces and logs over
+//! HTTP, as protobuf or JSON, and hands them to a [`Sink`] such as the episodes [`Store`](crate::store::Store).
+//! Any tool that speaks OTLP can report into a Melt app with no collector in between.
+//!
+//! The wire types are the OpenTelemetry project's generated protobuf messages (`opentelemetry-proto`), decoded by
+//! `prost` and `serde_json`. The HTTP server is `tiny_http`. Nothing of either is rewritten here. [`Receiver::handle`]
+//! is transport-agnostic, so another HTTP server can route a request to it.
+//!
+//! Every request needs `Authorization: Bearer <token>` with a configured token. Anything else is refused with 401
+//! before the body is looked at. A malformed request is refused: unknown path 404, wrong method 405, unsupported
+//! content type or encoding 415, oversized body 413, undecodable body 400. A well formed request whose records
+//! cannot become valid rows is answered 200 with a partial success count, as the OTLP specification asks. When
+//! the sink cannot take the rows the answer is 503 with `Retry-After`, which an OTLP client treats as retryable,
+//! and nothing is written. The sink scrubs PII before it writes; the receiver stores nothing itself.
+
+use crate::exporter::Sink;
+use crate::model::{LogRow, Row, SpanRow};
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
+};
+use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
+use opentelemetry_proto::tonic::trace::v1::Span;
+use prost::Message;
+use serde_json::{json, Map, Value};
+use std::fmt::Write as _;
+use std::io::Read;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
+
+pub use crate::otlp::{LOGS_PATH, TRACES_PATH};
+
+pub const PROTOBUF: &str = "application/x-protobuf";
+pub const JSON: &str = "application/json";
+/// Largest request body, after decompression, that is accepted.
+pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ReceiverConfig {
+    /// Bearer tokens that may write. At least one, none empty.
+    pub bearer_tokens: Vec<String>,
+    /// Largest body, decompressed, in bytes.
+    pub max_body_bytes: usize,
+    /// Threads that take requests when the receiver serves its own listener.
+    pub workers: usize,
+}
+
+impl ReceiverConfig {
+    pub fn new(bearer_tokens: Vec<String>) -> ReceiverConfig {
+        ReceiverConfig {
+            bearer_tokens,
+            max_body_bytes: DEFAULT_MAX_BODY,
+            workers: 4,
+        }
+    }
+
+    /// Why this configuration cannot be used, or nothing.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.bearer_tokens.is_empty() {
+            problems.push("at least one bearer token is required".into());
+        }
+        if self.bearer_tokens.iter().any(|t| t.is_empty()) {
+            problems.push("a bearer token must not be empty".into());
+        }
+        if self.bearer_tokens.iter().any(|t| {
+            t.bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || !b.is_ascii())
+        }) {
+            problems.push("a bearer token must be printable ASCII without spaces".into());
+        }
+        if self.max_body_bytes == 0 {
+            problems.push("max_body_bytes must be larger than zero".into());
+        }
+        if self.workers == 0 {
+            problems.push("workers must be at least one".into());
+        }
+        problems
+    }
+}
+
+/// One HTTP request, as any server can present it. Header names are matched case-insensitively.
+#[derive(Debug, Clone, Default)]
+pub struct Request {
+    pub method: String,
+    /// Path with or without a query string.
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    fn refuse(status: u16, message: &str) -> Response {
+        Response {
+            status,
+            headers: vec![("Content-Type", JSON.into())],
+            body: json!({ "code": status, "message": message })
+                .to_string()
+                .into_bytes(),
+        }
+    }
+
+    fn with(mut self, name: &'static str, value: impl Into<String>) -> Response {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Traces,
+    Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Protobuf,
+    Json,
+}
+
+impl Encoding {
+    fn content_type(self) -> &'static str {
+        match self {
+            Encoding::Protobuf => PROTOBUF,
+            Encoding::Json => JSON,
+        }
+    }
+}
+
+/// The receiver. Share it across threads behind an `Arc`, or let [`Receiver::serve`] run it.
+pub struct Receiver {
+    sink: Mutex<Box<dyn Sink>>,
+    tokens: Vec<String>,
+    max_body: usize,
+    workers: usize,
+}
+
+impl Receiver {
+    pub fn new(sink: impl Sink, cfg: ReceiverConfig) -> Result<Receiver, String> {
+        let problems = cfg.problems();
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        Ok(Receiver {
+            sink: Mutex::new(Box::new(sink)),
+            tokens: cfg.bearer_tokens,
+            max_body: cfg.max_body_bytes,
+            workers: cfg.workers,
+        })
+    }
+
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body
+    }
+
+    fn authorized(&self, req: &Request) -> bool {
+        let Some(value) = req.header("authorization") else {
+            return false;
+        };
+        let Some((scheme, token)) = value.split_once(char::is_whitespace) else {
+            return false;
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return false;
+        }
+        let token = token.trim().as_bytes();
+        // Every token is compared, so timing does not say which one matched or how far it got.
+        let mut hit = false;
+        for t in &self.tokens {
+            hit |= bool::from(t.as_bytes().ct_eq(token));
+        }
+        hit
+    }
+
+    /// Answer one request. Never panics on hostile input.
+    pub fn handle(&self, req: &Request) -> Response {
+        if !self.authorized(req) {
+            return Response::refuse(401, "a valid bearer token is required")
+                .with("WWW-Authenticate", "Bearer");
+        }
+        let path = req.path.split(['?', '#']).next().unwrap_or("");
+        let signal = match path {
+            TRACES_PATH => Signal::Traces,
+            LOGS_PATH => Signal::Logs,
+            _ => return Response::refuse(404, "only /v1/traces and /v1/logs are served"),
+        };
+        if !req.method.eq_ignore_ascii_case("POST") {
+            return Response::refuse(405, "only POST is accepted").with("Allow", "POST");
+        }
+        let media = req
+            .header("content-type")
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let encoding = match media.as_str() {
+            PROTOBUF => Encoding::Protobuf,
+            JSON => Encoding::Json,
+            _ => {
+                return Response::refuse(
+                    415,
+                    "Content-Type must be application/x-protobuf or application/json",
+                )
+            }
+        };
+        if req.body.len() > self.max_body {
+            return Response::refuse(413, "request body is too large");
+        }
+        let body = match req
+            .header("content-encoding")
+            .unwrap_or("identity")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "identity" | "" => std::borrow::Cow::Borrowed(req.body.as_slice()),
+            "gzip" | "x-gzip" => {
+                let mut out = Vec::new();
+                let mut reader = flate2::read::GzDecoder::new(req.body.as_slice())
+                    .take(self.max_body as u64 + 1);
+                if reader.read_to_end(&mut out).is_err() {
+                    return Response::refuse(400, "body is not valid gzip");
+                }
+                if out.len() > self.max_body {
+                    return Response::refuse(413, "request body is too large");
+                }
+                std::borrow::Cow::Owned(out)
+            }
+            _ => return Response::refuse(415, "Content-Encoding must be gzip or absent"),
+        };
+        let decoded = match signal {
+            Signal::Traces => decode::<ExportTraceServiceRequest>(encoding, &body).map(|r| {
+                let mut rows = Rows::default();
+                rows.spans(&r);
+                rows
+            }),
+            Signal::Logs => decode::<ExportLogsServiceRequest>(encoding, &body).map(|r| {
+                let mut rows = Rows::default();
+                rows.logs(&r);
+                rows
+            }),
+        };
+        let mut rows = match decoded {
+            Ok(rows) => rows,
+            Err(error) => return Response::refuse(400, &format!("body is not OTLP: {error}")),
+        };
+        let delivery = {
+            let sink = self.sink.lock().unwrap_or_else(|p| p.into_inner());
+            sink.write(std::mem::take(&mut rows.rows))
+        };
+        if !delivery.retry.is_empty() {
+            let why = delivery.error.unwrap_or_else(|| "sink unavailable".into());
+            return Response::refuse(503, &format!("telemetry store unavailable: {why}"))
+                .with("Retry-After", "1");
+        }
+        if delivery.rejected > 0 {
+            rows.rejected += delivery.rejected;
+            rows.reason("the store refused the row");
+        }
+        let (rejected, message) = (rows.rejected as i64, rows.reasons.join("; "));
+        let body = match (signal, encoding) {
+            (Signal::Traces, _) => {
+                let resp = ExportTraceServiceResponse {
+                    partial_success: (rejected > 0).then_some(ExportTracePartialSuccess {
+                        rejected_spans: rejected,
+                        error_message: message,
+                    }),
+                };
+                match encoding {
+                    Encoding::Protobuf => resp.encode_to_vec(),
+                    Encoding::Json => json_body(&resp, resp.partial_success.is_some()),
+                }
+            }
+            (Signal::Logs, _) => {
+                let resp = ExportLogsServiceResponse {
+                    partial_success: (rejected > 0).then_some(ExportLogsPartialSuccess {
+                        rejected_log_records: rejected,
+                        error_message: message,
+                    }),
+                };
+                match encoding {
+                    Encoding::Protobuf => resp.encode_to_vec(),
+                    Encoding::Json => json_body(&resp, resp.partial_success.is_some()),
+                }
+            }
+        };
+        Response {
+            status: 200,
+            headers: vec![("Content-Type", encoding.content_type().into())],
+            body,
+        }
+    }
+
+    /// Serve this receiver on `listener` with the configured worker threads. Dropping the [`Server`] stops it.
+    pub fn serve(self, listener: TcpListener) -> Result<Server, String> {
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let server =
+            Arc::new(tiny_http::Server::from_listener(listener, None).map_err(|e| e.to_string())?);
+        let workers = self.workers;
+        let receiver = Arc::new(self);
+        let threads = (0..workers)
+            .map(|_| {
+                let server = server.clone();
+                let receiver = receiver.clone();
+                std::thread::spawn(move || {
+                    while let Ok(request) = server.recv() {
+                        receiver.respond(request);
+                    }
+                })
+            })
+            .collect();
+        Ok(Server {
+            server,
+            threads,
+            addr,
+        })
+    }
+
+    fn respond(&self, mut request: tiny_http::Request) {
+        let too_large = request.body_length().is_some_and(|len| len > self.max_body);
+        let response = if too_large {
+            Response::refuse(413, "request body is too large")
+        } else {
+            let mut body = Vec::new();
+            let read = request
+                .as_reader()
+                .take(self.max_body as u64 + 1)
+                .read_to_end(&mut body);
+            match read {
+                Err(_) => Response::refuse(400, "request body could not be read"),
+                Ok(_) if body.len() > self.max_body => {
+                    Response::refuse(413, "request body is too large")
+                }
+                Ok(_) => self.handle(&Request {
+                    method: request.method().as_str().to_string(),
+                    path: request.url().to_string(),
+                    headers: request
+                        .headers()
+                        .iter()
+                        .map(|h| (h.field.as_str().to_string(), h.value.to_string()))
+                        .collect(),
+                    body,
+                }),
+            }
+        };
+        let mut out = tiny_http::Response::from_data(response.body)
+            .with_status_code(response.status)
+            .with_header(
+                tiny_http::Header::from_bytes("Connection", "close").expect("static header"),
+            );
+        for (name, value) in response.headers {
+            if let Ok(header) = tiny_http::Header::from_bytes(name, value) {
+                out = out.with_header(header);
+            }
+        }
+        let _ = request.respond(out);
+    }
+}
+
+/// A running receiver. Stops when dropped.
+pub struct Server {
+    server: Arc<tiny_http::Server>,
+    threads: Vec<JoinHandle<()>>,
+    addr: SocketAddr,
+}
+
+impl Server {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// `http://host:port`, ready for an [`OtlpHttpConfig`](crate::otlp::OtlpHttpConfig) endpoint.
+    pub fn endpoint(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        for _ in &self.threads {
+            self.server.unblock();
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A full success is `{}` in JSON, as the OTLP specification shows it, never `{"partialSuccess": null}`.
+fn json_body<T: serde::Serialize>(resp: &T, partial: bool) -> Vec<u8> {
+    if partial {
+        serde_json::to_vec(resp).unwrap_or_default()
+    } else {
+        b"{}".to_vec()
+    }
+}
+
+fn decode<T: Message + Default + serde::de::DeserializeOwned>(
+    encoding: Encoding,
+    body: &[u8],
+) -> Result<T, String> {
+    match encoding {
+        Encoding::Protobuf => T::decode(body).map_err(|e| e.to_string()),
+        Encoding::Json => serde_json::from_slice(body).map_err(|e| e.to_string()),
+    }
+}
+
+/// Rows built from one request, with how many records could not become valid rows and why.
+#[derive(Default)]
+struct Rows {
+    rows: Vec<Row>,
+    rejected: usize,
+    reasons: Vec<String>,
+}
+
+impl Rows {
+    fn reason(&mut self, why: &str) {
+        if self.reasons.len() < 5 && !self.reasons.iter().any(|r| r == why) {
+            self.reasons.push(why.to_string());
+        }
+    }
+
+    fn push(&mut self, row: Row) {
+        match row.validate() {
+            Ok(()) => self.rows.push(row),
+            Err(invalid) => {
+                self.rejected += 1;
+                self.reason(invalid.0);
+            }
+        }
+    }
+
+    fn spans(&mut self, req: &ExportTraceServiceRequest) {
+        for rs in &req.resource_spans {
+            let resource = resource_json(rs.resource.as_ref().map(|r| r.attributes.as_slice()));
+            for ss in &rs.scope_spans {
+                let scope = scope_attributes(ss.scope.as_ref());
+                for span in &ss.spans {
+                    self.push(Row::Span(span_row(span, &resource, &scope)));
+                }
+            }
+        }
+    }
+
+    fn logs(&mut self, req: &ExportLogsServiceRequest) {
+        for rl in &req.resource_logs {
+            let resource = resource_json(rl.resource.as_ref().map(|r| r.attributes.as_slice()));
+            for sl in &rl.scope_logs {
+                let scope = scope_attributes(sl.scope.as_ref());
+                for record in &sl.log_records {
+                    self.push(Row::Log(log_row(record, &resource, &scope)));
+                }
+            }
+        }
+    }
+}
+
+fn resource_json(attributes: Option<&[KeyValue]>) -> Value {
+    attributes.map(attributes_json).unwrap_or_else(|| json!({}))
+}
+
+/// `otel.scope.name` and `otel.scope.version`, the way the collector flattens an instrumentation scope.
+fn scope_attributes(
+    scope: Option<&opentelemetry_proto::tonic::common::v1::InstrumentationScope>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(scope) = scope {
+        if !scope.name.is_empty() {
+            out.insert("otel.scope.name".into(), json!(scope.name));
+        }
+        if !scope.version.is_empty() {
+            out.insert("otel.scope.version".into(), json!(scope.version));
+        }
+        for (k, v) in attributes_map(&scope.attributes) {
+            out.entry(k).or_insert(v);
+        }
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+fn optional_id(bytes: &[u8]) -> Option<String> {
+    (!bytes.is_empty()).then(|| hex(bytes))
+}
+
+fn small(n: i32) -> i16 {
+    i16::try_from(n).unwrap_or(i16::MAX)
+}
+
+fn nanos(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// The OTLP `AnyValue` as JSON. Bytes travel as base64, the way the OTLP JSON mapping encodes them.
+pub fn any_value_json(v: &AnyValue) -> Value {
+    use base64::Engine as _;
+    match &v.value {
+        // A string-table index only means something inside a profiles dictionary, which traces and logs never carry.
+        None | Some(any_value::Value::StringValueStrindex(_)) => Value::Null,
+        Some(any_value::Value::StringValue(s)) => json!(s),
+        Some(any_value::Value::BoolValue(b)) => json!(b),
+        Some(any_value::Value::IntValue(i)) => json!(i),
+        Some(any_value::Value::DoubleValue(d)) => json!(d),
+        Some(any_value::Value::ArrayValue(a)) => {
+            Value::Array(a.values.iter().map(any_value_json).collect())
+        }
+        Some(any_value::Value::KvlistValue(kv)) => attributes_json(&kv.values),
+        Some(any_value::Value::BytesValue(b)) => {
+            json!(base64::engine::general_purpose::STANDARD.encode(b))
+        }
+    }
+}
+
+fn attributes_map(kvs: &[KeyValue]) -> Map<String, Value> {
+    kvs.iter()
+        .map(|kv| {
+            (
+                kv.key.clone(),
+                kv.value.as_ref().map(any_value_json).unwrap_or(Value::Null),
+            )
+        })
+        .collect()
+}
+
+/// An OTLP attribute list as one JSON object. A repeated key keeps its last value.
+pub fn attributes_json(kvs: &[KeyValue]) -> Value {
+    Value::Object(attributes_map(kvs))
+}
+
+fn with_scope(mut attrs: Map<String, Value>, scope: &Map<String, Value>) -> Value {
+    for (k, v) in scope {
+        attrs.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    Value::Object(attrs)
+}
+
+fn span_row(span: &Span, resource: &Value, scope: &Map<String, Value>) -> SpanRow {
+    let mut attrs = attributes_map(&span.attributes);
+    if !span.links.is_empty() {
+        let links: Vec<Value> = span
+            .links
+            .iter()
+            .map(|l| {
+                json!({
+                    "trace_id": hex(&l.trace_id),
+                    "span_id": hex(&l.span_id),
+                    "attributes": attributes_json(&l.attributes),
+                })
+            })
+            .collect();
+        attrs.insert("otel.links".into(), Value::Array(links));
+    }
+    let events: Vec<Value> = span
+        .events
+        .iter()
+        .map(|e| {
+            json!({
+                "name": e.name,
+                "time_unix_nano": nanos(e.time_unix_nano),
+                "attributes": attributes_json(&e.attributes),
+            })
+        })
+        .collect();
+    let status = span.status.as_ref();
+    SpanRow {
+        trace_id: hex(&span.trace_id),
+        span_id: hex(&span.span_id),
+        parent_span_id: optional_id(&span.parent_span_id),
+        name: span.name.clone(),
+        kind: small(span.kind),
+        start_unix_nano: nanos(span.start_time_unix_nano),
+        end_unix_nano: nanos(span.end_time_unix_nano),
+        status_code: small(status.map(|s| s.code).unwrap_or(0)),
+        status_message: status.map(|s| s.message.clone()).filter(|m| !m.is_empty()),
+        attributes: with_scope(attrs, scope),
+        resource: resource.clone(),
+        events: Value::Array(events),
+    }
+}
+
+/// `SEVERITY_NUMBER_WARN2` becomes `WARN2`.
+fn severity_name(n: i32) -> String {
+    SeverityNumber::try_from(n)
+        .map(|s| {
+            s.as_str_name()
+                .trim_start_matches("SEVERITY_NUMBER_")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn log_row(record: &LogRecord, resource: &Value, scope: &Map<String, Value>) -> LogRow {
+    let mut attrs = attributes_map(&record.attributes);
+    if !record.event_name.is_empty() {
+        attrs
+            .entry("event.name".to_string())
+            .or_insert_with(|| json!(record.event_name));
+    }
+    let time = match (record.time_unix_nano, record.observed_time_unix_nano) {
+        (0, 0) => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| nanos(d.as_nanos().min(u64::MAX as u128) as u64))
+            .unwrap_or(0),
+        (0, observed) => nanos(observed),
+        (time, _) => nanos(time),
+    };
+    // An unspecified severity is stored as INFO, so the row stays within the OTLP range the store accepts.
+    let severity_number = if record.severity_number == 0 {
+        SeverityNumber::Info as i32
+    } else {
+        record.severity_number
+    };
+    let severity_text = if record.severity_text.is_empty() {
+        severity_name(severity_number)
+    } else {
+        record.severity_text.clone()
+    };
+    let body = match record.body.as_ref().map(|b| &b.value) {
+        None | Some(None) => String::new(),
+        Some(Some(any_value::Value::StringValue(s))) => s.clone(),
+        Some(Some(_)) => any_value_json(record.body.as_ref().expect("checked")).to_string(),
+    };
+    LogRow {
+        time_unix_nano: time,
+        severity_number: small(severity_number),
+        severity_text,
+        body,
+        trace_id: optional_id(&record.trace_id),
+        span_id: optional_id(&record.span_id),
+        attributes: with_scope(attrs, scope),
+        resource: resource.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exporter::Delivery;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValueList};
+
+    struct Discard;
+    impl Sink for Discard {
+        fn write(&self, _rows: Vec<Row>) -> Delivery {
+            Delivery::default()
+        }
+    }
+
+    fn kv(key: &str, value: any_value::Value) -> KeyValue {
+        KeyValue {
+            key: key.into(),
+            value: Some(AnyValue { value: Some(value) }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn any_values_map_to_json() {
+        use any_value::Value as V;
+        assert_eq!(any_value_json(&AnyValue { value: None }), Value::Null);
+        assert_eq!(
+            any_value_json(&AnyValue {
+                value: Some(V::BytesValue(vec![0xff, 0x00]))
+            }),
+            json!("/wA=")
+        );
+        let nested = AnyValue {
+            value: Some(V::KvlistValue(KeyValueList {
+                values: vec![kv(
+                    "list",
+                    V::ArrayValue(ArrayValue {
+                        values: vec![
+                            AnyValue {
+                                value: Some(V::IntValue(-3)),
+                            },
+                            AnyValue {
+                                value: Some(V::DoubleValue(0.5)),
+                            },
+                            AnyValue {
+                                value: Some(V::BoolValue(true)),
+                            },
+                        ],
+                    }),
+                )],
+            })),
+        };
+        assert_eq!(any_value_json(&nested), json!({ "list": [-3, 0.5, true] }));
+        assert_eq!(
+            attributes_json(&[kv("a", V::IntValue(1)), kv("a", V::IntValue(2))]),
+            json!({ "a": 2 })
+        );
+    }
+
+    #[test]
+    fn log_defaults_follow_the_collector() {
+        let record = LogRecord {
+            observed_time_unix_nano: 77,
+            body: Some(AnyValue {
+                value: Some(any_value::Value::IntValue(4)),
+            }),
+            event_name: "boot".into(),
+            ..LogRecord::default()
+        };
+        let row = log_row(&record, &json!({}), &Map::new());
+        assert_eq!(row.time_unix_nano, 77);
+        assert_eq!(row.severity_number, 9);
+        assert_eq!(row.severity_text, "INFO");
+        assert_eq!(row.body, "4");
+        assert_eq!(row.attributes, json!({ "event.name": "boot" }));
+        assert_eq!(row.trace_id, None);
+        assert!(row.validate().is_ok());
+        let now = log_row(&LogRecord::default(), &json!({}), &Map::new());
+        assert!(now.time_unix_nano > 1_600_000_000_000_000_000);
+        assert_eq!(severity_name(18), "ERROR2");
+        assert_eq!(severity_name(99), "");
+    }
+
+    #[test]
+    fn span_rows_keep_ids_scope_links_and_events() {
+        let span = Span {
+            trace_id: vec![0xab; 16],
+            span_id: vec![0x01; 8],
+            parent_span_id: vec![],
+            name: "GET /".into(),
+            kind: 2,
+            start_time_unix_nano: 10,
+            end_time_unix_nano: 20,
+            status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+                code: 2,
+                message: "boom".into(),
+            }),
+            links: vec![opentelemetry_proto::tonic::trace::v1::span::Link {
+                trace_id: vec![0xcd; 16],
+                span_id: vec![0x02; 8],
+                ..Default::default()
+            }],
+            events: vec![opentelemetry_proto::tonic::trace::v1::span::Event {
+                time_unix_nano: 15,
+                name: "retry".into(),
+                attributes: vec![kv("n", any_value::Value::IntValue(1))],
+                dropped_attributes_count: 0,
+            }],
+            attributes: vec![kv(
+                "otel.scope.name",
+                any_value::Value::StringValue("mine".into()),
+            )],
+            ..Default::default()
+        };
+        let mut scope = Map::new();
+        scope.insert("otel.scope.name".into(), json!("lib"));
+        scope.insert("otel.scope.version".into(), json!("1"));
+        let row = span_row(&span, &json!({ "service.name": "t" }), &scope);
+        assert_eq!(row.trace_id, "ab".repeat(16));
+        assert_eq!(row.span_id, "01".repeat(8));
+        assert_eq!(row.parent_span_id, None);
+        assert_eq!(row.status_code, 2);
+        assert_eq!(row.status_message.as_deref(), Some("boom"));
+        assert_eq!(
+            row.attributes["otel.scope.name"],
+            json!("mine"),
+            "the span's own attribute wins"
+        );
+        assert_eq!(row.attributes["otel.scope.version"], json!("1"));
+        assert_eq!(
+            row.attributes["otel.links"][0]["trace_id"],
+            json!("cd".repeat(16))
+        );
+        assert_eq!(
+            row.events,
+            json!([{ "name": "retry", "time_unix_nano": 15, "attributes": { "n": 1 } }])
+        );
+        assert!(row.validate().is_ok());
+        let huge = Span {
+            start_time_unix_nano: u64::MAX,
+            kind: 70_000,
+            ..span.clone()
+        };
+        let row = span_row(&huge, &json!({}), &Map::new());
+        assert_eq!(row.start_unix_nano, i64::MAX);
+        assert!(
+            row.validate().is_err(),
+            "out of range values are rejected, never wrapped"
+        );
+    }
+
+    #[test]
+    fn bad_configuration_is_refused() {
+        let mut cfg = ReceiverConfig::new(vec![]);
+        assert!(!cfg.problems().is_empty());
+        assert!(Receiver::new(Discard, cfg.clone()).is_err());
+        cfg.bearer_tokens = vec!["".into()];
+        assert!(cfg.problems().iter().any(|p| p.contains("empty")));
+        cfg.bearer_tokens = vec!["has space".into()];
+        assert!(cfg.problems().iter().any(|p| p.contains("printable")));
+        cfg.bearer_tokens = vec!["ok-token".into()];
+        cfg.max_body_bytes = 0;
+        assert!(cfg.problems().iter().any(|p| p.contains("max_body")));
+        cfg.max_body_bytes = 10;
+        cfg.workers = 0;
+        assert!(cfg.problems().iter().any(|p| p.contains("workers")));
+        cfg.workers = 1;
+        assert!(cfg.problems().is_empty());
+        assert!(Receiver::new(Discard, cfg).is_ok());
+    }
+
+    #[test]
+    fn authorization_header_forms() {
+        let r =
+            Receiver::new(Discard, ReceiverConfig::new(vec!["a1".into(), "b2".into()])).unwrap();
+        let req = |value: &str| Request {
+            method: "POST".into(),
+            path: TRACES_PATH.into(),
+            headers: vec![("Authorization".into(), value.into())],
+            body: vec![],
+        };
+        assert!(r.authorized(&req("Bearer a1")));
+        assert!(r.authorized(&req("bearer  b2 ")));
+        assert!(!r.authorized(&req("Bearer a")));
+        assert!(!r.authorized(&req("Bearer a1x")));
+        assert!(!r.authorized(&req("Basic a1")));
+        assert!(!r.authorized(&req("a1")));
+        assert!(!r.authorized(&Request::default()));
+    }
+}

@@ -9,7 +9,7 @@
 //!
 //! Built so far: `model` (OTLP-shaped rows and validation), `scrub` (PII removal at the sink),
 //! `store` (the `episodes` schema and batch insert), `exporter` (buffered, bounded, never blocks the app), and
-//! `otlp` (the OTLP/HTTP sink for the exporter).
+//! `otlp` (the OTLP/HTTP sink for the exporter), and `receiver` (the OTLP/HTTP receiver that writes to the store).
 //! `bridge` turns `tracing` spans and events into rows, `trace` carries W3C trace context and the SQL query tag,
 //! and `probe` runs external probes.
 //! Not built yet: the cross-tier trace query, the analysis cursor, and the browser error endpoint.
@@ -19,6 +19,7 @@ pub mod exporter;
 pub mod model;
 pub mod otlp;
 pub mod probe;
+pub mod receiver;
 pub mod scrub;
 pub mod store;
 pub mod trace;
