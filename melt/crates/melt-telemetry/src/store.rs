@@ -1,5 +1,6 @@
 //! The `episodes` store on `melt-pg`. The schema and batch logic live in `anomaly::store`.
 
+use anomaly::query::TraceQuery;
 use anomaly::store::{Database, Session, StoreError};
 use anomaly::{model::Row, store as inner};
 use melt_pg::{Connection, PgError, Pool};
@@ -24,6 +25,15 @@ impl Session for PgSession<'_> {
         let rows = self.0.query(sql, params).map_err(map_err)?;
         Ok(rows.affected().unwrap_or(0) as usize)
     }
+
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[Option<&str>],
+    ) -> Result<Vec<Vec<Option<String>>>, StoreError> {
+        // `melt-pg` binds every result column in text format, which is what `anomaly`'s SQL expects.
+        Ok(self.0.query(sql, params).map_err(map_err)?.rows)
+    }
 }
 
 struct PooledSession<P>(P);
@@ -35,6 +45,14 @@ impl<P: DerefMut<Target = Connection>> Session for PooledSession<P> {
 
     fn execute_params(&mut self, sql: &str, params: &[Option<&str>]) -> Result<usize, StoreError> {
         PgSession(&mut self.0).execute_params(sql, params)
+    }
+
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[Option<&str>],
+    ) -> Result<Vec<Vec<Option<String>>>, StoreError> {
+        PgSession(&mut self.0).query(sql, params)
     }
 }
 
@@ -57,6 +75,12 @@ pub fn apply(admin: &mut Connection, app_role: &str) -> Result<(), PgError> {
         },
         None => PgError::Protocol(e.message),
     })
+}
+
+/// The cross-tier trace query on `melt-pg`. `pool` connects as a role that may read `episodes`; a role
+/// without that grant is refused by the query, not by this constructor.
+pub fn trace_query(pool: Pool) -> TraceQuery {
+    TraceQuery::new(Box::new(PgDatabase(pool)))
 }
 
 pub struct Store {

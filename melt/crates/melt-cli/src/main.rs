@@ -1,4 +1,4 @@
-//! `melt` command line. Today: `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, and `melt fixtures check`.
+//! `melt` command line. Today: `melt new`, `melt migrate`, `melt check` (the ledger and the architecture lints), `melt runbook validate|emit`, `melt new-upgrade`, `melt doctor`, `melt lint-tests`, `melt fixtures check`, and `melt telemetry trace` (one trace's spans and logs).
 
 mod arch;
 mod doctor;
@@ -10,6 +10,7 @@ mod new;
 mod prune_cmd;
 mod runbook;
 mod runbook_run;
+mod telemetry_cmd;
 
 use ledger::{counts, parse, problems, Status};
 use std::path::Path;
@@ -166,6 +167,26 @@ fn main() -> ExitCode {
                 print!("{text}")
             })
         }
+        Some("telemetry") => {
+            let config = melt_core::Config::from_env();
+            let scopes: Vec<String> = std::env::var("MELT_OPERATOR_SCOPES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            match telemetry_cmd::cli(&args[1..], &config, &scopes) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err((code, msg)) => {
+                    eprintln!("error: {msg}");
+                    ExitCode::from(code)
+                }
+            }
+        }
         Some("doctor") => {
             let root = args.get(1).map(String::as_str).unwrap_or(".");
             let found = doctor::check(Path::new(root), &doctor::path_dirs());
@@ -221,7 +242,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry trace <trace-id> [--tenant T]"
     );
     ExitCode::from(2)
 }
