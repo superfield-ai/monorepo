@@ -1,6 +1,7 @@
 //! Platform development server. The API edge runs on melt-http. It spawns a Git worker as a
 //! separate process and reaches it over melt-quic with mutual TLS. The worker holds no token.
 
+mod discovery;
 mod edge;
 mod keys;
 mod pki;
