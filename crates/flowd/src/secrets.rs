@@ -88,11 +88,17 @@ pub struct SecretGrant {
     /// (this module's own doc comment; [`validate_grants`] enforces it).
     pub project: String,
     pub source: SecretSource,
+    /// Optional RFC3339 UTC expiry. Absent means the grant never expires;
+    /// present, a grant at or past it (or with an unreadable date) is not
+    /// honored when a step resolves its grants.
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 impl SecretGrant {
-    fn matches(&self, name: &str, step_id: &str, project: &str) -> bool {
-        self.name == name
+    fn matches(&self, name: &str, step_id: &str, project: &str, now: u64) -> bool {
+        crate::policy::not_expired(self.expires_at.as_deref(), now)
+            && self.name == name
             && (self.step.is_empty() || self.step == step_id)
             && (self.project == "*" || self.project == project)
     }
@@ -177,9 +183,29 @@ pub fn resolve(
     requested: &[String],
     grants: &[SecretGrant],
 ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
+    resolve_at(
+        step_id,
+        project,
+        requested,
+        grants,
+        crate::control_plane::unix_now(),
+    )
+}
+
+/// [`resolve`] with an injected clock (unix seconds), so expiry is testable.
+pub fn resolve_at(
+    step_id: &str,
+    project: &str,
+    requested: &[String],
+    grants: &[SecretGrant],
+    now: u64,
+) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
     let mut resolved = Vec::new();
     for name in requested {
-        let Some(grant) = grants.iter().find(|g| g.matches(name, step_id, project)) else {
+        let Some(grant) = grants
+            .iter()
+            .find(|g| g.matches(name, step_id, project, now))
+        else {
             return Err(SecretResolveError::Refused(format!(
                 "step '{step_id}' declares secret '{name}', which is not granted on this node \
                  for project '{project}'.\n  Grant it in /etc/flowd/config.yaml:\n    \
@@ -372,6 +398,7 @@ mod tests {
             source: SecretSource::File {
                 file: path.to_path_buf(),
             },
+            expires_at: None,
         }
     }
 
@@ -386,6 +413,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         let err = validate_grants(&grants).unwrap_err();
         assert!(err.contains("registry-token"), "{err}");
@@ -401,6 +429,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         assert!(validate_grants(&grants).is_ok());
     }
@@ -414,6 +443,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         assert!(validate_grants(&grants).is_ok());
     }
@@ -606,6 +636,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "FLOWD_SECRETS_TEST_ENV_TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         let resolved = resolve("publish", "ctl", &["npm-token".to_string()], &grants).unwrap();
         assert_eq!(resolved[0].value, "env-value");
@@ -725,5 +756,42 @@ mod tests {
         let printed = format!("{secret:?}");
         assert!(!printed.contains("s3cr3t-value"), "{printed}");
         assert!(printed.contains("registry-token"), "{printed}");
+    }
+
+    // --- `expires_at` ---
+
+    const T2030: u64 = 1_893_456_000; // 2030-01-01T00:00:00Z
+
+    fn env_grant(expires_at: Option<&str>) -> Vec<SecretGrant> {
+        vec![SecretGrant {
+            name: "npm-token".to_string(),
+            step: String::new(),
+            project: "ctl".to_string(),
+            source: SecretSource::EnvVar {
+                env_var: "FLOWD_SECRETS_TEST_EXPIRY_TOKEN".to_string(),
+            },
+            expires_at: expires_at.map(String::from),
+        }]
+    }
+
+    #[test]
+    fn an_unexpired_secret_grant_is_honored_and_an_expired_one_is_refused() {
+        std::env::set_var("FLOWD_SECRETS_TEST_EXPIRY_TOKEN", "v");
+        let req = ["npm-token".to_string()];
+        let grants = env_grant(Some("2030-01-01T00:00:00Z"));
+        let ok = resolve_at("publish", "ctl", &req, &grants, T2030 - 1).unwrap();
+        assert_eq!(ok[0].value, "v");
+        match resolve_at("publish", "ctl", &req, &grants, T2030) {
+            Err(SecretResolveError::Refused(m)) => assert!(m.contains("not granted"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_secret_grant_with_no_expiry_never_expires_and_a_bad_date_fails_closed() {
+        std::env::set_var("FLOWD_SECRETS_TEST_EXPIRY_TOKEN", "v");
+        let req = ["npm-token".to_string()];
+        assert!(resolve_at("publish", "ctl", &req, &env_grant(None), u64::MAX / 2).is_ok());
+        assert!(resolve_at("publish", "ctl", &req, &env_grant(Some("later")), 0).is_err());
     }
 }

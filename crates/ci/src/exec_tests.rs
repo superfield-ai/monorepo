@@ -1022,6 +1022,7 @@ use forge_core::FlowExpect;
         let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: "fetch".to_string(),
+            expires_at: None,
         }]);
 
         let report = match ci_exec(&request_with_grants(
@@ -1055,6 +1056,7 @@ use forge_core::FlowExpect;
             test_flowd(vec![forge_flowd::capability::CapabilityGrant {
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "some-other-step".to_string(),
+                expires_at: None,
             }]);
         let refused = match ci_exec(&request_with_grants(
             &repo,
@@ -1147,10 +1149,12 @@ use forge_core::FlowExpect;
             forge_flowd::capability::CapabilityGrant {
                 capability: forge_flowd::capability::ContainerCapability::NestedContainers,
                 step: String::new(),
+                expires_at: None,
             },
             forge_flowd::capability::CapabilityGrant {
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: String::new(),
+                expires_at: None,
             },
         ]);
 
@@ -1178,6 +1182,7 @@ use forge_core::FlowExpect;
         let network_only_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }]);
         let ungranted = RunExecutor.run_full_env_with_grants(
             &step,
@@ -1244,6 +1249,7 @@ use forge_core::FlowExpect;
         let grants_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }]);
         let populated = match ci_exec(&request_with_grants(
             &repo,

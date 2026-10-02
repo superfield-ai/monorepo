@@ -165,6 +165,16 @@ fn fix_stanza(uid: u32, project: &str, command: &str, feature_id: &str) -> Strin
     )
 }
 
+/// Whether a grant with this optional `expires_at` is still live at `now`
+/// (unix seconds). No expiry never expires; an unparseable one fails closed,
+/// the same as `match_policy`.
+pub fn not_expired(expires_at: Option<&str>, now: u64) -> bool {
+    match expires_at {
+        None => true,
+        Some(s) => matches!(parse_rfc3339_to_unix(s), Ok(expiry) if expiry > now),
+    }
+}
+
 /// Parse an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, optionally with
 /// fractional seconds) into unix seconds. No external date/time crate is a
 /// dependency of this crate (or the workspace) — this repo's own

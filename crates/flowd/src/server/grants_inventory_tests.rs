@@ -182,3 +182,75 @@ fn grants_list_over_the_socket_returns_the_inventory() {
     let (_, rows) = done(response);
     assert_eq!(rows.len(), 3 + 1 + 2 + 1);
 }
+
+/// The listing over the real socket path, with a session store: an operator
+/// token authorized for `grants.list` is served, a bogus token is refused.
+#[test]
+fn session_routed_grants_list_serves_the_bootstrap_operator_token() {
+    let f = fixture();
+    let (store, boot) = crate::bootstrap::bootstrap_operator("giv-installation", "root-operator");
+    let mut ctx = f.ctx.clone();
+    ctx.legacy_listener_mode = Some(crate::config::LegacyListenerMode::SessionRouted);
+    ctx.session_store = Some(store);
+    let roots = ServerRoots {
+        run_root: f._dir.path().join("run"),
+        cache_root: f._dir.path().join("cache"),
+        default_proxy: None,
+        profile: Default::default(),
+        log_root: f._dir.path().join("logs"),
+    };
+    let ask = |token: &str| {
+        let (mut client, server_side) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (grants, ctx, roots) = (f.grants.clone(), ctx.clone(), roots.clone());
+        let handle = std::thread::spawn(move || {
+            handle_connection(server_side, &grants, &roots, &ctx).unwrap();
+        });
+        let request = GrantsListRequest {
+            protocol: wire::PROTOCOL_VERSION,
+            kind: "grants_list".to_string(),
+            session_token: Some(token.to_string()),
+        };
+        wire::write_frame(&mut client, &serde_json::to_vec(&request).unwrap()).unwrap();
+        let response: GrantsListResponse =
+            serde_json::from_slice(&wire::read_frame(&mut client).unwrap()).unwrap();
+        handle.join().unwrap();
+        response
+    };
+    let (_, rows) = done(ask(boot.bearer_token.as_str()));
+    assert_eq!(rows.len(), 7);
+    assert!(
+        matches!(ask("not-a-token"), GrantsListResponse::Refused { .. }),
+        "a bad token must be refused in session-routed mode"
+    );
+}
+
+/// Every literal action name `server.rs` passes to `authenticate_and_authorize`
+/// is held by the bootstrap operator, so a new route cannot ship with an action
+/// the operator session lacks.
+#[test]
+fn every_action_the_server_authorizes_is_in_the_operator_vocabulary() {
+    let source = include_str!("../server.rs");
+    let marker = "authenticate_and_authorize(";
+    let mut actions = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find(marker) {
+        rest = &rest[at + marker.len()..];
+        let call: String = rest.chars().take(120).collect();
+        let quoted: Vec<&str> = call.split('"').collect();
+        if quoted.len() >= 3 {
+            actions.push(quoted[1].to_string());
+        }
+    }
+    for expected in ["run.submit", "gate.perform", "grants.list"] {
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "scan lost {expected}: {actions:?}"
+        );
+    }
+    let (store, boot) = crate::bootstrap::bootstrap_operator("giv-vocab", "root-operator");
+    for action in &actions {
+        store
+            .authenticate_and_authorize(boot.bearer_token.as_str(), action, None)
+            .unwrap_or_else(|e| panic!("operator lacks {action}: {e:?}"));
+    }
+}

@@ -161,7 +161,7 @@ pub fn build_inventory(
             name,
             "*".to_string(),
             g.step.clone(),
-            None,
+            g.expires_at.clone(),
             detail,
         );
     }
@@ -190,7 +190,7 @@ pub fn build_inventory(
             g.name.clone(),
             g.project.clone(),
             g.step.clone(),
-            None,
+            g.expires_at.clone(),
             format!("source {source}"),
         );
     }
@@ -272,5 +272,61 @@ pub fn resolve(
     GrantsListResponse::Done {
         policy_generation,
         grants,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::ContainerCapability;
+
+    #[test]
+    fn capability_and_secret_rows_show_their_expiry_and_default_to_never() {
+        let caps = vec![
+            CapabilityGrant {
+                capability: ContainerCapability::Network,
+                step: String::new(),
+                expires_at: Some("2031-02-03T04:05:06Z".to_string()),
+            },
+            CapabilityGrant {
+                capability: ContainerCapability::NestedContainers,
+                step: String::new(),
+                expires_at: None,
+            },
+        ];
+        let secrets = vec![SecretGrant {
+            name: "tok".to_string(),
+            step: String::new(),
+            project: "*".to_string(),
+            source: SecretSource::EnvVar {
+                env_var: "X".to_string(),
+            },
+            expires_at: Some("2032-01-01T00:00:00Z".to_string()),
+        }];
+        let (_, rows) = build_inventory(&caps, &[], &secrets, &[], None);
+        assert_eq!(rows[0].expires_at.as_deref(), Some("2031-02-03T04:05:06Z"));
+        assert_eq!(rows[1].expires_at, None);
+        assert_eq!(rows[2].expires_at.as_deref(), Some("2032-01-01T00:00:00Z"));
+        let table = render_table("G", &rows);
+        assert!(table.contains("2031-02-03T04:05:06Z"), "{table}");
+        assert!(table.contains("2032-01-01T00:00:00Z"), "{table}");
+        assert!(table.contains("never"), "{table}");
+    }
+
+    #[test]
+    fn expires_at_parses_from_operator_config_yaml() {
+        let config: crate::config::FlowdConfig = serde_saphyr::from_str(
+            "capability_grants:\n  - capability: network\n    expires_at: 2031-02-03T04:05:06Z\n  - capability: nested_containers\nsecret_grants:\n  - name: t\n    project: \"*\"\n    source: { env_var: X }\n    expires_at: 2032-01-01T00:00:00Z\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.capability_grants[0].expires_at.as_deref(),
+            Some("2031-02-03T04:05:06Z")
+        );
+        assert_eq!(config.capability_grants[1].expires_at, None);
+        assert_eq!(
+            config.secret_grants[0].expires_at.as_deref(),
+            Some("2032-01-01T00:00:00Z")
+        );
     }
 }
