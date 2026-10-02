@@ -12,3 +12,6 @@ serde_json = "1"
 # scalar. Resolves to the 1.1.0 already in Cargo.lock, so nothing new arrives.
 serde-saphyr = "1"
 forge-flowd-protocol = { path = "../flowd-protocol" }
+# Ed25519 verification of executor receipts at the merge gate
+# (`executor-trust-receipts`); the same ring flowd already signs with.
+ring = "0.17"

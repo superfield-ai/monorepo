@@ -11,6 +11,7 @@ pub mod config;
 mod config_keys;
 mod dag;
 mod db;
+pub mod executor_trust;
 pub mod exit;
 mod lease_batch;
 pub mod migrate;

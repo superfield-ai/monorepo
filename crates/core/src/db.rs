@@ -838,13 +838,16 @@ impl Database {
         } else {
             self.required_step_results(feature_id, required)
         };
-        dag::check_merge_ready(
+        let mut reasons = dag::check_merge_ready(
             &self.features,
             feature_id,
             self.config.ci_require_test_evidence.value,
             required,
             &steps_at,
-        )
+        );
+        let f = self.features.get(feature_id);
+        reasons.extend(crate::executor_trust::feature_blockers(&self.config, f));
+        reasons
     }
 
     /// For each name in `required`, the result recorded at this feature's

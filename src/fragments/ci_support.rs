@@ -507,6 +507,14 @@ fn run_node_command(
             }
         }
 
+        NodeCommands::ExecutorTrust { action } => {
+            let Some(store) = config.store_path.clone() else {
+                println!("No plan store resolved for this invocation.");
+                return CommandOutcome::refused();
+            };
+            executor_trust_command(&store, action, &forge_core::node::Signer::for_config(config))
+        }
+
         NodeCommands::ReleaseAgentClaims { agent } => {
             let Some(self_node) = node_id_or_refuse(&key_path) else {
                 return CommandOutcome::refused();
@@ -1722,6 +1730,96 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
             } else {
                 CommandOutcome::failed()
             }
+        }
+    }
+}
+
+/// `forgectl node executor-trust`: the operator surface over
+/// `forge_core::executor_trust`.
+fn executor_trust_command(
+    store: &std::path::Path,
+    action: crate::ExecutorTrustAction,
+    signer: &forge_core::node::Signer,
+) -> CommandOutcome {
+    use crate::ExecutorTrustAction as A;
+    use forge_core::executor_trust as et;
+    let done = |r: Result<et::TrustPolicy, String>| match r {
+        Ok(p) => {
+            println!("Executor trust policy is at generation {}.", p.generation);
+            CommandOutcome::ok()
+        }
+        Err(why) => {
+            eprintln!("Error: {why}");
+            CommandOutcome::failed()
+        }
+    };
+    match action {
+        A::Show => {
+            match et::read_policy(store) {
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    return CommandOutcome::failed();
+                }
+                Ok(None) => println!("No executor trust policy configured; the gate does not ask for receipts."),
+                Ok(Some(p)) => {
+                    println!("project {} generation {}", p.project_id, p.generation);
+                    for e in &p.executors {
+                        println!("  trusted {} profiles [{}]", e.key_id, e.allowed_profiles.join(", "));
+                    }
+                    for r in &p.revoked {
+                        println!("  revoked {} ({})", r.key_id, r.reason);
+                    }
+                }
+            }
+            CommandOutcome::ok()
+        }
+        A::Trust { project, key_id, public_key, profiles } => done(et::trust_executor(
+            store,
+            &project,
+            forge_flowd_protocol::TrustedExecutor { key_id, public_key, allowed_profiles: profiles },
+            signer,
+        )),
+        A::Revoke { key_id, reason } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            done(et::revoke_executor(store, &key_id, &reason, now, signer))
+        }
+        A::Record { node, authorities, generation } => {
+            match et::record_node(store, &node, authorities, generation, signer) {
+                Ok(e) => {
+                    println!("Recorded {}: generation {}.", e.node, e.acknowledged_generation);
+                    CommandOutcome::ok()
+                }
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    CommandOutcome::failed()
+                }
+            }
+        }
+        A::Fleet => {
+            let c = match et::coverage(store) {
+                Ok(c) => c,
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    return CommandOutcome::failed();
+                }
+            };
+            println!("policy generation {}", c.generation);
+            for (id, standing, entry) in &c.nodes {
+                let label = match standing {
+                    et::NodeStanding::Current => "current",
+                    et::NodeStanding::Behind => "behind",
+                    et::NodeStanding::Unknown => "unknown (not heard from)",
+                };
+                let ack = entry.as_ref().map(|e| e.acknowledged_generation).unwrap_or(0);
+                println!("  {id}: {label} ack {ack}");
+            }
+            if !c.complete() {
+                println!("coverage incomplete");
+            }
+            CommandOutcome::ok()
         }
     }
 }
