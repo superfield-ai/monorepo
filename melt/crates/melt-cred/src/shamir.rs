@@ -113,12 +113,15 @@ pub fn split(
         .map(|s| {
             let raw = Zeroizing::new(Vec::<u8>::from(&s));
             let index = raw[0];
-            let body = format!(
+            // Every piece of share text is wiped when it is dropped. The share polynomial inside `blahaj` is not,
+            // and this crate cannot reach it.
+            let data = Zeroizing::new(URL_SAFE_NO_PAD.encode(&raw[1..]));
+            let body = Zeroizing::new(format!(
                 "{PREFIX}:{set}:{threshold}:{shares}:{index}:{}",
-                URL_SAFE_NO_PAD.encode(&raw[1..])
-            );
+                data.as_str()
+            ));
             let check = check_of(&body);
-            Zeroizing::new(format!("{body}:{check}"))
+            Zeroizing::new(format!("{}:{check}", body.as_str()))
         })
         .collect();
     Ok(out)
@@ -208,9 +211,8 @@ pub fn recover(texts: &[&str]) -> Result<Zeroizing<Vec<u8>>, ShamirError> {
         return Err(ShamirError::WrongSecret);
     }
     distinct.sort_by_key(|p| p.index);
-    let take: Vec<Share> = distinct
+    let shares: Vec<Share> = distinct
         .iter()
-        .take(usize::from(threshold))
         .map(|p| {
             let mut raw = vec![p.index];
             raw.extend_from_slice(&p.data);
@@ -219,20 +221,40 @@ pub fn recover(texts: &[&str]) -> Result<Zeroizing<Vec<u8>>, ShamirError> {
             share.map_err(|_| ShamirError::Malformed(0))
         })
         .collect::<Result<_, _>>()?;
-    let payload =
-        Zeroizing::new(
-            Sharks(threshold)
-                .recover(&take)
-                .map_err(|_| ShamirError::TooFew {
-                    have: take.len(),
-                    need: usize::from(threshold),
-                })?,
-        );
-    let (secret, tag) = payload.split_at(payload.len() - VERIFIER);
-    if tag != verifier(secret) {
-        return Err(ShamirError::WrongSecret);
+    // With exactly M shares there is one way to rebuild. With more, a forged share at a distinct index must not block a
+    // rebuild that M good shares can make, so try M-subsets until one passes the verifier. The tries are capped.
+    let m = usize::from(threshold);
+    let mut picks: Vec<usize> = (0..m).collect();
+    for _ in 0..MAX_SUBSET_TRIES {
+        let subset: Vec<Share> = picks.iter().map(|&i| shares[i].clone()).collect();
+        if let Ok(payload) = Sharks(threshold).recover(&subset) {
+            let payload = Zeroizing::new(payload);
+            let (secret, tag) = payload.split_at(payload.len() - VERIFIER);
+            if tag == verifier(secret) {
+                return Ok(Zeroizing::new(secret.to_vec()));
+            }
+        }
+        if !next_combination(&mut picks, shares.len()) {
+            break;
+        }
     }
-    Ok(Zeroizing::new(secret.to_vec()))
+    Err(ShamirError::WrongSecret)
+}
+
+/// The most subsets `recover` tries. C(12, 6) is 924, so any realistic custody group is covered in full.
+const MAX_SUBSET_TRIES: usize = 2000;
+
+/// Advance `picks`, a sorted list of indexes below `n`, to the next combination in lexicographic order.
+fn next_combination(picks: &mut [usize], n: usize) -> bool {
+    let k = picks.len();
+    let Some(i) = (0..k).rev().find(|&i| picks[i] < n - (k - i)) else {
+        return false;
+    };
+    picks[i] += 1;
+    for j in i + 1..k {
+        picks[j] = picks[j - 1] + 1;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -299,6 +321,17 @@ mod tests {
         assert_ne!(a[0].as_str(), b[0].as_str());
         let dump = a.iter().map(|s| s.as_str()).collect::<String>();
         assert!(!dump.contains(&URL_SAFE_NO_PAD.encode(secret)));
+        // Look inside the shares, not only at their text: no share's decoded data holds the plain payload or any
+        // run of the secret.
+        for share in &a {
+            let data = URL_SAFE_NO_PAD
+                .decode(share.split(':').nth(5).unwrap())
+                .unwrap();
+            assert!(
+                !data.windows(8).any(|w| w == &secret[..8]),
+                "a share holds the secret in the clear"
+            );
+        }
         // One share of a 2-of-3 split says nothing that a share of a different secret would not.
         let other = split(&[9u8; 32], 2, 3).unwrap();
         let data_len = |s: &Zeroizing<String>| s.rsplit(':').nth(1).unwrap().len();
@@ -499,17 +532,32 @@ mod tests {
     }
 
     #[test]
-    fn extra_shares_are_used_in_index_order_so_a_bad_late_share_does_not_matter() {
+    fn a_forged_extra_share_does_not_block_a_rebuild_that_enough_good_shares_can_make() {
         let secret = b"another secret value".to_vec();
         let shares = split(&secret, 3, 5).unwrap();
         let s = refs(&shares);
-        // Index 5 carries altered data with a valid checksum. It is offered first, but the lowest three indexes are used.
+        // Index 5 carries altered data with a valid checksum.
         let bad_five = forge(s[4], |f| {
             let mut data = URL_SAFE_NO_PAD.decode(&f[5]).unwrap();
             data[0] ^= 0xff;
             f[5] = URL_SAFE_NO_PAD.encode(data);
         });
         assert_eq!(*recover(&[&bad_five, s[0], s[1], s[2]]).unwrap(), secret);
+        // A forged share at a LOW index does not block it either: the rebuild finds the good subset.
+        let bad_one = forge(s[0], |f| {
+            let mut data = URL_SAFE_NO_PAD.decode(&f[5]).unwrap();
+            data[0] ^= 0x55;
+            f[5] = URL_SAFE_NO_PAD.encode(data);
+        });
+        assert_eq!(
+            *recover(&[&bad_one, s[1], s[2], s[3], s[4]]).unwrap(),
+            secret
+        );
+        // With only three offered, one of them forged, there is no good subset.
+        assert_eq!(
+            recover(&[&bad_one, s[1], s[2]]).unwrap_err(),
+            ShamirError::WrongSecret
+        );
         // Offered as one of only three, it is used and the verifier refuses.
         assert_eq!(
             recover(&[&bad_five, s[0], s[1]]).unwrap_err(),

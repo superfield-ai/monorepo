@@ -94,11 +94,17 @@ pub fn parse(text: &str) -> Result<Vec<(u32, [u8; KEY_LEN])>, KeyFileError> {
 }
 
 /// Read and check a key file, then build a [`Kms`] from it.
+///
+/// A symlink to the file is followed, because a Kubernetes Secret volume presents each key as one. The path is
+/// resolved first, then the resolved path is opened with `O_NOFOLLOW`, so a link swapped in after the resolution is
+/// refused. Every check (regular file, mode, owner) runs on the opened descriptor of the final file, so a link
+/// cannot make a loose file look safe.
 pub fn load(path: &Path) -> Result<Kms, KeyFileError> {
+    let resolved = fs::canonicalize(path)?;
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
+        .open(&resolved)
         .map_err(|e| {
             if e.raw_os_error() == Some(libc::ELOOP) {
                 KeyFileError::NotRegular
@@ -138,8 +144,18 @@ pub fn generate(path: &Path, version: u32) -> Result<(), KeyFileError> {
         .mode(0o600)
         .open(path)?;
     let body = Zeroizing::new(format!("# melt master keys. One per line: <version>:<hex>. Keep this file mode 0600.\n{version}:{}\n", hex.as_str()));
-    f.write_all(body.as_bytes())?;
-    f.sync_all()?;
+    let written = f.write_all(body.as_bytes()).and_then(|()| f.sync_all());
+    if let Err(e) = written {
+        // A partial file would make the next run refuse because the file exists. Remove it.
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(e.into());
+    }
+    drop(f);
+    // Make the new directory entry durable too, so a crash cannot leave a key that is not in the directory.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::File::open(parent).and_then(|d| d.sync_all())?;
+    }
     Ok(())
 }
 
@@ -217,15 +233,29 @@ mod tests {
     }
 
     #[test]
-    fn symlinks_and_directories_are_refused() {
+    fn a_symlink_to_a_good_file_loads_and_one_to_a_loose_file_does_not() {
+        // The shape of a Kubernetes Secret volume: `key -> ..data/key`, where `..data` is itself a link.
         let d = scratch("link");
         let real = d.join("real");
         write(&real, &format!("1:{HEX_A}\n"), 0o600);
         let link = d.join("link");
         symlink(&real, &link).unwrap();
-        assert!(matches!(load(&link), Err(KeyFileError::NotRegular)));
+        assert!(load(&link).is_ok(), "a link to a 0600 file of ours loads");
+        let hop = d.join("hop");
+        symlink(&link, &hop).unwrap();
+        assert!(load(&hop).is_ok(), "so does a chain of links");
+        // The checks run on the final file, so a link cannot launder a loose one.
+        write(&real, &format!("1:{HEX_A}\n"), 0o644);
+        assert!(matches!(
+            load(&link),
+            Err(KeyFileError::TooPermissive(0o644))
+        ));
+        // Directories and missing targets are still refused.
         assert!(matches!(load(&d), Err(KeyFileError::NotRegular)));
         assert!(matches!(load(&d.join("missing")), Err(KeyFileError::Io(_))));
+        let dangling = d.join("dangling");
+        symlink(d.join("nowhere"), &dangling).unwrap();
+        assert!(matches!(load(&dangling), Err(KeyFileError::Io(_))));
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -191,19 +191,36 @@ fn justifications_are_encrypted_in_the_audit_store() {
         !all.contains("quarterly review") && !all.contains("churned"),
         "no plaintext reason at rest: {all}"
     );
-    let stored = c
+    let row = c
         .query(
-            "select justification from audit_log where action = 'read'",
+            "select justification, action, actor_id, resource_type, resource_id from audit_log where action = 'read'",
             &[],
         )
         .unwrap()
-        .rows[0][0]
-        .clone()
-        .unwrap();
+        .rows[0]
+        .clone();
+    let stored = row[0].clone().unwrap();
+    let field = |i: usize| row[i].clone().unwrap();
     assert_eq!(
-        env.audit.open_justification(&stored).unwrap(),
+        env.audit
+            .open_justification(&stored, &field(1), &field(2), &field(3), &field(4))
+            .unwrap(),
         "quarterly review of churned accounts"
     );
+    // A justification copied onto another row does not open there: the row is part of what was sealed.
+    for (action, actor, resource_type, resource_id) in [
+        ("update", field(2), field(3), field(4)),
+        ("read", "someone-else".to_string(), field(3), field(4)),
+        ("read", field(2), "other-type".to_string(), field(4)),
+        ("read", field(2), field(3), "another-id".to_string()),
+    ] {
+        assert!(
+            env.audit
+                .open_justification(&stored, action, &actor, &resource_type, &resource_id)
+                .is_err(),
+            "{action} {actor} {resource_type} {resource_id}"
+        );
+    }
 }
 
 #[test]

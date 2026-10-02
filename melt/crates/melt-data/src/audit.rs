@@ -65,6 +65,24 @@ impl From<KmsError> for AuditError {
     }
 }
 
+/// The authenticated context for a sealed justification. Each part carries its length, so two different rows cannot
+/// produce the same context by moving a separator.
+fn justification_context(
+    action: &str,
+    actor_id: &str,
+    resource_type: &str,
+    resource_id: &str,
+) -> String {
+    let part = |s: &str| format!("{}:{s}", s.len());
+    format!(
+        "audit/justification|{}|{}|{}|{}",
+        part(action),
+        part(actor_id),
+        part(resource_type),
+        part(resource_id)
+    )
+}
+
 pub struct AuditLog {
     pool: Pool,
     kms: Arc<Kms>,
@@ -84,10 +102,11 @@ impl AuditLog {
     /// Write one entry, synchronously. No batching, so the entry exists before the caller proceeds.
     pub fn record(&self, e: &AuditEntry) -> Result<(), AuditError> {
         let justification = match &e.justification {
-            Some(j) => Some(
-                self.kms
-                    .encrypt(AUDIT_KEY_ID, "audit/justification", j.as_bytes())?,
-            ),
+            Some(j) => Some(self.kms.encrypt(
+                AUDIT_KEY_ID,
+                &justification_context(&e.action, &e.actor_id, &e.resource_type, &e.resource_id),
+                j.as_bytes(),
+            )?),
             None => None,
         };
         let mut c = self.pool.get(self.wait)?;
@@ -98,11 +117,22 @@ impl AuditLog {
         Ok(())
     }
 
-    /// Open a stored justification. For the operators who hold the audit key.
-    pub fn open_justification(&self, envelope: &str) -> Result<String, KmsError> {
-        let plain = self
-            .kms
-            .decrypt(AUDIT_KEY_ID, "audit/justification", envelope)?;
+    /// Open a stored justification. For the operators who hold the audit key. The row's `action`, `actor_id`,
+    /// `resource_type`, and `resource_id` are part of what was sealed, so a justification copied onto another row
+    /// does not open.
+    pub fn open_justification(
+        &self,
+        envelope: &str,
+        action: &str,
+        actor_id: &str,
+        resource_type: &str,
+        resource_id: &str,
+    ) -> Result<String, KmsError> {
+        let plain = self.kms.decrypt(
+            AUDIT_KEY_ID,
+            &justification_context(action, actor_id, resource_type, resource_id),
+            envelope,
+        )?;
         String::from_utf8(plain.to_vec()).map_err(|_| KmsError::DecryptFailed)
     }
 }
