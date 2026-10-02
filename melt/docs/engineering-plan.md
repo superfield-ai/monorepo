@@ -86,7 +86,7 @@ Mixed crates keep a module boundary at each line below, so extraction later is a
 ### 3b. What that means for the sibling repos
 
 - ccsd, anomaly, and fastenv are each thinner today than what melt needs. melt's versions become the fuller implementations. If a sibling is later made canonical, it is extracted from melt, not merged into.
-- anomaly is its own crate in this repository, decided 2 October 2026. `melt-telemetry` becomes a thin adapter that imports it, and `melt-probe` moves into it. Until the extraction feature lands, `melt-telemetry` and `melt-probe` remain here.
+- anomaly is its own crate in this repository (`anomaly/crates/anomaly`), decided 2 October 2026. `melt-telemetry` is now a thin adapter that imports it, and the `melt-probe` code lives in `anomaly::probe`. `melt-probe` no longer exists.
 - ctl already has flowd and workctl. `melt-flow` speaks their protocol and stays compatible. The process parts of `melt-cli` restate forgectl's job in melt's shape.
 - blueprint stays the spec. `melt-cli check` is the enforcement tool it lacks.
 - wham is imported, not rewritten. It is the only sibling melt links.

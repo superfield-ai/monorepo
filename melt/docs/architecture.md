@@ -18,7 +18,7 @@ Sibling repos are read, not linked. melt takes their designs and rewrites what i
 |---|---|---|---|
 | `melt-runtime` | fastenv | OCI images, per-task isolation, resource limits | Firecracker microVMs, jailer, eBPF host monitoring |
 | `melt-cred` | ccsd | leases, revocation, audit, approval | multi-process guards, remote identity, out-of-band leak monitoring |
-| `melt-telemetry`, `melt-probe` | anomaly (no repo yet) | OTLP, external probes | nothing yet, since melt writes the first version |
+| `melt-telemetry` (adapter) | anomaly (`anomaly/crates/anomaly`, includes the probes) | OTLP, external probes | the `anomaly` crate, the only sibling link Melt may make |
 | `melt-flow` | ctl flowd and workctl | the wire protocol, so workctl can drive melt | forgectl, the plan store, CI sweeps |
 | `melt-queue`, `melt-worker` | blueprint rules | every rule as a test | rules that do not fit, listed with a reason |
 

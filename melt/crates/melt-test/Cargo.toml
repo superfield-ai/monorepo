@@ -7,5 +7,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-melt-telemetry = { path = "../melt-telemetry" }
+anomaly = { path = "../../../anomaly/crates/anomaly" }
 serde_json = "1"
