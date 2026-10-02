@@ -36,7 +36,11 @@ impl Session for FakeSession<'_> {
         if params.contains(&Some("bad")) {
             return Err(StoreError::new(Some("22P02".into()), "bad input"));
         }
-        let rows = if sql.contains("spans") { 12 } else { 8 };
+        let rows = if sql.contains("spans") {
+            anomaly::store::SPAN_COLS
+        } else {
+            anomaly::store::LOG_COLS
+        };
         let n = params.len() / rows.max(1);
         let n = if sql.starts_with("insert") { n } else { 1 };
         self.0.log.lock().unwrap().inserts += n;

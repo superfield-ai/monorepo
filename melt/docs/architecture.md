@@ -41,7 +41,7 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | `melt-quic` | built | Internal transport on quinn and rustls with mutual TLS, trace context on every stream, and streaming bodies. |
 | `melt-queue` | built | Single table Postgres task queue. |
 | `melt-worker` | built | API only worker loop and process spawning. |
-| `melt-telemetry` | partial | Tracing facade and direct Postgres exporter. OTLP receiver and on disk store are pending. |
+| `melt-telemetry` | partial | Tracing facade, direct Postgres exporter, and the dev loop collector (`melt-collector`: the anomaly OTLP/HTTP receiver on `melt-pg`, tenant-bound tokens, bounded retention; see `docs/loop-collector.md`). The on disk store and the cross-tier trace query are pending. |
 | `melt-probe` | partial | Probe core. API, HTTP, and Chromium transports are pending. |
 | `melt-etl` | built | Journaled resumable ingestion with an IMAP adapter. |
 | `melt-ui` | stub | Server driven UI and HTML rendering are pending. |

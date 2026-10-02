@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "melt-collector"
+path = "src/bin/melt-collector.rs"
+
 [dependencies]
 anomaly = { path = "../../../anomaly/crates/anomaly" }
 melt-core = { path = "../melt-core" }

@@ -50,5 +50,34 @@ services:
       db:
         condition: service_healthy
 
+  collector:
+    # The dev loop's OTLP/HTTP collector: docs/loop-collector.md.
+    #   docker compose run --rm collector seed    # once, as the admin
+    #   docker compose up -d collector            # then serve
+    # The tokens below are for a laptop. A deployment mounts a Secret at
+    # MELT_COLLECTOR_CREDENTIALS_FILE instead.
+    image: rust:1
+    working_dir: /app
+    environment:
+      MELT_DB_HOST: db
+      MELT_DB_PORT: "5432"
+      MELT_DB_USER: superfield
+      MELT_DB_PASSWORD: superfield
+      MELT_DB_NAME: superfield
+      MELT_COLLECTOR_APP_ROLE: superfield
+      MELT_COLLECTOR_LISTEN: 0.0.0.0:4318
+      MELT_COLLECTOR_CREDENTIALS: loop-dev:dev-loop-token,loop-ci:ci-loop-token
+      MELT_COLLECTOR_RETENTION: 72h
+      CARGO_TARGET_DIR: /tmp/target
+    ports:
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - .:/app:ro
+    entrypoint: ["cargo", "run", "--quiet", "-p", "melt-telemetry", "--bin", "melt-collector", "--"]
+    command: ["serve"]
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
   pgdata:
