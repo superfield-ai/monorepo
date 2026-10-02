@@ -519,6 +519,7 @@
         let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }]);
         set_ci_command_with_capabilities(&mut db_granted, probe, &["network"], &granted_socket);
         let granted_msg = run_ci(&mut db_granted, "x").unwrap();
@@ -601,6 +602,7 @@
         let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }]);
         set_ci_command_with_cache(
             &mut db_populate,

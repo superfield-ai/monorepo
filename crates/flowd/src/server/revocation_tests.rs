@@ -27,6 +27,7 @@ fn grants(dir: &std::path::Path) -> NodeGrants {
             step: String::new(),
             project: "ctl".to_string(),
             source: crate::secrets::SecretSource::File { file: path },
+            expires_at: None,
         }],
     }
 }

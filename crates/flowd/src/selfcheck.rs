@@ -1096,6 +1096,7 @@ mod tests {
             source: SecretSource::File {
                 file: path.to_path_buf(),
             },
+            expires_at: None,
         }
     }
 
@@ -1183,6 +1184,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "NPM_TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         assert!(check_secret_env_vars(&grants, |name| name == "NPM_TOKEN").is_ok());
     }
@@ -1199,6 +1201,7 @@ mod tests {
             source: SecretSource::EnvVar {
                 env_var: "NPM_TOKEN".to_string(),
             },
+            expires_at: None,
         }];
         let err = check_secret_env_vars(&grants, |_| false).unwrap_err();
         assert!(err.message.contains("npm-token"), "{}", err.message);

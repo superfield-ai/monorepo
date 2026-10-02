@@ -60,6 +60,7 @@ impl ScratchFlowd {
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "granted".to_string(),
+                expires_at: None,
             }],
             // `flowd-network-egress`: a bare `network` capability grant is
             // not enough on its own any more — a matching `NetworkGrant` is

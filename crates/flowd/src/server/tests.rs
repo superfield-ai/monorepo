@@ -201,6 +201,7 @@ fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_ne
     let grants = vec![CapabilityGrant {
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }];
     let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
     let network_grant = NetworkGrant {
@@ -244,6 +245,7 @@ fn a_granted_network_capability_with_no_network_grant_sets_the_egress_network_bu
     let grants = vec![CapabilityGrant {
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }];
     let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
     let cfg = apply_granted_capabilities(
@@ -265,6 +267,7 @@ fn a_granted_image_capability_replaces_the_sandbox_image() {
     let grants = vec![CapabilityGrant {
         capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
         step: "push-image".to_string(),
+        expires_at: None,
     }];
     let granted = capability::resolve("push-image", &["image".to_string()], &grants).unwrap();
     let cfg = apply_granted_capabilities(
@@ -285,6 +288,7 @@ fn a_granted_docker_arg_capability_is_appended() {
     let grants = vec![CapabilityGrant {
         capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
         step: String::new(),
+        expires_at: None,
     }];
     let granted = capability::resolve("build", &["docker_arg".to_string()], &grants).unwrap();
     let cfg = apply_granted_capabilities(
@@ -312,6 +316,7 @@ fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
     let grants = vec![CapabilityGrant {
         capability: ContainerCapability::NestedContainers,
         step: String::new(),
+        expires_at: None,
     }];
     let granted =
         capability::resolve("build", &["nested_containers".to_string()], &grants).unwrap();
@@ -364,6 +369,7 @@ fn a_capability_with_no_container_is_refused() {
         vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
             step: String::new(),
@@ -458,6 +464,7 @@ fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
         vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
             step: String::new(),
@@ -500,6 +507,7 @@ fn regression_a_partially_granted_set_still_refuses_the_whole_set() {
     let grants = node_grants(vec![CapabilityGrant {
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }]);
     let request = base_request(
         "fetch",
@@ -532,6 +540,7 @@ fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming
     let grants = node_grants(vec![CapabilityGrant {
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }]);
     assert!(
         grants.network_grants.is_empty(),
@@ -596,6 +605,7 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
     let capability_grants = vec![CapabilityGrant {
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }];
     let mut request = base_request(
         "fetch",
@@ -768,6 +778,7 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
         vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
             step: String::new(),
@@ -857,6 +868,7 @@ fn secret_file_grant(
             step: String::new(),
             project: project.to_string(),
             source: crate::secrets::SecretSource::File { file: path.clone() },
+            expires_at: None,
         },
         path,
     )
@@ -951,6 +963,7 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
     let capability_grants = vec![CapabilityGrant {
         capability: ContainerCapability::Network,
         step: String::new(),
+        expires_at: None,
     }];
     let network_grants = vec![NetworkGrant {
         step: String::new(),
@@ -1403,6 +1416,7 @@ fn a_granted_dry_run_request_answers_would_run_with_the_built_sandbox() {
         vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }],
         vec![NetworkGrant {
             step: String::new(),

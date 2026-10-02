@@ -174,11 +174,18 @@ pub struct CapabilityGrant {
     /// The step id this grant applies to; empty grants it to every step.
     #[serde(default)]
     pub step: String,
+    /// Optional RFC3339 UTC expiry. Absent means the grant never expires;
+    /// present, a grant at or past it (or with an unreadable date) is not
+    /// honored when a step resolves its grants.
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 impl CapabilityGrant {
-    fn matches(&self, capability: &ContainerCapability, step_id: &str) -> bool {
-        self.capability.same_kind(capability) && (self.step.is_empty() || self.step == step_id)
+    fn matches(&self, capability: &ContainerCapability, step_id: &str, now: u64) -> bool {
+        self.capability.same_kind(capability)
+            && (self.step.is_empty() || self.step == step_id)
+            && crate::policy::not_expired(self.expires_at.as_deref(), now)
     }
 }
 
@@ -243,6 +250,16 @@ pub fn resolve(
     requested: &[String],
     grants: &[CapabilityGrant],
 ) -> Result<Granted, String> {
+    resolve_at(step_id, requested, grants, crate::control_plane::unix_now())
+}
+
+/// [`resolve`] with an injected clock (unix seconds), so expiry is testable.
+pub fn resolve_at(
+    step_id: &str,
+    requested: &[String],
+    grants: &[CapabilityGrant],
+    now: u64,
+) -> Result<Granted, String> {
     let mut capabilities = Vec::new();
     for name in requested {
         let Some(capability) = ContainerCapability::parse(name) else {
@@ -252,7 +269,7 @@ pub fn resolve(
                 known_capability_names()
             ));
         };
-        let Some(grant) = grants.iter().find(|g| g.matches(&capability, step_id)) else {
+        let Some(grant) = grants.iter().find(|g| g.matches(&capability, step_id, now)) else {
             return Err(format!(
                 "step '{step_id}' declares capability '{capability}', which is not granted on \
                  this node.\n  Grant it in /etc/flowd/config.yaml:\n    capability_grants:\n      \
@@ -326,6 +343,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: String::new(),
+            expires_at: None,
         }];
         let granted = resolve("fetch", &["network".to_string()], &grants).unwrap();
         assert!(granted.network());
@@ -338,6 +356,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: "fetch".to_string(),
+            expires_at: None,
         }];
         assert!(resolve("fetch", &["network".to_string()], &grants)
             .unwrap()
@@ -351,6 +370,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::Network,
             step: "fetch".to_string(),
+            expires_at: None,
         }];
         let err = resolve(
             "fetch",
@@ -374,6 +394,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
             step: "push-image".to_string(),
+            expires_at: None,
         }];
         let granted = resolve("push-image", &["image".to_string()], &grants).unwrap();
         assert_eq!(granted.image(), Some("ci-deploy:latest"));
@@ -384,6 +405,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
             step: String::new(),
+            expires_at: None,
         }];
         let granted = resolve("any-step", &["docker_arg".to_string()], &grants).unwrap();
         assert_eq!(granted.docker_args(), vec!["--ulimit=nofile=65536"]);
@@ -402,6 +424,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
             step: "push-image".to_string(),
+            expires_at: None,
         }];
         let err = resolve("other-step", &["image".to_string()], &grants).unwrap_err();
         assert!(err.contains("other-step"), "{}", err);
@@ -417,6 +440,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::NestedContainers,
             step: String::new(),
+            expires_at: None,
         }];
         let granted = resolve("build", &["nested_containers".to_string()], &grants).unwrap();
         assert!(granted.nested_containers());
@@ -436,6 +460,7 @@ mod tests {
         let grants = vec![CapabilityGrant {
             capability: ContainerCapability::NestedContainers,
             step: "build".to_string(),
+            expires_at: None,
         }];
         assert!(
             resolve("build", &["nested_containers".to_string()], &grants)
@@ -484,5 +509,45 @@ mod tests {
         .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("telepathy"), "{}", msg);
+    }
+
+    // --- `expires_at` ---
+
+    fn expiring_network(expires_at: Option<&str>) -> Vec<CapabilityGrant> {
+        vec![CapabilityGrant {
+            capability: ContainerCapability::Network,
+            step: String::new(),
+            expires_at: expires_at.map(String::from),
+        }]
+    }
+
+    const T2030: u64 = 1_893_456_000; // 2030-01-01T00:00:00Z
+
+    #[test]
+    fn an_unexpired_grant_is_honored_and_an_expired_one_is_refused() {
+        let grants = expiring_network(Some("2030-01-01T00:00:00Z"));
+        let req = ["network".to_string()];
+        assert!(resolve_at("fetch", &req, &grants, T2030 - 1)
+            .unwrap()
+            .network());
+        // Expiry is exclusive: at the instant itself the grant is gone.
+        let err = resolve_at("fetch", &req, &grants, T2030).unwrap_err();
+        assert!(err.contains("not granted"), "{err}");
+        assert!(resolve_at("fetch", &req, &grants, T2030 + 86_400).is_err());
+    }
+
+    #[test]
+    fn a_grant_with_no_expiry_never_expires_and_a_bad_date_fails_closed() {
+        let req = ["network".to_string()];
+        assert!(resolve_at("fetch", &req, &expiring_network(None), u64::MAX / 2).is_ok());
+        assert!(resolve_at("fetch", &req, &expiring_network(Some("soon")), 0).is_err());
+    }
+
+    #[test]
+    fn an_expired_grant_does_not_shadow_a_live_one_for_the_same_capability() {
+        let mut grants = expiring_network(Some("2020-01-01T00:00:00Z"));
+        grants.extend(expiring_network(None));
+        let req = ["network".to_string()];
+        assert!(resolve_at("fetch", &req, &grants, T2030).is_ok());
     }
 }

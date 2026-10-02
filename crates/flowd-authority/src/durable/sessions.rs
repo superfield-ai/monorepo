@@ -76,6 +76,7 @@ impl DurableStore {
             "run.submit",
             "run.preview",
             "gate.perform",
+            "grants.list",
             "operation.read",
             "operation.cancel",
             "operation.renew",
@@ -907,5 +908,32 @@ impl DurableStore {
         drop(inner);
 
         Ok((target_session_id.to_string(), now, count))
+    }
+}
+
+#[cfg(test)]
+mod vocabulary_tests {
+    use super::*;
+    use crate::durable::DurableConfig;
+
+    /// Every action name the flowd server hands to `authenticate_and_authorize`
+    /// must be in the bootstrap operator's action set, or that route refuses
+    /// the very operator it exists for.
+    #[test]
+    fn the_bootstrap_operator_holds_every_action_the_flowd_server_checks() {
+        let store = DurableStore::new_in_memory("vocab", DurableConfig::default()).unwrap();
+        let (_, _, token) = store.bootstrap_operator("root-operator").unwrap();
+        for action in ["run.submit", "gate.perform", "grants.list"] {
+            store
+                .authenticate_and_authorize(token.as_str(), action, None)
+                .unwrap_or_else(|e| panic!("operator must hold {action}: {e:?}"));
+        }
+        let err = store
+            .authenticate_and_authorize(token.as_str(), "not.an.action", None)
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("lacks required action"),
+            "{err:?}"
+        );
     }
 }

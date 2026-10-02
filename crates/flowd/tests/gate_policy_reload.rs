@@ -250,6 +250,168 @@ fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
     let _ = child.wait();
 }
 
+/// `grant-inventory-live`: `flowd grants list` against a real running flowd's
+/// live socket, table and `--json`, matching the configured grants. The
+/// secret values never appear in either rendering.
+#[test]
+fn flowd_grants_list_against_a_live_daemon_matches_the_configured_grants() {
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
+    let install = build_scratch_install("grants");
+    let secret_file = install.dir.join("etc/flowd/secrets/registry-token");
+    std::fs::write(&secret_file, "live-secret-plaintext-9f3").unwrap();
+    std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = std::fs::read_to_string(&install.config_path).unwrap();
+    config.push_str(&format!(
+        "capability_grants:\n  - capability: network\n    expires_at: 2099-01-02T03:04:05Z\n  - capability: nested_containers\n    step: build\nnetwork_grants:\n  - step: \"\"\n    proxy: \"http://127.0.0.1:9\"\n    allow: [\"index.crates.io\"]\nsecret_grants:\n  - name: registry-token\n    project: ctl\n    step: push\n    source: {{ file: {} }}\n    expires_at: 2098-06-07T08:09:10Z\n",
+        secret_file.display()
+    ));
+    std::fs::write(&install.config_path, config).unwrap();
+    std::fs::write(
+        &install.policy_path,
+        "gate:\n  - uid: 4242\n    project: ctl\n    commands: [merge-feature]\n    expires_at: 2097-01-01T00:00:00Z\n",
+    )
+    .unwrap();
+
+    let mut child = std::process::Command::new(flowd_binary())
+        .arg("--config")
+        .arg(&install.config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the real flowd binary");
+    if !wait_for_socket(&install.socket_path, Duration::from_secs(10)) {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "flowd never bound its socket.\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let list = |json: bool| {
+        let mut cmd = std::process::Command::new(flowd_binary());
+        cmd.args(["grants", "list", "--config"])
+            .arg(&install.config_path);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().expect("run flowd grants list");
+        assert!(
+            out.status.success(),
+            "grants list failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let table = list(false);
+    let json = list(true);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // --json: exactly the configured grants, with their expiry.
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("--json is JSON");
+    let generation = parsed["policy_generation"].as_str().unwrap();
+    assert!(generation.starts_with("sha256:"), "{generation}");
+    let rows = parsed["grants"].as_array().unwrap();
+    let got: Vec<(String, String, String, String, Option<String>)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap().to_string(),
+                r["name"].as_str().unwrap().to_string(),
+                r["project"].as_str().unwrap().to_string(),
+                r["step"].as_str().unwrap().to_string(),
+                r["expires_at"].as_str().map(String::from),
+            )
+        })
+        .collect();
+    let row = |k: &str, n: &str, p: &str, s: &str, e: Option<&str>| {
+        (
+            k.to_string(),
+            n.to_string(),
+            p.to_string(),
+            s.to_string(),
+            e.map(String::from),
+        )
+    };
+    assert_eq!(
+        got,
+        vec![
+            row(
+                "capability",
+                "network",
+                "*",
+                "",
+                Some("2099-01-02T03:04:05Z")
+            ),
+            row("capability", "nested_containers", "*", "build", None),
+            row("network", "network", "*", "", None),
+            row(
+                "secret",
+                "registry-token",
+                "ctl",
+                "push",
+                Some("2098-06-07T08:09:10Z")
+            ),
+            row(
+                "gate",
+                "merge-feature",
+                "ctl",
+                "",
+                Some("2097-01-01T00:00:00Z")
+            ),
+        ]
+    );
+    assert!(rows.iter().all(|r| r["policy_generation"] == generation));
+
+    // Table: header, the same rows in order, `never` only where unset.
+    assert!(
+        table.starts_with(&format!("policy generation: {generation}\n")),
+        "{table}"
+    );
+    let lines: Vec<&str> = table.lines().collect();
+    assert_eq!(lines[1], "ID\tKIND\tNAME\tPROJECT\tSTEP\tEXPIRES\tDETAIL");
+    assert_eq!(lines.len(), 2 + 5, "{table}");
+    let cols = |i: usize| -> Vec<&str> { lines[i].split('\t').collect() };
+    assert_eq!(
+        &cols(2)[1..6],
+        ["capability", "network", "*", "*", "2099-01-02T03:04:05Z"]
+    );
+    assert_eq!(
+        &cols(3)[1..6],
+        ["capability", "nested_containers", "*", "build", "never"]
+    );
+    assert_eq!(&cols(4)[1..6], ["network", "network", "*", "*", "never"]);
+    assert_eq!(
+        &cols(5)[1..6],
+        [
+            "secret",
+            "registry-token",
+            "ctl",
+            "push",
+            "2098-06-07T08:09:10Z"
+        ]
+    );
+    assert_eq!(
+        &cols(6)[1..6],
+        ["gate", "merge-feature", "ctl", "*", "2097-01-01T00:00:00Z"]
+    );
+
+    // No plaintext or source path in either rendering.
+    for hidden in [
+        "live-secret-plaintext-9f3",
+        "etc/flowd/secrets",
+        "127.0.0.1:9",
+    ] {
+        assert!(
+            !json.contains(hidden) && !table.contains(hidden),
+            "{hidden} leaked"
+        );
+    }
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_1526000c() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
