@@ -959,6 +959,7 @@ fn run_ci_enqueue(
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
+    let workflow_source = config.ci_command.layer.describe(config);
     match forge_core::ci_queue::enqueue(&forge_core::ci_queue::EnqueueRequest {
         repo: &repo,
         plan_store: &store,
@@ -969,6 +970,7 @@ fn run_ci_enqueue(
         image: Some(image),
         code_peers: &code_peers,
         now,
+        workflow_source: Some(&workflow_source),
     }) {
         Ok(record) => {
             if args.json {
@@ -1448,11 +1450,13 @@ fn run_ci_exec(
         .clone()
         .unwrap_or_else(|| node_root.join("cache"));
 
+    let workflow_source = config.ci_command.layer.describe(config);
     let request = forge_ci::exec::CiExec {
         repo: &repo,
         sha: &args.sha,
         workflow: &parsed.workflow,
         workflow_hash: &parsed.workflow_hash,
+        workflow_source: &workflow_source,
         step: &parsed.step,
         image: args.image.as_deref(),
         flowd_socket: &config.flowd_socket.value,

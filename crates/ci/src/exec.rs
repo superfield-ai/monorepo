@@ -1396,6 +1396,8 @@ pub struct CiExec<'a> {
     pub sha: &'a str,
     pub workflow: &'a str,
     pub workflow_hash: &'a str,
+    /// The config file `workflow_hash` came from; empty when unknown.
+    pub workflow_source: &'a str,
     pub step: &'a FlowStep,
     pub image: Option<&'a str>,
     /// Where this node's flowd listens — read off `Config::flowd_socket` by
@@ -1615,7 +1617,7 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
             project: request.project,
             sha: request.sha,
             workflow_hash: request.workflow_hash,
-            workflow_source: "",
+            workflow_source: request.workflow_source,
         },
     );
     let ended = now_secs();
