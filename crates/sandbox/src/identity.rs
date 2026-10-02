@@ -55,7 +55,10 @@ pub fn docker_socket_mounted(docker_args: &[String]) -> bool {
 
 /// A builder runs untrusted recipes: it must hold no credential and no
 /// docker control socket. Returns the first violation, by name.
-pub fn builder_credential_violation(config: &SandboxConfig, env: &[(String, String)]) -> Option<String> {
+pub fn builder_credential_violation(
+    config: &SandboxConfig,
+    env: &[(String, String)],
+) -> Option<String> {
     if docker_socket_mounted(&config.docker_args) {
         return Some("the builder was given the docker socket".to_string());
     }
@@ -65,11 +68,12 @@ pub fn builder_credential_violation(config: &SandboxConfig, env: &[(String, Stri
     if !config.env.is_empty() {
         return Some("the builder was told to forward host environment variables".to_string());
     }
-    let mut args = config.docker_args.iter();
-    while let Some(arg) = args.next() {
+    for arg in &config.docker_args {
         let flag = arg.as_str();
         if flag == "-e" || flag == "--env" || flag == "--env-file" {
-            return Some(format!("the builder was given an environment flag ({flag})"));
+            return Some(format!(
+                "the builder was given an environment flag ({flag})"
+            ));
         }
         if flag.starts_with("--env=") || flag.starts_with("--env-file=") {
             return Some("the builder was given an environment flag".to_string());

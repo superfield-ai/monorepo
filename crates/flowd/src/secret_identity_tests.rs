@@ -191,8 +191,10 @@ fn legacy_env_delivery_still_works_for_a_default_profile() {
 
 #[test]
 fn a_builder_holding_credentials_or_the_socket_is_refused() {
-    let mut s = SandboxConfig::default();
-    s.docker_args = vec!["-v".into(), "/var/run/docker.sock:/var/run/docker.sock".into()];
+    let s = SandboxConfig {
+        docker_args: vec!["-v".into(), "/var/run/docker.sock:/var/run/docker.sock".into()],
+        ..SandboxConfig::default()
+    };
     assert!(forge_sandbox::identity::builder_credential_violation(&s, &[]).is_some());
 }
 

@@ -222,7 +222,11 @@ pub fn trust_partition(profile_name: &str, has_secrets: bool, network: &str) -> 
         "{}-{}-{}",
         sanitize(profile_name),
         if has_secrets { "secrets" } else { "nosecrets" },
-        if network_enabled(network) { "net" } else { "nonet" }
+        if network_enabled(network) {
+            "net"
+        } else {
+            "nonet"
+        }
     )
 }
 
@@ -241,9 +245,9 @@ fn sanitize(part: &str) -> String {
         return cleaned;
     }
     // A changed name must not collide with the name it was changed to.
-    let hash = part
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let hash = part.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
     format!("{cleaned}-{hash:016x}")
 }
 

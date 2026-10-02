@@ -19,7 +19,11 @@ fn profile_identity_beats_the_worktree_owner() {
     let mut c = config();
     set_container_identity(&mut c, uid, gid);
     let argv = docker_argv(&c, &dir, &[]).unwrap();
-    let users: Vec<_> = argv.iter().enumerate().filter(|(_, a)| *a == "--user").collect();
+    let users: Vec<_> = argv
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "--user")
+        .collect();
     assert_eq!(users.len(), 1, "{argv:?}");
     assert_eq!(argv[users[0].0 + 1], format!("{uid}:{gid}"));
     assert!(!argv.contains(&format!("{owner_uid}:{owner_gid}")));
@@ -29,7 +33,14 @@ fn profile_identity_beats_the_worktree_owner() {
 #[test]
 fn setting_identity_replaces_every_earlier_user_flag() {
     let mut c = config();
-    c.docker_args = vec!["--user".into(), "0:0".into(), "-u".into(), "1:1".into(), "--user=2:2".into(), "--rm".into()];
+    c.docker_args = vec![
+        "--user".into(),
+        "0:0".into(),
+        "-u".into(),
+        "1:1".into(),
+        "--user=2:2".into(),
+        "--rm".into(),
+    ];
     set_container_identity(&mut c, 7, 8);
     assert_eq!(c.docker_args, vec!["--rm", "--user", "7:8"]);
 }
@@ -44,11 +55,18 @@ fn secret_mount_is_read_only_at_run_secrets() {
 fn builders_with_the_socket_env_or_secret_mount_are_flagged() {
     assert_eq!(builder_credential_violation(&config(), &[]), None);
     let mut c = config();
-    c.docker_args = vec!["-v".into(), "/var/run/docker.sock:/var/run/docker.sock".into()];
-    assert!(builder_credential_violation(&c, &[]).unwrap().contains("docker socket"));
+    c.docker_args = vec![
+        "-v".into(),
+        "/var/run/docker.sock:/var/run/docker.sock".into(),
+    ];
+    assert!(builder_credential_violation(&c, &[])
+        .unwrap()
+        .contains("docker socket"));
     let mut c = config();
     c.docker_args = secret_mount_args(Path::new("/s"));
-    assert!(builder_credential_violation(&c, &[]).unwrap().contains("secret mount"));
+    assert!(builder_credential_violation(&c, &[])
+        .unwrap()
+        .contains("secret mount"));
     let mut c = config();
     c.docker_args = vec!["--env-file".into(), "/e".into()];
     assert!(builder_credential_violation(&c, &[]).is_some());
