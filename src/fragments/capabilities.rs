@@ -433,6 +433,9 @@ capability_families! {
         ShowCiCommand,
         ShowDefaultBranch,
         ShowCapabilities,
+        // Reads the trunk ref's committed policy and prints it: it never
+        // opens a plan write path and declares nothing merge-safe.
+        PinPolicy,
     ],
 }
 

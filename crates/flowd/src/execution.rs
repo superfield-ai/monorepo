@@ -1966,4 +1966,5 @@ mod tests {
     include!("profile_limits_tests.rs");
     include!("runtime_identity_tests.rs");
     include!("secret_identity_tests.rs");
+    include!("pinned_policy_wiring_tests.rs");
 }

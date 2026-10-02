@@ -1260,6 +1260,38 @@ pub enum Commands {
     ShowDefaultBranch,
     /// Show which capabilities this caller holds and what they unlock
     ShowCapabilities,
+    /// Read the approved gate policy from a trunk ref and print the
+    /// `pinned_policy:` YAML block a flowd project entry takes
+    /// (`policy-pinned-manifest-wiring`). Never reads the working tree.
+    PinPolicy {
+        /// Repository to read the policy from. Defaults to the working directory.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// The ref whose `.forgectl.yaml` is the approved policy. Defaults to
+        /// the configured trunk.
+        #[arg(long)]
+        trunk_ref: Option<String>,
+        /// Execution profile recorded in the policy.
+        #[arg(long)]
+        profile: String,
+        /// `sha1` or `sha256`.
+        #[arg(long, default_value = "sha1")]
+        object_format: String,
+        /// Policy version recorded in the policy.
+        #[arg(long)]
+        policy_version: String,
+        /// An approved secret version, as `NAME=VERSION`. Repeatable.
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// A candidate commit to check against the pinned policy: the
+        /// command refuses when it removes or alters a gate step or asks for
+        /// an unapproved secret.
+        #[arg(long)]
+        candidate: Option<String>,
+        /// Project id used when building the candidate manifest.
+        #[arg(long, default_value = "pin-policy-check")]
+        project_id: String,
+    },
 
     /// Forge-native recovery alias for GitHub-trained agents.
     #[command(hide = true)]
