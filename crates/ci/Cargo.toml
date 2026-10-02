@@ -25,6 +25,10 @@ forge-flowd-protocol = { path = "../flowd-protocol" }
 forge-flowd-client = { path = "../flowd-client" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
+# The receipt key and `sign_ci_step`: the one signing path a CI result's
+# executor receipt is made with (`executor-trust-receipts-producer`).
+forge-flowd = { path = "../flowd" }
+
 [dev-dependencies]
 # `RunExecutor::run_full_env_with_grants` sends a confined step to flowd
 # instead of resolving capability grants in-process (`flowd-switch-run-executor`):
@@ -32,4 +36,3 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # `&[CapabilityGrant]` passed straight into a pure function. `crate::test_flowd`
 # (test-only) spins one up in-process against a scratch socket. No cycle: this
 # is a dev-only dependency, and `forge-flowd` depends on nothing in this crate.
-forge-flowd = { path = "../flowd" }
