@@ -189,6 +189,7 @@ fn base_request(
         project: String::new(),
         sha: String::new(),
         workflow_hash: String::new(),
+        workflow_source: String::new(),
         dry_run: false,
         session_token: None,
     }

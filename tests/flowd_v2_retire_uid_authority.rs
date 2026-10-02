@@ -211,6 +211,7 @@ fn test_legacy_listener_modes() {
             project: String::new(),
             sha: String::new(),
             workflow_hash: String::new(),
+            workflow_source: String::new(),
             dry_run: false,
             session_token: None,
         };
@@ -253,6 +254,7 @@ fn test_legacy_listener_modes() {
             project: String::new(),
             sha: String::new(),
             workflow_hash: String::new(),
+            workflow_source: String::new(),
             dry_run: false,
             session_token: Some("invalid-or-fake-token".into()),
         };

@@ -131,3 +131,130 @@ fn set_default_branch_needs_no_flowd_on_a_node_that_names_none() {
     assert!(file.contains("trunkish"), "{file}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---- `consumer-first-gate-gaps`: the per-user daemon doc section is pinned ----
+
+fn repo_file(rel: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel))
+        .unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// Section 9.2 of `docs/technical/daemon.md`, up to the next `###` heading.
+fn per_user_daemon_section() -> String {
+    let doc = repo_file("docs/technical/daemon.md");
+    let start = doc
+        .find("### 9.2 The per-user development daemon")
+        .expect("daemon.md lost its 9.2 per-user daemon section");
+    let rest = &doc[start..];
+    let end = rest[4..]
+        .find("\n### ")
+        .map(|i| i + 4)
+        .unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+/// Every `--flag` the section tells the operator to use.
+fn flags_in(section: &str) -> Vec<String> {
+    let mut flags: Vec<String> = Vec::new();
+    for word in section.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')) {
+        if word.starts_with("--") && word.len() > 2 && !flags.iter().any(|f| f == word) {
+            flags.push(word.to_string());
+        }
+    }
+    flags
+}
+
+#[test]
+fn the_per_user_daemon_section_names_commands_that_exist() {
+    let section = per_user_daemon_section();
+    for needle in [
+        "install-flowd.sh --profile developer --prefix",
+        "flowd --config",
+        "FLOWD_BIN=",
+        "merge-feature",
+        "--no-push",
+        "bootstrap-ci",
+    ] {
+        assert!(section.contains(needle), "9.2 no longer says `{needle}`");
+    }
+
+    let installer = repo_file("scripts/install-flowd.sh");
+    let flowd_main = repo_file("crates/flowd/src/main.rs");
+    let cli = repo_file("src/lib.rs");
+    let flags = flags_in(&section);
+    assert!(!flags.is_empty());
+    for flag in &flags {
+        let field = flag.trim_start_matches("--").replace('-', "_");
+        let known = installer.contains(&format!("{flag})"))
+            || installer.contains(&format!("{flag}=*)"))
+            || flowd_main.contains(&format!("\"{flag}\""))
+            || cli.contains(&format!("{field}: bool"));
+        assert!(
+            known,
+            "9.2 tells the operator to use {flag}; nothing accepts it"
+        );
+    }
+    for flag in ["--profile", "--prefix"] {
+        assert!(
+            installer.contains(&format!("{flag})")),
+            "install-flowd.sh no longer accepts {flag}"
+        );
+    }
+
+    assert!(
+        repo_file("crates/ci/src/lazy_spawn.rs").contains("\"FLOWD_BIN\""),
+        "lazy spawn no longer reads FLOWD_BIN"
+    );
+    assert!(cli.contains("BootstrapCi"), "bootstrap-ci is not a command");
+}
+
+#[test]
+fn every_no_flowd_refusal_names_both_the_systemd_and_the_per_user_path() {
+    // The client's own unreachable-socket refusal, produced for real.
+    let socket = std::env::temp_dir().join(format!("no-such-flowd-{}.sock", std::process::id()));
+    let sandbox = forge_core::SandboxConfig::default();
+    let args = forge_core::bound::RunStepArgs {
+        step_id: "s",
+        capabilities: &[],
+        secrets: &[],
+        sandbox: &sandbox,
+        commands: &[],
+        workdir: Path::new("/tmp"),
+        env: &[],
+        cache: &[],
+        cache_root: None,
+        run_id: "r",
+        project: "",
+        sha: "",
+        workflow_hash: "",
+        workflow_source: "",
+    };
+    let msg = match forge_core::bound::run_step(args, &socket, "forgectl sync-all") {
+        Err(forge_core::bound::BoundError::Unreachable(m)) => m,
+        other => panic!("expected Unreachable, got {other:?}"),
+    };
+    assert!(msg.contains("systemctl status flowd"), "{msg}");
+    assert!(
+        msg.contains("install-flowd.sh --profile developer --prefix"),
+        "{msg}"
+    );
+    assert!(msg.contains("flowd --config"), "{msg}");
+    assert!(msg.contains("FLOWD_BIN"), "{msg}");
+
+    // The gate client's refusal text, in its source: every "flowd is not
+    // running" format string carries both paths.
+    let gate = repo_file("src/fragments/gate.rs");
+    let sites: Vec<&str> = gate
+        .split("\"flowd is not running: {msg}")
+        .skip(1)
+        .collect();
+    assert!(
+        !sites.is_empty(),
+        "the gate client lost its no-flowd refusal"
+    );
+    for site in sites {
+        let window = &site[..site.len().min(260)];
+        assert!(window.contains("systemctl status flowd"), "{window}");
+        assert!(window.contains("DEV_DAEMON_HINT"), "{window}");
+    }
+}

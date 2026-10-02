@@ -13,6 +13,8 @@ pub mod control_plane;
 pub mod egress_policy;
 pub mod execution;
 pub mod gate;
+#[cfg(test)]
+mod gate_gap_tests;
 pub mod grants_inventory;
 pub mod ledger;
 pub mod merge;
@@ -23,6 +25,7 @@ pub mod policy;
 pub mod profile;
 pub mod profile_limits;
 pub mod proxy;
+pub(crate) mod push_probe;
 pub mod receipt;
 pub mod reconcile;
 pub mod release;

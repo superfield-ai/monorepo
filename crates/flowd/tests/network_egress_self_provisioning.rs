@@ -189,6 +189,7 @@ fn network_grant_request(run_id: &str, command: &str) -> wire::RunStepRequest {
         project: String::new(),
         sha: String::new(),
         workflow_hash: String::new(),
+        workflow_source: String::new(),
         dry_run: false,
         session_token: None,
     }

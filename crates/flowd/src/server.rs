@@ -754,25 +754,14 @@ fn resolve_run_step(
         stderr.push_str(&format!("warning: {}\n", warning));
     }
 
-    let ledger_line = crate::ledger::RunLedgerLine {
-        ts: crate::ledger::now_ts(),
-        run_id: request.run_id.clone(),
+    let ledger_line = run_ledger_line(
+        &request,
         uid,
-        project: request.project.clone(),
-        sha: request.sha.clone(),
-        workflow_hash: request.workflow_hash.clone(),
-        step_id: request.step_id.clone(),
-        exit_code: spawned.exit_code,
-        duration_ms: spawned.duration_ms,
-        // Names only, never values — `resolved_secrets` never reaches the
-        // ledger by value, matching `request.secrets` itself (the request
-        // that was granted, which `resolve` guarantees is exactly what was
-        // resolved, all-or-nothing).
-        secrets: request.secrets.clone(),
-        network: granted.network(),
-        profile: roots.profile,
-        execution_profile: crate::profile_limits::UNPROFILED.to_string(),
-    };
+        spawned.exit_code,
+        spawned.duration_ms,
+        granted.network(),
+        roots.profile,
+    );
     if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
         eprintln!("flowd: could not append to the run ledger: {e}");
     }
@@ -845,6 +834,37 @@ fn apply_granted_capabilities(
         cfg.nested_containers = true;
     }
     cfg
+}
+
+/// The run-ledger line for a finished `run_step`. `workflow_source` is copied
+/// from the request (absent for an older client) so a later hash-mismatch
+/// refusal can name the config file the recorded hash came from.
+pub(crate) fn run_ledger_line(
+    request: &RunStepRequest,
+    uid: u32,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    network: bool,
+    profile: forge_flowd_protocol::InstallProfile,
+) -> crate::ledger::RunLedgerLine {
+    crate::ledger::RunLedgerLine {
+        ts: crate::ledger::now_ts(),
+        run_id: request.run_id.clone(),
+        uid,
+        project: request.project.clone(),
+        sha: request.sha.clone(),
+        workflow_hash: request.workflow_hash.clone(),
+        step_id: request.step_id.clone(),
+        exit_code,
+        duration_ms,
+        // Names only, never values: `request.secrets` is the granted set.
+        secrets: request.secrets.clone(),
+        network,
+        profile,
+        execution_profile: crate::profile_limits::UNPROFILED.to_string(),
+        workflow_source: (!request.workflow_source.is_empty())
+            .then(|| request.workflow_source.clone()),
+    }
 }
 
 // Split into `server/tests.rs` (`flowd-gate-authority`) rather than an

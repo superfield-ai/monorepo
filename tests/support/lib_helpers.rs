@@ -704,6 +704,7 @@ pub fn seed_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash
             network: false,
             profile: Default::default(),
             execution_profile: forge_flowd::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
+            workflow_source: None,
         },
     )
     .unwrap();
