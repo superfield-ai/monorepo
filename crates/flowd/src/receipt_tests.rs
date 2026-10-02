@@ -580,3 +580,47 @@ fn pinned_policy_refuses_a_weakened_gate_step_even_under_policy_adoption() {
         ))
     ));
 }
+
+#[test]
+fn sign_ci_manifest_signs_the_given_manifests_own_digest() {
+    let key = test_key();
+    let manifest = pinned_manifest();
+    let claim = CiStepClaim {
+        project_id: &manifest.project_id,
+        source_oid: &manifest.source_oid,
+        step_id: &manifest.steps[0].id,
+        execution_profile: &manifest.execution_profile,
+        policy_version: &manifest.policy_version,
+        started_at: 1,
+        finished_at: 2,
+    };
+    let receipt =
+        sign_ci_manifest(&key, manifest.clone(), &claim, true, true, 3).unwrap();
+    assert_eq!(receipt.payload.manifest_digest, manifest.digest().unwrap());
+    assert_eq!(receipt.manifest.as_ref(), Some(&manifest));
+    let project = sample_project(key.key_id(), &key.public_key_hex());
+    verify(&receipt, &project).ok();
+    // The signature checks out against the key and the payload.
+    let msg = receipt.signed_message().unwrap();
+    let sig = hex_decode_for_test(&receipt.signature);
+    ring::signature::UnparsedPublicKey::new(
+        &ring::signature::ED25519,
+        hex_decode_for_test(&key.public_key_hex()),
+    )
+    .verify(&msg, &sig)
+    .unwrap();
+    // A step the manifest lacks, or a failed step, is refused.
+    let other = CiStepClaim {
+        step_id: "not-a-step",
+        ..claim.clone()
+    };
+    assert!(sign_ci_manifest(&key, manifest.clone(), &other, true, true, 3).is_err());
+    assert!(sign_ci_manifest(&key, manifest.clone(), &claim, false, true, 3).is_err());
+}
+
+fn hex_decode_for_test(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}

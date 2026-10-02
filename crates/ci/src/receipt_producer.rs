@@ -9,8 +9,9 @@
 //! `forge_flowd::receipt::sign_ci_step`, which uses `ReceiptKey::sign_attempt`.
 //! Nothing here verifies: verification stays at the merge gate.
 
+use crate::manifest::{build_manifest_for_commit, pin_policy_from_trunk, PinSpec};
 use forge_core::executor_trust;
-use forge_flowd::receipt::{sign_ci_step, CiStepClaim, ReceiptKey};
+use forge_flowd::receipt::{sign_ci_manifest, sign_ci_step, CiStepClaim, ReceiptKey};
 use forge_flowd_protocol::ExecutionReceipt;
 use std::path::Path;
 
@@ -22,6 +23,12 @@ pub struct FinishedStep<'a> {
     pub cleanup_confirmed: bool,
     pub started_at: u64,
     pub finished_at: u64,
+    /// The code repository the step ran against. Read only when the trust
+    /// policy pins a manifest digest (`executor-trust-receipts-manifest-digest`).
+    pub repo: Option<&'a Path>,
+    /// The trunk ref whose `.forgectl.yaml` is the approved gate. `None`
+    /// means the branch the repository's HEAD names.
+    pub trunk_ref: Option<&'a str>,
 }
 
 /// The receipt for a finished step, or `None` when none is owed or possible.
@@ -52,7 +59,51 @@ pub fn receipt_for_result(
         started_at: done.started_at,
         finished_at: done.finished_at,
     };
+    // A pinned digest means only the manifest the pinned policy names may be
+    // signed. Build it from trunk, compare, and never fall back to the
+    // synthetic one: any error or mismatch is no receipt.
+    if let Some(pinned) = policy.pinned_manifest() {
+        let repo = done.repo?.to_str()?;
+        let object_format =
+            forge_git::run_in("git", &["rev-parse", "--show-object-format"], Some(repo));
+        let spec = PinSpec {
+            object_format: if object_format.exit_ok {
+                object_format.stdout.trim().to_string()
+            } else {
+                "sha1".to_string()
+            },
+            execution_profile: profile.clone(),
+            policy_version: policy.policy_version.clone(),
+            secret_versions: Default::default(),
+        };
+        let trunk_ref = match done.trunk_ref {
+            Some(r) => r.to_string(),
+            None => repo_trunk_ref(done.repo?),
+        };
+        let pinned_policy = pin_policy_from_trunk(repo, &trunk_ref, &spec).ok()?;
+        let built =
+            build_manifest_for_commit(repo, &pinned_policy, &policy.project_id, repo, done.sha)
+                .ok()?;
+        if built.manifest.digest().ok()? != pinned {
+            return None;
+        }
+        return sign_ci_manifest(key, built.manifest, &claim, true, true, done.finished_at).ok();
+    }
     sign_ci_step(key, &claim, true, true, done.finished_at).ok()
+}
+
+/// The trunk ref of a code repository: the branch its HEAD names. Empty when
+/// HEAD is detached or unreadable, which makes a pinned policy fail closed.
+pub fn repo_trunk_ref(repo: &Path) -> String {
+    let Some(repo) = repo.to_str() else {
+        return String::new();
+    };
+    let out = forge_git::run_in("git", &["symbolic-ref", "--short", "HEAD"], Some(repo));
+    if out.exit_ok {
+        out.stdout.trim().to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// This node's receipt key for a producer, from `FORGECTL_RECEIPT_KEY`.
@@ -64,3 +115,7 @@ pub fn node_key(issuer: &str) -> Option<ReceiptKey> {
 #[cfg(test)]
 #[path = "receipt_producer_tests.rs"]
 mod receipt_producer_tests;
+
+#[cfg(test)]
+#[path = "receipt_producer_pinned_tests.rs"]
+mod receipt_producer_pinned_tests;

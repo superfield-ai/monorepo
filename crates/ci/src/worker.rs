@@ -387,7 +387,14 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
                 })
             }
             Ok(crate::exec::CiExecResult::Ran(report)) => {
-                let record = ran_record(req.plan_store, req.receipt_key, job, req.now, &report);
+                let record = ran_record(
+                    req.plan_store,
+                    req.receipt_key,
+                    job,
+                    req.now,
+                    &report,
+                    req.repo,
+                );
                 results::write_step_result(req.plan_store, &record)?;
                 Ok(WorkerOutcome::Ran {
                     job_id: job.job_id.clone(),
@@ -420,6 +427,7 @@ pub(crate) fn ran_record(
     job: &ci_queue::QueuedJob,
     now: u64,
     report: &crate::exec::CiExecReport,
+    repo: &Path,
 ) -> StepResultFile {
     let receipt = crate::receipt_producer::receipt_for_result(
         plan_store,
@@ -431,6 +439,8 @@ pub(crate) fn ran_record(
             cleanup_confirmed: report.cleaned_up,
             started_at: now.saturating_sub(report.duration_secs),
             finished_at: now,
+            repo: Some(repo),
+            trunk_ref: None,
         },
     );
     StepResultFile {
