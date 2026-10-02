@@ -1,6 +1,6 @@
 # Agent-first onboarding protocol
 
-**Status:** proposed contract. The current local Git forge does not implement these routes or a Superfield CLI. CCSD currently has design and workspace scaffolding, not a released key service. This document defines the implementation target without claiming those pieces exist.
+**Status:** proposed contract, with one piece live. The development edge serves the origin-level discovery document at `GET /.well-known/superfield-agent.json` without authentication. It is the static, versioned file [`contracts/agent-discovery.v1.json`](../contracts/agent-discovery.v1.json), compiled into the binary and served byte for byte. It names the claim endpoints, the key requirements, and `"available": false` for claims, because the claim routes, the pairing page, and a Superfield CLI are not implemented yet. CCSD currently has design and workspace scaffolding, not a released key service. The rest of this document defines the implementation target without claiming those pieces exist.
 
 ## 1. Browser rendezvous
 
@@ -12,7 +12,7 @@ The visible page at `/<fingerprint>` contains only:
 
 The HTML embeds an `application/json` discovery document and advertises the same versioned document through a `Link` header and `GET /.well-known/superfield-agent.json`. The document contains the pairing URL, supported protocol version, installation instructions for a signed CLI release, release verification metadata, and the next safe API operations. It contains **no private key or long-lived bearer token**. A CLI or agent can fetch JSON by content negotiation without parsing the visible HTML.
 
-An illustrative payload is in [`contracts/agent-discovery.example.json`](../contracts/agent-discovery.example.json). Its URLs define the proposed API shape; they are not live endpoints yet. The document served for a real pairing address substitutes the actual fingerprint and expiry.
+The served origin-level document is [`contracts/agent-discovery.v1.json`](../contracts/agent-discovery.v1.json). Its paths are relative to the serving origin, and `claim.available` says whether the claim routes are live. An illustrative per-pairing payload is in [`contracts/agent-discovery.example.json`](../contracts/agent-discovery.example.json). Its URLs define the proposed API shape; they are not live endpoints yet. The document served for a real pairing address substitutes the actual fingerprint and expiry.
 
 The fingerprint is a high-entropy **pairing address**, not authorization after enrollment. Its stability is scoped to one browser installation. It may be shared intentionally with the local agent, so logs and analytics must treat it as sensitive pairing metadata. An unclaimed address expires; a claim consumes its one-time invitation. A recovery flow binds a new browser installation to an existing organization using its enrolled CCSD identity.
 

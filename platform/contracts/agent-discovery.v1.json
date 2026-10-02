@@ -1,0 +1,40 @@
+{
+  "protocol": "superfield-agent-onboarding",
+  "protocol_version": "1",
+  "document": "origin",
+  "claim": {
+    "available": false,
+    "challenge_path": "/v1/claims/challenges",
+    "challenge_method": "POST",
+    "submit_path": "/v1/claims",
+    "submit_method": "POST",
+    "proof": "signed-fresh-challenge",
+    "challenge_binds": [
+      "origin",
+      "protocol_version",
+      "pairing_address",
+      "public_key",
+      "claim_id"
+    ],
+    "challenge_use": "one-time",
+    "result": "short-lived scoped session credential"
+  },
+  "key": {
+    "provider": "ccsd",
+    "algorithm": "ES256",
+    "curve": "P-256",
+    "exportable": false,
+    "public_key_encoding": "SEC1 uncompressed point, base64url",
+    "fingerprint": "sha256 over the public key encoding"
+  },
+  "cli": {
+    "release_manifest_path": "/v1/cli/releases/stable",
+    "verification_required": true,
+    "min_protocol_version": "1"
+  },
+  "after_claim": {
+    "principal_path": "/v1/me",
+    "catalog_path": "/v1/catalog"
+  },
+  "documentation_path": "/docs/agent-onboarding"
+}

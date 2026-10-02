@@ -14,6 +14,7 @@ use melt_http::{
 use melt_quic::{read_status, Client, Connection, OutCall, TraceContext};
 use tokio::sync::Mutex;
 
+use crate::discovery;
 use crate::wire::{clean_line, read_head, valid_component};
 
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
@@ -80,7 +81,7 @@ fn authorized(req: &Request, token: &str) -> bool {
 
 /// Authentication for the whole edge.
 ///
-/// - `/health` is open.
+/// - `/health` and the discovery document at `/.well-known/superfield-agent.json` are open.
 /// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
 ///   other thing: it cannot create a repository or touch Git.
 /// - Everything else needs a `melt-auth` ES256 token that has not expired. The handler then checks its scope.
@@ -88,7 +89,7 @@ pub fn auth_layer(bootstrap: &str, verifier: Arc<Verifier>) -> Middleware {
     let bootstrap = bootstrap.to_string();
     let tokens = bearer_auth(verifier, None);
     Arc::new(move |req: Request, next: Next| match req.path() {
-        "/health" => next.run(req),
+        "/health" | discovery::PATH => next.run(req),
         "/v1/tokens" => {
             if authorized(&req, &bootstrap) {
                 next.run(req)
@@ -137,6 +138,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (a, b, c, d) = (api.clone(), api.clone(), api.clone(), api);
     Router::new()
         .get("/health", |_| async { text(StatusCode::OK, "") })
+        .get(discovery::PATH, discovery::serve)
         .post("/v1/tokens", move |req| mint_token(d.clone(), req))
         .post("/v1/repos", move |req| create_repo(a.clone(), req))
         .get("/git/*path", move |req| git(b.clone(), req))
