@@ -147,6 +147,81 @@ fn check_sql(sql: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Read a seed from JSON, for a program that has no compiled-in seed, such as `melt migrate`:
+///
+/// ```json
+/// {"version": 2, "statements": [
+///   "CREATE TABLE IF NOT EXISTS ledger (id BIGINT PRIMARY KEY)",
+///   {"drop_column_if_empty": {"table": "ledger", "column": "note"}},
+///   {"drop_table_if_empty": "scratch"}
+/// ]}
+/// ```
+///
+/// The strings are leaked so the seed can be `'static`. Call it once, from a program that exits when it is done.
+/// The result is validated.
+pub fn parse_seed(text: &str) -> Result<Seed, SeedError> {
+    use serde_json::Value;
+    let bad = |m: &str| Err(SeedError::Invalid(m.to_string()));
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
+        return bad("the seed file is not JSON");
+    };
+    let Some(obj) = doc.as_object() else {
+        return bad("the seed file must be an object");
+    };
+    if obj.keys().any(|k| k != "version" && k != "statements") {
+        return bad("the seed file may only hold `version` and `statements`");
+    }
+    let Some(version) = obj
+        .get("version")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+    else {
+        return bad("`version` must be an integer");
+    };
+    let Some(list) = obj.get("statements").and_then(Value::as_array) else {
+        return bad("`statements` must be a list");
+    };
+    let leak = |s: &str| -> &'static str { Box::leak(s.to_string().into_boxed_str()) };
+    let mut statements = Vec::new();
+    for item in list {
+        let stmt = match item {
+            Value::String(sql) => Stmt::Sql(leak(sql)),
+            Value::Object(o) if o.len() == 1 => {
+                if let Some(t) = o.get("drop_table_if_empty").and_then(Value::as_str) {
+                    Stmt::DropTableIfEmpty(leak(t))
+                } else if let Some(c) = o
+                    .get("drop_column_if_empty")
+                    .and_then(Value::as_object)
+                    .filter(|c| c.len() == 2)
+                {
+                    match (
+                        c.get("table").and_then(Value::as_str),
+                        c.get("column").and_then(Value::as_str),
+                    ) {
+                        (Some(table), Some(column)) => Stmt::DropColumnIfEmpty {
+                            table: leak(table),
+                            column: leak(column),
+                        },
+                        _ => return bad("drop_column_if_empty needs a table and a column"),
+                    }
+                } else {
+                    return bad(
+                        "a statement object must be drop_table_if_empty or drop_column_if_empty",
+                    );
+                }
+            }
+            _ => return bad("a statement is a string or a drop object"),
+        };
+        statements.push(stmt);
+    }
+    let seed = Seed {
+        version,
+        statements: Box::leak(statements.into_boxed_slice()),
+    };
+    validate(&seed)?;
+    Ok(seed)
+}
+
 /// Check the seed before any database work.
 pub fn validate(seed: &Seed) -> Result<(), SeedError> {
     let bad = |m: String| Err(SeedError::Invalid(m));
@@ -388,5 +463,36 @@ mod tests {
         assert!(at("entity_types") < at("CREATE TABLE IF NOT EXISTS t "));
         assert!(at("CREATE TABLE IF NOT EXISTS t ") < at("INSERT INTO schema_meta"));
         assert!(at("INSERT INTO schema_meta") < at("COMMIT;"));
+    }
+
+    #[test]
+    fn a_seed_file_parses_and_is_validated() {
+        let ok = parse_seed(
+            r#"{"version": 2, "statements": [
+                "CREATE TABLE IF NOT EXISTS ledger (id BIGINT PRIMARY KEY)",
+                {"drop_column_if_empty": {"table": "ledger", "column": "note"}},
+                {"drop_table_if_empty": "scratch"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!((ok.version, ok.statements.len()), (2, 3));
+        for bad in [
+            "not json",
+            "[]",
+            r#"{"version": "1", "statements": []}"#,
+            r#"{"version": 1}"#,
+            r#"{"version": 1, "statements": [], "extra": 1}"#,
+            r#"{"version": 1, "statements": [5]}"#,
+            r#"{"version": 1, "statements": [{"drop_table_if_empty": "x", "y": 1}]}"#,
+            r#"{"version": 1, "statements": [{"drop_column_if_empty": {"table": "t"}}]}"#,
+            r#"{"version": 0, "statements": []}"#,
+            r#"{"version": 1, "statements": ["DROP TABLE t"]}"#,
+            r#"{"version": 1, "statements": ["INSERT INTO t VALUES (1)"]}"#,
+        ] {
+            assert!(
+                matches!(parse_seed(bad), Err(SeedError::Invalid(_))),
+                "{bad}"
+            );
+        }
     }
 }
