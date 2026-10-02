@@ -203,7 +203,7 @@ fn receipt_must_verify_not_merely_exist() {
     let (root, store) = scratch("verify");
     let good = keys("rk-good");
     trust_executor(&store, "ctl", trusted(&good, &["ci-small"]), &signer()).unwrap();
-    let policy = read_policy(&store).unwrap();
+    let policy = read_policy(&store).unwrap().unwrap();
     let ok = receipt(&good, SHA);
     assert!(verify(&policy, &ok, SHA).is_ok());
 
@@ -241,7 +241,7 @@ fn receipt_must_verify_not_merely_exist() {
     assert!(verify(&p3, &ok, SHA).unwrap_err().contains("project"));
     // Revoked.
     revoke_executor(&store, &good.id, "leaked", 5, &signer()).unwrap();
-    let revoked = read_policy(&store).unwrap();
+    let revoked = read_policy(&store).unwrap().unwrap();
     assert!(verify(&revoked, &ok, SHA).unwrap_err().contains("revoked"));
     assert!(trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).is_err());
     let _ = std::fs::remove_dir_all(&root);
@@ -335,21 +335,56 @@ fn unknown_nodes_are_incomplete_coverage_not_revoked() {
         .unwrap();
     }
     record_node(&store, "node-a", vec![good.id.clone()], 1, &s).unwrap();
-    let c = coverage(&store);
+    let c = coverage(&store).unwrap();
     let standing = |c: &Coverage, id: &str| c.nodes.iter().find(|n| n.0 == id).unwrap().1;
     assert_eq!(standing(&c, "node-a"), NodeStanding::Current);
     assert_eq!(standing(&c, "node-b"), NodeStanding::Unknown);
     assert!(!c.complete());
     // Unknown is not a key revocation: the policy revoked nothing.
-    assert!(read_policy(&store).unwrap().revoked.is_empty());
+    assert!(read_policy(&store).unwrap().unwrap().revoked.is_empty());
 
     // A policy change leaves the acknowledged node behind.
     trust_executor(&store, "ctl", trusted(&keys("rk-two"), &[]), &s).unwrap();
-    assert_eq!(standing(&coverage(&store), "node-a"), NodeStanding::Behind);
+    assert_eq!(
+        standing(&coverage(&store).unwrap(), "node-a"),
+        NodeStanding::Behind
+    );
     // A node cannot acknowledge a generation that does not exist yet.
     assert!(record_node(&store, "node-a", vec![], 9, &s).is_err());
     record_node(&store, "node-a", vec![], 2, &s).unwrap();
     record_node(&store, "node-b", vec![], 2, &s).unwrap();
-    assert!(coverage(&store).complete());
+    assert!(coverage(&store).unwrap().complete());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_corrupt_policy_file_fails_closed_and_names_the_file() {
+    let (root, store) = scratch("corrupt");
+    let good = keys("rk-good");
+    trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).unwrap();
+    let cfg = config(&store, &[]);
+    put_result(&store, &cfg, "ci", Some(receipt(&good, SHA)));
+    assert!(blockers(&store, &[]).is_empty());
+
+    let path = store.join("executor-trust/policy.yaml");
+    std::fs::write(&path, "generation: [not, a, number\n  : :").unwrap();
+    assert_eq!(blockers(&store, &[]), vec!["executor-policy-unreadable"]);
+    let err = read_policy(&store).unwrap_err();
+    assert!(err.contains("policy.yaml"), "{err}");
+    // Mutations and the fleet view refuse too, rather than starting afresh.
+    assert!(trust_executor(&store, "ctl", trusted(&good, &[]), &signer()).is_err());
+    assert!(revoke_executor(&store, "rk-good", "x", 1, &signer()).is_err());
+    assert!(record_node(&store, "n", vec![], 0, &signer()).is_err());
+    assert!(coverage(&store).is_err());
+
+    // An unreadable file (a directory in its place) is the same refusal.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(blockers(&store, &[]), vec!["executor-policy-unreadable"]);
+
+    // Only a missing file means no policy.
+    std::fs::remove_dir(&path).unwrap();
+    assert!(read_policy(&store).unwrap().is_none());
+    assert!(blockers(&store, &[]).is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }

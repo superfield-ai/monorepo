@@ -1749,15 +1749,19 @@ fn executor_trust_command(
             CommandOutcome::ok()
         }
         Err(why) => {
-            println!("Refused: {why}");
-            CommandOutcome::refused()
+            eprintln!("Error: {why}");
+            CommandOutcome::failed()
         }
     };
     match action {
         A::Show => {
             match et::read_policy(store) {
-                None => println!("No executor trust policy configured; the gate does not ask for receipts."),
-                Some(p) => {
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    return CommandOutcome::failed();
+                }
+                Ok(None) => println!("No executor trust policy configured; the gate does not ask for receipts."),
+                Ok(Some(p)) => {
                     println!("project {} generation {}", p.project_id, p.generation);
                     for e in &p.executors {
                         println!("  trusted {} profiles [{}]", e.key_id, e.allowed_profiles.join(", "));
@@ -1789,13 +1793,19 @@ fn executor_trust_command(
                     CommandOutcome::ok()
                 }
                 Err(why) => {
-                    println!("Refused: {why}");
-                    CommandOutcome::refused()
+                    eprintln!("Error: {why}");
+                    CommandOutcome::failed()
                 }
             }
         }
         A::Fleet => {
-            let c = et::coverage(store);
+            let c = match et::coverage(store) {
+                Ok(c) => c,
+                Err(why) => {
+                    eprintln!("Error: {why}");
+                    return CommandOutcome::failed();
+                }
+            };
             println!("policy generation {}", c.generation);
             for (id, standing, entry) in &c.nodes {
                 let label = match standing {

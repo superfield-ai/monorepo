@@ -69,13 +69,20 @@ fn fleet_rel(node: &str) -> String {
     format!("{TRUST_DIR}/{FLEET_DIR}/{node}.yaml")
 }
 
-/// The policy in `store`, or `None` when the project has not opted in. An
-/// unreadable file is also `None`, matching the claim-owner record: damage
-/// must not lock every merge out. (It does mean a corrupt policy fails open;
-/// the file is git-tracked, so the damage shows in `git status`.)
-pub fn read_policy(store: &Path) -> Option<TrustPolicy> {
-    let text = std::fs::read_to_string(store.join(policy_rel())).ok()?;
-    yaml::parse(&text).ok()
+/// The policy in `store`: `Ok(None)` only when the file is missing (the
+/// project has not opted in). A file that exists but cannot be read or parsed
+/// is an error naming the file, so the gate fails closed instead of treating
+/// damage as "no policy".
+pub fn read_policy(store: &Path) -> Result<Option<TrustPolicy>, String> {
+    let path = store.join(policy_rel());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    yaml::parse(&text)
+        .map(Some)
+        .map_err(|e| format!("could not parse {}: {e}", path.display()))
 }
 
 fn write_file<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
@@ -104,7 +111,7 @@ fn update_policy(
     subject: &str,
     change: impl FnOnce(&mut TrustPolicy) -> Result<(), String>,
 ) -> Result<TrustPolicy, String> {
-    let mut policy = read_policy(store).unwrap_or(TrustPolicy {
+    let mut policy = read_policy(store)?.unwrap_or(TrustPolicy {
         project_id: project_id.to_string(),
         generation: 0,
         ..TrustPolicy::default()
@@ -155,7 +162,7 @@ pub fn revoke_executor(
     now: u64,
     signer: &crate::node::Signer,
 ) -> Result<TrustPolicy, String> {
-    if read_policy(store).is_none() {
+    if read_policy(store)?.is_none() {
         return Err("no executor trust policy is configured".to_string());
     }
     let subject = format!("executor-trust: revoke {key_id}");
@@ -185,7 +192,7 @@ pub fn record_node(
     if node.trim().is_empty() {
         return Err("node id is empty".to_string());
     }
-    let current = read_policy(store).map(|p| p.generation).unwrap_or(0);
+    let current = read_policy(store)?.map(|p| p.generation).unwrap_or(0);
     if generation > current {
         return Err(format!(
             "generation {generation} is ahead of the policy (generation {current})"
@@ -241,8 +248,8 @@ impl Coverage {
 }
 
 /// Every roster node plus every inventory-only node, with its standing.
-pub fn coverage(store: &Path) -> Coverage {
-    let generation = read_policy(store).map(|p| p.generation).unwrap_or(0);
+pub fn coverage(store: &Path) -> Result<Coverage, String> {
+    let generation = read_policy(store)?.map(|p| p.generation).unwrap_or(0);
     let mut ids: Vec<String> = crate::roster::list(store)
         .into_iter()
         .map(|e| e.id)
@@ -268,7 +275,7 @@ pub fn coverage(store: &Path) -> Coverage {
             (id, standing, entry)
         })
         .collect();
-    Coverage { generation, nodes }
+    Ok(Coverage { generation, nodes })
 }
 
 /// Why a receipt does not satisfy the gate.
@@ -364,7 +371,8 @@ pub fn gate_result(
 }
 
 /// Merge-gate reasons for a feature whose branch is at `sha`: one per kind of
-/// failure across `steps`, each looked up at the project's current result
+/// failure across `steps` (or `executor-policy-unreadable` alone when the
+/// policy file exists but cannot be read, which fails closed), each looked up at the project's current result
 /// key. Empty when the project has no policy, so the pre-existing gate is
 /// untouched. A step with no recorded result counts as a missing receipt.
 pub fn merge_blockers(
@@ -372,11 +380,12 @@ pub fn merge_blockers(
     key: &crate::plan::results::ResultKey,
     steps: &[String],
 ) -> Vec<&'static str> {
-    let policy = read_policy(store);
     let mut out = Vec::new();
-    if policy.is_none() {
-        return out;
-    }
+    let policy = match read_policy(store) {
+        Ok(None) => return out,
+        Ok(p) => p,
+        Err(_) => return vec!["executor-policy-unreadable"],
+    };
     for step in steps {
         let result = crate::plan::results::read_step_result(store, key, step);
         let receipt = result.as_ref().and_then(|r| r.receipt.as_ref());
