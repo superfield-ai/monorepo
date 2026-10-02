@@ -348,6 +348,8 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             sha: &job.sha,
             workflow: &job.workflow,
             workflow_hash: &job.workflow_hash,
+            // Empty for a blob enqueued before the field existed.
+            workflow_source: job.workflow_source.as_deref().unwrap_or(""),
             step: &job.step,
             image: job.image.as_deref(),
             flowd_socket: req.flowd_socket,
@@ -590,6 +592,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue with no peers must succeed");
 
@@ -700,6 +703,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue with no peers must succeed");
 
@@ -769,6 +773,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -820,6 +825,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -897,6 +903,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -970,6 +977,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
         let full = run_once(&WorkerRequest {
@@ -1051,6 +1059,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .unwrap();
 
@@ -1145,6 +1154,7 @@ mod tests {
             image: Some(TEST_IMAGE),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue with no peers must succeed");
         let signer = forge_core::node::Signer::for_key(Path::new("/nonexistent/worker-test-key"));
@@ -1182,5 +1192,117 @@ mod tests {
             }
             other => panic!("expected Refused, got {other:?}"),
         }
+    }
+
+    /// A hermetic stand-in for flowd: records every `run_step` frame it is
+    /// sent and answers `ran` with exit 0. A bare connect (the preflight
+    /// reachability probe) sends no frame and is ignored.
+    fn capture_flowd(
+        name: &str,
+    ) -> (
+        PathBuf,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use forge_core::bound::wire::{read_frame, write_frame};
+        let socket = scratch(name).join("capture.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(frame) = read_frame(&mut stream) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame) else {
+                    continue;
+                };
+                seen_in.lock().unwrap().push(value);
+                let reply = serde_json::json!({
+                    "kind": "ran", "exit_code": 0, "stdout": "", "stderr": "",
+                    "duration_ms": 1,
+                });
+                let _ = write_frame(&mut stream, reply.to_string().as_bytes());
+            }
+        });
+        (socket, seen)
+    }
+
+    /// Enqueue one job with `source`, run it through `run_once` against the
+    /// capture flowd, and return the outcome plus every `run_step` request
+    /// the stub saw.
+    fn run_job_with_source(
+        name: &str,
+        source: Option<&str>,
+    ) -> (WorkerOutcome, Vec<serde_json::Value>) {
+        let repo = code_repo(&format!("{name}-repo"));
+        let sha = head(&repo);
+        let store = plan_store(&format!("{name}-store"));
+        let (slot_dir, work_root, log_root) = worker_dirs(&format!("{name}-dirs"));
+        let (socket, seen) = capture_flowd(&format!("{name}-flowd"));
+        let step = run_step("gates", "true");
+        ci_queue::enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "solo",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some(TEST_IMAGE),
+            code_peers: &[],
+            now: 1000,
+            workflow_source: source,
+        })
+        .unwrap();
+        let outcome = run_once(&WorkerRequest {
+            plan_store: &store,
+            self_node: "solo",
+            agent: "solo/agent",
+            repo: &repo,
+            peers: &[],
+            labels: &[],
+            flowd_socket: &socket,
+            cache_root: &work_root.join("cache"),
+            slots: 1,
+            slot_dir: &slot_dir,
+            work_root: &work_root,
+            log_root: &log_root,
+            now: 1000,
+            ack_timeout_secs: 5,
+            lease_secs: 600,
+            state_dir: &state_dir_for(&slot_dir),
+            headroom: default_headroom(),
+            pessimistic: default_pessimistic(),
+        })
+        .expect("run_once must not error");
+        let requests = seen.lock().unwrap().clone();
+        (outcome, requests)
+    }
+
+    #[test]
+    fn the_run_step_request_carries_the_queued_jobs_workflow_source() {
+        let (outcome, requests) = run_job_with_source("src-carried", Some("/repo/.forgectl.yaml"));
+        assert!(matches!(outcome, WorkerOutcome::Ran { .. }), "{outcome:?}");
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0]["kind"], "run_step");
+        assert_eq!(requests[0]["workflow_source"], "/repo/.forgectl.yaml");
+    }
+
+    #[test]
+    fn a_job_with_no_source_sends_an_empty_source_and_still_runs() {
+        let (outcome, requests) = run_job_with_source("src-absent", None);
+        match outcome {
+            WorkerOutcome::Ran { report, .. } => {
+                assert!(report.conclusion.is_success(), "{report:?}")
+            }
+            other => panic!("expected Ran, got {other:?}"),
+        }
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        // Empty is skipped on the wire, which flowd reads back as empty.
+        let source = requests[0]
+            .get("workflow_source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert_eq!(source, "");
     }
 }

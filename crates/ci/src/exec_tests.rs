@@ -690,6 +690,7 @@ use forge_core::FlowExpect;
             sha,
             workflow: "ci",
             workflow_hash: "test-hash",
+            workflow_source: "",
             step,
             image: Some(TEST_IMAGE),
             flowd_socket,

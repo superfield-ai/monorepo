@@ -120,6 +120,13 @@ pub struct QueuedJob {
     pub job_ref: String,
     pub source_node: String,
     pub enqueued_at: u64,
+    /// The config file layer `workflow_hash`'s workflow came from, for the
+    /// run ledger and hash-mismatch refusals. Optional on the wire: absent
+    /// when none was given (no key is written, `format_version` stays 1), so
+    /// an old blob still parses and an old worker ignores the key. Note
+    /// `workflow_hash` above is the step hash, not `ci_cost_workflow_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_source: Option<String>,
 }
 
 /// One peer's *code* repository — deliberately not [`crate::claim_ack::Peer`]
@@ -153,6 +160,9 @@ pub struct EnqueueRequest<'a> {
     /// no peer to satisfy the invariant against.
     pub code_peers: &'a [RepoPeer],
     pub now: u64,
+    /// The config file layer description the step's workflow came from;
+    /// `None` or empty stores no `workflow_source` at all.
+    pub workflow_source: Option<&'a str>,
 }
 
 /// Criterion 2: push `req.sha` as `refs/forge/jobs/<job-id>` into every named
@@ -198,6 +208,10 @@ pub fn enqueue(req: &EnqueueRequest) -> Result<QueuedJob, String> {
         job_ref: jref,
         source_node: req.self_node.to_string(),
         enqueued_at: req.now,
+        workflow_source: req
+            .workflow_source
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
     };
     let blob = serde_json::to_string(&record).map_err(|e| format!("could not serialize: {e}"))?;
     let qref = queue_ref(req.self_node, &id);
@@ -601,6 +615,7 @@ mod tests {
                 repo: missing_peer_repo,
             }],
             now: 1000,
+            workflow_source: None,
         });
         assert!(
             result.is_err(),
@@ -633,6 +648,7 @@ mod tests {
                 repo: peer_repo.clone(),
             }],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue against a reachable peer must succeed");
 
@@ -676,6 +692,7 @@ mod tests {
             image: Some("alpine:3"),
             code_peers: &[],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue must succeed");
 
@@ -740,6 +757,7 @@ mod tests {
             job_ref: jref.clone(),
             source_node: "a".to_string(),
             enqueued_at: 1000,
+            workflow_source: None,
         };
         let blob = serde_json::to_string(&record).unwrap();
         plan_git::write_ref_blob(&store, &queue_ref("a", &id), &blob)
@@ -854,6 +872,7 @@ mod tests {
                 repo: peer_repo.clone(),
             }],
             now: 1000,
+            workflow_source: None,
         })
         .expect("enqueue must succeed against a reachable peer");
 
@@ -965,5 +984,118 @@ mod tests {
         let claimed = select_ci_commands(&candidate, "test-all", &changed);
         assert_eq!(cmds(&claimed), ["test-core"]);
         assert!(verify_ci_selection(&pinned, "test-all", &changed, &claimed).is_err());
+    }
+
+    /// The `QueuedJob` shape before `workflow_source` existed, as an old
+    /// worker still has it: no `deny_unknown_fields`, so a newer blob's extra
+    /// key must be ignored.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct OldQueuedJob {
+        format_version: u32,
+        job_id: String,
+        sha: String,
+        workflow: String,
+        workflow_hash: String,
+        image: Option<String>,
+        step: FlowStep,
+        job_ref: String,
+        source_node: String,
+        enqueued_at: u64,
+    }
+
+    fn enqueue_with_source(name: &str, source: Option<&str>) -> (PathBuf, QueuedJob) {
+        let repo = code_repo(&format!("{name}-repo"));
+        let sha = head(&repo);
+        let store = plan_store(&format!("{name}-store"));
+        let step = step();
+        let record = enqueue(&EnqueueRequest {
+            repo: &repo,
+            plan_store: &store,
+            self_node: "a",
+            sha: &sha,
+            workflow: "ci",
+            step: &step,
+            image: Some("alpine:3"),
+            code_peers: &[],
+            now: 1000,
+            workflow_source: source,
+        })
+        .unwrap();
+        (store, record)
+    }
+
+    #[test]
+    fn an_enqueued_workflow_source_round_trips_through_the_blob() {
+        let (store, record) = enqueue_with_source("src-roundtrip", Some("/repo/.forgectl.yaml"));
+        assert_eq!(
+            record.workflow_source.as_deref(),
+            Some("/repo/.forgectl.yaml")
+        );
+        let seen = candidates(&store);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].workflow_source.as_deref(),
+            Some("/repo/.forgectl.yaml")
+        );
+    }
+
+    #[test]
+    fn an_absent_or_empty_source_writes_no_key_and_keeps_format_version_one() {
+        for (name, source) in [("src-none", None), ("src-empty", Some(""))] {
+            let (store, record) = enqueue_with_source(name, source);
+            assert_eq!(record.workflow_source, None);
+            let json = serde_json::to_value(&record).unwrap();
+            assert!(json.get("workflow_source").is_none(), "{json}");
+            assert_eq!(json["format_version"], 1);
+            assert_eq!(QUEUE_FORMAT_VERSION, 1);
+            assert_eq!(candidates(&store)[0].workflow_source, None);
+        }
+    }
+
+    #[test]
+    fn a_blob_without_the_key_parses_and_a_blob_with_it_parses_under_the_old_shape() {
+        let (_, record) = enqueue_with_source("src-compat", Some("/repo/.forgectl.yaml"));
+        let mut value = serde_json::to_value(&record).unwrap();
+
+        // New reader, old blob: the key is absent.
+        value.as_object_mut().unwrap().remove("workflow_source");
+        let old_blob = serde_json::to_string(&value).unwrap();
+        let parsed: QueuedJob = serde_json::from_str(&old_blob).unwrap();
+        assert_eq!(parsed.workflow_source, None);
+        assert_eq!(parsed.format_version, 1);
+
+        // Old reader, new blob: the extra key is ignored.
+        let new_blob = serde_json::to_string(&record).unwrap();
+        assert!(new_blob.contains("workflow_source"));
+        let old: OldQueuedJob = serde_json::from_str(&new_blob).unwrap();
+        assert_eq!(old.job_id, record.job_id);
+    }
+
+    #[test]
+    fn an_old_shape_blob_on_a_queue_ref_is_still_a_candidate() {
+        let (store, record) = enqueue_with_source("src-old-ref", None);
+        let id = format!("{}-old", record.job_id);
+        let old = OldQueuedJob {
+            format_version: 1,
+            job_id: id.clone(),
+            sha: record.sha.clone(),
+            workflow: "ci".to_string(),
+            workflow_hash: record.workflow_hash.clone(),
+            image: record.image.clone(),
+            step: record.step.clone(),
+            job_ref: job_ref(&id),
+            source_node: "a".to_string(),
+            enqueued_at: 1001,
+        };
+        plan_git::write_ref_blob(
+            &store,
+            &queue_ref("a", &id),
+            &serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        let (jobs, diagnostics) = candidates_with_diagnostics(&store);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let found = jobs.iter().find(|j| j.job_id == id).expect("old job");
+        assert_eq!(found.workflow_source, None);
     }
 }
