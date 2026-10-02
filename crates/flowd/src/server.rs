@@ -619,8 +619,20 @@ fn resolve_run_step(
     let cache_warning = if request.cache.is_empty() {
         None
     } else if let Some(cache_root) = request.cache_root.as_deref().map(Path::new) {
-        let (mounts, warnings) = forge_core::cache::prepare_mounts(
+        // `secret-identity-delivery`: caches are partitioned by project and
+        // trust profile, so a secret-holding step never shares a cache
+        // directory with one that holds none.
+        let partition = crate::secret_delivery::partitioned_cache_root(
             cache_root,
+            &request.project,
+            &crate::secret_delivery::trust_partition(
+                crate::profile_limits::UNPROFILED,
+                !request.secrets.is_empty(),
+                &sandbox.network,
+            ),
+        );
+        let (mounts, warnings) = forge_core::cache::prepare_mounts(
+            &partition,
             &request.step_id,
             &request.cache,
             workdir,

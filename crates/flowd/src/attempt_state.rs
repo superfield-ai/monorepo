@@ -398,6 +398,7 @@ impl AttemptEngine {
     /// Settle the operation journal and release the slot for a confirmed
     /// terminal state. Never called for `Unknown`: it keeps the slot.
     fn release(&self, record: &mut AttemptRecord) {
+        self.remove_secret_dir(record.execution_id);
         self.release_slot(&record.project_id, record.execution_id);
         let op = match record.state() {
             AttemptState::Succeeded => OperationStatus::Succeeded,

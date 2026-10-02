@@ -268,6 +268,11 @@ impl AttemptEngine {
             .unwrap_or_else(crate::profile_limits::ci_small)
     }
 
+    /// Remove an attempt's delivered secret files (idempotent).
+    pub(crate) fn remove_secret_dir(&self, execution_id: OperationId) {
+        crate::secret_delivery::remove_dir_for(&self.run_root, execution_id);
+    }
+
     /// Set how often the background reaper wakes (tests). Default 5s.
     pub fn with_reaper_interval(mut self, interval: std::time::Duration) -> Self {
         self.reaper_interval = interval;
@@ -1105,6 +1110,11 @@ impl AttemptEngine {
         };
         let profile = self.profile_for(&project.execution_profile);
         crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
+        if let Some(why) = forge_sandbox::identity::builder_credential_violation(&sandbox, &[]) {
+            return Err(ProtocolError::ExecutionFailed(format!(
+                "confined builder refused: {why}"
+            )));
+        }
         // Deterministically named and attempt-labeled like the step
         // container, so the startup sweep can attribute it.
         sandbox
@@ -1503,9 +1513,25 @@ impl ExecutionBackend for AttemptEngine {
                 &runtime_name,
                 record.execution_id,
             ));
-        let env = match self.secret_env(project, &record.manifest) {
-            Ok(env) => env,
+        // `secret-identity-delivery`: resolve, then check identity, ownership
+        // and the network+secrets permission before anything is delivered.
+        let prepared = self
+            .secret_env(project, &record.manifest)
+            .and_then(|secrets| {
+                crate::secret_delivery::prepare_step(
+                    &profile,
+                    &self.run_root,
+                    record.execution_id,
+                    Path::new(&record.workspace),
+                    &mut sandbox,
+                    secrets,
+                    crate::secret_delivery::authority_identity(),
+                )
+            });
+        let (env, secret_values) = match prepared {
+            Ok(p) => (p.env, p.secret_values),
             Err(why) => {
+                self.remove_secret_dir(record.execution_id);
                 self.stop(&mut record, StopCause::StepFailed, Some(why.clone()), now)?;
                 return Err(ProtocolError::ExecutionFailed(why));
             }
@@ -1563,6 +1589,11 @@ impl ExecutionBackend for AttemptEngine {
 
         let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
         record.active_watchdog_id = None;
+        // Secret files go only once the runtime is confirmed gone; otherwise
+        // they stay until the confirmed-terminal release removes them.
+        if self.supervisor.probe(&record) == crate::attempt_state::RuntimeProbe::Absent {
+            self.remove_secret_dir(record.execution_id);
+        }
 
         // A runner that could not report is an uncertain runtime: the step
         // may or may not have run. Reconcile; never guess.
@@ -1589,9 +1620,8 @@ impl ExecutionBackend for AttemptEngine {
         };
 
         // Continuous scrubbing of output
-        let secret_values: Vec<String> = env
-            .iter()
-            .map(|(_, v)| v.clone())
+        let secret_values: Vec<String> = secret_values
+            .into_iter()
             .filter(|v| !v.is_empty())
             .collect();
         let mut scrubber = crate::output::SecretScrubber::from_strings(&secret_values);
@@ -1934,4 +1964,5 @@ mod tests {
     include!("attempt_state_tests.rs");
     include!("profile_limits_tests.rs");
     include!("runtime_identity_tests.rs");
+    include!("secret_identity_tests.rs");
 }
