@@ -12,6 +12,7 @@ pub mod config;
 pub mod control_plane;
 pub mod execution;
 pub mod gate;
+pub mod grants_inventory;
 pub mod ledger;
 pub mod merge;
 pub mod network;

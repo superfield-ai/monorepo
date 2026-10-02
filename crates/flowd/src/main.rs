@@ -33,6 +33,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // `flowd grants list [--config <path>] [--json] [--session-token <t>]`:
+    // the read-only grant inventory (`grant-inventory`), answered by the
+    // running daemon over its unix socket.
+    if args.first().map(|s| s.as_str()) == Some("grants") {
+        return grants_command(&args[1..]);
+    }
+
     // `--version`/`--help` are answered before anything touches the config.
     // They used to fall through to `parse_config_path`, which ignores every
     // flag it does not recognise: `flowd --version` on a host with no
@@ -58,6 +65,7 @@ fn main() -> ExitCode {
         println!("The per-node daemon (docs/technical/daemon.md).");
         println!();
         println!("Usage: flowd [--config <path>]");
+        println!("       flowd grants list [--config <path>] [--json]");
         println!();
         println!("Options:");
         println!("      --config <path>  Config file to load [default: {DEFAULT_CONFIG_PATH}]");
@@ -533,7 +541,7 @@ fn main() -> ExitCode {
             execution_profiles: gate_execution_profiles.clone(),
             install_profile,
             receipt_key: Some(std::sync::Arc::clone(&gate_receipt_key)),
-            ..forge_flowd::gate::GateContext::default()
+            policy_path: Some(gate_policy_path.clone()),
         }
     };
 
@@ -702,6 +710,56 @@ fn main() -> ExitCode {
 /// flags — a socket-path override belongs to config.yaml, not the CLI
 /// (criterion 2's "configuration, not a constant" applies to flowd's own
 /// side too).
+/// `flowd grants list`: print the node's grant inventory.
+fn grants_command(args: &[String]) -> ExitCode {
+    if args.first().map(|s| s.as_str()) != Some("list") {
+        eprintln!("Usage: flowd grants list [--config <path>] [--json] [--session-token <t>]");
+        return ExitCode::FAILURE;
+    }
+    let rest = &args[1..];
+    let config_path = parse_config_path(rest.iter().cloned());
+    let token = rest
+        .iter()
+        .position(|a| a == "--session-token")
+        .and_then(|i| rest.get(i + 1).cloned());
+    let socket = match load_flowd_config(&config_path) {
+        Ok(c) => c.socket,
+        Err(e) => {
+            eprintln!("flowd: cannot read config: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    use forge_flowd::grants_inventory::{fetch, render_table, GrantsListResponse};
+    match fetch(&socket, token) {
+        Ok(GrantsListResponse::Done {
+            policy_generation,
+            grants,
+        }) => {
+            if rest.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::json!({"policy_generation": policy_generation, "grants": grants})
+                );
+            } else {
+                print!("{}", render_table(&policy_generation, &grants));
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(GrantsListResponse::Refused { reason }) => {
+            eprintln!("flowd: {reason}");
+            ExitCode::FAILURE
+        }
+        Ok(GrantsListResponse::Error { message, .. }) => {
+            eprintln!("flowd: {message}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("flowd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Whether `--version`/`-V` appears anywhere in `args`.
 ///
 /// Answered before the config is read, and *before* `parse_config_path`,

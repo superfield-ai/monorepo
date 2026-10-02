@@ -409,10 +409,36 @@ fn handle_connection(
                 message: format!("malformed gate request: {e}"),
             }),
         },
+        Ok(env) if env.kind == crate::grants_inventory::KIND => {
+            match serde_json::from_slice::<crate::grants_inventory::GrantsListRequest>(&frame) {
+                Ok(request) => {
+                    let session = if gate_ctx.legacy_listener_mode
+                        == Some(crate::config::LegacyListenerMode::SessionRouted)
+                    {
+                        let token = request.session_token.as_deref().unwrap_or("");
+                        Some(match &gate_ctx.session_store {
+                            Some(store) => store
+                                .authenticate_and_authorize(token, "grants.list", None)
+                                .is_ok(),
+                            None => false,
+                        })
+                    } else {
+                        None
+                    };
+                    encode(&crate::grants_inventory::resolve(
+                        uid, session, grants, gate_ctx,
+                    ))
+                }
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed grants_list request: {e}"),
+                }),
+            }
+        }
         Ok(env) => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!(
-                "unknown request kind '{}' (this flowd implements: run_step, gate)",
+                "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list)",
                 env.kind
             ),
         }),
@@ -804,6 +830,8 @@ fn apply_granted_capabilities(
 // module-file convention, and a child module sees this module's private
 // items exactly as an inline one would — nothing here changed which items
 // the tests can reach, only which file they live in.
+#[cfg(test)]
+mod grants_inventory_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
