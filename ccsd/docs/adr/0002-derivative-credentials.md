@@ -33,7 +33,7 @@ For both adapters, store `local_expires_at` and `provider_expires_at` separately
 
 ## Consequences and alternatives
 
-This expands trust beyond the sealed core, explicitly replacing the original claim that all network-facing processes hold only narrow leases. Putting SDKs in core would instead enlarge core's parser/network surface. Unconstrained signing or giving roots to disposable guards would defeat the boundary. Providers without constrained expiring derivatives are Tier 0 candidates only, unless a new reviewed design supplies suitable semantics.
+This expands trust beyond the sealed core, explicitly replacing the original claim that all network-facing processes hold only narrow leases. Putting SDKs in core would instead enlarge core's parser/network surface. Unconstrained signing or giving roots to disposable guards would defeat the boundary. Providers without constrained expiring derivatives have issuance capability `static`; their production path is the brokered-static mode of [ADR 0008](0008-brokered-static-credentials.md) (adversarial finding AR-02), never a relabeled Tier 1 derivative.
 
 ## Validation
 

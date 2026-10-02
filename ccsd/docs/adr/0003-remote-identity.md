@@ -10,7 +10,7 @@ A networkless core cannot itself terminate remote mTLS. A disposable guard asser
 
 ## Decision
 
-One active core owns each store. Reject concurrent writers using an exclusive local lock and filesystem permissions; do not place writable state on a shared multi-host filesystem. Restore/failover is a manual recovery ceremony that fences the old core and establishes a new externally recorded epoch. Active-active replication and cross-zone synchronization need a future consensus/fencing ADR and are not supported.
+One active core owns each store. Reject concurrent writers using an exclusive local lock and filesystem permissions; do not place writable state on a shared multi-host filesystem. Restore/failover is a manual recovery ceremony that fences the old core and establishes a new externally recorded store incarnation; the local lock is a same-host guard only, and the cross-host fencing evidence and state machine are defined in [ADR 0010](0010-denial-durability-and-fencing.md) (adversarial finding AR-06). Active-active replication and cross-zone synchronization need a future consensus/fencing ADR and are not supported.
 
 Remote clients authenticate to a dedicated trusted identity gateway using SPIFFE X.509-SVID mTLS. The core still accepts only local Unix sockets. The gateway sends a connection-bound authenticated identity envelope containing SPIFFE ID, trust domain, certificate fingerprint/expiry, connection ID, and request ID. Core accepts these envelopes only from its configured gateway service identity. A generic guard cannot supply one. Gateway compromise permits principal impersonation within accepted policy and is explicitly a trusted-component failure.
 

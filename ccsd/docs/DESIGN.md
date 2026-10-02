@@ -1,6 +1,6 @@
 # CCSD security design
 
-**Status:** proposed design, revised 28 September 2026. No security controls are implemented. [Architecture](architecture.md) owns component boundaries; [PRD](prd.md) owns scope. This document replaces the original proposal's absolute containment claims with explicit assumptions and residual risks.
+**Status:** proposed design, revised 28 September 2026 and 2 October 2026. No security controls are implemented. [Architecture](architecture.md) owns component boundaries; [PRD](prd.md) owns scope. This document replaces the original proposal's absolute containment claims with explicit assumptions and residual risks.
 
 ## Threat model
 
@@ -26,11 +26,14 @@ Enrolled approvers are assumed independent, their clients display the bytes actu
 | Compromised core/kernel | Separate custody before Tier 2 unseal, immutable off-host history | Active keys, issued approvals, future decisions and audit signing are exposed |
 | Execution guard exploit | Dedicated UID, restricted filesystem/syscalls/network, scoped derivatives | Held credentials plus additional requests within the guard's authorized session budget |
 | Provider broker exploit | Narrow provider identities, typed core authentication, fixed endpoints, bounded issuer policies | Provider authentication can be broader than a single local lease; broker is trusted |
+| Static-key broker exploit ([ADR 0008](adr/0008-brokered-static-credentials.md), AR-02) | Per-provider UID, session-bound release, per-request core authorization, non-revocable-copy exposure stated in audit and reports | Every static key released during its sessions is usable until upstream rotation; broker is trusted |
 | Credential in child memory | Wire injection for supported HTTP clients; explicit fd-based fallback | Fallback credentials can be copied; guard can also copy injected credentials |
 | Secret emitted in logs | Asynchronous fingerprints/pattern/entropy detection and attributable revocation | Delay, dropped/unsupported sources, false positives, and semantic paraphrases |
-| Audit editing or truncation | Signed chain, independent checkpoints, immutable retained sink | Unshipped tail and future forged events after core compromise |
-| Policy/approver tampering | Quorum over exact canonical bytes, durable epochs and nonce state | Compromised core or quorum; restore without external freshness cannot prove latest state |
+| Audit editing or truncation | Signed chain, independent checkpoints, immutable retained sink, verified receipts ([ADR 0011](adr/0011-audit-receipts.md), AR-07) | Unshipped tail and future forged events after core compromise; a compromised receipt issuer can falsely satisfy the retention deadline |
+| Policy/approver tampering | Quorum over exact canonical bytes, exact target version and expected-state hash ([ADR 0001](adr/0001-approval-protocol.md), AR-03), durable epochs, incarnation and nonce state | Compromised core or quorum; restore without external freshness cannot prove latest state |
+| Policy escape by over-asking | Rules apply by selectors only and combine by intersection ([ADR 0004](adr/0004-policy.md), AR-01) | A quorum can still approve a permissive policy |
 | SSRF / upstream impersonation | Proxy destination/address constraints, TLS validation, redirect policy, isolated egress | Trusted roots/upstreams can be compromised; unrestricted protocols cannot be assumed safe |
+| Request smuggling / parser disagreement | One validated request object drives authorization and reconstruction; ambiguity is rejected ([ADR 0009](adr/0009-proxy-request-contract.md), AR-04) | Adapters that declare streaming or body-selected operations extend the contract and must be reviewed |
 | Insider abuse | Independent approver enrollment and exact operation display | Collusion, coerced approvals, and approved exports |
 | Supply-chain compromise | Verified artifacts, provenance, SBOM, pinned dependencies, reproducibility gate | Compromised release trust roots/build dependencies; runtime verification does not defeat root |
 
@@ -55,7 +58,7 @@ This is a capability/design matrix, not an implementation checklist marked compl
 
 [ADR 0001](adr/0001-approval-protocol.md) specifies deterministic request bytes, independent hardware-backed signatures, identity deduplication, expiry, policy/roster binding, and durable consumption before execution. CLI review is authoritative; notifications are untrusted hints. Separate-device enrollment is an operational control, not a hostname comparison.
 
-A missing quorum denies the operation. A bounded local emergency freeze may deny access immediately; resuming frozen access requires the normal authorization, and team/global resume requires quorum. Denying access must remain possible during audit/storage degradation. A successful ceremony does not authorize later requests or allow cached Tier 2 plaintext between operations.
+A missing quorum denies the operation. A bounded local emergency freeze may deny access immediately as an `emergency_stop`; it becomes a `durable_revocation` only once written to the preallocated denial latch, and an unclean restart invalidates every active lease until a responder reconciles ([ADR 0010](adr/0010-denial-durability-and-fencing.md), AR-05). Resuming frozen access requires the normal authorization, and team/global resume requires quorum. Denying access must remain possible during audit/storage degradation, which is why the latch has its own preallocated space. Recovery onto another host cannot activate without fencing evidence for the old writer (AR-06). A successful ceremony does not authorize later requests or allow cached Tier 2 plaintext between operations.
 
 ## Execution, scanning, and revocation
 
@@ -65,13 +68,13 @@ Local expiry/revocation blocks the next managed authorization, not a token alrea
 
 ## Audit, outages, and incidents
 
-Development audit is local and can be removed with the host. Hardened audit uses an immutable off-host sink with separately held verification checkpoints. Signatures detect modification; an independently known head detects tail rollback. Retention only protects acknowledged records for its configured lifetime. Shipping lag and capacity have finite fail-closed bounds in [architecture §5](architecture.md#5-audit-and-availability).
+Development audit is local and can be removed with the host. Hardened audit uses an immutable off-host sink with separately held verification checkpoints. Signatures detect modification; an independently known head detects tail rollback. Retention only protects acknowledged records for its configured lifetime. Shipping lag and capacity have finite fail-closed bounds in [architecture §5](architecture.md#5-audit-and-availability), measured against receipts core verifies itself rather than the shipper's word ([ADR 0011](adr/0011-audit-receipts.md)).
 
-During core outage new proxy authorizations stop. Already forwarded requests may finish, and exported derivatives remain subject to provider expiry. During monitor outage coverage is degraded; mandatory-source policy can pause new work after its configured lag limit. During suspected core compromise, freeze external provider identities, isolate the host, retain the external audit history, and restore onto a trusted host with new epochs and credentials. Reusing the old host without re-establishing trust does not restore containment.
+During core outage new proxy authorizations stop. Already forwarded requests may finish, and exported derivatives remain subject to provider expiry. During monitor outage coverage is degraded; mandatory-source policy can pause new work after its configured lag limit. During suspected core compromise, freeze external provider identities, isolate the host, retain the external audit history, and restore onto a trusted host with a new store incarnation and credentials, following the fencing state machine of ADR 0010. Reusing the old host without re-establishing trust does not restore containment.
 
 ## Validation obligations
 
-Claims require executable evidence, provider sandbox tests, hardware qualification, and independent review before hardened release. [CI.md](CI.md) and [plan.md](plan.md) define gates. The [review disposition](code-reviews/2026-09-18-200107-nemotron-3-ultra.md#current-disposition--28-september-2026) distinguishes specification responses from open implementation work.
+Claims require executable evidence, provider sandbox tests, hardware qualification, and independent review before hardened release. [CI.md](CI.md) and [plan.md](plan.md) define gates. The [review disposition](code-reviews/2026-09-18-200107-nemotron-3-ultra.md#current-disposition--28-september-2026) and the [adversarial review disposition](code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026) distinguish specification responses from open implementation work.
 
 
 ## Isolated agents and independent vault shards

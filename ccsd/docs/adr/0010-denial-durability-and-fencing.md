@@ -1,0 +1,63 @@
+# ADR 0010: Emergency denial, durable revocation, store incarnation, and writer fencing
+
+**Status:** Proposed — crash and multi-host validation pending.
+**Date:** 2026-10-02
+**Scope:** [PRD P7/P9](../prd.md), [architecture §2 and §5](../architecture.md), [ADR 0001](0001-approval-protocol.md), [ADR 0003](0003-remote-identity.md), [ADR 0005](0005-sealing-and-recovery.md), [ADR 0006](0006-monitoring.md), [testing design D](../testing-design.md), adversarial findings [AR-05 and AR-06](../code-reviews/2026-09-28-adversarial-design-review.md).
+**Reviewers / acceptance evidence:** Pending
+**Supersedes / superseded by:** None. Makes the fencing sentence of ADR 0003 and the restore paragraph of ADR 0005 concrete.
+
+## Context
+
+Two recovery paths were promised without a mechanism. First, an emergency denial issued while the journal or audit spool was unavailable could be lost on restart, reviving a lease that an operator believed revoked (AR-05). Second, restoring a shard on a new host relied on a local exclusive lock that cannot fence an old host that is partitioned rather than stopped (AR-06). Both need explicit states, explicit evidence, and a fail-closed rule when evidence is missing.
+
+## Decision
+
+### Two denial outcomes
+
+| Outcome | Effect | Durability | Reported as |
+|---|---|---|---|
+| `emergency_stop` | Core stops honoring the named leases, sessions, principal, source or the whole store immediately, in memory | None promised | "stopped, not yet durable" |
+| `durable_revocation` | The same denial written to the journal and the denial latch, fsynced, with its audit intent | Survives crash and restart | "revoked locally"; provider status separately |
+
+Every denial begins as an `emergency_stop` and is acknowledged as `durable_revocation` only after the fsync returns. A CLI, monitor or responder that receives only the first acknowledgement is told so. Core never reports durable revocation it did not persist.
+
+### Denial latch
+
+At bootstrap core preallocates a fixed-size **denial latch** file in a core-owned directory, separate from the journal and the audit spool, sized for a bounded number of denial records and written in place with fsync. Because the space exists before any incident, a full journal disk or audit spool cannot prevent a denial from being latched. A latch record holds store ID, store incarnation, the denied scope (lease, session, principal, source, store), the time, and the denying identity. The latch is append-ordered and checksummed; a torn record is treated as present.
+
+If the latch itself cannot be written, core enters `stopped` state: it refuses every grant and proxy authorization, keeps the in-memory denial, reports `denied_not_durable`, and stays stopped until an operator intervenes. It does not acknowledge durable revocation and does not exit on its own, so the in-memory denial is not lost by a voluntary restart.
+
+### Restart rule
+
+On startup core compares the journal's last clean-shutdown marker, the latch, and the lease table. If the shutdown was unclean, or the latch holds any record newer than the journal's last durable denial, or the latch is unreadable, core starts in `reconcile_required` state: every lease that the durable state shows as active is marked `invalidated`, every pending approval is stale, no new grant or proxy use is issued, and provider revocation is queued for every invalidated lease. Leaving `reconcile_required` is an explicit operation by a preauthorized responder in development or team mode, and it can only confirm denials; resuming authority follows ADR 0004 unfreeze rules. A conservative restart therefore cannot revive authority: the old lease is gone even if the denial that killed it never reached the journal. Leases are short by default, so the cost is a bounded re-authorization, not a lost store.
+
+Provider revocation status survives the same failure by being derived, not stored first: every invalidated lease with revocation capability is re-queued on reconciliation, and the report distinguishes `local_denied` from `provider_confirmed`, `provider_pending`, `provider_unsupported` and `provider_failed`. CCSD never reports provider invalidation it has not observed. Monitor-triggered denials from [ADR 0006](0006-monitoring.md) use the same two outcomes; the resumable health pause for degraded sources is a separate state named `source_paused` that lifts automatically, while incident freezes never do.
+
+### Store incarnation
+
+`store_incarnation` is an unsigned integer starting at 1 at bootstrap and incremented on every restore or recovery activation. It is recorded in the manifest, the external registry/checkpoint, every seal binding, every lease, every approval request and share envelope ([ADR 0001](0001-approval-protocol.md)), and as the start of a new audit stream epoch. Anything bound to an older incarnation is invalid, which is the restoration half of adversarial finding AR-03. This is the single vocabulary for "which life of the store"; policy epoch, roster epoch and audit stream epoch keep their narrower meanings.
+
+### Writer fencing state machine
+
+Recovery onto host B proceeds `requested → fenced → verified → activated`. B cannot leave `fenced` without **fencing evidence** that host A can no longer issue authority. Two things must be true, and they are recorded separately:
+
+1. **Future unseal of A is prevented.** The seal backend binding for A's instance identity is revoked or rebound, A's provider broker identities and credentials are disabled at the providers, A's gateway identity is removed from the trust list, and the new incarnation is recorded in the external registry. These are quorum-authorized operations in team mode. They stop A after A's next restart or key rotation, and stop any A that must re-authenticate.
+2. **Already unsealed authority on A is terminated or expired.** Acceptable evidence is one of: a signed termination record from trusted infrastructure (hypervisor, cloud instance API, or a hardware power controller) naming A's instance; a quorum-signed operator attestation of physical fencing when the manifest declares `fencing: manual`, which records that the product is relying on the operator; or the expiry of every provider credential and local lease A could hold, waited out in full with A's provider identities already disabled under item 1.
+
+If neither form of evidence under item 2 can be produced, B stays `fenced` and reports why. There is no default timeout and no implicit activation. A quorum may sign an explicit `unfenced_activation` exception; the exception is recorded in the audit stream and the operator report as a residual dual-writer window with its end condition, and it is not available in hardened mode. Once `activated`, B rejects any connection, approval, share envelope, lease or audit record carrying the old incarnation, and the external verifier alarms if the old audit stream advances.
+
+This mechanism is for manual disaster recovery of one writer. It is not consensus or active-active operation, which remain deferred per [ADR 0003](0003-remote-identity.md).
+
+## Consequences and alternatives
+
+Unclean restarts invalidate every active lease, which is deliberate: short leases make re-authorization cheap and revival impossible. The latch adds a small preallocated file and one more fsync on the denial path. Fencing adds an explicit dependency on infrastructure or operator attestation, stated instead of assumed. Rejected alternatives: ordering "revoke, then audit" without durable state; a lock file on shared storage as a fence; a timed lease on the writer role, which a partitioned host cannot be trusted to observe; and silent activation after a timeout.
+
+## Validation
+
+AR-05 cases, owned by M1 with M4 incident integration: fill the journal disk, freeze and revoke a lease, crash before the journal write, free space, restart, replay the old handle; the handle must be denied and the report must say `local_denied` with provider status unconfirmed. Repeat with a monitor-triggered denial and with the provider unavailable. Make the latch unwritable and show core enters `stopped` and never reports durable revocation. Verify clean shutdown does not trigger reconciliation and that unclean shutdown invalidates every active lease.
+
+AR-06 cases, owned by M5 before D-05/D-07 can pass: partition host A instead of stopping it, request restore on B, and let A reconnect with cached authority. B must refuse activation without fencing evidence; with evidence, A's subsequent issuance must fail at the providers and the gateway, and the verifier must alarm on A's stream. Test the manual-fencing attestation path, the expiry path, the `unfenced_activation` exception record, and restore into a new incarnation followed by replay of old approvals, leases and share envelopes.
+
+## References
+
+[ADR 0001](0001-approval-protocol.md), [ADR 0003](0003-remote-identity.md), [ADR 0005](0005-sealing-and-recovery.md), [ADR 0006](0006-monitoring.md), [ADR 0011](0011-audit-receipts.md), [architecture §5](../architecture.md#5-audit-and-availability), [testing design §8.4](../testing-design.md#84-topologies-and-failure-cases), [review disposition](../code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026).

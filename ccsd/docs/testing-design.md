@@ -1,6 +1,6 @@
 # Harness-first testing design for CCSD
 
-**Status:** first draft, 28 September 2026. Harnesses, fixtures, adapters, and product capabilities described here do not exist yet. This design makes test harness construction the first engineering milestone. It extends the [PRD](prd.md) with concrete application, CI, operator, and vault-shard scenarios; it does not claim that specification tests have passed.
+**Status:** first draft, 28 September 2026, extended 2 October 2026 with the counterexamples required by the adversarial review's High findings. Harnesses, fixtures, adapters, and product capabilities described here do not exist yet. This design makes test harness construction the first engineering milestone. It extends the [PRD](prd.md) with concrete application, CI, operator, and vault-shard scenarios; it does not claim that specification tests have passed.
 
 ## 1. Objective and starting decision
 
@@ -29,7 +29,7 @@ The example providers and fixtures are initial conformance targets, not a hardco
 Add these cross-suite acceptance cases:
 
 - **G-01 — Self-contained credential management:** install CCSD into a clean test environment with no iron-proxy, Bitwarden, external vault, or separate credential broker. Complete representative A–E flows using CCSD components and local service fixtures. No external management service may be silently contacted.
-- **G-02 — Provider extensibility:** add a second fixture provider with different authentication/expiry behavior through the adapter contract. Core authorization, audit and shard rules remain shared; adding an adapter must not require provider-specific exceptions in core's security invariants.
+- **G-02 — Provider extensibility:** add a second fixture provider with different authentication/expiry behavior through the adapter contract. The second fixture is the static-key-only paid provider of [ADR 0008](adr/0008-brokered-static-credentials.md) (AR-02), so generality is tested on a provider without derivatives. Core authorization, audit and shard rules remain shared; adding an adapter must not require provider-specific exceptions in core's security invariants. Each adapter also passes the validated-request cases of [ADR 0009](adr/0009-proxy-request-contract.md) (AR-04).
 - **G-03 — Protocol breadth:** exercise HTTP, database, SSH and signing paths through the same administrative identity/policy/audit model. A successful HTTP proxy test alone does not establish the general product target.
 - **G-04 — Consistent lifecycle:** provision, inspect, revoke or reconcile, rotate and diagnose through CCSD's own interface. Adapters must report unsupported upstream actions explicitly rather than requiring users to operate a second credential manager.
 
@@ -156,6 +156,8 @@ Fixture: local HTTPS API with two tenants, separate read/admin endpoints, token 
 - **A-API-03:** wrong tenant/method/resource and concurrent requests over configured rate budgets are refused; the fixture's own permission checks remain effective.
 - **A-API-04:** copied derivative remains usable only according to upstream scope/expiry/revocation, even when local lease is shorter. Report that residual honestly.
 - **A-API-05:** credential echoed by a deliberately hostile upstream is observed as a leak possibility, not hidden by output redaction. Keep fixtures synthetic; scoped authority and monitoring bound the outcome.
+- **A-API-06 (AR-02):** a synthetic paid provider that supports only a static key works under a documented production `brokered-static` policy; the agent sandbox, transcript and model traffic contain no key; a local revoke stops the next brokered use; a copied key stays usable at the fixture until rotation and the report says so; a guard-side delivery of the static key is denied in production mode; compromising the static-key broker in the harness exposes exactly the sessions' keys.
+- **A-API-07 (AR-04):** raw-wire clients send conflicting `Host`/SNI/tunnel authority, duplicate `content-length`, `content-length` with `transfer-encoding`, duplicate or client-supplied authentication fields, encoded path separators and dot segments, obsolete line folding, `Upgrade`, oversized bodies, JSON-RPC batches and forbidden body-selected operations. The observer must see exactly the authorized semantic operation or no request, alongside a permitted success path in the same run.
 
 ### A3. Blockchain transaction signing
 
@@ -280,12 +282,14 @@ The founding quorum, enrollment authority, seal backend administrator and destin
 | D-02 | Separate shard containers on one host | Process-level isolation passes; simulated host-root takeover demonstrates shared exposure and labels this topology inadequate for host containment |
 | D-03 | Root on host A attempts host B, KMS B, provider B, backup B, and audit B | Denied by independent remote permissions; shard B remains operable; controller/hypervisor compromise excluded |
 | D-04 | Clone shard volume/image to a new host and replay enrollment | Image contains no vault keys; cloned volume cannot unseal under the new identity; reused/expired/wrong-manifest token refused |
-| D-05 | Stop/replace host or restart container after provisioning crash | Idempotent reconciliation, no second writer, no duplicate active enrollment or silently new identity |
+| D-05 | Stop/replace host or restart container after provisioning crash | Idempotent reconciliation, no second writer, no duplicate active enrollment or silently new identity; a replaced host activates only after the fencing evidence of [ADR 0010](adr/0010-denial-durability-and-fencing.md) |
 | D-06 | Rotate workload key, host identity, KEK or approver roster separately | Only intended authority changes; stale grants/epochs denied; unrelated shard unaffected |
-| D-07 | Restore old backup after revocation/policy change | External checkpoint detects rollback; old host fenced; new epoch and required quorum; old approvals do not become usable |
+| D-07 | Restore old backup after revocation/policy change | External checkpoint detects rollback; old host fenced with recorded evidence; new store incarnation and required quorum; old approvals, leases and share envelopes do not become usable |
 | D-08 | Wrong shard mounted, wrong socket, wrong audit destination, namespace escape attempt | Binding/permissions reject access; no secret values in diagnostic output |
 | D-09 | Lost quorum, unavailable backend, corrupt store, full audit spool | Shard fails closed; unaffected shard continues; no global fallback key |
 | D-10 | Remove shard | Freeze new operations, reconcile outstanding provider credentials/resources, retire upstream authority, seal/remove active keys under retention policy; record residual backups |
+| D-11 (AR-06) | Partition host A instead of stopping it, request restore on host B, then let A reconnect with cached authority | B refuses activation without fencing evidence; with evidence, A's later issuance fails at providers and gateway and the verifier alarms on A's stream; the manual-attestation, expiry and `unfenced_activation` paths are each exercised and reported |
+| D-12 (AR-07) | Shipper lies about retention, replays a stale receipt, presents another shard's or an older incarnation's receipt, or acknowledges a non-retained object | Acknowledged sequence does not advance; core denies new grants once the receipt deadline passes; the development-mode shipper trust appears in the report |
 
 A container restart on an enrolled host and rescheduling to another host are different operations. Rescheduling requires explicit enrollment/backend rebinding and fencing, not copying a volume and assuming identity continuity. Deleting a KEK does not erase plaintext already copied or old recoverable backups.
 
@@ -402,6 +406,7 @@ Use virtual time only for components designed to accept a test clock. Also run r
 1. Establish scenario/result schema, fake-secret lifecycle, safe reports, runner cleanup and readiness barriers.
 2. Build local API, database, SSH, chain and identity fixtures with tiny consumers and a deterministic agent/transcript recorder. Demonstrate authorized baseline behavior without CCSD.
 3. Add deliberately unsafe env/key handling and overpermissive specimens; prove exposure, cross-tenant, replay and billing observations detect known violations.
+   Encode the adversarial review's deterministic counterexamples as M0 contract vectors: the AR-01 policy golden cases of [ADR 0004](adr/0004-policy.md) (overlapping lifetimes, scopes, delivery modes, destinations and assurance in both rule orders, incompatible pairs, the monotonicity property and concurrent reservations); the AR-03 stale-precondition and incarnation replay cases of [ADR 0001](adr/0001-approval-protocol.md); and the AR-05 full-disk denial, crash, restart and replay cases of [ADR 0010](adr/0010-denial-durability-and-fencing.md). They report `unsupported` until M1 attaches real CCSD.
 4. Define the product driver and initial A/B/C/D/E scenarios. Report product cases unsupported until the real implementation exists.
 5. Build the two-VM shard topology and wrong-host/cross-shard probes, plus the same-host negative control. Mock unseal initially, clearly labeled; real backend host binding is a later gate.
 6. Add bounded fault injection and a cleanup-failure drill. Demonstrate deterministic replay of selected failures and no residual fake resources.
@@ -410,11 +415,11 @@ M0 is complete when the harness self-tests prove their observations, each suite 
 
 | Product gate | Required acceptance suites |
 |---|---|
-| M1 foundations | Driver can provision/import/inspect real local state; protocol, policy, audit, and crash cases attach to real CCSD |
-| M2 execution MVP | A-API and E HTTP/bash cases plus real provider conformance; CI local identity/denial cases as supported; unsupported advanced suites remain visibly outside MVP |
+| M1 foundations | Driver can provision/import/inspect real local state; protocol, policy, audit, and crash cases attach to real CCSD, including the AR-01 policy and AR-05 denial-durability counterexamples |
+| M2 execution MVP | A-API and E HTTP/bash cases plus real provider conformance, including the A-API-06 static-key fixture and the A-API-07 validated-request cases; CI local identity/denial cases as supported; unsupported advanced suites remain visibly outside MVP |
 | M3 team/security contracts | Quorum and recovery scenarios across suites; typed transaction-signing design review before A-SIGN product support |
 | M4 lifecycle | Monitoring, DB/SSH session revocation semantics when those adapters are introduced, rotation and cleanup cases |
-| M5 deployment | L2 shard creation/access/recovery and real backend binding; CI remote identity validation; L3 selected provider/hardware evidence |
+| M5 deployment | L2 shard creation/access/recovery and real backend binding, including D-11 fencing and D-12 receipt cases; CI remote identity validation; L3 selected provider/hardware evidence |
 | M6 adapters/extensions | Full DB, SSH, transaction signing, extra provisioning adapters and shard split scenarios as individually implemented; no claim of support until their suite passes |
 
 The five suites are built first, but implementation of every workflow is not a prerequisite for the first HTTP development MVP. The scenario inventory explicitly records which unsupported use cases block which later support claim.

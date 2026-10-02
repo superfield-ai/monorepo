@@ -37,6 +37,8 @@ bash tests/doc-prettier-coverage-selftest.sh
 step "document conformance"
 bash scripts/check-doc-conformance.sh
 bash tests/doc-conformance-selftest.sh
+bash scripts/check-ccsd-design-findings.sh
+bash tests/ccsd-design-findings-selftest.sh
 
 step "rustfmt"
 cargo fmt --all --check

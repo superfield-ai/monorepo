@@ -64,6 +64,11 @@ jobs:
         run: tests/doc-conformance-selftest.sh
       # Sharp doc set: semantic-first framing + no SQL in docs + link integrity (issue #726).
       - run: scripts/check-sharp-doc-framing.sh
+      # CCSD adversarial-review High findings: each closed in design or an
+      # owner-approved exception (feature ccsd-design-high-findings).
+      - run: scripts/check-ccsd-design-findings.sh
+      - name: CCSD design-findings self-test
+        run: tests/ccsd-design-findings-selftest.sh
       # Markdown prettier coverage (issue #903). This job has no paths filter,
       # so it executes on markdown-only PRs and will fail loudly on an
       # unformatted .md file instead of letting the `Format` bypass post a

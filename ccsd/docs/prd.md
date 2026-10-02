@@ -1,6 +1,6 @@
 # CCSD product requirements
 
-**Status:** proposed implementation baseline, updated 28 September 2026. No capabilities below are implemented. [Plan](plan.md) milestones determine when a capability can be claimed.
+**Status:** proposed implementation baseline, updated 28 September 2026 and 2 October 2026. No capabilities below are implemented. [Plan](plan.md) milestones determine when a capability can be claimed.
 
 ## 1. Problem and audience
 
@@ -22,7 +22,7 @@ These are release requirements, not current results. Test mappings and stage own
 | P4 | Attribution and audit: every brokered authorization has a durable signed event before a credential is released or a request forwarded. Verification detects record edits, internal gaps, and rollback relative to an external checkpoint. |
 | P5 | Approval: hardened policy changes, approver changes, re-tiering, recovery unseal, and every Tier 2 operation require distinct enrolled approvers signing the same request. Reject replay, stale policy, duplicate identities, changed payloads, and expired approval. |
 | P6 | Leak response: registered file/proxy sources detect the agreed encoded fixtures, revoke attributable local leases, and create a durable incident. An unidentifiable pattern hit never claims that a particular vendor credential was revoked. |
-| P7 | Recovery: a crash cannot silently reopen a consumed approval or revive a revoked local lease. A documented backup restore drill verifies policy, audit checkpoint, key recovery, and unavailable-quorum behavior. |
+| P7 | Recovery: a crash cannot silently reopen a consumed approval or revive a revoked local lease, including a denial issued while the journal or audit spool was unavailable ([ADR 0010](adr/0010-denial-durability-and-fencing.md), AR-05). A documented backup restore drill verifies policy, audit checkpoint, key recovery, fencing evidence for the old writer (AR-06), and unavailable-quorum behavior. |
 | P8 | Operational transparency: report sealing mode, identity assurance, provider expiry, monitoring gaps, audit shipping lag, and fallback credential delivery. Do not label development mode hardened. |
 | P9 | Independent vault shards: bind creation/enrollment to a signed manifest, use independent keys and upstream identities, deny cross-shard access, and demonstrate host-bound recovery on separate hosts. Same-host containers do not imply host-compromise containment. |
 | P10 | Agent command secrecy: supported HTTP/bash operations succeed with only opaque session handles in the agent sandbox; real keys must not enter agent-visible files/process inputs, transcripts, model requests, or unauthorized remote destinations. Commands requiring a raw secret are unsupported in this strong mode until a typed broker exists. |
@@ -45,10 +45,10 @@ High availability with shared writable state, cross-zone replication, threshold 
 | Tier | Intended use | Export and authorization |
 |---|---|---|
 | 0 — Local | Sandbox/static development credentials | Authorized human export is permitted. Agents receive proxy use; explicit process fallback is audited. No automatic expiry is promised for a static credential. |
-| 1 — Leased | Roots capable of issuing constrained expiring provider credentials | Root export is forbidden. Clients obtain use of derivatives; provider adapters must satisfy scope/lifetime policy. A non-derivable static key cannot be silently labeled Tier 1. |
+| 1 — Leased | Roots used through CCSD without export: `derivative` roots that issue constrained expiring provider credentials, or `static` keys whose provider offers none | Root export is forbidden. Clients obtain use of derivatives, or brokered use of a static key through the trusted static-key broker under an explicit `brokered-static` policy rule ([ADR 0008](adr/0008-brokered-static-credentials.md), AR-02). A static key's non-revocable-copy exposure is always reported; it is never relabeled as expiring. |
 | 2 — Ceremonial | Sensitive signing, recovery, or explicitly approved secret operations | Each operation requires quorum and the operation-scoped unseal ceremony. Export, if allowed by policy, binds the exact recipient and is inherently outside subsequent lease revocation. |
 
-Re-tiering and all policy changes require quorum in team/hardened mode. Development single-admin policy is a visibly weaker bootstrap mode, restricted to Tier 0 and Tier 1 sandbox use; Tier 2 is disabled there. Switching to team mode requires an enrollment ceremony, not a configuration flag alone.
+Tier is custody; **issuance capability** (`derivative` or `static`) is a separate attribute fixed at import from the provider adapter. Re-tiering, capability changes and all policy changes require quorum in team/hardened mode. Development single-admin policy is a visibly weaker bootstrap mode, restricted to Tier 0 and Tier 1 sandbox use; Tier 2 is disabled there. Switching to team mode requires an enrollment ceremony, not a configuration flag alone.
 
 ## 5. Workflows
 
