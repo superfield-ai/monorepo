@@ -11,8 +11,12 @@ These records are **proposed implementation decisions**, not evidence of impleme
 | [0005](0005-sealing-and-recovery.md) | Backend contract, shared custody, restore | Proposed | M1 / M3 / M5 |
 | [0006](0006-monitoring.md) | Source adapters, cursors, backpressure, response | Proposed | M4 |
 | [0007](0007-rotation-and-releases.md) | Rotation states and release verification | Proposed | M4 / M5 / M6 |
+| [0008](0008-brokered-static-credentials.md) | Issuance capability and brokered static credentials (AR-02) | Proposed | M0 fixture / M2 |
+| [0009](0009-proxy-request-contract.md) | Validated proxy request object and reconstruction (AR-04) | Proposed | M2 / G-02 |
+| [0010](0010-denial-durability-and-fencing.md) | Emergency denial, durable revocation, incarnation, writer fencing (AR-05, AR-06) | Proposed | M1 / M4 / M5 |
+| [0011](0011-audit-receipts.md) | Verifiable audit shipping receipts (AR-07) | Proposed | M5 |
 
-All current records are dated 2026-09-28. Milestones are defined in [plan.md](../plan.md). Cross-platform limitations are owned by [DESIGN.md](../DESIGN.md), not a second conflicting ADR 0004. Old references to a nonexistent ADR 0011 are replaced by ADR 0006.
+Records 0001–0007 are dated 2026-09-28; 0001 and 0004 were revised and 0008–0011 added on 2026-10-02 to close the High findings of the [adversarial design review](../code-reviews/2026-09-28-adversarial-design-review.md#current-disposition--2-october-2026). Milestones are defined in [plan.md](../plan.md). Cross-platform limitations are owned by [DESIGN.md](../DESIGN.md), not a second conflicting ADR 0004. Monitoring is ADR 0006; references to ADR 0011 written before 2026-10-02 meant monitoring, while ADR 0011 now names the audit receipt record.
 
 ## Process
 

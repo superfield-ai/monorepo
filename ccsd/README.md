@@ -24,6 +24,7 @@ Development mode requires no external storage, key service, or database server: 
 | [Engineering plan](docs/plan.md) | Dependency order and evidence required to complete each milestone |
 | [Validation and release policy](docs/CI.md) | Required checks and production release gates |
 | [Review and disposition](docs/code-reviews/2026-09-18-200107-nemotron-3-ultra.md) | Original review and current status of every finding |
+| [Adversarial design review](docs/code-reviews/2026-09-28-adversarial-design-review.md) | Cross-document findings and the disposition of each High finding |
 
 The PRD owns product scope, the architecture owns component boundaries, and ADRs own detailed protocol decisions. Security design explains their consequences. Conflicting changes must update these documents together.
 
