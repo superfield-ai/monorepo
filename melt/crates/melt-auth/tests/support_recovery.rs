@@ -151,6 +151,25 @@ impl Env {
         .unwrap()
     }
 
+    /// A principal built from a delegated token, bound to a task and a person.
+    fn delegated(&self, sub: &str, scopes: &[&str]) -> Principal {
+        let (tok, _) = self
+            .issuer
+            .issue(
+                &IssueRequest::new(TokenKind::Delegated, sub, 600, NOW)
+                    .scopes(scopes)
+                    .bound_to("task-1", "sam"),
+            )
+            .unwrap();
+        Authenticator::new(
+            Verifier::new(vec![("k1".into(), self.issuer.verifying_key())]),
+            RevocationStore::new(self.pool()),
+        )
+        .with_clock(|| NOW + 1)
+        .authenticate_delegated(&tok, "task-1")
+        .unwrap()
+    }
+
     fn requester(&self) -> Principal {
         self.who(TokenKind::User, "sam", &[SCOPE_REQUEST])
     }
@@ -333,9 +352,10 @@ fn only_the_right_people_may_open_approve_or_cancel() {
             env.who(TokenKind::Agent, "bot", &[SCOPE_APPROVE]),
         ),
         (
-            "delegated",
+            "a worker",
             env.who(TokenKind::Worker, "w", &[SCOPE_APPROVE]),
         ),
+        ("delegated", env.delegated("w", &[SCOPE_APPROVE])),
         (
             "the requester",
             env.who(TokenKind::User, "sam", &[SCOPE_APPROVE]),
@@ -374,10 +394,10 @@ fn one_operator_cannot_approve_twice_and_so_cannot_reach_the_threshold_alone() {
     let id = open(&env, &svc);
     let bob = env.approver("bob");
     svc.approve(&bob, &id).unwrap();
+    // A repeat approval is a no-op that still tries to finish. It adds nothing.
     for _ in 0..3 {
-        assert!(
-            matches!(svc.approve(&bob, &id), Err(FlowError::Weak(m)) if m.contains("already approved"))
-        );
+        let (status, grant) = svc.approve(&bob, &id).unwrap();
+        assert_eq!((status.approvals, grant), (1, None));
     }
     env.advance_to(NOW + DELAY);
     assert_eq!(
@@ -692,6 +712,71 @@ fn racing_finishers_produce_exactly_one_grant() {
     assert_eq!(wins, 1);
     assert_eq!(env.count("select count(*)::text from recovery_grants"), 1);
     assert_eq!(env.devices.revoked.lock().unwrap().len(), 1);
+    // One "completed" entry for the one grant. The finishers that lost the claim are recorded as denied.
+    let mut audit =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let completed = |c: &mut Connection, result: &str| -> i64 {
+        c.query(
+            "select count(*)::text from audit_log where action = 'recovery.support.completed' and result = $1",
+            &[Some(result)],
+        )
+        .unwrap()
+        .rows[0][0]
+            .clone()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(completed(&mut audit, "allowed"), 1);
+    assert_eq!(completed(&mut audit, "denied"), 5);
+}
+
+#[test]
+fn completing_a_support_recovery_deletes_the_old_recovery_shard() {
+    let env = Env::new();
+    let ada = env.who(TokenKind::User, "ada", &[]);
+    let service = env.recovery();
+    let phrase = service
+        .enroll(&ada, "ada", "second-factor-xyz-123")
+        .unwrap();
+    assert!(service.has_shard("ada").unwrap());
+
+    let svc = env.support();
+    let id = open(&env, &svc);
+    svc.approve(&env.approver("bob"), &id).unwrap();
+    svc.approve(&env.approver("carol"), &id).unwrap();
+    env.advance_to(NOW + DELAY);
+    assert!(svc.finish(&id).unwrap().is_some());
+
+    // Whoever still holds the lost phrase can no longer take the account.
+    assert!(!service.has_shard("ada").unwrap());
+    assert!(matches!(
+        service.recover("10.0.0.1", "ada", &phrase, "second-factor-xyz-123"),
+        Err(FlowError::Refused)
+    ));
+}
+
+#[test]
+fn a_retry_after_a_failed_finish_is_not_locked_out_as_already_approved() {
+    let env = Env::new();
+    let svc = env.support();
+    let id = open(&env, &svc);
+    let bob = env.approver("bob");
+    let carol = env.approver("carol");
+    svc.approve(&bob, &id).unwrap();
+    env.advance_to(NOW + DELAY);
+    env.devices.fail_revoke.store(true, Ordering::SeqCst);
+    // The last approval is stored, then finishing fails.
+    assert!(matches!(
+        svc.approve(&carol, &id),
+        Err(FlowError::Devices(_))
+    ));
+    assert_eq!(svc.status(&id).unwrap().unwrap().approvals, 2);
+    env.devices.fail_revoke.store(false, Ordering::SeqCst);
+    // The same operator retries, and the request completes.
+    let (status, grant) = svc.approve(&carol, &id).unwrap();
+    assert!(grant.is_some(), "{status:?}");
+    assert_eq!(status.approvals, 2);
 }
 
 #[test]

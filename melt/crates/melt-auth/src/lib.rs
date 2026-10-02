@@ -8,11 +8,13 @@
 //! `mnemonic` (BIP-39 recovery phrases) and `recovery` (the shard: phrase plus second factor through Argon2id).
 //! `recovery_flow` (storage, audited recovery, revoke and notify devices, single-use re-enrollment grant).
 //! `support_recovery` (M-of-N operator approval, a waiting period, and a cancel window for the person).
+//! `purge` (one maintenance pass for expired ledger, token, and grant rows).
 //! Not built yet: passkeys and cookies.
 
 pub mod agents;
 pub mod authenticator;
 pub mod mnemonic;
+pub mod purge;
 pub mod ratelimit;
 pub mod recovery;
 pub mod recovery_flow;

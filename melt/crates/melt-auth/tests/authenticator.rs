@@ -1,7 +1,9 @@
 //! Revocation, replay, and store outages against real Postgres.
 
 use melt_auth::authenticator::{apply, AuthError, Authenticator, RevocationStore};
-use melt_auth::token::{generate_signing_key, Claims, IssueRequest, Issuer, TokenKind, Verifier};
+use melt_auth::token::{
+    generate_signing_key, Claims, IssueRequest, Issuer, TokenKind, Verifier, CLOCK_SKEW_SECS,
+};
 use melt_core::Redacted;
 use melt_data::init::{default_roles, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
@@ -305,7 +307,10 @@ fn purging_removes_only_rows_for_tokens_that_have_expired() {
         0,
         "nothing has expired yet"
     );
-    assert_eq!(store.purge_expired(NOW + 61).unwrap(), 1);
+    // A row stays for the clock-skew margin past its token's expiry, so a verifier running slow cannot accept it again.
+    assert_eq!(store.purge_expired(NOW + 61).unwrap(), 0);
+    assert_eq!(store.purge_expired(NOW + 60 + CLOCK_SKEW_SECS).unwrap(), 0);
+    assert_eq!(store.purge_expired(NOW + 61 + CLOCK_SKEW_SECS).unwrap(), 1);
     assert!(!store.is_revoked(&short.jti).unwrap() && store.is_revoked(&long.jti).unwrap());
     // A purged token cannot come back: it has expired, so it no longer verifies.
 }

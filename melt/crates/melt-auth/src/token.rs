@@ -253,13 +253,18 @@ impl Issuer {
                 ))
             }
         }
+        if task_id.is_some_and(str::is_empty) || on_behalf_of.is_some_and(str::is_empty) {
+            return Err(TokenError::BadRequest(
+                "a task id and a principal must not be empty",
+            ));
+        }
         let claims = Claims {
             sub: sub.to_string(),
             jti: uuid::Uuid::new_v4().to_string(),
             kind,
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             iat: now,
-            exp: now + ttl_secs,
+            exp: now.saturating_add(ttl_secs),
             task_id: task_id.map(String::from),
             on_behalf_of: on_behalf_of.map(String::from),
             twin: twin.map(String::from),
@@ -284,7 +289,9 @@ impl Issuer {
             b64(header.to_string().as_bytes()),
             b64(payload.to_string().as_bytes())
         );
+        // Sign in the low-S form. The verifier refuses the other encoding, so a token has exactly one string.
         let sig: Signature = self.0.key.sign(signing_input.as_bytes());
+        let sig = sig.normalize_s();
         format!("{signing_input}.{}", b64(&sig.to_bytes()))
     }
 }
@@ -337,6 +344,10 @@ impl Verifier {
             return Err(TokenError::Invalid);
         }
         let sig = Signature::from_slice(&sig_bytes).map_err(|_| TokenError::Invalid)?;
+        // A signature has two valid encodings, `s` and `n - s`. Accept only the low one, so a token has one string.
+        if sig.normalize_s() != sig {
+            return Err(TokenError::Invalid);
+        }
         key.verify(format!("{h}.{p}").as_bytes(), &sig)
             .map_err(|_| TokenError::Invalid)?;
 
@@ -345,7 +356,7 @@ impl Verifier {
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).map_err(|_| TokenError::Invalid)?)
                 .map_err(|_| TokenError::Invalid)?;
         let claims = parse_claims(&payload).ok_or(TokenError::Invalid)?;
-        if claims.iat > now + CLOCK_SKEW_SECS
+        if claims.iat > now.saturating_add(CLOCK_SKEW_SECS)
             || claims.exp <= claims.iat
             || claims.exp - claims.iat > max_ttl(claims.kind, claims.twin.is_some())
         {
@@ -388,6 +399,9 @@ fn parse_claims(v: &Value) -> Option<Claims> {
         return None;
     }
     let (task_id, on_behalf_of) = (text("task_id"), text("on_behalf_of"));
+    if task_id.as_deref() == Some("") || on_behalf_of.as_deref() == Some("") {
+        return None;
+    }
     match (kind, &task_id, &on_behalf_of) {
         (TokenKind::Delegated, Some(_), Some(_))
         | (TokenKind::User | TokenKind::Agent | TokenKind::Worker, None, None) => {}
@@ -446,6 +460,7 @@ mod tests {
             b64(payload.to_string().as_bytes())
         );
         let sig: Signature = key.sign(input.as_bytes());
+        let sig = sig.normalize_s();
         format!("{input}.{}", b64(&sig.to_bytes()))
     }
 
@@ -563,6 +578,62 @@ mod tests {
             (Some("task-9"), Some("user-1"))
         );
         assert_eq!(got, c);
+    }
+
+    #[test]
+    fn empty_task_ids_and_principals_are_refused_at_issue_and_at_verify() {
+        let (iss, ver) = pair();
+        for (task, principal) in [("", "user-1"), ("task-9", ""), ("", "")] {
+            assert!(
+                iss.issue(
+                    &IssueRequest::new(TokenKind::Delegated, "worker-1", 60, NOW)
+                        .bound_to(task, principal)
+                )
+                .is_err(),
+                "{task:?} {principal:?}"
+            );
+        }
+        // A forged token that carries an empty value is refused by the verifier too.
+        let key = generate_signing_key().unwrap();
+        let ver_forged = Verifier::new(vec![("k1".into(), *key.verifying_key())]);
+        let mut p = good_payload();
+        p["kind"] = json!("delegated");
+        p["task_id"] = json!("");
+        p["on_behalf_of"] = json!("user-1");
+        assert_eq!(
+            ver_forged.verify(&forge(&key, &good_header(), &p), NOW),
+            Err(TokenError::Invalid)
+        );
+        let _ = ver;
+    }
+
+    #[test]
+    fn a_high_s_signature_is_refused_so_a_token_has_one_string() {
+        let (iss, ver) = pair();
+        let (tok, _) = user_token(&iss);
+        let parts: Vec<&str> = tok.split('.').collect();
+        let sig = Signature::from_slice(&URL_SAFE_NO_PAD.decode(parts[2]).unwrap()).unwrap();
+        assert_eq!(sig.normalize_s(), sig, "the issuer signs the low-S form");
+        // The same signature with `s` replaced by `n - s` verifies mathematically, and must still be refused.
+        let (r, s) = sig.split_scalars();
+        let high = Signature::from_scalars(r.to_bytes(), (-*s).to_bytes()).unwrap();
+        assert_ne!(high, sig);
+        let twin = format!("{}.{}.{}", parts[0], parts[1], b64(&high.to_bytes()));
+        assert_eq!(ver.verify(&twin, NOW), Err(TokenError::Invalid));
+        assert!(ver.verify(&tok, NOW).is_ok());
+    }
+
+    #[test]
+    fn extreme_clocks_and_lifetimes_do_not_overflow() {
+        let (iss, ver) = pair();
+        let near_max = u64::MAX - 10;
+        let (tok, c) = iss
+            .issue(&IssueRequest::new(TokenKind::User, "u", 3600, near_max))
+            .unwrap();
+        assert_eq!(c.exp, u64::MAX, "the expiry saturates");
+        // Verifying at the largest clock value must not panic.
+        let _ = ver.verify(&tok, u64::MAX);
+        let _ = ver.verify(&tok, near_max);
     }
 
     #[test]

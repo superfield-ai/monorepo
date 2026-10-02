@@ -9,7 +9,9 @@
 //! so agents never share credentials.
 
 use crate::authenticator::{AuthError, Principal, RevocationStore};
-use crate::token::{valid_scope, Claims, IssueRequest, Issuer, TokenError, TokenKind, MAX_SCOPES};
+use crate::token::{
+    valid_scope, Claims, IssueRequest, Issuer, TokenError, TokenKind, CLOCK_SKEW_SECS, MAX_SCOPES,
+};
 use melt_core::{ActorKind, AuditEntry, AuditResult};
 use melt_data::audit::{AuditError, AuditLog};
 use melt_pg::{PgError, Pool};
@@ -284,7 +286,9 @@ impl AgentRegistry {
         agent_id: &str,
         reason: &str,
     ) -> Result<usize, AgentError> {
-        let now = (self.clock)().to_string();
+        // A verifier whose clock runs behind still accepts a token for `CLOCK_SKEW_SECS` past its expiry, so those
+        // tokens are revoked too.
+        let now = (self.clock)().saturating_sub(CLOCK_SKEW_SECS).to_string();
         let r = conn.query(
             "insert into revoked_tokens (jti, expires_at, reason) select jti, expires_at, $2 from agent_tokens where agent_id = $1::uuid and expires_at > $3::bigint on conflict (jti) do nothing",
             &[Some(agent_id), Some(reason), Some(&now)],
@@ -319,6 +323,20 @@ impl AgentRegistry {
         self.revoke_all(&mut conn, agent_id, "scopes changed")?;
         conn.batch_execute("commit")?;
         Ok(())
+    }
+
+    /// Remove token rows that no verifier can still accept. Returns how many. Run it from the maintenance job, `purge::run`.
+    pub fn purge_expired(&self, now: u64) -> Result<usize, AgentError> {
+        let cutoff = now.saturating_sub(CLOCK_SKEW_SECS).to_string();
+        Ok(self
+            .pool
+            .get(self.wait)?
+            .query(
+                "delete from agent_tokens where expires_at < $1::bigint",
+                &[Some(&cutoff)],
+            )?
+            .affected()
+            .unwrap_or(0) as usize)
     }
 
     /// Turn an agent off and revoke its tokens. There is no way to turn it back on: register a new agent.

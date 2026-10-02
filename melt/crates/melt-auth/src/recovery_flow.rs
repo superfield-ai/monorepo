@@ -284,15 +284,29 @@ impl RecoveryService {
             return Err(FlowError::Refused);
         }
         let shard_text = shard.map(|s| s.encode()).unwrap_or_default();
+        // The proof checked out. That is all this entry says: the shard may still be spent by someone else first.
         self.audit_entry(
-            "recovery.succeeded",
+            "recovery.verified",
             CLAIMANT,
             ActorKind::System,
             user_id,
             AuditResult::Allowed,
             Some(format!("from {ip}")),
         )?;
-        let grant = self.complete(user_id, &shard_text)?;
+        let grant = match self.complete(user_id, &shard_text) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = self.audit_entry(
+                    "recovery.failed",
+                    CLAIMANT,
+                    ActorKind::System,
+                    user_id,
+                    AuditResult::Denied,
+                    Some(format!("from {ip}: not completed")),
+                );
+                return Err(e);
+            }
+        };
         self.guard.record_account_success(user_id);
         Ok(grant)
     }
@@ -310,6 +324,17 @@ impl RecoveryService {
                 // Someone else spent it first, or it was replaced while we verified.
                 return Err(FlowError::Refused);
             }
+            // Only the caller that spent the shard gets here, so there is one "succeeded" entry per grant. It comes
+            // before any device is touched and before the commit: if it cannot be written, nothing is spent,
+            // revoked, or granted.
+            self.audit_entry(
+                "recovery.succeeded",
+                CLAIMANT,
+                ActorKind::System,
+                user_id,
+                AuditResult::Allowed,
+                None,
+            )?;
             let devices = self.devices.enrolled(user_id).map_err(FlowError::Devices)?;
             self.devices
                 .revoke_all(user_id)
@@ -333,7 +358,8 @@ impl RecoveryService {
                     );
                 }
             }
-            file_grant(&mut c, user_id, (self.clock)())
+            let grant = file_grant(&mut c, user_id, (self.clock)())?;
+            Ok(grant)
         })();
         match &outcome {
             Ok(_) => {
@@ -347,6 +373,22 @@ impl RecoveryService {
             }
         }
         outcome
+    }
+
+    /// Remove grants that no one can use any more. Returns how many. Run it from the maintenance job, `purge::run`.
+    pub fn purge_expired(&self, now: u64) -> Result<usize, FlowError> {
+        let cutoff = now
+            .saturating_sub(crate::token::CLOCK_SKEW_SECS)
+            .to_string();
+        Ok(self
+            .pool
+            .get(self.wait)?
+            .query(
+                "delete from recovery_grants where expires_at < $1::bigint",
+                &[Some(&cutoff)],
+            )?
+            .affected()
+            .unwrap_or(0) as usize)
     }
 
     /// Use a grant to enroll a new passkey. True for exactly one caller, once, before it expires, for its own user.

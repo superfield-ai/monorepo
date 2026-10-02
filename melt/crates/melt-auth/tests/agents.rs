@@ -6,7 +6,9 @@ use melt_auth::agents::{
 use melt_auth::authenticator::{
     apply as apply_auth, AuthError, Authenticator, Principal, RevocationStore,
 };
-use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier};
+use melt_auth::token::{
+    generate_signing_key, IssueRequest, Issuer, TokenKind, Verifier, CLOCK_SKEW_SECS,
+};
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
@@ -460,18 +462,53 @@ fn expired_tokens_are_not_needlessly_added_to_the_revocation_table() {
     let early = env.registry_with(env.audit());
     let id = early.register(&alice, "bot", &["reports:read"]).unwrap();
     let (_, claims) = early.issue_token(&alice, &id, 60).unwrap();
+    let at = |t: u64| {
+        AgentRegistry::new(
+            env.app_pool(),
+            RevocationStore::new(env.app_pool()),
+            env.audit(),
+            env.issuer.clone(),
+        )
+        .with_clock(move || t)
+    };
+
+    // Inside the clock-skew margin a slow verifier could still accept the token, so it is revoked.
+    let inside = at(claims.exp + 10);
+    inside
+        .update_scopes(&alice, &id, &["reports:read", "orders:read"])
+        .unwrap();
+    assert!(
+        inside.revocations().is_revoked(&claims.jti).unwrap(),
+        "a token inside the skew margin must be revoked"
+    );
+}
+
+#[test]
+fn a_token_expired_beyond_the_skew_margin_needs_no_revocation_row() {
+    let env = Env::new();
+    let alice = env.admin_human();
+    let early = env.registry_with(env.audit());
+    let id = early.register(&alice, "bot", &["reports:read"]).unwrap();
+    let (_, claims) = early.issue_token(&alice, &id, 60).unwrap();
     let late = AgentRegistry::new(
         env.app_pool(),
         RevocationStore::new(env.app_pool()),
         env.audit(),
         env.issuer.clone(),
     )
-    .with_clock(move || claims.exp + 10);
+    .with_clock(move || claims.exp + CLOCK_SKEW_SECS + 10);
     late.update_scopes(&alice, &id, &["reports:read", "orders:read"])
         .unwrap();
     assert!(
         !late.revocations().is_revoked(&claims.jti).unwrap(),
         "an expired token needs no revocation row"
+    );
+    // The purge keeps a token's row for the skew margin, then removes it.
+    assert_eq!(late.purge_expired(claims.exp + 5).unwrap(), 0);
+    assert_eq!(
+        late.purge_expired(claims.exp + CLOCK_SKEW_SECS + 10)
+            .unwrap(),
+        1
     );
 }
 
