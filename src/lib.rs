@@ -1092,8 +1092,17 @@ pub enum Commands {
     /// and no worktree — it records who holds a feature, which is a fact worth
     /// recording precisely when the tree is in a state somebody has to sort
     /// out.
+    ///
+    /// `--peer` matters only on a store with a claim owner configured
+    /// (`forgectl node claim-owner`): the owner rule is then applied before the
+    /// claim is stamped, and it needs the peers it may ask. With no owner
+    /// configured the flag is unused and the claim behaves as it always did.
     Claim {
         id: String,
+        /// One peer this node can reach, as `<node-id>=<path-to-its-plan-store>`.
+        /// Repeatable.
+        #[arg(long = "peer")]
+        peers: Vec<String>,
     },
     /// Give up a claim, without merging the feature or waiting out its lease.
     ///

@@ -538,7 +538,7 @@ pub(super) fn execute(
             }
         }
 
-        Commands::Claim { id } => {
+        Commands::Claim { id, peers } => {
             let caller = caller_of(agent);
             // Read the record before judging it. An archived feature loads as
             // a stub whose status is hardcoded `merged`
@@ -562,6 +562,38 @@ pub(super) fn execute(
                 println!("{} is {} — finished work cannot be claimed.", id, f.status);
                 return CommandOutcome::refused();
             }
+            // The claim-owner rule runs only when this store records an owner,
+            // so a store without one (every single-node and node-less
+            // checkout) takes exactly the path it always did.
+            if let Some(store) = db.config().store_path.clone() {
+                if forge_core::claim_owner::read(&store).is_some() {
+                    let key_path = db.config().node_key_path.value.clone();
+                    let Some(self_node) = node_id_or_refuse(&key_path) else {
+                        return CommandOutcome::refused();
+                    };
+                    let peer_list = match parse_peers(&peers) {
+                        Ok(p) => p,
+                        Err(why) => {
+                            println!("{why}");
+                            return CommandOutcome::refused();
+                        }
+                    };
+                    let pairs: Vec<(String, PathBuf)> = peer_list
+                        .into_iter()
+                        .map(|p| (p.node_id, p.store))
+                        .collect();
+                    if let Err(refusal) =
+                        forge_core::claim_owner::authorize(&store, &self_node, &pairs)
+                    {
+                        println!("Refused {id}: {refusal}. Not claimed.");
+                        return CommandOutcome::refused();
+                    }
+                }
+            }
+            let Some(f) = db.features.get(&id) else {
+                println!("Feature {} not found", id);
+                return CommandOutcome::refused();
+            };
             let state = claim_state(f, now);
             if let ClaimState::Held { by, .. } = &state {
                 if by != caller {
