@@ -111,6 +111,7 @@ fn a_worker_result_under_a_trust_policy_carries_a_receipt_the_gate_accepts() {
         &job(),
         NOW,
         &report(StepConclusion::Success, true),
+        Path::new("/nonexistent-repo"),
     );
     let receipt = record.receipt.clone().expect("a receipt must be produced");
     assert_eq!(receipt.payload.source_oid, SHA);
@@ -135,6 +136,7 @@ fn a_receipt_is_bound_to_the_job_sha() {
         &job(),
         NOW,
         &report(StepConclusion::Success, true),
+        Path::new("/nonexistent-repo"),
     );
     // The same receipt filed under a different commit does not pass.
     let mut other = result_key();
@@ -168,7 +170,7 @@ fn no_receipt_for_a_failed_step_an_unconfirmed_cleanup_or_a_node_without_a_key()
         ("no key", None, report(StepConclusion::Success, true)),
     ];
     for (label, k, rep) in cases {
-        let record = ran_record(&store, k, &job(), NOW, &rep);
+        let record = ran_record(&store, k, &job(), NOW, &rep, Path::new("/nonexistent-repo"));
         assert!(record.receipt.is_none(), "{label}");
         write_step_result(&store, &record).unwrap();
         assert_eq!(
@@ -196,6 +198,7 @@ fn an_unreadable_policy_still_fails_closed() {
         &job(),
         NOW,
         &report(StepConclusion::Success, true),
+        Path::new("/nonexistent-repo"),
     );
     assert!(record.receipt.is_none());
     write_step_result(&store, &record).unwrap();
@@ -213,6 +216,7 @@ fn a_project_without_a_policy_writes_the_same_bytes_and_needs_no_key() {
         &job(),
         NOW,
         &report(StepConclusion::Success, true),
+        Path::new("/nonexistent-repo"),
     );
     let without = ran_record(
         &store,
@@ -220,6 +224,7 @@ fn a_project_without_a_policy_writes_the_same_bytes_and_needs_no_key() {
         &job(),
         NOW,
         &report(StepConclusion::Success, true),
+        Path::new("/nonexistent-repo"),
     );
     assert!(with_key.receipt.is_none());
     assert_eq!(

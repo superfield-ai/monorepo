@@ -365,9 +365,42 @@ pub fn sign_ci_step(
     cleanup_confirmed: bool,
     now: u64,
 ) -> Result<ExecutionReceipt, String> {
-    use forge_flowd_protocol::{
-        AttemptState, AttemptStatus, AttemptStep, AttemptStepStatus, ManifestStep, OperationId,
+    use forge_flowd_protocol::ManifestStep;
+    let manifest = ExecutionManifest {
+        project_id: claim.project_id.to_string(),
+        source_oid: claim.source_oid.to_string(),
+        workflow: claim.step_id.to_string(),
+        required_step_ids: vec![claim.step_id.to_string()],
+        steps: vec![ManifestStep {
+            id: claim.step_id.to_string(),
+            command: String::new(),
+            timeout_seconds: None,
+        }],
+        execution_profile: claim.execution_profile.to_string(),
+        policy_version: claim.policy_version.to_string(),
+        ..ExecutionManifest::default()
     };
+    sign_ci_manifest(key, manifest, claim, succeeded, cleanup_confirmed, now)
+}
+
+/// [`sign_ci_step`] for a manifest the caller built (`executor-trust-receipts-
+/// manifest-digest`): the receipt signs `manifest`'s own digest, through the
+/// same [`ReceiptKey::sign_attempt`]. The claim's step must be one of the
+/// manifest's steps, so a receipt can never name a step the manifest lacks.
+pub fn sign_ci_manifest(
+    key: &ReceiptKey,
+    manifest: ExecutionManifest,
+    claim: &CiStepClaim<'_>,
+    succeeded: bool,
+    cleanup_confirmed: bool,
+    now: u64,
+) -> Result<ExecutionReceipt, String> {
+    use forge_flowd_protocol::{
+        AttemptState, AttemptStatus, AttemptStep, AttemptStepStatus, OperationId,
+    };
+    if !manifest.steps.iter().any(|s| s.id == claim.step_id) {
+        return Err(format!("manifest has no step {}", claim.step_id));
+    }
     let (state, status, step_status, exit) = if succeeded {
         (
             AttemptState::Succeeded,
@@ -382,20 +415,6 @@ pub fn sign_ci_step(
             AttemptStepStatus::Failed,
             1,
         )
-    };
-    let manifest = ExecutionManifest {
-        project_id: claim.project_id.to_string(),
-        source_oid: claim.source_oid.to_string(),
-        workflow: claim.step_id.to_string(),
-        required_step_ids: vec![claim.step_id.to_string()],
-        steps: vec![ManifestStep {
-            id: claim.step_id.to_string(),
-            command: String::new(),
-            timeout_seconds: None,
-        }],
-        execution_profile: claim.execution_profile.to_string(),
-        policy_version: claim.policy_version.to_string(),
-        ..ExecutionManifest::default()
     };
     let id = OperationId::new();
     let record = AttemptRecord {

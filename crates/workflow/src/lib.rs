@@ -25,7 +25,13 @@ pub(crate) fn ci_step_record(
     ended_at: u64,
     started_at: u64,
     selection: &[forge_core::ci_queue::CiSelection],
-    receipt_key: Option<&forge_flowd::receipt::ReceiptKey>,
+    // The node's receipt key, then the code repository and its trunk ref (the
+    // latter two are read only for a policy that pins a manifest).
+    (receipt_key, repo, trunk_ref): (
+        Option<&forge_flowd::receipt::ReceiptKey>,
+        &std::path::Path,
+        &str,
+    ),
 ) -> forge_core::plan::results::StepResultFile {
     // The local run leaves nothing of its own behind to clean up: it ran in
     // the feature's existing worktree or a checkout it restored.
@@ -39,6 +45,8 @@ pub(crate) fn ci_step_record(
             cleanup_confirmed: true,
             started_at,
             finished_at: ended_at,
+            repo: Some(repo),
+            trunk_ref: Some(trunk_ref),
         },
     );
     forge_core::plan::results::StepResultFile {
@@ -622,6 +630,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 image: db.effective_ci_image().to_string(),
             };
             let receipt_key = forge_ci::receipt_producer::node_key("forgectl-local");
+            let repo_dir = std::env::current_dir().unwrap_or_default();
             let record = ci_step_record(
                 &store,
                 &key,
@@ -629,7 +638,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 ended_at,
                 started_at,
                 &selection,
-                receipt_key.as_ref(),
+                (receipt_key.as_ref(), &repo_dir, &trunk),
             );
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
