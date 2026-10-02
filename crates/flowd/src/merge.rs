@@ -122,7 +122,11 @@ pub enum MergeOutcome {
 /// Run one `git` subprocess with `push.key` wired in for any SSH remote —
 /// harmless (unused) for a local path or `file://` remote, which is what
 /// every scratch "trunk" in this workspace's own tests is.
-fn git(repo_dir: &Path, args: &[&str], push: Option<&PushConfig>) -> Result<String, String> {
+pub(crate) fn git(
+    repo_dir: &Path,
+    args: &[&str],
+    push: Option<&PushConfig>,
+) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo_dir).args(args);
     if let Some(push) = push {
@@ -170,7 +174,11 @@ fn split_identity(identity: &str) -> (String, String) {
 /// Ensure `<repos_root>/<project>` exists as a clone of `remote_url`,
 /// creating it on first use. Idempotent: a second call against an existing
 /// clone is a no-op beyond the caller's own subsequent `fetch`.
-fn ensure_clone(repo_dir: &Path, remote_name: &str, remote_url: &str) -> Result<(), String> {
+pub(crate) fn ensure_clone(
+    repo_dir: &Path,
+    remote_name: &str,
+    remote_url: &str,
+) -> Result<(), String> {
     if repo_dir.join(".git").is_dir() {
         return Ok(());
     }
@@ -231,7 +239,7 @@ pub(crate) fn discover_remote_url(caller_repo: &Path, remote_name: &str) -> Stri
 /// a path separator are refused; everything else is accepted verbatim (a
 /// project name is an operator-chosen label, not free text needing
 /// escaping beyond "stays inside this one directory").
-fn safe_path_component(s: &str) -> bool {
+pub(crate) fn safe_path_component(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."

@@ -491,6 +491,7 @@ fn main() -> ExitCode {
     let gate_session_store = shared_session_store.clone();
     let gate_durable = durable.clone();
     let gate_execution_profiles = execution_profiles.clone();
+    let gate_receipt_key = std::sync::Arc::clone(&receipt_key);
     let gate_context_for_request = move || {
         let policy_cfg = forge_flowd::config::load_policy_config(&gate_policy_path);
         let policy = policy_cfg
@@ -531,6 +532,7 @@ fn main() -> ExitCode {
             session_store: gate_session_store.clone(),
             execution_profiles: gate_execution_profiles.clone(),
             install_profile,
+            receipt_key: Some(std::sync::Arc::clone(&gate_receipt_key)),
             ..forge_flowd::gate::GateContext::default()
         }
     };
