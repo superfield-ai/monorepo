@@ -1263,6 +1263,8 @@ pub fn ci_command_flow(
     cache: &[CacheMount],
 ) -> forge_flow::Flow {
     forge_flow::Flow {
+        format_version: None,
+        mode: None,
         name: CI_COMMAND_FLOW_NAME.to_string(),
         steps: vec![forge_flow::FlowStep {
             id: CI_COMMAND_STEP_ID.to_string(),
