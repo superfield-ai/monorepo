@@ -195,6 +195,203 @@ fn a_connection_while_well_within_the_idle_window_is_served_not_refused() {
     let _ = child.wait();
 }
 
+// ---- `flowd-test-flakes-and-idle-start`: the first start after an idle-out ----
+
+use forge_ci::lazy_spawn::{ensure_flowd_reachable_with, SpawnInputs, SpawnOutcome};
+
+/// A harness config file in `dir` for `socket` with an idle window.
+fn harness_config(dir: &Path, socket: &Path, idle_secs: u64) -> PathBuf {
+    let path = dir.join("harness-config");
+    std::fs::write(
+        &path,
+        format!(
+            "socket={}\nidle_timeout_secs={idle_secs}\n",
+            socket.display()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn spawn_inputs(binary: Option<PathBuf>, config_path: PathBuf, poll_secs: u64) -> SpawnInputs {
+    SpawnInputs {
+        binary,
+        profile: None,
+        endpoint: None,
+        config_path,
+        poll_timeout: Duration::from_secs(poll_secs),
+    }
+}
+
+/// Kills a harness child on drop, so a failed assertion leaves no daemon.
+struct Reaper(std::process::Child);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn first_attempt_connects(socket_path: &Path) -> Result<(), String> {
+    forge_core::bound::refuse_if_unreachable(socket_path, "forgectl ci-exec")
+}
+
+/// Plain case: the daemon has idled out completely (process gone, socket file
+/// removed). `ensure_flowd_reachable` must bring it back and the very first
+/// connect after it must succeed, with no second attempt.
+#[test]
+fn the_first_start_after_a_full_idle_out_succeeds_without_a_second_attempt() {
+    let socket_path = scratch_socket_path("cold-after-idle");
+    let dir = socket_path.parent().unwrap().to_path_buf();
+    let mut first = std::process::Command::new(serve_harness_binary())
+        .arg(&socket_path)
+        .arg("1")
+        .spawn()
+        .expect("spawn flowd_serve_harness");
+    assert!(wait_for_socket(&socket_path, Duration::from_secs(5)));
+    let status = wait_for_exit(&mut first, Duration::from_secs(10)).expect("idle exit");
+    assert!(status.success(), "{status:?}");
+    assert!(!socket_path.exists());
+
+    let config = harness_config(&dir, &socket_path, 3);
+    let inputs = spawn_inputs(Some(serve_harness_binary()), config, 20);
+    let outcome = ensure_flowd_reachable_with(&socket_path, &inputs);
+    assert_eq!(outcome, SpawnOutcome::Spawned);
+    assert_eq!(
+        first_attempt_connects(&socket_path),
+        Ok(()),
+        "the very first connect must succeed"
+    );
+    // The spawned daemon is detached; its short idle window ends it.
+}
+
+/// The window itself: a client's reachability probe lands after the daemon has
+/// decided to idle out but before it closed anything. The harness is held in
+/// that window (`$FLOWD_HARNESS_IDLE_EXIT_DELAY_MS`, set on the child only).
+/// Before the fix the daemon then exited and the first connect after
+/// `ensure_flowd_reachable` failed with `flowd is not running or not
+/// reachable at <path>`; now it serves the probe's connection, stays up and
+/// the first attempt succeeds.
+#[test]
+fn a_client_probing_inside_the_idle_exit_window_still_gets_its_first_attempt() {
+    let socket_path = scratch_socket_path("idle-exit-window");
+    let marker = {
+        let mut m = socket_path.as_os_str().to_os_string();
+        m.push(".idle-window");
+        PathBuf::from(m)
+    };
+    let mut reaper = Reaper(
+        std::process::Command::new(serve_harness_binary())
+            .arg(&socket_path)
+            .arg("2")
+            .env("FLOWD_HARNESS_IDLE_EXIT_DELAY_MS", "1500")
+            .spawn()
+            .expect("spawn flowd_serve_harness"),
+    );
+    assert!(wait_for_socket(&socket_path, Duration::from_secs(5)));
+
+    // Wait until the daemon reports it is inside the window.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "idle-exit window never opened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The client's step 1: no binary is configured, so any spawn attempt would
+    // show as something other than AlreadyReachable.
+    let inputs = spawn_inputs(None, PathBuf::from("/nonexistent"), 1);
+    let outcome = ensure_flowd_reachable_with(&socket_path, &inputs);
+    assert_eq!(outcome, SpawnOutcome::AlreadyReachable);
+
+    // The window closes: the daemon either exits (the bug) or serves the
+    // connection that arrived in it and stays (the fix).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while marker.exists() {
+        assert!(Instant::now() < deadline, "idle-exit window never closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The daemon now finishes its exit decision: it either exits (the bug) or
+    // serves the pending connection and stays (the fix), which it announces.
+    // Its path is briefly parked in between, so wait for that to settle.
+    let stayed = {
+        let mut m = socket_path.as_os_str().to_os_string();
+        m.push(".idle-aborted");
+        PathBuf::from(m)
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !stayed.exists() && reaper.0.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "idle-exit decision never settled"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // The client's step 2, its first attempt.
+    assert_eq!(
+        first_attempt_connects(&socket_path),
+        Ok(()),
+        "the first connect after ensure_flowd_reachable must succeed"
+    );
+    assert!(
+        reaper.0.try_wait().unwrap().is_none(),
+        "the daemon must not have exited with a connection pending"
+    );
+}
+
+/// Observability: every way a spawn attempt ends short of a reachable socket
+/// is reported to the caller, and the fixed refusal wording is untouched.
+#[test]
+fn every_spawn_failure_reason_is_reported_and_the_refusal_wording_is_unchanged() {
+    let socket_path = scratch_socket_path("spawn-reasons");
+    let dir = socket_path.parent().unwrap().to_path_buf();
+    let config = harness_config(&dir, &socket_path, 30);
+
+    // No binary found.
+    let outcome = ensure_flowd_reachable_with(&socket_path, &spawn_inputs(None, config.clone(), 1));
+    assert_eq!(outcome, SpawnOutcome::NoBinary);
+
+    // Launcher policy refused (isolated profile).
+    let mut isolated = spawn_inputs(Some(serve_harness_binary()), config.clone(), 1);
+    isolated.profile = Some("isolated".to_string());
+    match ensure_flowd_reachable_with(&socket_path, &isolated) {
+        SpawnOutcome::PolicyRefused(why) => assert!(why.contains("isolated"), "{why}"),
+        other => panic!("expected a policy refusal, got {other:?}"),
+    }
+
+    // spawn() itself fails: the file exists but is not executable.
+    let not_exec = dir.join("not-executable");
+    std::fs::write(&not_exec, b"x").unwrap();
+    match ensure_flowd_reachable_with(&socket_path, &spawn_inputs(Some(not_exec), config, 1)) {
+        SpawnOutcome::SpawnFailed(why) => assert!(!why.is_empty()),
+        other => panic!("expected a spawn failure, got {other:?}"),
+    }
+
+    // The spawn works but the socket never answers: the daemon binds a
+    // different path than the one polled.
+    let elsewhere = dir.join("elsewhere.sock");
+    let other_config = harness_config(&dir, &elsewhere, 1);
+    let outcome = ensure_flowd_reachable_with(
+        &socket_path,
+        &spawn_inputs(Some(serve_harness_binary()), other_config, 1),
+    );
+    assert_eq!(
+        outcome,
+        SpawnOutcome::PollTimedOut {
+            waited: Duration::from_secs(1)
+        }
+    );
+
+    // Through all of it the refusal a caller sees is the one fixed wording.
+    let refusal = first_attempt_connects(&socket_path).unwrap_err();
+    assert!(
+        refusal.contains("flowd is not running or not reachable at"),
+        "{refusal}"
+    );
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_e505144b() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

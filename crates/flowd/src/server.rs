@@ -183,16 +183,11 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// so this loop can notice "no connection has arrived in `idle_timeout`"
 /// without a second thread. `idle_timeout` of zero disables the check
 /// entirely (`serve` never returns until killed) — `main.rs` wires
-/// `idle_timeout_secs: 0` to this. When the window lapses: the listener is
-/// dropped (closing the socket) and its file removed, then the process exits
-/// 0. There is no window where the listener is bound but this loop has
-/// stopped servicing it — the idle check only ever runs at the instant a
-/// non-blocking `accept()` has just reported nothing pending, so a
-/// connection racing the shutdown decision either lands in the previous
-/// `accept()` call (serviced normally) or arrives after the socket is
-/// already gone (`ENOENT`/`ECONNREFUSED`, the same fixed refusal an
-/// unreachable flowd already produces — `daemon.md` §4, exit 6). Nothing in
-/// between hangs or crashes.
+/// `idle_timeout_secs: 0` to this. When the window lapses the daemon exits 0
+/// after closing its listener and removing its socket file, unless a
+/// connection arrived after the idle check: that connection is served and the
+/// daemon stays up (see [`serve_with_idle_hook`] for the two-phase exit and
+/// why a connection can no longer be dropped on the floor).
 pub fn serve(
     listener: UnixListener,
     socket_path: &Path,
@@ -201,49 +196,121 @@ pub fn serve(
     grants_for_request: impl Fn() -> NodeGrants,
     gate_context_for_request: impl Fn() -> GateContext,
 ) -> ! {
+    serve_with_idle_hook(
+        listener,
+        socket_path,
+        idle_timeout,
+        roots,
+        grants_for_request,
+        gate_context_for_request,
+        |_| {},
+    )
+}
+
+/// Where [`serve_with_idle_hook`] is in its idle-exit decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleStage {
+    /// The idle check has decided to exit; nothing is closed yet.
+    Decided,
+    /// A connection arrived after the check: the daemon served it and stays.
+    Aborted,
+}
+
+/// [`serve`], with `at_idle_stage` called at each [`IdleStage`]. Production
+/// passes a no-op; the idle-start tests pass a hook that holds the daemon
+/// inside the window so a client can arrive in it deterministically
+/// (`flowd-test-flakes-and-idle-start`).
+///
+/// ## The idle-exit window
+///
+/// Deciding to exit and closing the socket are not one step, and a client can
+/// connect in between. Before this fix that connection was dropped when the
+/// listener closed: the client's reachability probe had said "up", and its
+/// very next connect then found no daemon, which showed as the fixed
+/// `flowd is not running or not reachable at <path>` refusal on the first
+/// start after an idle-out. The exit is now two-phase: the socket path is
+/// first parked under another name (new clients see no socket and take the
+/// ordinary cold-start path), then the listener is drained once more. If a
+/// connection had arrived before the park, the daemon does not exit: it
+/// serves that connection, puts its path back, and restarts its idle window.
+pub fn serve_with_idle_hook(
+    listener: UnixListener,
+    socket_path: &Path,
+    idle_timeout: Duration,
+    roots: &ServerRoots,
+    grants_for_request: impl Fn() -> NodeGrants,
+    gate_context_for_request: impl Fn() -> GateContext,
+    at_idle_stage: impl Fn(IdleStage),
+) -> ! {
     listener
         .set_nonblocking(true)
         .expect("flowd: could not set the listening socket non-blocking");
     let mut last_activity = Instant::now();
+    // Hand one accepted connection to its own thread.
+    let dispatch = |stream: UnixStream| -> bool {
+        // `handle_connection` does its own blocking reads/writes on this
+        // stream; only the listener itself needs to be non-blocking for the
+        // idle poll.
+        if let Err(e) = stream.set_nonblocking(false) {
+            eprintln!("flowd: could not set accepted connection blocking: {e}");
+            return false;
+        }
+        // Each connection runs on its own thread so a slow request or long
+        // run cannot block the accept loop from servicing the next request
+        // (gate, cancel, or otherwise). `flowd-v1-boundary-repairs`
+        // criterion 3.
+        let grants = grants_for_request();
+        let gate_ctx = gate_context_for_request();
+        // `roots` is cloned per connection so the spawned thread owns its
+        // copy — the three roots paths plus the proxy URL, cheap, and the
+        // only way a `&ServerRoots` parameter (as `main.rs` passes a
+        // stack-owning local) can hand data to a `'static` thread.
+        let roots = roots.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = handle_connection(stream, &grants, &roots, &gate_ctx) {
+                if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                    eprintln!("flowd: connection error: {e}");
+                }
+            }
+        });
+        true
+    };
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                // `handle_connection` does its own blocking reads/writes on
-                // this stream; only the listener itself needs to be
-                // non-blocking for the idle poll below.
-                if let Err(e) = stream.set_nonblocking(false) {
-                    eprintln!("flowd: could not set accepted connection blocking: {e}");
-                    continue;
-                }
-                // Each connection runs on its own thread so a slow request
-                // or long run cannot block the accept loop from servicing
-                // the next request (gate, cancel, or otherwise).
-                // `flowd-v1-boundary-repairs` criterion 3.
-                let grants = grants_for_request();
-                let gate_ctx = gate_context_for_request();
-                // `roots` is cloned per connection so the spawned thread
-                // owns its copy — the three roots paths plus the proxy URL,
-                // cheap, and the only way a `&ServerRoots` parameter (as
-                // `main.rs` passes a stack-owning local) can hand data to a
-                // `'static` thread.
-                let roots = roots.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, &grants, &roots, &gate_ctx) {
-                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                            eprintln!("flowd: connection error: {e}");
-                        }
-                    }
-                });
+                dispatch(stream);
                 last_activity = Instant::now();
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if idle_timeout > Duration::ZERO && last_activity.elapsed() >= idle_timeout {
+                    at_idle_stage(IdleStage::Decided);
+                    // Phase 1: take the path away from new clients.
+                    let parked = parked_path(socket_path);
+                    let parked_ok = std::fs::rename(socket_path, &parked).is_ok();
+                    // Phase 2: whatever connected before the park is still
+                    // queued on the listener; serve it rather than drop it.
+                    let mut served_pending = false;
+                    while let Ok((stream, _addr)) = listener.accept() {
+                        served_pending |= dispatch(stream);
+                    }
+                    if served_pending {
+                        if parked_ok {
+                            // Put the path back. `hard_link` never replaces
+                            // a path that exists, so a daemon a cold client
+                            // started in the meantime is left alone.
+                            let _ = std::fs::hard_link(&parked, socket_path);
+                            let _ = std::fs::remove_file(&parked);
+                        }
+                        last_activity = Instant::now();
+                        at_idle_stage(IdleStage::Aborted);
+                        continue;
+                    }
                     eprintln!(
                         "flowd: idle for {}s with no requests, exiting",
                         idle_timeout.as_secs()
                     );
                     drop(listener);
-                    let _ = std::fs::remove_file(socket_path);
+                    let _ = std::fs::remove_file(if parked_ok { &parked } else { socket_path });
                     std::process::exit(0);
                 }
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -254,6 +321,14 @@ pub fn serve(
             }
         }
     }
+}
+
+/// Where the socket file waits during the two-phase idle exit: beside the
+/// socket, named for this process so two daemons never share it.
+fn parked_path(socket_path: &Path) -> PathBuf {
+    let mut name = socket_path.as_os_str().to_os_string();
+    name.push(format!(".exiting.{}", std::process::id()));
+    PathBuf::from(name)
 }
 
 /// Serialize one response DTO to bytes, falling back to a hand-written error
@@ -875,6 +950,8 @@ pub(crate) fn run_ledger_line(
 // module-file convention, and a child module sees this module's private
 // items exactly as an inline one would — nothing here changed which items
 // the tests can reach, only which file they live in.
+#[cfg(test)]
+mod bind_race_tests;
 #[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]

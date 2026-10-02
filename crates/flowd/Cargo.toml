@@ -52,3 +52,7 @@ tempfile = "3"
 [dev-dependencies]
 tempfile = "3"
 
+# The idle-start test drives `forge_ci::lazy_spawn` against the real serve
+# harness. Dev-only on both sides (forge-ci already dev-depends on this
+# crate), so cargo accepts the cycle.
+forge-ci = { path = "../ci" }

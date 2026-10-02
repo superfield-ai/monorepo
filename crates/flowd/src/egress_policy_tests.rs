@@ -332,6 +332,15 @@ fn a_host_header_cannot_override_the_request_target() {
     assert!(!got.contains("b.test"), "{got}");
 }
 
+// Cause of this test's rare "proxy ... sent nothing for CONNECT" failure
+// (`flowd-test-flakes-and-idle-start`): the OS refused the proxy a thread
+// (`EAGAIN`, a pid or thread limit under a loaded parallel suite) and
+// `std::thread::spawn` panicked. In the accept thread that closed the
+// listener, so the client read `ECONNRESET` and no reply; in `relay` it
+// dropped an acknowledged tunnel before the upstream's answer arrived (the
+// "matching-SNI CONNECT ... got 200 Connection Established" variant). Shown
+// by running this test under `systemd-run --user --scope -p TasksMax=4` and
+// `=5`. The two tests after it force the same refusal deterministically.
 #[test]
 fn connect_requires_the_sni_to_match_the_connect_host() {
     let r = rig();
@@ -626,4 +635,72 @@ fn sync_starts_one_listener_per_distinct_policy_and_retires_stale_ones() {
         b_exited.load(AtomicOrdering::SeqCst)
     });
     assert_ne!(b_addr.port(), 0);
+}
+
+/// A spawner that the OS "refuses" for the calls `fail(call_index)` selects.
+fn refusing_spawner(fail: impl Fn(usize) -> bool + Send + Sync + 'static) -> Arc<Spawner> {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    Arc::new(move |job| {
+        let n = calls.fetch_add(1, AtomicOrdering::SeqCst);
+        if fail(n) {
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        } else {
+            os_spawn(job)
+        }
+    })
+}
+
+/// A proxy for `a.test` (mapped to a live loopback upstream answering
+/// "pong") whose worker threads come from `spawn`.
+fn proxy_with_spawner(spawn: Arc<Spawner>) -> (PolicyProxy, Rig) {
+    let r = rig();
+    let (ua, _seen) = upstream("pong");
+    r.resolver.set("a.test", vec![vec!["8.8.8.8"]]);
+    r.dialer
+        .map
+        .lock()
+        .unwrap()
+        .insert("8.8.8.8".parse().unwrap(), ua);
+    let env = EgressEnv {
+        resolver: r.resolver.clone(),
+        dialer: r.dialer.clone(),
+        sink: r.sink.clone(),
+    };
+    let proxy = PolicyProxy::start_with_spawner(
+        LOOP,
+        EgressPolicy::new(&names(&["a.test"]), &[]),
+        env,
+        spawn,
+    )
+    .unwrap();
+    (proxy, r)
+}
+
+#[test]
+fn a_refused_worker_thread_is_answered_with_a_503_and_the_proxy_keeps_accepting() {
+    // The first worker thread is refused, every later one is granted.
+    let (proxy, _r) = proxy_with_spawner(refusing_spawner(|n| n == 0));
+    let first = roundtrip(
+        proxy.addr(),
+        "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n",
+    );
+    assert!(
+        first.starts_with("HTTP/1.1 503 "),
+        "a refused worker thread must be answered, got {first:?}"
+    );
+    // The accept thread survived: the next connection is served end to end.
+    let second = connect(proxy.addr(), "a.test", "a.test");
+    assert!(second.contains("pong"), "{second:?}");
+}
+
+#[test]
+fn a_tunnel_is_carried_to_the_upstream_answer_when_the_relay_thread_is_refused() {
+    // The per-connection worker is granted (call 0); the relay's second
+    // thread (every later call) is refused, so the tunnel runs on one thread.
+    let (proxy, _r) = proxy_with_spawner(refusing_spawner(|n| n >= 1));
+    let out = connect(proxy.addr(), "a.test", "a.test");
+    assert!(
+        out.contains("200 Connection Established") && out.contains("pong"),
+        "a tunnel acknowledged with 200 must still reach the upstream answer: {out:?}"
+    );
 }

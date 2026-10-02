@@ -131,6 +131,21 @@ already needs to handle a crash-left-behind socket file — this is not new
 surface, just a second reason the same retry exists). The losing process
 exits without treating this as an error: its job was "make sure something
 is listening," and by the time it lost the race, something already was.
+
+The `connect`-then-`unlink` recovery has one hazard: the kernel creates the
+socket file at `bind()` but accepts connections only after `listen()`, so a
+second process that arrived between the two calls would take the winner for a
+stale leftover, unlink its live path and bind its own, and both would win.
+Claimants therefore hold an advisory lock on `<socket_path>.lock` (released
+by the kernel when the holder dies) from before the first `bind()` until the
+listener is up, so a path that exists and refuses connections while the lock
+is free really is a leftover.
+
+Idle exit has the matching hazard on the other side. A client can connect
+after the idle check has decided to exit and before the socket is closed. The
+daemon therefore exits in two phases: it moves its socket path aside, drains
+the listener once more, and stays up to serve anything that had already
+connected (putting the path back) instead of dropping it.
 The client that triggered both spawns does not care which one won — it
 polls the socket path itself, not a PID, and connects to whichever process
 is actually answering.

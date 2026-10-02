@@ -34,8 +34,8 @@ use std::time::Duration;
 
 use crate::network::NetworkGrant;
 use crate::proxy::{
-    find_double_crlf, parse_client_hello_sni, parse_http_target, peek_sni, read_head, relay,
-    split_host_port, CONNECT_TIMEOUT, READ_TIMEOUT,
+    find_double_crlf, os_spawn, parse_client_hello_sni, parse_http_target, peek_sni, read_head,
+    relay_with, split_host_port, Spawner, CONNECT_TIMEOUT, READ_TIMEOUT,
 };
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -301,6 +301,17 @@ pub struct PolicyProxy {
 
 impl PolicyProxy {
     pub fn start(bind_ip: IpAddr, policy: EgressPolicy, env: EgressEnv) -> std::io::Result<Self> {
+        Self::start_with_spawner(bind_ip, policy, env, Arc::new(os_spawn))
+    }
+
+    /// [`PolicyProxy::start`] with the worker-thread start given, so a test
+    /// can make the OS refuse a thread at a chosen moment.
+    fn start_with_spawner(
+        bind_ip: IpAddr,
+        policy: EgressPolicy,
+        env: EgressEnv,
+        spawn: Arc<Spawner>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind((bind_ip, 0))?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -312,7 +323,7 @@ impl PolicyProxy {
         let exited = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let exited_flag = Arc::clone(&exited);
-        let handle = std::thread::spawn(move || loop {
+        let handle = std::thread::Builder::new().spawn(move || loop {
             if flag.load(Ordering::SeqCst) {
                 #[cfg(test)]
                 exited_flag.store(true, Ordering::SeqCst);
@@ -320,15 +331,32 @@ impl PolicyProxy {
             }
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let (policy, env) = (Arc::clone(&policy), env.clone());
-                    std::thread::spawn(move || handle_connection(stream, &policy, &env));
+                    // The OS can refuse a thread (`EAGAIN` under a pid or
+                    // thread limit). `std::thread::spawn` panics on that,
+                    // which killed this accept thread and reset every later
+                    // connection: the empty CONNECT reply of
+                    // `connect_requires_the_sni_to_match_the_connect_host`.
+                    // Refuse this one connection by name and keep accepting.
+                    let mut refusal = stream.try_clone().ok();
+                    let (policy, env, worker_spawn) =
+                        (Arc::clone(&policy), env.clone(), Arc::clone(&spawn));
+                    let started = spawn(Box::new(move || {
+                        handle_connection(stream, &policy, &env, &*worker_spawn)
+                    }));
+                    if started.is_err() {
+                        if let Some(c) = refusal.as_mut() {
+                            let _ = c.write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     std::thread::sleep(ACCEPT_POLL_INTERVAL)
                 }
                 Err(_) => std::thread::sleep(ACCEPT_POLL_INTERVAL),
             }
-        });
+        })?;
         Ok(PolicyProxy {
             digest,
             addr,
@@ -435,7 +463,12 @@ impl PolicyProxies {
     }
 }
 
-fn handle_connection(mut client: TcpStream, policy: &EgressPolicy, env: &EgressEnv) {
+fn handle_connection(
+    mut client: TcpStream,
+    policy: &EgressPolicy,
+    env: &EgressEnv,
+    spawn: &Spawner,
+) {
     let _ = client.set_read_timeout(Some(READ_TIMEOUT));
     let _ = client.set_write_timeout(Some(READ_TIMEOUT));
     let Some(head) = read_head(&mut client) else {
@@ -457,9 +490,16 @@ fn handle_connection(mut client: TcpStream, policy: &EgressPolicy, env: &EgressE
         return;
     };
     if method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(client, target, extra, policy, env);
+        handle_connect(client, target, extra, policy, env, spawn);
     } else {
-        handle_plain(client, method, target, head_str, extra, policy, env);
+        handle_plain(
+            client,
+            method,
+            target,
+            head_str,
+            extra,
+            &Shared { policy, env, spawn },
+        );
     }
 }
 
@@ -469,6 +509,7 @@ fn handle_connect(
     leftover: &[u8],
     policy: &EgressPolicy,
     env: &EgressEnv,
+    spawn: &Spawner,
 ) {
     let Some((host, port)) = split_host_port(target, 443) else {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
@@ -508,7 +549,15 @@ fn handle_connect(
     if upstream.write_all(&hello).is_err() {
         return;
     }
-    relay(client, upstream);
+    relay_with(client, upstream, spawn);
+}
+
+/// What every connection handler shares: the policy it enforces, the
+/// resolver/dialer/sink, and how it may start threads.
+struct Shared<'a> {
+    policy: &'a EgressPolicy,
+    env: &'a EgressEnv,
+    spawn: &'a Spawner,
 }
 
 fn handle_plain(
@@ -517,9 +566,9 @@ fn handle_plain(
     target: &str,
     head_str: &str,
     leftover: &[u8],
-    policy: &EgressPolicy,
-    env: &EgressEnv,
+    shared: &Shared<'_>,
 ) {
+    let Shared { policy, env, spawn } = *shared;
     let Some((host, port, path)) = parse_http_target(target, head_str) else {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         return;
@@ -563,7 +612,7 @@ fn handle_plain(
     if !leftover.is_empty() && upstream.write_all(leftover).is_err() {
         return;
     }
-    relay(client, upstream);
+    relay_with(client, upstream, spawn);
 }
 
 #[cfg(test)]

@@ -46,6 +46,59 @@ use std::time::{Duration, Instant};
 /// [`resolve_flowd_config_path_from_env`].
 const DEFAULT_FLOWD_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
 
+/// What one [`ensure_flowd_reachable`] call did and why, so a caller (or a
+/// test) can tell the four ways a spawn attempt ends short of a reachable
+/// socket apart instead of seeing only the same fixed refusal each time.
+/// `daemon.md` §4's refusal wording is unchanged: this is extra information
+/// beside it, never a replacement for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnOutcome {
+    /// The socket already answered; nothing was spawned (systemd coexistence).
+    AlreadyReachable,
+    /// A flowd was spawned and its socket answered within the poll window.
+    Spawned,
+    /// No flowd binary was found (`lazy-spawn.md` §3).
+    NoBinary,
+    /// Launcher policy refused auto-spawn (isolated or external profile, or a
+    /// caller-writable binary in a protected mode). Carries the policy's own
+    /// wording.
+    PolicyRefused(String),
+    /// `spawn()` itself failed. Carries the OS error text.
+    SpawnFailed(String),
+    /// The spawn worked but the socket did not answer within `waited`.
+    PollTimedOut { waited: Duration },
+}
+
+/// Every input [`ensure_flowd_reachable`] reads from the process environment,
+/// passed explicitly so a test can drive the spawn path without mutating
+/// process-global state.
+#[derive(Debug, Clone)]
+pub struct SpawnInputs {
+    /// The resolved flowd binary, or `None` when resolution found nothing.
+    pub binary: Option<PathBuf>,
+    /// `$FLOWD_PROFILE`.
+    pub profile: Option<String>,
+    /// `$FLOWD_ENDPOINT`.
+    pub endpoint: Option<String>,
+    /// The `--config` value handed to the spawned binary.
+    pub config_path: PathBuf,
+    /// How long to poll the fresh daemon's socket.
+    pub poll_timeout: Duration,
+}
+
+impl SpawnInputs {
+    /// Read the inputs from the process environment, as the CLI does.
+    pub fn from_env() -> Self {
+        SpawnInputs {
+            binary: resolve_flowd_binary_from_env(),
+            profile: std::env::var("FLOWD_PROFILE").ok(),
+            endpoint: std::env::var("FLOWD_ENDPOINT").ok(),
+            config_path: resolve_flowd_config_path_from_env(),
+            poll_timeout: spawn_poll_timeout_from_env(),
+        }
+    }
+}
+
 /// Give `socket_path` one chance to become reachable before the caller's own
 /// connect attempt: if it already answers, do nothing (criterion 6 —
 /// systemd-coexistence: never attempt a second spawn against a socket that
@@ -53,34 +106,51 @@ const DEFAULT_FLOWD_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
 /// (`docs/technical/lazy-spawn.md` §3), spawn it detached, and poll briefly
 /// for the socket to come up.
 ///
-/// Never fatal on its own and reports nothing: a caller that calls this and
-/// then still finds the socket unreachable is in exactly the position
-/// `daemon.md` §4's fixed refusal already covers, and both
-/// `forge_core::bound::run_step` and `refuse_if_unreachable` already turn
-/// *any* connect failure into that same wording on their own next attempt.
-pub fn ensure_flowd_reachable(socket_path: &Path) {
+/// Never fatal on its own: a caller that calls this and then still finds the
+/// socket unreachable is in exactly the position `daemon.md` §4's fixed
+/// refusal already covers, and both `forge_core::bound::run_step` and
+/// `refuse_if_unreachable` already turn *any* connect failure into that same
+/// wording on their own next attempt. The returned [`SpawnOutcome`] says why
+/// a spawn attempt did not end in a reachable socket; callers that only want
+/// the old fire-and-forget behavior ignore it.
+pub fn ensure_flowd_reachable(socket_path: &Path) -> SpawnOutcome {
+    // Probe before reading the environment, so the already-reachable path
+    // costs one connect and nothing else (as before).
     if is_reachable(socket_path) {
-        return;
+        return SpawnOutcome::AlreadyReachable;
     }
-    let Some(binary) = resolve_flowd_binary_from_env() else {
+    ensure_flowd_reachable_with(socket_path, &SpawnInputs::from_env())
+}
+
+/// [`ensure_flowd_reachable`] with its environment inputs given explicitly.
+pub fn ensure_flowd_reachable_with(socket_path: &Path, inputs: &SpawnInputs) -> SpawnOutcome {
+    if is_reachable(socket_path) {
+        return SpawnOutcome::AlreadyReachable;
+    }
+    let Some(binary) = inputs.binary.as_deref() else {
         // No binary anywhere: fall through to the existing fixed refusal,
         // unchanged in wording (lazy-spawn.md §3).
-        return;
+        return SpawnOutcome::NoBinary;
     };
-
-    let profile = std::env::var("FLOWD_PROFILE").ok();
-    let endpoint = std::env::var("FLOWD_ENDPOINT").ok();
-    if is_lazy_spawn_permitted(endpoint.as_deref(), profile.as_deref(), &binary).is_err() {
+    if let Err(refusal) = is_lazy_spawn_permitted(
+        inputs.endpoint.as_deref(),
+        inputs.profile.as_deref(),
+        binary,
+    ) {
         // Launcher policy refused auto-spawn (e.g. external authority, isolated service,
         // or caller-selected writable binary in protected mode).
-        return;
+        return SpawnOutcome::PolicyRefused(refusal.to_string());
     }
-
-    let config_path = resolve_flowd_config_path_from_env();
-    if spawn_flowd_detached(&binary, &config_path).is_err() {
-        return;
+    if let Err(e) = spawn_flowd_detached(binary, &inputs.config_path) {
+        return SpawnOutcome::SpawnFailed(e.to_string());
     }
-    poll_until_reachable(socket_path, spawn_poll_timeout_from_env());
+    if poll_until_reachable(socket_path, inputs.poll_timeout) {
+        SpawnOutcome::Spawned
+    } else {
+        SpawnOutcome::PollTimedOut {
+            waited: inputs.poll_timeout,
+        }
+    }
 }
 
 /// Check whether client-side lazy-spawn is permitted by policy.

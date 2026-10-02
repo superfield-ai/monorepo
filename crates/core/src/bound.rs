@@ -401,8 +401,11 @@ pub mod wire {
 /// two `flowd` processes racing to auto-spawn against the same cold socket
 /// path: `bind()` on a Unix domain socket is atomic at the kernel level (only
 /// one of several concurrent `bind()` calls against a path that does not yet
-/// exist can create the socket file), so this is the mutex, not a separate
-/// lock file.
+/// exist can create the socket file), so `bind()` is the mutex for a cold
+/// path. A short-lived advisory lock file beside the socket ([`ClaimLock`])
+/// additionally serializes the stale-socket recovery below, so a claimant
+/// that is between `bind()` and `listen()` is never mistaken for a stale
+/// leftover.
 ///
 /// `UnixListener::bind` fails with `AddrInUse` whenever the path already
 /// exists as a file at all — live or stale, the kernel does not distinguish
@@ -424,6 +427,94 @@ pub mod wire {
 pub fn claim_unix_socket(
     socket_path: &Path,
 ) -> Result<std::os::unix::net::UnixListener, ClaimError> {
+    // Held for the whole claim: the stale-or-live decision and the bind that
+    // may follow an unlink. See [`ClaimLock`] for the race this closes.
+    match claim_inner(socket_path, true) {
+        Ok(listener) => Ok(listener),
+        Err(ClaimStep::Lost | ClaimStep::Busy) => Err(ClaimError::AlreadyServing),
+        Err(ClaimStep::Io(e)) => Err(ClaimError::Io(e)),
+    }
+}
+
+/// Take the [`ClaimLock`] (waiting for it when `wait`, otherwise giving up
+/// with [`ClaimStep::Busy`] when another claimant holds it), then run the
+/// bind-or-recover loop under it.
+fn claim_inner(
+    socket_path: &Path,
+    wait: bool,
+) -> Result<std::os::unix::net::UnixListener, ClaimStep> {
+    let _lock = if wait {
+        ClaimLock::acquire(socket_path).map_err(ClaimStep::Io)?
+    } else {
+        match ClaimLock::try_acquire(socket_path).map_err(ClaimStep::Io)? {
+            Some(lock) => lock,
+            None => return Err(ClaimStep::Busy),
+        }
+    };
+    claim_locked(socket_path)
+}
+
+/// The advisory lock every claimant of one socket path holds from before its
+/// first `bind()` until its listener is up.
+///
+/// Why it exists (`flowd-test-flakes-and-idle-start`, the bind race): the
+/// kernel creates the socket file at `bind()` and only starts accepting at
+/// `listen()`. A second claimant that saw `AddrInUse` in that gap got
+/// `ECONNREFUSED` from its liveness `connect()`, concluded the winner was
+/// stale, unlinked the winner's live path and bound its own, so two
+/// processes both believed they won. With every claimant serialized on this
+/// lock, nobody can run the liveness probe while another claimant is between
+/// `bind()` and `listen()`, so a path that exists and refuses connections
+/// really is a leftover from a process that is gone. The kernel drops the
+/// lock when its holder dies, so a crashed claimant cannot wedge the path.
+struct ClaimLock {
+    _file: std::fs::File,
+}
+
+impl ClaimLock {
+    /// The lock file beside the socket: `<socket path>.lock`.
+    fn path_for(socket_path: &Path) -> std::path::PathBuf {
+        let mut name = socket_path.as_os_str().to_os_string();
+        name.push(".lock");
+        std::path::PathBuf::from(name)
+    }
+
+    fn open(socket_path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(Self::path_for(socket_path))
+    }
+
+    /// Wait for the lock.
+    fn acquire(socket_path: &Path) -> std::io::Result<Self> {
+        let file = Self::open(socket_path)?;
+        file.lock()?;
+        Ok(ClaimLock { _file: file })
+    }
+
+    /// Take the lock only if nobody holds it right now.
+    fn try_acquire(socket_path: &Path) -> std::io::Result<Option<Self>> {
+        let file = Self::open(socket_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(ClaimLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+enum ClaimStep {
+    Lost,
+    /// Another claimant holds the lock: it is between `bind()` and a live
+    /// listener, so this one must not touch the path.
+    Busy,
+    Io(std::io::Error),
+}
+
+/// The bind-or-recover loop. The caller must hold the [`ClaimLock`].
+fn claim_locked(socket_path: &Path) -> Result<std::os::unix::net::UnixListener, ClaimStep> {
     use std::os::unix::net::{UnixListener, UnixStream};
 
     const MAX_ATTEMPTS: u32 = 8;
@@ -432,25 +523,21 @@ pub fn claim_unix_socket(
             Ok(listener) => return Ok(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 match UnixStream::connect(socket_path) {
-                    Ok(_) => return Err(ClaimError::AlreadyServing),
+                    Ok(_) => return Err(ClaimStep::Lost),
                     Err(_) => {
-                        // Stale: nothing answers, but the path still exists.
-                        // Best-effort unlink and retry; if another racer
-                        // removes/rebinds first, the next loop iteration's
-                        // own bind()/connect() sees whatever is now true.
+                        // Stale: nothing answers, the path still exists, and
+                        // (the lock is held) no claimant is mid-bind, so it
+                        // is a leftover from a crash. Unlink and retry.
                         let _ = std::fs::remove_file(socket_path);
                         continue;
                     }
                 }
             }
-            Err(e) => return Err(ClaimError::Io(e)),
+            Err(e) => return Err(ClaimStep::Io(e)),
         }
     }
-    // Exhausted retries under contention: some other process is winning the
-    // same bind-then-clean loop we are. Treat it as having lost the race,
-    // not as an error — indistinguishable in effect from losing on the
-    // first attempt.
-    Err(ClaimError::AlreadyServing)
+    // Still failing after the bounded retries: treat it as a lost race.
+    Err(ClaimStep::Lost)
 }
 
 /// Why [`claim_unix_socket`] did not return a listener.
@@ -1804,3 +1891,9 @@ mod tests {
         }
     }
 }
+
+// The claim-lock tests live in their own file to keep this one under the
+// 2000-line navigation ceiling.
+#[cfg(test)]
+#[path = "bound_claim_tests.rs"]
+mod claim_tests;
