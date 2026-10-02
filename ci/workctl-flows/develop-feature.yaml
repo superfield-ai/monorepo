@@ -1,0 +1,20 @@
+name: develop-feature
+steps:
+  - id: build
+    prompt: |
+      You are working in a git worktree for feature `{{feature.id}}` on branch `{{feature.branch}}`.
+      Problem: {{feature.problem}}
+
+      1. Acceptance criteria: {{feature.criteria}}
+         Test plan: {{feature.test_plan}}
+         Agent handoff: {{feature.handoff}}
+         Touchpoints: {{feature.touchpoints}}
+      2. Read docs/engineering-strategy.md sections 3 and 7. Obey the contribution rule: no sibling crate links, and do not rewrite mature libraries.
+      3. Implement only what the acceptance criteria require. A design, a stub, or a canned reply is not evidence.
+      4. Write the tests the test plan names, including failure paths.
+      5. Run `bash scripts/ci-gates.sh fast`. Fix every failure you caused.
+      6. Commit on the current branch with a clear message. Do not push. Do not touch other features' files.
+
+      If an owner decision is needed, or the work needs a ctl change, commit nothing and reply BLOCKED with the reason.
+      Otherwise reply DONE with the commit hash and the files changed.
+    expect: text
