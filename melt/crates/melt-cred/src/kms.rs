@@ -28,6 +28,8 @@ const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = 4 + NONCE_LEN;
 /// Blueprint DATA-P-007: data keys are cached in memory for at most five minutes.
 pub const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
+/// The most data keys held in the cache at once.
+pub const MAX_CACHED_KEYS: usize = 1024;
 const INFO_PREFIX: &str = "melt-kms-v1|";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +39,12 @@ pub enum KmsError {
     /// Malformed envelope, wrong key id or context, or tampered data. The cause is not distinguished on purpose.
     DecryptFailed,
     BadEnvelope,
+    /// The random source failed.
     Random,
+    /// Encryption failed. Nothing was written.
+    EncryptFailed,
+    /// The data key could not be derived or the cipher could not be set up.
+    Derive,
     NoKeys,
     DuplicateVersion(u32),
     /// A new master key must have a higher version than every existing one.
@@ -51,6 +58,8 @@ impl fmt::Display for KmsError {
             KmsError::DecryptFailed => write!(f, "decryption failed"),
             KmsError::BadEnvelope => write!(f, "malformed envelope"),
             KmsError::Random => write!(f, "random source failed"),
+            KmsError::EncryptFailed => write!(f, "encryption failed"),
+            KmsError::Derive => write!(f, "could not derive the data key"),
             KmsError::NoKeys => write!(f, "no master keys"),
             KmsError::DuplicateVersion(v) => write!(f, "duplicate key version {v}"),
             KmsError::VersionNotIncreasing(v) => write!(
@@ -167,10 +176,21 @@ impl Kms {
         let hk = Hkdf::<Sha256>::new(None, master.expose().as_ref());
         let mut out = Zeroizing::new([0u8; KEY_LEN]);
         hk.expand(format!("{INFO_PREFIX}{key_id}").as_bytes(), out.as_mut())
-            .map_err(|_| KmsError::Random)?;
+            .map_err(|_| KmsError::Derive)?;
         drop(masters);
         if !self.ttl.is_zero() {
-            self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            // The cache is bounded in size as well as in time: drop the oldest key when it is full.
+            if cache.len() >= MAX_CACHED_KEYS {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, c)| c.fetched)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(
                 (key_id.to_string(), version),
                 Cached {
                     key: out.clone(),
@@ -209,16 +229,16 @@ impl Kms {
     ) -> Result<String, KmsError> {
         let version = self.current_version();
         let key = self.data_key(key_id, version)?;
-        let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| KmsError::Random)?;
+        let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| KmsError::Derive)?;
         let ct = cipher
             .encrypt(
-                &Nonce::try_from(&nonce[..]).map_err(|_| KmsError::Random)?,
+                &Nonce::try_from(&nonce[..]).map_err(|_| KmsError::Derive)?,
                 Payload {
                     msg: plaintext,
                     aad: &aad(key_id, context),
                 },
             )
-            .map_err(|_| KmsError::DecryptFailed)?;
+            .map_err(|_| KmsError::EncryptFailed)?;
         let mut out = Vec::with_capacity(HEADER_LEN + ct.len());
         out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&nonce);
@@ -226,7 +246,8 @@ impl Kms {
         Ok(URL_SAFE_NO_PAD.encode(out))
     }
 
-    /// The key version an envelope was written with, without decrypting it.
+    /// The key version an envelope was written with, without decrypting it. The version is an unauthenticated header:
+    /// it says which master key to try, and a wrong one fails to decrypt like any other tampering.
     pub fn version_of(envelope: &str) -> Result<u32, KmsError> {
         let raw = URL_SAFE_NO_PAD
             .decode(envelope)
@@ -251,7 +272,7 @@ impl Kms {
         }
         let version = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
         let key = self.data_key(key_id, version)?;
-        let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| KmsError::Random)?;
+        let cipher = Aes256Gcm::new_from_slice(key.as_ref()).map_err(|_| KmsError::Derive)?;
         let nonce = Nonce::try_from(&raw[4..HEADER_LEN]).map_err(|_| KmsError::BadEnvelope)?;
         cipher
             .decrypt(
@@ -434,6 +455,39 @@ mod tests {
             kms().with_cache_ttl(Duration::from_secs(3600)).ttl,
             MAX_CACHE_TTL,
             "ttl is clamped to five minutes"
+        );
+    }
+
+    #[test]
+    fn the_cache_has_a_size_cap_and_drops_the_oldest_key() {
+        let k = kms();
+        for i in 0..(MAX_CACHED_KEYS + 50) {
+            k.encrypt(&format!("type-{i}"), "c", b"x").unwrap();
+        }
+        assert_eq!(k.cached_keys(), MAX_CACHED_KEYS);
+        // Everything still decrypts: an evicted key is just derived again.
+        let env = k.encrypt("type-0", "c", b"again").unwrap();
+        assert_eq!(k.decrypt("type-0", "c", &env).unwrap().as_slice(), b"again");
+    }
+
+    #[test]
+    fn a_flipped_version_header_fails_like_other_tampering_when_the_version_exists() {
+        let k = kms();
+        k.rotate(2, [9u8; KEY_LEN]).unwrap();
+        // An envelope written under version 2, with the header flipped to the other real version, fails as tampering.
+        let env = k.encrypt("customer", "id-1/ssn", b"secret").unwrap();
+        let mut raw = URL_SAFE_NO_PAD.decode(&env).unwrap();
+        assert_eq!(&raw[..4], &2u32.to_be_bytes());
+        raw[3] = 1;
+        assert_eq!(
+            k.decrypt("customer", "id-1/ssn", &URL_SAFE_NO_PAD.encode(&raw)),
+            Err(KmsError::DecryptFailed)
+        );
+        // A version this KMS does not hold is reported as such, which is what an operator needs during a rotation.
+        raw[3] = 77;
+        assert_eq!(
+            k.decrypt("customer", "id-1/ssn", &URL_SAFE_NO_PAD.encode(&raw)),
+            Err(KmsError::UnknownKeyVersion(77))
         );
     }
 

@@ -285,7 +285,7 @@ fn audit_records_carry_hashes_never_the_data() {
         Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
     let row = c
         .query(
-            "select action, actor_kind, justification from audit_log",
+            "select action, actor_kind, justification, actor_id, resource_type, resource_id from audit_log",
             &[],
         )
         .unwrap()
@@ -296,7 +296,16 @@ fn audit_records_carry_hashes_never_the_data() {
         (Some("worker.run"), Some("worker"))
     );
     let raw = row[2].clone().unwrap();
-    let text = env.audit().open_justification(&raw).unwrap();
+    let text = env
+        .audit()
+        .open_justification(
+            &raw,
+            row[0].as_deref().unwrap(),
+            row[3].as_deref().unwrap(),
+            row[4].as_deref().unwrap(),
+            row[5].as_deref().unwrap(),
+        )
+        .unwrap();
     assert!(
         !text.contains("SECRET-DOC-ID") && !text.contains("very secret"),
         "{text}"
@@ -405,14 +414,23 @@ fn exhausted_attempts_are_reported_as_dead_even_after_a_retry_or_panic() {
     );
     let rows = Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit"))
         .unwrap()
-        .query("select justification from audit_log", &[])
+        .query(
+            "select justification, action, actor_id, resource_type, resource_id from audit_log",
+            &[],
+        )
         .unwrap()
         .rows;
     let statuses: Vec<_> = rows
         .iter()
         .map(|row| {
             env.audit()
-                .open_justification(row[0].as_ref().unwrap())
+                .open_justification(
+                    row[0].as_ref().unwrap(),
+                    row[1].as_deref().unwrap(),
+                    row[2].as_deref().unwrap(),
+                    row[3].as_deref().unwrap(),
+                    row[4].as_deref().unwrap(),
+                )
                 .unwrap()
         })
         .collect();

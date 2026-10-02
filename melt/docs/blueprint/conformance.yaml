@@ -194,7 +194,7 @@ rules:
 - {hash: e929ac34c20d, id: DATA-T-005, kind: threat, status: pending, note: ""}
 - {hash: 7bf0c58e9812, id: DATA-T-006, kind: threat, status: pending, note: ""}
 - {hash: 79671d91bc6e, id: DATA-T-007, kind: threat, status: framework, note: "per-type data keys derived with HKDF from the master key; cross-type decrypt tested to fail"}
-- {hash: 943721d22c4f, id: DATA-T-008, kind: threat, status: framework, note: "no key material outside melt-cred; the app calls encrypt and decrypt with a key id and never sees a key"}
+- {hash: 943721d22c4f, id: DATA-T-008, kind: threat, status: framework, note: "in the request path the app calls encrypt and decrypt with a key id and never sees a key; the tools that handle raw master keys are melt init-host, which writes the key file, and melt-auth recovery, which handles shard secrets, and both are operator tools, not app code"}
 - {hash: 1d7c346efcf4, id: DATA-T-009, kind: threat, status: pending, note: ""}
 - {hash: 80a03d11a7eb, id: DATA-T-010, kind: threat, status: framework, note: "melt-telemetry::scrub removes sensitive keys, emails, SSNs, Luhn-valid cards, and bearer tokens before any row is written"}
 - {hash: 5841f3d1f349, id: DATA-T-011, kind: threat, status: pending, note: ""}
