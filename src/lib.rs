@@ -1347,6 +1347,18 @@ pub enum CiCommands {
     },
 }
 
+/// Actions of `forgectl node claim-owner`.
+#[derive(Subcommand, Debug)]
+pub enum ClaimOwnerAction {
+    /// Print the current owner and epoch.
+    Show,
+    /// Name the first owner (epoch 1). Refused once an owner exists.
+    Set { owner: String },
+    /// Hand ownership to another node, raising the epoch by one. Only the
+    /// current owner can run it.
+    Handover { to: String },
+}
+
 /// The `forgectl node` group: this node's key, and what is built on it.
 #[derive(Subcommand, Debug)]
 pub enum NodeCommands {
@@ -1494,6 +1506,17 @@ pub enum NodeCommands {
         /// reachable owner's claim never expires however old it is.
         #[arg(long, default_value_t = 600)]
         lease_secs: u64,
+    },
+    /// Show, set, or hand over the project's claim owner. With an owner set,
+    /// only it grants claims and peers that cannot reach it get none.
+    /// `handover` is the only way to change the owner and raises the epoch
+    /// by one. `--peer` names stores to write the handover into (the new
+    /// owner's).
+    ClaimOwner {
+        #[command(subcommand)]
+        action: ClaimOwnerAction,
+        #[arg(long = "peer", global = true)]
+        peers: Vec<String>,
     },
     /// Delete every claim this node's own namespace holds whose recorded
     /// agent is `agent` — "a node releases the claims of any local agent
