@@ -13,3 +13,14 @@ tracing = "0.1"
 # OTLP/HTTP client. A small, mature HTTP library; TLS through rustls. Nothing else is pulled in.
 ureq = { version = "2", default-features = false, features = ["tls"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# OTLP/HTTP receiver. The wire types are the OpenTelemetry project's generated protobuf messages, decoded by
+# prost (protobuf) and serde (the OTLP JSON mapping); nothing is hand-written. tiny_http is the small HTTP server.
+# flate2 reads gzip bodies, base64 encodes bytes attributes the way the OTLP JSON mapping does, and subtle
+# compares bearer tokens in constant time.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "logs", "with-serde"] }
+prost = "0.14"
+serde = "1"
+tiny_http = { version = "0.12", default-features = false }
+flate2 = "1"
+base64 = "0.22"
+subtle = "2"
