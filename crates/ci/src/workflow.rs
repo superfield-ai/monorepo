@@ -490,7 +490,27 @@ fn ci_exec_workflow_v2(
     })
 }
 
+/// Refuse a parsed workflow whose `format_version:` the executor does not
+/// advertise.  Legacy files (no version) always pass.  The error names the
+/// version and the supported list so the operator can see why one workflow
+/// was skipped.
+pub fn check_workflow_version(
+    flow: &forge_flow::Flow,
+    caps: &forge_flowd_protocol::ExecutorCapabilities,
+) -> Result<(), String> {
+    if caps.supports_workflow_version(flow.format_version) {
+        return Ok(());
+    }
+    Err(format!(
+        "workflow '{}' needs format_version {:?}; executor supports {:?}",
+        flow.name, flow.format_version, caps.workflow_format_versions
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     include!("workflow_tests.rs");
 }
+
+#[cfg(test)]
+mod version_tests;
