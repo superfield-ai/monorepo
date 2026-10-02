@@ -353,3 +353,27 @@ fn a_file_or_path_remote_is_never_probed() {
     std::fs::remove_dir_all(&log_root).ok();
     std::fs::remove_dir_all(&bare_holder).ok();
 }
+
+/// The exact stderr lines git 2.47.3 (the CI image) and 2.43 (a host) print
+/// when the server answers 401 and the credential prompt is refused.
+#[test]
+fn git_authentication_failures_are_classified_across_versions() {
+    for line in [
+        "fatal: unable to get password from user",
+        "fatal: Authentication failed for 'http://127.0.0.1:1/o/r.git/'",
+        "fatal: could not read Username for 'http://h': terminal prompts disabled",
+        "fatal: could not read Username for 'http://h': No such device or address",
+        "remote: HTTP 403",
+        "error: The requested URL returned error: 401",
+    ] {
+        assert!(crate::push_probe::is_auth_failure(line), "{line}");
+    }
+    for line in [
+        "fatal: unable to access 'http://h/': Could not resolve host: h",
+        "fatal: unable to access 'http://h/': Failed to connect to h port 80",
+        "! [rejected] HEAD -> x (non-fast-forward)",
+        "fatal: unable to access 'http://h/': Recv failure: Connection reset by peer",
+    ] {
+        assert!(!crate::push_probe::is_auth_failure(line), "{line}");
+    }
+}

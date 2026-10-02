@@ -12,12 +12,16 @@ pub(crate) fn is_http_remote(url: &str) -> bool {
 /// Whether git's stderr for a failed push probe is an authentication failure
 /// (as opposed to a network error or a rejected ref, which must not refuse a
 /// remote that works today).
-fn is_auth_failure(stderr: &str) -> bool {
+pub(crate) fn is_auth_failure(stderr: &str) -> bool {
     let lower = stderr.to_lowercase();
     [
         "authentication failed",
         "could not read username",
         "could not read password",
+        "unable to get password",
+        "unable to get username",
+        "unauthorized",
+        "forbidden",
         "terminal prompts disabled",
         "invalid username or password",
         "http 401",
