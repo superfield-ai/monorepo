@@ -12,8 +12,9 @@
 //! `otlp` (the OTLP/HTTP sink for the exporter), and `receiver` (the OTLP/HTTP receiver that writes to the store).
 //! `bridge` turns `tracing` spans and events into rows, `trace` carries W3C trace context and the SQL query tag,
 //! and `probe` runs external probes. `analysis` is the cursor that turns stored spans into error clusters,
-//! latency outliers, orphan calls, and a deduplicated `uniques` summary.
-//! Not built yet: the cross-tier trace query and the browser error endpoint.
+//! latency outliers, orphan calls, and a deduplicated `uniques` summary. `query` is the cross-tier trace query:
+//! one trace's spans and logs joined by trace id, refused to a caller without the read role.
+//! Not built yet: the browser error endpoint.
 
 pub mod analysis;
 pub mod bridge;
@@ -21,6 +22,7 @@ pub mod exporter;
 pub mod model;
 pub mod otlp;
 pub mod probe;
+pub mod query;
 pub mod receiver;
 pub mod scrub;
 pub mod store;

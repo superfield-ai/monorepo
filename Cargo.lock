@@ -2729,6 +2729,7 @@ dependencies = [
  "melt-pg",
  "melt-runbook",
  "melt-runtime",
+ "melt-telemetry",
  "melt-test",
  "melt-worker",
  "serde-saphyr",
