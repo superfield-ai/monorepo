@@ -805,4 +805,6 @@ fn apply_granted_capabilities(
 // items exactly as an inline one would — nothing here changed which items
 // the tests can reach, only which file they live in.
 #[cfg(test)]
+mod release_tests;
+#[cfg(test)]
 mod tests;
