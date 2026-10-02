@@ -552,6 +552,19 @@ fn handle_plain_http(
     relay(client, upstream);
 }
 
+/// How a proxy starts a worker thread. `Err` is the OS refusing a thread
+/// (`EAGAIN` under a pid or thread limit), which callers must survive rather
+/// than panic on: `std::thread::spawn` panics on that error, which used to
+/// kill an accept thread (every later connection reset) or a relay mid-tunnel.
+/// Tests pass a spawner that fails on purpose to force exactly that.
+pub(crate) type Spawner =
+    dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> + Send + Sync;
+
+/// The real spawner: a detached OS thread, or the OS error.
+pub(crate) fn os_spawn(job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(job).map(|_| ())
+}
+
 /// Bidirectional byte relay for an already-decided-allowed connection —
 /// used by both the `CONNECT` (opaque TLS bytes) and plain-HTTP (rewritten
 /// request, then whatever follows) paths. Spawns one thread for
@@ -559,22 +572,90 @@ fn handle_plain_http(
 /// this function returns once both directions have finished (one side
 /// closing ends the whole relay, matching `io::copy`'s own EOF-terminates
 /// behavior).
-pub(crate) fn relay(mut client: TcpStream, mut upstream: TcpStream) {
-    let mut upstream_reader = match upstream.try_clone() {
-        Ok(u) => u,
-        Err(_) => return,
+pub(crate) fn relay(client: TcpStream, upstream: TcpStream) {
+    relay_with(client, upstream, &os_spawn)
+}
+
+/// [`relay`] with the thread start given. When the second thread cannot be
+/// started the whole relay runs on the calling thread with `poll(2)`, so a
+/// tunnel that was already acknowledged with `200` is carried, not dropped.
+pub(crate) fn relay_with(mut client: TcpStream, mut upstream: TcpStream, spawn: &Spawner) {
+    let (Ok(mut upstream_reader), Ok(mut client_writer)) =
+        (upstream.try_clone(), client.try_clone())
+    else {
+        return;
     };
-    let mut client_writer = match client.try_clone() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let up_to_client = std::thread::spawn(move || {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let started = spawn(Box::new(move || {
         let _ = std::io::copy(&mut upstream_reader, &mut client_writer);
         let _ = client_writer.shutdown(std::net::Shutdown::Write);
-    });
+        let _ = done_tx.send(());
+    }));
+    if started.is_err() {
+        relay_polled(&mut client, &mut upstream);
+        return;
+    }
     let _ = std::io::copy(&mut client, &mut upstream);
     let _ = upstream.shutdown(std::net::Shutdown::Write);
-    let _ = up_to_client.join();
+    // Returns on completion, or at once if the other direction panicked.
+    let _ = done_rx.recv();
+}
+
+/// Both directions on one thread: wait for either side with `poll(2)`, move
+/// what arrived to the other side, and half-close the far side on EOF. Ends
+/// when both directions are done, on an I/O error, or after [`READ_TIMEOUT`]
+/// with no bytes either way (the same bound each `io::copy` read had).
+fn relay_polled(client: &mut TcpStream, upstream: &mut TcpStream) {
+    use std::os::fd::AsRawFd;
+    let mut buf = [0u8; 16 * 1024];
+    // `open[0]`: client -> upstream still flowing; `open[1]`: upstream -> client.
+    let mut open = [true, true];
+    while open[0] || open[1] {
+        let mut fds = [
+            libc::pollfd {
+                fd: client.as_raw_fd(),
+                events: if open[0] { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: upstream.as_raw_fd(),
+                events: if open[1] { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+        ];
+        let timeout_ms = READ_TIMEOUT.as_millis() as libc::c_int;
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if ready == 0 {
+            return;
+        }
+        for dir in 0..2 {
+            if !open[dir] || fds[dir].revents == 0 {
+                continue;
+            }
+            let (from, to) = if dir == 0 {
+                (&mut *client, &mut *upstream)
+            } else {
+                (&mut *upstream, &mut *client)
+            };
+            match from.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    if to.write_all(&buf[..n]).is_err() {
+                        return;
+                    }
+                }
+                _ => {
+                    open[dir] = false;
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        }
+    }
 }
 
 /// Reads bytes from `stream` until the request head's terminating blank

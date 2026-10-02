@@ -497,6 +497,7 @@ name = "forge-core"
 version = "0.1.0"
 dependencies = [
  "forge-flowd-protocol",
+ "libc",
  "ring",
  "serde",
  "serde-saphyr",
@@ -518,6 +519,7 @@ name = "forge-flowd"
 version = "0.1.0"
 dependencies = [
  "flowd-watchdog",
+ "forge-ci",
  "forge-core",
  "forge-flowd-proto-grpc",
  "forge-flowd-protocol",

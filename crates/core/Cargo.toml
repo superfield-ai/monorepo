@@ -15,3 +15,8 @@ forge-flowd-protocol = { path = "../flowd-protocol" }
 # Ed25519 verification of executor receipts at the merge gate
 # (`executor-trust-receipts`); the same ring flowd already signs with.
 ring = "0.17"
+
+[dev-dependencies]
+# A raw unix socket that is bound but not yet listening (std's `bind` always
+# listens at once), to pin the claim-lock behavior deterministically.
+libc = "0.2"
