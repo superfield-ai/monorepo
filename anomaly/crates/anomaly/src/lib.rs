@@ -11,9 +11,11 @@
 //! `store` (the `episodes` schema and batch insert), `exporter` (buffered, bounded, never blocks the app), and
 //! `otlp` (the OTLP/HTTP sink for the exporter), and `receiver` (the OTLP/HTTP receiver that writes to the store).
 //! `bridge` turns `tracing` spans and events into rows, `trace` carries W3C trace context and the SQL query tag,
-//! and `probe` runs external probes.
-//! Not built yet: the cross-tier trace query, the analysis cursor, and the browser error endpoint.
+//! and `probe` runs external probes. `analysis` is the cursor that turns stored spans into error clusters,
+//! latency outliers, orphan calls, and a deduplicated `uniques` summary.
+//! Not built yet: the cross-tier trace query and the browser error endpoint.
 
+pub mod analysis;
 pub mod bridge;
 pub mod exporter;
 pub mod model;
