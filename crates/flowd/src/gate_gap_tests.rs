@@ -206,13 +206,30 @@ fn stub_http(status: &'static str) -> (String, Arc<AtomicUsize>) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             counter.fetch_add(1, Ordering::SeqCst);
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"stub\"\r\n\
-                 Content-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            let _ = stream.write_all(reply.as_bytes());
+            // One thread per connection, and read the whole request head
+            // before answering: closing with unread bytes would reset the
+            // connection and turn an authentication failure into a network
+            // error on a slow host.
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"stub\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                // Drain until the client closes so no reset reaches it.
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+            });
         }
     });
     (url, hits)
@@ -258,6 +275,12 @@ fn push_setup(name: &str, url: &str) -> (PathBuf, PathBuf, GateContext) {
 fn an_http_remote_that_rejects_authentication_refuses_and_suggests_no_push() {
     let (url, hits) = stub_http("401 Unauthorized");
     let (log_root, caller, ctx) = push_setup("http-401", &url);
+    let probed = crate::push_probe::probe_http_push(&caller, &url);
+    assert!(
+        probed.is_err(),
+        "the probe did not see an authentication failure ({probed:?}, {} hits)",
+        hits.load(Ordering::SeqCst)
+    );
     let reason = refusal(resolve_gate(
         request(merge_args(), &caller),
         &ctx,
