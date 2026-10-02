@@ -5,6 +5,8 @@
 use super::*;
 use std::collections::VecDeque;
 use std::io::Read;
+use std::sync::atomic::Ordering as AtomicOrdering;
+use std::time::Instant;
 
 const LOOP: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -124,10 +126,30 @@ fn upstream(body: &'static str) -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
     (addr, seen)
 }
 
+/// Connect to the proxy under test, retrying briefly so a loaded machine
+/// cannot fail a test on a transient connect error. A persistent failure
+/// panics naming the address and the step.
+fn dial_proxy(proxy: SocketAddr, step: &str) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match TcpStream::connect_timeout(&proxy, Duration::from_secs(5)) {
+            Ok(s) => {
+                s.set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap_or_else(|e| panic!("{step}: set_read_timeout on {proxy}: {e}"));
+                return s;
+            }
+            Err(e) if Instant::now() >= deadline => {
+                panic!("{step}: connecting to proxy {proxy} failed: {e}")
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 fn roundtrip(proxy: SocketAddr, raw: &str) -> String {
-    let mut s = TcpStream::connect(proxy).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    s.write_all(raw.as_bytes()).unwrap();
+    let mut s = dial_proxy(proxy, "roundtrip connect");
+    s.write_all(raw.as_bytes())
+        .unwrap_or_else(|e| panic!("roundtrip: writing the request to {proxy} failed: {e}"));
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
     String::from_utf8_lossy(&out).into_owned()
@@ -167,21 +189,30 @@ fn client_hello(sni: &str) -> Vec<u8> {
 
 /// CONNECT `host`, then send a hello naming `sni` if the proxy says 200.
 fn connect(proxy: SocketAddr, host: &str, sni: &str) -> String {
-    let mut s = TcpStream::connect(proxy).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut s = dial_proxy(proxy, "connect");
     s.write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes())
-        .unwrap();
+        .unwrap_or_else(|e| panic!("connect: writing CONNECT {host} to {proxy} failed: {e}"));
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
-        if s.read(&mut b).unwrap_or(0) == 0 {
-            break;
+        match s.read(&mut b) {
+            Ok(n) if n > 0 => head.push(b[0]),
+            outcome => {
+                if head.is_empty() {
+                    panic!(
+                        "connect: proxy {proxy} sent nothing for CONNECT {host} (sni {sni}): \
+                         local {:?}, read outcome {outcome:?}",
+                        s.local_addr()
+                    );
+                }
+                break;
+            }
         }
-        head.push(b[0]);
     }
     let mut out = String::from_utf8_lossy(&head).into_owned();
     if out.contains(" 200 ") {
-        s.write_all(&client_hello(sni)).unwrap();
+        s.write_all(&client_hello(sni))
+            .unwrap_or_else(|e| panic!("connect: writing the hello for {sni} to {proxy}: {e}"));
         let mut rest = Vec::new();
         let _ = s.read_to_end(&mut rest);
         out.push_str(&String::from_utf8_lossy(&rest));
@@ -189,8 +220,13 @@ fn connect(proxy: SocketAddr, host: &str, sni: &str) -> String {
     out
 }
 
-fn settle() {
-    std::thread::sleep(Duration::from_millis(150));
+/// Poll `cond` until it holds or a generous deadline passes.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -312,12 +348,22 @@ fn connect_requires_the_sni_to_match_the_connect_host() {
         .unwrap();
     // Allowed CONNECT host, different (also allowed) SNI: refused.
     let _ = connect(addr, "a.test", "other.test");
-    settle();
+    // The refusal is recorded by the proxy before it closes the tunnel.
+    wait_until("the refused CONNECT to be recorded", || {
+        r.sink
+            .0
+            .lock()
+            .unwrap()
+            .contains(&("other.test".to_string(), Decision::DenyHost))
+    });
     assert!(r.dialer.dialed.lock().unwrap().is_empty());
     assert!(seen.lock().unwrap().is_empty());
     // Matching SNI reaches the upstream.
     let ok = connect(addr, "a.test", "a.test");
-    assert!(ok.contains("pong"), "{ok}");
+    assert!(
+        ok.contains("pong"),
+        "matching-SNI CONNECT via {addr} got {ok:?}"
+    );
     assert_eq!(r.dialer.dialed.lock().unwrap().len(), 1);
 }
 
@@ -562,6 +608,8 @@ fn sync_starts_one_listener_per_distinct_policy_and_retires_stale_ones() {
     let b = EgressPolicy::new(&names(&["b.test"]), &[]).digest();
     let a_addr = r.proxies.addr_of(&a).unwrap();
     let b_addr = r.proxies.addr_of(&b).unwrap();
+    let b_exited = r.proxies.exit_flag(&b).unwrap();
+    assert!(!b_exited.load(AtomicOrdering::SeqCst));
     r.proxies
         .sync_from_grants(&[grant(&["a.test"], None)])
         .unwrap();
@@ -571,5 +619,11 @@ fn sync_starts_one_listener_per_distinct_policy_and_retires_stale_ones() {
         "a surviving policy keeps its listener"
     );
     assert_eq!(r.proxies.addr_of(&b), None);
-    assert!(TcpStream::connect_timeout(&b_addr, Duration::from_millis(500)).is_err());
+    // Retirement is proven by the listener thread having exited, not by
+    // connecting to a freed ephemeral port another parallel test may have
+    // rebound. `b_addr` is kept only to show the port was a real one.
+    wait_until("the retired listener thread to exit", || {
+        b_exited.load(AtomicOrdering::SeqCst)
+    });
+    assert_ne!(b_addr.port(), 0);
 }

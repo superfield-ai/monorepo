@@ -293,6 +293,10 @@ pub struct PolicyProxy {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    /// Set by the accept thread as it exits, so tests can prove retirement
+    /// without connecting to a freed (and possibly rebound) port.
+    #[cfg(test)]
+    exited: Arc<AtomicBool>,
 }
 
 impl PolicyProxy {
@@ -304,8 +308,14 @@ impl PolicyProxy {
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
         let policy = Arc::new(policy);
+        #[cfg(test)]
+        let exited = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let exited_flag = Arc::clone(&exited);
         let handle = std::thread::spawn(move || loop {
             if flag.load(Ordering::SeqCst) {
+                #[cfg(test)]
+                exited_flag.store(true, Ordering::SeqCst);
                 return;
             }
             match listener.accept() {
@@ -324,6 +334,8 @@ impl PolicyProxy {
             addr,
             shutdown,
             handle: Some(handle),
+            #[cfg(test)]
+            exited,
         })
     }
 
@@ -381,6 +393,17 @@ impl PolicyProxies {
 
     pub fn addr_of(&self, digest: &str) -> Option<SocketAddr> {
         self.proxies.lock().unwrap().get(digest).map(|p| p.addr())
+    }
+
+    /// Test-only: the exit flag of the listener for `digest`, to be read
+    /// after the policy is retired.
+    #[cfg(test)]
+    fn exit_flag(&self, digest: &str) -> Option<Arc<AtomicBool>> {
+        self.proxies
+            .lock()
+            .unwrap()
+            .get(digest)
+            .map(|p| Arc::clone(&p.exited))
     }
 
     pub fn active_digests(&self) -> Vec<String> {
