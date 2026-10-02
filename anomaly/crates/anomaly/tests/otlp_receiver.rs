@@ -5,9 +5,12 @@
 //! and the crate's own exporter posting to the receiver.
 
 use anomaly::exporter::{Exporter, ExporterConfig};
+use anomaly::model::TENANT_KEY;
 use anomaly::model::{LogRow, Row, SpanRow};
 use anomaly::otlp::{OtlpHttp, OtlpHttpConfig};
-use anomaly::receiver::{Receiver, ReceiverConfig, Server, JSON, LOGS_PATH, PROTOBUF, TRACES_PATH};
+use anomaly::receiver::{
+    Credential, Receiver, ReceiverConfig, Server, JSON, LOGS_PATH, PROTOBUF, TRACES_PATH,
+};
 use anomaly::store::{Database, Session, Store, StoreError};
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -27,6 +30,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const TOKEN: &str = "dev-loop-token";
+const TENANT: &str = "loop-dev";
+const OTHER_TOKEN: &str = "ci-token";
+const OTHER_TENANT: &str = "loop-ci";
 
 /// Every parameterised statement the receiver's store ran, with its parameters.
 #[derive(Default)]
@@ -72,9 +78,9 @@ impl Session for FakeSession<'_> {
             return Err(StoreError::new(Some("22P02".into()), "bad input"));
         }
         let cols = if sql.contains("episodes.spans") {
-            12
+            anomaly::store::SPAN_COLS
         } else {
-            8
+            anomaly::store::LOG_COLS
         };
         let n = params.len() / cols;
         self.0.log.lock().unwrap().statements.push((
@@ -108,7 +114,10 @@ fn start(down: bool, cfg: ReceiverConfig) -> (Server, Arc<Mutex<Log>>) {
 }
 
 fn config() -> ReceiverConfig {
-    ReceiverConfig::new(vec![TOKEN.into()])
+    ReceiverConfig::new(vec![
+        Credential::new(TENANT, TOKEN),
+        Credential::new(OTHER_TENANT, OTHER_TOKEN),
+    ])
 }
 
 struct Reply {
@@ -299,8 +308,9 @@ fn protobuf_traces_and_logs_are_written_and_scrubbed_at_the_sink() {
     let resource: Value = serde_json::from_str(row[10].as_deref().unwrap()).unwrap();
     assert_eq!(
         resource,
-        json!({ "service.name": "dev-tool", "melt.tier": "app" })
+        json!({ "service.name": "dev-tool", "melt.tier": "app", TENANT_KEY: TENANT })
     );
+    assert_eq!(row[12].as_deref(), Some(TENANT), "tenant column");
 
     let logs = log.inserts("logs");
     assert_eq!(logs.len(), 1, "one log insert statement");
@@ -318,7 +328,61 @@ fn protobuf_traces_and_logs_are_written_and_scrubbed_at_the_sink() {
     assert_eq!(row[5].as_deref(), Some("0101010101010101"));
     let attrs: Value = serde_json::from_str(row[6].as_deref().unwrap()).unwrap();
     assert_eq!(attrs["authorization"], json!("[redacted]"));
+    assert_eq!(row[8].as_deref(), Some(TENANT), "tenant column");
     assert!(!log.text().contains("secret-token"));
+}
+
+#[test]
+fn rows_are_scoped_to_the_tenant_of_the_token_not_the_payload() {
+    let (server, log) = start(false, config());
+    // The dev loop's token, with a payload that claims to be the CI tenant.
+    let mut req = traces(vec![span(vec![0x11; 16], vec![0x01; 8], "claimed")]);
+    req.resource_spans[0]
+        .resource
+        .as_mut()
+        .unwrap()
+        .attributes
+        .push(kv(TENANT_KEY, OTHER_TENANT));
+    let reply = post(
+        &server,
+        TRACES_PATH,
+        &authed(PROTOBUF),
+        &req.encode_to_vec(),
+    );
+    assert_eq!(reply.status, 200);
+    // The CI token, with no tenant in the payload.
+    let ci = [
+        ("Authorization", "Bearer ci-token"),
+        ("Content-Type", PROTOBUF),
+    ];
+    let body = traces(vec![span(vec![0x22; 16], vec![0x02; 8], "ci run")]).encode_to_vec();
+    assert_eq!(post(&server, TRACES_PATH, &ci, &body).status, 200);
+    let body = logs(vec![LogRecord {
+        time_unix_nano: 7,
+        body: Some(AnyValue {
+            value: Some(any_value::Value::StringValue("ci log".into())),
+        }),
+        ..Default::default()
+    }])
+    .encode_to_vec();
+    assert_eq!(post(&server, LOGS_PATH, &ci, &body).status, 200);
+
+    let log = log.lock().unwrap();
+    let spans = log.inserts("spans");
+    assert_eq!(spans.len(), 2);
+    let by_name = |name: &str| {
+        spans
+            .iter()
+            .find(|r| r[3].as_deref() == Some(name))
+            .unwrap()
+            .clone()
+    };
+    let claimed = by_name("claimed");
+    assert_eq!(claimed[12].as_deref(), Some(TENANT), "the token wins");
+    let resource: Value = serde_json::from_str(claimed[10].as_deref().unwrap()).unwrap();
+    assert_eq!(resource[TENANT_KEY], json!(TENANT));
+    assert_eq!(by_name("ci run")[12].as_deref(), Some(OTHER_TENANT));
+    assert_eq!(log.inserts("logs")[0][8].as_deref(), Some(OTHER_TENANT));
 }
 
 #[test]

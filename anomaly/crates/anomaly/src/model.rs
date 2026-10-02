@@ -8,6 +8,12 @@ use serde_json::Value;
 
 pub const MAX_NAME: usize = 1024;
 pub const MAX_ATTRIBUTES_BYTES: usize = 64 * 1024;
+/// Resource attribute naming the tenant a row belongs to. A collector sets it from the credential that
+/// authorised the write, never from the payload, so a client cannot file telemetry under another tenant.
+/// The store copies it into the `tenant` column so retention and queries can be scoped by tenant.
+pub const TENANT_KEY: &str = "tenant.id";
+/// Longest tenant name a row may carry, in bytes.
+pub const MAX_TENANT: usize = 128;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpanRow {
@@ -286,5 +292,37 @@ mod tests {
         assert!(l.validate().is_err(), "span id without trace id");
         l.span_id = None;
         assert!(l.validate().is_ok(), "a log with no trace context is fine");
+    }
+}
+
+impl Row {
+    pub fn resource(&self) -> &Value {
+        match self {
+            Row::Span(s) => &s.resource,
+            Row::Log(l) => &l.resource,
+        }
+    }
+
+    /// The tenant named by [`TENANT_KEY`] in the resource, or the empty string when the row has none.
+    pub fn tenant(&self) -> &str {
+        self.resource()
+            .get(TENANT_KEY)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
+    /// Set [`TENANT_KEY`] in the resource, replacing any value the producer sent. A resource that is not a
+    /// JSON object becomes one holding only the tenant.
+    pub fn set_tenant(&mut self, tenant: &str) {
+        let resource = match self {
+            Row::Span(s) => &mut s.resource,
+            Row::Log(l) => &mut l.resource,
+        };
+        if !resource.is_object() {
+            *resource = Value::Object(serde_json::Map::new());
+        }
+        if let Value::Object(map) = resource {
+            map.insert(TENANT_KEY.to_string(), Value::String(tenant.to_string()));
+        }
     }
 }

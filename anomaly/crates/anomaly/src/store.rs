@@ -2,8 +2,15 @@
 //!
 //! Tables use OTLP column names. Rows are scrubbed before they are written. Span inserts are idempotent
 //! on `(trace_id, span_id)`, so a retried batch cannot duplicate spans.
+//!
+//! Every row carries a `tenant` column, copied from the [`TENANT_KEY`] resource attribute. Rows an app writes
+//! about itself carry the empty tenant. Rows a collector receives carry the tenant its credential names, so
+//! one database can hold the telemetry of many tenants and each can be queried and pruned on its own.
+//!
+//! The DDL is one idempotent program: `CREATE ... IF NOT EXISTS` for new databases and
+//! `ADD COLUMN IF NOT EXISTS` so a database created before the tenant column converges to the same schema.
 
-use crate::model::{LogRow, Row, SpanRow};
+use crate::model::{LogRow, Row, SpanRow, TENANT_KEY};
 use crate::scrub::scrub_row;
 use std::fmt;
 use std::time::Duration;
@@ -77,10 +84,13 @@ pub const EPISODES_DDL: &[&str] = &[
         attributes         JSONB NOT NULL DEFAULT '{}',
         resource           JSONB NOT NULL DEFAULT '{}',
         events             JSONB NOT NULL DEFAULT '[]',
+        tenant             TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (trace_id, span_id)
     )",
+    "ALTER TABLE episodes.spans ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS spans_status_error ON episodes.spans (start_unix_nano) WHERE status_code = 2",
     "CREATE INDEX IF NOT EXISTS spans_start ON episodes.spans (start_unix_nano)",
+    "CREATE INDEX IF NOT EXISTS spans_tenant_start ON episodes.spans (tenant, start_unix_nano)",
     "CREATE TABLE IF NOT EXISTS episodes.logs (
         id                BIGSERIAL PRIMARY KEY,
         time_unix_nano    BIGINT NOT NULL,
@@ -90,10 +100,13 @@ pub const EPISODES_DDL: &[&str] = &[
         trace_id          TEXT,
         span_id           TEXT,
         attributes        JSONB NOT NULL DEFAULT '{}',
-        resource          JSONB NOT NULL DEFAULT '{}'
+        resource          JSONB NOT NULL DEFAULT '{}',
+        tenant            TEXT NOT NULL DEFAULT ''
     )",
+    "ALTER TABLE episodes.logs ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS logs_trace ON episodes.logs (trace_id) WHERE trace_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS logs_time ON episodes.logs (time_unix_nano)",
+    "CREATE INDEX IF NOT EXISTS logs_tenant_time ON episodes.logs (tenant, time_unix_nano)",
     "CREATE TABLE IF NOT EXISTS episodes.analysis_cursor (
         name            TEXT PRIMARY KEY,
         last_unix_nano  BIGINT NOT NULL,
@@ -123,8 +136,10 @@ pub fn apply(admin: &mut dyn Session, app_role: &str) -> Result<(), StoreError> 
     Ok(())
 }
 
-const SPAN_COLS: usize = 12;
-const LOG_COLS: usize = 8;
+/// Columns in one span insert. The tenant comes last so the OTLP columns keep their positions.
+pub const SPAN_COLS: usize = 13;
+/// Columns in one log insert. The tenant comes last.
+pub const LOG_COLS: usize = 9;
 /// Postgres allows 65535 bind parameters. Stay well under it.
 pub const MAX_BATCH: usize = 1000;
 
@@ -239,7 +254,8 @@ impl Store {
         }
     }
 
-    /// Delete telemetry older than `before_unix_nano`. Returns spans and logs removed (OBS-T-007).
+    /// Delete telemetry older than `before_unix_nano`, for every tenant. Returns spans and logs removed
+    /// (OBS-T-007).
     pub fn prune_before(&self, before_unix_nano: i64) -> Result<Written, StoreError> {
         let cut = before_unix_nano.to_string();
         let mut c = self.db.session(self.wait)?;
@@ -253,6 +269,34 @@ impl Store {
         )?;
         Ok(Written { spans, logs })
     }
+
+    /// Delete one tenant's telemetry older than `before_unix_nano`. Other tenants' rows are untouched.
+    pub fn prune_tenant_before(
+        &self,
+        tenant: &str,
+        before_unix_nano: i64,
+    ) -> Result<Written, StoreError> {
+        let cut = before_unix_nano.to_string();
+        let mut c = self.db.session(self.wait)?;
+        let spans = c.execute_params(
+            "delete from episodes.spans where tenant = $1 and end_unix_nano < $2::bigint",
+            &[Some(tenant), Some(&cut)],
+        )?;
+        let logs = c.execute_params(
+            "delete from episodes.logs where tenant = $1 and time_unix_nano < $2::bigint",
+            &[Some(tenant), Some(&cut)],
+        )?;
+        Ok(Written { spans, logs })
+    }
+}
+
+/// The tenant column value for a resource: its [`TENANT_KEY`] string, or the empty tenant.
+fn tenant_of(resource: &serde_json::Value) -> String {
+    resource
+        .get(TENANT_KEY)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 fn is_data_error(error: &StoreError) -> bool {
@@ -284,6 +328,7 @@ fn write_rows(
                 Some(s.attributes.to_string()),
                 Some(s.resource.to_string()),
                 Some(s.events.to_string()),
+                Some(tenant_of(&s.resource)),
             ]);
         }
         let refs: Vec<Option<&str>> = params.iter().map(|p| p.as_deref()).collect();
@@ -300,9 +345,10 @@ fn write_rows(
             "::jsonb",
             "::jsonb",
             "::jsonb",
+            "",
         ];
         let sql = format!(
-                "insert into episodes.spans (trace_id, span_id, parent_span_id, name, kind, start_unix_nano, end_unix_nano, status_code, status_message, attributes, resource, events) values {} on conflict (trace_id, span_id) do nothing",
+                "insert into episodes.spans (trace_id, span_id, parent_span_id, name, kind, start_unix_nano, end_unix_nano, status_code, status_message, attributes, resource, events, tenant) values {} on conflict (trace_id, span_id) do nothing",
                 placeholders(chunk.len(), SPAN_COLS, &casts)
             );
         written.spans += c.execute_params(&sql, &refs)?;
@@ -319,6 +365,7 @@ fn write_rows(
                 l.span_id.clone(),
                 Some(l.attributes.to_string()),
                 Some(l.resource.to_string()),
+                Some(tenant_of(&l.resource)),
             ]);
         }
         let refs: Vec<Option<&str>> = params.iter().map(|p| p.as_deref()).collect();
@@ -331,9 +378,10 @@ fn write_rows(
             "",
             "::jsonb",
             "::jsonb",
+            "",
         ];
         let sql = format!(
-                "insert into episodes.logs (time_unix_nano, severity_number, severity_text, body, trace_id, span_id, attributes, resource) values {}",
+                "insert into episodes.logs (time_unix_nano, severity_number, severity_text, body, trace_id, span_id, attributes, resource, tenant) values {}",
                 placeholders(chunk.len(), LOG_COLS, &casts)
             );
         written.logs += c.execute_params(&sql, &refs)?;
@@ -346,12 +394,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ddl_is_idempotent_and_alter_free() {
+    fn ddl_is_idempotent_and_never_destructive() {
         for sql in EPISODES_DDL {
             let u = sql.to_uppercase();
             assert!(u.contains("IF NOT EXISTS"), "{sql}");
-            assert!(!u.contains("ALTER ") && !u.contains("DROP "), "{sql}");
+            assert!(!u.contains("DROP "), "{sql}");
+            // The only ALTER allowed is the convergent, additive one.
+            if u.contains("ALTER ") {
+                assert!(u.starts_with("ALTER TABLE"), "{sql}");
+                assert!(u.contains("ADD COLUMN IF NOT EXISTS"), "{sql}");
+                assert!(u.contains("DEFAULT"), "{sql}");
+            }
         }
+    }
+
+    #[test]
+    fn tenant_column_comes_from_the_resource() {
+        assert_eq!(
+            tenant_of(&serde_json::json!({ "tenant.id": "acme" })),
+            "acme"
+        );
+        assert_eq!(tenant_of(&serde_json::json!({ "tenant.id": 7 })), "");
+        assert_eq!(tenant_of(&serde_json::json!({})), "");
+        assert_eq!(tenant_of(&serde_json::Value::Null), "");
     }
 
     #[test]

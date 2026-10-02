@@ -961,7 +961,7 @@ rules:
 - {hash: 6bb4a88dcfbc, id: IMPL-WORKER-RS-013, kind: implementation, status: pending, note: ""}
 - {hash: 5646914dd59f, id: OBS-A-001, kind: architecture, status: pending, note: ""}
 - {hash: 9c325e06b0c8, id: OBS-C-001, kind: checklist, status: pending, note: ""}
-- {hash: 848b0d069315, id: OBS-C-002, kind: checklist, status: framework, note: "melt-telemetry::store creates episodes.spans, logs, analysis_cursor with OTLP columns and trace and error indexes; idempotent DDL; tested on real Postgres"}
+- {hash: 848b0d069315, id: OBS-C-002, kind: checklist, status: framework, note: "anomaly::store creates episodes.spans, logs, analysis_cursor with OTLP columns, a tenant column, and trace, error, and tenant indexes; idempotent DDL; tested on real Postgres through melt-telemetry"}
 - {hash: ccd19775e08b, id: OBS-C-003, kind: checklist, status: pending, note: ""}
 - {hash: 41be4128c866, id: OBS-C-004, kind: checklist, status: framework, note: "logs and spans share trace_id and join in one query; tested"}
 - {hash: e84ff20919ab, id: OBS-C-005, kind: checklist, status: framework, note: "melt-telemetry::exporter disable guard builds no store or thread and writes zero rows; tested"}
@@ -980,7 +980,7 @@ rules:
 - {hash: 4b6fdfa8c75a, id: OBS-T-004, kind: threat, status: pending, note: ""}
 - {hash: 20f616ec1c96, id: OBS-T-005, kind: threat, status: framework, note: "telemetry lives in the app Postgres episodes schema; no collector, sidecar, or hosted ingest exists"}
 - {hash: 4229b6c87b1c, id: OBS-T-006, kind: threat, status: pending, note: ""}
-- {hash: 0d7325529a62, id: OBS-T-007, kind: threat, status: framework, note: "bounded queue that drops oldest and counts it, plus prune_before retention; tested"}
+- {hash: 0d7325529a62, id: OBS-T-007, kind: threat, status: framework, note: "bounded queue that drops oldest and counts it, plus prune_before retention; the dev loop collector requires a retention of 60s to 90d and prunes on an interval; tested"}
 - {hash: bd2ff11df387, id: OBS-X-001, kind: antipattern, status: pending, note: ""}
 - {hash: 4a75a95cd685, id: OBS-X-002, kind: antipattern, status: pending, note: ""}
 - {hash: bc75ed5fccb7, id: OBS-X-003, kind: antipattern, status: pending, note: ""}

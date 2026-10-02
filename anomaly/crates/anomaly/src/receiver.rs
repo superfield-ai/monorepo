@@ -7,14 +7,16 @@
 //! is transport-agnostic, so another HTTP server can route a request to it.
 //!
 //! Every request needs `Authorization: Bearer <token>` with a configured token. Anything else is refused with 401
-//! before the body is looked at. A malformed request is refused: unknown path 404, wrong method 405, unsupported
+//! before the body is looked at. Each token belongs to one tenant, and every row the request carries is stamped
+//! with that tenant (the [`TENANT_KEY`] resource attribute) before it reaches the sink. A tenant named in the
+//! payload is overwritten, so a client can only ever write under the tenant its credential names. A malformed request is refused: unknown path 404, wrong method 405, unsupported
 //! content type or encoding 415, oversized body 413, undecodable body 400. A well formed request whose records
 //! cannot become valid rows is answered 200 with a partial success count, as the OTLP specification asks. When
 //! the sink cannot take the rows the answer is 503 with `Retry-After`, which an OTLP client treats as retryable,
 //! and nothing is written. The sink scrubs PII before it writes; the receiver stores nothing itself.
 
 use crate::exporter::Sink;
-use crate::model::{LogRow, Row, SpanRow};
+use crate::model::{LogRow, Row, SpanRow, MAX_TENANT};
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
@@ -41,10 +43,42 @@ pub const JSON: &str = "application/json";
 /// Largest request body, after decompression, that is accepted.
 pub const DEFAULT_MAX_BODY: usize = 4 * 1024 * 1024;
 
+/// One bearer token and the tenant it writes for. A tenant may hold several tokens, so one can be rotated
+/// while the other still works. A token belongs to exactly one tenant.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    pub tenant: String,
+    pub token: String,
+}
+
+impl Credential {
+    pub fn new(tenant: impl Into<String>, token: impl Into<String>) -> Credential {
+        Credential {
+            tenant: tenant.into(),
+            token: token.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("tenant", &self.tenant)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+fn plain_ascii(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+}
+
 #[derive(Debug, Clone)]
 pub struct ReceiverConfig {
-    /// Bearer tokens that may write. At least one, none empty.
-    pub bearer_tokens: Vec<String>,
+    /// Credentials that may write. At least one.
+    pub credentials: Vec<Credential>,
     /// Largest body, decompressed, in bytes.
     pub max_body_bytes: usize,
     /// Threads that take requests when the receiver serves its own listener.
@@ -52,9 +86,9 @@ pub struct ReceiverConfig {
 }
 
 impl ReceiverConfig {
-    pub fn new(bearer_tokens: Vec<String>) -> ReceiverConfig {
+    pub fn new(credentials: Vec<Credential>) -> ReceiverConfig {
         ReceiverConfig {
-            bearer_tokens,
+            credentials,
             max_body_bytes: DEFAULT_MAX_BODY,
             workers: 4,
         }
@@ -63,17 +97,37 @@ impl ReceiverConfig {
     /// Why this configuration cannot be used, or nothing.
     pub fn problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        if self.bearer_tokens.is_empty() {
-            problems.push("at least one bearer token is required".into());
+        if self.credentials.is_empty() {
+            problems.push("at least one credential is required".into());
         }
-        if self.bearer_tokens.iter().any(|t| t.is_empty()) {
+        if self.credentials.iter().any(|c| c.token.is_empty()) {
             problems.push("a bearer token must not be empty".into());
         }
-        if self.bearer_tokens.iter().any(|t| {
-            t.bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || !b.is_ascii())
+        if self
+            .credentials
+            .iter()
+            .any(|c| !c.token.is_empty() && !plain_ascii(&c.token))
+        {
+            problems.push("a bearer token must be printable ASCII without spaces or quotes".into());
+        }
+        if self.credentials.iter().any(|c| c.tenant.is_empty()) {
+            problems.push("a tenant name must not be empty".into());
+        }
+        if self.credentials.iter().any(|c| {
+            !c.tenant.is_empty() && (!plain_ascii(&c.tenant) || c.tenant.len() > MAX_TENANT)
         }) {
-            problems.push("a bearer token must be printable ASCII without spaces".into());
+            problems.push(format!(
+                "a tenant name must be printable ASCII without spaces or quotes, at most {MAX_TENANT} bytes"
+            ));
+        }
+        for (i, a) in self.credentials.iter().enumerate() {
+            if self.credentials[..i]
+                .iter()
+                .any(|b| b.token == a.token && b.tenant != a.tenant)
+            {
+                problems.push("a bearer token must belong to exactly one tenant".into());
+                break;
+            }
         }
         if self.max_body_bytes == 0 {
             problems.push("max_body_bytes must be larger than zero".into());
@@ -152,7 +206,7 @@ impl Encoding {
 /// The receiver. Share it across threads behind an `Arc`, or let [`Receiver::serve`] run it.
 pub struct Receiver {
     sink: Mutex<Box<dyn Sink>>,
-    tokens: Vec<String>,
+    credentials: Vec<Credential>,
     max_body: usize,
     workers: usize,
 }
@@ -165,7 +219,7 @@ impl Receiver {
         }
         Ok(Receiver {
             sink: Mutex::new(Box::new(sink)),
-            tokens: cfg.bearer_tokens,
+            credentials: cfg.credentials,
             max_body: cfg.max_body_bytes,
             workers: cfg.workers,
         })
@@ -175,31 +229,29 @@ impl Receiver {
         self.max_body
     }
 
-    fn authorized(&self, req: &Request) -> bool {
-        let Some(value) = req.header("authorization") else {
-            return false;
-        };
-        let Some((scheme, token)) = value.split_once(char::is_whitespace) else {
-            return false;
-        };
+    /// The tenant whose token the request carries, or nothing.
+    fn authorized(&self, req: &Request) -> Option<&str> {
+        let value = req.header("authorization")?;
+        let (scheme, token) = value.split_once(char::is_whitespace)?;
         if !scheme.eq_ignore_ascii_case("bearer") {
-            return false;
+            return None;
         }
         let token = token.trim().as_bytes();
         // Every token is compared, so timing does not say which one matched or how far it got.
-        let mut hit = false;
-        for t in &self.tokens {
-            hit |= bool::from(t.as_bytes().ct_eq(token));
+        let mut hit = None;
+        for c in &self.credentials {
+            let matched = bool::from(c.token.as_bytes().ct_eq(token));
+            hit = hit.or(matched.then_some(c.tenant.as_str()));
         }
         hit
     }
 
     /// Answer one request. Never panics on hostile input.
     pub fn handle(&self, req: &Request) -> Response {
-        if !self.authorized(req) {
+        let Some(tenant) = self.authorized(req) else {
             return Response::refuse(401, "a valid bearer token is required")
                 .with("WWW-Authenticate", "Bearer");
-        }
+        };
         let path = req.path.split(['?', '#']).next().unwrap_or("");
         let signal = match path {
             TRACES_PATH => Signal::Traces,
@@ -267,6 +319,10 @@ impl Receiver {
             Ok(rows) => rows,
             Err(error) => return Response::refuse(400, &format!("body is not OTLP: {error}")),
         };
+        // The credential decides the tenant. Whatever the payload claimed under `tenant.id` is replaced.
+        for row in &mut rows.rows {
+            row.set_tenant(tenant);
+        }
         let delivery = {
             let sink = self.sink.lock().unwrap_or_else(|p| p.into_inner());
             sink.write(std::mem::take(&mut rows.rows))
@@ -667,6 +723,7 @@ fn log_row(record: &LogRecord, resource: &Value, scope: &Map<String, Value>) -> 
 mod tests {
     use super::*;
     use crate::exporter::Delivery;
+    use crate::model::TENANT_KEY;
     use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValueList};
 
     struct Discard;
@@ -818,11 +875,39 @@ mod tests {
         let mut cfg = ReceiverConfig::new(vec![]);
         assert!(!cfg.problems().is_empty());
         assert!(Receiver::new(Discard, cfg.clone()).is_err());
-        cfg.bearer_tokens = vec!["".into()];
-        assert!(cfg.problems().iter().any(|p| p.contains("empty")));
-        cfg.bearer_tokens = vec!["has space".into()];
+        cfg.credentials = vec![Credential::new("t", "")];
+        assert!(cfg
+            .problems()
+            .iter()
+            .any(|p| p.contains("token must not be empty")));
+        cfg.credentials = vec![Credential::new("t", "has space")];
         assert!(cfg.problems().iter().any(|p| p.contains("printable")));
-        cfg.bearer_tokens = vec!["ok-token".into()];
+        cfg.credentials = vec![Credential::new("", "ok-token")];
+        assert!(cfg
+            .problems()
+            .iter()
+            .any(|p| p.contains("tenant name must not be empty")));
+        cfg.credentials = vec![Credential::new("two words", "ok-token")];
+        assert!(cfg
+            .problems()
+            .iter()
+            .any(|p| p.contains("tenant name must be printable")));
+        cfg.credentials = vec![Credential::new("x".repeat(MAX_TENANT + 1), "ok-token")];
+        assert!(cfg
+            .problems()
+            .iter()
+            .any(|p| p.contains("tenant name must be printable")));
+        cfg.credentials = vec![
+            Credential::new("a", "shared"),
+            Credential::new("b", "shared"),
+        ];
+        assert!(cfg
+            .problems()
+            .iter()
+            .any(|p| p.contains("exactly one tenant")));
+        cfg.credentials = vec![Credential::new("a", "one"), Credential::new("a", "two")];
+        assert!(cfg.problems().is_empty(), "one tenant may hold two tokens");
+        cfg.credentials = vec![Credential::new("t", "ok-token")];
         cfg.max_body_bytes = 0;
         assert!(cfg.problems().iter().any(|p| p.contains("max_body")));
         cfg.max_body_bytes = 10;
@@ -835,20 +920,63 @@ mod tests {
 
     #[test]
     fn authorization_header_forms() {
-        let r =
-            Receiver::new(Discard, ReceiverConfig::new(vec!["a1".into(), "b2".into()])).unwrap();
+        let r = Receiver::new(
+            Discard,
+            ReceiverConfig::new(vec![
+                Credential::new("acme", "a1"),
+                Credential::new("bolt", "b2"),
+            ]),
+        )
+        .unwrap();
         let req = |value: &str| Request {
             method: "POST".into(),
             path: TRACES_PATH.into(),
             headers: vec![("Authorization".into(), value.into())],
             body: vec![],
         };
-        assert!(r.authorized(&req("Bearer a1")));
-        assert!(r.authorized(&req("bearer  b2 ")));
-        assert!(!r.authorized(&req("Bearer a")));
-        assert!(!r.authorized(&req("Bearer a1x")));
-        assert!(!r.authorized(&req("Basic a1")));
-        assert!(!r.authorized(&req("a1")));
-        assert!(!r.authorized(&Request::default()));
+        assert_eq!(r.authorized(&req("Bearer a1")), Some("acme"));
+        assert_eq!(r.authorized(&req("bearer  b2 ")), Some("bolt"));
+        assert_eq!(r.authorized(&req("Bearer a")), None);
+        assert_eq!(r.authorized(&req("Bearer a1x")), None);
+        assert_eq!(r.authorized(&req("Basic a1")), None);
+        assert_eq!(r.authorized(&req("a1")), None);
+        assert_eq!(r.authorized(&Request::default()), None);
+    }
+
+    #[test]
+    fn the_credential_names_the_tenant_not_the_payload() {
+        struct Keep(Arc<Mutex<Vec<Row>>>);
+        impl Sink for Keep {
+            fn write(&self, rows: Vec<Row>) -> Delivery {
+                self.0.lock().unwrap().extend(rows);
+                Delivery::default()
+            }
+        }
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let r = Receiver::new(
+            Keep(kept.clone()),
+            ReceiverConfig::new(vec![Credential::new("acme", "a1")]),
+        )
+        .unwrap();
+        let body = json!({
+            "resourceLogs": [{
+                "resource": { "attributes": [{ "key": TENANT_KEY, "value": { "stringValue": "someone-else" } }] },
+                "scopeLogs": [{ "logRecords": [{ "body": { "stringValue": "hi" } }] }]
+            }]
+        });
+        let resp = r.handle(&Request {
+            method: "POST".into(),
+            path: LOGS_PATH.into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer a1".into()),
+                ("Content-Type".into(), JSON.into()),
+            ],
+            body: body.to_string().into_bytes(),
+        });
+        assert_eq!(resp.status, 200);
+        let kept = kept.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].tenant(), "acme");
+        assert!(format!("{:?}", Credential::new("acme", "a1")).contains("[redacted]"));
     }
 }

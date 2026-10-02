@@ -6,6 +6,7 @@ use melt_pg::{Connection, PgError, Pool};
 use std::ops::DerefMut;
 use std::time::Duration;
 
+pub use anomaly::model::TENANT_KEY;
 pub use anomaly::store::{grant_sql, NulByte, Written, EPISODES_DDL, MAX_BATCH};
 
 fn map_err(e: PgError) -> StoreError {
@@ -58,21 +59,36 @@ pub fn apply(admin: &mut Connection, app_role: &str) -> Result<(), PgError> {
     })
 }
 
-pub struct Store(pub(crate) inner::Store);
+pub struct Store {
+    pub(crate) inner: inner::Store,
+    pub(crate) pool: Pool,
+}
 
 impl Store {
     /// `pool` connects as the app role to the app database.
     pub fn new(pool: Pool) -> Store {
-        Store(inner::Store::new(Box::new(PgDatabase(pool))))
+        Store {
+            inner: inner::Store::new(Box::new(PgDatabase(pool.clone()))),
+            pool,
+        }
     }
 
     /// Validate, scrub, and insert. Invalid rows are skipped and counted, never written.
     pub fn write(&self, rows: &[Row]) -> Result<(Written, usize), StoreError> {
-        self.0.write(rows)
+        self.inner.write(rows)
     }
 
-    /// Delete telemetry older than `before_unix_nano` (OBS-T-007).
+    /// Delete telemetry older than `before_unix_nano`, for every tenant (OBS-T-007).
     pub fn prune_before(&self, before_unix_nano: i64) -> Result<Written, StoreError> {
-        self.0.prune_before(before_unix_nano)
+        self.inner.prune_before(before_unix_nano)
+    }
+
+    /// Delete one tenant's telemetry older than `before_unix_nano`.
+    pub fn prune_tenant_before(
+        &self,
+        tenant: &str,
+        before_unix_nano: i64,
+    ) -> Result<Written, StoreError> {
+        self.inner.prune_tenant_before(tenant, before_unix_nano)
     }
 }

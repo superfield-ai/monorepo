@@ -18,7 +18,7 @@ pub struct Exporter(inner::Exporter);
 
 impl Exporter {
     pub fn start(store: Store, cfg: ExporterConfig) -> Exporter {
-        Exporter(inner::Exporter::start(store.0, cfg))
+        Exporter(inner::Exporter::start(store.inner, cfg))
     }
 
     /// An exporter that accepts and discards everything. No store, no thread.
