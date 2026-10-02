@@ -9,6 +9,10 @@
 //!
 //! The DDL is one idempotent program: `CREATE ... IF NOT EXISTS` for new databases and
 //! `ADD COLUMN IF NOT EXISTS` so a database created before the tenant column converges to the same schema.
+//!
+//! `episodes.analysis_cursor` holds one row per named [analysis](crate::analysis) run: the key
+//! `(last_unix_nano, last_trace_id, last_span_id)` of the last span it counted, in span end order. The
+//! `spans_end_key` index serves that keyset scan.
 
 use crate::model::{LogRow, Row, SpanRow, TENANT_KEY};
 use crate::scrub::scrub_row;
@@ -48,6 +52,20 @@ pub trait Session {
     fn execute(&mut self, sql: &str) -> Result<(), StoreError>;
     /// Run one statement with text parameters. Returns the rows affected.
     fn execute_params(&mut self, sql: &str, params: &[Option<&str>]) -> Result<usize, StoreError>;
+    /// Run one query with text parameters and return every row, each column as text (`NULL` as `None`).
+    /// The SQL this crate issues casts every column to text, so a driver returns column text verbatim.
+    /// A driver that cannot read rows keeps the default, and the analysis cursor fails closed on it.
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[Option<&str>],
+    ) -> Result<Vec<Vec<Option<String>>>, StoreError> {
+        let _ = (sql, params);
+        Err(StoreError::new(
+            None,
+            "this database driver does not support queries",
+        ))
+    }
 }
 
 /// A source of sessions, normally a connection pool that connects as the app role.
@@ -107,11 +125,16 @@ pub const EPISODES_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS logs_trace ON episodes.logs (trace_id) WHERE trace_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS logs_time ON episodes.logs (time_unix_nano)",
     "CREATE INDEX IF NOT EXISTS logs_tenant_time ON episodes.logs (tenant, time_unix_nano)",
+    "CREATE INDEX IF NOT EXISTS spans_end_key ON episodes.spans (end_unix_nano, trace_id, span_id)",
     "CREATE TABLE IF NOT EXISTS episodes.analysis_cursor (
         name            TEXT PRIMARY KEY,
         last_unix_nano  BIGINT NOT NULL,
+        last_trace_id   TEXT NOT NULL DEFAULT '',
+        last_span_id    TEXT NOT NULL DEFAULT '',
         updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
     )",
+    "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_trace_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE episodes.analysis_cursor ADD COLUMN IF NOT EXISTS last_span_id TEXT NOT NULL DEFAULT ''",
 ];
 
 /// Grants for the app role: write and read telemetry, and delete for retention. Never DDL.
