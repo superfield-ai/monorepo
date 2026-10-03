@@ -38,7 +38,7 @@ pub struct ExprError {
 }
 
 impl ExprError {
-    fn at(src: &str, offset: usize, message: impl Into<String>) -> Self {
+    pub(crate) fn at(src: &str, offset: usize, message: impl Into<String>) -> Self {
         let offset = offset.min(src.len());
         let before = &src[..offset];
         let line = before.matches('\n').count() + 1;
@@ -776,13 +776,24 @@ pub struct ShellBinding {
 /// becomes a quoted reference to a variable (`"${FORGE_EXPR_0}"`). The value
 /// is never part of the command string, so the shell reads it as data.
 pub fn bind_for_shell(template: &Template, ctx: &Value) -> Result<ShellBinding, ExprError> {
+    bind_for_shell_from(template, ctx, 0)
+}
+
+/// [`bind_for_shell`] with the variable numbering starting at `first`, so the
+/// commands of one `run:` list can share one environment without two of them
+/// naming the same variable.
+pub fn bind_for_shell_from(
+    template: &Template,
+    ctx: &Value,
+    first: usize,
+) -> Result<ShellBinding, ExprError> {
     let mut command = String::new();
     let mut env = Vec::new();
     for p in &template.parts {
         match p {
             Part::Text(t) => command.push_str(t),
             Part::Expr(e) => {
-                let name = format!("FORGE_EXPR_{}", env.len());
+                let name = format!("FORGE_EXPR_{}", first + env.len());
                 let v = render(&eval_part(e, ctx, &template.source)?);
                 command.push_str(&format!("\"${{{name}}}\""));
                 env.push((name, v));

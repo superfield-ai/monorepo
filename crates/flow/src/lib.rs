@@ -5,6 +5,7 @@ pub mod expr;
 pub mod parse;
 pub mod scheduler;
 pub mod types;
+pub(crate) mod versioned;
 
 pub use conditions::{check_condition, evaluate_condition};
 pub use executor::{

@@ -236,6 +236,42 @@ use forge_core::FlowExpect;
         assert!(output.success, "{}", output.stderr);
     }
 
+    /// Parse a versioned flow whose matrix value is hostile, run the expanded
+    /// step through `RunExecutor`, and check the value stayed data: the
+    /// marker file in a private temp dir is never created and stdout holds
+    /// the literal text.
+    fn injection_case(tag: &str, value_for: impl Fn(&Path) -> String) {
+        let root = scratch(tag);
+        let marker = root.join("MARKER");
+        let value = value_for(&marker);
+        let yaml = format!(
+            "format_version: 1\nmode: routed\nname: n\nsteps:\n  - id: t\n    run: printf '%s' ${{{{ matrix.v }}}}\n    strategy:\n      matrix:\n        v: [{}]\n",
+            serde_json::to_string(&value).unwrap()
+        );
+        let flow = forge_flow::parse_flow_yaml_named(&yaml, "wf.yml").unwrap();
+        assert_eq!(flow.steps.len(), 1);
+        assert!(flow.steps[0].run[0].contains("\"${FORGE_EXPR_0}\""));
+        let step: FlowStep = flow.steps[0].clone().into();
+        let output = RunExecutor.run_full(&step, Some(&root), None);
+        let marker_exists = marker.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(output.success, "{}", output.stderr);
+        assert!(!marker_exists, "the matrix value was executed");
+        assert_eq!(output.stdout, value);
+    }
+
+    #[test]
+    fn a_versioned_matrix_value_with_command_substitution_is_data() {
+        injection_case("inject-subst", |m| format!("$(touch {})", m.display()));
+    }
+
+    #[test]
+    fn a_versioned_matrix_value_with_semicolon_quotes_and_newlines_is_data() {
+        injection_case("inject-semi", |m| {
+            format!("a; touch {}\n\"q\" 'r' `touch {}` $HOME", m.display(), m.display())
+        });
+    }
+
     /// A one-commit repository, so the worktree tests have a sha to check out.
     struct Repo {
         dir: PathBuf,

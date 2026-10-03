@@ -684,7 +684,9 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
     } = flow;
     let mut steps = Vec::new();
     let mut expanded_ids = BTreeMap::<String, Vec<String>>::new();
+    let versioned = format_version.is_some();
     for (step, source) in original_steps.into_iter().zip(parsed.steps) {
+        let mut step = step;
         if step.kind() != forge_core::StepKind::Run
             && (!source.env.is_empty()
                 || source.working_directory.is_some()
@@ -703,7 +705,22 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
                 "Actions run options are supported only on run: steps".to_string(),
             ));
         }
+        // A versioned flow takes the typed grammar (`crate::versioned`); an
+        // unversioned one never enters it and keeps the legacy replace below.
+        let axes = source.strategy.as_ref().map(|s| {
+            s.matrix
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        if versioned {
+            crate::versioned::check_step(&step, axes.as_ref(), yaml, path)?;
+        }
         let Some(strategy) = source.strategy else {
+            if versioned {
+                crate::versioned::expand_step(&mut step, &BTreeMap::new())
+                    .map_err(|m| crate::versioned::at_step(yaml, path, &step.id, m))?;
+            }
             expanded_ids.insert(step.id.clone(), vec![step.id.clone()]);
             steps.push(step);
             continue;
@@ -744,7 +761,12 @@ fn expand_matrices(flow: Flow, yaml: &str, path: &str) -> Result<Flow, String> {
                 .join(",");
             let mut expanded = step.clone();
             expanded.id = format!("{}[{}]", expanded.id, suffix);
-            substitute_step(&mut expanded, &vars);
+            if versioned {
+                crate::versioned::expand_step(&mut expanded, &vars)
+                    .map_err(|m| crate::versioned::at_step(yaml, path, &step.id, m))?;
+            } else {
+                substitute_step(&mut expanded, &vars);
+            }
             expanded_ids
                 .entry(step.id.clone())
                 .or_default()
