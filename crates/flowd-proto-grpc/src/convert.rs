@@ -369,6 +369,12 @@ impl From<GateAction> for pb::GateAction {
                 data_json: data.to_string(),
                 ..Default::default()
             },
+            GateAction::ReleaseTag { feature_id, args } => pb::GateAction {
+                r#type: pb::GateActionType::ReleaseTag as i32,
+                feature_id,
+                data_json: args.to_string(),
+                ..Default::default()
+            },
         }
     }
 }
@@ -395,6 +401,10 @@ impl From<pb::GateAction> for GateAction {
             }
             pb::GateActionType::Import => GateAction::Import {
                 data: serde_json::from_str(&a.data_json).unwrap_or_default(),
+            },
+            pb::GateActionType::ReleaseTag => GateAction::ReleaseTag {
+                feature_id: a.feature_id,
+                args: serde_json::from_str(&a.data_json).unwrap_or_else(|_| serde_json::json!({})),
             },
             _ => GateAction::Import {
                 data: serde_json::json!({}),

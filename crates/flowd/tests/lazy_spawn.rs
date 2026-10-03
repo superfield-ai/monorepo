@@ -183,6 +183,7 @@ fn a_connection_while_well_within_the_idle_window_is_served_not_refused() {
         sha: String::new(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
+        group: String::new(),
         dry_run: false,
         session_token: None,
     };

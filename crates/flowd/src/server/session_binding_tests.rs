@@ -61,6 +61,7 @@ fn request(token: &str, secrets: &[&str]) -> RunStepRequest {
         sha: String::new(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
+        group: String::new(),
         dry_run: false,
         session_token: Some(token.to_string()),
     }

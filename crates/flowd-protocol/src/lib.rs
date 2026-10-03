@@ -1445,6 +1445,13 @@ pub enum GateAction {
     Import {
         data: serde_json::Value,
     },
+    /// `product-release-tags-sender`: push the release tag for `feature_id`
+    /// (the group). `args` carries `project`, `repo`, `group`, `version`,
+    /// `head_sha`, `workflow_hash` and `trunk`.
+    ReleaseTag {
+        feature_id: String,
+        args: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -150,6 +150,7 @@ fn merge_refusal(name: &str, created_at: u64, trust: TrustConfig) -> Option<Stri
             profile: Default::default(),
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: None,
+            group: None,
         },
     )
     .unwrap();

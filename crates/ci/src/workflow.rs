@@ -243,6 +243,7 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
                 sha: request.sha,
                 workflow_hash: request.workflow_hash,
                 workflow_source: "",
+                group: "",
             },
         );
         let ended = now_secs();

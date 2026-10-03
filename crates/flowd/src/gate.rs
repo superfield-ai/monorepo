@@ -108,7 +108,15 @@ pub fn resolve_gate(
             .unwrap_or(false);
 
     if request.command == "release-tag" {
-        return resolve_release_tag(&request, ctx, log_root, uid, pid, policy_entry, now);
+        return crate::release_gate::resolve_release_tag(
+            &request,
+            ctx,
+            log_root,
+            uid,
+            pid,
+            policy_entry,
+            now,
+        );
     }
 
     if request.command == "merge-feature" && !is_no_push_merge {
@@ -178,7 +186,7 @@ fn recorded_passing_hashes(
 /// The refusal for a `merge-feature` with no matching passing run. When the
 /// commit does have a passing run under a *different* workflow hash, the text
 /// names both hashes and the config file each came from.
-fn workflow_mismatch_reason(
+pub(crate) fn workflow_mismatch_reason(
     request: &GateRequest,
     log_root: &Path,
     head_sha: &str,
@@ -221,7 +229,7 @@ fn workflow_mismatch_reason(
 /// An ssh remote uses `push.key`; an http(s) remote is probed with a
 /// non-interactive `git push --dry-run`; a local path or `file://` remote
 /// never needs a credential and is never probed.
-fn check_push_credential(
+pub(crate) fn check_push_credential(
     request: &GateRequest,
     ctx: &GateContext,
     push: &crate::config::PushConfig,
@@ -716,241 +724,6 @@ fn resolve_merge_feature(
     }
 }
 
-/// `release-tag` (`product-release-tags`): push `<group>/v<version>` for one
-/// exact commit whose group gate flowd itself recorded green. The request
-/// names the group (as `feature_id`, so a policy entry's `features` list
-/// grants per group) and the version; `args` carries `group`, `version`,
-/// `head_sha` and the group's `workflow_hash`.
-fn resolve_release_tag(
-    request: &GateRequest,
-    ctx: &GateContext,
-    log_root: &Path,
-    uid: u32,
-    pid: u32,
-    policy_entry: usize,
-    now: u64,
-) -> forge_core::bound::wire::GateResponse {
-    use forge_core::bound::wire::GateResponse;
-    let started = std::time::Instant::now();
-    let arg = |k: &str| {
-        request
-            .args
-            .get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-    };
-    let (group, version, head_sha, workflow_hash) = (
-        arg("group"),
-        arg("version"),
-        arg("head_sha"),
-        arg("workflow_hash"),
-    );
-    let refuse = |reason: String| {
-        audit(
-            log_root,
-            uid,
-            pid,
-            request,
-            "refused",
-            &reason,
-            Some(policy_entry),
-        );
-        GateResponse::Refused { reason, fix: None }
-    };
-    let fail = |message: String| {
-        audit(
-            log_root,
-            uid,
-            pid,
-            request,
-            "error",
-            &message,
-            Some(policy_entry),
-        );
-        GateResponse::Error {
-            error_kind: "internal".to_string(),
-            message,
-        }
-    };
-
-    if group.is_empty() || version.is_empty() {
-        return refuse("a release request must name a group and a version".to_string());
-    }
-    if request.feature_id != group {
-        return refuse(format!(
-            "release request names group {group} but the policy-matched id is {:?}; they must be \
-             the same",
-            request.feature_id
-        ));
-    }
-    if !crate::ledger::has_passing_run(log_root, &request.project, head_sha, workflow_hash) {
-        return refuse(format!(
-            "flowd has no passing run of group {group}'s gate for {head_sha} under workflow hash \
-             {workflow_hash}; nothing was tagged. {}",
-            workflow_mismatch_reason(request, log_root, head_sha, workflow_hash)
-        ));
-    }
-    let Some(push) = ctx.push.as_ref() else {
-        return fail(
-            "this node has no push: configured in /etc/flowd/config.yaml — release-tag cannot \
-             push a tag anywhere"
-                .to_string(),
-        );
-    };
-    let Some(key) = ctx.receipt_key.as_ref() else {
-        return refuse(
-            "this node has no receipt key, so a tag push could not be signed; nothing was tagged"
-                .to_string(),
-        );
-    };
-    if let Err(reason) = check_push_credential(request, ctx, push) {
-        return refuse(format!("{reason}; nothing was tagged"));
-    }
-    if let Err(reason) = release_evidence_check(request, ctx, head_sha, now) {
-        return refuse(reason);
-    }
-
-    let reg_project = ctx.registered_projects.get(&request.project);
-    let caller_repo = reg_project
-        .map(|p| p.repository.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| request.repo.clone());
-    let outcome = crate::release::perform_tag(crate::release::TagArgs {
-        project: &request.project,
-        group,
-        version,
-        commit: head_sha,
-        workflow_hash,
-        caller_repo: Path::new(&caller_repo),
-        repos_root: &ctx.repos_root,
-        push,
-        key,
-        now,
-        policy_check: {
-            let policy = ctx.policy.clone();
-            let (p, c, f) = (
-                request.project.clone(),
-                request.command.clone(),
-                request.feature_id.clone(),
-            );
-            Some(std::sync::Arc::new(move || {
-                match match_policy(&policy, uid, &p, &c, &f, now + started.elapsed().as_secs()) {
-                    PolicyOutcome::Allowed(_) => Ok(()),
-                    PolicyOutcome::Refused(r) => Err(r.reason),
-                }
-            }))
-        },
-    });
-    match outcome {
-        crate::release::TagOutcome::Done { tag, receipt } => {
-            let detail = format!(
-                "tagged {}/{tag} at {head_sha} (pushed={}, receipt key {})",
-                push.remote, receipt.payload.pushed, receipt.payload.key_id
-            );
-            if let Err(e) = crate::release::append_tag_receipt(log_root, &receipt) {
-                return fail(format!(
-                    "{detail}, but the receipt could not be recorded: {e}"
-                ));
-            }
-            audit(
-                log_root,
-                uid,
-                pid,
-                request,
-                "done",
-                &detail,
-                Some(policy_entry),
-            );
-            GateResponse::Done {
-                output: serde_json::json!({
-                    "tag": tag,
-                    "commit": head_sha,
-                    "pushed": receipt.payload.pushed,
-                    "receipt": receipt,
-                })
-                .to_string(),
-            }
-        }
-        crate::release::TagOutcome::Refused(reason) => refuse(reason),
-        crate::release::TagOutcome::Error(message) => fail(message),
-    }
-}
-
-/// On a protected node, or for a project naming trusted executors, a tag needs
-/// the same verified execution receipt a merge does.
-fn release_evidence_check(
-    request: &GateRequest,
-    ctx: &GateContext,
-    head_sha: &str,
-    now: u64,
-) -> Result<(), String> {
-    let protected = ctx.install_profile == forge_flowd_protocol::InstallProfile::Protected;
-    let Some(rp) = ctx.registered_projects.get(&request.project) else {
-        return if protected {
-            Err(format!(
-                "protected gate: project {} is not registered in policy.yaml, so no trusted \
-                 receipt key set exists to verify evidence for {head_sha}",
-                request.project
-            ))
-        } else {
-            Ok(())
-        };
-    };
-    if !protected && rp.trusted_executors.is_empty() {
-        return Ok(());
-    }
-    let mut found: Option<forge_flowd_protocol::ExecutionReceipt> = request
-        .args
-        .get("receipt_json")
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .or_else(|| {
-            request
-                .args
-                .get("receipt")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-        });
-    if found.is_none() {
-        if let Some(Ok(attempts)) = ctx.durable.as_ref().map(|d| d.list_attempts()) {
-            found = attempts
-                .into_iter()
-                .find(|a| {
-                    a.project_id == request.project
-                        && a.manifest.source_oid == head_sha
-                        && a.status == forge_flowd_protocol::AttemptStatus::Succeeded
-                        && a.state().may_emit_success()
-                        && a.receipt.is_some()
-                        && attempt_profile_admissible(ctx, a).is_ok()
-                })
-                .and_then(|a| a.receipt);
-        }
-    }
-    let Some(receipt) = found else {
-        return Err(format!(
-            "project {} requires a verified execution receipt from a trusted executor; none \
-             found for {head_sha}",
-            request.project
-        ));
-    };
-    crate::profile_limits::gate_evidence_check(
-        &ctx.execution_profiles,
-        &receipt.payload.execution_profile,
-    )
-    .map_err(|why| format!("execution evidence refused for {head_sha}: {why}"))?;
-    crate::receipt::verify_receipt_for_gate(
-        &receipt,
-        rp,
-        head_sha,
-        "sha1",
-        None,
-        now,
-        ctx.install_profile,
-        &ctx.trust,
-    )
-    .map(|_| ())
-    .map_err(|e| format!("execution receipt verification failed: {e}"))
-}
-
 /// Whether an attempt record's execution profile makes its evidence
 /// admissible for a protected gate: the record's own stamp, falling back to
 /// the manifest's for records written before the stamp existed.
@@ -966,7 +739,7 @@ pub fn attempt_profile_admissible(
     crate::profile_limits::gate_evidence_check(&ctx.execution_profiles, name)
 }
 
-fn audit(
+pub(crate) fn audit(
     log_root: &Path,
     uid: u32,
     pid: u32,
@@ -1109,6 +882,24 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 feature_id: "".to_string(),
                 repo: "".to_string(),
                 args: serde_json::json!({ "branch": branch }),
+                session_token: None,
+            },
+            GateAction::ReleaseTag { feature_id, args } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "release-tag".to_string(),
+                project: args
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ctl")
+                    .to_string(),
+                feature_id: feature_id.clone(),
+                repo: args
+                    .get("repo")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                args: args.clone(),
                 session_token: None,
             },
             GateAction::Import { data } => GateRequest {
@@ -1317,6 +1108,7 @@ mod tests {
             profile: Default::default(),
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: Some("/worktree/.forgectl.yaml".to_string()),
+            group: None,
         }
     }
 
@@ -1425,6 +1217,7 @@ mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: None,
             },
         )
         .unwrap();
@@ -1522,6 +1315,7 @@ mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: None,
             },
         )
         .unwrap();
@@ -1664,6 +1458,7 @@ mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: None,
             },
         )
         .unwrap();
@@ -1804,6 +1599,7 @@ mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: None,
             },
         )
         .unwrap();
@@ -1995,5 +1791,43 @@ mod tests {
         std::fs::remove_dir_all(&repos_root).ok();
         std::fs::remove_dir_all(&bare).ok();
         std::fs::remove_dir_all(&caller_repo).ok();
+    }
+
+    /// `product-release-tags-sender`: the v2 `GateAction::ReleaseTag` becomes
+    /// the `release-tag` `GateRequest`. Proven by what flowd then says: the
+    /// policy matches on the command, and the refusal names the group's gate.
+    #[test]
+    fn a_release_tag_action_maps_to_the_release_tag_gate_request() {
+        use forge_flowd_protocol::GateBackend;
+        let log_root = scratch_dir("v2-release-tag");
+        let engine = GateEngine::new(
+            {
+                let log_root = log_root.clone();
+                move || GateContext {
+                    policy: vec![entry(0, &["release-tag"])],
+                    repos_root: log_root.join("repos"),
+                    ..GateContext::default()
+                }
+            },
+            log_root.clone(),
+        );
+        let err = engine
+            .perform_gate(&GateAction::ReleaseTag {
+                feature_id: "web".to_string(),
+                args: serde_json::json!({
+                    "project": "ctl", "group": "web", "version": "1.0.0",
+                    "head_sha": "a".repeat(40), "workflow_hash": "h", "trunk": "main",
+                }),
+            })
+            .unwrap_err();
+        match err {
+            ProtocolError::PolicyDenied(reason) => {
+                assert!(reason.contains("passing run of group web"), "{reason}")
+            }
+            other => panic!("expected the group-gate refusal, got {other:?}"),
+        }
+        let audit = std::fs::read_to_string(log_root.join("gate-audit.jsonl")).unwrap();
+        assert!(audit.contains("\"command\":\"release-tag\""), "{audit}");
+        std::fs::remove_dir_all(&log_root).ok();
     }
 }

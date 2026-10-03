@@ -65,6 +65,7 @@ fn passing_line() -> crate::ledger::RunLedgerLine {
         profile: Default::default(),
         execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
         workflow_source: None,
+        group: None,
     }
 }
 

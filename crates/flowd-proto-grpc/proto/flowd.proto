@@ -257,6 +257,10 @@ enum GateActionType {
   MERGE_FEATURE = 3;
   SET_DEFAULT_BRANCH = 4;
   IMPORT = 5;
+  // product-release-tags-sender: carries feature_id (the group) and data_json.
+  // A peer that predates it maps an unknown value to a harmless no-op, so a
+  // client must check the answer is a tag receipt before trusting it.
+  RELEASE_TAG = 6;
 }
 
 message GateAction {

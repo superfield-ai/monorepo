@@ -538,6 +538,11 @@ pub fn every_gated_command() -> Vec<Commands> {
             id: "a".into(),
             no_push: false,
         },
+        Commands::ReleaseTag {
+            group: "web".into(),
+            tag_version: "1.0.0".into(),
+            sha: None,
+        },
         Commands::SetDefaultBranch {
             branch: "trunkish".into(),
         },
@@ -706,6 +711,7 @@ pub fn seed_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash
             profile: Default::default(),
             execution_profile: forge_flowd::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: None,
+            group: None,
         },
     )
     .unwrap();

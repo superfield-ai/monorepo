@@ -213,6 +213,7 @@ fn real_flowd_binary_starts_and_serves_in_dogfood_mode() {
         sha: String::new(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
+        group: String::new(),
         dry_run: false,
         session_token: None,
     };

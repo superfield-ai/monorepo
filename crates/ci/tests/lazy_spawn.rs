@@ -151,6 +151,7 @@ fn run_step_args<'a>(
         sha: "",
         workflow_hash: "",
         workflow_source: "",
+        group: "",
     }
 }
 

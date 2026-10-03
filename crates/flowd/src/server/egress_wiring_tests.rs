@@ -93,6 +93,7 @@ fn request(step: &str, dry_run: bool) -> RunStepRequest {
         sha: String::new(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
+        group: String::new(),
         dry_run,
         session_token: None,
     }

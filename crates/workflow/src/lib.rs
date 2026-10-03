@@ -468,11 +468,24 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let ctx_sha = branch_sha.clone().unwrap_or_default();
     let workflow_hash = db.config().ci_cost_workflow_hash();
     let workflow_source = db.config().ci_command.layer.describe(db.config());
+    // The plan group this feature sits directly in (the lowest id when more
+    // than one holds it), so flowd's run ledger can tell a release-tag which
+    // group's gate a green line belongs to. Empty when it sits in none.
+    let group = {
+        let child = forge_core::GroupChild::Feature(feature_id.to_string());
+        db.groups
+            .values()
+            .filter(|g| g.children.contains(&child))
+            .map(|g| g.id.clone())
+            .min()
+            .unwrap_or_default()
+    };
     let ledger_ctx = forge_ci::exec::RunLedgerContext {
         project: &project,
         sha: &ctx_sha,
         workflow_hash: &workflow_hash,
         workflow_source: &workflow_source,
+        group: &group,
     };
     let checked_out_here = worktree.is_none();
     if checked_out_here && !forge_git::git_checkout(&branch) {
