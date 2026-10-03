@@ -78,6 +78,12 @@ function defaultFilter(d) {
 }
 let lastPush = 0;
 
+// ---------------------------------------------------------------- project state
+let activeProjectId = null;    // set from bootstrap island
+let projectsList = [];         // [{id, label}, …] from bootstrap island
+const PROJECT_KEY = "forgectl-project";
+
+
 /* ------------------------------------------------------------------ pieces */
 
 const riskCell = (r) =>
@@ -1322,7 +1328,8 @@ function startPolling(why) {
   console.warn(`SSE delivered nothing (${why}) — falling back to polling /api/plan`);
   const tick = async () => {
     try {
-      const res = await fetch("/api/plan", { cache: "no-store" });
+      const qs = activeProjectId ? `?project=${encodeURIComponent(activeProjectId)}` : "";
+      const res = await fetch(`/api/plan${qs}`, { cache: "no-store" });
       const snap = await res.json();
       if (!data || (snap.generatedAt !== data.generatedAt && snap.generatedAt !== bootstrapAt)) {
         lastPush = Date.now();
@@ -1344,10 +1351,37 @@ try {
   const island = $("plan-bootstrap")?.textContent?.trim();
   if (island && island !== "__PLAN_BOOTSTRAP__") {
     const snap = JSON.parse(island);
+
+    // Read projects metadata from the island.
+    if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+      projectsList = snap.projects;
+      // Restore from localStorage if the saved project still exists.
+      const saved = localStorage.getItem(PROJECT_KEY);
+      const validSaved = saved && projectsList.some((p) => p.id === saved);
+      activeProjectId = validSaved ? saved : (snap.activeProject ?? projectsList[0].id);
+    } else {
+      // Single-project / legacy server: no projects metadata in the island.
+      activeProjectId = snap.activeProject ?? null;
+    }
+
+    // Populate and show/hide the project dropdown.
+    const sel = $("project-select");
+    if (sel) {
+      if (projectsList.length > 1) {
+        sel.innerHTML = projectsList
+          .map((p) => `<option value="${p.id}"${p.id === activeProjectId ? " selected" : ""}>${p.label}</option>`)
+          .join("");
+        sel.style.display = "";
+      } else {
+        sel.style.display = "none";
+      }
+    }
+
     bootstrapAt = snap.generatedAt;
     lastPush = Date.now();
     render(snap);
     setLive("up", "live · just now");
+    if (activeProjectId) document.title = `forgectl/plan — ${activeProjectId}`;
   }
 } catch (err) {
   console.warn("bootstrap island unusable, waiting for the stream", err);
@@ -1369,46 +1403,100 @@ function applyPatch(p) {
   return merged;
 }
 
-// Tell the server which version the island gave us, so it can open with a patch
-const es = new EventSource(`/events${bootstrapAt ? `?since=${bootstrapAt}` : ""}`);
-es.addEventListener("plan", (e) => {
-  gotFrame = true;
-  const snap = JSON.parse(e.data);
-  $("errbar").classList.remove("on");
-  setLive("up", "live · just now");
-  if (snap.generatedAt === data?.generatedAt) return;
-  lastPush = Date.now();
-  render(snap);
-});
+// ---------------------------------------------------------------- SSE stream
 
-es.addEventListener("patch", (e) => {
-  gotFrame = true;
-  const p = JSON.parse(e.data);
-  $("errbar").classList.remove("on");
-  setLive("up", "live · just now");
-  if (!data) return;
-  lastPush = Date.now();
-  render(applyPatch(p));
-});
+function eventsUrl(projectId, since) {
+  const params = new URLSearchParams();
+  if (projectId) params.set("project", projectId);
+  if (since) params.set("since", String(since));
+  const qs = params.toString();
+  return `/events${qs ? `?${qs}` : ""}`;
+}
 
-es.addEventListener("synced", () => {
-  gotFrame = true;
-  setLive("up", "live · just now");
-});
-es.addEventListener("planerror", (e) => {
-  try {
-    const { message } = JSON.parse(e.data);
-    setText($("errbar"), `forgectl poll failed — showing the last good snapshot. ${message}`);
-    $("errbar").classList.add("on");
-  } catch {}
-});
-es.addEventListener("planok", () => $("errbar").classList.remove("on"));
-es.onerror = () => {
-  if (mode === "sse") setLive("down", "reconnecting…");
-};
-es.onopen = () => {
-  if (mode === "sse") setLive("up", "live · just now");
-};
+function openStream(projectId, since) {
+  const url = eventsUrl(projectId, since);
+  const source = new EventSource(url);
+  source.addEventListener("plan", (e) => {
+    gotFrame = true;
+    const snap = JSON.parse(e.data);
+    $("errbar").classList.remove("on");
+    setLive("up", "live · just now");
+    if (snap.generatedAt === data?.generatedAt) return;
+    lastPush = Date.now();
+    render(snap);
+  });
+  source.addEventListener("patch", (e) => {
+    gotFrame = true;
+    const p = JSON.parse(e.data);
+    $("errbar").classList.remove("on");
+    setLive("up", "live · just now");
+    if (!data) return; // nothing to merge onto; the stream will resend in full
+    lastPush = Date.now();
+    render(applyPatch(p));
+  });
+  // Already current — the island was up to date, so there was nothing to send.
+  source.addEventListener("synced", () => {
+    gotFrame = true;
+    setLive("up", "live · just now");
+  });
+  source.addEventListener("planerror", (e) => {
+    try {
+      const { message } = JSON.parse(e.data);
+      setText($("errbar"), `forgectl poll failed — showing the last good snapshot. ${message}`);
+      $("errbar").classList.add("on");
+    } catch {}
+  });
+  source.addEventListener("planok", () => $("errbar").classList.remove("on"));
+  source.onerror = () => {
+    if (mode === "sse") setLive("down", "reconnecting…");
+  };
+  source.onopen = () => {
+    if (mode === "sse") setLive("up", "live · just now");
+  };
+  return source;
+}
+
+// Tell the server which version the island gave us, so it can open with a
+// patch — or nothing at all — instead of resending the whole plan.
+let es = openStream(activeProjectId, bootstrapAt);
+
 setTimeout(() => {
   if (!gotFrame) startPolling("no frame within " + SSE_DEADLINE_MS / 1000 + "s");
 }, SSE_DEADLINE_MS);
+
+// ---------------------------------------------------------------- project switch
+
+function switchProject(newId) {
+  if (newId === activeProjectId) return;
+  activeProjectId = newId;
+  localStorage.setItem(PROJECT_KEY, newId);
+
+  // Close the current stream and reset streaming state.
+  es.close();
+  mode = "sse";
+  gotFrame = false;
+  if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+
+  // Update URL without reload.
+  history.replaceState(null, "", `?project=${encodeURIComponent(newId)}`);
+
+  // Update title.
+  const label = projectsList.find((p) => p.id === newId)?.label ?? newId;
+  document.title = `forgectl/plan — ${label}`;
+
+  // Reset filter state so the new project gets a fresh default.
+  filterExplicit = false;
+  recentExplicit = false;
+
+  // Open a new stream — no `since` on a project switch (always full plan).
+  es = openStream(newId, 0);
+
+  setTimeout(() => {
+    if (!gotFrame) startPolling("no frame within " + SSE_DEADLINE_MS / 1000 + "s");
+  }, SSE_DEADLINE_MS);
+}
+
+$("project-select")?.addEventListener("change", (e) => {
+  switchProject(e.target.value);
+});
+
