@@ -1487,6 +1487,7 @@ fn run_ci_exec(
             (parsed.step.id.clone(), forge_ci::exec::ci_exec(&request))
         }
         None => run_ci_exec_jobs(
+            config,
             &definition,
             args,
             &repo,
@@ -1582,6 +1583,7 @@ fn run_ci_exec(
 /// so a rerun of the same workflow at the same sha resumes it.
 #[allow(clippy::too_many_arguments)]
 fn run_ci_exec_jobs(
+    config: &forge_core::config::Config,
     definition: &str,
     args: &CiExecArgs,
     repo: &std::path::Path,
@@ -1625,6 +1627,7 @@ fn run_ci_exec_jobs(
         now,
     };
     let result = forge_ci::job_driver::run_job_workflow(&request);
+    record_job_evidence(config, &request, &result);
     (name.clone(), result)
 }
 
@@ -1874,6 +1877,7 @@ fn executor_trust_command(
                 Ok(None) => println!("No executor trust policy configured; the gate does not ask for receipts."),
                 Ok(Some(p)) => {
                     println!("project {} generation {}", p.project_id, p.generation);
+                    print_job_evidence_rules(&p);
                     for e in &p.executors {
                         println!("  trusted {} profiles [{}]", e.key_id, e.allowed_profiles.join(", "));
                     }
@@ -1904,6 +1908,9 @@ fn executor_trust_command(
             freshness_secs,
             signer,
         )),
+        A::SetJobEvidence { allow_cache_reuse, cache_max_age_secs, allow_skipped } => {
+            set_job_evidence_rules(store, allow_cache_reuse, cache_max_age_secs, allow_skipped, signer)
+        }
         A::Record { node, authorities, generation, proof } => {
             match et::record_node(store, &node, authorities, generation, &proof, signer) {
                 Ok(e) => {

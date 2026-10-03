@@ -1487,6 +1487,20 @@ pub enum ExecutorTrustAction {
         #[arg(long, default_value_t = 0)]
         freshness_secs: u64,
     },
+    /// Set the job evidence rules: cache reuse, its maximum age and the jobs
+    /// whose required skip is allowed. Replaces all three. Raises the generation.
+    SetJobEvidence {
+        /// Allow a job success from an earlier run of the graph (needs a
+        /// non-zero `--cache-max-age-secs`).
+        #[arg(long)]
+        allow_cache_reuse: bool,
+        /// Seconds a reused receipt stays acceptable.
+        #[arg(long, default_value_t = 0)]
+        cache_max_age_secs: u64,
+        /// A job whose required skip does not fail the gate (repeatable).
+        #[arg(long = "allow-skipped")]
+        allow_skipped: Vec<String>,
+    },
     /// Fleet inventory against the roster: who acknowledged the current
     /// generation. A node with no record is unknown, never revoked.
     Fleet,
@@ -1856,6 +1870,7 @@ pub fn execute_command(
 }
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
+include!("fragments/job_evidence_cli.rs");
 include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");
 include!("fragments/workflow_convert.rs");

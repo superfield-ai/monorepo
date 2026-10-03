@@ -172,6 +172,11 @@ impl Node {
     /// in on stdin — which is exactly the shape
     /// `ssh node 'cd repo && forgectl ci-exec --sha … --step -' < step.yaml` takes.
     fn ci_exec(&self, definition: &str, extra: &[&str]) -> Output {
+        self.ci_exec_env(definition, extra, &[])
+    }
+
+    /// [`Node::ci_exec`] with extra environment variables.
+    fn ci_exec_env(&self, definition: &str, extra: &[&str], envs: &[(&str, &Path)]) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
             .arg("ci-exec")
             .args(extra)
@@ -180,6 +185,8 @@ impl Node {
             .env_remove("FORGECTL_CAPS")
             .env_remove("FORGECTL_AGENT")
             .env_remove("FORGECTL_DB")
+            .env_remove("FORGECTL_RECEIPT_KEY")
+            .envs(envs.iter().copied())
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -690,6 +697,176 @@ fn a_node_told_it_has_zero_slots_is_refused_before_the_step_is_read() {
     );
     node.assert_no_plan_store();
     assert_never_looked_for_a_plan(&out);
+}
+
+const JOB_GREEN: &str = "format_version: 1\nmode: scheduled\nname: ci\njobs:\n  build:\n    steps:\n      - {id: compile, run: echo built}\n";
+const JOB_RED: &str = "format_version: 1\nmode: scheduled\nname: ci\njobs:\n  build:\n    steps:\n      - {id: compile, run: exit 3}\n";
+
+/// A scratch plan store, a receipt key file and (when `trusted`) a trust
+/// policy naming that key. Returns (store, key file).
+fn plan_with_key(node: &Node, name: &str, trusted: bool) -> (PathBuf, PathBuf) {
+    let store = node.root.join(format!("{name}.plan"));
+    forge_core::plan::bootstrap(&store).unwrap();
+    let key_path = node.root.join("keys").join(format!("{name}.key"));
+    let (key, _) =
+        forge_flowd::receipt::ReceiptKey::load_or_generate(&key_path, None, "test").unwrap();
+    if trusted {
+        forge_core::executor_trust::trust_executor(
+            &store,
+            "proj",
+            forge_flowd_protocol::TrustedExecutor {
+                key_id: key.key_id().to_string(),
+                public_key: key.public_key_hex(),
+                allowed_profiles: Vec::new(),
+            },
+            &forge_core::node::Signer::default(),
+        )
+        .unwrap();
+    }
+    (store, key_path)
+}
+
+/// Every file under `dir` with its bytes, to compare a tree before and after.
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The result files the job path wrote under the store's `ci/` tree.
+fn result_files(store: &Path) -> Vec<PathBuf> {
+    tree(&store.join("ci"))
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
+        .collect()
+}
+
+/// Read the single written `ci` result back and the gate's verdict on it.
+fn written_result(store: &Path) -> (forge_core::plan::results::StepResultFile, Vec<&'static str>) {
+    let files = result_files(store);
+    assert_eq!(files.len(), 1, "exactly one result: {files:?}");
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    let file: forge_core::plan::results::StepResultFile = serde_yaml::from_str(&text).unwrap();
+    let key = forge_core::plan::results::ResultKey {
+        sha: file.sha.clone(),
+        workflow: file.workflow.clone(),
+        workflow_hash: file.workflow_hash.clone(),
+        image: file.image.clone(),
+    };
+    let blockers = forge_core::executor_trust::merge_blockers(store, &key, &["ci".to_string()]);
+    (file, blockers)
+}
+
+/// `job-evidence-writer-and-policy-cli`, through the real binary: a job
+/// workflow with a trust policy and a receipt key writes evidence the gate
+/// accepts, and a red required job writes a failure the gate refuses.
+#[test]
+fn a_job_workflow_with_a_policy_and_a_key_writes_evidence_the_gate_judges() {
+    if skip_without_docker() {
+        return;
+    }
+    let node = Node::new("jobs-evidence");
+    let head = node.head();
+    let (store, key) = plan_with_key(&node, "a", true);
+    let args = ["--sha", &head, "--step", "-", "--image", TEST_IMAGE];
+    let envs = [
+        ("FORGECTL_DB", store.as_path()),
+        ("FORGECTL_RECEIPT_KEY", key.as_path()),
+    ];
+
+    let out = node.ci_exec_env(JOB_GREEN, &args, &envs);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(
+        stdout(&out).contains("conclusion=success"),
+        "{}",
+        stdout(&out)
+    );
+    let (file, blockers) = written_result(&store);
+    assert!(file.job_evidence.is_some());
+    assert_eq!(file.step, "ci");
+    assert_eq!(file.sha, head);
+    assert!(file.conclusion.is_success());
+    assert_eq!(blockers, Vec::<&str>::new());
+
+    // A different workflow text is a different run, and a red required job.
+    let out = node.ci_exec_env(JOB_RED, &args, &envs);
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(
+        stdout(&out).contains("conclusion=failure"),
+        "{}",
+        stdout(&out)
+    );
+    let (file, blockers) = written_result(&store);
+    assert!(!file.conclusion.is_success(), "the file matches the run");
+    assert_eq!(blockers, vec!["executor-job-evidence-refused"]);
+}
+
+/// With no trust policy, or no receipt key, a job workflow behaves as it did:
+/// the plan store tree is untouched and stdout is the same as a run with no
+/// store and no key at all.
+#[test]
+fn a_job_workflow_with_no_policy_or_no_key_changes_nothing() {
+    if skip_without_docker() {
+        return;
+    }
+    let node = Node::new("jobs-noevidence");
+    let head = node.head();
+    let args = ["--sha", &head, "--step", "-", "--image", TEST_IMAGE];
+    // The comparable part of an answer: everything but timing and paths.
+    let shape = |out: &Output| -> String {
+        stdout(out)
+            .split_whitespace()
+            .filter(|w| !w.starts_with("duration=") && !w.starts_with("log="))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let baseline = node.ci_exec(JOB_GREEN, &args);
+    assert_eq!(
+        baseline.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&baseline)
+    );
+
+    // No policy, with a key and a store.
+    let (store, key) = plan_with_key(&node, "nopolicy", false);
+    let before = tree(&store);
+    let out = node.ci_exec_env(
+        JOB_GREEN,
+        &args,
+        &[
+            ("FORGECTL_DB", store.as_path()),
+            ("FORGECTL_RECEIPT_KEY", key.as_path()),
+        ],
+    );
+    assert_eq!(out.status.code(), baseline.status.code());
+    assert_eq!(shape(&out), shape(&baseline));
+    assert_eq!(stderr(&out), stderr(&baseline));
+    assert_eq!(
+        tree(&store),
+        before,
+        "no policy: the plan store is untouched"
+    );
+
+    // A policy, with a store and no key.
+    let (store2, _) = plan_with_key(&node, "nokey", true);
+    let before = tree(&store2);
+    let out = node.ci_exec_env(JOB_GREEN, &args, &[("FORGECTL_DB", store2.as_path())]);
+    assert_eq!(out.status.code(), baseline.status.code());
+    assert_eq!(shape(&out), shape(&baseline));
+    assert_eq!(tree(&store2), before, "no key: the plan store is untouched");
 }
 
 #[allow(dead_code)]
