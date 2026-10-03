@@ -256,6 +256,57 @@ mod tests {
     }
 
     #[test]
+    fn claude_egress_plan_hosts_equal_the_declared_profile_hosts() {
+        let profile = auth_profile("claude").unwrap();
+        let declared: Vec<String> = [
+            "api.anthropic.com",
+            "console.anthropic.com",
+            "platform.claude.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(profile.egress_hosts, declared);
+        let tmp = std::env::temp_dir().join(format!("forge-preset-egress-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".claude")).unwrap();
+        std::fs::write(tmp.join(".claude/.credentials.json"), "{}").unwrap();
+        let plan = forge_sandbox::egress::EgressPlan {
+            policy_digest: "d".into(),
+            proxy: "172.30.0.2:3128".parse().unwrap(),
+            dns: "172.30.0.3".parse().unwrap(),
+        };
+        let cfg = forge_core::SandboxConfig {
+            image: "alpine:3".into(),
+            network: "forge-egress".into(),
+            ..forge_core::SandboxConfig::default()
+        };
+        let none = |_: &str| None;
+        assert!(forge_sandbox::apply_login_profile_confined(
+            &cfg,
+            &profile,
+            &tmp,
+            &none,
+            1,
+            Some(&plan),
+            &declared
+        )
+        .is_ok());
+        let mut broader = declared.clone();
+        broader.push("example.com".into());
+        assert!(forge_sandbox::apply_login_profile_confined(
+            &cfg,
+            &profile,
+            &tmp,
+            &none,
+            1,
+            Some(&plan),
+            &broader
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn claude_preset_matches_the_verified_headless_form() {
         let p = find("claude").unwrap();
         assert_eq!(p.binary, "claude");
