@@ -20,7 +20,19 @@
 //! |------|---------|------------------|----------------------------------------|
 //! | 1    | `Ping`  | client → daemon  | byte string, echoed in the reply       |
 //! | 2    | `Pong`  | daemon → client  | the byte string of the matching `Ping` |
+//! | 16   | `KeyCreate` | client → daemon | empty byte string                  |
+//! | 17   | `KeyInfo`   | daemon → client | array `[key_id, public_key]`       |
+//! | 18   | `KeyInspect`| client → daemon | `key_id`, 16 bytes                 |
+//! | 19   | `KeySign`   | client → daemon | array `[key_id, message]`          |
+//! | 20   | `Signature` | daemon → client | 64-byte Ed25519 signature          |
 //! | 127  | `Error` | daemon → client  | unsigned integer [`ErrorCode`]         |
+//!
+//! The key messages serve proof of possession. `KeyCreate` makes an Ed25519
+//! key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
+//! answers `KeyInfo` for a key the peer owns. `KeySign` signs
+//! [`SIGN_DOMAIN`] followed by `message` and answers `Signature`. The
+//! private key never leaves the daemon. A key is usable only by its owner:
+//! any other peer gets [`ErrorCode::Unauthorized`].
 //!
 //! A reply carries the request ID of the request it answers. An `Error` sent
 //! before a request could be decoded carries the all-zero request ID.
@@ -62,6 +74,21 @@ pub const LENGTH_PREFIX_LEN: usize = 4;
 // protocol's depth limit is enforced afterwards by `check_value`.
 const DECODER_RECURSION_LIMIT: usize = 64;
 
+/// Length of a key ID.
+pub const KEY_ID_LEN: usize = 16;
+/// Length of an Ed25519 public key.
+pub const PUBLIC_KEY_LEN: usize = 32;
+/// Length of an Ed25519 signature.
+pub const SIGNATURE_LEN: usize = 64;
+/// Prefix of every signed byte string. It keeps a proof-of-possession
+/// signature from being valid in any other protocol, so `KeySign` is not a
+/// generic signing oracle. A verifier checks the signature over this prefix
+/// followed by the message.
+pub const SIGN_DOMAIN: &[u8] = b"credd-proof-of-possession-v1\0";
+
+/// Identifies a key held by the daemon.
+pub type KeyId = [u8; KEY_ID_LEN];
+
 /// Correlates a reply with its request. It is not an idempotency key.
 pub type RequestId = [u8; REQUEST_ID_LEN];
 
@@ -69,6 +96,11 @@ pub type RequestId = [u8; REQUEST_ID_LEN];
 pub mod message_type {
     pub const PING: u64 = 1;
     pub const PONG: u64 = 2;
+    pub const KEY_CREATE: u64 = 16;
+    pub const KEY_INFO: u64 = 17;
+    pub const KEY_INSPECT: u64 = 18;
+    pub const KEY_SIGN: u64 = 19;
+    pub const SIGNATURE: u64 = 20;
     pub const ERROR: u64 = 127;
 }
 
@@ -88,6 +120,10 @@ pub enum ErrorCode {
     Deadline = 5,
     /// The message type is valid but not accepted in this direction.
     UnexpectedMessage = 6,
+    /// No key has the requested ID.
+    UnknownKey = 7,
+    /// The daemon could not complete the operation, for example without randomness.
+    Unavailable = 8,
 }
 
 impl ErrorCode {
@@ -99,6 +135,8 @@ impl ErrorCode {
             4 => Self::Unauthorized,
             5 => Self::Deadline,
             6 => Self::UnexpectedMessage,
+            7 => Self::UnknownKey,
+            8 => Self::Unavailable,
             _ => return None,
         })
     }
@@ -109,6 +147,19 @@ impl ErrorCode {
 pub enum Message {
     Ping(Vec<u8>),
     Pong(Vec<u8>),
+    /// Asks the daemon to create a key owned by the sending peer.
+    KeyCreate,
+    /// Describes a key.
+    KeyInfo {
+        key_id: KeyId,
+        public_key: [u8; PUBLIC_KEY_LEN],
+    },
+    KeyInspect(KeyId),
+    KeySign {
+        key_id: KeyId,
+        message: Vec<u8>,
+    },
+    Signature([u8; SIGNATURE_LEN]),
     Error(ErrorCode),
 }
 
@@ -117,6 +168,11 @@ impl Message {
         match self {
             Self::Ping(_) => message_type::PING,
             Self::Pong(_) => message_type::PONG,
+            Self::KeyCreate => message_type::KEY_CREATE,
+            Self::KeyInfo { .. } => message_type::KEY_INFO,
+            Self::KeyInspect(_) => message_type::KEY_INSPECT,
+            Self::KeySign { .. } => message_type::KEY_SIGN,
+            Self::Signature(_) => message_type::SIGNATURE,
             Self::Error(_) => message_type::ERROR,
         }
     }
@@ -203,6 +259,17 @@ impl Frame {
     pub fn encode_payload(&self) -> Vec<u8> {
         let body = match &self.message {
             Message::Ping(b) | Message::Pong(b) => Value::Bytes(b.clone()),
+            Message::KeyCreate => Value::Bytes(Vec::new()),
+            Message::KeyInfo { key_id, public_key } => Value::Array(vec![
+                Value::Bytes(key_id.to_vec()),
+                Value::Bytes(public_key.to_vec()),
+            ]),
+            Message::KeyInspect(key_id) => Value::Bytes(key_id.to_vec()),
+            Message::KeySign { key_id, message } => Value::Array(vec![
+                Value::Bytes(key_id.to_vec()),
+                Value::Bytes(message.clone()),
+            ]),
+            Message::Signature(sig) => Value::Bytes(sig.to_vec()),
             Message::Error(code) => Value::Integer((*code as u64).into()),
         };
         let value = Value::Array(vec![
@@ -282,6 +349,29 @@ impl Frame {
                     Message::Pong(b)
                 }
             }
+            message_type::KEY_CREATE => match body {
+                Value::Bytes(b) if b.is_empty() => Message::KeyCreate,
+                _ => return Err(DecodeError::Shape("body is not an empty byte string")),
+            },
+            message_type::KEY_INFO => {
+                let [key_id, public_key] = pair(body)?;
+                Message::KeyInfo {
+                    key_id: fixed(key_id)?,
+                    public_key: fixed(public_key)?,
+                }
+            }
+            message_type::KEY_INSPECT => Message::KeyInspect(fixed(body)?),
+            message_type::KEY_SIGN => {
+                let [key_id, message] = pair(body)?;
+                let Value::Bytes(message) = message else {
+                    return Err(DecodeError::Shape("message is not a byte string"));
+                };
+                Message::KeySign {
+                    key_id: fixed(key_id)?,
+                    message,
+                }
+            }
+            message_type::SIGNATURE => Message::Signature(fixed(body)?),
             message_type::ERROR => {
                 let code = as_u64(&body)
                     .and_then(ErrorCode::from_u64)
@@ -294,6 +384,24 @@ impl Frame {
             request_id,
             message,
         })
+    }
+}
+
+fn pair(value: Value) -> Result<[Value; 2], DecodeError> {
+    let Value::Array(items) = value else {
+        return Err(DecodeError::Shape("body is not an array"));
+    };
+    items
+        .try_into()
+        .map_err(|_| DecodeError::Shape("body array does not have 2 items"))
+}
+
+fn fixed<const N: usize>(value: Value) -> Result<[u8; N], DecodeError> {
+    match value {
+        Value::Bytes(b) => b
+            .try_into()
+            .map_err(|_| DecodeError::Shape("byte string has the wrong length")),
+        _ => Err(DecodeError::Shape("item is not a byte string")),
     }
 }
 
@@ -405,6 +513,41 @@ mod tests {
             Value::Bytes(rid().to_vec()),
             body,
         ])
+    }
+
+    #[test]
+    fn key_messages_round_trip_and_reject_wrong_lengths() {
+        let messages = [
+            Message::KeyCreate,
+            Message::KeyInfo {
+                key_id: [1; KEY_ID_LEN],
+                public_key: [2; PUBLIC_KEY_LEN],
+            },
+            Message::KeyInspect([3; KEY_ID_LEN]),
+            Message::KeySign {
+                key_id: [4; KEY_ID_LEN],
+                message: b"challenge".to_vec(),
+            },
+            Message::Signature([5; SIGNATURE_LEN]),
+            Message::Error(ErrorCode::UnknownKey),
+        ];
+        for message in messages {
+            let frame = Frame {
+                request_id: rid(),
+                message,
+            };
+            assert_eq!(Frame::decode_payload(&frame.encode_payload()), Ok(frame));
+        }
+        let short_id = frame_value(1, message_type::KEY_INSPECT, Value::Bytes(vec![0; 15]));
+        assert!(matches!(
+            Frame::decode_payload(&payload(&short_id)),
+            Err(DecodeError::Shape(_))
+        ));
+        let full_create = frame_value(1, message_type::KEY_CREATE, Value::Bytes(vec![0]));
+        assert!(matches!(
+            Frame::decode_payload(&payload(&full_create)),
+            Err(DecodeError::Shape(_))
+        ));
     }
 
     #[test]
