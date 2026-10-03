@@ -926,3 +926,57 @@ fn sweep_dead_scratch_dirs_e8f14c75() {
         }
     }
 }
+
+/// `workflow-converter-preview`: `workflow-convert` is listed in the shell's
+/// help with its file slot, answers at the prompt without ending the session,
+/// and leaves the tree as it found it. The sweep above types it with the
+/// placeholder as the file, which is the failure path. This is the success
+/// path, typed with a real file and the `--preview` flag.
+#[test]
+fn workflow_convert_answers_at_the_prompt_and_writes_nothing() {
+    let (root, repo, store) = repo_and_store("workflow-convert");
+    std::fs::write(
+        repo.join("wf.yml"),
+        "name: demo\nsteps:\n  - id: a\n    run: echo hi\n",
+    )
+    .unwrap();
+    let listing = stdout(&session(&repo, &store, None, "help\nexit\n"));
+    assert!(
+        listing
+            .lines()
+            .any(|l| l.trim().starts_with("workflow-convert <FILE>")),
+        "the help must list the command with its file slot:\n{listing}"
+    );
+    let before = std::fs::read_to_string(repo.join("wf.yml")).unwrap();
+    let out = session(
+        &repo,
+        &store,
+        Some(""),
+        "workflow-convert wf.yml --preview\nworkflow-convert missing.yml\nadd-feature after \"later\" feature/after\nexit\n",
+    );
+    let said = stdout(&out);
+    assert!(said.contains("equivalent (1 steps compared)"), "{said}");
+    assert!(said.contains("+format_version: 1"), "{said}");
+    assert!(
+        stderr(&out).contains("cannot read missing.yml"),
+        "a refusal returns to the prompt:\n{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("wf.yml")).unwrap(),
+        before
+    );
+    let mut names: Vec<_> = std::fs::read_dir(&repo)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(
+        names
+            .iter()
+            .all(|n| n == ".git" || n == "tracked.txt" || n == "wf.yml" || n == ".forgectl.yaml"),
+        "preview wrote a file: {names:?}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

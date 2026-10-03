@@ -644,6 +644,29 @@ pub fn run() {
         return;
     }
 
+    // Answered before the store is located: converting a workflow file reads
+    // that file and nothing else, so it must not create or load a plan store.
+    if let Commands::WorkflowConvert {
+        file,
+        preview,
+        emit,
+        json,
+        write,
+    } = &cli.command
+    {
+        let outcome = run_workflow_convert(&WorkflowConvertArgs {
+            file: file.clone(),
+            preview: *preview,
+            emit: *emit,
+            json: *json,
+            write: write.clone(),
+        });
+        if !outcome.succeeded() {
+            std::process::exit(outcome.exit_code());
+        }
+        return;
+    }
+
     let db_path = resolve_db_path(&config);
     // Answered before the load, like import above: a hook asking "is this repo
     // forge-managed?" must not first get "No plan found" on stderr and then an

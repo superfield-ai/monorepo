@@ -1,0 +1,13 @@
+name: scheduled
+steps:
+  - id: build
+    run: cargo build
+    runs-on: linux
+    timeout-minutes: 30
+  - id: unit
+    needs: build
+    run: cargo test
+  - id: docs
+    needs: [build]
+    run: cargo doc
+    capabilities: network

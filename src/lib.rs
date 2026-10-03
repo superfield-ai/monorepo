@@ -1306,6 +1306,29 @@ pub enum Commands {
         #[arg(long, default_value = "pin-policy-check")]
         project_id: String,
     },
+    /// Convert a legacy workflow file to the versioned grammar, with a diff.
+    ///
+    /// Adds `format_version` and `mode`, proves the result means the same as
+    /// the legacy file by parsing both with the real parsers and comparing
+    /// the step lists, and prints the diff. Anything it cannot prove is
+    /// refused by name, with the first difference. It writes nothing unless
+    /// `--write` names a new path, and it never overwrites a file.
+    WorkflowConvert {
+        /// The legacy workflow file to read.
+        file: PathBuf,
+        /// Show the conversion and write nothing. This is also the default.
+        #[arg(long, conflicts_with = "write")]
+        preview: bool,
+        /// Print the converted YAML instead of the diff.
+        #[arg(long, conflicts_with_all = ["json", "write"])]
+        emit: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Write the converted file to this new path. Refused if it exists.
+        #[arg(long, value_name = "NEW_PATH")]
+        write: Option<PathBuf>,
+    },
 
     /// Forge-native recovery alias for GitHub-trained agents.
     #[command(hide = true)]
@@ -1835,5 +1858,6 @@ include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
 include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");
+include!("fragments/workflow_convert.rs");
 include!("fragments/view_support.rs");
 include!("fragments/runtime.rs");

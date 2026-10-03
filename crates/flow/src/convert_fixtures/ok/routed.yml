@@ -1,0 +1,17 @@
+name: routed
+vendor: claude
+steps:
+  - id: check
+    run: cargo check
+    expect: json
+    branches:
+      - condition: .success == true
+        goto: done
+    default: fix
+  - id: fix
+    prompt: Fix the build error and say what changed.
+    output: fix_summary
+    default: check
+  - id: done
+    if: .success == true
+    run: echo finished

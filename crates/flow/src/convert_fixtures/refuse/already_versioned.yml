@@ -1,0 +1,6 @@
+format_version: 1
+mode: routed
+name: versioned
+steps:
+  - id: a
+    run: echo hi

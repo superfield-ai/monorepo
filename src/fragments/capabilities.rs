@@ -324,6 +324,9 @@ capability_families! {
     // plan. Exhaustiveness turns that into a compile error, so the decision has
     // to be made rather than defaulted into.
     None => [
+        // Reads one file and prints a diff. `--write` only creates a new path
+        // and refuses to overwrite, so it never touches the plan or a workflow.
+        WorkflowConvert,
         GhMap,
         SetStatus,
         SetBranch,
