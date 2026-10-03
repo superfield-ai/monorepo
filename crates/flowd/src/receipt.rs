@@ -599,6 +599,7 @@ pub fn verify_receipt(
     expected_object_format: &str,
     expected_trunk_oid: Option<&str>,
     now: u64,
+    trust: &crate::config::TrustConfig,
 ) -> Result<ReceiptVerdict, ReceiptVerificationError> {
     use forge_flowd_protocol::receipt_canon::ReceiptCanonError;
     let p = &receipt.payload;
@@ -623,6 +624,28 @@ pub fn verify_receipt(
             revoked_at: revoked.revoked_at,
             reason: revoked.reason.clone(),
         });
+    }
+    // A retired key (`trust.retired_receipt_keys`) verifies only under the
+    // explicit `trust.historical_receipts` policy and only for a receipt
+    // created at or before the key retired. A revoked key never gets here.
+    if let Some(retired) = trust
+        .retired_receipt_keys
+        .iter()
+        .find(|k| k.key_id == p.key_id)
+    {
+        if !trust.retired_key_acceptable(&p.key_id, p.created_at) {
+            let detail = if trust.historical_receipts.is_none() {
+                "no trust.historical_receipts policy is set"
+            } else {
+                "the receipt was created after the key retired"
+            };
+            return Err(ReceiptVerificationError::KeyRetired {
+                key_id: retired.key_id.clone(),
+                retired_at: retired.retired_at,
+                created_at: p.created_at,
+                detail: detail.to_string(),
+            });
+        }
     }
     let trusted = project
         .trusted_executors
@@ -843,6 +866,7 @@ pub fn verify_receipt(
 
 /// [`verify_receipt`] plus the protected-gate rule: a receipt that verifies
 /// but was issued by a `developer` install cannot satisfy a protected gate.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_receipt_for_gate(
     receipt: &ExecutionReceipt,
     project: &RegisteredProject,
@@ -851,6 +875,7 @@ pub fn verify_receipt_for_gate(
     expected_trunk_oid: Option<&str>,
     now: u64,
     gate_profile: InstallProfile,
+    trust: &crate::config::TrustConfig,
 ) -> Result<ReceiptVerdict, ReceiptVerificationError> {
     let verdict = verify_receipt(
         receipt,
@@ -859,6 +884,7 @@ pub fn verify_receipt_for_gate(
         expected_object_format,
         expected_trunk_oid,
         now,
+        trust,
     )?;
     if gate_profile == InstallProfile::Protected && !verdict.satisfies_protected {
         return Err(ReceiptVerificationError::InstallProfileNotProtected(

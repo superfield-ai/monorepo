@@ -535,9 +535,15 @@ fn main() -> ExitCode {
             .as_ref()
             .map(|c| c.effective_legacy_listener_mode_at(forge_flowd::config::unix_now()))
             .unwrap_or(forge_flowd::config::LegacyListenerMode::LegacyUid);
-        let (raw_push, repos_root) = loaded_cfg
-            .map(|c| (c.push, c.repos_root))
-            .unwrap_or_else(|| (None, forge_flowd::config::default_repos_root()));
+        let (raw_push, repos_root, trust) = loaded_cfg
+            .map(|c| (c.push, c.repos_root, c.trust))
+            .unwrap_or_else(|| {
+                (
+                    None,
+                    forge_flowd::config::default_repos_root(),
+                    forge_flowd::config::TrustConfig::default(),
+                )
+            });
         // Retained v1 endpoint is explicit, bounded, visibly legacy and cannot share
         // protected credentials or effects that exceed the v2 session path.
         let push = if legacy_mode == forge_flowd::config::LegacyListenerMode::LegacyUid {
@@ -557,6 +563,7 @@ fn main() -> ExitCode {
             install_profile,
             receipt_key: Some(std::sync::Arc::clone(&gate_receipt_key)),
             policy_path: Some(gate_policy_path.clone()),
+            trust,
         }
     };
 

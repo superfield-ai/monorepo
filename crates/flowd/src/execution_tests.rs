@@ -1880,7 +1880,7 @@ fn attempt_succeeded_signs_and_attaches_execution_receipt() {
     assert!(receipt.payload.cleanup_confirmed);
 
     let verdict =
-        crate::receipt::verify_receipt(&receipt, &project_def, &head_oid, "sha1", None, 1010)
+        crate::receipt::verify_receipt(&receipt, &project_def, &head_oid, "sha1", None, 1010, &crate::config::TrustConfig::default())
             .expect("signed receipt must pass gate verification");
     assert!(
         !verdict.satisfies_protected,

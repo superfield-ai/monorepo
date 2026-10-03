@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::TrustConfig;
 use forge_flowd_protocol::{
     AncestryRule, AttemptState, AttemptStatus, AttemptStep, CandidateBinding, ManifestStep,
     OperationId, RegisteredWorkflow, RevokedKey, TrustedExecutor,
@@ -123,7 +124,7 @@ fn verifiable_receipt(key: &ReceiptKey, profile: InstallProfile) -> ExecutionRec
 }
 
 fn verify(receipt: &ExecutionReceipt, project: &RegisteredProject) -> Result<ReceiptVerdict, ReceiptVerificationError> {
-    verify_receipt(receipt, project, SOURCE_OID, "sha1", Some(TRUNK_OID), 215)
+    verify_receipt(receipt, project, SOURCE_OID, "sha1", Some(TRUNK_OID), 215, &TrustConfig::default())
 }
 
 #[test]
@@ -287,18 +288,18 @@ fn policy_bindings_are_checked_against_the_current_project() {
     let receipt = verifiable_receipt(&key, InstallProfile::Protected);
 
     assert!(matches!(
-        verify_receipt(&receipt, &project, SOURCE_OID, "sha1", Some(TRUNK_OID), 210 + 90000),
+        verify_receipt(&receipt, &project, SOURCE_OID, "sha1", Some(TRUNK_OID), 210 + 90000, &TrustConfig::default()),
         Err(ReceiptVerificationError::StaleReceipt { .. })
     ));
     assert!(matches!(
-        verify_receipt(&receipt, &project, SOURCE_OID, "sha1", Some("0000000000000000000000000000000000000000"), 215),
+        verify_receipt(&receipt, &project, SOURCE_OID, "sha1", Some("0000000000000000000000000000000000000000"), 215, &TrustConfig::default()),
         Err(ReceiptVerificationError::TrunkMismatch { .. })
     ));
     // A gate that does not know the trunk yet, or a receipt that bound none,
     // skips the trunk comparison (the merge CAS still checks the live ref).
-    verify_receipt(&receipt, &project, SOURCE_OID, "sha1", None, 215).unwrap();
+    verify_receipt(&receipt, &project, SOURCE_OID, "sha1", None, 215, &TrustConfig::default()).unwrap();
     assert!(matches!(
-        verify_receipt(&receipt, &project, "0000000000000000000000000000000000000000", "sha1", None, 215),
+        verify_receipt(&receipt, &project, "0000000000000000000000000000000000000000", "sha1", None, 215, &TrustConfig::default()),
         Err(ReceiptVerificationError::SourceMismatch { .. })
     ));
 
@@ -336,7 +337,7 @@ fn developer_receipts_cannot_satisfy_a_protected_gate() {
     let dev = verifiable_receipt(&key, InstallProfile::Developer);
     let prot = verifiable_receipt(&key, InstallProfile::Protected);
     let gate = |r: &ExecutionReceipt, g: InstallProfile| {
-        verify_receipt_for_gate(r, &project, SOURCE_OID, "sha1", Some(TRUNK_OID), 215, g)
+        verify_receipt_for_gate(r, &project, SOURCE_OID, "sha1", Some(TRUNK_OID), 215, g, &TrustConfig::default())
     };
     assert!(matches!(
         gate(&dev, InstallProfile::Protected),
@@ -623,4 +624,96 @@ fn hex_decode_for_test(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
+}
+
+/// `trust-rotation-wiring`: the retired-key cases through
+/// `verify_receipt_for_gate`. The golden receipt is created at 210.
+fn gate_with_trust(
+    receipt: &ExecutionReceipt,
+    project: &RegisteredProject,
+    trust: &TrustConfig,
+) -> Result<ReceiptVerdict, ReceiptVerificationError> {
+    verify_receipt_for_gate(
+        receipt,
+        project,
+        SOURCE_OID,
+        "sha1",
+        Some(TRUNK_OID),
+        215,
+        InstallProfile::Protected,
+        trust,
+    )
+}
+
+fn retired_trust(key_id: &str, retired_at: u64, policy: bool) -> TrustConfig {
+    TrustConfig {
+        retired_receipt_keys: vec![crate::config::RetiredReceiptKey {
+            key_id: key_id.to_string(),
+            retired_at,
+        }],
+        historical_receipts: policy.then(|| crate::config::HistoricalReceiptPolicy {
+            reason: "audit of pre-rotation merges".to_string(),
+        }),
+        ..TrustConfig::default()
+    }
+}
+
+#[test]
+fn retired_key_without_a_historical_policy_is_refused() {
+    let key = test_key();
+    let project = sample_project(key.key_id(), &key.public_key_hex());
+    let receipt = verifiable_receipt(&key, InstallProfile::Protected);
+    let created = receipt.payload.created_at;
+    let trust = retired_trust(key.key_id(), created + 1000, false);
+    assert!(matches!(
+        gate_with_trust(&receipt, &project, &trust),
+        Err(ReceiptVerificationError::KeyRetired { .. })
+    ));
+}
+
+#[test]
+fn retired_key_with_policy_accepts_receipts_at_or_before_retirement() {
+    let key = test_key();
+    let project = sample_project(key.key_id(), &key.public_key_hex());
+    let receipt = verifiable_receipt(&key, InstallProfile::Protected);
+    let created = receipt.payload.created_at;
+    let before = retired_trust(key.key_id(), created + 1, true);
+    assert!(gate_with_trust(&receipt, &project, &before).is_ok());
+    let exactly = retired_trust(key.key_id(), created, true);
+    assert!(gate_with_trust(&receipt, &project, &exactly).is_ok());
+}
+
+#[test]
+fn retired_key_with_policy_refuses_receipts_after_retirement() {
+    let key = test_key();
+    let project = sample_project(key.key_id(), &key.public_key_hex());
+    let receipt = verifiable_receipt(&key, InstallProfile::Protected);
+    let created = receipt.payload.created_at;
+    let trust = retired_trust(key.key_id(), created - 1, true);
+    assert!(matches!(
+        gate_with_trust(&receipt, &project, &trust),
+        Err(ReceiptVerificationError::KeyRetired { .. })
+    ));
+}
+
+#[test]
+fn key_not_listed_as_retired_is_unaffected_and_revoked_still_wins() {
+    let key = test_key();
+    let project = sample_project(key.key_id(), &key.public_key_hex());
+    let receipt = verifiable_receipt(&key, InstallProfile::Protected);
+    let other = retired_trust("rk-someone-else", 0, false);
+    assert!(gate_with_trust(&receipt, &project, &other).is_ok());
+
+    // A revoked key is never accepted, even under the historical policy.
+    let mut revoked = project.clone();
+    revoked.revoked_keys.push(RevokedKey {
+        key_id: key.key_id().to_string(),
+        revoked_at: 200,
+        reason: "emergency key rotation".to_string(),
+    });
+    let policy = retired_trust(key.key_id(), u64::MAX, true);
+    assert!(matches!(
+        gate_with_trust(&receipt, &revoked, &policy),
+        Err(ReceiptVerificationError::KeyRevoked { .. })
+    ));
 }
