@@ -239,6 +239,15 @@ pub fn send_gate(
     args: serde_json::Value,
 ) -> Result<String, GateFailure> {
     if config.is_flowd_v1() {
+        // Opt-in v1 retirement: with nothing configured the v1 path is
+        // unchanged. `flowd.v1_downgrade: refuse` requires an unexpired
+        // `flowd.v1_migration_expires_at`, and an expiry that has passed
+        // refuses on its own. Refusal happens before the socket is opened.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        authorize_v1_gate(config, now)?;
         let repo = if let Some(r) = args.get("repo").and_then(|v| v.as_str()) {
             PathBuf::from(r)
         } else {
@@ -262,6 +271,32 @@ pub fn send_gate(
     } else {
         send_gate_v2(config, command, feature_id, args)
     }
+}
+
+/// The v1 gate path's opt-in migration check, with the clock passed in.
+///
+/// Does nothing unless `flowd.v1_downgrade: refuse` is set or a
+/// `flowd.v1_migration_expires_at` is configured (then only an expired one
+/// refuses). The refusal text names the keys.
+pub fn authorize_v1_gate(
+    config: &forge_core::config::Config,
+    now: u64,
+) -> Result<(), GateFailure> {
+    let expiry = config.flowd_v1_migration_expires_at.value;
+    if !config.flowd_v1_refuse.value && expiry.is_none() {
+        return Ok(());
+    }
+    let migration = expiry.map(|expires_at| forge_flowd_client::V1Migration { expires_at });
+    forge_flowd_client::FallbackPolicy::authorize_v1(None, migration, now).map_err(|e| {
+        GateFailure {
+            message: format!(
+                "{e}\n  The v1 unix-socket gate path is retired on this node: set \
+                 flowd.v1_migration_expires_at to a future unix time (global config), remove \
+                 flowd.v1_downgrade: refuse, or set flowd.endpoint to use v2"
+            ),
+            exit_code: forge_core::exit::EXIT_REFUSED,
+        }
+    })
 }
 
 pub fn send_gate_v2(

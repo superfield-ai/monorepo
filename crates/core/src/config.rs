@@ -577,6 +577,12 @@ pub struct FlowdSection {
     pub token: String,
     #[serde(default)]
     pub tls_domain: String,
+    /// Unix seconds the v1 migration period ends; 0 is unset.
+    #[serde(default)]
+    pub v1_migration_expires_at: u64,
+    /// `refuse` or `allow` (default): whether v1 needs an unexpired expiry.
+    #[serde(default)]
+    pub v1_downgrade: String,
 }
 
 /// This node's identity on disk.
@@ -860,6 +866,7 @@ impl GlobalConfig {
     }
 
     fn validate(&self, file: &str) -> Result<(), String> {
+        crate::config_keys::check_v1_downgrade(&self.flowd.v1_downgrade, file)?;
         no_empty_entries(&self.credentials.env, "credentials.env", file)?;
         for name in &self.credentials.env {
             validate_env_pointer(name, "credential pointer", file)?;
@@ -1144,6 +1151,8 @@ pub struct Config {
     pub flowd_credential_file: Resolved<Option<PathBuf>>,
     pub flowd_token: Resolved<Option<String>>,
     pub flowd_tls_domain: Resolved<Option<String>>,
+    pub flowd_v1_migration_expires_at: Resolved<Option<u64>>,
+    pub flowd_v1_refuse: Resolved<bool>,
     // Facts about the resolution rather than keys of it.
     pub project_root: Option<PathBuf>,
     pub project_file: Option<PathBuf>,
@@ -1211,6 +1220,8 @@ impl Default for Config {
             flowd_credential_file: Resolved::default_of(None),
             flowd_token: Resolved::default_of(None),
             flowd_tls_domain: Resolved::default_of(None),
+            flowd_v1_migration_expires_at: Resolved::default_of(None),
+            flowd_v1_refuse: Resolved::default_of(false),
             project_root: None,
             project_file: None,
             global_file: None,
@@ -1623,6 +1634,18 @@ fn apply_global(config: &mut Config, global: &GlobalConfig) {
     if !global.flowd.tls_domain.is_empty() {
         config.flowd_tls_domain = Resolved {
             value: Some(global.flowd.tls_domain.clone()),
+            layer: Layer::Global,
+        };
+    }
+    if global.flowd.v1_migration_expires_at != 0 {
+        config.flowd_v1_migration_expires_at = Resolved {
+            value: Some(global.flowd.v1_migration_expires_at),
+            layer: Layer::Global,
+        };
+    }
+    if global.flowd.v1_downgrade == "refuse" {
+        config.flowd_v1_refuse = Resolved {
+            value: true,
             layer: Layer::Global,
         };
     }
