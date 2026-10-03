@@ -269,10 +269,11 @@ fn push_setup(name: &str, url: &str) -> (PathBuf, PathBuf, GateContext) {
     (log_root, caller, ctx)
 }
 
-/// An https-style remote whose server rejects the credential refuses before
-/// the private clone is touched, naming the remote, the cause and `--no-push`.
+/// An https-style remote whose server rejects the credential no longer
+/// refuses: the gate answers a one-line pending note naming the remote and the
+/// cause, before the private clone is touched.
 #[test]
-fn an_http_remote_that_rejects_authentication_refuses_and_suggests_no_push() {
+fn an_http_remote_that_rejects_authentication_lands_pending() {
     let (url, hits) = stub_http("401 Unauthorized");
     let (log_root, caller, ctx) = push_setup("http-401", &url);
     let probed = crate::push_probe::probe_http_push(&caller, &url);
@@ -281,28 +282,24 @@ fn an_http_remote_that_rejects_authentication_refuses_and_suggests_no_push() {
         "the probe did not see an authentication failure ({probed:?}, {} hits)",
         hits.load(Ordering::SeqCst)
     );
-    let reason = refusal(resolve_gate(
-        request(merge_args(), &caller),
-        &ctx,
-        &log_root,
-        1000,
-        1,
-        0,
-    ));
+    let output = match resolve_gate(request(merge_args(), &caller), &ctx, &log_root, 1000, 1, 0) {
+        GateResponse::Done { output } => output,
+        other => panic!("expected Done, got {other:?}"),
+    };
     assert!(
         hits.load(Ordering::SeqCst) > 0,
         "the remote was never probed"
     );
-    assert!(reason.contains("push credential"), "{reason}");
-    assert!(reason.contains("'arbiter'"), "{reason}");
+    assert!(output.starts_with("push pending"), "{output}");
+    assert!(output.contains("push credential"), "{output}");
+    assert!(output.contains("'arbiter'"), "{output}");
     // The cause is git's own wording and varies by version; the product
-    // guarantees only that a cause is given and that nothing was merged.
-    assert!(reason.contains("was refused ("), "{reason}");
-    assert!(reason.contains("nothing was merged"), "{reason}");
-    assert!(reason.contains("--no-push"), "{reason}");
+    // guarantees only that a cause is given on one line.
+    assert!(output.contains("was refused ("), "{output}");
+    assert_eq!(output.lines().count(), 1, "{output}");
     assert!(
         !ctx.repos_root.exists(),
-        "no private clone may be made before the refusal"
+        "no private clone may be made when the push is skipped"
     );
     std::fs::remove_dir_all(&log_root).ok();
 }

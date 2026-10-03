@@ -239,10 +239,9 @@ fn check_push_credential(
     if crate::push_probe::is_http_remote(&url) {
         return crate::push_probe::probe_http_push(Path::new(caller_repo), &url).map_err(|cause| {
             format!(
-                "the push credential for remote '{}' ({url}) was refused ({cause}); nothing was \
-                 merged. Fix the credential flowd pushes with or merge locally with \
-                 `forgectl merge-feature {} --no-push`",
-                push.remote, request.feature_id
+                "the push credential for remote '{}' ({url}) was refused ({})",
+                push.remote,
+                first_line(&cause)
             )
         });
     }
@@ -262,13 +261,54 @@ fn check_push_credential(
         });
     usable.map_err(|cause| {
         format!(
-            "the push credential {} is unusable ({cause}); nothing was merged. Fix the key \
-             (flowd's push: block in /etc/flowd/config.yaml) or merge locally with \
-             `forgectl merge-feature {} --no-push`",
-            push.key.display(),
-            request.feature_id
+            "the push credential {} is unusable ({cause})",
+            push.key.display()
         )
     })
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or_default().trim()
+}
+
+/// Persist a `Pending` push record for a landing flowd never tried to push.
+/// Best effort: the merge lands locally whether or not the write succeeds.
+fn record_pending_push(
+    ctx: &GateContext,
+    request: &GateRequest,
+    head_sha: &str,
+    expected_trunk_sha: &str,
+    trunk: &str,
+    cause: &str,
+    now: u64,
+) {
+    let Some(durable) = &ctx.durable else {
+        return;
+    };
+    let _ = durable.save_push(&forge_flowd_protocol::PushRecord {
+        push_id: forge_flowd_protocol::OperationId::new(),
+        session_id: request
+            .args
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        project_id: request.project.clone(),
+        feature_id: request.feature_id.clone(),
+        destination_ref: if trunk.starts_with("refs/") {
+            trunk.to_string()
+        } else {
+            format!("refs/heads/{trunk}")
+        },
+        expected_old_oid: expected_trunk_sha.to_string(),
+        new_oid: head_sha.to_string(),
+        decision: "local-landing".to_string(),
+        status: forge_flowd_protocol::PushStatus::Pending,
+        receipt_digest: None,
+        created_at: now,
+        updated_at: now,
+        failure_reason: Some(cause.to_string()),
+    });
 }
 
 /// `merge-feature`'s own extra precondition and its real work — §7.1's first
@@ -323,40 +363,16 @@ fn resolve_merge_feature(
         return GateResponse::Refused { reason, fix: None };
     }
 
-    let Some(push) = ctx.push.as_ref() else {
-        let reason = "this node has no push: configured in /etc/flowd/config.yaml — \
-                       merge-feature cannot push trunk anywhere"
-            .to_string();
-        audit(
-            log_root,
-            uid,
-            pid,
-            request,
-            "error",
-            &reason,
-            Some(policy_entry),
-        );
-        return GateResponse::Error {
-            error_kind: "internal".to_string(),
-            message: reason,
-        };
+    // A missing or unusable push credential never blocks a merge: the push is
+    // a backup, not part of landing work (`merge-lands-without-push-credential`).
+    // Every check that concerns the work below still runs; only the push is
+    // skipped, and the caller lands the merge on its own local trunk.
+    let mut push_unavailable: Option<String> = match ctx.push.as_ref() {
+        None => {
+            Some("this node has no push: section configured, so trunk was not pushed".to_string())
+        }
+        Some(push) => check_push_credential(request, ctx, push).err(),
     };
-
-    // Check the push credential before anything is merged: a key that cannot
-    // be read would otherwise fail only after the private clone and the merge
-    // work (`consumer-first-gate`).
-    if let Err(reason) = check_push_credential(request, ctx, push) {
-        audit(
-            log_root,
-            uid,
-            pid,
-            request,
-            "refused",
-            &reason,
-            Some(policy_entry),
-        );
-        return GateResponse::Refused { reason, fix: None };
-    }
     let reg_project = ctx.registered_projects.get(&request.project);
 
     // A protected gate (this node qualified as protected) always requires a
@@ -533,6 +549,99 @@ fn resolve_merge_feature(
         .unwrap_or_else(|| request.repo.clone());
     let caller_repo_path = PathBuf::from(caller_repo_string);
 
+    let live_policy_check: std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync> = {
+        let policy = ctx.policy.clone();
+        let req_project = request.project.clone();
+        let req_command = request.command.clone();
+        let req_feature = request.feature_id.clone();
+        std::sync::Arc::new(move || {
+            match match_policy(
+                &policy,
+                uid,
+                &req_project,
+                &req_command,
+                &req_feature,
+                _now + started.elapsed().as_secs(),
+            ) {
+                PolicyOutcome::Allowed(_) => Ok(()),
+                PolicyOutcome::Refused(r) => Err(r.reason),
+            }
+        })
+    };
+
+    // The pending landing: flowd pushes nothing, so no private clone is made.
+    // The live checks the push would have run immediately before it run now.
+    let pending = |cause: String, record: bool| -> forge_core::bound::wire::GateResponse {
+        let cause = cause
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Err(e) = live_policy_check() {
+            let reason = format!("pre-merge live policy check failed: {e}");
+            audit(
+                log_root,
+                uid,
+                pid,
+                request,
+                "refused",
+                &reason,
+                Some(policy_entry),
+            );
+            return GateResponse::Refused { reason, fix: None };
+        }
+        if let Some(check) = &receipt_check {
+            if let Err(e) = check() {
+                let reason = format!("pre-merge receipt freshness check failed: {e}");
+                audit(
+                    log_root,
+                    uid,
+                    pid,
+                    request,
+                    "refused",
+                    &reason,
+                    Some(policy_entry),
+                );
+                return GateResponse::Refused { reason, fix: None };
+            }
+        }
+        if record {
+            record_pending_push(
+                ctx,
+                request,
+                head_sha,
+                expected_trunk_sha,
+                trunk,
+                &cause,
+                _now,
+            );
+        }
+        let output = format!(
+            "{}: {cause}; the merge lands on local trunk and `forgectl backup` retries the push",
+            forge_core::bound::wire::PUSH_PENDING_MARKER
+        );
+        audit(
+            log_root,
+            uid,
+            pid,
+            request,
+            "done",
+            &output,
+            Some(policy_entry),
+        );
+        GateResponse::Done { output }
+    };
+    if let Some(cause) = push_unavailable.take() {
+        return pending(cause, true);
+    }
+    let Some(push) = ctx.push.as_ref() else {
+        return pending(
+            "this node has no push: section configured".to_string(),
+            true,
+        );
+    };
+
     let outcome = crate::merge::perform(crate::merge::MergeArgs {
         project: &request.project,
         feature_id: &request.feature_id,
@@ -552,26 +661,8 @@ fn resolve_merge_feature(
         ancestry_rule: reg_project.and_then(|p| p.ancestry_rule),
         protected_destination: reg_project.map(|p| p.protected_destination.as_str()),
         durable: ctx.durable.as_deref(),
-        policy_check: {
-            let policy = ctx.policy.clone();
-            let req_project = request.project.clone();
-            let req_command = request.command.clone();
-            let req_feature = request.feature_id.clone();
-            Some(std::sync::Arc::new(move || {
-                match match_policy(
-                    &policy,
-                    uid,
-                    &req_project,
-                    &req_command,
-                    &req_feature,
-                    _now + started.elapsed().as_secs(),
-                ) {
-                    PolicyOutcome::Allowed(_) => Ok(()),
-                    PolicyOutcome::Refused(r) => Err(r.reason),
-                }
-            }))
-        },
-        receipt_check,
+        policy_check: Some(live_policy_check.clone()),
+        receipt_check: receipt_check.clone(),
         now: Some(_now),
     });
 
@@ -589,6 +680,7 @@ fn resolve_merge_feature(
             );
             GateResponse::Done { output: detail }
         }
+        crate::merge::MergeOutcome::PushPending { cause } => pending(cause, false),
         crate::merge::MergeOutcome::Refused(reason) => {
             audit(
                 log_root,
@@ -707,7 +799,7 @@ fn resolve_release_tag(
         );
     };
     if let Err(reason) = check_push_credential(request, ctx, push) {
-        return refuse(reason);
+        return refuse(format!("{reason}; nothing was tagged"));
     }
     if let Err(reason) = release_evidence_check(request, ctx, head_sha, now) {
         return refuse(reason);
@@ -1258,10 +1350,11 @@ mod tests {
         std::fs::remove_dir_all(&log_root).ok();
     }
 
-    /// `consumer-first-gate` criterion 5: an unusable push key for an ssh
-    /// arbiter refuses before any merge, and suggests `--no-push`.
+    /// An unusable push key for an ssh arbiter no longer refuses: the gate
+    /// answers `done` with a one-line pending note naming the key path, and
+    /// flowd makes no private clone (`merge-lands-without-push-credential`).
     #[test]
-    fn an_unusable_push_key_refuses_before_merging_and_suggests_no_push() {
+    fn an_unusable_push_key_lands_pending_naming_the_key_path() {
         let log_root = scratch_dir("bad-push-key");
         let caller_repo = log_root.join("caller");
         std::fs::create_dir_all(&caller_repo).unwrap();
@@ -1292,23 +1385,22 @@ mod tests {
             "trunk": "main",
         });
         match resolve_gate(req, &ctx, &log_root, 1000, 1, 0) {
-            forge_core::bound::wire::GateResponse::Refused { reason, .. } => {
-                assert!(reason.contains("push credential"), "{reason}");
-                assert!(reason.contains("/nonexistent/push-key"), "{reason}");
-                assert!(reason.contains("--no-push"), "{reason}");
-                assert!(reason.contains("nothing was merged"), "{reason}");
+            forge_core::bound::wire::GateResponse::Done { output } => {
+                assert!(output.starts_with("push pending"), "{output}");
+                assert!(output.contains("/nonexistent/push-key"), "{output}");
+                assert_eq!(output.lines().count(), 1, "{output}");
             }
-            other => panic!("expected Refused, got {other:?}"),
+            other => panic!("expected Done, got {other:?}"),
         }
         assert!(
             !repos_root.exists(),
-            "no private clone may be made before the refusal"
+            "no private clone may be made when the push is skipped"
         );
         std::fs::remove_dir_all(&log_root).ok();
     }
 
     #[test]
-    fn merge_feature_with_a_passing_ledger_line_but_no_push_config_errors() {
+    fn merge_feature_with_a_passing_ledger_line_but_no_push_config_lands_pending() {
         let log_root = scratch_dir("no-push-config");
         crate::ledger::append(
             &log_root,
@@ -1346,14 +1438,11 @@ mod tests {
         });
         let response = resolve_gate(req, &ctx, &log_root, 1000, 1, 0);
         match response {
-            forge_core::bound::wire::GateResponse::Error {
-                error_kind,
-                message,
-            } => {
-                assert_eq!(error_kind, "internal");
-                assert!(message.contains("push"), "{message}");
+            forge_core::bound::wire::GateResponse::Done { output } => {
+                assert!(output.starts_with("push pending"), "{output}");
+                assert!(output.contains("no push"), "{output}");
             }
-            other => panic!("expected Error, got {other:?}"),
+            other => panic!("expected Done, got {other:?}"),
         }
         std::fs::remove_dir_all(&log_root).ok();
     }

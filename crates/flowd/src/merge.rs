@@ -117,6 +117,11 @@ pub enum MergeOutcome {
     /// private-clone directory) — all of them leave the caller's own repo
     /// untouched, which is the property this outcome exists to preserve.
     Error(String),
+    /// The push did not happen or failed without touching the destination:
+    /// flowd's candidate was not published, the caller lands the merge on its
+    /// local trunk, and the push is recorded as `Pending`
+    /// (`merge-lands-without-push-credential`). `cause` is one line.
+    PushPending { cause: String },
 }
 
 /// Run one `git` subprocess with `push.key` wired in for any SSH remote —
@@ -278,7 +283,12 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
     let repo_dir = args.repos_root.join(args.project);
     let remote_url = discover_remote_url(args.caller_repo, &args.push.remote);
     if let Err(e) = ensure_clone(&repo_dir, &args.push.remote, &remote_url) {
-        return MergeOutcome::Error(e);
+        let cause = format!(
+            "could not prepare flowd's clone of {}: {e}",
+            args.push.remote
+        );
+        save_pending(&args, args.head_sha, &full_dest_ref, &cause);
+        return MergeOutcome::PushPending { cause };
     }
 
     // Refresh the private clone's own remote URL every time — an operator
@@ -290,7 +300,9 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         None,
     );
     if let Err(e) = git(&repo_dir, &["fetch", &args.push.remote], Some(args.push)) {
-        return MergeOutcome::Error(format!("fetch from {} failed: {e}", args.push.remote));
+        let cause = format!("fetch from {} failed: {e}", args.push.remote);
+        save_pending(&args, args.head_sha, &full_dest_ref, &cause);
+        return MergeOutcome::PushPending { cause };
     }
 
     // Fetch the feature exact sha straight from the caller's own repo path —
@@ -563,15 +575,13 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
             ));
         }
         forge_git::DestinationState::Unknown => {
-            settle(
-                PushStatus::Failed,
-                Some("destination unreadable before push; nothing was pushed".to_string()),
-            );
-            cleanup();
-            return MergeOutcome::Error(format!(
+            let cause = format!(
                 "could not read {}/{} to verify the expected old ref; nothing was pushed",
                 args.push.remote, args.trunk
-            ));
+            );
+            settle(PushStatus::Pending, Some(cause.clone()));
+            cleanup();
+            return MergeOutcome::PushPending { cause };
         }
     }
 
@@ -609,11 +619,14 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
                     MergeOutcome::Done { new_trunk_sha }
                 }
                 forge_git::DestinationState::Untouched => {
-                    settle(PushStatus::Failed, Some(push_err.clone()));
-                    MergeOutcome::Error(format!(
-                        "push to {}/{} was rejected: {push_err}. Run `forgectl sync-all {}` and retry.",
-                        args.push.remote, args.trunk, args.feature_id
-                    ))
+                    let cause = format!(
+                        "push to {}/{} failed: {}",
+                        args.push.remote,
+                        args.trunk,
+                        push_err.lines().next().unwrap_or_default().trim()
+                    );
+                    settle(PushStatus::Pending, Some(cause.clone()));
+                    MergeOutcome::PushPending { cause }
                 }
                 forge_git::DestinationState::Moved(moved) => {
                     settle(
@@ -654,6 +667,30 @@ fn remote_oid(repo_dir: &Path, remote: &str, dest_ref: &str, push: &PushConfig) 
     git(repo_dir, &["ls-remote", remote, dest_ref], Some(push))
         .ok()
         .and_then(|out| forge_git::parse_ls_remote(&out, dest_ref))
+}
+
+/// Record a push that never reached the pre-push intent step as `Pending`.
+/// Best effort: the merge lands locally whether or not this write succeeds.
+fn save_pending(args: &MergeArgs, new_oid: &str, dest_ref: &str, cause: &str) {
+    let Some(durable) = args.durable else {
+        return;
+    };
+    let now = args.now.unwrap_or_default();
+    let _ = durable.save_push(&PushRecord {
+        push_id: OperationId::new(),
+        session_id: args.session_id.clone().unwrap_or_default(),
+        project_id: args.project.to_string(),
+        feature_id: args.feature_id.to_string(),
+        destination_ref: dest_ref.to_string(),
+        expected_old_oid: args.expected_trunk_sha.to_string(),
+        new_oid: new_oid.to_string(),
+        decision: "local-landing".to_string(),
+        status: PushStatus::Pending,
+        receipt_digest: args.receipt_digest.clone(),
+        created_at: now,
+        updated_at: now,
+        failure_reason: Some(cause.to_string()),
+    });
 }
 
 enum Settled {
@@ -969,6 +1006,7 @@ mod tests {
             MergeOutcome::Done { new_trunk_sha } => new_trunk_sha,
             MergeOutcome::Refused(r) => panic!("expected Done, got Refused: {r}"),
             MergeOutcome::Error(e) => panic!("expected Done, got Error: {e}"),
+            MergeOutcome::PushPending { cause } => panic!("expected Done, got pending: {cause}"),
         };
         let remote_main = sh(&fleet.bare, &["rev-parse", "main"]);
         assert_eq!(

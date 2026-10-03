@@ -842,3 +842,75 @@
             Some("auth".to_string())
         );
     }
+
+    // --- `merge-lands-without-push-credential`: a pending push is not a refusal ---
+
+    /// A `--forge` stand-in that behaves the way `forgectl merge-feature` now
+    /// does when the node has no usable push credential: the merge landed on
+    /// local trunk, the push is recorded as pending, one line says so, exit 0.
+    fn pending_push_forge(dir: &Path, exit_code: i32) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let script = dir.join("forge.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  merge-feature)\n    echo 'Merged auth (feature/auth) into main. Branch deleted.'\n    echo 'push pending: the push credential /k is unusable (missing); the merge lands on local trunk and `forgectl backup` retries the push'\n    exit {exit_code} ;;\n  *) exit 0 ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.display().to_string()
+    }
+
+    #[test]
+    fn a_merge_whose_push_is_pending_is_progress_not_a_refusal() {
+        let store = TempStore::new("pending-push-merge");
+        let forge = pending_push_forge(&store.path().join("bin"), 0);
+        let cfg = DispatchConfig {
+            vendor: "v".to_string(),
+            flow: "f".to_string(),
+            forge,
+            merge: true,
+            worktree: false,
+            allow_unsandboxed: true,
+            max_steps: 1,
+            timeout: 10,
+            verbose: false,
+            stall_timeout_secs: 300,
+        };
+        let db_path = store.path().join("plan");
+        assert!(
+            attempt_merge(&cfg, &db_path, "auth").is_ok(),
+            "a pending push must not park or stop the loop"
+        );
+        assert!(
+            matches!(
+                attempt_merge_only(&cfg, &db_path, "auth"),
+                DispatchOutcome::Progressed
+            ),
+            "a pending push is a progressed merge"
+        );
+    }
+
+    /// The same stand-in exiting non-zero is still a failure: the pending
+    /// line alone never reads as success.
+    #[test]
+    fn a_non_zero_merge_with_a_pending_line_still_fails() {
+        let store = TempStore::new("pending-push-merge-nonzero");
+        let forge = pending_push_forge(&store.path().join("bin"), 1);
+        let cfg = DispatchConfig {
+            vendor: "v".to_string(),
+            flow: "f".to_string(),
+            forge,
+            merge: true,
+            worktree: false,
+            allow_unsandboxed: true,
+            max_steps: 1,
+            timeout: 10,
+            verbose: false,
+            stall_timeout_secs: 300,
+        };
+        let db_path = store.path().join("plan");
+        assert!(attempt_merge(&cfg, &db_path, "auth").is_err());
+    }

@@ -644,6 +644,46 @@ pub fn git_is_linked_worktree() -> bool {
     dir.stdout.trim() != common.stdout.trim()
 }
 
+/// Where a landed-but-unpushed trunk is recorded: one file in the repository's
+/// common git directory, shared by every linked worktree
+/// (`merge-lands-without-push-credential`).
+fn pending_push_path() -> Option<std::path::PathBuf> {
+    let common = run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    if !common.exit_ok {
+        return None;
+    }
+    Some(std::path::PathBuf::from(common.stdout.trim()).join("forgectl-push-pending"))
+}
+
+/// Record that `trunk` holds `sha` locally and the push of it is pending.
+/// One line, `<trunk>\t<sha>\t<cause>`; a later landing replaces it.
+pub fn record_pending_push(trunk: &str, sha: &str, cause: &str) -> Result<(), String> {
+    let path = pending_push_path().ok_or("not inside a git repository")?;
+    let cause = cause.lines().next().unwrap_or_default();
+    std::fs::write(&path, format!("{trunk}\t{sha}\t{cause}\n")).map_err(|e| e.to_string())
+}
+
+/// The recorded pending push as `(trunk, sha, cause)`, if there is one.
+pub fn pending_push() -> Option<(String, String, String)> {
+    let text = std::fs::read_to_string(pending_push_path()?).ok()?;
+    let mut parts = text.trim_end().splitn(3, '\t');
+    Some((
+        parts.next()?.to_string(),
+        parts.next()?.to_string(),
+        parts.next().unwrap_or_default().to_string(),
+    ))
+}
+
+/// Clear the pending-push record. Absent is not an error.
+pub fn clear_pending_push() {
+    if let Some(path) = pending_push_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// The multi-step git operation currently in progress, if any. Capturing on
 /// top of a half-finished merge or rebase would commit conflict markers and
 /// strand the operation, so callers refuse instead.
