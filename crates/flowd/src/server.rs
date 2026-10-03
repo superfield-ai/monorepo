@@ -599,6 +599,40 @@ fn resolve_run_step(
         None
     };
 
+    // `secret-identity-delivery-wiring`: the v1 path has no execution
+    // profile, so the combined request is checked against the unprofiled
+    // default (`allow_network_with_secrets` off). It runs before any secret
+    // source is read and before anything is registered or written.
+    {
+        let effective_network = if granted.network() {
+            grants.egress_network.as_str()
+        } else {
+            request
+                .sandbox
+                .as_ref()
+                .map_or("none", |s| s.network.as_str())
+        };
+        let unprofiled = crate::profile_limits::ExecutionProfile {
+            name: crate::profile_limits::UNPROFILED.to_string(),
+            ..crate::profile_limits::ci_small()
+        };
+        // An ungranted secret is refused by name further down; judging grants
+        // here reads no source.
+        let all_granted = secrets::all_granted(
+            &request.step_id,
+            &request.project,
+            &request.secrets,
+            &grants.secret_grants,
+        );
+        if let Err(reason) = crate::secret_delivery::check_network_secrets(
+            &unprofiled,
+            effective_network,
+            !request.secrets.is_empty() && all_granted,
+        ) {
+            return RunStepResponse::Refused { reason, fix: None };
+        }
+    }
+
     // `flowd-secrets`, criterion 3: resolving `secrets` against
     // `secret_grants` is part of the same combined step as capabilities/
     // network above — "any miss → refused", ahead of the sandbox-null check
@@ -1006,6 +1040,8 @@ mod grants_inventory_tests;
 mod release_tests;
 #[cfg(test)]
 mod revocation_tests;
+#[cfg(test)]
+mod secret_network_tests;
 #[cfg(test)]
 mod session_binding_tests;
 #[cfg(test)]

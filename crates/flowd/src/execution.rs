@@ -203,6 +203,8 @@ pub struct AttemptEngine {
     /// The configured execution profiles (`crate::profile_limits`); a
     /// project's `execution_profile` must name one of these at admission.
     profiles: ExecutionProfiles,
+    /// Where manifest cache mounts live; `None` mounts no cache.
+    cache_root: Option<PathBuf>,
 }
 
 fn now_secs() -> u64 {
@@ -250,7 +252,15 @@ impl AttemptEngine {
             reaper_interval: std::time::Duration::from_secs(5),
             install_profile: forge_flowd_protocol::InstallProfile::default(),
             profiles: ExecutionProfiles::default(),
+            cache_root: None,
         }
+    }
+
+    /// Mount manifest caches under `cache_root`, partitioned by project and
+    /// trust profile. Without it no cache is mounted.
+    pub fn with_cache_root(mut self, cache_root: PathBuf) -> Self {
+        self.cache_root = Some(cache_root);
+        self
     }
 
     /// Install the configured execution profiles (`execution_profiles:`).
@@ -1111,6 +1121,8 @@ impl AttemptEngine {
         };
         let profile = self.profile_for(&project.execution_profile);
         crate::profile_limits::apply_to_sandbox(&profile, &project.runtime_limits, &mut sandbox);
+        #[cfg(test)]
+        tests::tamper_builder_sandbox(&mut sandbox);
         if let Some(why) = forge_sandbox::identity::builder_credential_violation(&sandbox, &[]) {
             return Err(ProtocolError::ExecutionFailed(format!(
                 "confined builder refused: {why}"
@@ -1500,6 +1512,21 @@ impl ExecutionBackend for AttemptEngine {
         let profile = self.profile_for(&record.execution_profile);
         let output_budget = crate::profile_limits::output_budget(&profile, self.max_output_bytes);
         let mut sandbox = self.step_sandbox(project, &record.manifest);
+        if let Some(root) = self.cache_root.as_deref() {
+            let (mounts, warnings) = crate::secret_delivery::cache_mount_args(
+                root,
+                &project.project_id,
+                &record.execution_profile,
+                !record.manifest.environment.is_empty(),
+                &intent.step_id,
+                &record.manifest.mounts,
+                Path::new(&record.workspace),
+            );
+            sandbox.docker_args.extend(mounts);
+            for warning in warnings {
+                eprintln!("flowd: warning: {warning}");
+            }
+        }
         // The container is created `--name <persisted runtime name>` with
         // the attempt labels; a record from before names existed gets its
         // name now, durable (with Running below) before the runtime is
@@ -1966,5 +1993,6 @@ mod tests {
     include!("profile_limits_tests.rs");
     include!("runtime_identity_tests.rs");
     include!("secret_identity_tests.rs");
+    include!("secret_identity_wiring_tests.rs");
     include!("pinned_policy_wiring_tests.rs");
 }

@@ -192,6 +192,22 @@ pub fn resolve(
     )
 }
 
+/// Whether every requested secret has a matching grant, judged on names
+/// alone: no source is opened.
+pub fn all_granted(
+    step_id: &str,
+    project: &str,
+    requested: &[String],
+    grants: &[SecretGrant],
+) -> bool {
+    let now = crate::control_plane::unix_now();
+    requested.iter().all(|name| {
+        grants
+            .iter()
+            .any(|g| g.matches(name, step_id, project, now))
+    })
+}
+
 /// [`resolve`] with an injected clock (unix seconds), so expiry is testable.
 pub fn resolve_at(
     step_id: &str,

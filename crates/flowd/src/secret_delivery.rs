@@ -234,3 +234,33 @@ pub fn trust_partition(profile_name: &str, has_secrets: bool) -> String {
 pub fn partitioned_cache_root(root: &Path, project: &str, trust: &str) -> PathBuf {
     forge_core::cache::partition_root(root, project, trust)
 }
+
+/// The `-v` arguments for a manifest step's cache mounts, rooted in the
+/// step's trust partition. A directory that cannot be created is skipped
+/// with a warning; it never fails the step.
+pub fn cache_mount_args(
+    cache_root: &Path,
+    project: &str,
+    profile_name: &str,
+    has_secrets: bool,
+    step_id: &str,
+    mounts: &[forge_flowd_protocol::CacheMount],
+    workdir: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let root = partitioned_cache_root(
+        cache_root,
+        project,
+        &trust_partition(profile_name, has_secrets),
+    );
+    // A registered mount names a cache and the container path it appears at;
+    // its key is the default (empty) one.
+    let mounts: Vec<forge_core::cache::CacheMount> = mounts
+        .iter()
+        .map(|m| forge_core::cache::CacheMount {
+            name: m.name.clone(),
+            key: String::new(),
+            paths: vec![m.path.clone()],
+        })
+        .collect();
+    forge_core::cache::prepare_mounts(&root, step_id, &mounts, workdir)
+}
