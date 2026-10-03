@@ -571,7 +571,7 @@ fn explicit_env_and_identity_free_profiles_keep_env_delivery() {
     assert_eq!(parse_profile("secret_delivery: file\n").secret_delivery, SecretDelivery::File);
     for p in ExecutionProfiles::builtin().names() {
         assert_eq!(
-            ExecutionProfiles::builtin().get(&p).unwrap().secret_delivery,
+            ExecutionProfiles::builtin().get(p).unwrap().secret_delivery,
             SecretDelivery::Env
         );
     }
