@@ -35,7 +35,12 @@ pub fn write_job_evidence_result(
 ) -> Result<bool, String> {
     // Nothing is owed without a readable policy and a key: stop before any
     // run state is read, so those runs behave exactly as before.
-    if key.is_none() || forge_core::executor_trust::read_policy(store).ok().flatten().is_none() {
+    if key.is_none()
+        || forge_core::executor_trust::read_policy(store)
+            .ok()
+            .flatten()
+            .is_none()
+    {
         return Ok(false);
     }
     let (graph, state) = load_run_state(request)?;

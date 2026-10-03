@@ -70,7 +70,12 @@ fn generation_of(printed: &str) -> u64 {
     printed
         .split("generation ")
         .nth(1)
-        .and_then(|rest| rest.trim_end().trim_end_matches('.').split_whitespace().next())
+        .and_then(|rest| {
+            rest.trim_end()
+                .trim_end_matches('.')
+                .split_whitespace()
+                .next()
+        })
         .and_then(|n| n.trim_end_matches('.').parse().ok())
         .unwrap_or_else(|| panic!("no generation in: {printed}"))
 }

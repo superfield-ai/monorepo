@@ -4,12 +4,12 @@
 
 use super::*;
 use crate::exec::CiExecResult;
+use crate::exec::RunCost;
 use crate::job_driver::{run_job_workflow_with, JobStepExecutor, StepContext, StepResult};
 use forge_core::executor_trust::{
     merge_blockers_at, set_bindings, trust_executor, JOB_EVIDENCE_REFUSED,
 };
 use forge_core::plan::results::{read_step_result, WORKFLOW_NAME};
-use crate::exec::RunCost;
 use forge_core::FlowStep;
 use forge_flowd_protocol::TrustedExecutor;
 use std::path::PathBuf;
@@ -209,7 +209,14 @@ fn no_policy_no_key_or_a_pinned_manifest_writes_nothing() {
     assert!(env.written().is_none(), "no key");
     // A policy that pins a manifest.
     let pinned = format!("sha256:{}", "2".repeat(64));
-    set_bindings(&env.store, "", &pinned, 0, &forge_core::node::Signer::default()).unwrap();
+    set_bindings(
+        &env.store,
+        "",
+        &pinned,
+        0,
+        &forge_core::node::Signer::default(),
+    )
+    .unwrap();
     assert_eq!(env.run(Some(&key), None).0, Ok(false));
     assert!(env.written().is_none(), "pinned manifest");
 }

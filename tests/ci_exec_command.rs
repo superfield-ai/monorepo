@@ -754,12 +754,7 @@ fn result_files(store: &Path) -> Vec<PathBuf> {
 }
 
 /// Read the single written `ci` result back and the gate's verdict on it.
-fn written_result(
-    store: &Path,
-) -> (
-    forge_core::plan::results::StepResultFile,
-    Vec<&'static str>,
-) {
+fn written_result(store: &Path) -> (forge_core::plan::results::StepResultFile, Vec<&'static str>) {
     let files = result_files(store);
     assert_eq!(files.len(), 1, "exactly one result: {files:?}");
     let text = std::fs::read_to_string(&files[0]).unwrap();
@@ -786,11 +781,18 @@ fn a_job_workflow_with_a_policy_and_a_key_writes_evidence_the_gate_judges() {
     let head = node.head();
     let (store, key) = plan_with_key(&node, "a", true);
     let args = ["--sha", &head, "--step", "-", "--image", TEST_IMAGE];
-    let envs = [("FORGECTL_DB", store.as_path()), ("FORGECTL_RECEIPT_KEY", key.as_path())];
+    let envs = [
+        ("FORGECTL_DB", store.as_path()),
+        ("FORGECTL_RECEIPT_KEY", key.as_path()),
+    ];
 
     let out = node.ci_exec_env(JOB_GREEN, &args, &envs);
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
-    assert!(stdout(&out).contains("conclusion=success"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("conclusion=success"),
+        "{}",
+        stdout(&out)
+    );
     let (file, blockers) = written_result(&store);
     assert!(file.job_evidence.is_some());
     assert_eq!(file.step, "ci");
@@ -801,7 +803,11 @@ fn a_job_workflow_with_a_policy_and_a_key_writes_evidence_the_gate_judges() {
     // A different workflow text is a different run, and a red required job.
     let out = node.ci_exec_env(JOB_RED, &args, &envs);
     assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
-    assert!(stdout(&out).contains("conclusion=failure"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("conclusion=failure"),
+        "{}",
+        stdout(&out)
+    );
     let (file, blockers) = written_result(&store);
     assert!(!file.conclusion.is_success(), "the file matches the run");
     assert_eq!(blockers, vec!["executor-job-evidence-refused"]);
@@ -827,7 +833,12 @@ fn a_job_workflow_with_no_policy_or_no_key_changes_nothing() {
             .join(" ")
     };
     let baseline = node.ci_exec(JOB_GREEN, &args);
-    assert_eq!(baseline.status.code(), Some(0), "stderr={}", stderr(&baseline));
+    assert_eq!(
+        baseline.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr(&baseline)
+    );
 
     // No policy, with a key and a store.
     let (store, key) = plan_with_key(&node, "nopolicy", false);
@@ -835,12 +846,19 @@ fn a_job_workflow_with_no_policy_or_no_key_changes_nothing() {
     let out = node.ci_exec_env(
         JOB_GREEN,
         &args,
-        &[("FORGECTL_DB", store.as_path()), ("FORGECTL_RECEIPT_KEY", key.as_path())],
+        &[
+            ("FORGECTL_DB", store.as_path()),
+            ("FORGECTL_RECEIPT_KEY", key.as_path()),
+        ],
     );
     assert_eq!(out.status.code(), baseline.status.code());
     assert_eq!(shape(&out), shape(&baseline));
     assert_eq!(stderr(&out), stderr(&baseline));
-    assert_eq!(tree(&store), before, "no policy: the plan store is untouched");
+    assert_eq!(
+        tree(&store),
+        before,
+        "no policy: the plan store is untouched"
+    );
 
     // A policy, with a store and no key.
     let (store2, _) = plan_with_key(&node, "nokey", true);
@@ -850,7 +868,6 @@ fn a_job_workflow_with_no_policy_or_no_key_changes_nothing() {
     assert_eq!(shape(&out), shape(&baseline));
     assert_eq!(tree(&store2), before, "no key: the plan store is untouched");
 }
-
 
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_81966172() {
