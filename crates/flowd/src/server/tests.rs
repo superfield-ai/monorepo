@@ -191,6 +191,7 @@ fn base_request(
         sha: String::new(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
+        group: String::new(),
         dry_run: false,
         session_token: None,
     }

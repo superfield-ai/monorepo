@@ -50,6 +50,11 @@ pub struct RunLedgerLine {
     /// omitted when unknown: a line written by an older flowd has no such key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_source: Option<String>,
+    /// `product-release-tags-sender`: the plan group the run was for. Appended
+    /// last and omitted when unknown, so a line an older flowd wrote still
+    /// parses and never satisfies a group-scoped check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// Append `line` to `<log_root>/runs.jsonl`, creating the file (mode `0600`,
@@ -114,6 +119,31 @@ pub fn has_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash:
             return false;
         };
         value.get("project").and_then(|v| v.as_str()) == Some(project)
+            && value.get("sha").and_then(|v| v.as_str()) == Some(sha)
+            && value.get("workflow_hash").and_then(|v| v.as_str()) == Some(workflow_hash)
+            && value.get("exit_code").and_then(|v| v.as_i64()) == Some(0)
+    })
+}
+
+/// Like [`has_passing_run`], and the line must also have been recorded for
+/// `group`. A line with no group (written by an older flowd, or by a caller
+/// that named none) never matches: a release is for one group's gate.
+pub fn has_passing_run_for_group(
+    log_root: &Path,
+    project: &str,
+    group: &str,
+    sha: &str,
+    workflow_hash: &str,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(log_root.join("runs.jsonl")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        value.get("group").and_then(|v| v.as_str()) == Some(group)
+            && value.get("project").and_then(|v| v.as_str()) == Some(project)
             && value.get("sha").and_then(|v| v.as_str()) == Some(sha)
             && value.get("workflow_hash").and_then(|v| v.as_str()) == Some(workflow_hash)
             && value.get("exit_code").and_then(|v| v.as_i64()) == Some(0)
@@ -251,6 +281,7 @@ mod tests {
             profile: Default::default(),
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: None,
+            group: None,
         };
         append(&dir, &line).unwrap();
         let text = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
@@ -285,6 +316,7 @@ mod tests {
             profile: Default::default(),
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: None,
+            group: None,
         };
         append(&dir, &line("run-1")).unwrap();
         append(&dir, &line("run-2")).unwrap();
@@ -315,6 +347,7 @@ mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: None,
             },
         )
         .unwrap();
@@ -345,6 +378,7 @@ mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: None,
             },
         )
         .unwrap();
@@ -375,6 +409,7 @@ mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: None,
             },
         )
         .unwrap();

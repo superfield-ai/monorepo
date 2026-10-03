@@ -311,6 +311,7 @@ capability_families! {
         SetCi,
         SetReview,
         MergeFeature,
+        ReleaseTag,
         SetDefaultBranch,
         Import,
     ],

@@ -188,6 +188,7 @@ fn gate_command_name(command: &Commands) -> &'static str {
         Commands::SetCi { .. } => "set-ci",
         Commands::SetReview { .. } => "set-review",
         Commands::MergeFeature { .. } => "merge-feature",
+        Commands::ReleaseTag { .. } => "release-tag",
         Commands::SetDefaultBranch { .. } => "set-default-branch",
         Commands::Import { .. } => "import",
         other => unreachable!(
@@ -206,6 +207,7 @@ fn gate_feature_id(command: &Commands) -> String {
         Commands::SetCi { id, .. } => id.clone(),
         Commands::SetReview { id, .. } => id.clone(),
         Commands::MergeFeature { id, .. } => id.clone(),
+        Commands::ReleaseTag { group, .. } => group.clone(),
         Commands::SetDefaultBranch { .. } => String::new(),
         Commands::Import { .. } => String::new(),
         other => unreachable!(
@@ -371,6 +373,10 @@ pub fn send_gate_v2(
                 GateAction::SetDefaultBranch { branch }
             }
             "import" => GateAction::Import { data: args.clone() },
+            "release-tag" => GateAction::ReleaseTag {
+                feature_id: feature_id.to_string(),
+                args: args.clone(),
+            },
             other => {
                 return Err(GateFailure {
                     message: format!("unknown gate command: {other}"),
@@ -430,8 +436,10 @@ pub fn gate_precheck(
     // it straight into the same `Commands::MergeFeature` arm), so it needs
     // the plan-store data `merge-feature` itself needs and is deferred the
     // same way, for the same reason.
-    if matches!(command, Commands::MergeFeature { .. })
-        || matches!(
+    if matches!(
+        command,
+        Commands::MergeFeature { .. } | Commands::ReleaseTag { .. }
+    ) || matches!(
             command,
             Commands::Pr {
                 command: crate::PrCommands::Merge { .. }

@@ -125,6 +125,10 @@ pub struct RunStepArgs<'a> {
     /// The config file `workflow_hash` came from, for the same ledger line;
     /// empty when unknown.
     pub workflow_source: &'a str,
+    /// The plan group this run was for, recorded in the run ledger so a
+    /// group's release tag can require its own group's green line
+    /// (`product-release-tags-sender`); empty when unknown.
+    pub group: &'a str,
 }
 
 /// One finished, already-scrubbed run — `docs/technical/daemon.md` §4's
@@ -255,6 +259,11 @@ pub mod wire {
         /// it, and an empty value is never written to the ledger.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         pub workflow_source: String,
+        /// `product-release-tags-sender`: the plan group the run was for,
+        /// recorded in the run ledger. Optional on the wire: an older client
+        /// omits it, and an empty value is never written to the ledger.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub group: String,
         /// `workctl-flow-show-dry-run`: when true, flowd performs only the
         /// first three steps of its real `run_step` sequence (peer check,
         /// capability/secret/network grant resolution, building the
@@ -736,6 +745,7 @@ pub fn run_step(
         sha: args.sha.to_string(),
         workflow_hash: args.workflow_hash.to_string(),
         workflow_source: args.workflow_source.to_string(),
+        group: args.group.to_string(),
         dry_run: false,
         session_token: None,
     };
@@ -848,6 +858,7 @@ pub fn dry_run(
         sha: String::new(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
+        group: String::new(),
         dry_run: true,
         session_token: None,
     };
@@ -1076,6 +1087,7 @@ mod tests {
             sha: "",
             workflow_hash: "",
             workflow_source: "",
+            group: "",
         }
     }
 

@@ -127,6 +127,9 @@ pub struct TagArgs<'a> {
     pub group: &'a str,
     pub version: &'a str,
     pub commit: &'a str,
+    /// The trunk branch the tagged commit must already be on, checked against
+    /// the tip of flowd's own private clone of the remote.
+    pub trunk: &'a str,
     pub workflow_hash: &'a str,
     pub caller_repo: &'a Path,
     pub repos_root: &'a Path,
@@ -181,6 +184,15 @@ pub fn perform_tag(args: TagArgs) -> TagOutcome {
         return TagOutcome::Refused(format!(
             "release commit {:?} must be a full commit id",
             args.commit
+        ));
+    }
+    let trunk_ref = format!("refs/heads/{}", args.trunk);
+    if args.trunk.is_empty()
+        || git(Path::new("."), &["check-ref-format", &trunk_ref], None).is_err()
+    {
+        return TagOutcome::Refused(format!(
+            "release request must name a valid trunk branch, got {:?}",
+            args.trunk
         ));
     }
     let tag = tag_name(args.group, args.version);
@@ -247,6 +259,37 @@ pub fn perform_tag(args: TagArgs) -> TagOutcome {
                 return TagOutcome::Refused(format!(
                     "{} is not a commit flowd can resolve to itself",
                     args.commit
+                ));
+            }
+            // The tagged commit must already be on trunk: a green commit on a
+            // side branch is not a release. Judged against the tip flowd
+            // itself just fetched, never against the caller's word.
+            let trunk_tip_ref = format!("refs/remotes/{}/{}", args.push.remote, args.trunk);
+            if let Err(e) = git(
+                &repo,
+                &[
+                    "fetch",
+                    &args.push.remote,
+                    &format!("+{trunk_ref}:{trunk_tip_ref}"),
+                ],
+                Some(args.push),
+            ) {
+                return TagOutcome::Error(format!(
+                    "could not read trunk {} on {}; nothing was pushed: {e}",
+                    args.trunk, args.push.remote
+                ));
+            }
+            let on_trunk = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["merge-base", "--is-ancestor", args.commit, &trunk_tip_ref])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !on_trunk {
+                return TagOutcome::Refused(format!(
+                    "commit {} is not reachable from trunk {} on {}; nothing was tagged",
+                    args.commit, args.trunk, args.push.remote
                 ));
             }
             if let Some(check) = &args.policy_check {
@@ -385,6 +428,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn green(f: &Fleet, sha: &str, hash: &str) {
+        green_for(f, "web", sha, hash)
+    }
+
+    pub(crate) fn green_for(f: &Fleet, group: &str, sha: &str, hash: &str) {
         crate::ledger::append(
             &f.root.join("logs"),
             &crate::ledger::RunLedgerLine {
@@ -402,6 +449,7 @@ pub(crate) mod tests {
                 profile: Default::default(),
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
+                group: Some(group.to_string()),
             },
         )
         .unwrap();
@@ -441,6 +489,7 @@ pub(crate) mod tests {
             repo: f.caller.display().to_string(),
             args: serde_json::json!({
                 "group": group, "version": version, "head_sha": sha, "workflow_hash": hash,
+                "trunk": "main",
             }),
             session_token: None,
         }
