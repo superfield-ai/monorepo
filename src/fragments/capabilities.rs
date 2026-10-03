@@ -865,6 +865,9 @@ fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overri
 pub struct BackupReport {
     branch: String,
     outcome: forge_git::PushOutcome,
+    /// A pending push record (from a merge that landed locally without
+    /// pushing) was cleared by this push.
+    cleared: bool,
 }
 
 impl BackupReport {
@@ -873,6 +876,9 @@ impl BackupReport {
     /// operator to re-run git by hand just to find out why.
     pub fn message(&self) -> String {
         match &self.outcome {
+            forge_git::PushOutcome::Pushed if self.cleared => {
+                format!("pushed origin/{}; the pending push is cleared", self.branch)
+            }
             forge_git::PushOutcome::Pushed => format!("pushed origin/{}", self.branch),
             forge_git::PushOutcome::NoRemote => format!(
                 "no 'origin' remote configured — nothing to push {} to",
@@ -951,6 +957,20 @@ pub fn backup(db: &Database, branch: Option<String>) -> BackupReport {
     } else {
         forge_git::git_push_to_origin(&branch)
     };
-    BackupReport { branch, outcome }
+    // A pushed trunk settles a landing whose push was pending.
+    let mut cleared = false;
+    if matches!(outcome, forge_git::PushOutcome::Pushed) && branch == trunk {
+        if let Some((pending_trunk, _, _)) = forge_git::pending_push() {
+            if pending_trunk == branch {
+                forge_git::clear_pending_push();
+                cleared = true;
+            }
+        }
+    }
+    BackupReport {
+        branch,
+        outcome,
+        cleared,
+    }
 }
 

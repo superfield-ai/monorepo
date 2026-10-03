@@ -187,15 +187,11 @@ fn merge_feature_no_push_flag_skips_push_even_with_origin() {
     let _ = std::fs::remove_dir_all(&origin);
 }
 
-/// `docs/technical/daemon.md` §8: a node with no `push:` configured cannot
-/// perform a real `merge-feature` at all — there is no more silent
-/// "single-node, no origin, stays local" fallback the way the pre-flowd
-/// implementation had. flowd refuses cleanly (`error{internal}`, naming the
-/// missing config), and nothing about the caller's repo or plan store
-/// changes.
+/// `merge-lands-without-push-credential`: a node with no `push:` configured
+/// still lands the merge on the local trunk; the push is recorded as pending.
 #[test]
 
-fn merge_feature_without_a_push_config_fails_cleanly_and_merges_nothing() {
+fn merge_feature_without_a_push_config_still_lands_on_local_trunk() {
     let _guard = lock_cwd();
 
     let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-no-push-config-test", "a");
@@ -224,22 +220,15 @@ fn merge_feature_without_a_push_config_fails_cleanly_and_merges_nothing() {
         )
     });
 
-    assert!(
-        !outcome.is_dirty(),
-        "a merge flowd could not perform must not be reported as a change"
-    );
-
-    assert_ne!(
+    assert!(outcome.is_dirty(), "the merge landed locally");
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!(
         db.features["a"].status,
         FeatureStatus::Merged,
-        "nothing was actually merged"
+        "a missing push: section must not block the merge"
     );
-
-    let branch_still_there = in_dir(&repo, || forge_git::git_branch_exists("feature/a"));
-    assert!(
-        branch_still_there,
-        "a failed merge must not delete the feature branch"
-    );
+    let branch_gone = in_dir(&repo, || !forge_git::git_branch_exists("feature/a"));
+    assert!(branch_gone, "the merged branch is deleted");
 
     let _ = std::fs::remove_dir_all(&repo);
 }

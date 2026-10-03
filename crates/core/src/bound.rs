@@ -210,6 +210,12 @@ pub mod wire {
     /// `docs/technical/daemon.md` §4: "Every request carries `protocol: 1`."
     pub const PROTOCOL_VERSION: u32 = 1;
 
+    /// The prefix of a `merge-feature` `done` output that says flowd did not
+    /// push trunk (no `push:` section, an unusable key, or a failed push) and
+    /// the caller must land the merge on its own local trunk. The push is
+    /// recorded as pending; `forgectl backup` is the retry.
+    pub const PUSH_PENDING_MARKER: &str = "push pending";
+
     /// §4's maximum request size: "so a broken client cannot pin memory."
     pub const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 

@@ -1,5 +1,53 @@
 use crate::*;
 
+/// Merge `branch` into the local `trunk` in this checkout, record the merge
+/// commit, mark `id` merged and delete the branch. The shared landing of
+/// `--no-push` and of a merge whose push is pending. Prints the
+/// `Merged <id> (<branch>) into <trunk>. Branch deleted.` line on success.
+fn land_locally(
+    db: &mut Database,
+    id: &str,
+    branch: &str,
+    trunk: &str,
+) -> Result<(), CommandOutcome> {
+    let current = forge_git::git_current_branch().unwrap_or_default();
+    if current != trunk {
+        let r = forge_git::run("git", &["checkout", trunk]);
+        if !r.exit_ok {
+            eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
+            return Err(CommandOutcome::failed());
+        }
+    }
+    let r = forge_git::run(
+        "git",
+        &["merge", branch, "--no-ff", "-m", &format!("merge: {}", id)],
+    );
+    if !r.exit_ok {
+        eprintln!("Merge failed: {}", r.stderr);
+        if current != trunk {
+            let _ = forge_git::run("git", &["checkout", &current]);
+        }
+        return Err(CommandOutcome::failed());
+    }
+    // Record the commit just written, so merged-ness is a fact from
+    // here on rather than a status someone set.
+    let merge_sha = forge_git::git_head_sha(trunk);
+    if let Some(f) = db.features.get_mut(id) {
+        f.merge_commit = merge_sha;
+        f.status = FeatureStatus::Merged;
+        forge_core::release_claim(f);
+    }
+    // A worktree still checked out at `branch` (`ensure-worktree`'s,
+    // most commonly) is the one thing that makes this delete fail
+    // silently — freeing it first is safe, since the commit is
+    // already part of the branch's history in the shared object
+    // database regardless of which worktree, if any, still reflects
+    // it. See `git_branch_delete_freeing_worktree`'s own doc.
+    let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+    println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+    Ok(())
+}
+
 pub(super) fn execute(
     db: &mut Database,
     command: Commands,
@@ -99,41 +147,9 @@ pub(super) fn execute(
                         return CommandOutcome::with_code(failure.exit_code());
                     }
                 }
-                let current = forge_git::git_current_branch().unwrap_or_default();
-                if current != trunk {
-                    let r = forge_git::run("git", &["checkout", &trunk]);
-                    if !r.exit_ok {
-                        eprintln!("Failed to checkout {}: {}", trunk, r.stderr);
-                        return CommandOutcome::failed();
-                    }
+                if let Err(outcome) = land_locally(db, &id, &branch, &trunk) {
+                    return outcome;
                 }
-                let r = forge_git::run(
-                    "git",
-                    &["merge", &branch, "--no-ff", "-m", &format!("merge: {}", id)],
-                );
-                if !r.exit_ok {
-                    eprintln!("Merge failed: {}", r.stderr);
-                    if current != trunk {
-                        let _ = forge_git::run("git", &["checkout", &current]);
-                    }
-                    return CommandOutcome::failed();
-                }
-                // Record the commit just written, so merged-ness is a fact from
-                // here on rather than a status someone set.
-                let merge_sha = forge_git::git_head_sha(&trunk);
-                if let Some(f) = db.features.get_mut(&id) {
-                    f.merge_commit = merge_sha;
-                    f.status = FeatureStatus::Merged;
-                    forge_core::release_claim(f);
-                }
-                // A worktree still checked out at `branch` (`ensure-worktree`'s,
-                // most commonly) is the one thing that makes this delete fail
-                // silently — freeing it first is safe, since the commit is
-                // already part of the branch's history in the shared object
-                // database regardless of which worktree, if any, still reflects
-                // it. See `git_branch_delete_freeing_worktree`'s own doc.
-                let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
-                println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
                 // Silent: --no-push is an explicit request to stay local.
                 return CommandOutcome::changed();
             }
@@ -189,6 +205,23 @@ pub(super) fn execute(
                     return CommandOutcome::with_code(failure.exit_code());
                 }
             };
+
+            // flowd did not push (no `push:` section, an unusable key, or a
+            // failed push): the merge still lands on the local trunk, the push
+            // is recorded as pending, and `forgectl backup` is the retry
+            // (`merge-lands-without-push-credential`). flowd already judged
+            // everything that concerns the work.
+            if output.starts_with(forge_core::bound::wire::PUSH_PENDING_MARKER) {
+                if let Err(outcome) = land_locally(db, &id, &branch, &trunk) {
+                    return outcome;
+                }
+                let merge_sha = forge_git::git_head_sha(&trunk).unwrap_or_default();
+                if let Err(e) = forge_git::record_pending_push(&trunk, &merge_sha, &output) {
+                    eprintln!("could not record the pending push: {e}");
+                }
+                println!("{}", output);
+                return CommandOutcome::changed();
+            }
 
             // flowd pushed; this process now does exactly the "local
             // bookkeeping" daemon.md §7.1 assigns the caller: fetch,

@@ -232,7 +232,7 @@ fn two_nodes_merging_concurrently_exactly_one_lands_loser_rechecks() {
 /// is really about — other unrelated work (claiming a different feature,
 /// asking about its readiness) is unaffected by the failed merge attempt.
 #[test]
-fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
+fn arbiter_unreachable_lands_the_merge_locally_and_other_work_proceeds() {
     let _guard = lock_cwd();
     let repo = init_repo("arbiter-unreachable-test");
     // A real remote named "arbiter" that flowd's own clone genuinely cannot
@@ -281,8 +281,9 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
     );
 
     // Merge q with the arbiter unreachable — flowd's own clone/fetch of a
-    // bogus path fails, so this must fail cleanly, not queue and mark
-    // merged locally.
+    // bogus path fails. The push is a backup, not part of landing work, so
+    // the merge lands on local trunk and the push is recorded as pending
+    // (`merge-lands-without-push-credential`).
     let out = in_dir(&repo, || {
         execute_command(
             &mut db,
@@ -294,16 +295,12 @@ fn arbiter_unreachable_fails_the_merge_cleanly_and_other_work_proceeds() {
             0,
         )
     });
+    assert!(out.is_dirty(), "the merge landed locally");
+    assert_eq!(out.exit_code(), 0);
+    assert_eq!(db.features["q"].status, FeatureStatus::Merged);
     assert!(
-        !out.is_dirty(),
-        "a merge flowd could not push must not be reported as a change"
-    );
-    assert_eq!(out.exit_code(), forge_core::exit::EXIT_FAILED);
-    assert_ne!(db.features["q"].status, FeatureStatus::Merged);
-    let branch_still_there = in_dir(&repo, || forge_git::git_branch_exists("feature/q"));
-    assert!(
-        branch_still_there,
-        "a failed merge must not delete the feature branch"
+        in_dir(&repo, forge_git::pending_push).is_some(),
+        "the unreachable arbiter must leave the push pending"
     );
 
     // Other work proceeds: claiming, CI, planning are unaffected by the

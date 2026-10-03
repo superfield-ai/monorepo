@@ -168,6 +168,10 @@ pub enum PushStatus {
     Unknown,
     Failed,
     Refused,
+    /// No push was attempted or the push failed, and the work landed on the
+    /// caller's local trunk anyway (`merge-lands-without-push-credential`).
+    /// `forgectl backup` is the retry.
+    Pending,
 }
 
 /// Persisted push record for exact non-rewinding protected ref updates (§7.3).
