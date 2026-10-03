@@ -360,6 +360,33 @@ fn peer_identity(cred: std::io::Result<crate::peercred::PeerCred>) -> std::io::R
     Ok((cred.uid, cred.pid.max(0) as u32))
 }
 
+/// Binds the session behind `token` to `secret/<name>` for every secret the
+/// run asks for, so a revocation of that secret finds and revokes the
+/// session (`revocation::ProdEffects::revoke_sessions` uses the same key).
+/// A run with no secrets binds nothing. Called only after the token was
+/// authorized for `run.submit`; an unknown or revoked session is an error.
+fn bind_run_secrets(
+    store: &forge_flowd_proto_grpc::SessionStore,
+    token: &str,
+    secrets: &[String],
+) -> Result<(), String> {
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let now = crate::ledger::now_ts().parse::<u64>().unwrap_or(0);
+    let (session, _) = store
+        .durable()
+        .resolve_token(token, now)
+        .map_err(|e| e.message().to_string())?;
+    for name in secrets {
+        store
+            .durable()
+            .bind_session_subject(&session.session_id, &format!("secret/{name}"))
+            .map_err(|e| e.message().to_string())?;
+    }
+    Ok(())
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     grants: &NodeGrants,
@@ -424,6 +451,17 @@ fn handle_connection(
                         if !authorized {
                             encode(&RunStepResponse::Refused {
                                 reason: "refused: missing or invalid session token: legacy listener is operating in session_routed mode; UID alone provides no authority".to_string(),
+                                fix: None,
+                            })
+                        } else if let Err(reason) = gate_ctx
+                            .session_store
+                            .as_ref()
+                            .map_or(Ok(()), |s| bind_run_secrets(s, token, &request.secrets))
+                        {
+                            encode(&RunStepResponse::Refused {
+                                reason: format!(
+                                    "refused: could not bind the session to its secrets: {reason}"
+                                ),
                                 fix: None,
                             })
                         } else {
@@ -968,5 +1006,7 @@ mod grants_inventory_tests;
 mod release_tests;
 #[cfg(test)]
 mod revocation_tests;
+#[cfg(test)]
+mod session_binding_tests;
 #[cfg(test)]
 mod tests;
