@@ -29,7 +29,12 @@ use std::path::Path;
 use forge_flowd_protocol::{ExecutionReceipt, InstallProfile, RevokedKey, TrustedExecutor};
 use serde::{Deserialize, Serialize};
 
+use crate::job_evidence_gate::JobEvidencePolicy;
 use crate::plan::yaml;
+
+/// Merge-gate reason for job evidence that fails the policy; the text naming
+/// the schema and the failing job is [`job_evidence_refusals`].
+pub const JOB_EVIDENCE_REFUSED: &str = "executor-job-evidence-refused";
 
 /// Directory inside the plan store holding the policy and the fleet inventory.
 pub const TRUST_DIR: &str = "executor-trust";
@@ -59,6 +64,9 @@ pub struct TrustPolicy {
     /// stale. Zero means no freshness window.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub freshness_window_secs: u64,
+    /// Rules for job DAG evidence (`dag-evidence-policy`). Absent means none.
+    #[serde(default, skip_serializing_if = "JobEvidencePolicy::is_default")]
+    pub job_evidence: JobEvidencePolicy,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -138,7 +146,7 @@ pub(crate) fn write_file_locked<T: Serialize + serde::de::DeserializeOwned + Par
     crate::roster::commit(store, rel, signer, subject)
 }
 
-fn update_policy(
+pub(crate) fn update_policy(
     store: &Path,
     project_id: &str,
     signer: &crate::node::Signer,
@@ -553,6 +561,19 @@ pub fn merge_blockers_at(
     };
     for step in steps {
         let result = crate::plan::results::read_step_result(store, key, step);
+        // A job-workflow result with explicit evidence is judged by the job
+        // evidence rules instead of the single whole-attempt receipt.
+        if let (Some(p), Some(ev)) = (
+            policy.as_ref(),
+            result.as_ref().and_then(|r| r.job_evidence.as_ref()),
+        ) {
+            if crate::job_evidence_gate::verify_job_evidence(p, ev, &key.sha, now).is_err()
+                && !out.contains(&JOB_EVIDENCE_REFUSED)
+            {
+                out.push(JOB_EVIDENCE_REFUSED);
+            }
+            continue;
+        }
         let receipt = result.as_ref().and_then(|r| r.receipt.as_ref());
         let reason = match gate_result(policy.as_ref(), receipt, &key.sha, step, now) {
             Ok(()) => continue,
@@ -566,6 +587,29 @@ pub fn merge_blockers_at(
     out
 }
 
+/// The refusal text, naming schema and failing job, for each step of `steps`
+/// whose result carries job evidence that fails the policy.
+pub fn job_evidence_refusals(
+    store: &Path,
+    key: &crate::plan::results::ResultKey,
+    steps: &[String],
+    now: u64,
+) -> Vec<String> {
+    let Ok(Some(policy)) = read_policy(store) else {
+        return Vec::new();
+    };
+    steps
+        .iter()
+        .filter_map(|step| {
+            let r = crate::plan::results::read_step_result(store, key, step)?;
+            let ev = r.job_evidence.as_ref()?;
+            crate::job_evidence_gate::verify_job_evidence(&policy, ev, &key.sha, now)
+                .err()
+                .map(|why| format!("{step}: {why}"))
+        })
+        .collect()
+}
+
 /// [`merge_blockers`] for one feature under `config`: the implicit `ci` step,
 /// or every `required_checks` name. Nothing for a missing or finished feature
 /// (the base gate already answers those) or one with no branch commit.
@@ -573,12 +617,39 @@ pub fn feature_blockers(
     config: &crate::config::Config,
     feature: Option<&crate::types::Feature>,
 ) -> Vec<&'static str> {
+    match feature_target(config, feature) {
+        Some((store, key, steps)) => merge_blockers(&store, &key, &steps),
+        None => Vec::new(),
+    }
+}
+
+/// [`job_evidence_refusals`] for one feature under `config`.
+pub fn feature_job_evidence_refusals(
+    config: &crate::config::Config,
+    feature: Option<&crate::types::Feature>,
+) -> Vec<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match feature_target(config, feature) {
+        Some((store, key, steps)) => job_evidence_refusals(&store, &key, &steps, now),
+        None => Vec::new(),
+    }
+}
+
+fn feature_target(
+    config: &crate::config::Config,
+    feature: Option<&crate::types::Feature>,
+) -> Option<(
+    std::path::PathBuf,
+    crate::plan::results::ResultKey,
+    Vec<String>,
+)> {
     let (Some(f), Some(store)) = (feature, config.store_path.as_ref()) else {
-        return Vec::new();
+        return None;
     };
-    let Some(sha) = f.branch_sha.clone().filter(|_| !f.status.is_done()) else {
-        return Vec::new();
-    };
+    let sha = f.branch_sha.clone().filter(|_| !f.status.is_done())?;
     let key = crate::plan::results::ResultKey {
         sha,
         workflow: crate::plan::results::WORKFLOW_NAME.to_string(),
@@ -591,7 +662,7 @@ pub fn feature_blockers(
     } else {
         required.clone()
     };
-    merge_blockers(store, &key, &steps)
+    Some((store.clone(), key, steps))
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {

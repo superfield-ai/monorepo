@@ -850,6 +850,17 @@ impl Database {
         reasons
     }
 
+    /// Why job evidence on this feature's CI results was refused, one line per
+    /// refused step, each naming the evidence schema and the failing job.
+    /// Empty unless the project has an executor trust policy and a result
+    /// carries job evidence (`dag-evidence-policy`).
+    pub fn job_evidence_refusals(&self, feature_id: &str) -> Vec<String> {
+        crate::executor_trust::feature_job_evidence_refusals(
+            &self.config,
+            self.features.get(feature_id),
+        )
+    }
+
     /// For each name in `required`, the result recorded at this feature's
     /// branch sha under the project's *current* CI configuration — a
     /// workflow definition that has since changed, or an image that has,

@@ -66,6 +66,7 @@ pub(crate) fn ci_step_record(
         recorded_at: ended_at,
         receipt,
         selection: selection.to_vec(),
+        job_evidence: None,
     }
 }
 

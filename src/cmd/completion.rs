@@ -156,6 +156,9 @@ pub(super) fn execute(
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 eprintln!("{}: NOT ready — {}", id, reasons.join(", "));
+                for why in db.job_evidence_refusals(&id) {
+                    eprintln!("  {}", why);
+                }
                 eprintln!("Run `forgectl sync-all {}` to refresh state.", id);
                 return CommandOutcome::refused();
             }

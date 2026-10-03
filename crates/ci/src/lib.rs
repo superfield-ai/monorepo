@@ -5,6 +5,7 @@ use forge_core::{CacheMount, GateVerdict, SandboxConfig};
 pub mod capacity;
 pub mod exec;
 pub mod job_driver;
+pub mod job_evidence_producer;
 pub mod lazy_spawn;
 pub mod log;
 pub mod manifest;
