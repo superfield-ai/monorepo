@@ -6,7 +6,11 @@ pub mod capability_names;
 pub mod ci_queue;
 pub mod claim_ack;
 pub mod claim_owner;
-mod conditions;
+// The one condition evaluator now lives in `forge-flow-model`; this shim keeps
+// the `crate::conditions::...` paths and the `pub use conditions::*` below.
+mod conditions {
+    pub use forge_flow_model::conditions::*;
+}
 pub mod config;
 mod config_keys;
 mod dag;

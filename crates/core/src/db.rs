@@ -1691,7 +1691,13 @@ impl Database {
         // `ready_among`); a routed flow follows `branches`/`default` via
         // `route_skipping`.
         let result = if flow.is_scheduled() {
-            Self::advance_scheduled(&mut exec.state, &flow.steps, &outcome, node, now)
+            forge_flow_model::transitions::advance_scheduled(
+                &mut exec.state,
+                &flow.steps,
+                &outcome,
+                node,
+                now,
+            )
         } else {
             // `default` is the fallthrough for a routed step whose branches
             // all declined; a text step has no value to compare and so takes
@@ -1707,128 +1713,16 @@ impl Database {
             };
 
             let flow_steps = flow.steps.clone();
-            Self::route_skipping(&mut exec.state, &flow_steps, next_id, &outcome, node, now)
+            forge_flow_model::transitions::route_skipping(
+                &mut exec.state,
+                &flow_steps,
+                next_id,
+                &outcome,
+                node,
+                now,
+            )
         };
         Ok(result)
-    }
-
-    /// After recording a scheduled step's result, find the next ready step
-    /// in the DAG. Steps are ready when all their `needs:` are satisfied by
-    /// the `executed` record. When multiple steps are ready, the first
-    /// (alphabetically) is returned as `current_step`; the caller's loop
-    /// will reach the others via subsequent `flow_advance_on` calls. When
-    /// no steps remain, `state.done` is set and `None` is returned.
-    fn advance_scheduled(
-        state: &mut crate::types::FlowState,
-        steps: &[crate::types::FlowStep],
-        upstream: &crate::types::StepOutcome,
-        node: Option<&str>,
-        now: u64,
-    ) -> Option<String> {
-        let executed_set: HashSet<String> =
-            state.executed.iter().map(|e| e.step_id.clone()).collect();
-        let needs: HashMap<String, Vec<String>> = steps
-            .iter()
-            .map(|s| (s.id.clone(), s.needs.clone()))
-            .collect();
-        let ready = crate::dag::ready_among(&needs, &executed_set);
-
-        // Walk ready steps, skipping any whose `if:` condition is false.
-        for step_id in &ready {
-            let step = match steps.iter().find(|s| s.id == *step_id) {
-                Some(s) => s,
-                None => continue,
-            };
-            if let Some(ref cond) = step.if_condition {
-                if !crate::conditions::evaluate_condition_on_outcome(cond, upstream) {
-                    state.executed.push(crate::types::FlowExecutedStep {
-                        step_id: step.id.clone(),
-                        response: String::new(),
-                        parsed: None,
-                        variables: Vec::new(),
-                        status: crate::types::StepStatus::Completed,
-                        conclusion: crate::types::StepConclusion::Skipped,
-                        started_at: None,
-                        finished_at: (now > 0).then_some(now),
-                        node: node.map(|n| n.to_string()),
-                    });
-                    continue;
-                }
-            }
-            state.current_step = step.id.clone();
-            return Some(state.current_step.clone());
-        }
-
-        state.done = true;
-        None
-    }
-
-    /// Land on the next step that actually runs, recording every `if:`-false
-    /// step it passes as [`StepConclusion::Skipped`].
-    ///
-    /// A skipped step is *recorded and not run*, which is the distinction the
-    /// Actions idiom rests on: `if: failure()` triage that never fires still
-    /// has to be visible in the record, or "nothing ran" and "the guard was
-    /// false" look the same afterwards.
-    ///
-    /// The successor of a skipped step is its `default`, and failing that the
-    /// step written after it — never its branches, which describe routing on
-    /// an outcome it never produced. That is the same rule as "a routed flow
-    /// is the scheduled flow where every step needs the one before it", read
-    /// for the case where the step is not there.
-    ///
-    /// The skipped steps are evaluated against the outcome of the last step
-    /// that *ran*, not against each other: `if:` is a condition over the
-    /// upstream outcome, and a skip produces none.
-    fn route_skipping(
-        state: &mut crate::types::FlowState,
-        steps: &[crate::types::FlowStep],
-        first: Option<String>,
-        upstream: &crate::types::StepOutcome,
-        node: Option<&str>,
-        now: u64,
-    ) -> Option<String> {
-        let mut next_id = first;
-        // Bounded by the step count: every iteration consumes one step by
-        // skipping it, and a `default` that points backwards would otherwise
-        // spin here forever rather than in the engine above.
-        for _ in 0..=steps.len() {
-            let next = match next_id {
-                Some(n) => n,
-                None => break,
-            };
-            let (idx, step) = match steps.iter().enumerate().find(|(_, s)| s.id == next) {
-                Some(found) => found,
-                // A `goto` off the end of the flow ends the execution, which
-                // is what it has always meant.
-                None => break,
-            };
-            let runs = match &step.if_condition {
-                None => true,
-                Some(cond) => crate::conditions::evaluate_condition_on_outcome(cond, upstream),
-            };
-            if runs {
-                state.current_step = step.id.clone();
-                return Some(state.current_step.clone());
-            }
-            state.executed.push(crate::types::FlowExecutedStep {
-                step_id: step.id.clone(),
-                response: String::new(),
-                parsed: None,
-                variables: Vec::new(),
-                status: crate::types::StepStatus::Completed,
-                conclusion: crate::types::StepConclusion::Skipped,
-                started_at: None,
-                finished_at: (now > 0).then_some(now),
-                node: node.map(|n| n.to_string()),
-            });
-            next_id = step
-                .default
-                .clone()
-                .or_else(|| steps.get(idx + 1).map(|s| s.id.clone()));
-        }
-        state.done = true;
-        None
     }
 
     pub fn flow_list_executions(

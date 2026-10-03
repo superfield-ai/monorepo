@@ -31,46 +31,12 @@
 //! one function's happy path, but the reason nothing in this file returns an
 //! `Err` that could fail a step over a caching problem.
 
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// One named cache a `run:` step asks the harness to persist across runs.
-///
-/// `name` scopes the on-disk cache directory so two differently-purposed
-/// caches on the same step (a registry cache and a build-output cache, say)
-/// never collide even if their `key`s ever do — it is never itself part of
-/// the key, and never compared to anything; it exists purely for
-/// disambiguation, like a map key.
-///
-/// `key` is resolved once per run, by [`resolve_key`], against the step's
-/// working directory — literal text, plus any `${{ hashFiles('path', …) }}`
-/// tokens it contains (see that function's doc comment for exactly how much
-/// of GitHub Actions' expression syntax this recognises, and why only that
-/// much). An empty `key` — the field's default — is not an error: it makes
-/// the cache unconditional, the same "one persistent directory, never
-/// automatically invalidated" behaviour BuildKit's `--mount=type=cache` gives
-/// a mount with no `id`. A non-empty key is what makes a mount behave like
-/// `actions/cache` instead: a changed key names a different, empty directory
-/// — "cold", not "wrong" — rather than reusing what an old dependency set
-/// left behind.
-///
-/// `paths` are the paths *inside the container* this cache's data should
-/// appear at (`/root/.cargo/registry`, `target`, …) — never a host path: the
-/// host side of every mount is entirely computed by this module from
-/// `cache_root`/the step id/`name`/the resolved key, so a step author can
-/// choose where in its own container the data lands but never what host
-/// directory backs it. That is what keeps a cache declaration from being a
-/// path-traversal or host-escape surface: the container already has full
-/// control of its own filesystem, so naming a container path grants nothing
-/// it did not already have, and the host path is never under the step
-/// author's control at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CacheMount {
-    pub name: String,
-    #[serde(default)]
-    pub key: String,
-    pub paths: Vec<String>,
-}
+/// One named cache a `run:` step asks the harness to persist across runs. The
+/// type (and its field docs) lives in `forge-flow-model`; this re-export keeps
+/// `forge_core::cache::CacheMount` and `forge_core::CacheMount` resolving.
+pub use forge_flow_model::types::CacheMount;
 
 /// A `cache:` list is well-formed: every mount has a name, at least one
 /// path, no path is blank, and no two mounts on the same step share a name

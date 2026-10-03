@@ -1,11 +1,15 @@
 pub mod conditions;
 pub mod discovery;
 pub mod executor;
-pub mod expr;
 pub mod parse;
 pub mod scheduler;
 pub mod types;
-pub(crate) mod versioned;
+
+// The typed `${{ }}` grammar and its versioned-flow application moved to
+// `forge-flow-model`; these re-exports keep `forge_flow::expr` and the crate's
+// own `crate::expr` / `crate::versioned` paths resolving.
+pub use forge_flow_model::expr;
+pub(crate) use forge_flow_model::versioned;
 
 pub use conditions::{check_condition, evaluate_condition};
 pub use executor::{

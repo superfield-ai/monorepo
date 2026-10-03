@@ -251,7 +251,7 @@ use forge_core::FlowExpect;
         let flow = forge_flow::parse_flow_yaml_named(&yaml, "wf.yml").unwrap();
         assert_eq!(flow.steps.len(), 1);
         assert!(flow.steps[0].run[0].contains("\"${FORGE_EXPR_0}\""));
-        let step: FlowStep = flow.steps[0].clone().into();
+        let step: FlowStep = flow.steps[0].clone();
         let output = RunExecutor.run_full(&step, Some(&root), None);
         let marker_exists = marker.exists();
         let _ = std::fs::remove_dir_all(&root);

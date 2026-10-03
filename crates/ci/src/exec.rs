@@ -1309,7 +1309,6 @@ pub fn ci_command_step(command: &str, capabilities: &[String], cache: &[CacheMou
         .into_iter()
         .next()
         .expect("ci_command_flow builds exactly one step")
-        .into()
 }
 
 /// Canonical identity of the execution inputs a cost sample belongs to.
@@ -1376,7 +1375,7 @@ pub fn parse_step_yaml_for(
         ));
     }
     let workflow = flow.name;
-    let step: FlowStep = flow.steps.into_iter().next().unwrap().into();
+    let step: FlowStep = flow.steps.into_iter().next().unwrap();
     let workflow_hash = cost_workflow_hash(&step, &[], &[])?;
     Ok(ParsedStep {
         workflow,

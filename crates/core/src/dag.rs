@@ -48,27 +48,7 @@ pub fn has_cycle(features: &HashMap<String, Feature>, feature_id: &str, dep: &st
     })
 }
 
-/// The general shape of [`ready_features`]'s dependency test: which of the
-/// keys in `edges` (a node id -> its dependency ids) have every dependency
-/// present in `done`, and are not themselves already in `done`.
-///
-/// Same reuse reasoning as [`has_cycle_via`]: [`forge_flow`]'s DAG scheduler
-/// computes a `needs:` wave with this rather than a second "which nodes are
-/// ready" walk. `ready_features` is not rewritten in terms of this, for the
-/// same "many existing callers" reason `has_cycle` is kept as a wrapper
-/// rather than replaced — it also weighs `status`/group-dependency rules this
-/// function knows nothing about.
-pub fn ready_among<K: Eq + std::hash::Hash + Clone>(
-    edges: &HashMap<K, Vec<K>>,
-    done: &HashSet<K>,
-) -> Vec<K> {
-    edges
-        .iter()
-        .filter(|(id, _)| !done.contains(*id))
-        .filter(|(_, deps)| deps.iter().all(|d| done.contains(d)))
-        .map(|(id, _)| id.clone())
-        .collect()
-}
+pub use forge_flow_model::transitions::ready_among;
 
 pub fn feature_deps_closed(features: &HashMap<String, Feature>, feature_id: &str) -> bool {
     features.get(feature_id).is_some_and(|f| {
@@ -1664,33 +1644,7 @@ pub fn audit_gates(features: &HashMap<String, Feature>) -> Vec<String> {
     issues
 }
 
-pub fn evaluate_condition_on(
-    response: &serde_json::Value,
-    branches: &[crate::types::FlowBranch],
-) -> Option<String> {
-    evaluate_branches_on_outcome(
-        &crate::types::StepOutcome::success(response.clone()),
-        branches,
-    )
-}
-
-/// The branch picker, reading a whole outcome rather than a bare reply.
-///
-/// [`evaluate_condition_on`] is this with the conclusion assumed successful,
-/// for the callers that hold only a parsed reply. Routing goes through this one
-/// so that `success()`/`failure()`/`always()` are usable in a `branches:`
-/// condition and not only in an `if:`.
-pub fn evaluate_branches_on_outcome(
-    outcome: &crate::types::StepOutcome,
-    branches: &[crate::types::FlowBranch],
-) -> Option<String> {
-    for branch in branches {
-        if crate::conditions::evaluate_condition_on_outcome(&branch.condition, outcome) {
-            return Some(branch.goto.clone());
-        }
-    }
-    None
-}
+pub use forge_flow_model::transitions::{evaluate_branches_on_outcome, evaluate_condition_on};
 
 /// The required steps at `sha` that did not conclude `success`, by id.
 ///
