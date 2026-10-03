@@ -4,6 +4,7 @@
 //! * [`expr`]: the typed `${{ }}` AST and strict evaluator.
 //! * [`versioned`]: that grammar applied to a versioned flow's steps.
 //! * [`conditions`]: the one branch/`if:` condition evaluator.
+//! * [`jobs`] and [`job_sched`]: opt-in job DAG scheduling (matrix, readiness, artifacts).
 //! * [`transitions`]: the pure step-to-step transition functions.
 //!
 //! No process, vendor or persistence dependency may enter this crate. See
@@ -11,6 +12,12 @@
 
 pub mod conditions;
 pub mod expr;
+pub mod job_sched;
+#[cfg(test)]
+mod job_sched_tests;
+pub mod jobs;
+#[cfg(test)]
+mod jobs_tests;
 pub mod transitions;
 pub mod types;
 pub mod versioned;

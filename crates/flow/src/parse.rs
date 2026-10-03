@@ -142,7 +142,7 @@ impl StringOrMany {
             Self::Many(values) => values.clone(),
         }
     }
-    fn into_values(self) -> Vec<String> {
+    pub(crate) fn into_values(self) -> Vec<String> {
         match self {
             Self::Empty => Vec::new(),
             Self::One(value) => vec![value],
@@ -427,6 +427,36 @@ impl TryFrom<FlowYaml> for Flow {
             triggers: parse_triggers(yaml.triggers)?,
         })
     }
+}
+
+/// The steps of one job in a job workflow (`crate::jobs`), built by the exact
+/// conversion a flow's steps get so a job step means what a flow step means.
+/// A job owns ordering, so a step may not carry `needs:`, routing, `runs-on:`
+/// or a matrix of its own.
+pub(crate) fn job_steps(job: &str, steps: Vec<StepYaml>) -> Result<Vec<FlowStep>, String> {
+    for s in &steps {
+        if !s.needs.is_empty()
+            || !s.branches.is_empty()
+            || s.default.is_some()
+            || !s.runs_on.is_empty()
+            || s.strategy.is_some()
+        {
+            return Err(format!(
+                "job '{job}' step '{}': needs:, branches:, default:, runs-on: and strategy: belong on the job, not a step",
+                s.id
+            ));
+        }
+    }
+    let flow = Flow::try_from(FlowYaml {
+        format_version: None,
+        mode: None,
+        extensions: None,
+        name: job.to_string(),
+        steps,
+        vendor: None,
+        triggers: None,
+    })?;
+    Ok(flow.steps)
 }
 
 /// Parse a flow whose source is `path`.  Errors from this public boundary
