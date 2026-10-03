@@ -544,3 +544,35 @@ fn concurrency_hint_is_the_minimum_dimension_after_the_authority_reserve() {
     let measured = HostCapacity::measure(&std::env::temp_dir());
     assert!(measured.cpu_cores >= 1.0);
 }
+
+// --- `secret-identity-delivery-wiring`: the delivery default ------------------
+
+fn parse_profile(extra: &str) -> ExecutionProfile {
+    let yaml = format!(
+        "name: p\ncpu_cores: 1\nmemory_bytes: 1024\npids_max: 8\nworkspace_bytes: 1024\n\
+         attempt_deadline: 60\noutput_retained_bytes: 1024\n{extra}"
+    );
+    serde_saphyr::from_str(&yaml).unwrap()
+}
+
+#[test]
+fn a_uid_or_gid_without_secret_delivery_resolves_to_file_delivery() {
+    use crate::profile_limits::SecretDelivery;
+    assert_eq!(parse_profile("uid: 1000\n").secret_delivery, SecretDelivery::File);
+    assert_eq!(parse_profile("gid: 1000\n").secret_delivery, SecretDelivery::File);
+}
+
+#[test]
+fn explicit_env_and_identity_free_profiles_keep_env_delivery() {
+    use crate::profile_limits::SecretDelivery;
+    let explicit = parse_profile("uid: 1000\nsecret_delivery: env\n");
+    assert_eq!(explicit.secret_delivery, SecretDelivery::Env);
+    assert_eq!(parse_profile("").secret_delivery, SecretDelivery::Env);
+    assert_eq!(parse_profile("secret_delivery: file\n").secret_delivery, SecretDelivery::File);
+    for p in ExecutionProfiles::builtin().names() {
+        assert_eq!(
+            ExecutionProfiles::builtin().get(&p).unwrap().secret_delivery,
+            SecretDelivery::Env
+        );
+    }
+}

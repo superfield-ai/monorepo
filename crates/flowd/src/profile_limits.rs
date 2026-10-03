@@ -45,7 +45,7 @@ const MIB: u64 = 1024 * 1024;
 /// unbounded for that dimension, which makes the profile ineligible for a
 /// protected gate ([`ExecutionProfile::is_bounded`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawExecutionProfile")]
 pub struct ExecutionProfile {
     pub name: String,
     /// `docker run --cpus`.
@@ -74,9 +74,58 @@ pub struct ExecutionProfile {
     /// network at the same time. Off unless the operator writes it.
     #[serde(default)]
     pub allow_network_with_secrets: bool,
-    /// How a step's secrets reach the container.
-    #[serde(default)]
+    /// How a step's secrets reach the container. When a loaded profile omits
+    /// it, a profile that names a uid or gid resolves to
+    /// [`SecretDelivery::File`] and every other profile to
+    /// [`SecretDelivery::Env`].
     pub secret_delivery: SecretDelivery,
+}
+
+/// The on-disk shape of [`ExecutionProfile`]: `secret_delivery` stays
+/// optional here so "omitted" and "explicit env" are told apart at load.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExecutionProfile {
+    name: String,
+    cpu_cores: f64,
+    memory_bytes: u64,
+    pids_max: u64,
+    workspace_bytes: u64,
+    attempt_deadline: u64,
+    output_retained_bytes: u64,
+    #[serde(default)]
+    uid: Option<u32>,
+    #[serde(default)]
+    gid: Option<u32>,
+    #[serde(default)]
+    allow_network_with_secrets: bool,
+    #[serde(default)]
+    secret_delivery: Option<SecretDelivery>,
+}
+
+impl From<RawExecutionProfile> for ExecutionProfile {
+    fn from(raw: RawExecutionProfile) -> Self {
+        let secret_delivery =
+            raw.secret_delivery
+                .unwrap_or(if raw.uid.is_some() || raw.gid.is_some() {
+                    SecretDelivery::File
+                } else {
+                    SecretDelivery::Env
+                });
+        ExecutionProfile {
+            name: raw.name,
+            cpu_cores: raw.cpu_cores,
+            memory_bytes: raw.memory_bytes,
+            pids_max: raw.pids_max,
+            workspace_bytes: raw.workspace_bytes,
+            attempt_deadline: raw.attempt_deadline,
+            output_retained_bytes: raw.output_retained_bytes,
+            uid: raw.uid,
+            gid: raw.gid,
+            allow_network_with_secrets: raw.allow_network_with_secrets,
+            secret_delivery,
+        }
+    }
 }
 
 /// How secrets are handed to a step container.
