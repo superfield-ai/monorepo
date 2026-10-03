@@ -109,6 +109,7 @@ pub(crate) const GLOBAL_SECTIONS: &[(&str, &[&str])] = &[
             "tls_domain",
             "token",
             "trust_file",
+            "v1_downgrade",
             "v1_migration_expires_at",
         ],
     ),
@@ -344,4 +345,14 @@ pub(crate) fn quoted_list<'a>(values: impl Iterator<Item = &'a str>) -> String {
         .map(|v| format!("'{}'", v))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// `flowd.v1_downgrade` is `allow` (the default, also spelled empty) or `refuse`.
+pub(crate) fn check_v1_downgrade(value: &str, file: &str) -> Result<(), String> {
+    match value {
+        "" | "allow" | "refuse" => Ok(()),
+        other => Err(format!(
+            "{file} sets 'flowd.v1_downgrade' to '{other}', which is neither 'allow' nor 'refuse'."
+        )),
+    }
 }

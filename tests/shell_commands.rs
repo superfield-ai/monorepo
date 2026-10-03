@@ -70,11 +70,7 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
     std::fs::create_dir_all(&config_dir).unwrap();
     let config_file = config_dir.join("config.yaml");
     if !config_file.exists() {
-        std::fs::write(
-            &config_file,
-            "flowd:\n  socket: /dev/null\n  v1_migration_expires_at: 4102444800\n",
-        )
-        .unwrap();
+        std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
     }
 
     Command::new(env!("CARGO_BIN_EXE_forgectl"))
@@ -264,10 +260,7 @@ fn session_with_flowd_grant(
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.yaml"),
-        format!(
-            "flowd:\n  socket: {}\n  v1_migration_expires_at: 4102444800\n",
-            socket.display()
-        ),
+        format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
     session_inner(dir, store, caps, Some(&xdg_config_home), script)
@@ -295,10 +288,7 @@ fn session_without_flowd(dir: &Path, store: &Path, caps: Option<&str>, script: &
     let socket = xdg_config_home.join("absent-flowd.sock");
     std::fs::write(
         config_dir.join("config.yaml"),
-        format!(
-            "flowd:\n  socket: {}\n  v1_migration_expires_at: 4102444800\n",
-            socket.display()
-        ),
+        format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
     session_inner(dir, store, caps, Some(&xdg_config_home), script)
@@ -339,11 +329,7 @@ fn session_inner(
         std::fs::create_dir_all(&config_dir).unwrap();
         let config_file = config_dir.join("config.yaml");
         if !config_file.exists() {
-            std::fs::write(
-                &config_file,
-                "flowd:\n  socket: /dev/null\n  v1_migration_expires_at: 4102444800\n",
-            )
-            .unwrap();
+            std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
         }
         fallback_xdg
     };

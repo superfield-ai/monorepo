@@ -661,10 +661,7 @@ pub fn xdg_config_home_for(socket: &Path) -> PathBuf {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.yaml"),
-        format!(
-            "flowd:\n  socket: {}\n  v1_migration_expires_at: 4102444800\n",
-            socket.display()
-        ),
+        format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
     xdg
@@ -678,10 +675,6 @@ pub fn set_flowd_socket(db: &mut Database, socket: &Path, project: &str) {
     let mut config = db.config().clone();
     config.flowd_socket = forge_core::config::Resolved {
         value: socket.to_path_buf(),
-        layer: forge_core::config::Layer::Global,
-    };
-    config.flowd_v1_migration_expires_at = forge_core::config::Resolved {
-        value: Some(4_102_444_800),
         layer: forge_core::config::Layer::Global,
     };
     config.store_path = Some(PathBuf::from(format!("{project}.plan")));

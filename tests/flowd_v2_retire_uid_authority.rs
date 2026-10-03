@@ -592,15 +592,54 @@ fn text(out: &Output) -> String {
 }
 
 #[test]
-fn v1_gate_without_a_migration_expiry_is_refused_and_never_connects() {
+fn v1_gate_with_nothing_configured_is_unchanged_and_uses_the_socket() {
     let dir = make_scratch_dir("v1n");
     let v1 = CountingSocket::new(&dir);
     let out = run_gate(&dir, &format!("flowd:\n  socket: {}\n", v1.path.display()));
     let said = text(&out);
+    assert!(
+        !said.contains("v1_not_permitted") && !said.contains("v1_migration_expired"),
+        "{said}"
+    );
+    assert_eq!(v1.accepts(), 1, "{said}");
+}
+
+#[test]
+fn v1_gate_with_refuse_and_no_expiry_is_refused_and_never_connects() {
+    let dir = make_scratch_dir("v1r");
+    let v1 = CountingSocket::new(&dir);
+    let out = run_gate(
+        &dir,
+        &format!(
+            "flowd:\n  socket: {}\n  v1_downgrade: refuse\n",
+            v1.path.display()
+        ),
+    );
+    let said = text(&out);
     assert_eq!(out.status.code(), Some(6), "{said}");
     assert!(said.contains("v1_not_permitted"), "{said}");
     assert!(said.contains("flowd.v1_migration_expires_at"), "{said}");
+    assert!(said.contains("flowd.v1_downgrade"), "{said}");
     assert_eq!(v1.accepts(), 0, "the v1 socket must never be opened");
+}
+
+#[test]
+fn v1_gate_with_refuse_and_a_future_expiry_uses_the_socket() {
+    let dir = make_scratch_dir("v1rf");
+    let v1 = CountingSocket::new(&dir);
+    let out = run_gate(
+        &dir,
+        &format!(
+            "flowd:\n  socket: {}\n  v1_downgrade: refuse\n  v1_migration_expires_at: {FAR_FUTURE}\n",
+            v1.path.display()
+        ),
+    );
+    let said = text(&out);
+    assert!(
+        !said.contains("v1_not_permitted") && !said.contains("v1_migration_expired"),
+        "{said}"
+    );
+    assert_eq!(v1.accepts(), 1, "{said}");
 }
 
 #[test]
@@ -714,6 +753,22 @@ fn migration_expiry_key_is_global_only_and_listed_when_mistyped() {
     )
     .unwrap();
     assert_eq!(unset.flowd_v1_migration_expires_at.value, None);
+
+    let r = GlobalConfig::parse("flowd:\n  v1_downgrade: refuse\n").unwrap();
+    let cfg = forge_core::config::resolve(
+        &Overrides::default(),
+        &Env::from_pairs(&[]),
+        None,
+        Some(&r),
+        None,
+    )
+    .unwrap();
+    assert!(cfg.flowd_v1_refuse.value);
+    assert!(!unset.flowd_v1_refuse.value);
+    let err = GlobalConfig::parse("flowd:\n  v1_downgrade: maybe\n").unwrap_err();
+    assert!(err.contains("v1_downgrade"), "{err}");
+    let err = ProjectConfig::parse("flowd:\n  v1_downgrade: refuse\n").unwrap_err();
+    assert!(err.contains("global-only"), "{err}");
 
     let err = ProjectConfig::parse("flowd:\n  v1_migration_expires_at: 1\n").unwrap_err();
     assert!(err.contains("global-only"), "{err}");

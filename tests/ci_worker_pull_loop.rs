@@ -83,10 +83,7 @@ fn scratch_flowd_xdg_config_home(node: &Node) -> PathBuf {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.yaml"),
-        format!(
-            "flowd:\n  socket: {}\n  v1_migration_expires_at: 4102444800\n",
-            socket_path.display()
-        ),
+        format!("flowd:\n  socket: {}\n", socket_path.display()),
     )
     .unwrap();
     xdg_config_home
