@@ -90,6 +90,7 @@ fn main() {
         cache_root: run_root.join("cache"),
         log_root: run_root.join("log"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
     };
     let delay = std::env::var("FLOWD_HARNESS_IDLE_EXIT_DELAY_MS")

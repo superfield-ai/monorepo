@@ -161,6 +161,7 @@ fn test_legacy_listener_modes() {
         cache_root: temp_dir.join("cache"),
         log_root: temp_dir.join("log"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
     };
     std::fs::create_dir_all(&roots.cache_root).unwrap();
@@ -485,6 +486,7 @@ fn test_configuration_and_deployment_isolation() {
         authority_reserve: Default::default(),
         control_plane: Default::default(),
         trust: Default::default(),
+        egress_enforcement: Default::default(),
     };
 
     let dummy_path = Path::new("/etc/flowd/config.yaml");

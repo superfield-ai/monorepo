@@ -254,6 +254,10 @@ pub struct FlowdConfig {
     /// (`trust-rotation`, `docs/technical/daemon.md` §9.3).
     #[serde(default)]
     pub trust: TrustConfig,
+    /// `egress_enforcement: shared_proxy | policy_proxy` (default
+    /// `shared_proxy`): see `crate::egress_enforcement`.
+    #[serde(default)]
+    pub egress_enforcement: crate::egress_enforcement::EgressEnforcement,
 }
 
 /// Longest planned TLS rotation overlap (7 days); matches the client's

@@ -409,6 +409,27 @@ pub fn network_gateway(name: &str) -> Result<std::net::IpAddr, String> {
     })
 }
 
+/// The IPv4 subnet (`a.b.c.d/len`) docker assigned `name`'s bridge.
+pub fn network_subnet(name: &str) -> Result<String, String> {
+    let output = Command::new("docker")
+        .args([
+            "network",
+            "inspect",
+            name,
+            "--format",
+            "{{(index .IPAM.Config 0).Subnet}}",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run docker network inspect: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "docker network inspect {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 pub fn remove_container(container_id: &str) -> Result<(), String> {
     let output = Command::new("docker")
         .args(["rm", "-f", container_id])

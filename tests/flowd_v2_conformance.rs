@@ -174,6 +174,7 @@ fn test_absence_of_superseded_security_and_operational_assumptions() {
         authority_reserve: Default::default(),
         control_plane: Default::default(),
         trust: Default::default(),
+        egress_enforcement: Default::default(),
     };
     let dummy_path = Path::new("/etc/flowd/config.yaml");
     assert!(
