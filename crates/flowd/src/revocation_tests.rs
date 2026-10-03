@@ -201,3 +201,253 @@ fn two_authorities_and_a_disconnected_third_end_to_end() {
     assert_eq!(late.lease_expired, ["n3"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- revoke-everywhere-wiring: production effects, listener, leases ----
+
+mod wiring {
+    use super::*;
+    use forge_core::revocation_net::{Listener, NetTransport, Reply, Request};
+    use std::sync::Mutex;
+
+    const KEY: &[u8] = b"wiring-test-key-0123456789";
+
+    /// Effects over a private registry; the stopper records what it was
+    /// asked to stop instead of touching docker.
+    fn prod(runs: &Arc<LiveRuns>, stopped: &Arc<Mutex<Vec<String>>>) -> ProdEffects {
+        let s = stopped.clone();
+        ProdEffects::new(None).with_runs(
+            runs.clone(),
+            Box::new(move |id| {
+                s.lock().unwrap().push(id.to_string());
+                Ok(1)
+            }),
+        )
+    }
+
+    #[test]
+    fn only_the_runs_holding_the_revoked_secret_are_cancelled() {
+        let dir = scratch("cancel");
+        let runs = Arc::new(LiveRuns::default());
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let _a = runs.register("run-a", &["tok".to_string()]);
+        let _b = runs.register("run-b", &["other".to_string()]);
+        let auth = Authority::new(dir.join("state.json"), prod(&runs, &stopped));
+        let ack = auth.apply(&order(1, "tok")).unwrap();
+        assert_eq!(ack.runs_cancelled, 1);
+        assert_eq!(*stopped.lock().unwrap(), vec!["run-a".to_string()]);
+        assert!(runs.ids().contains(&"run-b".to_string()));
+        assert!(!_b.is_cancelled());
+        assert!(_a.is_cancelled());
+        drop(_a);
+        assert_eq!(runs.ids(), vec!["run-b".to_string()]);
+    }
+
+    #[test]
+    fn a_run_that_cannot_be_stopped_is_an_error_and_the_generation_is_not_advanced() {
+        let dir = scratch("cancel-fail");
+        let runs = Arc::new(LiveRuns::default());
+        let _a = runs.register("run-a", &["tok".to_string()]);
+        let bad = ProdEffects::new(None)
+            .with_runs(runs.clone(), Box::new(|_| Err("docker down".to_string())));
+        let auth = Authority::new(dir.join("state.json"), bad);
+        let err = auth.apply(&order(7, "tok")).unwrap_err();
+        assert!(err.contains("cancelling runs failed"), "{err}");
+        // Through the transport the coordinator records failed, never acked.
+        assert!(matches!(
+            Transport::deliver(&auth, "n", &order(7, "tok")),
+            Err(DeliverError::Failed(_))
+        ));
+        // Generation 7 was never persisted: a later healthy apply of an
+        // older order reports its own generation, not 7.
+        let ok = Authority::new(dir.join("state.json"), Fake::default());
+        assert_eq!(ok.apply(&order(1, "tok")).unwrap().applied_generation, 1);
+    }
+
+    fn durable() -> Arc<forge_flowd_proto_grpc::DurableStore> {
+        Arc::new(
+            forge_flowd_proto_grpc::DurableStore::new_in_memory(
+                "rev-wiring",
+                forge_flowd_proto_grpc::DurableConfig::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn live(store: &forge_flowd_proto_grpc::DurableStore, id: &str) -> bool {
+        store.get_session(id).unwrap().unwrap().revoked_at.is_none()
+    }
+
+    #[test]
+    fn bound_sessions_are_revoked_through_the_durable_path_and_counted() {
+        let dir = scratch("sessions");
+        let store = durable();
+        for id in ["s1", "s2", "s3"] {
+            store
+                .register_simple_session(&format!("tok-{id}"), id, vec![], u64::MAX / 2)
+                .unwrap();
+        }
+        store.bind_session_subject("s1", "secret/db").unwrap();
+        store.bind_session_subject("s2", "secret/db").unwrap();
+        store.bind_session_subject("s3", "secret/other").unwrap();
+        let eff = ProdEffects::new(Some(store.clone()));
+        let auth = Authority::new(dir.join("state.json"), eff);
+        let ack = auth.apply(&order(1, "db")).unwrap();
+        assert_eq!(ack.sessions_revoked, 2);
+        assert!(!live(&store, "s1") && !live(&store, "s2"));
+        assert!(live(&store, "s3"), "a session bound to another subject");
+    }
+
+    #[test]
+    fn no_binding_means_zero_because_none_was_found() {
+        let dir = scratch("nobind");
+        let store = durable();
+        store
+            .register_simple_session("t", "s1", vec![], u64::MAX / 2)
+            .unwrap();
+        let eff = ProdEffects::new(Some(store.clone()));
+        assert_eq!(eff.revoke_sessions("secret", "db"), Ok(0));
+        assert!(live(&store, "s1"), "an unbound session must not be touched");
+        let _ = dir;
+    }
+
+    #[test]
+    fn a_failed_session_revoke_is_an_error_and_the_generation_is_not_advanced() {
+        let dir = scratch("sess-fail");
+        let store = durable();
+        store
+            .register_simple_session("t", "s1", vec![], u64::MAX / 2)
+            .unwrap();
+        store.bind_session_subject("s1", "secret/db").unwrap();
+        // Break the durable path: the session record can no longer be written.
+        let sessions = store.storage_dir().join("sessions");
+        std::fs::remove_dir_all(&sessions).unwrap();
+        std::fs::write(&sessions, "not a directory").unwrap();
+        let auth = Authority::new(dir.join("state.json"), ProdEffects::new(Some(store)));
+        let err = auth.apply(&order(9, "db")).unwrap_err();
+        assert!(err.contains("revoking sessions failed"), "{err}");
+        let ok = Authority::new(dir.join("state.json"), Fake::default());
+        assert_eq!(ok.apply(&order(1, "db")).unwrap().applied_generation, 1);
+    }
+
+    fn serve_authority<E: Effects + Send + Sync + 'static>(
+        dir: &Path,
+        eff: E,
+        key: &[u8],
+    ) -> (Listener, Arc<Authority<E>>) {
+        let auth = Arc::new(Authority::new(dir.join("state.json"), eff));
+        let a = auth.clone();
+        let l = Listener::spawn(
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            key.to_vec(),
+            Arc::new(move |req| handle_request(&a, req, 1_000)),
+        )
+        .unwrap();
+        (l, auth)
+    }
+
+    fn net(l: &Listener, key: &[u8]) -> NetTransport {
+        NetTransport::new(
+            BTreeMap::from([("n".to_string(), l.addr().to_string())]),
+            key.to_vec(),
+        )
+    }
+
+    struct Failing;
+    impl Effects for Failing {
+        fn revoke_sessions(&self, _: &str, _: &str) -> Result<u32, String> {
+            Ok(0)
+        }
+        fn cancel_runs(&self, _: &str, _: &str) -> Result<u32, String> {
+            Err("stuck".to_string())
+        }
+    }
+
+    #[test]
+    fn a_served_authority_acks_goes_unreachable_fails_and_refuses_strangers() {
+        let dir = scratch("loop");
+        let runs = Arc::new(LiveRuns::default());
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let _r = runs.register("run-a", &["tok".to_string()]);
+        let (l, auth) = serve_authority(&dir, prod(&runs, &stopped), KEY);
+        let t = net(&l, KEY);
+        let ack = Transport::deliver(&t, "n", &order(1, "tok")).unwrap();
+        assert_eq!((ack.applied_generation, ack.runs_cancelled), (1, 1));
+        assert!(auth.check_delivery("secret", "tok", 1).is_err());
+        // A stranger is refused and changes nothing.
+        let stranger = net(&l, b"some-other-key-material-xyz");
+        assert!(Transport::deliver(&stranger, "n", &order(2, "fresh")).is_err());
+        auth.check_delivery("secret", "fresh", 1).unwrap();
+        // Listener gone: unreachable.
+        l.stop();
+        assert!(matches!(
+            Transport::deliver(&t, "n", &order(3, "tok")),
+            Err(DeliverError::Unreachable(_))
+        ));
+        // An authority whose effects fail answers a refusal: failed.
+        let dir2 = scratch("loop-fail");
+        let (l2, _) = serve_authority(&dir2, Failing, KEY);
+        match Transport::deliver(&net(&l2, KEY), "n", &order(1, "tok")) {
+            Err(DeliverError::Failed(w)) => assert!(w.contains("cancelling runs failed"), "{w}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_lease_expires_without_renewal_and_a_checkin_renews_it() {
+        let dir = scratch("lease-net");
+        let a = Authority::new(dir.join("state.json"), Fake::default());
+        let granted = handle_request(
+            &a,
+            Request::Lease {
+                kind: "secret".into(),
+                subject: "hi".into(),
+                secs: 100,
+            },
+            1_000,
+        );
+        assert_eq!(granted, Reply::Done);
+        a.check_delivery("secret", "hi", 1_099).unwrap();
+        // A check-in at 1_050 moves expiry to 1_150.
+        let renewed = handle_request(
+            &a,
+            Request::Checkin {
+                kind: "secret".into(),
+                subject: "hi".into(),
+                secs: 100,
+            },
+            1_050,
+        );
+        assert_eq!(renewed, Reply::Done);
+        a.check_delivery("secret", "hi", 1_149).unwrap();
+        // No further check-in: refused on expiry, no operator action.
+        assert!(a
+            .check_delivery("secret", "hi", 1_150)
+            .unwrap_err()
+            .contains("lease"));
+        // A check-in never creates a lease for a subject that has none.
+        handle_request(
+            &a,
+            Request::Checkin {
+                kind: "secret".into(),
+                subject: "plain".into(),
+                secs: 1,
+            },
+            1_000,
+        );
+        a.check_delivery("secret", "plain", 9_999_999).unwrap();
+        // And never renews a revoked subject.
+        a.apply(&order(1, "hi")).unwrap();
+        assert!(matches!(
+            handle_request(
+                &a,
+                Request::Checkin {
+                    kind: "secret".into(),
+                    subject: "hi".into(),
+                    secs: 100
+                },
+                1_200
+            ),
+            Reply::Refused { .. }
+        ));
+    }
+}

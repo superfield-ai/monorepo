@@ -109,3 +109,120 @@ impl crate::revocation::Effects for Nobody {
         Ok(0)
     }
 }
+
+// ---- revoke-everywhere-wiring: the production authority and the registry ----
+
+fn two_grants(dir: &std::path::Path, names: &[&str]) -> NodeGrants {
+    let mut g = grants(dir);
+    g.secret_grants.clear();
+    for n in names {
+        let path = dir.join(n);
+        std::fs::write(&path, "v").unwrap();
+        g.secret_grants.push(SecretGrant {
+            name: n.to_string(),
+            step: String::new(),
+            project: "ctl".to_string(),
+            source: crate::secrets::SecretSource::File { file: path },
+            expires_at: None,
+        });
+    }
+    g
+}
+
+fn with_secret(name: &str, run_id: &str) -> RunStepRequest {
+    let mut r = request();
+    r.secrets = vec![name.to_string()];
+    r.run_id = run_id.to_string();
+    r
+}
+
+fn order_for(subject: &str, generation: u64) -> forge_core::revocation::Order {
+    forge_core::revocation::Order {
+        id: format!("rev-{generation}"),
+        kind: "secret".into(),
+        subject: subject.into(),
+        generation,
+        reason: String::new(),
+    }
+}
+
+#[test]
+fn an_order_applied_by_the_production_authority_refuses_the_next_run_for_that_secret() {
+    let roots = roots("prod-authority");
+    let g = two_grants(&roots.log_root, &["pa-tok", "pa-other"]);
+    let auth = crate::revocation::Authority::new(
+        roots.log_root.join(crate::revocation::STATE_FILE),
+        crate::revocation::ProdEffects::new(None),
+    );
+    auth.apply(&order_for("pa-tok", 1)).unwrap();
+    let revoked = reason(resolve_run_step(
+        with_secret("pa-tok", "r1"),
+        &g,
+        &roots,
+        1000,
+    ));
+    assert!(revoked.contains("revoked"), "{revoked}");
+    // Another secret still gets past the secret check.
+    let other = reason(resolve_run_step(
+        with_secret("pa-other", "r2"),
+        &g,
+        &roots,
+        1000,
+    ));
+    assert!(other.contains("nothing to grant it in"), "{other}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_is_registered_while_it_waits_for_its_secret_and_a_revocation_stops_it_before_spawn() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let roots = roots("registry");
+    let dir = roots.log_root.clone();
+    // The secret source is a FIFO: the run blocks reading it, mid-run, with
+    // the run already registered.
+    let fifo = dir.join("fifo-tok");
+    let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let g = NodeGrants {
+        secret_grants: vec![SecretGrant {
+            name: "reg-tok".to_string(),
+            step: String::new(),
+            project: "ctl".to_string(),
+            source: crate::secrets::SecretSource::File { file: fifo.clone() },
+            expires_at: None,
+        }],
+        ..grants(&dir)
+    };
+    let mut req = with_secret("reg-tok", "reg-run");
+    req.sandbox = Some(forge_core::SandboxConfig {
+        image: "never-run:1".to_string(),
+        ..Default::default()
+    });
+    let uid = unsafe { libc::getuid() };
+    let (roots2, g2) = (roots.clone(), g.clone());
+    let t = std::thread::spawn(move || resolve_run_step(req, &g2, &roots2, uid));
+    let live = crate::revocation::live_runs();
+    let started = std::time::Instant::now();
+    while live.using_secret("reg-tok").is_empty() {
+        assert!(started.elapsed().as_secs() < 20, "run never registered");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Revoke while the run is live: it is found, counted and cancelled.
+    let eff =
+        crate::revocation::ProdEffects::new(None).with_runs(live.clone(), Box::new(|_| Ok(0)));
+    let auth =
+        crate::revocation::Authority::new(roots.log_root.join(crate::revocation::STATE_FILE), eff);
+    assert_eq!(
+        auth.apply(&order_for("reg-tok", 1)).unwrap().runs_cancelled,
+        1
+    );
+    // Let the read finish. The run must not spawn.
+    std::fs::write(&fifo, "v").unwrap();
+    let r = t.join().unwrap();
+    assert!(reason(r).contains("revoked before it started"));
+    assert!(
+        live.using_secret("reg-tok").is_empty(),
+        "registry not cleared on exit"
+    );
+}

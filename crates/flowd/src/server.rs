@@ -573,6 +573,9 @@ fn resolve_run_step(
     // out, is refused before its source is read. A damaged state file refuses.
     let revocation_state = roots.log_root.join(crate::revocation::STATE_FILE);
     let now = crate::control_plane::unix_now();
+    // Registered before the check so a revocation either finds this run or
+    // the check below sees the denial; cleared on every return.
+    let live = crate::revocation::live_runs().register(&request.run_id, &request.secrets);
     for name in &request.secrets {
         if let Err(reason) = crate::revocation::check_delivery(
             &revocation_state,
@@ -782,6 +785,13 @@ fn resolve_run_step(
             .push(format!("{}:/run/secrets:ro", run_dir.display()));
     }
 
+    if live.is_cancelled() {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return RunStepResponse::Refused {
+            reason: "a secret this step uses was revoked before it started".to_string(),
+            fix: None,
+        };
+    }
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
     let spawned = crate::spawn::run_step_commands(
         &request,

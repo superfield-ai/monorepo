@@ -115,6 +115,76 @@ fn revoke_command(
         }
         A::Unreachable { id, node, detail } => record(&id, &node, rv::Outcome::Unreachable(detail)),
         A::Fail { id, node, detail } => record(&id, &node, rv::Outcome::Failed(detail)),
+        A::Deliver { id, addrs, key_file } => {
+            let t = match net_transport(&addrs, &key_file) {
+                Ok(t) => t,
+                Err(why) => return fail(why),
+            };
+            let rec = match rv::read(store, &id) {
+                Ok(r) => r,
+                Err(why) => return fail(why),
+            };
+            if let Some(secs) = rec.lease_secs {
+                for tg in rec.targets.iter().filter(|t| t.state != rv::TargetState::Acknowledged) {
+                    let req = forge_core::revocation_net::Request::Lease {
+                        kind: rec.kind.clone(),
+                        subject: rec.subject.clone(),
+                        secs,
+                    };
+                    match t.request(&tg.node, &req) {
+                        Ok(forge_core::revocation_net::Reply::Done) => {
+                            println!("{}: lease of {secs}s set", tg.node)
+                        }
+                        Ok(_) | Err(_) => println!("{}: lease not set", tg.node),
+                    }
+                }
+            }
+            match rv::fan_out(store, &id, &t, now, signer) {
+                Ok(r) => {
+                    if print_revocation_report(&r) {
+                        CommandOutcome::ok()
+                    } else {
+                        CommandOutcome::failed()
+                    }
+                }
+                Err(why) => fail(why),
+            }
+        }
+        A::Lease { kind, subject, lease_secs, renew, addrs, key_file } => {
+            let t = match net_transport(&addrs, &key_file) {
+                Ok(t) => t,
+                Err(why) => return fail(why),
+            };
+            let mut all_ok = !addrs.is_empty();
+            for node in t.addrs.keys() {
+                let (kind, subject, secs) = (kind.clone(), subject.clone(), lease_secs);
+                let req = if renew {
+                    forge_core::revocation_net::Request::Checkin { kind, subject, secs }
+                } else {
+                    forge_core::revocation_net::Request::Lease { kind, subject, secs }
+                };
+                match t.request(node, &req) {
+                    Ok(forge_core::revocation_net::Reply::Done) => println!("{node}: ok"),
+                    Ok(forge_core::revocation_net::Reply::Refused { reason }) => {
+                        all_ok = false;
+                        println!("{node}: refused: {reason}");
+                    }
+                    Ok(_) => {
+                        all_ok = false;
+                        println!("{node}: unexpected answer");
+                    }
+                    Err(rv::DeliverError::Unreachable(w)) | Err(rv::DeliverError::Failed(w)) => {
+                        all_ok = false;
+                        println!("{node}: {w}");
+                    }
+                }
+            }
+            if all_ok {
+                CommandOutcome::ok()
+            } else {
+                CommandOutcome::failed()
+            }
+        }
         A::Install { node } => match rv::install_latest(store, &node, signer) {
             Ok(g) => {
                 println!("{node} installed revocation generation {g}.");
@@ -133,4 +203,22 @@ fn revoke_command(
             }
         },
     }
+}
+
+/// The network transport for `node revoke deliver` and `lease`: `node=host:port`
+/// pairs plus the shared key. Nothing is sent but the order or lease request.
+fn net_transport(
+    addrs: &[String],
+    key_file: &std::path::Path,
+) -> Result<forge_core::revocation_net::NetTransport, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for a in addrs {
+        let (node, addr) = a
+            .split_once('=')
+            .filter(|(n, h)| !n.is_empty() && !h.is_empty())
+            .ok_or_else(|| format!("--addr {a:?} is not node=host:port"))?;
+        map.insert(node.to_string(), addr.to_string());
+    }
+    let key = forge_core::revocation_net::read_key(key_file)?;
+    Ok(forge_core::revocation_net::NetTransport::new(map, key))
 }
