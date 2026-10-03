@@ -40,6 +40,7 @@ fn start_scratch_flowd() -> PathBuf {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
     };
     let socket_path_for_serve = socket_path.clone();

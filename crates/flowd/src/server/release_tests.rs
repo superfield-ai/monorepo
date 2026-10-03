@@ -18,6 +18,7 @@ fn a_release_tag_over_the_socket_is_granted_to_the_policy_uid_only() {
                 run_root: f.root.join("run"),
                 cache_root: f.root.join("cache"),
                 default_proxy: None,
+                egress: None,
                 profile: Default::default(),
                 log_root: f.root.join("logs"),
             }

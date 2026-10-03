@@ -141,6 +141,12 @@ pub struct ServerRoots {
     /// a live re-read to guard against, unlike `capability_grants`/
     /// `network_grants` themselves.
     pub default_proxy: Option<String>,
+    /// `egress-policy-proxy-wiring`: the per-policy proxy listeners and the
+    /// firewall installer. Set by `main.rs` whenever a grant is
+    /// self-provisioned (`proxy:` unset). A step under such a grant uses
+    /// its own policy's listener from here and never `default_proxy`. `None`
+    /// keeps the pre-wiring behavior (explicit proxies, hand-built roots).
+    pub egress: Option<std::sync::Arc<crate::egress_wiring::EgressWiring>>,
     /// The install profile this node qualified for at startup
     /// (`crate::profile`), stamped on every run-ledger line this server
     /// writes. Fixed for the process's lifetime like the other fields: a
@@ -723,13 +729,43 @@ fn resolve_run_step(
             fix: None,
         };
     };
+    // `egress-policy-proxy-wiring`: a self-provisioned grant (`proxy:` unset)
+    // is bound to the listener of its own policy digest, never the shared
+    // one. An explicit `proxy:` keeps the bring-your-own path untouched.
+    let wiring = roots
+        .egress
+        .as_ref()
+        .filter(|_| network_grant.is_some_and(|g| g.proxy.is_none()));
     let sandbox = apply_granted_capabilities(
         sandbox,
         &granted,
         &grants.egress_network,
         network_grant,
-        roots.default_proxy.as_deref(),
+        if wiring.is_some() {
+            None
+        } else {
+            roots.default_proxy.as_deref()
+        },
     );
+    let mut egress_plan = None;
+    let sandbox = match (wiring, network_grant) {
+        (Some(wiring), Some(grant)) => match wiring.bind(sandbox, grant, &grants.egress_network) {
+            Ok((bound, plan)) => {
+                egress_plan = Some(plan);
+                bound
+            }
+            Err(reason) => {
+                return RunStepResponse::Refused {
+                    reason: format!(
+                        "step '{}' cannot be bound to its egress policy proxy: {reason}",
+                        request.step_id
+                    ),
+                    fix: None,
+                };
+            }
+        },
+        _ => sandbox,
+    };
 
     // `workctl-flow-show-dry-run`, `docs/technical/daemon.md` §4's `dry_run`
     // amendment: the one non-acting request. Everything above this point —
@@ -864,6 +900,27 @@ fn resolve_run_step(
             fix: None,
         };
     }
+    // Firewall rules for this container's address go in before it starts
+    // and come off when `_firewall` drops, on every path out of this
+    // function. A failed install refuses the step: nothing ran.
+    let _firewall = match (wiring, egress_plan.as_ref()) {
+        (Some(wiring), Some(plan)) => match wiring.install(plan, &mut sandbox) {
+            Ok(guard) => Some(guard),
+            Err(message) => {
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return RunStepResponse::Refused {
+                    reason: format!(
+                        "step '{}' refused: the egress firewall rules for its container could not be installed ({message}). \
+                         The network_grants entry for this step sets no `proxy:`, so flowd confines it with its own policy proxy and host firewall rules, \
+                         which need iptables rights (CAP_NET_ADMIN) for flowd's uid. Nothing ran. Grant that right, or set `proxy:` on the grant to use your own proxy.",
+                        request.step_id
+                    ),
+                    fix: None,
+                };
+            }
+        },
+        _ => None,
+    };
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
     let spawned = crate::spawn::run_step_commands(
         &request,
@@ -1034,6 +1091,8 @@ pub(crate) fn run_ledger_line(
 // the tests can reach, only which file they live in.
 #[cfg(test)]
 mod bind_race_tests;
+#[cfg(test)]
+mod egress_wiring_tests;
 #[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]

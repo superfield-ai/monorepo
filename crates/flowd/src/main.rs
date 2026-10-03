@@ -329,90 +329,77 @@ fn main() -> ExitCode {
         }
     };
 
-    // `flowd-network-egress-self-provisioned`: the self-provisioned proxy
-    // is started only here — after `server::bind` above has already
-    // resolved the unix-socket bind race — never by whichever process loses
-    // that race (it already returned above). This is deliberate, not
-    // incidental: `crate::proxy`'s own doc comment explains why a
-    // host-process listener needs no crash reconciliation the way a spawned
-    // proxy *container* would, but that property ("at most one instance,
-    // ever") only holds if at most one flowd process ever attempts to bind
-    // it — starting it post-race is what guarantees that (criterion 5's "no
-    // duplicate proxy instance, no orphaned one").
-    //
-    // Only started at all when some `NetworkGrant` actually needs it —
-    // criterion 4's "an explicit `proxy` override" path needs no listener
-    // of flowd's own; a config where every grant sets its own `proxy` never
-    // pays for one.
+    // `egress-policy-proxy-wiring`: one proxy listener per distinct egress
+    // policy digest, started only here (after the bind race is resolved, so
+    // at most one flowd ever owns them) and refreshed whenever the grants
+    // file is re-read (`grants_for_request` below). A grant with an
+    // explicit `proxy:` needs none of this and never pays for it.
     let needs_self_provisioned_proxy = config
         .network_grants
         .iter()
         .any(|grant| grant.proxy.is_none());
-    let mut proxy_server: Option<forge_flowd::proxy::ProxyServer> = None;
-    let default_proxy: Option<String> = if needs_self_provisioned_proxy {
-        let gateway = match forge_flowd::spawn::network_gateway(&config.egress_network) {
-            Ok(gateway) => gateway,
-            Err(message) => {
-                eprintln!(
-                    "flowd: refusing to start: could not read egress network '{}'s gateway \
-                     address to bind the self-provisioned proxy to: {message}",
-                    config.egress_network
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        // §5.2's "re-read from disk on every request" applied to the
-        // self-provisioned proxy's own allowlist too (`crate::proxy::
-        // ProxyServer::start`'s own doc comment): a live edit to
-        // `network_grants[].allow` takes effect on this proxy's very next
-        // connection, no restart needed.
-        let allow_config_path = config_path.clone();
-        let allow_provider = move || -> Vec<String> {
-            forge_flowd::config::load_flowd_config(&allow_config_path)
-                .map(|c| forge_flowd::network::self_provisioned_allowlist(&c.network_grants))
-                .unwrap_or_else(|e| {
+    let egress_wiring: Option<std::sync::Arc<forge_flowd::egress_wiring::EgressWiring>> =
+        if needs_self_provisioned_proxy {
+            let gateway = match forge_flowd::spawn::network_gateway(&config.egress_network) {
+                Ok(gateway) => gateway,
+                Err(message) => {
                     eprintln!(
-                        "flowd: proxy: config.yaml unreadable mid-run, treating as an empty \
-                         allowlist: {e}"
+                        "flowd: refusing to start: could not read egress network '{}'s gateway \
+                         address to bind the egress policy proxies to: {message}",
+                        config.egress_network
                     );
-                    Vec::new()
-                })
-        };
-        match forge_flowd::proxy::ProxyServer::start(gateway, allow_provider) {
-            Ok(server) => {
-                let url = server.proxy_url();
-                eprintln!(
-                    "flowd: self-provisioned egress proxy listening on {url} (egress network \
-                     '{}')",
+                    return ExitCode::FAILURE;
+                }
+            };
+            let subnet = match forge_flowd::spawn::network_subnet(&config.egress_network)
+                .and_then(|text| forge_flowd::egress_wiring::parse_subnet(&text))
+            {
+                Ok(subnet) => subnet,
+                Err(message) => {
+                    eprintln!(
+                        "flowd: refusing to start: could not read egress network '{}'s IPv4 \
+                         subnet: {message}",
+                        config.egress_network
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            let proxies = forge_flowd::egress_policy::PolicyProxies::new(
+                gateway,
+                forge_flowd::egress_policy::EgressEnv::system(),
+            );
+            let wiring = forge_flowd::egress_wiring::EgressWiring::new(
+                proxies,
+                gateway,
+                subnet,
+                std::sync::Arc::new(forge_sandbox::egress::SystemRunner),
+            );
+            match wiring.refresh(&config.network_grants) {
+                Ok(digests) => eprintln!(
+                    "flowd: egress policy proxies listening on {gateway} for {} policy \
+                     digest(s) (egress network '{}')",
+                    digests.len(),
                     config.egress_network
-                );
-                proxy_server = Some(server);
-                Some(url)
+                ),
+                Err(e) => {
+                    eprintln!(
+                        "flowd: refusing to start: could not bind the egress policy proxies on \
+                         {gateway}: {e}"
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
-            Err(e) => {
-                eprintln!(
-                    "flowd: refusing to start: could not bind the self-provisioned egress proxy \
-                     on {gateway}: {e}"
-                );
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-    // Kept alive for the rest of `main` — which ends only in
-    // `server::serve` below, a function that never returns
-    // (`-> !`: either an infinite accept loop or `std::process::exit`) — so
-    // this is never dropped before the process itself exits. See
-    // `proxy::ProxyServer`'s own doc comment for why that is exactly the
-    // lifetime criterion 5 requires.
-    let _proxy_server = proxy_server;
+            Some(std::sync::Arc::new(wiring))
+        } else {
+            None
+        };
 
     let roots = ServerRoots {
         run_root: config.run_root.clone(),
         cache_root: config.cache_root.clone(),
         log_root: config.log_root.clone(),
-        default_proxy,
+        default_proxy: None,
+        egress: egress_wiring.clone(),
         profile: install_profile,
     };
     let idle_timeout = std::time::Duration::from_secs(config.idle_timeout_secs);
@@ -422,8 +409,19 @@ fn main() -> ExitCode {
     // live grant edit (or a renamed egress network) takes effect on the
     // next connection without a restart.
     let grants_config_path = config_path.clone();
+    let wiring_for_request = egress_wiring.clone();
     let grants_for_request = move || {
         load_flowd_config(&grants_config_path)
+            .inspect(|c| {
+                // A re-read grants file refreshes the listener set: a
+                // changed allowlist gets a new listener and the old one
+                // stops, equal policies share one.
+                if let Some(wiring) = &wiring_for_request {
+                    if let Err(e) = wiring.refresh(&c.network_grants) {
+                        eprintln!("flowd: could not refresh the egress policy proxies: {e}");
+                    }
+                }
+            })
             .map(|c| server::NodeGrants {
                 capability_grants: c.capability_grants,
                 network_grants: c.network_grants,

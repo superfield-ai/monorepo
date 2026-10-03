@@ -163,6 +163,7 @@ fn grants_list_over_the_socket_returns_the_inventory() {
         run_root: f._dir.path().join("run"),
         cache_root: f._dir.path().join("cache"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
         log_root: f._dir.path().join("logs"),
     };
@@ -196,6 +197,7 @@ fn session_routed_grants_list_serves_the_bootstrap_operator_token() {
         run_root: f._dir.path().join("run"),
         cache_root: f._dir.path().join("cache"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
         log_root: f._dir.path().join("logs"),
     };

@@ -11,6 +11,7 @@ fn roots(name: &str) -> ServerRoots {
         cache_root: dir.join("cache"),
         log_root: dir.join("log"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
     }
 }

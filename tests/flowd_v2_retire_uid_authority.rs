@@ -161,6 +161,7 @@ fn test_legacy_listener_modes() {
         cache_root: temp_dir.join("cache"),
         log_root: temp_dir.join("log"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
     };
     std::fs::create_dir_all(&roots.cache_root).unwrap();

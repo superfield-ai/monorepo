@@ -29,6 +29,12 @@ fn docker_available() -> bool {
         .unwrap_or(false)
 }
 
+/// A step's firewall rules need root (or CAP_NET_ADMIN); with neither,
+/// flowd refuses every self-provisioned network step by design.
+fn root_available() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
 fn curl_image_available() -> bool {
     Command::new("docker")
         .args(["image", "inspect", "curlimages/curl:latest"])
@@ -72,6 +78,15 @@ impl Drop for ScratchInstall {
 /// `proxy:` at all — the self-provisioned default this feature adds — and a
 /// uniquely-named scratch `egress_network` this test's own `Drop` removes.
 fn build_scratch_install(name: &str) -> ScratchInstall {
+    build_scratch_install_allowing(name, &["example.com"])
+}
+
+fn build_scratch_install_allowing(name: &str, allow: &[&str]) -> ScratchInstall {
+    let allow_list = allow
+        .iter()
+        .map(|h| format!("\"{h}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let suffix = unique_suffix();
     let dir = {
         sweep_dead_scratch_dirs_7f9a14d1();
@@ -127,11 +142,12 @@ fn build_scratch_install(name: &str) -> ScratchInstall {
              idle_timeout_secs: 60\n\
              egress_network: {egress_network}\n\
              capability_grants:\n  - capability: network\n    step: \"\"\n\
-             network_grants:\n  - step: \"\"\n    allow: [\"example.com\"]\n",
+             network_grants:\n  - step: \"\"\n    allow: [{allow_list}]\n",
             socket = socket_path.display(),
             cache = cache_root.display(),
             run = run_root.display(),
             log = log_root.display(),
+            allow_list = allow_list,
         ),
     )
     .unwrap();
@@ -305,6 +321,10 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
         eprintln!("skipping: curlimages/curl:latest not present locally");
         return;
     }
+    if !root_available() {
+        eprintln!("skipping: installing the egress firewall rules needs root");
+        return;
+    }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
 
     let install = build_scratch_install("positive-negative");
@@ -392,6 +412,74 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
     kill_and_reap(child);
 }
 
+/// `egress-policy-proxy-wiring` criterion 4: a confined container reaches
+/// its own proxy and DNS only. Needs docker, the curl image and root (the
+/// step's firewall rules); skipped cleanly otherwise. Both example hosts are
+/// allowed so the SNI case isolates the CONNECT-versus-SNI check.
+#[test]
+fn a_confined_container_reaches_only_its_own_proxy_and_dns() {
+    if !docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    if !curl_image_available() {
+        eprintln!("skipping: curlimages/curl:latest not present locally");
+        return;
+    }
+    if !root_available() {
+        eprintln!("skipping: installing the egress firewall rules needs root");
+        return;
+    }
+    let _lock = lock_against_concurrent_reconcile_orphans_tests();
+
+    let install = build_scratch_install_allowing("confined", &["example.com", "example.org"]);
+    let child = spawn_flowd(&install);
+    if !wait_for_socket(&install.socket_path, Duration::from_secs(15)) {
+        panic!("flowd never bound its socket");
+    }
+    let run = |id: &str, command: &str| match send_request(
+        &install.socket_path,
+        network_grant_request(id, command),
+    ) {
+        wire::RunStepResponse::Ran {
+            exit_code, stderr, ..
+        } => (exit_code, stderr),
+        other => panic!("expected Ran for {id}, got {other:?}"),
+    };
+
+    // Through the proxy: works.
+    let (code, stderr) = run(
+        "via-proxy",
+        "curl -sS -m 10 -o /dev/null https://example.com",
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // Direct IPv4, proxy bypassed: dropped by the firewall rules.
+    let (code, _) = run(
+        "direct-v4",
+        "curl -sS -m 5 --noproxy '*' -o /dev/null https://93.184.216.34",
+    );
+    assert_ne!(code, Some(0), "a direct IPv4 connection must fail");
+
+    // Direct IPv6, proxy bypassed.
+    let (code, _) = run(
+        "direct-v6",
+        "curl -sS -m 5 --noproxy '*' -6 -o /dev/null 'https://[2606:4700:4700::1111]/'",
+    );
+    assert_ne!(code, Some(0), "a direct IPv6 connection must fail");
+
+    // An allowed SNI (example.com) sent in a tunnel CONNECTed to a different
+    // allowed host (example.org): the proxy must refuse the mismatch.
+    let (code, _) = run(
+        "sni-mismatch",
+        "curl -sS -m 10 --connect-to example.com:443:example.org:443 -o /dev/null \
+         https://example.com",
+    );
+    assert_ne!(code, Some(0), "an SNI/CONNECT mismatch must fail");
+
+    kill_and_reap(child);
+}
+
 /// Criterion 5: `kill -9` flowd mid-lifecycle (not a graceful stop), then
 /// start a fresh flowd against the same config. The restarted flowd must
 /// reconcile cleanly: the egress network is reused, not duplicated or
@@ -409,6 +497,10 @@ fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
     }
     if !curl_image_available() {
         eprintln!("skipping: curlimages/curl:latest not present locally");
+        return;
+    }
+    if !root_available() {
+        eprintln!("skipping: installing the egress firewall rules needs root");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();

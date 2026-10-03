@@ -48,6 +48,7 @@ fn fx(source_exists: bool) -> Fx {
         cache_root: dir.path().join("cache"),
         log_root: dir.path().join("log"),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
     };
     Fx {

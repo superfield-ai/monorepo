@@ -596,6 +596,7 @@ pub fn start_scratch_flowd_granting(
         cache_root: dir.join("cache"),
         log_root: log_root.clone(),
         default_proxy: None,
+        egress: None,
         profile: Default::default(),
     };
     let gate_ctx = forge_flowd::gate::GateContext {
