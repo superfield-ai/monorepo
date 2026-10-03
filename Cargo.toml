@@ -49,3 +49,7 @@ forge-flowd = { path = "crates/flowd" }
 # gate, which runs test code as root over a bind-mounted, non-root-owned
 # worktree.
 libc = "0.2"
+# `tests/flowd_v2_retire_uid_authority.rs` serves a TLS endpoint on an ephemeral
+# loopback port (the broken-certificate fixture).
+tokio-stream = { version = "0.1", features = ["net"] }
+rustls = { version = "0.23", features = ["ring"] }
