@@ -1,6 +1,7 @@
 pub mod conditions;
 pub mod discovery;
 pub mod executor;
+pub mod expr;
 pub mod parse;
 pub mod scheduler;
 pub mod types;
