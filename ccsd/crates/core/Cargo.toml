@@ -4,4 +4,14 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "credd"
+path = "src/bin/credd.rs"
+
 [dependencies]
+credd-peercred = { path = "../peercred" }
+credd-protocol = { path = "../protocol" }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
