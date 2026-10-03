@@ -199,3 +199,131 @@ fn a_confined_fake_cli_reads_only_its_credential_and_cannot_write_it() {
         on_host
     );
 }
+
+fn plan() -> egress::EgressPlan {
+    egress::EgressPlan {
+        policy_digest: "abc123".into(),
+        proxy: "172.30.0.2:3128".parse().unwrap(),
+        dns: "172.30.0.3".parse().unwrap(),
+    }
+}
+
+fn confined_config() -> SandboxConfig {
+    let mut cfg = config();
+    cfg.network = "forge-egress".into();
+    cfg
+}
+
+fn hosts(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn a_matching_plan_yields_proxy_env_dns_and_credential_mounts() {
+    let home = fake_home("conf-ok", (NOW + 3600) * 1000);
+    // Same set after trimming and lowercasing.
+    let cfg = apply_login_profile_confined(
+        &confined_config(),
+        &profile(),
+        &home,
+        &no_env,
+        NOW,
+        Some(&plan()),
+        &hosts(&["  API.Fake.Example "]),
+    )
+    .unwrap();
+    let wt = scratch("conf-ok-wt");
+    let argv = docker_argv(&cfg, &wt, &[]).unwrap().join(" ");
+    assert!(
+        argv.contains("HTTPS_PROXY=http://172.30.0.2:3128"),
+        "{argv}"
+    );
+    assert!(argv.contains("--dns=172.30.0.3"), "{argv}");
+    assert!(argv.contains("forge.egress-policy=abc123"), "{argv}");
+    assert!(
+        argv.contains(&format!(
+            "-v {}:{}/.fake/creds.json:ro",
+            home.join(".fake/creds.json").display(),
+            LOGIN_HOME
+        )),
+        "{argv}"
+    );
+    assert!(
+        argv.contains("forge.egress-allow=api.fake.example"),
+        "{argv}"
+    );
+}
+
+#[test]
+fn a_plan_allowing_an_extra_host_is_refused() {
+    let home = fake_home("conf-broad", (NOW + 3600) * 1000);
+    let err = apply_login_profile_confined(
+        &confined_config(),
+        &profile(),
+        &home,
+        &no_env,
+        NOW,
+        Some(&plan()),
+        &hosts(&["api.fake.example", "evil.example"]),
+    )
+    .unwrap_err();
+    assert!(err.contains("evil.example"), "{err}");
+}
+
+#[test]
+fn a_plan_missing_a_declared_host_is_refused() {
+    let home = fake_home("conf-narrow", (NOW + 3600) * 1000);
+    let err = apply_login_profile_confined(
+        &confined_config(),
+        &profile(),
+        &home,
+        &no_env,
+        NOW,
+        Some(&plan()),
+        &hosts(&[]),
+    )
+    .unwrap_err();
+    assert!(err.contains("api.fake.example"), "{err}");
+}
+
+#[test]
+fn a_user_defined_network_without_a_plan_is_refused() {
+    let home = fake_home("conf-noplan", (NOW + 3600) * 1000);
+    let err = apply_login_profile_confined(
+        &confined_config(),
+        &profile(),
+        &home,
+        &no_env,
+        NOW,
+        None,
+        &hosts(&["api.fake.example"]),
+    )
+    .unwrap_err();
+    assert!(err.contains("egress_enforcement"), "{err}");
+}
+
+#[test]
+fn open_networks_keep_the_existing_refusal_even_with_a_plan() {
+    let home = fake_home("conf-open", (NOW + 3600) * 1000);
+    for net in ["host", "bridge", "default"] {
+        let mut cfg = config();
+        cfg.network = net.into();
+        let err = apply_login_profile_confined(
+            &cfg,
+            &profile(),
+            &home,
+            &no_env,
+            NOW,
+            Some(&plan()),
+            &hosts(&["api.fake.example"]),
+        )
+        .unwrap_err();
+        assert!(err.contains("limits egress to"), "{net}: {err}");
+    }
+}
+
+/// Needs a live proxy plus a real docker network and firewall rules, which
+/// the hermetic gate must never create.
+#[test]
+#[ignore = "needs a live policy proxy, a docker network and firewall rules; run by hand on a disposable host"]
+fn a_confined_fake_cli_reaches_the_proxy_but_not_a_direct_ip() {}

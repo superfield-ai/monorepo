@@ -869,6 +869,61 @@ pub fn apply_login_profile(
     Ok(out)
 }
 
+fn normalized_hosts(hosts: &[String]) -> std::collections::BTreeSet<String> {
+    hosts
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+/// Apply the login profile and the egress plan together
+/// (`sandboxed-cli-login-egress`).
+///
+/// `plan_hosts` is the allowlist the caller's proxy listener enforces. It must
+/// equal the profile's `egress_hosts` (same set after trimming and
+/// lowercasing), or the call is refused naming the difference. The result has
+/// the read-only credential mount and exactly one way out, the policy proxy.
+/// A `plan` of `None` is refused: a user-defined network that is not bound to a
+/// plan has no host filter. Host, bridge and default networks keep the
+/// existing refusal from [`apply_login_profile`].
+pub fn apply_login_profile_confined(
+    config: &SandboxConfig,
+    profile: &AuthProfile,
+    host_home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    now_secs: u64,
+    plan: Option<&egress::EgressPlan>,
+    plan_hosts: &[String],
+) -> Result<SandboxConfig, String> {
+    let logged_in = apply_login_profile(config, profile, host_home, env, now_secs)?;
+    let Some(plan) = plan else {
+        return Err(format!(
+            "{} login profile limits egress to {}, and network {:?} is not bound to an egress \
+             policy proxy plan. Configure `egress_enforcement: policy_proxy` in the flowd \
+             settings and pass the plan.",
+            profile.vendor,
+            profile.egress_hosts.join(", "),
+            effective_network(config)
+        ));
+    };
+    let want = normalized_hosts(&profile.egress_hosts);
+    let got = normalized_hosts(plan_hosts);
+    if want != got {
+        let extra: Vec<&str> = got.difference(&want).map(String::as_str).collect();
+        let missing: Vec<&str> = want.difference(&got).map(String::as_str).collect();
+        return Err(format!(
+            "{} egress plan does not match the login profile: the proxy allows [{}] the profile \
+             does not declare, and lacks [{}] the profile declares. Build the plan from the \
+             profile hosts.",
+            profile.vendor,
+            extra.join(", "),
+            missing.join(", "),
+        ));
+    }
+    egress::apply_egress_plan(&logged_in, plan)
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_7dbc1fbf() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
