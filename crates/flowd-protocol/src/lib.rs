@@ -797,6 +797,7 @@ pub enum ManifestParseError {
     Rejected(String),
 }
 
+pub mod job_evidence;
 pub mod policy_pin;
 pub mod receipt_canon;
 pub mod receipts;

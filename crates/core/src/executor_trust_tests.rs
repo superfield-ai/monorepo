@@ -106,6 +106,7 @@ fn put_result(store: &std::path::Path, cfg: &Config, step: &str, rc: Option<Exec
             recorded_at: 1,
             receipt: rc,
             selection: Vec::new(),
+            job_evidence: None,
         },
     )
     .unwrap();
