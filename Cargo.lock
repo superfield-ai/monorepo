@@ -910,13 +910,18 @@ version = "0.1.0"
 [[package]]
 name = "credd-core"
 version = "0.1.0"
+dependencies = [
+ "credd-peercred",
+ "credd-protocol",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "credd-peercred"
 version = "0.1.0"
 dependencies = [
  "libc",
- "rustix 0.38.44",
 ]
 
 [[package]]
@@ -926,6 +931,9 @@ version = "0.1.0"
 [[package]]
 name = "credd-protocol"
 version = "0.1.0"
+dependencies = [
+ "ciborium",
+]
 
 [[package]]
 name = "credd-scanner"
