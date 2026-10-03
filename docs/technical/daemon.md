@@ -708,6 +708,7 @@ All architectural, operational, and security decisions — single gRPC carrier o
 | Destination ref mismatch | `refused`; target ref differs from configured `protected_destination`. |
 | Ancestry rule violation (merge commit on FF-only, or mismatched parent) | `refused` naming rule violation; no push attempted. |
 | Pre-push live policy check failure | `refused`; marks durable push record `Refused`, aborts push. |
+| Push credential missing, unusable, or the push fails after the local merge | The merge lands locally. The durable push record is `Pending`. The command exits 0. See the push-credential rule in section 9. |
 | Push rejected (trunk moved) | `error{internal}`; reconciled via `ls-remote` as `PushStatus::Conflict`; candidate rebuild and retest required. |
 | Push response lost / remote unreachable | `error{internal}`; reconciled via `ls-remote` as `PushStatus::Unknown`; no retry under new key. |
 | `config.yaml`/`policy.yaml` unparseable at request time | `error{internal}` naming the file and line; flowd keeps serving other requests that do not need the broken file (a run step with no grants still runs). At startup the same condition refuses to start (§3). |
@@ -871,11 +872,17 @@ Two first-gate rules apply on a node like this:
   names a flowd (`flowd.socket` or `flowd.endpoint` set). A node that names
   none has no protected executor to ask, so the command edits the project
   config locally.
-- **`merge-feature` checks the push credential first.** When the arbiter
-  remote is an ssh remote, flowd verifies `push.key` is a readable file
-  before it touches the private clone. An unusable key refuses with the key
-  path and the cause, and suggests `merge-feature --no-push` (a local-only
-  merge, §7.1).
+- **A missing or unusable push credential never blocks a merge.** Pushing
+  trunk to the arbiter or `origin` is a backup, not part of landing work.
+  When the node has no `push:` section, when the ssh remote's `push.key` is
+  not a readable file, or when the push itself fails, `merge-feature` still
+  lands the merge on the local trunk, records the push as pending, exits 0,
+  and says so in one line that names the key path or the cause. Callers such
+  as `workctl run --merge` must not treat that as a refusal, park the feature,
+  or stop. `forgectl backup` is the retry. `merge-feature --no-push` stays as
+  the explicit local-only form (§7.1). A node still refuses a merge for the
+  reasons that concern the work: a missing run-ledger line, a workflow hash
+  mismatch, or a failed live policy check.
 
 A refused `merge-feature` for a missing run names both workflow hashes: the
 one the merging checkout computed and the one(s) already recorded for that
