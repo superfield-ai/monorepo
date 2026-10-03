@@ -143,6 +143,7 @@ Rules that keep the loop honest:
 - A lost outcome is `Unknown`, never success.
 - The monorepo pins `ctl` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
 - Keep `tests/git_roundtrip.sh` green through every migration.
+- **A failed backup never interrupts work.** Pushing trunk and feature branches to GitHub is a backup. A missing push key, a refused push, or a down network must not block a merge, park a feature, or stop `workctl run`. The merge lands on local trunk, the push stays pending, and `forgectl backup` retries it. ctl's spec says the same (`docs/technical/daemon.md` section 9.2). Until ctl's `merge-lands-without-push-credential` feature lands, run the loop without `--merge` and merge with `merge-feature --no-push`.
 
 ### Roles
 
