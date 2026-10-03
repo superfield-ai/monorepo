@@ -1423,11 +1423,19 @@ fn run_ci_exec(
             return CommandOutcome::refused();
         }
     };
-    let parsed = match forge_ci::exec::parse_step_yaml(&definition) {
-        Ok(parsed) => parsed,
-        Err(why) => {
-            eprintln!("{}", why);
-            return CommandOutcome::refused();
+    // The one branch for job workflows: only a versioned `mode: scheduled`
+    // file with `jobs:` takes it. Every other definition is parsed and run
+    // exactly as before.
+    let job_workflow = forge_flow::is_job_workflow(&definition);
+    let parsed = if job_workflow {
+        None
+    } else {
+        match forge_ci::exec::parse_step_yaml(&definition) {
+            Ok(parsed) => Some(parsed),
+            Err(why) => {
+                eprintln!("{}", why);
+                return CommandOutcome::refused();
+            }
         }
     };
 
@@ -1454,28 +1462,44 @@ fn run_ci_exec(
         .unwrap_or_else(|| node_root.join("cache"));
 
     let workflow_source = config.ci_command.layer.describe(config);
-    let request = forge_ci::exec::CiExec {
-        repo: &repo,
-        sha: &args.sha,
-        workflow: &parsed.workflow,
-        workflow_hash: &parsed.workflow_hash,
-        workflow_source: &workflow_source,
-        step: &parsed.step,
-        image: args.image.as_deref(),
-        flowd_socket: &config.flowd_socket.value,
-        // `ci-exec` is deliberately stateless and holds no plan (see the
-        // refusal above for `--db`) — there is no project id to attach to
-        // the run ledger here.
-        project: "",
-        cache_root: &cache_root,
-        log_root: &log_root,
-        work_root: &work_root,
-        slot_dir: &slot_dir,
-        slots: args.slots,
-        now,
+    let (step_label, result) = match &parsed {
+        Some(parsed) => {
+            let request = forge_ci::exec::CiExec {
+                repo: &repo,
+                sha: &args.sha,
+                workflow: &parsed.workflow,
+                workflow_hash: &parsed.workflow_hash,
+                workflow_source: &workflow_source,
+                step: &parsed.step,
+                image: args.image.as_deref(),
+                flowd_socket: &config.flowd_socket.value,
+                // `ci-exec` is deliberately stateless and holds no plan (see the
+                // refusal above for `--db`) — there is no project id to attach to
+                // the run ledger here.
+                project: "",
+                cache_root: &cache_root,
+                log_root: &log_root,
+                work_root: &work_root,
+                slot_dir: &slot_dir,
+                slots: args.slots,
+                now,
+            };
+            (parsed.step.id.clone(), forge_ci::exec::ci_exec(&request))
+        }
+        None => run_ci_exec_jobs(
+            &definition,
+            args,
+            &repo,
+            &node_root,
+            &work_root,
+            &slot_dir,
+            &cache_root,
+            &config.flowd_socket.value,
+            now,
+        ),
     };
 
-    match forge_ci::exec::ci_exec(&request) {
+    match result {
         Ok(forge_ci::exec::CiExecResult::Busy { total }) => {
             if args.json {
                 println!(
@@ -1498,7 +1522,7 @@ fn run_ci_exec(
                         "ran": true,
                         "conclusion": report.conclusion_label(),
                         "sha": args.sha,
-                        "step": parsed.step.id,
+                        "step": step_label,
                         "image": args.image,
                         "exit_code": report.exit_code,
                         "slot": report.slot,
@@ -1515,7 +1539,7 @@ fn run_ci_exec(
                 println!(
                     "ci-exec: conclusion={} step={} sha={} slot={} exit={} duration={}s{}{}{}",
                     report.conclusion_label(),
-                    parsed.step.id,
+                    step_label,
                     args.sha,
                     report.slot,
                     match report.exit_code {
@@ -1551,6 +1575,57 @@ fn run_ci_exec(
             CommandOutcome::refused()
         }
     }
+}
+
+/// The job workflow arm of `ci-exec`: hands the file text to
+/// `forge_ci::job_driver` with a run directory keyed by sha and workflow hash,
+/// so a rerun of the same workflow at the same sha resumes it.
+#[allow(clippy::too_many_arguments)]
+fn run_ci_exec_jobs(
+    definition: &str,
+    args: &CiExecArgs,
+    repo: &std::path::Path,
+    node_root: &std::path::Path,
+    work_root: &std::path::Path,
+    slot_dir: &std::path::Path,
+    cache_root: &std::path::Path,
+    flowd_socket: &std::path::Path,
+    now: u64,
+) -> (
+    String,
+    Result<forge_ci::exec::CiExecResult, String>,
+) {
+    let hash = forge_ci::job_driver::text_digest(definition);
+    let name = forge_flow::parse_job_workflow(definition, &args.step)
+        .map(|g| g.name)
+        .unwrap_or_else(|_| args.step.clone());
+    let run_dir = node_root.join("job-runs").join(format!(
+        "{}-{}",
+        args.sha
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(12)
+            .collect::<String>(),
+        &hash[..12]
+    ));
+    let request = forge_ci::job_driver::JobWorkflowRequest {
+        repo,
+        sha: &args.sha,
+        workflow: &name,
+        text: definition,
+        workflow_hash: &hash,
+        image: args.image.as_deref(),
+        flowd_socket,
+        project: "",
+        cache_root,
+        work_root,
+        slot_dir,
+        slots: args.slots,
+        run_dir: &run_dir,
+        now,
+    };
+    let result = forge_ci::job_driver::run_job_workflow(&request);
+    (name.clone(), result)
 }
 
 /// The `forgectl ci` group. Never returns a dirty outcome from either arm: neither
