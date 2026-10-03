@@ -153,15 +153,99 @@ fn per_user_daemon_section() -> String {
     rest[..end].to_string()
 }
 
-/// Every `--flag` the section tells the operator to use.
-fn flags_in(section: &str) -> Vec<String> {
-    let mut flags: Vec<String> = Vec::new();
-    for word in section.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')) {
-        if word.starts_with("--") && word.len() > 2 && !flags.iter().any(|f| f == word) {
-            flags.push(word.to_string());
+/// Every `--flag` the section tells the operator to use, with the workctl
+/// subcommand it was written after (`workctl run --merge` gives
+/// `Some("run")`), or `None` for any other command (forgectl, the installer,
+/// flowd). A `forgectl` word or a closing backtick ends a workctl phrase.
+fn flags_in(section: &str) -> Vec<(Option<String>, String)> {
+    let mut out: Vec<(Option<String>, String)> = Vec::new();
+    for line in section.lines() {
+        let mut sub: Option<String> = None;
+        let mut after_workctl = false;
+        for raw in line.split_whitespace() {
+            if raw.starts_with('`') {
+                sub = None;
+                after_workctl = false;
+            }
+            let word = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'));
+            if word == "forgectl" {
+                sub = None;
+                after_workctl = false;
+            } else if word == "workctl" {
+                sub = None;
+                after_workctl = true;
+            } else if after_workctl && !word.starts_with("--") && !word.is_empty() {
+                sub = Some(word.to_string());
+                after_workctl = false;
+            } else if word.starts_with("--") && word.len() > 2 {
+                let entry = (sub.clone(), word.to_string());
+                if !out.contains(&entry) {
+                    out.push(entry);
+                }
+            }
+            if raw.ends_with('`') || raw.ends_with("`.") || raw.ends_with("`,") {
+                sub = None;
+                after_workctl = false;
+            }
+        }
+    }
+    out
+}
+
+/// The long flags `workctl <sub>` accepts, read from its clap definition
+/// (the `Commands::<Sub>` variant in `workctl/src/harness.rs`): workctl is a
+/// binary-only crate, so its source is the one definition this test can reach.
+fn workctl_flags(sub: &str) -> Vec<String> {
+    let src = repo_file("workctl/src/harness.rs");
+    let variant: String = sub
+        .split('-')
+        .map(|p| p[..1].to_uppercase() + &p[1..])
+        .collect();
+    let start = src
+        .find(&format!("\n    {variant} {{\n"))
+        .unwrap_or_else(|| panic!("workctl has no `{sub}` command"));
+    let body = &src[start + 1..];
+    let end = body.find("\n    },").expect("unterminated variant");
+    let body = &body[..end];
+    let mut flags = Vec::new();
+    let mut armed = false;
+    for line in body.lines().map(str::trim).skip(1) {
+        if line.starts_with("#[arg(") && line.contains("long") {
+            armed = true;
+        } else if armed && !line.starts_with("#[") && !line.starts_with("//") {
+            if let Some((name, _)) = line.split_once(':') {
+                flags.push(format!("--{}", name.trim().replace('_', "-")));
+            }
+            armed = false;
         }
     }
     flags
+}
+
+/// Flags in `section` that no command accepts. workctl flags are checked
+/// against workctl's own clap definition, every other flag against forgectl,
+/// the installer and flowd.
+fn unknown_flags(section: &str) -> Vec<String> {
+    let installer = repo_file("scripts/install-flowd.sh");
+    let flowd_main = repo_file("crates/flowd/src/main.rs");
+    let cli = repo_file("src/lib.rs");
+    let mut unknown = Vec::new();
+    for (sub, flag) in flags_in(section) {
+        let known = match &sub {
+            Some(sub) => workctl_flags(sub).contains(&flag),
+            None => {
+                let field = flag.trim_start_matches("--").replace('-', "_");
+                installer.contains(&format!("{flag})"))
+                    || installer.contains(&format!("{flag}=*)"))
+                    || flowd_main.contains(&format!("\"{flag}\""))
+                    || cli.contains(&format!("{field}: bool"))
+            }
+        };
+        if !known {
+            unknown.push(flag);
+        }
+    }
+    unknown
 }
 
 #[test]
@@ -179,21 +263,14 @@ fn the_per_user_daemon_section_names_commands_that_exist() {
     }
 
     let installer = repo_file("scripts/install-flowd.sh");
-    let flowd_main = repo_file("crates/flowd/src/main.rs");
     let cli = repo_file("src/lib.rs");
-    let flags = flags_in(&section);
-    assert!(!flags.is_empty());
-    for flag in &flags {
-        let field = flag.trim_start_matches("--").replace('-', "_");
-        let known = installer.contains(&format!("{flag})"))
-            || installer.contains(&format!("{flag}=*)"))
-            || flowd_main.contains(&format!("\"{flag}\""))
-            || cli.contains(&format!("{field}: bool"));
-        assert!(
-            known,
-            "9.2 tells the operator to use {flag}; nothing accepts it"
-        );
-    }
+    assert!(!flags_in(&section).is_empty());
+    let unknown = unknown_flags(&section);
+    assert!(
+        unknown.is_empty(),
+        "9.2 tells the operator to use {}; nothing accepts it",
+        unknown.join(", ")
+    );
     for flag in ["--profile", "--prefix"] {
         assert!(
             installer.contains(&format!("{flag})")),
@@ -206,6 +283,25 @@ fn the_per_user_daemon_section_names_commands_that_exist() {
         "lazy spawn no longer reads FLOWD_BIN"
     );
     assert!(cli.contains("BootstrapCi"), "bootstrap-ci is not a command");
+}
+
+#[test]
+fn the_flag_check_accepts_real_workctl_flags_and_rejects_made_up_ones() {
+    // The operator's phrase, and a forgectl flag on the same line.
+    let real = "as `workctl run --merge` lands; `forgectl merge-feature --no-push`.";
+    assert_eq!(flags_in(real).len(), 2);
+    assert!(unknown_flags(real).is_empty(), "{:?}", unknown_flags(real));
+    // A made-up flag after `workctl run` or after a forgectl command fails.
+    assert_eq!(
+        unknown_flags("use `workctl run --merge --made-up-flag` now"),
+        ["--made-up-flag"]
+    );
+    assert_eq!(
+        unknown_flags("use `forgectl merge-feature --made-up-flag` now"),
+        ["--made-up-flag"]
+    );
+    // A forgectl-only flag is not excused by workctl's list, and vice versa.
+    assert_eq!(unknown_flags("`workctl run --no-push`"), ["--no-push"]);
 }
 
 #[test]
