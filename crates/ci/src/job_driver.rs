@@ -215,6 +215,15 @@ fn persist(request: &JobWorkflowRequest<'_>, sched: &JobScheduler) -> Result<(),
 }
 
 /// Build the scheduler: fresh, or restored with every in-flight job requeued.
+/// The graph and persisted state of the run in `request.run_dir`, for the
+/// evidence writer. Reads only; the state file is not touched.
+pub fn load_run_state(
+    request: &JobWorkflowRequest<'_>,
+) -> Result<(forge_flow::JobGraph, JobRunState), String> {
+    let sched = load_scheduler(request)?;
+    Ok((sched.graph().clone(), sched.state().clone()))
+}
+
 fn load_scheduler(request: &JobWorkflowRequest<'_>) -> Result<JobScheduler, String> {
     let graph = parse_job_workflow(request.text, request.workflow)?;
     let path = request.run_dir.join(STATE_FILE);
