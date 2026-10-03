@@ -193,7 +193,10 @@ fn a_failed_firewall_install_refuses_the_step_and_nothing_runs() {
     match resolve_run_step(request("alpha", false), &grants, &r, 1000) {
         RunStepResponse::Refused { reason, .. } => {
             assert!(reason.contains("could not be installed"), "{reason}");
-            assert!(reason.contains("proxy:"), "names the setting: {reason}");
+            assert!(
+                reason.contains("egress_enforcement"),
+                "names the setting: {reason}"
+            );
         }
         other => panic!("expected Refused, got {other:?}"),
     }
@@ -307,4 +310,34 @@ fn a_grants_reload_starts_the_new_listener_stops_the_old_and_shares_equal_polici
     assert_eq!(w.proxies().active_digests(), vec![digest(&changed)]);
     assert_eq!(w.proxies().addr_of(&digest(&a)), None);
     assert_ne!(w.proxies().addr_of(&digest(&changed)), Some(a_addr));
+}
+
+#[test]
+fn default_mode_keeps_the_shared_proxy_and_never_needs_firewall_rights() {
+    // `egress_enforcement` unset: `main.rs` builds roots with no wiring, so
+    // a grant with no `proxy:` gets the shared proxy and no installer or
+    // docker inspection is ever involved, even for a real (non-dry) path up
+    // to the docker check.
+    let dir = tempfile::tempdir().unwrap();
+    let grants = node(vec![grant("alpha", &["a.test"])]);
+    let r = roots(None, dir.path());
+    let s = would_run_sandbox(resolve_run_step(request("alpha", true), &grants, &r, 1000));
+    assert_eq!(proxy_env(&s), "http://shared-proxy:1");
+    assert!(!s.docker_args.iter().any(|a| a.starts_with("--ip=")));
+    assert!(!s.docker_args.join(" ").contains("forge.egress-policy"));
+}
+
+#[test]
+fn refusals_in_policy_mode_name_the_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = wiring(Arc::new(Recorder::default()));
+    let grants = node(vec![grant("alpha", &["a.test"])]);
+    // Never synced: no listener for the policy.
+    let r = roots(Some(w), dir.path());
+    match resolve_run_step(request("alpha", true), &grants, &r, 1000) {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(reason.contains("egress_enforcement"), "{reason}")
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
 }

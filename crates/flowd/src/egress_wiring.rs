@@ -98,7 +98,7 @@ impl EgressWiring {
         let digest = EgressPolicy::from_grant(grant).digest();
         let proxy = self.proxies.addr_of(&digest).ok_or_else(|| {
             format!(
-                "no egress proxy is running for policy {digest}: the network_grants entry changed \
+                "no egress proxy is running for policy {digest} (egress_enforcement: policy_proxy): the network_grants entry changed \
                  and the listener set was not refreshed"
             )
         })?;
@@ -111,7 +111,7 @@ impl EgressWiring {
         if forge_sandbox::effective_network(&bound) != egress_network {
             return Err(format!(
                 "the step selects a network other than '{egress_network}', which would route \
-                 around the egress rules"
+                 around the egress rules (egress_enforcement: policy_proxy)"
             ));
         }
         Ok((bound, plan))

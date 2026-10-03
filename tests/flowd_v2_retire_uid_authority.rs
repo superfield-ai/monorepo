@@ -486,6 +486,7 @@ fn test_configuration_and_deployment_isolation() {
         authority_reserve: Default::default(),
         control_plane: Default::default(),
         trust: Default::default(),
+        egress_enforcement: Default::default(),
     };
 
     let dummy_path = Path::new("/etc/flowd/config.yaml");

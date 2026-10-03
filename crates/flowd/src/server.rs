@@ -757,7 +757,7 @@ fn resolve_run_step(
             Err(reason) => {
                 return RunStepResponse::Refused {
                     reason: format!(
-                        "step '{}' cannot be bound to its egress policy proxy: {reason}",
+                        "step '{}' cannot be bound to its egress policy proxy (egress_enforcement: policy_proxy): {reason}",
                         request.step_id
                     ),
                     fix: None,
@@ -911,8 +911,8 @@ fn resolve_run_step(
                 return RunStepResponse::Refused {
                     reason: format!(
                         "step '{}' refused: the egress firewall rules for its container could not be installed ({message}). \
-                         The network_grants entry for this step sets no `proxy:`, so flowd confines it with its own policy proxy and host firewall rules, \
-                         which need iptables rights (CAP_NET_ADMIN) for flowd's uid. Nothing ran. Grant that right, or set `proxy:` on the grant to use your own proxy.",
+                         `egress_enforcement: policy_proxy` is set and this step's network_grants entry sets no `proxy:`, so flowd confines it with its own policy proxy and host firewall rules, \
+                         which need iptables rights (CAP_NET_ADMIN) for flowd's uid. Nothing ran. Grant that right, set `egress_enforcement: shared_proxy` (the default), or set `proxy:` on the grant to use your own proxy.",
                         request.step_id
                     ),
                     fix: None,

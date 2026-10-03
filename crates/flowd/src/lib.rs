@@ -10,6 +10,7 @@ pub mod bootstrap;
 pub mod capability;
 pub mod config;
 pub mod control_plane;
+pub mod egress_enforcement;
 pub mod egress_policy;
 pub mod egress_wiring;
 pub mod execution;
