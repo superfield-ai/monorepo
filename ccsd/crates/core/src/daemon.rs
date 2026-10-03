@@ -12,8 +12,12 @@
 //! from its first byte. The daemon answers `Ping` with `Pong`. Any rejected
 //! frame gets an `Error` frame and the connection is closed.
 //!
+//! `KeyCreate`, `KeyInspect`, and `KeySign` act on keys owned by the peer's
+//! UID, see [`crate::keys`]. A request for a key the peer does not own gets
+//! `Unauthorized`. A request for a missing key gets `UnknownKey`.
+//!
 //! Not implemented yet: per-peer connection and concurrency limits, and every
-//! operation beyond `Ping`.
+//! operation beyond `Ping` and the key operations.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -21,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::keys::{KeyError, KeyStore};
 use credd_peercred::{peer_credentials, PeerCredentials};
 use credd_protocol::{check_length, ErrorCode, Frame, Message, RequestId, LENGTH_PREFIX_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,6 +50,7 @@ pub struct Config {
 pub struct Daemon {
     listener: UnixListener,
     config: Arc<Config>,
+    keys: Arc<KeyStore>,
 }
 
 impl Daemon {
@@ -54,6 +60,7 @@ impl Daemon {
         Ok(Self {
             listener,
             config: Arc::new(config),
+            keys: Arc::new(KeyStore::default()),
         })
     }
 
@@ -63,14 +70,15 @@ impl Daemon {
         loop {
             let (stream, _) = self.listener.accept().await?;
             let config = Arc::clone(&self.config);
-            tokio::spawn(serve_connection(stream, config));
+            let keys = Arc::clone(&self.keys);
+            tokio::spawn(serve_connection(stream, config, keys));
         }
     }
 }
 
 const ZERO_REQUEST_ID: RequestId = [0; 16];
 
-async fn serve_connection(mut stream: UnixStream, config: Arc<Config>) {
+async fn serve_connection(mut stream: UnixStream, config: Arc<Config>, keys: Arc<KeyStore>) {
     let peer = match peer_credentials(&stream) {
         Ok(peer) => peer,
         Err(e) => {
@@ -111,15 +119,43 @@ async fn serve_connection(mut stream: UnixStream, config: Arc<Config>) {
                 return;
             }
         };
-        let reply = match frame.message {
-            Message::Ping(body) => Message::Pong(body),
-            Message::Pong(_) | Message::Error(_) => {
+        let outcome = match frame.message {
+            Message::Ping(body) => Ok(Message::Pong(body)),
+            Message::KeyCreate => keys
+                .create(peer.uid)
+                .map(|(key_id, public_key)| Message::KeyInfo { key_id, public_key }),
+            Message::KeyInspect(key_id) => keys
+                .inspect(peer.uid, &key_id)
+                .map(|public_key| Message::KeyInfo { key_id, public_key }),
+            Message::KeySign { key_id, message } => keys
+                .sign(peer.uid, &key_id, &message)
+                .map(Message::Signature),
+            Message::Pong(_)
+            | Message::KeyInfo { .. }
+            | Message::Signature(_)
+            | Message::Error(_) => {
                 log(format_args!(
                     "rejected frame from {}: message type {} is daemon-to-client only",
                     describe(&peer),
                     frame.message.message_type()
                 ));
                 let code = ErrorCode::UnexpectedMessage;
+                let _ = send_error(&mut stream, &config, frame.request_id, code).await;
+                return;
+            }
+        };
+        let reply = match outcome {
+            Ok(reply) => reply,
+            Err(e) => {
+                let code = match e {
+                    KeyError::Unknown => ErrorCode::UnknownKey,
+                    KeyError::NotOwner => ErrorCode::Unauthorized,
+                    KeyError::Unavailable => ErrorCode::Unavailable,
+                };
+                log(format_args!(
+                    "refused key request from {}: {e:?}",
+                    describe(&peer)
+                ));
                 let _ = send_error(&mut stream, &config, frame.request_id, code).await;
                 return;
             }
