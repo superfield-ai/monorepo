@@ -486,6 +486,21 @@ fn main() -> ExitCode {
     )
     .ok()
     .map(std::sync::Arc::new);
+    // `revoke-everywhere-wiring`: the authority flowd serves, over
+    // `log_root/revocation-state.json` with the production effects. The run
+    // path reads the same state file, so an applied order refuses the next
+    // delivery. The network listener is opt-in.
+    let revocation_authority = std::sync::Arc::new(forge_flowd::revocation::Authority::new(
+        config.log_root.join(forge_flowd::revocation::STATE_FILE),
+        forge_flowd::revocation::ProdEffects::new(durable.clone()),
+    ));
+    let _revocation_listener = match start_revocation_listener(&config, revocation_authority) {
+        Ok(l) => l,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: revocation listener: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let shared_session_store = durable
         .as_ref()
         .map(|d| forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::clone(d)));
@@ -788,6 +803,33 @@ fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
         }
     }
     PathBuf::from(DEFAULT_CONFIG_PATH)
+}
+
+/// Opt-in revocation listener: nothing is opened unless `revocation_listen`
+/// is set, and it is refused without a usable shared key.
+fn start_revocation_listener(
+    config: &forge_flowd::config::FlowdConfig,
+    authority: std::sync::Arc<
+        forge_flowd::revocation::Authority<forge_flowd::revocation::ProdEffects>,
+    >,
+) -> Result<Option<forge_core::revocation_net::Listener>, String> {
+    let Some(addr) = &config.revocation_listen else {
+        return Ok(None);
+    };
+    let key_path = config
+        .revocation_key_file
+        .as_ref()
+        .ok_or_else(|| "revocation_listen needs revocation_key_file".to_string())?;
+    let key = forge_core::revocation_net::read_key(key_path)?;
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("{addr}: {e}"))?;
+    let handler = std::sync::Arc::new(move |req| {
+        forge_flowd::revocation::handle_request(
+            &authority,
+            req,
+            forge_flowd::control_plane::unix_now(),
+        )
+    });
+    forge_core::revocation_net::Listener::spawn(listener, key, handler).map(Some)
 }
 
 #[cfg(test)]

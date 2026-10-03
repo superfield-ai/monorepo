@@ -23,6 +23,7 @@ pub mod plan;
 pub mod protocol;
 pub mod rank;
 pub mod revocation;
+pub mod revocation_net;
 pub mod roster;
 pub mod step;
 mod types;

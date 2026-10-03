@@ -463,6 +463,8 @@ fn test_configuration_and_deployment_isolation() {
         run_root: PathBuf::from("/var/run/flowd"),
         log_root: PathBuf::from("/var/log/flowd"),
         idle_timeout_secs: 0,
+        revocation_listen: None,
+        revocation_key_file: None,
         capability_grants: vec![],
         network_grants: vec![],
         secret_grants: vec![],

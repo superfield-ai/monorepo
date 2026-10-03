@@ -199,6 +199,10 @@ pub struct StoredSession {
     pub credential_versions: Vec<StoredCredentialVersion>,
     pub one_action: Option<StoredOneAction>,
     pub delegation_history: Vec<u64>,
+    /// `kind/subject` keys (a secret, grant or executor key) this session was
+    /// bound to, so a revocation of one can find the sessions that hold it.
+    #[serde(default)]
+    pub bound_subjects: Vec<String>,
 }
 
 /// Revocation status of a session as reported by lookup.

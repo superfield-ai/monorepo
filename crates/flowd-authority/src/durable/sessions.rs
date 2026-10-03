@@ -125,6 +125,7 @@ impl DurableStore {
             credential_versions: vec![cred_ver],
             one_action: None,
             delegation_history: Vec::new(),
+            bound_subjects: Vec::new(),
         };
 
         self.check_storage_capacity(false)?;
@@ -194,6 +195,7 @@ impl DurableStore {
             credential_versions: vec![cred_ver],
             one_action: None,
             delegation_history: Vec::new(),
+            bound_subjects: Vec::new(),
         };
 
         self.check_storage_capacity(false)?;
@@ -500,6 +502,7 @@ impl DurableStore {
             credential_versions: vec![cred_ver],
             one_action: None,
             delegation_history: Vec::new(),
+            bound_subjects: Vec::new(),
         };
 
         self.write_session_file(&session).map_err(Status::from)?;
@@ -690,6 +693,7 @@ impl DurableStore {
                 consumed_operation_id: None,
             }),
             delegation_history: Vec::new(),
+            bound_subjects: Vec::new(),
         };
 
         // Update parent delegation history and write the child, all under
@@ -808,36 +812,100 @@ impl DurableStore {
         target_session_id: &str,
         emergency: bool,
     ) -> Result<(String, u64, u32), Status> {
+        self.revoke_session_as(Some(caller_token), target_session_id, emergency)
+    }
+
+    /// Revoke a session on the authority's own behalf (a revocation order
+    /// applied by this node, `revoke-everywhere-wiring`): the same walk,
+    /// writes, generation advance and audit as [`Self::revoke_session`], with
+    /// no caller token to check because the caller is the daemon itself.
+    pub fn revoke_session_as_authority(
+        &self,
+        target_session_id: &str,
+        emergency: bool,
+    ) -> Result<(String, u64, u32), Status> {
+        self.revoke_session_as(None, target_session_id, emergency)
+    }
+
+    /// Bind a session to a `kind/subject` key so a revocation of the subject
+    /// can find it. Refused for an unknown or already revoked session.
+    pub fn bind_session_subject(&self, session_id: &str, key: &str) -> Result<(), Status> {
+        let mut inner = self.inner.write().unwrap();
+        let Some(sess) = inner.sessions.get(session_id) else {
+            return Err(Status::not_found("no such session"));
+        };
+        if sess.revoked_at.is_some() {
+            return Err(Status::permission_denied("session is revoked"));
+        }
+        if sess.bound_subjects.iter().any(|k| k == key) {
+            return Ok(());
+        }
+        let mut updated = sess.clone();
+        updated.bound_subjects.push(key.to_string());
+        self.write_session_file(&updated).map_err(Status::from)?;
+        inner.sessions.insert(session_id.to_string(), updated);
+        Ok(())
+    }
+
+    /// Ids of the live (not revoked) sessions bound to `key`.
+    pub fn sessions_bound_to(&self, key: &str) -> Vec<String> {
+        let inner = self.inner.read().unwrap();
+        let mut ids: Vec<String> = inner
+            .sessions
+            .values()
+            .filter(|s| s.revoked_at.is_none() && s.bound_subjects.iter().any(|k| k == key))
+            .map(|s| s.session_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn revoke_session_as(
+        &self,
+        caller_token: Option<&str>,
+        target_session_id: &str,
+        emergency: bool,
+    ) -> Result<(String, u64, u32), Status> {
         let now = now_secs();
 
         self.check_clock(now)?;
 
         let mut inner = self.inner.write().unwrap();
-        let caller_session = Self::authenticate_locked(&inner, caller_token, now)?;
+        let caller_id = match caller_token {
+            Some(token) => {
+                let caller_session = Self::authenticate_locked(&inner, token, now)?;
+                let caller_id = caller_session.session_id.clone();
+                let is_admin = caller_session.actions.contains("admin.revoke");
+                let is_self = caller_id == target_session_id;
 
-        let caller_id = caller_session.session_id.clone();
-        let is_admin = caller_session.actions.contains("admin.revoke");
-        let is_self = caller_id == target_session_id;
-
-        // Check if caller is an ancestor of target
-        let mut is_ancestor = false;
-        let mut curr = inner.sessions.get(target_session_id);
-        while let Some(s) = curr {
-            match &s.parent_session_id {
-                Some(pid) if pid == &caller_id => {
-                    is_ancestor = true;
-                    break;
+                // Check if caller is an ancestor of target
+                let mut is_ancestor = false;
+                let mut curr = inner.sessions.get(target_session_id);
+                while let Some(s) = curr {
+                    match &s.parent_session_id {
+                        Some(pid) if pid == &caller_id => {
+                            is_ancestor = true;
+                            break;
+                        }
+                        Some(pid) => curr = inner.sessions.get(pid),
+                        None => break,
+                    }
                 }
-                Some(pid) => curr = inner.sessions.get(pid),
-                None => break,
-            }
-        }
 
-        if !is_admin && !is_self && !is_ancestor {
-            return Err(Status::permission_denied(
-                "insufficient authority to revoke target session",
-            ));
-        }
+                if !is_admin && !is_self && !is_ancestor {
+                    return Err(Status::permission_denied(
+                        "insufficient authority to revoke target session",
+                    ));
+                }
+                caller_id
+            }
+            None => {
+                if !inner.sessions.contains_key(target_session_id) {
+                    return Err(Status::not_found("no such session"));
+                }
+                "authority".to_string()
+            }
+        };
 
         let mut targets = vec![target_session_id.to_string()];
         let mut idx = 0;

@@ -1512,6 +1512,39 @@ pub enum RevokeAction {
         #[arg(long, default_value = "")]
         detail: String,
     },
+    /// Deliver the order to every target that has not acknowledged, over the
+    /// authenticated network transport, and record each outcome itself. A
+    /// target with no `--addr`, a refused connection or a timeout is
+    /// unreachable. An answered refusal or short ack is failed. Only a valid
+    /// ack is acknowledged. Exits non-zero while incomplete.
+    Deliver {
+        id: String,
+        /// `node=host:port` of a node's revocation listener (repeatable).
+        #[arg(long = "addr")]
+        addrs: Vec<String>,
+        /// Shared key the listeners authenticate with (at least 16 bytes).
+        #[arg(long)]
+        key_file: std::path::PathBuf,
+    },
+    /// Set (or with `--renew`, a freshness check-in that renews) a lease on
+    /// each `--addr` node. A node that stops being renewed refuses delivery
+    /// of the subject on expiry by itself. Exits non-zero if any node failed.
+    Lease {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        lease_secs: u64,
+        /// Renew an existing lease instead of setting one.
+        #[arg(long)]
+        renew: bool,
+        /// `node=host:port` of a node's revocation listener (repeatable).
+        #[arg(long = "addr")]
+        addrs: Vec<String>,
+        #[arg(long)]
+        key_file: std::path::PathBuf,
+    },
     /// A node installs the latest revocation generation (a new node does this
     /// before it is sent any material).
     Install {

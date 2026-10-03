@@ -183,6 +183,7 @@ fn legacy_layout_opens_and_rebuilds_identical_indexes() {
             consumed_operation_id: Some(op_id),
         }),
         delegation_history: Vec::new(),
+        bound_subjects: Vec::new(),
     };
     let idemp = StoredIdempotencyRecord {
         installation: "legacy".to_string(),

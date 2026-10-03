@@ -151,6 +151,15 @@ pub struct FlowdConfig {
     /// (`docs/technical/lazy-spawn.md` §2). `0` disables idle-exit.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// `revoke-everywhere-wiring`: opt-in `host:port` on which this node
+    /// serves its revocation authority to the coordinator. Unset (the
+    /// default) opens no listener. Requires `revocation_key_file`.
+    #[serde(default)]
+    pub revocation_listen: Option<String>,
+    /// Shared key (at least 16 bytes) the revocation listener authenticates
+    /// with. The key is never sent over the wire.
+    #[serde(default)]
+    pub revocation_key_file: Option<PathBuf>,
     #[serde(default)]
     pub capability_grants: Vec<CapabilityGrant>,
     /// What granting the `network` capability additionally requires
