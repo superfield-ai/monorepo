@@ -180,6 +180,7 @@ pub(super) fn supports(command: &Commands) -> bool {
             | Commands::GhMap
             | Commands::Shell
             | Commands::PinPolicy { .. }
+            | Commands::WorkflowConvert { .. }
     )
 }
 
@@ -212,6 +213,20 @@ pub(super) fn execute(
             secrets,
             candidate,
             project_id,
+        }),
+
+        Commands::WorkflowConvert {
+            file,
+            preview,
+            emit,
+            json,
+            write,
+        } => run_workflow_convert(&WorkflowConvertArgs {
+            file,
+            preview,
+            emit,
+            json,
+            write,
         }),
 
         Commands::PeerStatus => run_peer_status(db.config(), now),
