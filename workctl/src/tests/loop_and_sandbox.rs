@@ -233,7 +233,7 @@
         // A single-step flow, so one round covers every feature.
         let yaml = "name: one\nsteps:\n  - id: only\n    prompt: \"go\"\n    expect: text\n    output: r\n";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("one", &flow.name, None, yaml, steps);
         // Announce this agent, then refuse to finish until the other two have
         // announced themselves. The wait is bounded only so that a broken run

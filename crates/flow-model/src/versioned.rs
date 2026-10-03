@@ -1,6 +1,6 @@
 //! The typed `${{ }}` grammar applied to a versioned flow's steps.
 //!
-//! Only `expand_matrices` calls this, and only when `Flow.format_version` is
+//! Only `forge-flow`'s `expand_matrices` calls this, and only when `Flow.format_version` is
 //! set. An unversioned flow never reaches this file: its matrix values go
 //! through the legacy string replace in `parse.rs`, unchanged.
 //!
@@ -119,7 +119,7 @@ fn step_index(yaml: &str, id: &str) -> Option<usize> {
 }
 
 /// `path:line: message`, the line being the step's own (line 1 if not found).
-pub(crate) fn at_step(yaml: &str, path: &str, id: &str, message: String) -> String {
+pub fn at_step(yaml: &str, path: &str, id: &str, message: String) -> String {
     let line = step_index(yaml, id).map_or(1, |n| n + 1);
     format!("{path}:{line}: {message}")
 }
@@ -135,7 +135,7 @@ fn line_of_key(yaml: &str, step_id: &str, key: &str) -> Option<usize> {
 
 /// Parse-time checks of one step of a versioned flow. Returns the final
 /// `path:line: message` string.
-pub(crate) fn check_step(
+pub fn check_step(
     step: &FlowStep,
     axes: Option<&BTreeSet<String>>,
     yaml: &str,
@@ -179,10 +179,7 @@ fn render_field(label: &str, text: &str, ctx: &Value) -> Result<String, String> 
 
 /// Evaluate a versioned step's templates against `{matrix: vars}`. `run:`
 /// commands are bound for the shell, every other field is rendered as text.
-pub(crate) fn expand_step(
-    step: &mut FlowStep,
-    vars: &BTreeMap<String, String>,
-) -> Result<(), String> {
+pub fn expand_step(step: &mut FlowStep, vars: &BTreeMap<String, String>) -> Result<(), String> {
     let ctx = json!({ "matrix": vars });
     let r = |label: &str, text: &str| render_field(label, text, &ctx);
     step.prompt = r("prompt", &step.prompt)?;

@@ -151,7 +151,7 @@ steps:
 
     fn register_yaml(db: &mut Database, id: &str, yaml: &str) {
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow(id, &flow.name, None, yaml, steps);
     }
 
@@ -224,13 +224,13 @@ steps:
 
     fn register_five_step_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(FIVE_STEP_FLOW_YAML).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("five-step", &flow.name, None, FIVE_STEP_FLOW_YAML, steps);
     }
 
     fn register_test_flow(db: &mut Database) {
         let flow = forge_flow::parse_flow_yaml(TEST_FLOW_YAML).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("test-flow", &flow.name, None, TEST_FLOW_YAML, steps);
     }
 
@@ -747,7 +747,7 @@ steps:
             id = id, vendor_line = vendor_line, prompt = prompt, output = output,
         );
         let flow = forge_flow::parse_flow_yaml(&yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow(id, &flow.name, flow.vendor, &yaml, steps);
     }
 
@@ -812,7 +812,7 @@ steps:
         let mut db = Database::new();
         let yaml = "name: loop\nsteps:\n  - id: iterate\n    prompt: \"go\"\n    expect: json\n    branches:\n      - condition: \".again == true\"\n        goto: iterate\n    output: last\n";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("loop", &flow.name, None, yaml, steps);
         // Always routes back to "iterate" and reports 5 tokens spent per call.
         db.vendor_register(
@@ -1570,7 +1570,7 @@ steps:
     output: report
 ";
         let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
-        let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+        let steps = flow.steps;
         db.register_flow("workflow", &flow.name, None, yaml, steps);
         // `cat` echoes stdin, so the reply is exactly the resolved prompt.
         db.vendor_register(

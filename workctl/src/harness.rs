@@ -1087,7 +1087,7 @@ fn apply_rewrite_if_configured(
     };
     match forge_flow::parse_flow_yaml(&raw) {
         Ok(parsed) => {
-            let steps: Vec<FlowStep> = parsed.steps.into_iter().map(FlowStep::from).collect();
+            let steps: Vec<FlowStep> = parsed.steps;
             let status = if draft {
                 VersionStatus::Pending
             } else {
@@ -1156,7 +1156,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             match forge_flow::parse_flow_yaml_named(&yaml, &file.display().to_string()) {
                 Ok(flow) => {
                     let triggers = flow.triggers.clone();
-                    let steps = flow.steps.into_iter().map(FlowStep::from).collect();
+                    let steps = flow.steps;
                     db.register_flow(&id, &flow.name, flow.vendor, &yaml, steps);
                     db.flow_set_triggers(&id, triggers).expect("registered flow exists");
                     println!("Registered flow: {}", id);

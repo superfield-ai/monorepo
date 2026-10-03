@@ -4,9 +4,9 @@
 //! that duplication is exactly what let the precedence bug documented on
 //! [`evaluate_condition`] live: a fix or a test on either copy said nothing
 //! about the other, and the copy the production path actually calls (this one,
-//! via [`crate::dag::evaluate_condition_on`] from `Database::flow_advance`) was
-//! the one nobody was testing. `crates/flow/src/conditions.rs` is now a
-//! re-export of this module.
+//! via `forge_core::evaluate_condition_on` from `Database::flow_advance`) was
+//! the one nobody was testing. `crates/flow/src/conditions.rs` and
+//! `forge-core` re-export this module.
 
 use serde_json::Value;
 
