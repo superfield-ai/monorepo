@@ -17,6 +17,8 @@ pub mod gate;
 mod gate_gap_tests;
 #[cfg(test)]
 mod gate_pending_push_tests;
+#[cfg(test)]
+mod gate_trust_tests;
 pub mod grants_inventory;
 pub mod ledger;
 pub mod merge;

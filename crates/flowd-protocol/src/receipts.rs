@@ -206,6 +206,16 @@ pub enum ReceiptVerificationError {
         revoked_at: u64,
         reason: String,
     },
+    #[error(
+        "executor key is retired: key {key_id} retired at {retired_at}; receipt created_at \
+         {created_at}; {detail}"
+    )]
+    KeyRetired {
+        key_id: String,
+        retired_at: u64,
+        created_at: u64,
+        detail: String,
+    },
     #[error("untrusted executor key: {0}")]
     UntrustedExecutor(String),
     #[error("invalid signature: {0}")]

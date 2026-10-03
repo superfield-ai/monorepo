@@ -42,6 +42,8 @@ pub struct GateContext {
     /// `release-tag` receipt. Absent means `release-tag` is refused: a tag
     /// push without a signed receipt is not offered.
     pub receipt_key: Option<std::sync::Arc<crate::receipt::ReceiptKey>>,
+    /// The node's `trust:` block: retired receipt keys are refused unless admitted.
+    pub trust: crate::config::TrustConfig,
 }
 
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
@@ -488,6 +490,7 @@ fn resolve_merge_feature(
                 expected_trunk,
                 _now,
                 ctx.install_profile,
+                &ctx.trust,
             ) {
                 Ok(verdict) => verdict,
                 Err(e) => {
@@ -508,12 +511,13 @@ fn resolve_merge_feature(
             // Freshness is judged again right before the push, against the
             // live clock rather than the request's arrival time.
             let started_rc = started;
-            let (rc, rpc, head, trunk_exp, profile) = (
+            let (rc, rpc, head, trunk_exp, profile, trust) = (
                 receipt.clone(),
                 rp.clone(),
                 head_sha.to_string(),
                 expected_trunk_sha.to_string(),
                 ctx.install_profile,
+                ctx.trust.clone(),
             );
             receipt_check = Some(std::sync::Arc::new(move || {
                 let expected = (!trunk_exp.is_empty()).then_some(trunk_exp.as_str());
@@ -525,6 +529,7 @@ fn resolve_merge_feature(
                     expected,
                     _now + started_rc.elapsed().as_secs(),
                     profile,
+                    &trust,
                 )
                 .map(|_| ())
                 .map_err(|e| format!("execution receipt no longer verifies: {e}"))
@@ -940,6 +945,7 @@ fn release_evidence_check(
         None,
         now,
         ctx.install_profile,
+        &ctx.trust,
     )
     .map(|_| ())
     .map_err(|e| format!("execution receipt verification failed: {e}"))
@@ -1569,8 +1575,7 @@ mod tests {
         std::fs::remove_dir_all(&log_root).ok();
     }
 
-    /// This module's own defeat-provable proof of the test plan's first
-    /// line, both halves in one test: refused with no policy, done with one.
+    /// Defeat-provable, both halves in one test: refused with no policy, done with one.
     #[test]
     fn forgectl_caps_all_with_no_flowd_policy_refuses_the_same_request_that_a_policy_grants() {
         let log_root = scratch_dir("defeat-provable");
@@ -1583,9 +1588,7 @@ mod tests {
             "trunk": "main",
         });
 
-        // No policy at all: refused, EXIT_CAPABILITY-shaped (`Refused`),
-        // regardless of what `FORGECTL_CAPS` the caller's own environment
-        // carried — this function never reads that variable at all.
+        // No policy at all: refused (`Refused`); `FORGECTL_CAPS` is never read here.
         let without_policy = GateContext::default();
         let refused = resolve_gate(req.clone(), &without_policy, &log_root, 1000, 1, 0);
         assert!(matches!(
@@ -1593,10 +1596,8 @@ mod tests {
             forge_core::bound::wire::GateResponse::Refused { .. }
         ));
 
-        // The same request, only a policy entry added: no longer refused on
-        // policy grounds (it now reaches the ledger check instead, which
-        // refuses for an unrelated reason — no passing run recorded here —
-        // proving the *policy* gate specifically was what changed).
+        // Same request plus a policy entry: it now reaches the ledger check, which
+        // refuses for another reason, so the *policy* gate is what changed.
         let with_policy = GateContext {
             policy: vec![entry(1000, &["merge-feature"])],
             ..Default::default()

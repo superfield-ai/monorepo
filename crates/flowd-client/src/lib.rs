@@ -27,6 +27,7 @@ pub use downgrade::{
 
 pub mod qualification;
 
+pub mod redirect_guard;
 pub mod trust;
 pub use qualification::{
     ContainerBridgeProvisioner, DeploymentChecks, DeploymentProfile, DeploymentReport,
@@ -323,6 +324,11 @@ pub enum ClientError {
     /// (`downgrade::IMPLICIT_DOWNGRADE_REFUSED` and friends).
     #[error("{0}")]
     DowngradeRefused(String),
+    /// An HTTP redirect on a request that carried a bearer credential was
+    /// refused (`trust-rotation-wiring`); the text is the
+    /// [`trust::RedirectRefused`] display. No second request was sent.
+    #[error("{0}")]
+    RedirectRefused(String),
 }
 
 impl From<tokio_rustls::rustls::Error> for ClientError {
@@ -334,6 +340,9 @@ impl From<tokio_rustls::rustls::Error> for ClientError {
 impl From<tonic::Status> for ClientError {
     fn from(s: tonic::Status) -> Self {
         let msg = s.message().to_string();
+        if msg.starts_with(redirect_guard::REFUSAL_PREFIX) {
+            return ClientError::RedirectRefused(msg);
+        }
         let msg_lower = msg.to_lowercase();
         if msg_lower.contains("cancelling") || msg_lower.contains("canceling") {
             return ClientError::Protocol(ProtocolError::Cancelling(msg));
@@ -448,7 +457,10 @@ impl tonic::service::Interceptor for AuthInterceptor {
 #[derive(Clone)]
 pub struct GrpcFlowdClient {
     inner: forge_flowd_proto_grpc::pb::flowd_client::FlowdClient<
-        tonic::service::interceptor::InterceptedService<tonic::transport::Channel, AuthInterceptor>,
+        tonic::service::interceptor::InterceptedService<
+            redirect_guard::RedirectGuard<tonic::transport::Channel>,
+            AuthInterceptor,
+        >,
     >,
     expected_installation: Option<String>,
     /// Client-enforced `control_plane:` budgets (`control-plane-budgets`).
@@ -471,7 +483,7 @@ impl GrpcFlowdClient {
             token: bearer_token,
         };
         let inner = forge_flowd_proto_grpc::pb::flowd_client::FlowdClient::with_interceptor(
-            channel,
+            redirect_guard::RedirectGuard::new(channel),
             interceptor,
         );
         Self {
@@ -1082,7 +1094,10 @@ pub trait FlowdAdminClient: Send + Sync {
 #[derive(Clone)]
 pub struct GrpcFlowdAdminClient {
     inner: forge_flowd_proto_grpc::pb::flowd_admin_client::FlowdAdminClient<
-        tonic::service::interceptor::InterceptedService<tonic::transport::Channel, AuthInterceptor>,
+        tonic::service::interceptor::InterceptedService<
+            redirect_guard::RedirectGuard<tonic::transport::Channel>,
+            AuthInterceptor,
+        >,
     >,
 }
 
@@ -1094,7 +1109,7 @@ impl GrpcFlowdAdminClient {
         };
         let inner =
             forge_flowd_proto_grpc::pb::flowd_admin_client::FlowdAdminClient::with_interceptor(
-                channel,
+                redirect_guard::RedirectGuard::new(channel),
                 interceptor,
             );
         Self { inner }
