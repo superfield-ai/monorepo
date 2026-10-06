@@ -387,6 +387,11 @@ Installing or removing an accelerator must preserve core channel semantics and
 make unavailable optional query capabilities explicit. Identical vector rankings
 across implementations are not promised.
 
+The [algorithm prior-art comparison](algorithm-prior-art.md) evaluates Hindsight
+and competing memory/graph systems as possible retrieval and projection
+techniques. It is research evidence, not a selection of a storage backend or
+an implemented contextctl capability.
+
 ## 8. Channels and transport
 
 A read identifies the channel, authenticated consumer, purpose, budget/profile,

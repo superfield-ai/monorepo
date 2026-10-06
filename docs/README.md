@@ -65,6 +65,12 @@ mistakes it for the current contract.
 | [`technical/unix-data-store.md`](technical/unix-data-store.md) — why the store is the filesystem | rationale for a decision already taken | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) §1, [`technical/store-formats.md`](technical/store-formats.md) |
 | [`plan/phase-flowd.md`](plan/phase-flowd.md) — flowd phase reading order | superseded | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) |
 
+## Research notes — evidence, not product contracts
+
+| Research note | Date | Purpose |
+|---|---|---|
+| [`contextctl/algorithm-prior-art.md`](contextctl/algorithm-prior-art.md) | 2026-10-06 | Compares Hindsight, Mem0, Graphiti, OpenViking, GraphRAG, LightRAG and Hermes algorithms; identifies contextctl design and evaluation implications |
+
 The following are **review records**, not contracts: dated point-in-time
 audits whose findings feed `architecture-status.md` and the ledger but whose
 text describes one commit, not the current system.
