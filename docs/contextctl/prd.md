@@ -7,7 +7,10 @@ remains the source of truth for scheduled work and completion.
 
 ## 1. Product definition
 
-contextctl provides durable, governed context for humans and agents. Users
+contextctl provides durable, governed context for humans and agents. It is a
+fundamental information tool across levels of detail and breadth: one event,
+a long-running task, a policy domain, or an organization can use the same
+record, revision, relationship, projection, policy, and channel contracts. Users
 define knowledge domains, the authority and relationships of their information,
 the rules for changing it, and channels through which consumers obtain useful,
 bounded views. Context survives individual processes, workflow steps, model
@@ -19,10 +22,22 @@ reproducible. An agent can start from a channel, inspect supporting evidence,
 contribute observations, and leave a continuation checkpoint for its successor.
 This works with an interactive agent, a custom runner, or workctl.
 
-The long-term ambition is infrastructure for a maintained organizational
-knowledge base: accumulated evidence, explicit policies, accepted knowledge,
-and derived explanations connected through user-defined relationships.
-“Company brain” describes a possible application. The product promise is
+Contextctl is a peer of workctl and depends on flowd for durable workflow
+management, service custody, and the protected authority boundary. Workctl can
+prepare context for a session, capture its logs and observations for later
+compaction, let agents in workflow steps read channels, and submit their updates.
+Contextctl does not require a
+workctl flow to define or serve a channel. Flowd does not decide what information
+is relevant or canonical; contextctl owns those rules and defines bounded
+context operations for flowd to manage. The current assembler is a narrower
+local utility, described in section 13; this dependency describes the proposed
+durable context system.
+
+At organization scale, the same primitives support a maintained knowledge
+base: accumulated evidence, explicit policies, accepted knowledge, and derived
+explanations connected through user-defined relationships. “Company operating
+system” or “company brain” describes a possible application, not a separate
+product tier. The product promise is
 durable information, governed change, and traceable context delivery; semantic
 correctness and increasing intelligence must be demonstrated through outcomes.
 
@@ -52,6 +67,9 @@ Primary users are:
   without depending on private session formats.
 - **Knowledge stewards** who define sources, authority, retention, and promotion
   rules for a domain.
+- **Domain operators**, such as customer service policy owners, who need agents
+  to deliver approved guidance and route recurring factual errors into a
+  controlled correction process.
 - **Agent and application developers** who need a stable read/write contract
   that can be used independently of the ctl suite.
 
@@ -66,10 +84,10 @@ and a handoff may not benefit enough to justify another system.
 | Resume useful work after process death | Preserve acknowledged observations and checkpoints; expose capture coverage and unresolved operations | Unrecorded work and private model state cannot be recovered |
 | Supply current compressed context | Publish projections tied to source revisions, with freshness and update progress | Current means current relative to observed inputs; external changes can be unknown |
 | Preserve relevant information within a budget | Pin required material, summarize selected evidence, retain retrieval paths, report omissions | Lossless semantic compression into arbitrary budgets is impossible |
-| Support any agent | Offer a documented protocol, CLI, and portable artifacts without requiring workctl | A consumer must explicitly integrate reads and writes; automatic transcript capture needs adapters |
+| Support any agent | Offer a documented protocol, CLI, and portable artifacts without requiring workctl; flowd hosts the durable authority boundary | A consumer must explicitly integrate reads and writes; automatic transcript capture needs adapters and a reachable flowd deployment |
 | Govern knowledge authority | Enforce authorized publication, promotion, and policy changes at the storage boundary | Labels alone cannot prevent a model from following malicious text |
 | Explain decisions and summaries | Preserve sources, producer identity, versions, and transformation lineage | A citation proves traceability, not that the cited source supports the claim |
-| Continuously maintain knowledge | Run bounded, observable update cycles through external executors | More summarization is not proof of better knowledge; bad transformations can amplify errors |
+| Continuously maintain knowledge | Have flowd manage bounded, observable context workflows whose results contextctl validates and publishes | More summarization is not proof of better knowledge; bad transformations can amplify errors |
 
 ## 4. Primary journeys
 
@@ -97,6 +115,14 @@ and artifacts rather than assuming sessions or hidden reasoning are portable.
 Workflow execution, feature completion, and operation status remain owned by the
 systems that perform them. A narrative checkpoint cannot override those facts.
 
+For a workctl flow, the runner may resolve and pin a context channel before
+starting a session, render the selected projection into that session, and capture
+supported logs, tool outcomes, and observations as the session proceeds. A later
+step may start from that captured state, request more evidence directly from
+contextctl, or submit a proposed update. Capture acknowledgement and compaction
+publication are separate events. The workctl step records the context revision
+actually delivered; contextctl cannot assume the model read or obeyed it.
+
 ### 4.3 Long-running session
 
 A session periodically persists new material. A configured threshold of elapsed
@@ -120,6 +146,35 @@ guidance. A rule requests a synthesis and a promotion proposal. Authorized
 reviewers or configured automatic checks accept, reject, or revise it. The
 accepted record preserves the observations and decision that justified it.
 The system does not infer truth from repetition or number of model outputs.
+
+### 4.5 Customer service policy and factual correction
+
+A customer service bot answers a customer question using a channel for the
+relevant product and audience. The channel combines permitted product facts with
+a projection distilled from carefully maintained policy: what the bot may say,
+what it must disclose, and when it must hand off. The bot receives the policy
+revision and evidence references actually used. A flowd-managed retrieval may
+search, resolve applicable rules, assemble a bounded answer context, and return
+unavailable when required policy or facts cannot be verified as current. A
+generated explanation cannot override a protected policy rule.
+
+Across conversations, bots encounter the same apparent factual error, such as
+an obsolete eligibility condition or product limit. Each allowed observation
+records the claim, source of the discrepancy, time, affected product, and
+customer-data handling restrictions. A flowd-managed bottom-up challenge groups
+the reports, checks independent operational or human evidence, and identifies
+which reference, canonical record, or policy revision would need correction.
+Repeated reports trigger investigation; they do not by themselves prove the
+correct value or authorize a change. Contextctl publishes a proposal to the
+appropriate authority class. Once accepted, the corrected revision invalidates
+dependent bot projections, and flowd manages their top-down refresh. Until then,
+the bot sees a labeled conflict, an approved fallback, or a handoff path under
+the channel's policy, rather than silently treating the proposed fact as true.
+
+This journey works whether the service bot is invoked by workctl or another
+harness. Workctl can sequence customer service steps; flowd manages the context
+retrieval, challenge, and refresh operations; contextctl governs what is stored,
+promoted, and delivered.
 
 ## 5. Core model
 
@@ -359,12 +414,18 @@ an explicit resnapshot; reconnects must not silently skip updates. Endpoint and
 schema negotiation make incompatible clients fail clearly. Portable bundles can
 be read offline but carry their snapshot date and cannot assert current freshness.
 
-Local CLI/library access and portable artifacts ship first. A later authenticated
-remote service exposes the same logical operations over a documented transport,
-with encrypted communication and bounded payloads. Wire protocol choice is an
-engineering decision before that release. Contextctl owns the information contract;
-deployment may use existing flowd custody and identity services without requiring
-standalone consumers to install workctl.
+Local CLI/library access and portable artifacts ship first, backed by flowd for
+authoritative durable reads and writes. A later authenticated remote interface
+exposes the same logical operations over a documented transport, with encrypted
+communication and bounded payloads. Wire protocol choice is an engineering
+decision before that release. Contextctl owns the information contract; flowd
+provides the required workflow management, service custody, identity, and
+protected operation boundary.
+Standalone consumers need flowd access but do not need workctl. An exported
+offline bundle can be inspected without a live service and cannot assert current
+freshness. The flowd capabilities required for context persistence, channel
+serving, and multi-step context workflows are proposed extensions, not behavior
+implemented today.
 
 ## 9. Compression and retrieval
 
@@ -430,9 +491,55 @@ may require later discovery and cannot carry a complete invalidation guarantee.
 
 Rules specify an event and source scope, condition, target, transformation contract,
 required publication authority, resource budget, and failure policy. Transformations
-may be deterministic commands or agentic work. Contextctl emits durable work
-requests; external executors claim them with leases and submit candidate results.
-Model calls, process supervision, and privileged effects remain executor concerns.
+may be deterministic commands or agentic work. Contextctl defines the operation
+and its input/output policy; flowd durably admits, sequences, resumes, cancels,
+and accounts for its steps. Flowd invokes configured executors for deterministic
+or model-driven steps. Contextctl validates returned candidates before publication.
+Workctl may be one executor or caller, but no context operation depends on a
+workctl flow. Flowd must not grant a transformation authority to publish a
+result merely because its execution succeeded.
+
+### 10.1 Flowd-managed context operations
+
+A context operation may span multiple steps and process lifetimes. The same
+workflow mechanism applies to:
+
+- **Retrieval:** resolve an authorized snapshot, search one or more sources or
+  indexes, fetch evidence, rerank or synthesize if requested, and assemble the
+  budgeted response. A simple exact read can complete in one step; complex reads
+  can return an operation ID and later result.
+- **Compaction:** freeze a captured input prefix, collect required evidence and
+  artifacts, generate a candidate, validate coverage and fidelity constraints,
+  then publish a checkpoint and leave newer input in the tail.
+- **Update:** identify affected revisions and selector memberships, produce
+  candidate section or record changes, check expected heads and authority, and
+  publish or surface a conflict.
+- **Top-down distillation:** respond to a changed policy, canonical record, or
+  source by invalidating affected projections, producing revised lower-level
+  views, and requesting reconciliation where an automatic rewrite is forbidden.
+- **Bottom-up challenge:** collect observations that dispute accepted knowledge,
+  assemble evidence and counterevidence, create a proposal, and route it through
+  the target's approval rules. Repetition alone is not acceptance.
+
+Flowd owns durable operation identity, step dependencies, retry/lease state,
+resource limits, cancellation, and recovery after an executor or flowd restart.
+Contextctl owns the requested input snapshot, authority envelope, projection
+schema, and publication preconditions. Flowd commits accepted publication under
+its storage custody. Each operation exposes
+queued, running, blocked, failed, superseded, or completed state, its consumed
+revisions, and its output revision when accepted. Retries use idempotency keys;
+external effects require reconciliation with their owning systems. A step may
+produce an artifact or candidate without publishing knowledge. Policy or source
+changes can invalidate the candidate before acceptance, while an append-only
+session tail need not invalidate compaction of a stable earlier prefix.
+
+Flowd currently provides [bounded execution attempts](../flowd-transports.md)
+and confined steps, but its existing interface is not a general durable
+pending-work queue or workflow DAG scheduler. The context-operation workflow
+management above requires an explicit flowd extension. Stage A must specify the
+minimum sequential, restartable subset; later stages may add fan-out and wider
+orchestration. Until the extension exists,
+these operations are proposed behavior, not implemented capability.
 
 Results name input revisions and the expected target revision. Acceptance rechecks
 authorization and dependencies. A result produced against superseded inputs cannot
@@ -469,15 +576,23 @@ mutation work even when an older checkpoint is still available.
 
 | Component | Ownership |
 |---|---|
-| contextctl | Knowledge revisions, channels, policies for content publication, lineage, freshness, invalidation, work requests, and context delivery |
-| workctl or another runner | Agent invocation, workflow sequencing, transformation execution, runtime recovery, and choosing when to adopt context |
+| contextctl | Knowledge revisions, channels, policies for content publication, lineage, freshness, context-operation definitions and result validation, compaction result acceptance, and context delivery |
+| workctl or another runner | Agent invocation, its own task workflow sequencing, supported session/log capture, optional context-operation execution, runtime recovery, and choosing when to adopt context |
 | forgectl | Feature specification, claims, branch facts, test evidence, and merge readiness |
-| flowd or deployment authority | Authenticated protected operations, process isolation, credentials, and custody where required |
+| flowd | Required durable manager of context operations and their multi-step execution, plus authenticated protected operations, process isolation, credentials, and storage custody for contextctl |
 | Consumer adapter | Capturing supported observations, rendering delivered context, and reporting what was actually supplied |
 
 Contextctl stores references or observed snapshots of operational facts rather
 than becoming another authority for whether work merged or an operation succeeded.
-Workctl is one client and executor. No context channel requires a workctl flow ID.
+Contextctl and workctl are peers above flowd. Workctl is one client and executor:
+it can prepare context, publish captured logs and observations, request compaction,
+and let agents in its steps read or propose updates. Contextctl never starts or
+advances a workctl flow on its own. No context channel requires a workctl flow ID.
+Flowd's current service does not yet implement these context operations or their
+durable orchestration; adding both is part of the proposed product, not existing
+integration. Workctl's task workflows and flowd's context-operation workflows
+have different owners and lifecycle records even when a workctl step initiates
+a context operation.
 
 ## 12. Security and information lifecycle
 
@@ -529,7 +644,7 @@ reinterpret existing caller-declared trust as authenticated authority.
 
 | Stage | Scope | Exit evidence |
 |---|---|---|
-| A: durable continuation | JSONL store in semantic directories; immutable sources; versioned records and channels; templates with fixed and generated sections; explicit capture; checkpoints plus tails; external summarizer request/result seam; basic policy enforcement; export/restore | An interrupted standalone worker resumes in a new process using only public artifacts; concurrent writes and crash recovery preserve acknowledged input; generated updates preserve fixed sections |
+| A: durable continuation | Flowd-backed JSONL store in semantic directories; immutable sources; versioned records and channels; templates with fixed and generated sections; explicit capture; checkpoints plus tails; flowd-managed sequential, restartable capture/compaction/retrieval operations with an external executor seam; basic policy enforcement; export/restore | An interrupted worker using no workctl flow resumes in a new process from flowd-backed public context artifacts; an interrupted compaction operation resumes or fails visibly; concurrent writes and crash recovery preserve acknowledged input; generated updates preserve fixed sections |
 | B: shared governed channels | Authenticated remote reads/writes; replayable events; configurable information classes; promotion proposals; dependency invalidation; one workctl adapter and one independent consumer | Two distinct consumers share a channel, reconnect without silent loss, and cannot publish beyond their authority; policy changes invalidate dependent views |
 | C: bounded maintenance | Cascading update rules; multiple projection purposes; retrieval expansion; budgets, parking, corrections, and retention propagation | Continuous updates converge or park observably under failures and racing edits; evaluation shows useful compression and controlled cost |
 | D: organizational scale | Optional graph/vector capabilities and alternative authoritative backends; more connectors, schema evolution tools, delegated domain administration, and availability improvements guided by measured demand | Backend conformance and JSONL round trips preserve core semantics; measured graph/vector benefits justify their cost; cross-domain access, backup, deletion, and performance meet workload targets |
@@ -546,6 +661,14 @@ automatic promotion cannot ship before target policies are enforceable.
 | Scenario | Required observable result |
 |---|---|
 | Kill a worker between checkpoints | Every acknowledged captured event is recoverable; uncaptured intervals are identified where known |
+| Kill a context-operation executor between steps | Flowd recovers or explicitly fails the operation; contextctl does not publish a partial candidate as current |
+| Restart flowd during compaction | The operation and its accepted input prefix remain identifiable; a retry either advances the same operation idempotently or reports a reconciliation requirement |
+| A multi-step retrieval exceeds its budget or loses an index | The operation returns a bounded partial or unavailable result with omissions and index coverage; it does not imply an exhaustive current answer |
+| Top-down policy distillation conflicts with a curator edit | Affected views remain stale or blocked; flowd preserves the operation record and contextctl refuses silent overwrite |
+| Bottom-up observations challenge canonical guidance | Flowd completes evidence gathering, but contextctl publishes only a proposal until target authority accepts it |
+| Customer service policy changes while bot views are cached | A read requiring current policy cannot deliver the old answer projection as current; the bot receives a refreshed view, labeled stale result permitted by policy, or an unavailable/handoff result |
+| Many bots report one factual discrepancy | Reports remain separate evidence with source and privacy scope; deduplication can trigger investigation but cannot promote the alleged correction without the target's authority checks |
+| A factual correction is accepted | Dependent service-answer projections become stale and refresh under flowd; prior answer revisions remain traceable subject to retention, and newly served answers cite the accepted correction |
 | Restart during publication | Readers see a complete old or new revision; acknowledged publication survives recovery |
 | Two writers edit one base | One cannot silently overwrite the other's accepted change |
 | Disconnect after mutation | A retry/query determines whether it committed without duplicate publication |
@@ -570,7 +693,8 @@ automatic promotion cannot ship before target policies are enforceable.
 ### Product value
 
 Build a fixed evaluation corpus covering feature continuation, workflow handoffs,
-long sessions, policy changes, contradictory observations, and inaccessible sources.
+long sessions, customer service policy delivery and factual correction, policy
+changes, contradictory observations, and inaccessible sources.
 Include interruptions at varied points and tasks where a small handoff already
 suffices. Compare full available history, a plain maintained handoff document,
 and contextctl projections. Use identical source snapshots, task/model settings,
@@ -601,7 +725,13 @@ does not establish product value.
 
 - JSONL directory/schema details, transaction/recovery mechanism, compaction, and backup implementation.
 - Backend interface, graph/vector index coverage, migration protocol, and Nexum reuse assessment.
-- Remote transport and how deployment identity/custody integrates with flowd.
+- Flowd's context storage, identity, and service operations; local client protocol,
+  remote transport, and how independent agents access the required flowd authority.
+- Flowd's durable context-operation workflow model: step graph or sequential
+  subset, leases, retries, crash recovery, fan-out, result artifacts, and versioned
+  operation definitions without giving flowd knowledge-publication authority.
+- Workctl adapter boundaries for context preparation, log capture, compaction
+  requests, step-local reads, update proposals, and delivery receipts.
 - Policy syntax, policy administration bootstrap, and authenticated human actions.
 - First transcript adapters and their exact capture coverage and loss bounds.
 - Projection template syntax, section validation, instance migration, and lifecycle retention defaults.

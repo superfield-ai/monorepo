@@ -43,7 +43,7 @@ Each row is the **single canonical owner** of its design topic.
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
 | Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
 | Phase-2 delivery plan (this repo's working roadmap) | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) | plan, proposed |
-| contextctl product scope (durable context, channels, knowledge governance, compression) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler |
+| contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl |
 
 Where a canonical document points to a precise section for a subtopic, that
 anchor is part of the contract. Code and ledger handoffs reference
