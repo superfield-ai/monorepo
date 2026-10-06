@@ -1,6 +1,6 @@
 # ctl
 
-`ctl` is a small set of elemental, Unix-like CLI tools for agent-driven software development: `forgectl`, `workctl`, `flowd`, and (coming soon) `contextctl`. Each does one job, reads and writes plain local files, and composes with the others through shared data formats rather than compiled dependencies. Each ships as a reference-implementation binary backed by an ordinary Rust crate, so it can be used as a library instead of shelled out to.
+`ctl` is a small set of elemental, Unix-like CLI tools for agent-driven software development: `forgectl`, `workctl`, `flowd`, and `contextctl`. Each does one job, reads and writes plain local files, and composes with the others through shared data formats rather than compiled dependencies. Each ships as a reference-implementation binary backed by an ordinary Rust crate, so it can be used as a library instead of shelled out to.
 
 These tools are low-level and unopinionated about workflow — closer to `git` or `make` than to a platform. [Superfield](../)'s `sf` CLI is the opinionated layer built on top, wiring them together into one specific way of running agent-driven development.
 
@@ -33,9 +33,10 @@ implementation evidence and remaining production gaps.
 
 It runs standalone as a flow/vendor runner, or paired with forgectl for unattended, end-to-end automation (`workctl work` / `workctl loop`). See [Usage modes](docs/architecture.md#usage-modes) for details.
 
-## contextctl (coming soon)
+## contextctl
 
-**contextctl** will own context assembly — deciding what an agent actually sees for a given unit of work (files, docs, prior decisions, forge/workctl state) instead of leaving that to ad hoc prompt-stuffing. Not yet implemented.
+**contextctl** currently provides a deterministic context assembler: callers select files and task text, and it produces a bounded bundle with a provenance manifest. Its proposed product scope adds durable context channels, session continuity, governed knowledge updates, and maintained compressed views for any agent. Storage, channels, semantic compression, and workctl integration are not yet implemented. See the [contextctl PRD](docs/contextctl/prd.md).
+
 ## Hidden gh recovery aliases
 
 `forgectl`'s documented interface is its normal help output and canonical
