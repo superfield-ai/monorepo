@@ -127,11 +127,13 @@ The system does not infer truth from repetition or number of model outputs.
 |---|---|
 | Domain | A named scope such as a feature, policy, customer, or product; domains may overlap |
 | Record | A stable identity with versioned content, type, provenance, lifecycle, and access rules |
+| Source material | An immutable captured input or pinned external reference; curation and annotations are separate records |
 | Revision | An immutable published version, carrying content digest, parents, author, and publication sequence |
 | Relationship | A typed link such as supports, contradicts, derives-from, governed-by, or supersedes; semantics are declared |
 | Policy | Versioned rules for allowed changes, required evidence, access, retention, and publication |
 | Proposal | A candidate change with its base revisions, evidence, and required authorization |
-| Projection | A bounded view derived from identified source revisions for a purpose and audience |
+| Projection template | A versioned definition of a generated artifact: sections, fixed content, input bindings, update permissions, and validation |
+| Projection | A generated artifact derived from identified inputs, optionally using a template; it may be ephemeral, saved, or maintained through new revisions |
 | Channel | A stable address and selection definition that resolves to an authorized published projection or explicit unavailable state |
 | Event | A durable notification of an accepted change or state transition, with identity and replay position |
 | Work request | A durable request for an external transformation, with inputs, output contract, limits, and publication preconditions |
@@ -145,6 +147,64 @@ User-defined schemas describe entity types, required fields, and relationship
 types. The initial ontology capability is explicit structure and validation.
 General logical inference, automatic ontology discovery, and arbitrary semantic
 equivalence are later research questions, not prerequisites for useful channels.
+
+### 5.1 Source material and synthetic projections
+
+Source material and projections have distinct native lifecycles. Captured source
+content is read-only: a changed upstream document produces a new source revision.
+Corrections, annotations, and curation reference the original rather than rewriting
+it. An external reference alone does not guarantee retained bytes; its digest and
+availability must be explicit. Deletion still follows the retention exceptions
+in section 7.
+
+Projections are generative artifacts: a continuation summary, a policy brief, a
+maintained feature dossier, or a structured manifest. A projection can be a full
+document; channel delivery may select or compress it for a consumer's budget.
+The storage model distinguishes:
+
+| Lifecycle | Behavior |
+|---|---|
+| Ephemeral | Generated for a request or cached temporarily; expiry is explicit and permanent replay is not promised |
+| Saved, pinned revision | Retained by policy at an exact revision; automatic refresh cannot replace that revision |
+| Saved, maintained projection | Stable identity and definition; accepted refreshes advance its head while published revisions remain immutable |
+
+Pinning an artifact revision freezes its content. Saving or pinning a projection
+definition keeps that view available while allowing configured sections to change.
+The interface must name which object is pinned. Retention pinning is a separate
+setting; it does not waive authorized deletion.
+
+Source/projection kind is distinct from authority class. A generated document
+can become canonical only through the configured promotion process, retaining its
+synthetic provenance. A projection can feed another projection, but derivation
+must remain traceable to retained sources or explicitly unavailable evidence.
+
+### 5.2 Templates and controlled updates
+
+A projection template defines stable section identities, structure, required
+fields, input selectors, and per-section update rules. Sections can hold literal
+fixed content, exact references to authoritative records, curated text, or generated
+content. Fixed and curated sections have named editors; a generator receives
+permission only for its declared generated sections. Structural boundaries are
+validated as fields or section IDs, not inferred from prose delimiters alone.
+
+For example, a feature dossier template can include human-maintained acceptance
+requirements, source-linked implementation state, generated findings, and generated
+next actions. Refreshing findings cannot rewrite the requirements. A manifest can
+use the same pattern with fixed schema fields and computed entries.
+
+Each section records its inputs and transformation where applicable. Changing an
+input invalidates the affected sections and declared dependents. A refresh submits
+section updates against the template version and expected projection revision;
+validation checks permissions, required fields, references, and whole-document
+invariants before atomically publishing a new projection revision. Concurrent
+curator edits cause a conflict rather than being overwritten by generated text.
+Required stale sections prevent a channel from claiming that the whole artifact
+is current; optional stale sections remain labeled under the channel's policy.
+
+Changing a template is a governed revision with explicit migration or regeneration
+of its instances. Template policy changes cannot be bypassed by pinning an older
+template version. Custom templates are portable data with versioned schemas; no
+particular company document structure is built into the engine.
 
 ## 6. Configurable information hierarchies
 
@@ -201,8 +261,76 @@ authority require storage custody and authenticated writers that prevent bypass.
 The first store has one publication authority per namespace, supporting concurrent
 clients. Replicated storage may improve availability later. Automatic multi-master
 semantic merging and globally ordered disconnected writes are outside the initial
-contract. Physical storage choices follow a separate design and recovery proof;
-the existing forge plan format does not automatically determine this store's format.
+contract.
+
+### 7.1 Baseline: JSONL in semantic directories
+
+The initial database follows the ctl Unix utility approach: JSONL files organized
+in meaningful directories, inspectable with ordinary filesystem tools and usable
+without a database server. All structured persisted state uses versioned JSONL
+records, including source metadata and text, relationships, templates, projection
+revisions, policies, channel publications, and events. Large or binary source
+artifacts may retain their original bytes in an artifact directory, with JSONL
+references; that is a payload representation, not a second metadata database.
+
+An illustrative layout is:
+
+```text
+context/
+  domains/<domain-id>/definition.jsonl
+  sources/<source-id>/revisions.jsonl
+  relationships/<domain-id>/edges.jsonl
+  templates/<template-id>/revisions.jsonl
+  projections/<projection-id>/revisions.jsonl
+  channels/<channel-id>/publications.jsonl
+  policies/<policy-id>/revisions.jsonl
+  events/<namespace-id>/<segment-id>.jsonl
+  artifacts/<digest>
+```
+
+Directory names express the kind and identity of the information. Stable IDs and
+explicit domain relationships avoid duplicating records across overlapping domains.
+Exact filenames, segmentation, locking, and compaction require a storage design.
+Safe path encoding must prevent identifiers from escaping the store.
+
+JSONL does not by itself supply atomic publication, writer coordination, or crash
+recovery. The baseline must satisfy the durability contract above, including
+detecting incomplete final lines, recovering interrupted multi-file changes, and
+preserving replay positions through rotation or compaction. Direct inspection is
+supported; arbitrary file edits are not a substitute for validated publication in
+a protected deployment. This choice is specific to contextctl and does not change
+the forge plan's existing YAML format decision.
+
+### 7.2 Optional graph, vector, and database strategies
+
+The logical record, relationship, revision, policy, and channel contracts must
+support alternative storage/query implementations. The file store is the initial
+complete implementation. Large corpora may benefit from graph traversal indexes,
+vector similarity search, or a database-backed persistence strategy. These are
+optional capabilities, not prerequisites for capture, channels, or continuation.
+Superfield Nexum is a user-identified reference for graph/vector work; compatibility
+or code reuse requires a separate assessment and is not assumed by this PRD.
+
+Graph capabilities accelerate explicit relationships and dependency traversal.
+Vector capabilities propose similar content; similarity does not establish a
+relationship, truth, authority, or permission. Their benefit must be measured for
+the target corpus, query patterns, and update workload, including index cost.
+
+Initially, graph and vector indexes derive from authoritative JSONL records and
+can be rebuilt. They expose indexed revision/cursor coverage. Stale or approximate
+indexes cannot silently determine policy, complete invalidation, or currentness;
+those operations require exact authoritative state or an explicit unavailable
+result. Retrieval responses identify index versions and coverage, and recheck
+current access before exposing candidates.
+
+A future database may become the configured authoritative backend, provided it
+passes the same durability, authorization, revision, export, and recovery contracts.
+There is one declared authority per namespace; index copies do not become competing
+sources of truth. Migration verifies identities, lineage, heads, and counts and
+uses a defined cutover. JSONL import/export remains the portable interchange path.
+Installing or removing an accelerator must preserve core channel semantics and
+make unavailable optional query capabilities explicit. Identical vector rankings
+across implementations are not promised.
 
 ## 8. Channels and transport
 
@@ -242,7 +370,10 @@ standalone consumers to install workctl.
 
 Compression creates a derived record. Its inputs, transformation definition,
 producer/model identity when applicable, output, and validation results are
-retained. Given fixed published artifacts and selection parameters, assembly is
+retained according to the projection's lifecycle and retention policy. A delivery
+receipt that requires replay must pin the delivered bytes for its required retention
+period; an expired ephemeral projection cannot promise exact replay from its recipe.
+Given fixed published artifacts and selection parameters, assembly is
 deterministic. Re-running a model transformation is not promised to reproduce
 identical text; replay uses the stored result.
 
@@ -398,10 +529,10 @@ reinterpret existing caller-declared trust as authenticated authority.
 
 | Stage | Scope | Exit evidence |
 |---|---|---|
-| A: durable continuation | Local publication authority; versioned records and channels; explicit capture; checkpoints plus tails; deterministic packing; external summarizer request/result seam; basic policy enforcement; export/restore | An interrupted standalone worker resumes in a new process using only public artifacts; concurrent writes and crash recovery preserve acknowledged input |
+| A: durable continuation | JSONL store in semantic directories; immutable sources; versioned records and channels; templates with fixed and generated sections; explicit capture; checkpoints plus tails; external summarizer request/result seam; basic policy enforcement; export/restore | An interrupted standalone worker resumes in a new process using only public artifacts; concurrent writes and crash recovery preserve acknowledged input; generated updates preserve fixed sections |
 | B: shared governed channels | Authenticated remote reads/writes; replayable events; configurable information classes; promotion proposals; dependency invalidation; one workctl adapter and one independent consumer | Two distinct consumers share a channel, reconnect without silent loss, and cannot publish beyond their authority; policy changes invalidate dependent views |
 | C: bounded maintenance | Cascading update rules; multiple projection purposes; retrieval expansion; budgets, parking, corrections, and retention propagation | Continuous updates converge or park observably under failures and racing edits; evaluation shows useful compression and controlled cost |
-| D: organizational scale | More connectors, schema evolution tools, delegated domain administration, availability and storage improvements guided by measured demand | Cross-domain access, backup, deletion, and operational performance meet published workload targets |
+| D: organizational scale | Optional graph/vector capabilities and alternative authoritative backends; more connectors, schema evolution tools, delegated domain administration, and availability improvements guided by measured demand | Backend conformance and JSONL round trips preserve core semantics; measured graph/vector benefits justify their cost; cross-domain access, backup, deletion, and performance meet workload targets |
 
 Each stage needs its own plan features and engineering contracts. Production
 adoption must follow installed-system evidence, not only passing library tests.
@@ -428,6 +559,13 @@ automatic promotion cannot ship before target policies are enforceable.
 | Event cursor expires | Consumer must resnapshot; no silent gap |
 | Evidence is retracted or purged | Dependent views reflect invalidation and retention policy; old summaries are not silently presented as supported |
 | Export and restore | Authorized portable state retains revisions and lineage; missing or deliberately purged evidence is reported |
+| Upstream source is corrected | Original captured bytes remain unchanged; new source revision and supersession are explicit |
+| Generator refreshes a templated artifact | Only authorized sections change; fixed content and concurrent curator edits are preserved or publication conflicts |
+| Saved projection refreshes | Maintained head advances; explicitly pinned revisions stay addressable under retention policy |
+| Ephemeral projection expires | Exact replay is unavailable unless its bytes were retained; regenerating is identified as a new artifact |
+| JSONL publication is interrupted | Incomplete appends and multi-file changes recover without exposing a partial accepted revision |
+| Graph or vector index is stale or absent | Core reads remain correct or report unavailability; stale candidates cannot bypass current access policy |
+| Backend is migrated and exported | IDs, revisions, lineage, policies, channel heads, and retained content survive a verified JSONL round trip |
 
 ### Product value
 
@@ -461,11 +599,12 @@ does not establish product value.
 
 ## 16. Decisions still requiring engineering design
 
-- Physical store, transaction/recovery mechanism, and backup implementation.
+- JSONL directory/schema details, transaction/recovery mechanism, compaction, and backup implementation.
+- Backend interface, graph/vector index coverage, migration protocol, and Nexum reuse assessment.
 - Remote transport and how deployment identity/custody integrates with flowd.
 - Policy syntax, policy administration bootstrap, and authenticated human actions.
 - First transcript adapters and their exact capture coverage and loss bounds.
-- Projection schemas and validation methods for each initial domain.
+- Projection template syntax, section validation, instance migration, and lifecycle retention defaults.
 - Transformer execution contracts, tokenizer support, and resource accounting.
 - Retention defaults and deletion guarantees across replicas and backups.
 - Evaluation corpus, preregistered utility margins, and deployment scale targets.
