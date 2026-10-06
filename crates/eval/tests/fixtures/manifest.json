@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "name": "tiny-fixture",
+  "runs_per_arm": 5,
+  "tasks": [
+    {"id": "task-a", "snapshot": "1111111111111111111111111111111111111111"},
+    {"id": "task-b", "snapshot": "2222222222222222222222222222222222222222"}
+  ],
+  "arms": [
+    {
+      "id": "forgectl", "kind": "fake", "model": "model-x",
+      "budget": {"tokens": 200000, "cost_micro_usd": 5000000},
+      "hardware_label": "box-1",
+      "tasks": [{"id": "task-a", "snapshot": "1111111111111111111111111111111111111111"}, {"id": "task-b", "snapshot": "2222222222222222222222222222222222222222"}]
+    },
+    {
+      "id": "baseline", "kind": "fake", "model": "model-x",
+      "budget": {"tokens": 200000, "cost_micro_usd": 5000000},
+      "hardware_label": "box-1",
+      "tasks": [{"id": "task-a", "snapshot": "1111111111111111111111111111111111111111"}, {"id": "task-b", "snapshot": "2222222222222222222222222222222222222222"}]
+    }
+  ]
+}
