@@ -9,6 +9,11 @@ fn main() {
     let cli = Cli::parse();
     let config = resolve_config(cli.db);
     let db_path = forge_core::config::plan_store_path(&config);
+    // `eval` never opens the plan store: it reads a manifest and a results file,
+    // and `capture` reads two sidecar files beside the store path, read-only.
+    if let Commands::Eval { command } = &cli.command {
+        std::process::exit(eval_cmd::execute_eval(&db_path, command).exit_code());
+    }
     // `status` is the one command that must not die with the plan store: an
     // unreadable store is a labelled cell in its report, not an exit. It is
     // read-only, so there is nothing an empty database could overwrite.

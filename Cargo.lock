@@ -508,6 +508,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-eval"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "forge-flow"
 version = "0.1.0"
 dependencies = [
@@ -2118,6 +2126,7 @@ dependencies = [
  "forge-agent",
  "forge-ci",
  "forge-core",
+ "forge-eval",
  "forge-flow",
  "forge-flowd",
  "forge-sandbox",

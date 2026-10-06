@@ -15,6 +15,8 @@ forge-flow = { path = "../crates/flow" }
 # vendor call rather than reimplementing `run:`.
 forge-ci = { path = "../crates/ci" }
 forge-agent = { path = "../crates/agent" }
+# The evaluation tooling behind `workctl eval`: pure Rust, no network, no model client.
+forge-eval = { path = "../crates/eval" }
 # For `docker_argv` and its supporting helpers: the confinement mechanism this
 # crate used to own alone, now shared with `forge-ci` — see
 # `ci-runs-unconfined` and `docs/technical/universal-isolation.md`.

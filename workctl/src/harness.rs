@@ -27,6 +27,7 @@ use forge_sandbox::{
 mod flow_engine;
 use flow_engine::RunConfig;
 
+mod eval_cmd;
 mod execution_store;
 use execution_store::{
     classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
@@ -128,6 +129,12 @@ enum Commands {
         /// Print the report as JSON instead of a table
         #[arg(long)]
         json: bool,
+    },
+    /// Matched-corpus evaluation tooling: plan, run, report, capture.
+    /// Needs no plan store and never spends model budget.
+    Eval {
+        #[command(subcommand)]
+        command: eval_cmd::EvalCommands,
     },
     /// Ask the forge what to work on, then drive an agent through a flow on it
     Work {
@@ -618,6 +625,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             status::run(db_path, &flowd_socket, Ok(&*db), json)
         }
         Commands::Sandbox { command } => execute_sandbox(db, command),
+        Commands::Eval { command } => eval_cmd::execute_eval(db_path, &command),
         Commands::Work {
             vendor,
             flow,

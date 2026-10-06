@@ -1,0 +1,34 @@
+//! Matched-corpus evaluation tooling (`matched-corpus-evaluation`).
+//!
+//! The product thesis needs a measured comparison: the same tasks, snapshots,
+//! models, budgets and hardware run through each arm at least five times, then
+//! compared on coordination, duplicate work, spin, time to merge, parked
+//! causes and correctness (`docs/code-reivew/20260917-134455-astra/
+//! 06-harness-context-and-delivery.md`). This crate is the tooling only.
+//! Running it on a real corpus, spending model budget and publishing results
+//! are operator-run steps outside this crate.
+//!
+//! Pipeline: [`manifest`] (validated, versioned corpus) -> [`runner`] (every
+//! task x arm x run through an [`executor::ArmExecutor`], appended to a JSONL
+//! file, resumable) -> [`metrics`] (raw record to typed metrics, unknown is
+//! never zero) -> [`report`] (deterministic markdown plus a raw-data copy).
+//!
+//! Hard boundaries, enforced by `tests/boundary.rs`: no network crate, no
+//! model client, no workspace crate that owns either. Nothing here spawns a
+//! process.
+
+pub mod executor;
+pub mod manifest;
+pub mod metrics;
+pub mod record;
+pub mod report;
+pub mod runner;
+
+pub use executor::{
+    ArmExecutor, ExecError, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor,
+    ForgectlArmSkeleton, KindRouter, Refusal,
+};
+pub use manifest::{Arm, ArmKind, Budget, Manifest, ManifestIssue, Task, MIN_RUNS_PER_ARM};
+pub use metrics::{extract, Distribution, Measured, Metrics};
+pub use record::{Attempt, Outcome, RawRecord, RunObservation};
+pub use runner::{run_all, RunOptions, RunSummary, RunnerError};
