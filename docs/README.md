@@ -43,6 +43,8 @@ Each row is the **single canonical owner** of its design topic.
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
 | Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
 | Phase-2 delivery plan (this repo's working roadmap) | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) | plan, proposed |
+| contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl |
+| contextctl target architecture (JSONL authority, channels, projections, durable operations and application profiles) | [`contextctl/architecture.md`](contextctl/architecture.md) | proposal — implementation design and explicit flowd extensions, not current behavior |
 
 Where a canonical document points to a precise section for a subtopic, that
 anchor is part of the contract. Code and ledger handoffs reference
@@ -64,6 +66,12 @@ mistakes it for the current contract.
 | [`technical/unix-data-store.md`](technical/unix-data-store.md) — why the store is the filesystem | rationale for a decision already taken | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) §1, [`technical/store-formats.md`](technical/store-formats.md) |
 | [`plan/phase-flowd.md`](plan/phase-flowd.md) — flowd phase reading order | superseded | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) |
 
+## Research notes — evidence, not product contracts
+
+| Research note | Date | Purpose |
+|---|---|---|
+| [`contextctl/algorithm-prior-art.md`](contextctl/algorithm-prior-art.md) | 2026-10-06 | Compares Hindsight, Mem0, Graphiti, OpenViking, GraphRAG, LightRAG and Hermes algorithms; identifies contextctl design and evaluation implications |
+
 The following are **review records**, not contracts: dated point-in-time
 audits whose findings feed `architecture-status.md` and the ledger but whose
 text describes one commit, not the current system.
@@ -72,6 +80,8 @@ text describes one commit, not the current system.
 |---|---|---|
 | [`code-reivew/20260917-134455-astra/`](code-reivew/20260917-134455-astra/README.md) | 2026-09-17 | Architecture and engineering design answers (the directory spelling `code-reivew` is intentional) |
 | [`code-reviews/20260821-031024-code-review-codex.md`](code-reviews/20260821-031024-code-review-codex.md) | 2026-08-21 | Engineering implementation review of the pre-dogfooding codebase |
+| [`code-reviews/20261006-contextctl-prd-adversarial-review.md`](code-reviews/20261006-contextctl-prd-adversarial-review.md) | 2026-10-06 | Adversarial review of contextctl product requirements at `957fdfc`; continuation, authority, freshness, and delivery gaps |
+| [`code-reviews/20261007-contextctl-outcomes-adversarial-review.md`](code-reviews/20261007-contextctl-outcomes-adversarial-review.md) | 2026-10-07 | Adversarial review at `2f69299` of company knowledge improvement, large-product coding, and two-way customer support; missing feedback, applicability, adoption, and outcome gates |
 
 ## Reading the design
 
