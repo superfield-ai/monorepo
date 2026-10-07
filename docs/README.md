@@ -80,6 +80,7 @@ text describes one commit, not the current system.
 | [`code-reivew/20260917-134455-astra/`](code-reivew/20260917-134455-astra/README.md) | 2026-09-17 | Architecture and engineering design answers (the directory spelling `code-reivew` is intentional) |
 | [`code-reviews/20260821-031024-code-review-codex.md`](code-reviews/20260821-031024-code-review-codex.md) | 2026-08-21 | Engineering implementation review of the pre-dogfooding codebase |
 | [`code-reviews/20261006-contextctl-prd-adversarial-review.md`](code-reviews/20261006-contextctl-prd-adversarial-review.md) | 2026-10-06 | Adversarial review of contextctl product requirements at `957fdfc`; continuation, authority, freshness, and delivery gaps |
+| [`code-reviews/20261007-contextctl-outcomes-adversarial-review.md`](code-reviews/20261007-contextctl-outcomes-adversarial-review.md) | 2026-10-07 | Adversarial review at `2f69299` of company knowledge improvement, large-product coding, and two-way customer support; missing feedback, applicability, adoption, and outcome gates |
 
 ## Reading the design
 
