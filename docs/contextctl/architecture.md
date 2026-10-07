@@ -1,0 +1,844 @@
+# contextctl architecture
+
+**Status:** proposal, 2026-10-07. This document owns the target architecture for
+the [contextctl PRD](prd.md). It resolves design choices for implementation; it
+does not describe capabilities already shipped. The repository's
+[system architecture](../architecture.md) and
+[implementation evidence](../architecture-status.md) retain their existing scope.
+
+The design addresses the [continuity and authority review](../code-reviews/20261006-contextctl-prd-adversarial-review.md)
+and the [outcome review](../code-reviews/20261007-contextctl-outcomes-adversarial-review.md).
+Where it strengthens an underspecified PRD requirement, the decision and its
+effect are recorded below. Flowd extensions require corresponding amendments to
+the flowd contract before implementation; this proposal does not implicitly change
+the behavior of existing flowd execution attempts.
+
+## 1. Architectural decisions and guardrails
+
+Contextctl is a domain service and CLI for durable information. Flowd hosts its
+protected service, storage custody and durable context-operation runtime. Workctl
+is a peer client and optional executor. A consumer needs neither a workctl flow
+nor a forgectl feature to use a context channel.
+
+The architecture makes these choices:
+
+| Concern | Decision | Reason |
+|---|---|---|
+| Runtime | Rust domain modules, using the workspace's serialization and digest conventions | Reuse existing assembly and flowd infrastructure; keep validators inspectable and deterministic |
+| Authoritative storage | Versioned JSONL objects in semantic directories, committed by one ordered journal per namespace | Unix inspection and portable data without making filesystem layout an implicit transaction protocol |
+| Publication authority | One flowd-owned writer per namespace; concurrent clients use expected revisions | Atomic source, head, event and work-intent publication; no automatic multi-writer semantic merging |
+| Workflow management | Extend flowd with a durable operation runtime; contextctl defines operation plans and acceptance | Required by the PRD for retrieval, compaction, update, distillation and challenge |
+| Transport | Extend the established flowd gRPC carrier over server-authenticated TLS; CLI renders JSON/JSONL | One authenticated transport for local and remote service calls; reuse [the carrier decision](../flowd-transports-comparison.md) |
+| Retrieval baseline | Exact identifiers, explicit relationships, metadata predicates and text search | Complete local implementation without a model or external database for ordinary reads |
+| Graph/vector | Optional derived providers, with source mapping and coverage; no selected mandatory vendor | Rankings can change independently of the authority and publication contract |
+| Synthesis | External, bounded executors return candidates and typed patches | Models cannot directly mutate authoritative knowledge or fixed template sections |
+| Information hierarchy | User-defined authority classes and transition policies, separate from source/projection kind | A generated canonical record retains synthetic provenance; domain structure does not grant permissions |
+| Improvement | Optional outcome-feedback profiles with explicit interventions and independent evaluation | Maintenance activity alone cannot establish improved knowledge or agent performance |
+
+The following invariants apply to every backend and adapter claiming the relevant
+capability. References are to PRD sections and review finding IDs.
+
+- An acknowledged mutation has a durable, replayable commit and idempotency result.
+  Its heads never reference missing committed payloads. — §7; R1
+- Only authorized commits advance heads. Publication rechecks current permissions,
+  expected revisions and dependency preconditions. — §6, §10; R4
+- A current read linearizes at an authoritative snapshot and validates its dependency
+  set, selectors, policies and applicability there. An invalidation worker is not
+  required to run first. — §8, §10; R3, O2
+- Source bytes, revision identities, capture coverage and delivered artifact identity
+  remain separate concepts. — §5, §9, §11; R1, R5, R6
+- Every captured event within a continuation boundary is accounted for internally
+  as incorporated, tail-delivered or explicitly excluded. Disclosure rules govern
+  which accounting details the caller may see. — §11; R1
+- A generator edits only granted sections against an expected template and projection
+  revision. Untouched sections preserve their stored bytes. — §5.2
+- A result inherits its server-assigned disclosure envelope. Omitting citations
+  cannot broaden its audience or establish independent evidence. — §12; R4, O5
+- Tool results and task completion remain assertions of their owning systems;
+  generated narrative cannot promote them to verified operational facts. — §11; R5
+- Historical access and pinning do not bypass present revocation or retention. — §12
+- Projection refresh never automatically promotes a claim into a higher authority
+  class. Promotion is its own guarded transition. — §6, §10
+- Flowd owns context-operation execution state; workctl owns its own task workflows.
+  The context service owns neither a second scheduler nor a second agent runner. — §10.1
+- Graph/vector ranking, model confidence and repeated mentions never determine
+  authorization, source freshness or truth. — §7.2, §9; O5
+
+## 2. Components and deployment
+
+```mermaid
+flowchart TB
+    CLI[contextctl CLI and client libraries]
+    AG[Independent agents and support applications]
+    WC[workctl]
+    subgraph FD[flowd service boundary]
+        AUTH[Authenticated context API]
+        CTX[contextctl domain service]
+        RT[Durable operation runtime]
+        STORE[Namespace commit and object store]
+        AUTH --> CTX
+        CTX --> STORE
+        CTX --> RT
+        RT --> STORE
+    end
+    CLI --> AUTH
+    AG --> AUTH
+    WC --> AUTH
+    RT --> EX[Confined command or model executors]
+    EX -->|Candidates and evidence| AUTH
+    CTX --> IDX[Optional retrieval providers]
+    SRC[Source and session adapters] --> AUTH
+```
+
+The context service is a trusted module hosted by flowd, not an independently
+privileged daemon. Its engine owns schema validation, selectors, authority rules,
+dependency validation, projection assembly and publication acceptance. Flowd
+authenticates principals, limits execution, holds credentials and files, and runs
+the generic durable state machine. It supplies resolved authority to the context
+engine; callers cannot assert their own role or human identity.
+
+The module dependency direction is:
+
+```text
+context schemas / pure policy and assembly
+             ↑                   ↑
+     context service       context client + CLI
+             ↑                   |
+        flowd host ← authenticated RPC
+             |
+     generic durable operation runtime → executor interface
+```
+
+Schema and engine modules have no dependency on workctl, forgectl, a vendor SDK,
+or the flowd executable. The hosted service composes those modules with a store
+interface and flowd capabilities. Existing deterministic assembly remains callable
+as a library and CLI operation; its caller-supplied trust labels are not converted
+into authenticated publication rights.
+
+Protected deployment uses a dedicated service identity and denies agents direct
+write access to the authoritative store. In a same-account development deployment,
+the filesystem owner can bypass service checks; the deployment advertises
+cooperative authority only. An offline exported bundle supports inspection and
+replay of retained bytes, never a fresh service read or a protected mutation.
+
+The durable capability handshake exposes protocol/schema versions, backend type,
+custody profile, supported workflow steps, query capabilities and size limits.
+A client refuses a requested guarantee that the installation cannot provide.
+This follows the [flowd authority contract](../flowd-transports.md), including
+server-authenticated TLS and server-resolved bearer capabilities. Context content
+is not an authentication source. Human-controlled operations require separately
+issued authority tied to the exact proposal and policy revisions being approved.
+
+## 3. Information model
+
+The namespace is the unit of publication order, service custody, export and
+recovery. A domain is a logical scope inside a namespace; records may belong to
+several domains without duplicating their content. Cross-namespace references
+carry exact revisions and disclosure rules, without implying a global transaction.
+
+| Object | Identity and content | Mutation semantics |
+|---|---|---|
+| Record | Stable `record_id`, kind, schema, authority class and domain membership | New immutable revisions; guarded head advancement |
+| Revision | Opaque `revision_id`, parents, payload digest, principal, commit position | Never overwritten; supersession, retraction and purge are separate transitions |
+| Source | Imported bytes or an external reference with availability and observation evidence | Upstream edit creates a new captured revision; source annotation is another record |
+| Claim / observation | Assertion, scope, evidence, counterevidence, source ancestry and confidence provenance | Preserved as a claim until its configured acceptance rules establish a different status |
+| Relationship | Typed, versioned edge with endpoints and declared semantics | Evidence edges identify revisions; live dependency subscriptions identify heads/selectors |
+| Policy | Versioned access/transition/evidence rules and administrator scope | Changes use separately granted administration rights and invalidate relevant decisions |
+| Template | Stable section IDs, kinds, editors, selectors, validations and token requirements | Versioned; instance migration is an explicit operation |
+| Projection | Lifecycle, template revision, section values, dependency certificate and output digest | Ephemeral, retained pinned revision, or maintained head with immutable published revisions |
+| Channel | Stable address, selector/template bindings, required content and delivery policy | Versioned definition and publication references; request variants do not mutate its definition |
+| Proposal | Target/base revisions, candidate changes, evidence and required approvals | Pending, accepted, rejected, superseded or withdrawn, each with reason and actor |
+| Delivery | Exact rendered bytes/digest, variant parameters, snapshot and authorization scope | Immutable receipt subject to retention and revocation |
+| Feedback / intervention | Consumed delivery, external task/action, observed outcome, proposed knowledge change and evaluation | Separate records link use to correction and later evidence of effect |
+
+Identifiers are scoped by namespace. Digests verify exact stored byte sequences;
+they are not public names or proof of authorization. Imported records retain their
+identities inside a declared namespace mapping. Two equal payloads can belong to
+different records with different rights. Cross-namespace physical deduplication
+is excluded from the baseline, avoiding shared retention and disclosure coupling.
+
+Every revision envelope includes `schema_version`, `record_id`, `revision_id`,
+`parents`, `content_digest`, `authority_class`, `policy_refs`, `applicability`,
+`provenance`, and payload or artifact references. Publication position and trusted
+principal are assigned by the service. A request cannot choose its own commit
+sequence or overwrite an immutable revision with the same identifier.
+
+Three relationship structures serve different purposes:
+
+1. **Evidence DAG:** immutable revision-to-revision derivation. A new revision can
+   cite an older revision of the same record; edges cannot reference a future
+   revision or create an actual revision cycle.
+2. **Live dependency map:** exact head, selector-membership, schema, policy and
+   template dependencies used for currentness and invalidation.
+3. **Trigger graph:** configured rules that schedule further operations. Cycles
+   are permitted here only under causation, depth, work and retry limits.
+
+This permits `canonical C1 → summary S1 → proposal → canonical C2` without losing
+finite evidence traversal or confusing a causal history with a refresh loop.
+
+### 3.1 Applicability and information hierarchies
+
+Authority, confidentiality, containment, derivation and applicability are independent
+fields. Authority classes specify permitted operations such as edit, curate,
+propose, accept, publish and administer. A source record can remain read-only while
+its curation record changes; a generated record can become canonical through an
+authorized proposal without losing its synthetic origin.
+
+Schemas and policies use versioned JSON data. Policy conditions compile to a
+restricted typed predicate representation: equality, set membership, bounded
+logical composition, time comparisons and named authoritative attributes. Missing
+required attributes yield unknown; unknown cannot satisfy a required allow or
+applicability decision. Arbitrary scripts are external transformations and cannot
+execute inside the publication validator. Conflicting mandatory decisions require
+an explicit resolution rule or produce a conflict.
+
+Publication time is distinct from valid/effective time. Applicability can constrain
+repository/commit, dependency version, product/tier, environment and effective-time
+interval. Domain profiles define those attributes and their authoritative origin.
+A selector evaluates them at the read snapshot and records the result. A globally
+newer record cannot override a compatible older release's record merely by age.
+
+## 4. JSONL storage and atomic publication
+
+The baseline is a local filesystem store on a supported single host, with an
+exclusive namespace writer and readers served by flowd. It requires filesystem
+locking, durable file and directory synchronization, and atomic rename within one
+filesystem. Network filesystems and concurrently mounted multi-host writers do not
+qualify without a separate backend conformance result. Disk loss is handled by
+backup/restore; local acknowledgement does not promise replicated durability.
+
+```text
+context/<namespace-id>/
+  namespace.jsonl
+  domains/<domain-id>/revisions/<revision-id>.jsonl
+  sources/<source-id>/revisions/<revision-id>.jsonl
+  records/<record-id>/revisions/<revision-id>.jsonl
+  relationships/<edge-id>/revisions/<revision-id>.jsonl
+  templates/<template-id>/revisions/<revision-id>.jsonl
+  projections/<projection-id>/revisions/<revision-id>.jsonl
+  channels/<channel-id>/revisions/<revision-id>.jsonl
+  policies/<policy-id>/revisions/<revision-id>.jsonl
+  captures/<stream-id>/segments/<segment-id>.jsonl
+  deliveries/<delivery-id>.jsonl
+  events/commits/<segment-id>.jsonl
+  snapshots/<snapshot-id>.jsonl
+  artifacts/<opaque-artifact-id>
+  staging/<transaction-id>/
+  derived/heads.jsonl
+  derived/dependencies.jsonl
+  derived/indexes/<provider-id>/...
+```
+
+Structured authoritative content, including textual sources, is versioned JSONL.
+Original binary/large artifact bytes are retained separately with size, digest,
+media type and authorization metadata in JSONL. Provider-specific derived indexes
+may use their native formats; deleting them never removes authoritative state.
+Semantic paths use validated encoded identifiers, never user-supplied traversal.
+
+The commit journal is the sole authority for visibility. A complete record contains
+`commit_seq`, transaction ID, authenticated principal, scoped idempotency key and
+request digest, object references/digests, head transitions, change events,
+accepted work intents, purge markers and the stored mutation result. It includes
+length/digest validation and a previous-commit digest. It contains no full source
+payload; sensitive event details use purgeable authorized objects.
+
+Publication follows this order:
+
+1. Authenticate and authorize admission, validate size/schema and stage bounded
+   immutable objects. Staging is private to the service and is not readable as
+   accepted knowledge.
+2. Acquire the namespace write lock. Reload current heads/policies, validate expected
+   revisions and all candidate preconditions, and resolve the idempotency key.
+3. Finalize immutable object files and synchronize their bytes and directory entries.
+   Concurrent inserts cannot replace an existing object under the same identity.
+4. Append one complete bounded commit record and synchronize the journal. This is
+   the durable publication point. A single transaction may advance several records
+   and a channel together.
+5. Install the committed in-memory head view, release the lock, then acknowledge.
+   Rebuildable head/dependency files and dispatcher notifications may follow.
+
+Model calls, remote reads and unbounded scans never run while holding the write
+lock. A candidate carries a precomputed dependency certificate; the validator
+checks its heads and selector-change conditions under the lock. If bounded proof
+is unavailable, publication conflicts or requests a refreshed candidate rather
+than doing unlimited work in the critical section.
+
+After a crash, flowd validates journal records and committed object references,
+reconstructs heads/idempotency results and ignores uncommitted staged objects.
+An incomplete trailing record without its terminator is removed under the exclusive
+lock. A complete record with an invalid digest, interior corruption, or a missing
+committed object yields a
+recovery failure; it is not silently treated as an uncommitted tail. A crash after
+journal synchronization but before the reply returns the saved result on retry.
+Reusing an idempotency key with a different request digest is a conflict.
+
+Journal rotation preserves logical sequence numbers. A compacted snapshot records
+the last covered commit, heads, retained objects, idempotency state and pending
+outbox entries, and is synchronized before old segments become eligible for removal.
+Object and key garbage collection observe in-flight read pins, operation inputs,
+receipt retention and purge policy. Expired event cursors require a new snapshot.
+Mutation-key retention and replay bounds are advertised. Keys include a service-issued
+epoch; retiring its result history retains a compact epoch-retirement marker. Requests
+using a retired epoch return an explicit expired-key result, so forgotten keys cannot
+silently become permission to repeat a side effect.
+Pending operations and outbox intents pin their retry epoch until reconciliation;
+rotation cannot retire the very identity needed to finish accepted work.
+
+## 5. Snapshots, dependencies and truthful freshness
+
+A read obtains a pinned authoritative snapshot at namespace commit `R` after
+admission. Its response states `current_at=R`, not an unqualified claim about
+the external world. A read admitted after commit `S` was acknowledged must choose
+`R >= S`. Reads across namespaces return a version vector and per-namespace
+freshness; there is no implied global serialization point.
+
+For an asynchronous read, the execution input snapshot is retained separately from
+the final delivery snapshot. A request requiring current data resolves a fresh `R`
+when its result is delivered and revalidates the candidate there. A candidate that
+became obsolete during generation may remain a historical artifact, but satisfies
+a current read only after revalidation or regeneration under its deadline/budget.
+
+Each projection section carries a dependency certificate:
+
+```text
+exact source and ancestor revision references
+live head dependencies
+selector revision + scope + exact source-set membership digest
+template, schema and policy revisions
+applicability inputs and their authoritative references
+external observation positions and validity deadlines
+capture coverage frontier, where applicable
+transformer definition and evidence of permitted inputs
+```
+
+A current read validates that certificate against `R`. Exact authoritative state
+answers head and membership questions. Graph/vector results cannot prove that no
+relevant input changed. The baseline can evaluate bounded selectors directly;
+derived dependency indexes accelerate the same decision only when their covered
+commit position is known. A cached validity result is reusable at its proven
+snapshot, or after every intervening relevant change has been checked. Without
+that proof, revalidate or return a labeled stale/unknown/unavailable result.
+
+Source edits, retractions, purges, selector membership, template/schema updates and
+policy changes appear in the same authoritative journal as their publication.
+Therefore a paused invalidation dispatcher cannot make a superseded projection
+appear current. Asynchronous closure traversal identifies work to refresh; read
+validity does not depend on that traversal finishing. A descendant's dependency
+certificate includes sufficient transitive evidence to detect an invalid ancestor,
+including when the ancestor has not yet been regenerated.
+
+Freshness, coverage and operation state are separate values. A checkpoint can be
+valid for a frozen captured prefix while newer events remain uncompressed. An
+external source whose observation lease expired is unknown even if its last seen
+digest is unchanged. A running refresh does not upgrade stale content to current.
+Optional stale sections are labeled; a stale required section prevents a current
+whole-document result.
+
+Revocation applies at read authorization and bounded stream-chunk admission.
+Already delivered bytes cannot be recalled. Historical reads use historical
+content with current access/retention checks. A consumer requiring current policy
+at a later action must perform the profile's revalidation with the action-owning
+service; a previous delivery receipt does not authorize that action.
+
+## 6. Channels, delivery identities and interfaces
+
+A logical channel address resolves through a versioned channel definition to
+published projection revisions or an explicit failure. Four identifiers remain
+distinct: `channel_id`, `channel_revision`, `projection_revision` and `delivery_id`.
+The last identifies the actual authorized rendered output. Different audiences,
+budgets or purposes can share a channel head and receive different deliveries.
+
+A delivery variant binds audience scope, purpose, applicability, template/selector
+versions, source snapshot, freshness policy, budget/tokenizer and assembler version.
+It stores a content digest and manifest of evidence, coverage, omissions and gaps.
+Sensitive variant parameters remain private to the service; a public digest is not
+an information-discovery API. Replay returns retained bytes after current access
+checks. Regeneration creates a new delivery, even from the same recipe.
+
+The logical API below is a design surface, not a list of existing CLI commands:
+
+| Operation | Principal inputs | Result |
+|---|---|---|
+| `Capture` | Stream/producer identity, event IDs, source sequence, disclosure scope | Durable positions, deduplication result and known capture gaps |
+| `PublishSource` / `SubmitProposal` | Payload/artifact references, expected heads, idempotency key | Accepted source/proposal revision or conflict |
+| `ReadChannel` | Channel or pinned revision, purpose, applicability, budget and freshness | Delivery or an authorized bounded operation ID |
+| `ReadEvidence` | Exact authorized revision/artifact and range | Retained data or explicit unavailable/forbidden result |
+| `RequestOperation` | Registered operation definition, inputs, limits and target | Durable operation identity or admission refusal |
+| `InspectOperation` / `CancelOperation` | Operation identity | Runtime status, progress, accepted output and cancellation disposition |
+| `AcceptProposal` | Proposal, exact approvals, expected heads | Guarded publication or conflict; never an executor's self-approval |
+| `WatchChanges` | Authorized scope and opaque cursor | At-least-once changes or cursor-expired/resnapshot |
+| `RecordDelivery` / `RecordOutcome` | Delivery identity, external task/action and evidence | Separate delivery, outcome and evaluation records |
+| `Export` / `Restore` | Authorized namespace snapshot and retention scope | Manifested portable bundle or validated restored namespace |
+
+The CLI emits structured JSON responses and JSONL streams suitable for Unix pipes.
+The authenticated RPC is authoritative; CLI shell access does not bypass it.
+Library clients and optional harness/MCP adapters translate the same operations.
+An adapter never creates an additional authority store. Pagination and stream
+cursors are opaque, principal/scope-bound tokens; redacted events and errors must
+not expose restricted record names, counts or raw namespace sequence gaps.
+
+Errors distinguish missing, forbidden, conflict, applicability unresolved, stale,
+unknown freshness, unavailable evidence, overflow, overload, unsupported capability
+and cursor expiry. A timed-out client queries its operation/idempotency result.
+Transport retry is not permission to repeat an external action.
+
+## 7. Flowd-managed operations
+
+### 7.1 Required extension and ownership
+
+The current [flowd transport contract](../flowd-transports.md) explicitly excludes
+a general pending queue and DAG scheduler. The PRD requires durable context
+workflows. This design introduces a namespaced, bounded operation facility as an
+explicit flowd extension; it does not reinterpret the existing execution-attempt
+API as already providing that facility.
+
+Contextctl compiles a registered, versioned operation definition into a normalized
+plan. Flowd persists that plan and its state in JSONL under its own operation root.
+The runtime reuses the transition semantics of the
+[shared flow engine](../technical/statemachine-dsl-unification.md); it does not
+invent another condition language. A sequential dependency chain is the minimum
+supported plan. Explicit fan-out/dependency support is capability-negotiated.
+Unsupported constructs are rejected before admission. Persisted operation plans
+contain normalized data even if an authoring adapter accepts the existing flow DSL.
+
+Each plan declares step kinds, inputs, outputs, dependency order, executor capability,
+wall time, input/output bytes/tokens, model-call count, cost budget, concurrency,
+retry policy, deadline and cancellation behavior. Flowd enforces resource boundaries
+and executor leases; deterministic context validators enforce knowledge semantics.
+Vendor/model execution stays behind executor adapters with explicitly scoped
+credentials and egress. Workctl can provide such an adapter but is never required.
+
+An exact local read uses the synchronous bounded operation path and need not enqueue
+a durable workflow. A read requiring asynchronous retrieval or synthesis acquires
+an operation identity and snapshot pin. It spends no model resources until admission
+and budget checks succeed.
+
+### 7.2 Durable transitions and publication
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued: durable admission
+    queued --> running: lease granted
+    running --> waiting: retry or external evidence
+    waiting --> queued: eligible under limits
+    running --> candidate_ready: output retained
+    candidate_ready --> validating: contextctl acceptance
+    validating --> completed: accepted output or explicit no-op
+    validating --> superseded: obsolete preconditions
+    validating --> blocked: approval or unresolved conflict
+    blocked --> queued: authorized resume
+    running --> failed: exhausted or terminal error
+    running --> cancel_requested: publication fenced
+    waiting --> cancel_requested: publication fenced
+    candidate_ready --> cancel_requested: publication fenced
+    validating --> cancel_requested: fence wins before commit
+    blocked --> cancel_requested: publication fenced
+    cancel_requested --> cancelled: cleanup disposition recorded
+    cancel_requested --> completed: earlier publication receipt found
+    queued --> cancelled: cancellation accepted
+```
+
+Every transition is durable before dependent work is dispatched. The record includes
+operation/causation ID, plan revision, input snapshot, attempt, lease fencing token,
+output artifact digests, resource usage and last error. State names describe context
+operations; execution attempts retain their own lifecycle and evidence.
+
+The context commit journal contains an outbox entry whenever publication requires
+follow-up work. A dispatcher submits it to flowd using an operation ID derived from
+the namespace, triggering commit and rule revision. Submission is idempotent.
+Dispatch acknowledgement is recoverable, and replay reconciles missing admissions.
+Contextctl stores the request and resulting knowledge references; flowd's log remains
+the sole owner of execution progress.
+
+On completion, the executor submits a retained candidate with its operation and
+fencing token. Contextctl revalidates authorization, dependencies, section permissions,
+expected heads and evaluator evidence under the publication transaction. The accepted
+commit records the operation's publication result. If flowd crashes before recording
+completion, it looks up that publication receipt and completes idempotently. Thus
+two logs do not require an unsafe atomic commit across the runtime and knowledge store.
+
+Retries assume at-least-once execution. A superseded lease cannot publish a new
+candidate. Publication acquires a flowd operation/authorization guard before the
+namespace write lock and checks the current principal and fencing token while both
+are held. Lease replacement, revocation and cancellation serialize through that
+guard; a durable cancellation fence therefore precedes any cancellation acknowledgement.
+Namespace code never acquires the runtime guard in the opposite order. A crash after
+publication is resolved from the knowledge commit receipt before interpreting a later
+runtime cancellation as having prevented that publication.
+
+External effects are queried/reconciled with their owning system; unknown
+effects block retry until reconciled. Cancellation fences future publication before
+acknowledgement but cannot reverse an earlier committed result or unobserved external
+effect. The reply states what was already committed and what cleanup remains.
+
+Queue size, per-domain admission, concurrency and retry limits are mandatory.
+Busy admission refuses rather than silently dropping accepted work. Coalescing
+combines refresh triggers for one target while recording the required input frontier;
+rate limiting postpones that frontier, never erases it. Repeated failure parks
+visible work with an owner and reason. Source capture, interactive reads and bulk
+gardening have separate resource reservations to avoid maintenance starving reads.
+
+## 8. Capture, continuation and long sessions
+
+### 8.1 Exact capture coverage
+
+Adapters declare `durable`, `bounded_loss` or `best_effort` capture and their payload,
+truncation and backpressure behavior. An event identity includes producer identity,
+session incarnation and producer sequence. Each accepted event receives a monotonic
+capture position within its stream as well as a namespace commit position. Reusing
+an event ID with different bytes is a conflict. Producer sequence is evidence of
+source ordering; capture position is evidence of accepted-store ordering.
+
+One stream may aggregate several sessions for a task. Compaction fixes a stream
+prefix `P` and exact selector/policy snapshot. Its coverage manifest partitions all
+accepted events through `P` into incorporated or explicitly excluded IDs/ranges.
+It records source-sequence gaps and unresolved effects. A delayed event receives a
+later capture position even if its source timestamp is older, so it cannot disappear
+behind the prefix. Unknown uncaptured events are not reported as recovered.
+
+Resume at captured boundary `R` composes an accepted checkpoint through `P`, every
+eligible event in `(P, R]`, required applicable policies and artifact prerequisites.
+Capture and coverage positions are returned independently. Internal accounting is
+exact even when public receipts must redact restricted event details. A required
+but unauthorized dependency produces an unavailable continuation profile; it cannot
+be silently omitted and called complete.
+
+### 8.2 Bounded compaction algorithm
+
+The baseline semantic compressor is a bounded hierarchical reducer over immutable
+input chunks. Deterministic extraction first preserves structured operational IDs,
+goals, required constraints, pending effects and source references. Bounded model
+steps produce candidate summaries of the remaining chunks. Reduction carries an
+exact union of input coverage and unresolved contradictions through each level.
+Intermediate summaries retain their underlying evidence anchors and cannot invent
+verified operation results.
+
+At each level, maximum fan-in, input/output tokens, calls, elapsed time and cost are
+fixed by the operation plan. Unchanged chunk summaries may be reused by content and
+transformer version; periodically selected source-based rebuilding checks drift
+within a separate budget. If required information exceeds capacity, return overflow
+or split into explicitly named linked projections. Never silently truncate a source
+window or describe a summary's coverage as semantic losslessness.
+
+A completed valid prefix advances the checkpoint even while later capture continues.
+Checkpoint-head compare-and-swap prevents concurrent regressions in coverage. Source
+corrections, retractions or changed policy can invalidate a candidate; pure later
+appends do not. Finite intake capacity is advertised. Excess backlog causes visible
+overload and the configured admission response. A destructive client compaction
+must await durable capture and an acceptable checkpoint or preserve its original
+input locally.
+
+### 8.3 Recovery profiles and artifacts
+
+| Profile | Required artifact guarantee |
+|---|---|
+| `context_only` | Narrative/evidence survives; workspace availability is an explicit external prerequisite |
+| `workspace_present` | Referenced repository/workspace state is checked against the consumer's existing workspace |
+| `portable_artifacts` | Required source, patches/workspace snapshot and result evidence are retained or immutably retrievable before checkpoint acknowledgement |
+
+The runner owns workspace snapshot creation and restoration. Contextctl verifies
+required artifact identity and availability for the chosen profile, records missing
+prerequisites, and binds observed test/tool results to the corresponding snapshot.
+A git commit alone does not preserve uncommitted work. A mutable pathname alone
+cannot satisfy portable recovery. Restored pending operations are reconciled with
+their owning systems before repeating effects.
+
+## 9. Retrieval, projection templates and refresh
+
+### 9.1 Retrieval contract
+
+Selection runs in this order: authenticate; resolve applicability and source scope;
+reserve required material; retrieve optional candidates; fetch exact revisions;
+rerank if configured; assemble or request synthesis; validate the delivered result.
+The operation records selectors and known omissions. It distinguishes search
+coverage from capture coverage and from semantic confidence.
+
+Providers return record/revision IDs, score, retrieval reason, source mapping,
+indexed frontier, provider/model version and limitations. The service authorizes
+provider input scope and rechecks all candidates before exposure. A provider unable
+to enforce an input boundary is not used for that scope. Snippets, citations, scores,
+counts and events pass the same disclosure checks as content. An index behind the
+read snapshot either combines with an authoritative changed-record scan for its
+declared search semantics or reports partial coverage/unavailability. It cannot
+claim complete current search merely because individual returned hits are current.
+
+The [algorithm survey](algorithm-prior-art.md) informs interchangeable strategies:
+hybrid fact recall, temporal graph retrieval, directory navigation and corpus
+summaries. Hindsight, Graphiti, OpenViking, GraphRAG, LightRAG and Nexum are candidates
+for provider experiments, not dependencies selected by this architecture. Versioned
+traces and workload comparisons are required before adopting a provider.
+
+### 9.2 Template representation
+
+A template is structured data, not an editable Markdown prompt. Each section has
+a stable ID, kind (`literal`, `reference`, `curated`, `generated`), requiredness,
+editor set, input selector, applicability, validation rules and budget policy.
+Markdown is one rendering of these fields. Fixed content and reference slots are
+resolved by trusted assembly; a model cannot reinterpret headings as permissions.
+
+An executor returns typed add/replace/remove operations against allowed section
+IDs and base revisions. Unknown, unauthorized or conflicting operations reject the
+candidate as a whole. Acceptance preserves untouched bytes, validates required
+sections and whole-document invariants, and advances the projection atomically.
+It does not drop invalid edits and still mark all their inputs incorporated.
+
+Incremental refresh records the old projection, changed input set and cumulative
+underlying evidence. It supports added, edited, removed and retracted inputs;
+a timestamp-only watermark is insufficient. Query-membership changes refresh the
+affected scope even if no previously selected source changed. A no-op can advance
+validated coverage only with evidence that the prescribed input window was examined.
+Retrieval failure preserves prior content and fails the refresh; it is not an empty
+successful input set.
+
+Budget enforcement covers rendered text, required metadata, tool wrappers and any
+included evidence, using a declared tokenizer. Byte-based estimates remain labeled
+estimates. Oversized mandatory content returns overflow. Optional candidates are
+skipped with reasons or replaced by named links; they do not silently exceed the
+budget because the top result is large.
+
+## 10. Authority, disclosure and propagation
+
+Every admitted transformation has an immutable server-created input envelope:
+authorized source scope, actual supplied inputs, maximum output audience, permitted
+targets/sections, allowed tools/egress, approval requirements and resource limits.
+The result inherits the conservative intersection of input disclosure permissions
+unless a separately authorized declassification operation permits release. Citations
+are model claims about evidence use and cannot relax that envelope.
+
+A confined executor with enforced inputs can receive a provenance attestation for
+those supplied inputs. Arbitrary external agents may have ambient knowledge the
+service cannot observe; their submissions are attributed assertions under submitter
+policy, not attested closed-input transformations. Such submissions cannot bypass
+review or declassification by supplying a short public source list. Known synthetic
+ancestry survives re-import; unobservable ancestry remains explicitly unknown.
+
+Top-down propagation commits the authoritative change, makes dependent current reads
+fail validation, and dispatches bounded refresh or reconciliation work. Bottom-up
+propagation groups observations, investigates supporting and opposing evidence,
+and submits a proposal with target/base revisions. Human-controlled foundations
+always require the authorized human transition; automatic rules may accept only
+the classes and evidence types explicitly delegated to them.
+
+Causation IDs, content no-op detection, depth/call/cost limits and per-target
+coalescing constrain feedback loops. They do not establish evidence independence.
+An evidence cluster records originating events, known derivative copies, consumed
+deliveries and unknown ancestry. Twenty copied reports cannot automatically become
+twenty independent confirmations. Claimed facts, accepted conclusions and normative
+policy obligations retain different schemas and acceptance rules.
+
+## 11. Application and outcome-feedback profiles
+
+Profiles are versioned bundles of schemas, applicability fields, templates, rules,
+adapter capabilities, evaluation contracts and operational targets. They are
+replaceable configuration over the same primitives, so the core applies equally
+to a single observation and a company-wide knowledge domain.
+
+### 11.1 Coding profile
+
+The coding adapter resolves repository identity, exact commit/workspace state,
+dependency versions, accepted architecture decisions, task constraints and relevant
+operational facts. Repository tools supply file/symbol/caller/test/configuration
+discovery and follow-up reads at that snapshot. Source maps and index coverage
+travel with results; a narrative summary assists navigation without superseding
+the actual code. Unknown touchpoints remain a search problem the agent can pursue.
+
+Test/build claims carry command, environment/image, source/workspace digest, result
+identity and authoritative producer. The runner performs tests and changes code;
+contextctl captures their evidence. A previously failed technique can become valid
+after a dependency change, so learned advice has applicability and supersession,
+not a permanent global prohibition. Cross-branch reuse requires a compatible scope
+or explicit revalidation. Continuation and code-quality gains are evaluated separately.
+
+### 11.2 Company-domain profile
+
+Each domain declares authoritative imports, observation leases, owners, challenge
+routing, promotion rules, consumer channels and maintenance budgets. Overlapping
+domains use shared record IDs and governed relationships. A broad overview expands
+through authorized links to specific evidence; it does not broaden source rights.
+Conflicts between domains remain visible until an authorized resolution applies.
+
+Knowledge interventions identify the change hypothesis, affected consumers, baseline
+revision, evaluation plan and rollback/withdrawal policy. A failed intervention
+creates a new withdrawal or supersession transition and invalidates derived views;
+it never restores a revoked policy merely because an older summary performed better.
+
+### 11.3 Customer-support profile
+
+The support application supplies authoritative product/version, entitlement, audience
+and effective-time inputs. Required policy clauses, exceptions and precedence are
+resolved before generated explanations. Missing applicability or unresolved mandatory
+conflict yields the declared handoff or unavailable result. A correct-looking citation
+does not certify completeness or authorization of an answer.
+
+Consumer integration declares freshness checks before consequential responses and
+actions, including how to handle revocation during a conversation. The support/tool
+service owns action authorization and the final check against its action state.
+Contextctl supplies policy/evidence versions and can notify consumers; it cannot
+revoke already delivered text or certify that a model followed it.
+
+A challenge links originating cases to an evidence cluster, owner, target authority,
+deadline, disposition and external case-system reference. Its lifecycle distinguishes
+proposal accepted, projection published, consumer delivery recorded and outcome
+verified. Flowd persists investigation/refresh steps and escalation timers. The
+support system records actual adoption and recurring errors. Continued recurrence
+reopens investigation. Cross-customer synthesis requires a disclosure envelope that
+permits it, with explicit declassification when necessary.
+
+### 11.4 Common improvement loop
+
+```mermaid
+flowchart LR
+    K[Published knowledge revision] --> D[Recorded delivery]
+    D --> A[External decision or action]
+    A --> O[Observed outcome evidence]
+    O --> C[Diagnosis and challenge]
+    C --> P[Candidate intervention]
+    P --> E[Independent evaluation and authority checks]
+    E --> K
+    E --> W[Reject or withdraw]
+```
+
+Feedback records distinguish delivery, declared use, observable action, outcome and
+evaluation. They identify confounding changes such as model/tool/source/environment
+versions. An outcome can be unknown or weakly attributed. Evaluators are granted
+separately from candidate generators; high-authority promotion requires the profile's
+specified human or independently checked evidence. Model self-confidence cannot
+serve as the sole acceptance signal.
+
+The loop supports improving stored knowledge and its use; it does not train model
+weights or guarantee increased organizational wisdom. A profile may claim measured
+improvement only against its declared baseline, held-out workload, time horizon and
+maintenance cost, counting abstentions, escalations and unresolved cases.
+
+## 12. Backend, retention and operational contracts
+
+### 12.1 Backend/provider separation
+
+An authoritative backend implements atomic expected-head commit, snapshot reads,
+idempotency lookup, exact selector/dependency evaluation, ordered change cursors,
+retention/purge and export/restore. JSONL is the baseline implementation. A relational
+or graph database can replace it only after passing the same contract; one namespace
+has one configured authority at a time. Migration stops source writes, drains or
+pins operations, exports a consistent snapshot, validates identities/digests/heads,
+then changes the authority endpoint under an explicit cutover generation. Clients
+with the old generation must reconnect; dual authoritative writes are excluded.
+
+A retrieval provider implements candidate search, revision mapping, coverage and
+bounded deletion/rebuild. Providers may maintain native graph/vector databases as
+derived state. A changed embedding model/index version requires rebuilding or an
+explicit compatible coverage transition. Backend conformance does not require equal
+similarity scores across implementations; it requires the same authority semantics.
+
+Schemas are explicitly versioned. Readers reject unsupported required fields or
+semantics before a mutation is accepted; upgrades create new revisions or validated
+store snapshots without rewriting the meaning/digest of an old published revision.
+Import validates identity mapping, links, digests, schemas, limits and authorization
+in staging before a namespace becomes visible. Imported author/approval fields are
+historical provenance, never proof of present human identity or publication rights.
+Activating imported policy requires the destination's authorized administrator.
+
+### 12.2 Purge and export
+
+Purge first commits a visibility tombstone/revocation barrier, withdrawing affected
+current projections and invalidating source-backed operations. It then removes
+payloads, deliveries, indexes, caches and staging according to the retention rule.
+Physical cleanup progress is observable. A partially completed cleanup cannot make
+the source or its dependent output readable again. Payload-bearing metadata is
+stored in purgeable objects; retained commit/tombstone metadata is minimized under
+policy, and protected digests are not exposed as searchable identifiers.
+
+Backups identify namespace generation, included commit range, policy/schema/template
+revisions and every retained artifact digest. Restore verifies integrity and applies
+the retained purge/revocation state before serving readers. Restoring an older backup
+requires a current purge/revocation overlay or an operator-controlled recovery mode
+that serves no normal reads. Revoked credentials are not restored from exported
+content. Offline exports already in a consumer's possession cannot be remotely erased;
+backup expiry and recipient handling are part of the deployment's retention contract.
+
+### 12.3 Observability and capacity
+
+Metrics distinguish capture acknowledgement, compression frontier, projection
+validity, external observation age, index coverage, queue/operation progress,
+delivery, consumer adoption and observed outcomes. Latency/cost are recorded by
+operation and domain, with redacted labels. Operators can inspect why a result is
+stale, omitted, blocked, withdrawn or unavailable without reading another domain's
+private data. Bodies, bearer credentials and restricted source names are excluded
+from routine logs.
+
+Each deployment declares maximum namespace/record/artifact sizes, admitted event
+rate, concurrent operations, selector complexity, retained history, operation budgets
+and service targets. Backpressure refuses new work before durable acknowledgement
+when capacity is exhausted. Readers can continue using permitted historical/pinned
+artifacts under their freshness policy; overload never silently weakens protected
+publication or claims a complete current result.
+
+## 13. Delivery order and validation
+
+Implementation is sequenced by capability dependencies, while the forgectl plan
+remains the scheduling authority:
+
+1. Define schemas, revision/identity semantics and the namespace JSONL transaction
+   protocol; demonstrate durable capture and exact explicit-file delivery.
+2. Add authenticated hosted context operations and the flowd sequential durable
+   runtime, with bounded admission, outbox reconciliation, leases and cancellation.
+3. Add current-read dependency checks, immediate purge/revocation withdrawal,
+   projection sections, coverage manifests and portable artifact prerequisites.
+   Maintained projections cannot ship before these checks.
+4. Deliver one independent coding/session adapter and profile, then workctl and
+   support adapters through the same public contract.
+5. Add bounded maintenance, outcome-feedback profiles and optional providers against
+   demonstrated demand; conforming alternative authority backends follow the same gates.
+
+This tightens the PRD stage matrix: minimal invalidation, purge withdrawal and a
+real consumer are prerequisites for maintained projections, not optional later
+enhancements. The flowd workflow extension is a prerequisite for durable context
+operations, while multi-step workctl participation remains optional.
+
+The PRD's phrase "unopinionated about ... workflow engine" is narrowed by its
+explicit flowd dependency: operation definitions and executors are configurable;
+flowd remains the required durable runtime. The application/feedback profiles in
+§11 add the concrete contracts requested by the outcome review. These are proposed
+PRD clarifications, not assertions that its current text already contains them.
+
+| Validation family | Required evidence |
+|---|---|
+| Storage | Crash after every publication boundary; duplicate/reordered retries; corrupt tail/interior handling; concurrent expected-head conflicts; restore and purge checks |
+| Continuation | Several producers, late events, continuous appends, repeated compaction, oversized histories and destroyed original workspace; every acknowledged event classified at resume |
+| Freshness/applicability | Pause dispatch, change source/membership/policy, delete evidence, expire observation leases, and mix branches/product tiers/effective dates; no false-current delivery |
+| Workflow | Kill flowd/executors between steps and after publication; expire leases; race cancellation and acceptance; reconcile external effects; enforce admission and cost limits |
+| Authority | Unauthorized writes, fixed-section edits, omitted restricted citations, synthetic re-import and historical reads after revocation; protected deployment tested across real identities |
+| Semantics | Negation, contradictions, failed actions, uncertain results, policy exceptions and dependent-source retraction survive or produce explicit uncertainty across multiple reductions |
+| Coding value | Same capable harness with native navigation/tools versus that harness plus contextctl; completed-change quality, total effort, repeated errors and cross-package regressions |
+| Support value | Policy/case baseline versus integrated channels and challenge loop; correct resolution, escalations, correction latency, adoption and recurrence over every assigned case |
+| Company-domain value | Chronological held-out decisions before/after evaluated interventions; unsupported claims, correction quality and total human/model maintenance cost |
+
+Numerical utility margins, sample sizes and workload limits are profile release
+configuration, declared before evaluation. A profile has no production-readiness
+claim until these fields and results exist. Fair algorithm comparisons pin source
+versions and configurations, report model/embedding differences, and separate
+retrieval improvements from end-task outcomes and authority guarantees.
+
+## 14. Traceability and existing implementation
+
+| Requirement or review | Architectural resolution |
+|---|---|
+| PRD §5–7: sources, hierarchies, templates and storage | §§3–4, §9.2, §10, §12: orthogonal metadata, structured sections and one commit authority |
+| PRD §8–9; R3, R6: channels and freshness | §§5–6: authoritative read snapshot, dependency certificate, variant/delivery identities |
+| PRD §10–11; R2, R7, R8: long operations and maintenance | §§3, 7–9: separate graphs, durable operation/outbox protocol, bounded prefix reduction |
+| R1, R5: exact recovery | §8: capture identity/coverage, late-event handling, recovery profiles and retained artifacts |
+| R4; O5: disclosure and circular evidence | §10: fixed input envelope, producer trust and explicit ancestry/independence |
+| R9; O1, O7: fidelity and improvement evidence | §11.4 and §13: outcome linkage, independent evaluation, chronological utility gates |
+| R10; O8: viable release/deployment | §2 and §13: capability handshake and ordered prerequisites for reference profiles |
+| O2, O3, O4, O6: coding/support outcomes | §3.1, §11.1–11.3: applicability, code evidence, policy decisions, challenge/adoption lifecycle |
+| O9: research reproducibility | §9.1 and §13: provider experiments require pinned versions and measured contract traces |
+
+Today [the contextctl crate](../../crates/contextctl/src/lib.rs) provides explicit
+file assembly and manifests. Its [CLI](../../crates/contextctl/src/main.rs) exposes
+`assemble`, `cache-key` and `policy-version`. Its source pinning, digests, ordered
+assembly and omission reporting are reusable delivery components. Persistent
+namespaces, channels, governed publication, semantic compression and the flowd
+context runtime described here require implementation and their own plan features.
+
+This architecture selects mechanisms and ownership. It does not close review
+findings by documentation alone, adopt an external memory provider, or claim that
+the three outcome profiles have passed their evaluation gates.

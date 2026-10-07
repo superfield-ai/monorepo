@@ -5,6 +5,11 @@ for contextctl. Requirements below describe target behavior unless explicitly
 identified as implemented. Delivery stages are proposals; the forgectl plan
 remains the source of truth for scheduled work and completion.
 
+The proposed [architecture](architecture.md) defines component ownership, storage
+and publication, flowd-managed operations, recovery, and application profiles. It
+also records proposed clarifications arising from the adversarial reviews; its
+mechanisms are not evidence of implemented behavior.
+
 ## 1. Product definition
 
 contextctl provides durable, governed context for humans and agents. It is a
