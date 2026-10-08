@@ -11,7 +11,7 @@ path = "src/bin/credd.rs"
 [dependencies]
 credd-peercred = { path = "../peercred" }
 credd-protocol = { path = "../protocol" }
-ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+p256 = { version = "0.14.0", features = ["ecdsa"] }
 getrandom = "0.4.3"
 zeroize = "1.9.0"
 tokio = { workspace = true }
