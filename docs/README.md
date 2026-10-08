@@ -32,6 +32,7 @@ Each row is the **single canonical owner** of its design topic.
 |---|---|---|
 | System architecture as built (components, data model, DAG, lifecycle, CLI, sandboxing) | [`architecture.md`](architecture.md) | canonical |
 | Implementation evidence, proven gaps, production delivery order | [`architecture-status.md`](architecture-status.md) | canonical |
+| The committed workctl development flow for this repo: registration, dry run, bounded work, host gates, promotion | [`workctl-development-flow.md`](workctl-development-flow.md) | adopted |
 | flowd v2 transport, authority, durability and protected push (target contract) | [`flowd-transports.md`](flowd-transports.md) | revised proposal — target behaviour, not current daemon |
 | flowd v2 single production carrier (gRPC over TLS) | [`flowd-transports-comparison.md`](flowd-transports-comparison.md) | decision record on top of `flowd-transports.md` |
 | flowd daemon specification (protocol, gate authority, secrets, egress, install) | [`technical/daemon.md`](technical/daemon.md) | definitive |

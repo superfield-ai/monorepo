@@ -1,0 +1,111 @@
+# The workctl development flow for this repository
+
+Status: adopted 2026-10-08 (`workctl-project-development-flow`).
+
+`flows/monorepo-development.yaml` is the committed flow that turns a
+forgectl-selected feature, its acceptance criteria and the last CI verdict
+into bounded agent work inside that feature's worktree. This page is the
+operator's runbook for it. The flow schema it uses is the one
+`docs/architecture.md` ("Flow YAML schema") describes; the placeholders it
+binds are the `{{feature.*}}` set `workctl work` resolves.
+
+## What the flow does and does not do
+
+The worker is told to inspect the assigned worktree, implement every
+acceptance criterion with tests, commit explicit paths, and report evidence
+and remaining work. It is told not to select or claim features, run forgectl
+sync or merge, set CI or review verdicts, edit the plan store, or introduce
+GitHub issues or pull requests. Those are workctl's and forgectl's.
+
+It is one step. forgectl's sync, confined CI run and verdicts happen after
+the flow returns, so a retry is not a second step: the next attempt renders
+the same prompt with `{{feature.blockers}}`, `{{feature.ci_status}}` and
+`{{feature.ci_output}}` filled from the recorded result, and the prompt tells
+the worker to treat a present CI output as a retry.
+
+## Register it locally
+
+From the repository root, against the plan store this checkout uses:
+
+```sh
+./target/release/workctl flow register monorepo-development \
+  --file flows/monorepo-development.yaml
+./target/release/workctl flow show monorepo-development
+```
+
+Registration is a plan-store commit like any other mutation. Re-register after
+editing the file; `workctl flow versions monorepo-development` lists what is
+live.
+
+## Dry-run it against a real feature
+
+A dry run resolves the selection and renders the first prompt. It claims
+nothing, starts no execution and spawns no agent, so it is safe against the
+real plan store:
+
+```sh
+./target/release/workctl work --dry-run --no-worktree \
+  --vendor claude --flow monorepo-development \
+  --feature <feature-id>
+```
+
+Read the rendered prompt for the feature identity, criteria, test plan,
+touchpoints, handoff, blockers, CI status and CI output. A placeholder the
+binary does not know fails the dry run by name instead of rendering as
+literal braces.
+
+## Run bounded work
+
+One feature, one attempt, then let forgectl observe git and CI:
+
+```sh
+FORGECTL_AGENT=<name> ./target/release/workctl work \
+  --vendor claude --flow monorepo-development \
+  --feature <feature-id> --sync --timeout 1800 --max-steps 25
+```
+
+Leave `--feature` off to let the forge select the next ready feature. The
+continuous form is `workctl run --vendor claude --flow monorepo-development`
+with `--limit`/`--max-idle` bounds; it merges only with `--merge`, which
+needs flowd gate authority (`docs/technical/daemon.md` section 5.2).
+
+The agent sandbox does not carry the host Rust toolchain, so the worker's
+own checks are best effort and it is told to say which ones it could not
+run. The gates that count are the host's.
+
+## Host gates and promotion
+
+After a worker commits, the operator runs the three gates from `AGENTS.md`
+directly on the host, in the feature worktree:
+
+```sh
+env -u FORGECTL_AGENT cargo test --workspace
+env -u FORGECTL_AGENT cargo clippy --workspace --all-targets -- -D warnings
+env -u FORGECTL_AGENT cargo fmt --all -- --check
+```
+
+Then record what git and CI say, check readiness and merge:
+
+```sh
+FORGECTL_AGENT=<name> ./target/release/forgectl sync-all <feature-id>
+./target/release/forgectl check-merge-ready <feature-id>
+FORGECTL_AGENT=<name> ./target/release/forgectl merge-feature <feature-id>
+```
+
+After a merge that touched Rust, promote the dogfood binaries and confirm
+they match trunk:
+
+```sh
+cargo release-all
+scripts/check-release.sh
+```
+
+## How the file is kept honest
+
+- `tests/workflow_convert_command.rs` converts `flows/monorepo-development.yaml`
+  through the binary alongside `flows/meta-improve.yaml`, so a schema the flow
+  parser rejects fails the suite.
+- `workctl/tests/development_flow.rs` registers the committed file into a
+  scratch plan store through the real `workctl` binary and dry-runs it
+  against a feature with a recorded CI output, asserting every section
+  renders and no `{{` survives.
