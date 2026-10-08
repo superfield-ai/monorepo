@@ -266,6 +266,15 @@ pub fn write_step_result(store: &Path, record: &StepResultFile) -> Result<(), St
             expected,
         ],
     )?;
+    // The commit went through a private index, so the checkout's own index
+    // still knows nothing about the path: left alone, `git status` in the
+    // store shows the record as a staged deletion plus an untracked file,
+    // and a plain `git commit` there removes the CI evidence from `HEAD`.
+    // Same post-commit refresh ordinary saves run, same best-effort rule —
+    // the commit has landed, and a contended `index.lock` costs a printed
+    // note naming the fix rather than a failure that would make a caller
+    // retry a write that already succeeded.
+    git::refresh_checkout_index(store, &[PathBuf::from(&relative)]);
     Ok(())
 }
 
@@ -754,6 +763,139 @@ mod tests {
         let loaded =
             read_step_result(&node_b, &key, "ci").expect("read step result with receipt on node B");
         assert_eq!(loaded.receipt, Some(receipt));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- ci-result-leaves-store-index-stale: the checkout's index follows the commit ---
+
+    fn porcelain(store: &Path) -> String {
+        git::output(store, &["status", "--porcelain"]).unwrap()
+    }
+
+    /// After a result is recorded the store is clean: no staged deletion, no
+    /// untracked file, nothing for a human's `git commit` to pick up (AC1).
+    #[test]
+    fn recording_a_result_leaves_the_store_status_clean() {
+        let root = scratch("status-clean");
+        let store = bootstrapped_store(&root);
+        let rec = record("sha1", "h1", "img1", StepConclusion::Success);
+        write_step_result(&store, &rec).expect("write");
+
+        let status = porcelain(&store);
+        assert!(
+            status.is_empty(),
+            "git status --porcelain must be empty after a CI result lands, got:\n{status}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The failure that was repaired by hand on 8 October 2026: a plain
+    /// `git commit -am` in the store after a result landed must not delete the
+    /// record from HEAD (AC1, test plan step 3).
+    #[test]
+    fn a_plain_git_commit_after_a_result_keeps_the_record_in_head() {
+        let root = scratch("plain-commit");
+        let store = bootstrapped_store(&root);
+        let rec = record("sha1", "h1", "img1", StepConclusion::Success);
+        write_step_result(&store, &rec).expect("write");
+        let key = ResultKey {
+            sha: "sha1".to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: "h1".to_string(),
+            image: "img1".to_string(),
+        };
+        let relative = key.relative_path("ci");
+
+        // Give the human something to commit, then commit the way a human does.
+        std::fs::write(store.join("NOTES.md"), "hand edit\n").unwrap();
+        git::output(&store, &["add", "--", "NOTES.md"]).unwrap();
+        git::output(
+            &store,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-am",
+                "human commit",
+            ],
+        )
+        .unwrap();
+
+        let in_head = git::succeeds(&store, &["cat-file", "-e", &format!("HEAD:{relative}")]);
+        assert!(
+            in_head,
+            "{relative} must still be in HEAD after an ordinary git commit in the store"
+        );
+        assert!(
+            read_step_result(&store, &key, "ci").is_some(),
+            "the record must still be readable through the store"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A feature save racing a CI write: both commits land and the store is
+    /// clean afterwards (AC2, test plan step 2). The two take turns on the
+    /// plan lock, so this exercises the ordering the lock imposes and the
+    /// index refresh each performs on its own paths only.
+    #[test]
+    fn a_concurrent_feature_save_and_a_ci_write_both_land_and_leave_the_store_clean() {
+        let root = scratch("race-save");
+        let store = bootstrapped_store(&root);
+        let before = git::output(&store, &["rev-parse", "HEAD"]).unwrap();
+
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let rec = record("sha1", "h1", "img1", StepConclusion::Success);
+            write_step_result(&writer_store, &rec).expect("ci write");
+        });
+        let saver_store = store.clone();
+        let saver = std::thread::spawn(move || {
+            let mut db = Database::load(&saver_store).expect("load");
+            db.add_feature(minimal_feature("f1", "sha1"));
+            db.save(&saver_store).expect("feature save");
+        });
+        writer.join().unwrap();
+        saver.join().unwrap();
+
+        let log =
+            git::output(&store, &["rev-list", "--count", &format!("{before}..HEAD")]).unwrap();
+        assert_eq!(
+            log.trim(),
+            "2",
+            "both the save and the CI write must be commits on HEAD"
+        );
+        assert!(
+            git::succeeds(&store, &["cat-file", "-e", "HEAD:features/f1.yaml"]),
+            "the feature save must be in HEAD"
+        );
+        let key = ResultKey {
+            sha: "sha1".to_string(),
+            workflow: WORKFLOW_NAME.to_string(),
+            workflow_hash: "h1".to_string(),
+            image: "img1".to_string(),
+        };
+        assert!(
+            git::succeeds(
+                &store,
+                &[
+                    "cat-file",
+                    "-e",
+                    &format!("HEAD:{}", key.relative_path("ci"))
+                ]
+            ),
+            "the CI result must be in HEAD"
+        );
+        let status = porcelain(&store);
+        assert!(
+            status.is_empty(),
+            "store must be clean after the race, got:\n{status}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
