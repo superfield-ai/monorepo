@@ -388,3 +388,82 @@ fn a_wrong_group_id_never_materializes_the_legacy_group() {
     // silently pick up a materialized legacy group nobody asked for.
     assert!(feature.checklist.is_empty());
 }
+
+// --- set_acceptance_criteria: the explicit rewrite keeps the legacy group in step ---
+
+fn feature_with_materialized_legacy(criteria: &[&str]) -> Feature {
+    let mut f = make_feature("a");
+    f.acceptance_criteria = criteria.iter().map(|c| c.to_string()).collect();
+    f.checklist = vec![legacy_checklist_group(&f.acceptance_criteria)];
+    f
+}
+
+#[test]
+fn set_acceptance_criteria_rebuilds_an_all_pending_legacy_group() {
+    let mut f = feature_with_materialized_legacy(&["one", "two"]);
+    f.set_acceptance_criteria(vec!["x".into(), "y".into(), "z".into()])
+        .unwrap();
+
+    assert_eq!(f.acceptance_criteria, vec!["x", "y", "z"]);
+    assert_eq!(f.checklist.len(), 1);
+    let legacy = f.checklist_group(LEGACY_CHECKLIST_GROUP_ID).unwrap();
+    let texts: Vec<&str> = legacy.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, vec!["x", "y", "z"]);
+    let ids: Vec<&str> = legacy.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, vec!["legacy-1", "legacy-2", "legacy-3"]);
+    assert!(legacy.items.iter().all(|i| !i.is_complete()));
+    // Stored and effective views agree.
+    assert_eq!(f.effective_checklist(), f.checklist);
+}
+
+#[test]
+fn set_acceptance_criteria_refuses_when_a_legacy_item_is_complete_and_changes_nothing() {
+    let mut f = feature_with_materialized_legacy(&["one", "two"]);
+    f.complete_checklist_item(LEGACY_CHECKLIST_GROUP_ID, "legacy-2", "me", 7, None)
+        .unwrap();
+    let before = f.clone();
+
+    let err = f
+        .set_acceptance_criteria(vec!["x".into()])
+        .unwrap_err();
+    match &err {
+        ChecklistError::LegacyItemsComplete { feature, items } => {
+            assert_eq!(feature, "a");
+            assert_eq!(items, &vec!["legacy-2".to_string()]);
+        }
+        other => panic!("expected LegacyItemsComplete, got {other:?}"),
+    }
+    let msg = err.to_string();
+    assert!(msg.contains("legacy-2"), "{msg}");
+    assert!(
+        msg.contains("reopen-checklist-item a legacy-acceptance-criteria"),
+        "{msg}"
+    );
+    assert_eq!(f.acceptance_criteria, before.acceptance_criteria);
+    assert_eq!(f.checklist, before.checklist);
+}
+
+#[test]
+fn set_acceptance_criteria_leaves_a_non_legacy_checklist_alone() {
+    let mut f = make_feature("a");
+    f.acceptance_criteria = vec!["one".into()];
+    f.add_checklist_group("ship", "Ship", ChecklistOrdering::Ordered)
+        .unwrap();
+    f.add_checklist_item("ship", "1", "write it").unwrap();
+    f.complete_checklist_item("ship", "1", "me", 1, None).unwrap();
+    let checklist_before = f.checklist.clone();
+
+    f.set_acceptance_criteria(vec!["x".into(), "y".into()]).unwrap();
+
+    assert_eq!(f.acceptance_criteria, vec!["x", "y"]);
+    assert_eq!(f.checklist, checklist_before);
+}
+
+#[test]
+fn set_acceptance_criteria_synthesizes_the_legacy_group_when_there_is_no_checklist() {
+    let mut f = make_feature("a");
+    f.set_acceptance_criteria(vec!["x".into()]).unwrap();
+    assert_eq!(f.checklist.len(), 1);
+    assert_eq!(f.checklist[0].id, LEGACY_CHECKLIST_GROUP_ID);
+    assert_eq!(f.checklist[0].items[0].text, "x");
+}

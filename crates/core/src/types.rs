@@ -310,6 +310,54 @@ impl Feature {
         }
     }
 
+    /// Replace `acceptance_criteria` and keep the checklist in step with it.
+    ///
+    /// This is the explicit, intentional rewrite of the criteria —
+    /// `set-criteria` — and the one place the legacy checklist group is ever
+    /// rebuilt rather than merely synthesized:
+    ///
+    /// - no checklist yet: the legacy group is synthesized from the new
+    ///   criteria exactly as [`checklist_with_legacy_migration`] does on load;
+    /// - a materialized `legacy-acceptance-criteria` group with every item
+    ///   pending: it is rebuilt from the new criteria, in place, so
+    ///   `show-feature` and `show-checklist` never show criteria and a legacy
+    ///   checklist that disagree;
+    /// - a legacy group with any item already complete: refused, naming the
+    ///   completed items and the command that reopens them, and neither field
+    ///   is touched — progress is never discarded silently;
+    /// - any group that is not the legacy one is left exactly as it was.
+    ///
+    /// The lossless migration-on-load rule in
+    /// [`checklist_with_legacy_migration`] is unchanged by this: a load never
+    /// rebuilds anything.
+    pub fn set_acceptance_criteria(&mut self, criteria: Vec<String>) -> Result<(), ChecklistError> {
+        if let Some(legacy) = self.checklist_group(LEGACY_CHECKLIST_GROUP_ID) {
+            let completed: Vec<String> = legacy
+                .items
+                .iter()
+                .filter(|item| item.is_complete())
+                .map(|item| item.id.clone())
+                .collect();
+            if !completed.is_empty() {
+                return Err(ChecklistError::LegacyItemsComplete {
+                    feature: self.id.clone(),
+                    items: completed,
+                });
+            }
+        }
+        self.acceptance_criteria = criteria;
+        let rebuilt = legacy_checklist_group(&self.acceptance_criteria);
+        if let Some(legacy) = self.checklist_group_mut(LEGACY_CHECKLIST_GROUP_ID) {
+            *legacy = rebuilt;
+        } else {
+            self.checklist = checklist_with_legacy_migration(
+                std::mem::take(&mut self.checklist),
+                &self.acceptance_criteria,
+            );
+        }
+        Ok(())
+    }
+
     /// The checklist this feature should be read as holding: `checklist`
     /// verbatim once anything has been added to it, or the synthesized
     /// legacy group built from `acceptance_criteria` while it has not. See
@@ -502,6 +550,11 @@ pub enum ChecklistError {
         item: String,
         next_required: String,
     },
+    /// `set-criteria` would rebuild the legacy checklist group, but some of
+    /// its items are already complete. Rebuilding would discard that
+    /// progress and leaving it would keep a checklist that no longer matches
+    /// the criteria, so the rewrite is refused until the caller reopens them.
+    LegacyItemsComplete { feature: String, items: Vec<String> },
 }
 
 impl std::fmt::Display for ChecklistError {
@@ -547,6 +600,16 @@ impl std::fmt::Display for ChecklistError {
                 "checklist group '{}' is ordered: '{}' cannot be completed before '{}', \
                  which is still pending",
                 group, item, next_required
+            ),
+            ChecklistError::LegacyItemsComplete { feature, items } => write!(
+                f,
+                "checklist group '{}' has completed item(s) {} that the new criteria would \
+                 discard; reopen each with `forgectl reopen-checklist-item {} {} <item>` \
+                 and run set-criteria again",
+                LEGACY_CHECKLIST_GROUP_ID,
+                known_list(items),
+                feature,
+                LEGACY_CHECKLIST_GROUP_ID
             ),
         }
     }
