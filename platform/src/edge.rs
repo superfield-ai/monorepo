@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::discovery;
 use crate::pairing;
+use crate::release::{self, Release};
 use crate::wire::{clean_line, read_head, valid_component};
 
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
@@ -65,6 +66,8 @@ pub struct Api {
     pub issuer: Arc<Issuer>,
     /// The public origin pairing URLs are built on, such as `https://app.superfield.co`. No trailing slash.
     pub origin: String,
+    /// The signed CLI release from `PLATFORM_CLI_RELEASE_DIR`, already verified. `None` serves 404.
+    pub release: Option<Arc<Release>>,
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
@@ -115,7 +118,11 @@ fn is_open(path: &str) -> bool {
             | "/v1/sessions/challenges"
             | "/v1/sessions"
             | discovery::PATH
+            | release::STABLE_PATH
+            | release::SIGNATURE_PATH
+            | release::KEY_PATH
     ) || path.strip_prefix('/').is_some_and(pairing::is_address)
+        || release::is_artifact_path(path)
 }
 
 /// 403 unless the verified token carries `scope`.
@@ -154,7 +161,9 @@ fn trace_of(req: &Request) -> TraceContext {
 pub fn router(api: Arc<Api>) -> Router {
     let (a, b, c, d) = (api.clone(), api.clone(), api.clone(), api.clone());
     let (e, f, g, h) = (api.clone(), api.clone(), api.clone(), api.clone());
-    let (i, j, k) = (api.clone(), api.clone(), api);
+    let (i, j, k, l) = (api.clone(), api.clone(), api.clone(), api);
+    let release = l.release.clone();
+    let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
         .get("/", |_| async {
@@ -174,9 +183,72 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/sessions", move |req| session_submit(j.clone(), req))
         .get("/v1/me", move |req| me(k.clone(), req))
+        .get(release::STABLE_PATH, move |_| {
+            release_file(r1.clone(), |r| (r.manifest.clone(), "application/json"))
+        })
+        .get(release::SIGNATURE_PATH, move |_| {
+            release_file(r2.clone(), |r| {
+                (r.signature.clone(), "application/octet-stream")
+            })
+        })
+        .get(release::KEY_PATH, move |_| {
+            release_file(r3.clone(), |r| {
+                (
+                    r.public_key_pem.clone().into_bytes(),
+                    "application/x-pem-file",
+                )
+            })
+        })
+        .get("/v1/cli/releases/:version/:file", move |req| {
+            release_artifact(r4.clone(), req)
+        })
         .get("/git/*path", move |req| git(b.clone(), req))
         .post("/git/*path", move |req| git(c.clone(), req))
         .get("/:address", move |req| pairing_page(f.clone(), req))
+}
+
+fn bytes_response(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response {
+    let mut res = http::Response::new(full(body));
+    *res.status_mut() = status;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    res
+}
+
+/// One of the release's small files, byte for byte, or 404 when no release is configured.
+async fn release_file(
+    release: Option<Arc<Release>>,
+    pick: impl Fn(&Release) -> (Vec<u8>, &'static str),
+) -> Response {
+    match release {
+        Some(r) => {
+            let (body, content_type) = pick(&r);
+            bytes_response(StatusCode::OK, body, content_type)
+        }
+        None => text(StatusCode::NOT_FOUND, "no CLI release is configured"),
+    }
+}
+
+/// `GET /v1/cli/releases/<version>/<file>`: an artifact the release manifest names.
+async fn release_artifact(release: Option<Arc<Release>>, req: Request) -> Response {
+    let (Some(r), Some(version), Some(file)) = (release, req.param("version"), req.param("file"))
+    else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    let Some(artifact) = r.artifact(version, file) else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    match tokio::fs::read(&artifact.path).await {
+        Ok(bytes) => bytes_response(StatusCode::OK, bytes, "application/octet-stream"),
+        Err(_) => text(StatusCode::INTERNAL_SERVER_ERROR, "artifact unavailable"),
+    }
 }
 
 /// Pages a person sees: never cached, never framed, and scripts only from the page itself.
@@ -535,7 +607,13 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
     match pairing_call(&api, "pairing.lookup", &address, &trace_of(&req)).await {
         Some((200, address, expires_at, claims)) => {
             let url = format!("{}/{address}", api.origin);
-            let doc = pairing::discovery_for(&api.origin, &address, expires_at, claims);
+            let doc = pairing::discovery_for(
+                &api.origin,
+                &address,
+                expires_at,
+                claims,
+                api.release.as_deref(),
+            );
             let mut res = if wants_json(&req) {
                 json(StatusCode::OK, &doc)
             } else {
