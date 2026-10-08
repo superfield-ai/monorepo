@@ -2,9 +2,9 @@
 
 ## Ownership
 
-`platform` owns agent onboarding, hosted identity, tenants, projects, Git ingress, service requests, public APIs, generated surface publication, and billing/quotas. Each downstream system retains its own authority: `forgectl` for work plans and gates, `flowd` for protected effects and evidence, FastEnv for execution isolation, CCSD for agent keys and secrets, Blueprint for audit rules, Melt for first-class application packaging, and Chord/Vamp for the generated UI contract and its evaluation.
+`platform` owns agent onboarding, Dave (the Superfield agent and his skills), hosted identity, tenants, projects, Git ingress, service requests, public APIs, generated surface publication, and billing/quotas. Each downstream system retains its own authority: `forgectl` for work plans and gates, `flowd` for protected effects and evidence, FastEnv for execution isolation, CCSD for agent keys and secrets, Blueprint for audit rules, Melt for first-class application packaging, and Chord/Vamp for the generated UI contract and its evaluation.
 
-Platform's target implementation is a Melt application. Reusable application behavior is added to Melt through upstream PRs; lower-level Superfield capabilities are changed in their owning repositories and integrated through Melt. The [engineering strategy](../docs/engineering-strategy.md) defines this development loop and the transition from the current prototype.
+Platform's target implementation is a Melt application. Reusable application behavior is added to Melt as features in the monorepo plan; lower-level Superfield capabilities are changed in their owning repositories and integrated through Melt. The [engineering strategy](../docs/engineering-strategy.md) defines this development loop and the transition from the current prototype.
 
 ```text
 Human browser -> pairing page -> local agent + verified sf CLI + CCSD key
@@ -19,6 +19,8 @@ Human browser -> pairing page -> local agent + verified sf CLI + CCSD key
                        |       +-------------------------- flowd CI and workctl/forgectl
                        +---------------------------------- Git repository storage + Blueprint audit
 ```
+
+Dave sits beside the control plane. He reaches a third-party model provider through an OpenAI-compatible API and reaches Platform only through its public API under the customer's grants. No repository content or secret crosses to the provider. The Superfield Git remote is the first service every customer uses, because every later service reads source from it.
 
 The local server in `src/main.rs` implements only a small portion of the Git ingress box. It binds to loopback, uses one process-wide token, and delegates Git smart HTTP to the installed `git-http-backend`. Production ingress must replace that token with tenant identity and per-repo grants, and must add TLS at the edge, request streaming, limits, audit events, and protected ref updates.
 
@@ -38,6 +40,7 @@ After claim, the browser must also prove possession of its installation key and 
 
 | Capability | Platform sends | System returns |
 |---|---|---|
+| Dave inference | Conversation turns without repository content or secrets, skill definitions, pinned model ID | Model text and token usage, recorded on the usage ledger |
 | Blueprint audit | Authorized source snapshot, Blueprint release, audit profile | Findings with rule IDs and evidence; later, grounded architecture suggestions |
 | CI / forge | Project identity, source SHA, workflow digest, requested operation | Flowd receipt and commit-bound status; forgectl plan state |
 | FastEnv task | Snapshot, task manifest, resource/network grants, CCSD handle | Attested outcome, logs, artifacts, termination status |

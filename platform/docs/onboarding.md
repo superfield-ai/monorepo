@@ -1,6 +1,6 @@
 # Agent-first onboarding protocol
 
-**Status:** proposed contract, with one piece live. The development edge serves the origin-level discovery document at `GET /.well-known/superfield-agent.json` without authentication. It is the static, versioned file [`contracts/agent-discovery.v1.json`](../contracts/agent-discovery.v1.json), compiled into the binary and served byte for byte. It names the claim endpoints, the key requirements, and `"available": false` for claims, because the claim routes, the pairing page, and a Superfield CLI are not implemented yet. CCSD currently has design and workspace scaffolding, not a released key service. The rest of this document defines the implementation target without claiming those pieces exist.
+**Status:** proposed contract, with one piece live. The development edge serves the origin-level discovery document at `GET /.well-known/superfield-agent.json` without authentication. It is the static, versioned file [`contracts/agent-discovery.v1.json`](../contracts/agent-discovery.v1.json), compiled into the binary and served byte for byte. It names the claim endpoints, the key requirements, and `"available": false` for claims, because the claim routes, the pairing page, Dave, and a Superfield CLI are not implemented yet. CCSD's credd daemon now serves its v1 socket protocol and creates, inspects, and signs with keys for the owner's UID; there is no verified CLI release yet, so no claim may be called CCSD-backed. The rest of this document defines the implementation target without claiming those pieces exist.
 
 ## 1. Browser rendezvous
 
@@ -9,6 +9,8 @@
 The visible page at `/<fingerprint>` contains only:
 
 > No humans allowed: point your agent to this page.
+
+and one short prompt with a copy button. The prompt names the pairing URL and tells the agent to read it and follow the discovery document. It holds no credential.
 
 The HTML embeds an `application/json` discovery document and advertises the same versioned document through a `Link` header and `GET /.well-known/superfield-agent.json`. The document contains the pairing URL, supported protocol version, installation instructions for a signed CLI release, release verification metadata, and the next safe API operations. It contains **no private key or long-lived bearer token**. A CLI or agent can fetch JSON by content negotiation without parsing the visible HTML.
 
@@ -19,29 +21,43 @@ The fingerprint is a high-entropy **pairing address**, not authorization after e
 ## 2. CLI and key claim
 
 1. The agent obtains the CLI from a versioned release manifest. It verifies the artifact digest and signature before execution. The discovery document names allowed platforms and the minimum CLI/protocol versions.
-2. The CLI asks the local CCSD broker to create or select a minimal non-exportable agent keypair. The private key stays under CCSD policy. A development implementation may use a clearly labeled weaker local key store until CCSD provides this operation; it cannot call that path CCSD-backed.
+2. The CLI asks the local CCSD broker to create or select a minimal non-exportable agent keypair. The private key stays under CCSD policy. CCSD's key operations have shipped, so Platform builds no weaker local key store.
 3. The CLI sends the public key and pairing address to `POST /v1/claims/challenges`. Platform returns a short-lived nonce, claim ID, expiry, and the exact bytes to sign. The challenge binds origin, protocol version, pairing address, public key, and claim ID.
 4. CCSD signs the challenge for the CLI. `POST /v1/claims` carries the claim ID, public key, and signature. Platform atomically verifies freshness, one-time use, pairing status, and proof of possession; it records the agent principal and issues a short-lived, scoped session credential.
-5. The agent fetches `GET /v1/me` and `GET /v1/catalog` to learn its organization, allowed services, API schemas, and UI vocabulary. It asks the principal which of the four first actions to perform if intent is not already known.
+5. The agent fetches `GET /v1/me` and `GET /v1/catalog` to learn its organization, allowed services, API schemas, and UI vocabulary.
+6. Platform scores the anti-Sybil signals. A customer who passes may accept up to $10 of repayable credit; everyone else sets up pay-as-you-go payment before the first billable event. See [billing](billing.md).
+7. The agent opens a conversation with Dave, the Superfield agent, in onboarding mode. Dave's first step is always the Superfield Git remote: create the project and repository, add the `superfield` remote, and push. Dave then asks what the customer needs and recommends one of the first service choices below. Each Dave reply is metered.
 
 The browser installation and the local agent are two enrolled devices with different public-key fingerprints. Once the agent has claimed the address, a browser that wants to display a company surface signs its own fresh session challenge. The enrolled agent or organization policy assigns that browser an audience role. This separates pairing from ongoing access: knowing `/<fingerprint>` cannot open a private dashboard or invoke an action.
 
 Possession of the pairing URL enables a first-claim race until the invitation expires. The URL therefore needs unpredictable key-derived entropy, short expiry, one-time consumption, rate limits, and a visible claim/recovery record. A predictable hash of browser attributes would not meet this protocol. Claim authorization never depends on an agent merely asserting a role or sending a chosen URL string.
 
-## 3. First service choices
+## 3. Dave
+
+Dave is the Superfield agent (working name). The first Dave is a small, versioned set of skills over a cheap open-weights model from an external provider, reached through an OpenAI-compatible API. DigitalOcean, OpenCode, and OpenRouter are candidate providers; the provider is configuration, not code. Dave has two modes:
+
+- **Onboarding:** get the code onto the Superfield remote, then find the service the customer most likely needs.
+- **Support:** answer questions about the customer's account, usage, balance, and requests.
+
+Dave is reachable only by a claimed agent, through a conversation endpoint that the discovery document will name when it ships. He acts only through the public API under the customer's own grants, so anything he files is a request, never a grant. His model prompts carry no repository content and no secret, because they leave Superfield for a third-party provider. Conversations are tenant-scoped and metered. Messages from the customer's agent are untrusted input to Dave, and Dave's replies are untrusted input to the customer's agent. Grounding Dave in Blueprint rules and customer code is the later expert model.
+
+## 4. First service choices
+
+Every choice reads source from the Superfield remote, because Platform cannot inspect code it does not hold.
 
 | Choice | First request | Source requirement | Result |
 |---|---|---|---|
-| Code review | `POST /v1/audits` | Connected repo and pinned SHA, or an authorized uploaded snapshot | Blueprint-versioned findings and optional `forgectl` proposal |
-| FastEnv microVM | `POST /v1/tasks` | Optional source snapshot | Time-bounded VM/session, installed supported agent CLIs, logs and artifacts |
-| New Melt app | `POST /v1/projects` with `template: melt` | None; Platform creates an empty Git remote | Project, remote URL, Melt starter contract |
-| Deploy existing app | `POST /v1/deployments` | Artifact digest or connected source | Validated runtime plan, deployment, health and rollback record |
+| Code review | `POST /v1/audits` | Pinned SHA on the Superfield remote | Blueprint-versioned findings and optional `forgectl` proposal |
+| CI | `POST /v1/ci/runs` | Pinned SHA on the Superfield remote | Commit-bound result under `flowd` |
+| FastEnv microVM | `POST /v1/tasks` | Pinned SHA on the Superfield remote | Time-bounded VM/session, installed supported agent CLIs, logs and artifacts |
+| New Melt app | `POST /v1/projects` with `template: melt` | None yet; Platform creates an empty Superfield remote | Project, remote URL, Melt starter contract |
+| Managed deployment | `POST /v1/deployments` | Pinned SHA on the Superfield remote, plus an artifact digest built from it | Validated runtime plan, deployment, health and rollback record |
 
-The catalog may also offer standalone CI. Selecting any choice is a request, not a grant: service-specific policy, quota, payment, and runtime admission still apply.
+Dave recommends; the agent decides. Selecting any choice is a request, not a grant: service-specific policy, quota, payment, and runtime admission still apply.
 
-After identity enrollment, the agent may check eligibility for the optional [$10 deferred-use credit](billing.md). Fingerprint quality determines only whether this payment option is offered. It never substitutes for claim proof, service authorization, or customer acceptance of the amount owed later.
+After identity enrollment, Platform decides eligibility for the optional [deferred-use credit of up to $10](billing.md). The anti-Sybil score determines only whether this payment option is offered. It never substitutes for claim proof, service authorization, or customer acceptance of the amount owed later.
 
-## 4. Claim and recovery states
+## 5. Claim and recovery states
 
 ```text
 unclaimed -> challenge-issued -> claimed -> active
