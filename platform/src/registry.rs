@@ -6,6 +6,7 @@ use std::time::Duration;
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection, PgError};
 
+use crate::pairing::State;
 use crate::seed::{recorded_version, SCHEMA_VERSION};
 
 /// Connection settings from `PLATFORM_DB_*`. All five must be present, or the registry is off.
@@ -73,6 +74,40 @@ impl Registry {
                 &[Some(owner), Some(name)],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Register a pairing address. The first insert wins, so a stored expiry never moves.
+    pub fn register_pairing(
+        &self,
+        address: &str,
+        public_key: &str,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<State, PgError> {
+        let exp = expires_at.to_string();
+        let created = self.with(|c| {
+            c.query(
+                "insert into pairings (address, public_key, expires_at) values ($1, $2, $3::bigint) on conflict do nothing",
+                &[Some(address), Some(public_key), Some(&exp)],
+            )
+        })?;
+        if created.affected() == Some(1) {
+            return Ok(State::Created(expires_at));
+        }
+        self.lookup_pairing(address, now)
+    }
+
+    pub fn lookup_pairing(&self, address: &str, now: u64) -> Result<State, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select expires_at from pairings where address = $1",
+                &[Some(address)],
+            )?;
+            Ok(match r.rows.first().and_then(|row| row[0].as_deref()) {
+                None => State::Unknown,
+                Some(v) => State::of(v.parse().unwrap_or(0), now),
+            })
         })
     }
 

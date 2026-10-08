@@ -10,6 +10,7 @@ use melt_quic::{Call, Identity, Server, Trust};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::pairing::{self, State};
 use crate::registry::Registry;
 use crate::wire::{clean_line, read_head, valid_component, MAX_HEAD};
 
@@ -18,6 +19,8 @@ pub struct Config {
     pub git_backend: PathBuf,
     /// When set, repositories are registered in Postgres and unknown ones are refused.
     pub registry: Option<Arc<Registry>>,
+    /// How long an unclaimed pairing address lives, in seconds.
+    pub pairing_ttl: u64,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -60,10 +63,67 @@ async fn handle(config: Arc<Config>, call: Call) {
     match call.head.op.as_str() {
         "repo.create" => repo_create(&config, call).await,
         "git.backend" => git_backend(&config, call).await,
+        "pairing.register" => pairing_op(&config, call, true).await,
+        "pairing.lookup" => pairing_op(&config, call, false).await,
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
     }
+}
+
+/// `pairing.register` takes a base64url public key; `pairing.lookup` takes an address. Both answer
+/// `address\nexpires_at`: 201 when newly registered, 200 when live, 410 when expired, 404 when unknown,
+/// 400 for a bad key or address, 500 when the store fails.
+async fn pairing_op(config: &Config, mut call: Call, register: bool) {
+    let Ok(body) = call.read_body(1024).await else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&body).trim().to_string();
+    let (address, key) = if register {
+        match pairing::parse_public_key(&text) {
+            Some(raw) => (pairing::address_of(&raw), Some(text)),
+            None => {
+                let _ = call.respond(400, b"").await;
+                return;
+            }
+        }
+    } else if pairing::is_address(&text) {
+        (text, None)
+    } else {
+        let _ = call.respond(400, b"").await;
+        return;
+    };
+    let (root, registry, ttl) = (
+        config.root.clone(),
+        config.registry.clone(),
+        config.pairing_ttl,
+    );
+    let a = address.clone();
+    let state = tokio::task::spawn_blocking(move || {
+        let now = pairing::now();
+        match (registry, key) {
+            (Some(reg), Some(key)) => reg
+                .register_pairing(&a, &key, now + ttl, now)
+                .map_err(|e| format!("{e:?}")),
+            (Some(reg), None) => reg.lookup_pairing(&a, now).map_err(|e| format!("{e:?}")),
+            (None, Some(key)) => {
+                let raw = pairing::parse_public_key(&key).unwrap_or_default();
+                pairing::register_on_disk(&root, &a, &raw, ttl).map_err(|e| e.to_string())
+            }
+            (None, None) => pairing::lookup_on_disk(&root, &a).map_err(|e| e.to_string()),
+        }
+    })
+    .await;
+    let (status, expires_at) = match state {
+        Ok(Ok(State::Created(t))) => (201, t),
+        Ok(Ok(State::Live(t))) => (200, t),
+        Ok(Ok(State::Expired)) => (410, 0),
+        Ok(Ok(State::Unknown)) => (404, 0),
+        _ => (500, 0),
+    };
+    let _ = call
+        .respond(status, format!("{address}\n{expires_at}").as_bytes())
+        .await;
 }
 
 async fn repo_create(config: &Config, mut call: Call) {

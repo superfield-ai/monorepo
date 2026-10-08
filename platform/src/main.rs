@@ -4,6 +4,7 @@
 mod discovery;
 mod edge;
 mod keys;
+mod pairing;
 mod pki;
 mod registry;
 mod seed;
@@ -87,6 +88,7 @@ async fn run_worker() -> BoxResult<()> {
         root: data_root().await?,
         git_backend: git_backend_path().await?,
         registry,
+        pairing_ttl: pairing::ttl_from_env()?,
     };
     worker::run(config, &bundle).await
 }
@@ -104,6 +106,15 @@ async fn run_api() -> BoxResult<()> {
     }
     git_backend_path().await?;
     data_root().await?;
+    pairing::ttl_from_env()?;
+    // Pairing URLs are built on this origin. Behind a proxy, set it to the public one.
+    let origin =
+        std::env::var("PLATFORM_PUBLIC_ORIGIN").unwrap_or_else(|_| format!("http://{bind}"));
+    if !(origin.starts_with("http://") || origin.starts_with("https://")) || origin.ends_with('/') {
+        return Err(
+            "PLATFORM_PUBLIC_ORIGIN must be an http(s) origin with no trailing slash".into(),
+        );
+    }
 
     let pki = pki::generate()?;
     // The worker gets its own environment: the data directory and nothing else. No token.
@@ -116,6 +127,7 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_USER",
         "PLATFORM_DB_PASSWORD",
         "PLATFORM_DB_NAME",
+        "PLATFORM_PAIRING_TTL_SECS",
     ] {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);
@@ -163,6 +175,7 @@ async fn run_api() -> BoxResult<()> {
     let api = Arc::new(edge::Api {
         link: edge::Link::new(Client::new(&identity, &trust)?, worker_addr),
         issuer: Arc::new(melt_auth::token::Issuer::new(signing, keys::KEY_ID)),
+        origin,
     });
     let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
     let listener = tokio::net::TcpListener::bind(bind).await?;

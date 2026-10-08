@@ -15,6 +15,7 @@ use melt_quic::{read_status, Client, Connection, OutCall, TraceContext};
 use tokio::sync::Mutex;
 
 use crate::discovery;
+use crate::pairing;
 use crate::wire::{clean_line, read_head, valid_component};
 
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
@@ -62,6 +63,8 @@ pub struct Api {
     pub link: Link,
     /// Signs the tokens `POST /v1/tokens` mints.
     pub issuer: Arc<Issuer>,
+    /// The public origin pairing URLs are built on, such as `https://app.superfield.co`. No trailing slash.
+    pub origin: String,
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
@@ -81,7 +84,8 @@ fn authorized(req: &Request, token: &str) -> bool {
 
 /// Authentication for the whole edge.
 ///
-/// - `/health` and the discovery document at `/.well-known/superfield-agent.json` are open.
+/// - `/health`, the discovery document at `/.well-known/superfield-agent.json`, the bootstrap page at `/`,
+///   `POST /v1/pairings`, and a pairing page at `/<address>` are open. None of them carries a credential.
 /// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
 ///   other thing: it cannot create a repository or touch Git.
 /// - Everything else needs a `melt-auth` ES256 token that has not expired. The handler then checks its scope.
@@ -89,7 +93,7 @@ pub fn auth_layer(bootstrap: &str, verifier: Arc<Verifier>) -> Middleware {
     let bootstrap = bootstrap.to_string();
     let tokens = bearer_auth(verifier, None);
     Arc::new(move |req: Request, next: Next| match req.path() {
-        "/health" | discovery::PATH => next.run(req),
+        path if is_open(path) => next.run(req),
         "/v1/tokens" => {
             if authorized(&req, &bootstrap) {
                 next.run(req)
@@ -99,6 +103,11 @@ pub fn auth_layer(bootstrap: &str, verifier: Arc<Verifier>) -> Middleware {
         }
         _ => tokens(req, next),
     })
+}
+
+fn is_open(path: &str) -> bool {
+    matches!(path, "/" | "/health" | "/v1/pairings" | discovery::PATH)
+        || path.strip_prefix('/').is_some_and(pairing::is_address)
 }
 
 /// 403 unless the verified token carries `scope`.
@@ -135,14 +144,168 @@ fn trace_of(req: &Request) -> TraceContext {
 }
 
 pub fn router(api: Arc<Api>) -> Router {
-    let (a, b, c, d) = (api.clone(), api.clone(), api.clone(), api);
+    let (a, b, c, d) = (api.clone(), api.clone(), api.clone(), api.clone());
+    let (e, f) = (api.clone(), api);
+    // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
+        .get("/", |_| async {
+            html(StatusCode::OK, pairing::BOOTSTRAP_PAGE.to_string())
+        })
         .get("/health", |_| async { text(StatusCode::OK, "") })
         .get(discovery::PATH, discovery::serve)
         .post("/v1/tokens", move |req| mint_token(d.clone(), req))
         .post("/v1/repos", move |req| create_repo(a.clone(), req))
+        .post("/v1/pairings", move |req| register_pairing(e.clone(), req))
         .get("/git/*path", move |req| git(b.clone(), req))
         .post("/git/*path", move |req| git(c.clone(), req))
+        .get("/:address", move |req| pairing_page(f.clone(), req))
+}
+
+/// Pages a person sees: never cached, never framed, and scripts only from the page itself.
+fn html(status: StatusCode, body: String) -> Response {
+    let mut res = http::Response::new(full(body));
+    *res.status_mut() = status;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    h.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        header::HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    h.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    res
+}
+
+fn json(status: StatusCode, value: &serde_json::Value) -> Response {
+    let mut res = http::Response::new(full(value.to_string()));
+    *res.status_mut() = status;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
+fn wants_json(req: &Request) -> bool {
+    req.header("accept")
+        .is_some_and(|a| a.contains("application/json"))
+}
+
+fn expired(req: &Request) -> Response {
+    if wants_json(req) {
+        json(
+            StatusCode::GONE,
+            &serde_json::json!({
+                "error": "pairing_address_expired",
+                "message": "This pairing address has expired. Open the Superfield home page again to get a new one.",
+            }),
+        )
+    } else {
+        html(
+            StatusCode::GONE,
+            "<!doctype html><title>Superfield</title><p>This pairing address has expired. Open the home page again to get a new one.</p>".into(),
+        )
+    }
+}
+
+/// One call to a pairing op on the worker. Returns its status, address, and expiry.
+async fn pairing_call(
+    api: &Api,
+    op: &str,
+    body: &str,
+    trace: &TraceContext,
+) -> Option<(u16, String, u64)> {
+    let mut call = api.link.start(op, trace).await.ok()?;
+    call.request().write_all(body.as_bytes()).await.ok()?;
+    call.finish_request().ok()?;
+    let status = call.status().await.ok()?;
+    let reply = call.response().read_to_end(1024).await.ok()?;
+    // A refusal carries no address. Only a live answer must parse.
+    let reply = String::from_utf8(reply).unwrap_or_default();
+    let parsed = reply
+        .split_once('\n')
+        .and_then(|(a, t)| Some((a.to_string(), t.parse().ok()?)));
+    match (status, parsed) {
+        (200 | 201, None) => None,
+        (_, Some((address, expires_at))) => Some((status, address, expires_at)),
+        (_, None) => Some((status, String::new(), 0)),
+    }
+}
+
+/// `POST /v1/pairings` with `{"public_key": "<base64url SEC1 P-256 point>"}`. Answers the pairing URL. The same
+/// key always gets the same address; an expired one answers 410 and the browser makes a new key.
+async fn register_pairing(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Ok(collected) = Limited::new(req.body, 1024).collect().await else {
+        return text(StatusCode::BAD_REQUEST, "bad body");
+    };
+    let body = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
+    let Some(key) = json_field(&body, "public_key") else {
+        return text(StatusCode::BAD_REQUEST, "public_key is required");
+    };
+    match pairing_call(&api, "pairing.register", &key, &trace).await {
+        Some((code @ (200 | 201), address, expires_at)) => json(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
+            &serde_json::json!({
+                "address": address,
+                "pairing_url": format!("{}/{address}", api.origin),
+                "expires_at": expires_at,
+            }),
+        ),
+        Some((410, _, _)) => json(
+            StatusCode::GONE,
+            &serde_json::json!({ "error": "pairing_address_expired" }),
+        ),
+        Some((400, _, _)) => text(StatusCode::BAD_REQUEST, "public_key is not a P-256 point"),
+        _ => text(StatusCode::BAD_GATEWAY, "pairing unavailable"),
+    }
+}
+
+/// `GET /<address>`: the pairing page, or with `Accept: application/json` the per-pairing discovery document.
+async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
+    let Some(address) = req.param("address").map(str::to_string) else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    if !pairing::is_address(&address) {
+        return text(StatusCode::NOT_FOUND, "not found");
+    }
+    match pairing_call(&api, "pairing.lookup", &address, &trace_of(&req)).await {
+        Some((200, address, expires_at)) => {
+            let url = format!("{}/{address}", api.origin);
+            let doc = pairing::discovery_for(&api.origin, &address, expires_at);
+            let mut res = if wants_json(&req) {
+                json(StatusCode::OK, &doc)
+            } else {
+                html(StatusCode::OK, pairing::pairing_page(&url, &doc))
+            };
+            res.headers_mut().insert(
+                header::LINK,
+                header::HeaderValue::from_static(
+                    "</.well-known/superfield-agent.json>; rel=\"describedby\"; type=\"application/json\"",
+                ),
+            );
+            res
+        }
+        Some((410, _, _)) => expired(&req),
+        Some((404, _, _)) => text(StatusCode::NOT_FOUND, "not found"),
+        _ => text(StatusCode::BAD_GATEWAY, "pairing unavailable"),
+    }
 }
 
 /// Pull a quoted string field out of the small `{"owner":"..","name":".."}` body. Values are
