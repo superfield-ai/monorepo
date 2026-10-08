@@ -18,6 +18,18 @@ The precise thresholds, renewal rules, and abuse controls are still to be define
 
 ## Ledger and customer view
 
-Every billable operation records a usage event with tenant, service, unit, quantity, price version, amount, and request/run ID. Each Dave reply is a billable operation; its usage event also records the model provider, model ID, and token counts. The ledger shows the advance granted, amount consumed, remaining advance, amount owed for later payment, and subsequent pay-as-you-go charges. Retries cannot bill the same operation twice. The agent-visible billing API and any generated human billing surface must display these figures and the applicable repayment terms. No recurring subscription charge is created.
+Every billable operation records a usage event with tenant, service, unit, quantity, price version, amount, and request/run ID. Each Dave reply is a billable operation; its usage event also records the model provider, model ID, and token counts. The ledger shows the advance granted, amount consumed, remaining advance, amount owed, prepaid balance, and subsequent pay-as-you-go charges. Retries cannot bill the same operation twice. The agent-visible billing API and any generated human billing surface must display these figures and the applicable repayment terms. No recurring subscription charge is created.
 
-The timing and collection method for the deferred $10 require an explicit product decision before the offer goes live. Until then, Platform must not describe the advance as available or charge a customer against it.
+## Collecting the advance
+
+**Owner decision, 8 October 2026.** The $10 advance is extended up front, at acceptance. Collection is triggered by spend, not by date:
+
+1. Platform checks the customer's balance when it admits each billable request, before work starts.
+2. The request that takes spend past $10 completes and is billed. Spend may therefore end slightly above $10, for example $10.01.
+3. Every later billable request, including a Dave reply, answers `402 Payment Required`. The response body is machine-readable: it names the amount owed and the billing page URL. The customer's agent routes the human to that page.
+4. The billing page collects the amount owed plus any new prepaid balance the customer chooses, in one payment. For example, $10.01 owed plus a $5 balance is one payment of $15.01.
+5. Once the payment settles, the advance is closed and later usage draws on the prepaid balance. When that balance is used up, the same `402` flow repeats.
+
+Until the amount owed is paid, every billable service keeps answering `402`. Nothing else is decided yet for an advance that is never repaid.
+
+The payment method is whatever the billing page's payment provider accepts. Choosing that provider is a separate decision.
