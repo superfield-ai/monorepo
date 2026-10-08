@@ -68,7 +68,7 @@ async fn handle(config: Arc<Config>, call: Call) {
         "pairing.register" => pairing_op(&config, call, true).await,
         "pairing.lookup" => pairing_op(&config, call, false).await,
         "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
-        | "agent.get" => claims_op(&config, call).await,
+        | "agent.get" | "recovery.challenge" | "recovery.submit" => claims_op(&config, call).await,
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
@@ -76,7 +76,8 @@ async fn handle(config: Arc<Config>, call: Call) {
 }
 
 /// `pairing.register` takes a base64url public key; `pairing.lookup` takes an address. Both answer
-/// `address\nexpires_at`: 201 when newly registered, 200 when live, 410 when expired, 404 when unknown,
+/// `address\nexpires_at\nflag`: 201 when newly registered, 200 when live, 410 when expired or revoked (flag
+/// `revoked`), 404 when unknown,
 /// 400 for a bad key or address, 500 when the store fails.
 async fn pairing_op(config: &Config, mut call: Call, register: bool) {
     let Ok(body) = call.read_body(1024).await else {
@@ -118,14 +119,19 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
         }
     })
     .await;
+    let revoked = matches!(state, Ok(Ok(State::Revoked)));
     let (status, expires_at) = match state {
         Ok(Ok(State::Created(t))) => (201, t),
         Ok(Ok(State::Live(t))) => (200, t),
         Ok(Ok(State::Expired)) => (410, 0),
+        Ok(Ok(State::Revoked)) => (410, 0),
         Ok(Ok(State::Unknown)) => (404, 0),
         _ => (500, 0),
     };
-    let claims = if config.challenges.is_some() {
+    // The third line says whether claims are on, or that a refused address was revoked.
+    let claims = if revoked {
+        "revoked"
+    } else if config.challenges.is_some() {
         "claims"
     } else {
         ""

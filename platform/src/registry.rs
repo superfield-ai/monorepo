@@ -101,12 +101,16 @@ impl Registry {
     pub fn lookup_pairing(&self, address: &str, now: u64) -> Result<State, PgError> {
         self.with(|c| {
             let r = c.query(
-                "select expires_at from pairings where address = $1",
+                "select expires_at, revoked_at is not null from pairings where address = $1",
                 &[Some(address)],
             )?;
-            Ok(match r.rows.first().and_then(|row| row[0].as_deref()) {
+            Ok(match r.rows.first() {
                 None => State::Unknown,
-                Some(v) => State::of(v.parse().unwrap_or(0), now),
+                Some(row) if row[1].as_deref() == Some("t") => State::Revoked,
+                Some(row) => State::of(
+                    row[0].as_deref().and_then(|v| v.parse().ok()).unwrap_or(0),
+                    now,
+                ),
             })
         })
     }
@@ -236,6 +240,99 @@ impl Registry {
         })
     }
 
+    /// Remember which agent, address, and key a recovery challenge is for.
+    pub fn record_recovery(
+        &self,
+        challenge_id: &str,
+        agent_id: &str,
+        address: &str,
+        public_key: &str,
+    ) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into recoveries (challenge_id, agent_id, pairing_address, public_key) values ($1::uuid, $2::uuid, $3, $4)",
+                &[Some(challenge_id), Some(agent_id), Some(address), Some(public_key)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// `(agent_id, new_address, public_key, completed_previous_address)` for a recovery challenge.
+    pub fn recovery_target(&self, challenge_id: &str) -> Result<Option<RecoveryTarget>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select agent_id::text, pairing_address, public_key, previous_address from recoveries where challenge_id = $1::uuid",
+                &[Some(challenge_id)],
+            )?;
+            Ok(r.rows.first().and_then(|row| {
+                Some(RecoveryTarget {
+                    agent_id: row[0].clone()?,
+                    address: row[1].clone()?,
+                    public_key: row[2].clone()?,
+                    revoked: row[3].clone(),
+                })
+            }))
+        })
+    }
+
+    /// Move an agent to a new pairing address and revoke its old one, in one statement. The new address
+    /// must be live, unclaimed, and unrevoked, and the agent must still hold `public_key`. The agent row is
+    /// locked first, so two recoveries of one agent run one after the other.
+    pub fn complete_recovery(
+        &self,
+        challenge_id: &str,
+        t: &RecoveryTarget,
+        now: u64,
+    ) -> Result<RecoveryOutcome, PgError> {
+        let n = now.to_string();
+        let r = self.with(|c| {
+            c.query(
+                "with old as (
+                    select pairing_address as address from agents
+                    where agent_id = $1::uuid and public_key = $3 for update
+                ), p as (
+                    update pairings set claimed_by = $1::uuid, claimed_at = now()
+                    where address = $2 and claimed_by is null and revoked_at is null
+                    and expires_at > $4::bigint and exists (select 1 from old)
+                    returning address
+                ), a as (
+                    update agents set pairing_address = (select address from p)
+                    where agent_id = $1::uuid and exists (select 1 from p)
+                    returning agent_id
+                ), r as (
+                    update pairings set revoked_at = now()
+                    where address = (select address from old) and exists (select 1 from a)
+                    returning address
+                ), rec as (
+                    update recoveries set completed_at = now(), previous_address = (select address from old)
+                    where challenge_id = $5::uuid and exists (select 1 from a)
+                    returning challenge_id
+                )
+                select (select address from old), (select count(*) from a)",
+                &[
+                    Some(&t.agent_id),
+                    Some(&t.address),
+                    Some(&t.public_key),
+                    Some(&n),
+                    Some(challenge_id),
+                ],
+            )
+        })?;
+        let row = r.rows.first();
+        let old = row.and_then(|row| row[0].clone());
+        if row.and_then(|row| row[1].as_deref()) == Some("1") {
+            return Ok(RecoveryOutcome::Recovered(old.unwrap_or_default()));
+        }
+        if old.is_none() {
+            return Ok(RecoveryOutcome::UnknownAgent);
+        }
+        Ok(match self.claimable(&t.address, now)? {
+            Claimable::Expired => RecoveryOutcome::Expired,
+            Claimable::Unknown => RecoveryOutcome::Expired,
+            Claimable::Yes | Claimable::Claimed => RecoveryOutcome::Claimed,
+        })
+    }
+
     pub fn exists(&self, owner: &str, name: &str) -> Result<bool, PgError> {
         self.with(|c| {
             let r = c.query(
@@ -262,6 +359,26 @@ pub enum ClaimOutcome {
     AlreadyYours(String),
     /// Another key holds this address, or this key already holds another one.
     Conflict,
+    Expired,
+}
+
+/// What a recovery challenge was issued for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryTarget {
+    pub agent_id: String,
+    pub address: String,
+    pub public_key: String,
+    /// The address this recovery revoked, once it completed.
+    pub revoked: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    /// Done. Holds the revoked address.
+    Recovered(String),
+    UnknownAgent,
+    /// The new address is claimed or revoked.
+    Claimed,
     Expired,
 }
 

@@ -16,7 +16,7 @@
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// Advisory lock key, so two seeds never run at once.
 const LOCK_KEY: i64 = 7_101_001;
@@ -77,6 +77,16 @@ create table if not exists claims (
     public_key text not null,
     created_at timestamptz not null default now()
 );
+alter table pairings add column if not exists revoked_at timestamptz;
+create table if not exists recoveries (
+    challenge_id uuid primary key,
+    agent_id uuid not null,
+    pairing_address text not null,
+    public_key text not null,
+    created_at timestamptz not null default now()
+);
+alter table recoveries add column if not exists previous_address text;
+alter table recoveries add column if not exists completed_at timestamptz;
 insert into schema_meta (id, version) values (true, {v})
     on conflict (id) do update set version = excluded.version;
 commit;

@@ -249,10 +249,22 @@ fn http(port: u16, method: &str, path: &str, bearer: Option<&str>, body: &str) -
 
 /// The browser's part: register a fresh installation key. Returns the address and the pairing URL.
 fn browser_pairing(port: u16) -> (String, String) {
+    browser_pairing_with(port, &browser_key())
+}
+
+/// A browser installation's public key, as the bootstrap page makes it.
+fn browser_key() -> Vec<u8> {
     let key = melt_auth::token::generate_signing_key().unwrap();
-    let raw = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-    let body = serde_json::json!({ "public_key": URL_SAFE_NO_PAD.encode(&raw) }).to_string();
-    let (status, body) = http(port, "POST", "/v1/pairings", None, &body);
+    key.verifying_key().to_sec1_point(false).as_bytes().to_vec()
+}
+
+fn register_browser(port: u16, raw: &[u8]) -> (u16, String) {
+    let body = serde_json::json!({ "public_key": URL_SAFE_NO_PAD.encode(raw) }).to_string();
+    http(port, "POST", "/v1/pairings", None, &body)
+}
+
+fn browser_pairing_with(port: u16, raw: &[u8]) -> (String, String) {
+    let (status, body) = register_browser(port, raw);
     assert_eq!(status, 201, "{body}");
     let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
     (
@@ -588,4 +600,206 @@ fn sf_says_to_pair_again_when_ccsd_lost_the_key() {
     drop(ccsd);
     let gone = home.0.join("no-ccsd.sock");
     assert_refused(&sf(&["login"], &gone, &state), &gone.display().to_string());
+}
+
+fn json_of(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"))
+}
+
+/// The recovery routes over HTTP, for refusals `sf` never sends.
+fn recovery_challenge(port: u16, key: &[u8], address: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "public_key": URL_SAFE_NO_PAD.encode(key), "pairing_address": address,
+    })
+    .to_string();
+    let (status, body) = http(port, "POST", "/v1/recoveries/challenges", None, &body);
+    (status, json_of(&body))
+}
+
+fn recovery_submit(port: u16, id: &str, key: &[u8], sig: &[u8]) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "challenge_id": id,
+        "public_key": URL_SAFE_NO_PAD.encode(key),
+        "signature": URL_SAFE_NO_PAD.encode(sig),
+    })
+    .to_string();
+    let (status, body) = http(port, "POST", "/v1/recoveries", None, &body);
+    (status, json_of(&body))
+}
+
+fn me(port: u16, token: &str) -> serde_json::Value {
+    let (status, body) = http(port, "GET", "/v1/me", Some(token), "");
+    assert_eq!(status, 200, "{body}");
+    json_of(&body)
+}
+
+#[test]
+fn sf_recovers_an_agent_to_a_new_browser_and_revokes_the_old_one() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(Some((&pg, "cli_recover")));
+    let ccsd = Ccsd::start();
+    let home = Dir::new("home");
+    let state = home.0.join("sf").join("session.json");
+
+    // Browser A pairs, and the agent claims it.
+    let key_a = browser_key();
+    let (addr_a, url_a) = browser_pairing_with(api.port, &key_a);
+    assert!(sf(&["pair", &url_a], &ccsd.socket, &state).status.success());
+    let saved = read_state(&state);
+    let token = saved["token"].as_str().unwrap().to_string();
+    let before = me(api.port, &token);
+    assert_eq!(before["pairing_address"], addr_a.as_str());
+
+    // Browser A is lost. Browser B registers, and the agent recovers onto it.
+    let (addr_b, url_b) = browser_pairing(api.port);
+    let out = sf(&["recover", &url_b], &ccsd.socket, &state);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains(&addr_b) && stdout(&out).contains(&addr_a));
+    assert!(stdout(&out).contains("revoked"));
+    assert_no_private_key(&stdout(&out));
+
+    // Same agent, same key, new address. The session and the state file still work.
+    let after = me(api.port, &token);
+    assert_eq!(after["pairing_address"], addr_b.as_str());
+    assert_eq!(after["agent_id"], before["agent_id"]);
+    assert_eq!(after["public_key"], before["public_key"]);
+    assert_eq!(read_state(&state), saved);
+    let who = sf(&["whoami"], &ccsd.socket, &state);
+    assert!(stdout(&who).contains(&addr_b), "{}", stdout(&who));
+    assert!(sf(&["login"], &ccsd.socket, &state).status.success());
+
+    // The old address and the old browser key are refused everywhere.
+    let (status, body) = http(api.port, "GET", &format!("/{addr_a}"), None, "");
+    assert_eq!(status, 410);
+    assert_eq!(json_of(&body)["error"], "pairing_address_revoked");
+    let (status, body) = register_browser(api.port, &key_a);
+    assert_eq!(status, 410);
+    assert_eq!(json_of(&body)["error"], "pairing_address_revoked");
+    assert_refused(
+        &sf(&["pair", &url_a], &ccsd.socket, &home.0.join("x.json")),
+        "revoked",
+    );
+    // The new address is taken: nobody else claims it.
+    let other_ccsd = CcsdClient::connect(&ccsd.socket, Duration::from_secs(10));
+    let stranger = other_ccsd.unwrap().create_key().unwrap();
+    let body = serde_json::json!({
+        "pairing_address": addr_b, "public_key": URL_SAFE_NO_PAD.encode(stranger.public_key),
+    })
+    .to_string();
+    assert_eq!(
+        http(api.port, "POST", "/v1/claims/challenges", None, &body).0,
+        409
+    );
+    // Recovering onto it again is refused as claimed.
+    assert_refused(
+        &sf(&["recover", &url_b], &ccsd.socket, &state),
+        "already claimed",
+    );
+
+    // An address another agent holds is refused, and nothing moves.
+    let other_state = home.0.join("other").join("session.json");
+    let (addr_d, url_d) = browser_pairing(api.port);
+    assert!(sf(&["pair", &url_d], &ccsd.socket, &other_state)
+        .status
+        .success());
+    assert_refused(
+        &sf(&["recover", &url_d], &ccsd.socket, &state),
+        "already claimed",
+    );
+    assert_eq!(me(api.port, &token)["pairing_address"], addr_b.as_str());
+    let other_token = read_state(&other_state)["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        me(api.port, &other_token)["pairing_address"],
+        addr_d.as_str()
+    );
+
+    // A replayed submission is refused with the recorded outcome, and changes nothing.
+    let mut client = CcsdClient::connect(&ccsd.socket, Duration::from_secs(10)).unwrap();
+    let key = client.inspect_key(&key_id(&saved)).unwrap();
+    let (addr_c, _) = browser_pairing(api.port);
+    let (status, c) = recovery_challenge(api.port, &key.public_key, &addr_c);
+    assert_eq!(status, 201, "{c}");
+    let message = URL_SAFE_NO_PAD
+        .decode(c["message"].as_str().unwrap())
+        .unwrap();
+    let context = format!(
+        "superfield-recovery\norigin={}\nprotocol=1\nagent={}\naddress={addr_c}",
+        api.origin(),
+        saved["agent_id"].as_str().unwrap()
+    );
+    assert!(message
+        .windows(context.len())
+        .any(|w| w == context.as_bytes()));
+    let sig = client.sign(&key.key_id, &message).unwrap();
+    let id = c["challenge_id"].as_str().unwrap();
+    let (status, done) = recovery_submit(api.port, id, &key.public_key, &sig);
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["revoked_address"], addr_b.as_str());
+    let (status, again) = recovery_submit(api.port, id, &key.public_key, &sig);
+    assert_eq!(status, 409, "{again}");
+    assert_eq!(again["error"], "recovery_already_completed");
+    assert_eq!(again["pairing_address"], addr_c.as_str());
+    assert_eq!(me(api.port, &token)["pairing_address"], addr_c.as_str());
+    assert_eq!(
+        json_of(&http(api.port, "GET", &format!("/{addr_b}"), None, "").1)["error"],
+        "pairing_address_revoked"
+    );
+
+    // A signature from a different key fails the proof, and moves nothing.
+    let (addr_e, _) = browser_pairing(api.port);
+    let (_, c) = recovery_challenge(api.port, &key.public_key, &addr_e);
+    let message = URL_SAFE_NO_PAD
+        .decode(c["message"].as_str().unwrap())
+        .unwrap();
+    let wrong = client.sign(&stranger.key_id, &message);
+    let wrong = match wrong {
+        Ok(w) => w,
+        Err(_) => {
+            // The daemon closed the connection after an earlier refusal; reconnect.
+            client = CcsdClient::connect(&ccsd.socket, Duration::from_secs(10)).unwrap();
+            client.sign(&stranger.key_id, &message).unwrap()
+        }
+    };
+    let id = c["challenge_id"].as_str().unwrap();
+    let (status, body) = recovery_submit(api.port, id, &key.public_key, &wrong);
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["error"], "proof_of_possession_failed");
+    assert_eq!(me(api.port, &token)["pairing_address"], addr_c.as_str());
+
+    // A key that is not an enrolled agent, and an expired address.
+    let (status, body) = recovery_challenge(api.port, &stranger.public_key, &addr_e);
+    assert_eq!(status, 404);
+    assert_eq!(body["error"], "unknown_agent");
+    let (addr_f, _) = browser_pairing(api.port);
+    Connection::connect(&opts(&pg, "cli_recover"))
+        .unwrap()
+        .batch_execute(&format!(
+            "update pairings set expires_at = 1 where address = '{addr_f}'"
+        ))
+        .unwrap();
+    let (status, _) = recovery_challenge(api.port, &key.public_key, &addr_f);
+    assert_eq!(status, 410);
+    let (status, _) = recovery_challenge(api.port, &key.public_key, &"A".repeat(43));
+    assert_eq!(status, 404);
+}
+
+#[test]
+fn without_a_database_recovery_answers_503() {
+    let api = start_api(None);
+    let (address, _) = browser_pairing(api.port);
+    let (status, body) = recovery_challenge(api.port, &browser_key(), &address);
+    assert_eq!(status, 503);
+    assert_eq!(body["error"], "claims_unavailable");
+    let (status, body) = recovery_submit(
+        api.port,
+        "6f1c2e7a-0000-4000-8000-000000000001",
+        &browser_key(),
+        &[1u8; 64],
+    );
+    assert_eq!(status, 503, "{body}");
+    let (_, doc) = http(api.port, "GET", &format!("/{address}"), None, "");
+    assert_eq!(json_of(&doc)["recovery"]["available"], false);
 }
