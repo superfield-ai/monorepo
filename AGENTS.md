@@ -116,6 +116,17 @@ git rev-parse --short HEAD
 - Never point it at a debug binary you are mid-way through changing. That
   reintroduces exactly the failure the `target/debug` exclusion prevents.
 
+## Driving a feature with workctl
+
+- `flows/monorepo-development.yaml` is the committed development flow: one
+  agent step that implements a selected feature in its worktree and reports.
+  It never selects, claims, syncs, sets verdicts or merges — that stays with
+  workctl and forgectl.
+- `docs/workctl-development-flow.md` has the exact register, dry-run,
+  bounded `work`/`run`, host-gate and promotion commands. The host gates
+  below still run on the host, by you; the agent sandbox has no Rust
+  toolchain.
+
 ## Where the plan lives
 
 - The plan is a sibling git repository, not a file in this one. `--db` names a

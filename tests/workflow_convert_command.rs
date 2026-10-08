@@ -271,7 +271,11 @@ fn the_repositorys_own_workflows_convert_through_the_binary() {
     let before = snapshot(&root);
     let (wf_dir, flow_dir) = (repo.join(".github/workflows"), repo.join("flows"));
     let (wf_before, flow_before) = (snapshot(&wf_dir), snapshot(&flow_dir));
-    for rel in [".github/workflows/ci.yml", "flows/meta-improve.yaml"] {
+    for rel in [
+        ".github/workflows/ci.yml",
+        "flows/meta-improve.yaml",
+        "flows/monorepo-development.yaml",
+    ] {
         let f = repo.join(rel);
         let o = run(
             &root,
