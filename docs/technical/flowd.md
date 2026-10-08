@@ -509,6 +509,20 @@ are today (workctl's own vendor config). Per-step prompt-step credentials
 are not this proposal's problem to solve; see
 [Non-goals](#non-goals) and [Open questions](#open-questions-and-risks).
 
+> **Decision, 2026-10-08 (`workctl-credential-config`).** "workctl's own
+> vendor config" is now a file: `${XDG_CONFIG_HOME:-~/.config}/workctl/config.yaml`,
+> whose `credentials:` section names, per vendor, a source with a `kind`.
+> `file` is the only kind built; an unknown kind is refused by name so a
+> credential-manager kind (CCSD, Vault — `workctl-credential-manager`) adds a
+> variant, not a format. With no entry, `claude` resolves to
+> `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set, else
+> `~/.claude/.credentials.json`, matching the claude CLI. The sandbox mounts
+> exactly the resolved file and sets `CLAUDE_CONFIG_DIR` inside the container
+> to the mount directory, so login detection and the agent agree; a "login
+> not found" refusal names the file it tried and what chose it. See
+> `crates/agent/src/credentials.rs`. flowd is not involved: this is the
+> host-side login a `prompt` step's vendor runs on, never a `secrets:` grant.
+
 ### Network egress: from all-or-nothing to destination-scoped
 
 The same asymmetry the Secrets subsection just took seriously — a leaked

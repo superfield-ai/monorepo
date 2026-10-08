@@ -1249,31 +1249,46 @@ fn login_sandbox_config(
     config: &forge_core::SandboxConfig,
     vendor_id: &str,
 ) -> Result<forge_core::SandboxConfig, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| "HOME is not set, so the CLI login cannot be found".to_string())?;
-    login_sandbox_config_in(config, vendor_id, &home)
+    login_sandbox_config_with(config, vendor_id, &forge_agent::credentials::process_env)
 }
 
+/// [`login_sandbox_config`] against an explicit environment — `HOME`,
+/// `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR` are what decide where the login
+/// is looked for (`workctl-credential-config`), so tests hand in their own.
+fn login_sandbox_config_with(
+    config: &forge_core::SandboxConfig,
+    vendor_id: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<forge_core::SandboxConfig, String> {
+    let Some(profile) = forge_agent::credentials::auth_profile_for(vendor_id, env)? else {
+        return Ok(config.clone());
+    };
+    let home = env("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set, so the CLI login cannot be found".to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    forge_sandbox::apply_login_profile(config, &profile, &home, env, now)
+}
+
+/// [`login_sandbox_config_with`] for a bare host HOME and nothing else set:
+/// the CLI-default resolution, which is what the pre-config tests exercise.
+#[cfg(test)]
 fn login_sandbox_config_in(
     config: &forge_core::SandboxConfig,
     vendor_id: &str,
     home: &Path,
 ) -> Result<forge_core::SandboxConfig, String> {
-    let Some(profile) = forge_agent::presets::auth_profile(vendor_id) else {
-        return Ok(config.clone());
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    forge_sandbox::apply_login_profile(
-        config,
-        &profile,
-        home,
-        &|name| std::env::var(name).ok(),
-        now,
-    )
+    let home = home.display().to_string();
+    let xdg = Path::new(&home).join(".config-unused").display().to_string();
+    login_sandbox_config_with(config, vendor_id, &move |name| match name {
+        "HOME" => Some(home.clone()),
+        // Keep the real operator's ~/.config/workctl/config.yaml out of a test.
+        "XDG_CONFIG_HOME" => Some(xdg.clone()),
+        _ => None,
+    })
 }
 
 /// [`sandbox_for`] for a named vendor: applies the vendor's login profile
@@ -1285,19 +1300,18 @@ fn sandbox_for_vendor(
     workdir: Option<&PathBuf>,
     allow_unsandboxed: bool,
 ) -> Result<Option<Vec<String>>, String> {
-    if forge_agent::presets::auth_profile(vendor_id).is_none() {
+    let env = &forge_agent::credentials::process_env;
+    let Some(profile) = forge_agent::credentials::auth_profile_for(vendor_id, env)? else {
         return sandbox_for(db, workdir, allow_unsandboxed);
-    }
+    };
     if !db.sandbox.is_configured() {
         if allow_unsandboxed {
-            if let Some(profile) = forge_agent::presets::auth_profile(vendor_id) {
-                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                forge_sandbox::check_login(&profile, &home, now)?;
-            }
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            forge_sandbox::check_login(&profile, &home, now)?;
         }
         return sandbox_for(db, workdir, allow_unsandboxed);
     }

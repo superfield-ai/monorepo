@@ -81,7 +81,7 @@
 //! discarded with that container exactly like everything else the container
 //! writes — there is nothing here for this crate to clean up separately.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use forge_core::SandboxConfig;
@@ -694,6 +694,38 @@ pub struct AuthProfile {
     pub expiry_json_path: Vec<String>,
     /// What to tell the operator to do when the login is missing or expired.
     pub login_hint: String,
+    /// `workctl-credential-config`: the host files to check and mount, one
+    /// per entry of `credential_paths`, by absolute path. Empty means each
+    /// `credential_paths` entry is found under the caller's host HOME, as
+    /// before; when set, `host_home` is not consulted and entry `i` is
+    /// mounted at `LOGIN_HOME/credential_paths[i]`.
+    pub host_credential_files: Vec<PathBuf>,
+    /// Variables the agent needs inside the container so its own lookup
+    /// lands on the mounted file (`CLAUDE_CONFIG_DIR` for claude). Set as
+    /// `-e NAME=VALUE`, after the login HOME.
+    pub container_env: Vec<(String, String)>,
+    /// How the host files were chosen, for refusals: "source kind file
+    /// chosen by credentials.claude in ~/.config/workctl/config.yaml".
+    pub source_note: String,
+}
+
+impl AuthProfile {
+    /// The host path of credential `i`: the resolved absolute file when one
+    /// was set, else `host_home/credential_paths[i]`.
+    pub fn host_credential_path(&self, i: usize, host_home: &Path) -> PathBuf {
+        match self.host_credential_files.get(i) {
+            Some(abs) => abs.clone(),
+            None => host_home.join(&self.credential_paths[i]),
+        }
+    }
+
+    fn source_suffix(&self) -> String {
+        if self.source_note.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.source_note)
+        }
+    }
 }
 
 /// Check the login is present and unexpired. Runs before any work starts.
@@ -704,20 +736,39 @@ pub fn check_login(profile: &AuthProfile, host_home: &Path, now_secs: u64) -> Re
             profile.vendor
         ));
     }
-    for rel in &profile.credential_paths {
+    if !profile.host_credential_files.is_empty()
+        && profile.host_credential_files.len() != profile.credential_paths.len()
+    {
+        return Err(format!(
+            "{}: auth profile names {} host credential file(s) for {} mount path(s)",
+            profile.vendor,
+            profile.host_credential_files.len(),
+            profile.credential_paths.len()
+        ));
+    }
+    for (i, rel) in profile.credential_paths.iter().enumerate() {
         validate_relative(rel)?;
-        let path = host_home.join(rel);
-        if !path.is_file() {
+        let path = profile.host_credential_path(i, host_home);
+        if !path.is_absolute() {
             return Err(format!(
-                "{} login not found: {} is missing. {}",
+                "{}: credential source {} is not an absolute path{}",
                 profile.vendor,
                 path.display(),
+                profile.source_suffix()
+            ));
+        }
+        if !path.is_file() {
+            return Err(format!(
+                "{} login not found: {} is missing{}. {}",
+                profile.vendor,
+                path.display(),
+                profile.source_suffix(),
                 profile.login_hint
             ));
         }
     }
     if !profile.expiry_json_path.is_empty() {
-        let path = host_home.join(&profile.credential_paths[0]);
+        let path = profile.host_credential_path(0, host_home);
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
         let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
@@ -850,14 +901,22 @@ pub fn apply_login_profile(
         out.docker_args.push("--tmpfs".into());
         out.docker_args.push(spec);
     }
-    for rel in &profile.credential_paths {
+    for (i, rel) in profile.credential_paths.iter().enumerate() {
         out.docker_args.push("-v".into());
         out.docker_args.push(format!(
             "{}:{}/{}:ro",
-            host_home.join(rel).display(),
+            profile.host_credential_path(i, host_home).display(),
             LOGIN_HOME,
             rel
         ));
+    }
+    // What the agent's own CLI must be told so it reads exactly the file
+    // mounted above — the same `CLAUDE_CONFIG_DIR` idea the host resolution
+    // honoured, pointed inside the login HOME. Checked and mounted from one
+    // resolution, so login detection and the agent cannot disagree.
+    for (name, value) in &profile.container_env {
+        out.docker_args.push("-e".into());
+        out.docker_args.push(format!("{name}={value}"));
     }
     if !profile.egress_hosts.is_empty() {
         out.docker_args.push("--label".into());

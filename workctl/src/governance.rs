@@ -905,6 +905,31 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
     println!("flow:    {}   vendor: {}", args.flow, args.vendor);
 
     if args.dry_run {
+        // `workctl-credential-config`: say which login this vendor would run
+        // on, resolved exactly as the real dispatch resolves it, and refuse
+        // here if it is missing — a dry run is where an operator checks that
+        // the config file, `$CLAUDE_CONFIG_DIR` or the CLI default chose the
+        // file they meant, before an agent is ever spawned on it.
+        let env = &forge_agent::credentials::process_env;
+        match forge_agent::credentials::auth_profile_for(&args.vendor, env) {
+            Ok(Some(profile)) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                if let Err(e) = forge_sandbox::check_login(&profile, &home, now_secs()) {
+                    println!("Error: {}", e);
+                    return CommandOutcome::refused();
+                }
+                println!(
+                    "login:   {} ({})",
+                    profile.host_credential_path(0, &home).display(),
+                    profile.source_note
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                println!("Error: {}", e);
+                return CommandOutcome::refused();
+            }
+        }
         // @skill: references are left unresolved here rather than actually run —
         // resolving means spawning a vendor for real, which a dry run must not do.
         // A dry run previews only — no agent runs, so claiming it would be a lie.
