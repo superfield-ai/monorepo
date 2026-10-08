@@ -232,9 +232,14 @@ pub fn invoke(
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         timed_out = true;
-                        break child
+                        let status = child
                             .wait()
                             .map_err(|e| format!("failed to reap vendor: {}", e))?;
+                        // Killing `docker run` only kills the client. The
+                        // daemon can keep its container and every process in
+                        // it alive, including an agent editing the worktree.
+                        stop_named_sandbox(&program, &argv)?;
+                        break status;
                     }
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -245,6 +250,12 @@ pub fn invoke(
     let (stdout, stdout_truncated) = out_thread.join().unwrap_or_default();
     let (stderr, stderr_truncated) = err_thread.join().unwrap_or_default();
     let duration = started.elapsed();
+
+    if !status.success() && !timed_out {
+        // A wrapper that failed while its container was still active must
+        // not leave a writer behind for the policy's next retry.
+        stop_named_sandbox(&program, &argv)?;
+    }
 
     if timed_out {
         return Ok(AgentRun {
@@ -313,6 +324,46 @@ pub fn invoke(
         stdout_truncated,
         stderr_truncated,
     })
+}
+
+/// Stop only the container named by this invocation's workctl wrapper. Other
+/// sandbox wrappers have no `--name` and retain their ordinary lifecycle.
+fn stop_named_sandbox(program: &str, argv: &[String]) -> Result<(), String> {
+    if !Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "docker")
+        || argv.first().map(String::as_str) != Some("run")
+    {
+        return Ok(());
+    }
+    let Some(index) = argv.iter().position(|arg| arg == "--name") else {
+        return Ok(());
+    };
+    let Some(name) = argv.get(index + 1) else {
+        return Err("docker wrapper has --name without a value".to_string());
+    };
+    let removed = Command::new("docker")
+        .args(["container", "rm", "--force", name])
+        .output()
+        .map_err(|e| format!("cannot stop sandbox container {name}: {e}"))?;
+    if removed.status.success() {
+        return Ok(());
+    }
+    // `--rm` may already have removed a container whose CLI exited normally.
+    let inspect = Command::new("docker")
+        .args(["container", "inspect", name])
+        .output()
+        .map_err(|e| format!("cannot verify sandbox container {name} stopped: {e}"))?;
+    if !inspect.status.success() {
+        let detail = String::from_utf8_lossy(&inspect.stderr);
+        if detail.contains("No such container") || detail.contains("No such object") {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "sandbox container {name} may still be running after its client exited: {}",
+        String::from_utf8_lossy(&removed.stderr).trim()
+    ))
 }
 
 /// Whether a vendor's JSON stdout flags this run as failed.
@@ -805,6 +856,78 @@ mod tests {
         assert!(run.timed_out);
         assert_eq!(run.exit_code, None);
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A killed Docker client must not leave a container editing its bind
+    /// mount. This uses a real local image and checks the marker after return.
+    #[test]
+    fn timed_out_docker_vendor_stops_its_container_before_returning() {
+        let image = "forge-agent-opencode:latest";
+        let available = Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !available {
+            eprintln!("skipping Docker timeout integration: {image} is not installed");
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "forge-agent-timeout-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let name = format!("forge-agent-timeout-{}-{stamp}", std::process::id());
+        let mut v = vendor(
+            "sh",
+            &[
+                "-c",
+                "while :; do date +%s%N > /out/marker; sleep 0.05; done",
+            ],
+            PromptDelivery::Arg,
+            VendorOutput::Text,
+        );
+        v.id = "timeout-fixture".to_string();
+        let opts = InvokeOptions {
+            timeout: Duration::from_secs(2),
+            sandbox: Some(vec![
+                "docker".into(),
+                "run".into(),
+                "--rm".into(),
+                "-i".into(),
+                "--name".into(),
+                name.clone(),
+                "-v".into(),
+                format!("{}:/out", dir.display()),
+                image.into(),
+                "{cmd}".into(),
+            ]),
+            ..InvokeOptions::default()
+        };
+        let run = invoke(&v, "", &opts).unwrap();
+        assert!(run.timed_out);
+        let inspect = Command::new("docker")
+            .args(["container", "inspect", &name])
+            .output()
+            .unwrap();
+        assert!(
+            !inspect.status.success(),
+            "container {name} survived timeout"
+        );
+        let marker = dir.join("marker");
+        let before = std::fs::read(&marker).expect("fixture wrote marker before timeout");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            before,
+            "orphan container still writes"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Output larger than a pipe buffer must not deadlock the poll loop.

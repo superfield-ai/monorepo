@@ -479,10 +479,68 @@ fn docker_wrapper_prepared(
     config: &forge_core::SandboxConfig,
     workdir: &Path,
 ) -> Result<Vec<String>, String> {
+    if config.docker_args.iter().any(|arg| arg == "--name" || arg.starts_with("--name=")) {
+        return Err("agent sandbox docker_args cannot set --name; workctl owns the container name for timeout recovery".to_string());
+    }
     let iso = GitIsolation::plan(workdir)?;
-    let argv = docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())?;
+    // A deterministic name is the durable handle for this worktree's agent
+    // container. It exists before `docker run` starts and survives a killed
+    // workctl process. Reconcile it before replacing the shadow git tree.
+    let name = agent_container_name(workdir);
+    reconcile_agent_container(&name)?;
+    let mut argv = docker_argv(config, Path::new(&iso.worktree), &iso.volume_specs())?;
+    let owner = std::process::id();
+    let started = crate::process_start_time(owner).unwrap_or_default();
+    let insert_at = argv.len() - 2; // image, then {cmd}
+    argv.splice(insert_at..insert_at, [
+        "--name".to_string(), name,
+        "--label".to_string(), format!("workctl.owner_pid={owner}"),
+        "--label".to_string(), format!("workctl.owner_start={started}"),
+    ]);
     iso.materialise()?;
     Ok(argv)
+}
+
+fn agent_container_name(workdir: &Path) -> String {
+    // Stable across controller restarts and independent of RandomState's
+    // process seed. Docker names only need to be unique on this host.
+    let mut hash = 0xcbf29ce484222325_u64;
+    for byte in workdir.as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+    format!("workctl-agent-{hash:016x}")
+}
+
+fn reconcile_agent_container(name: &str) -> Result<(), String> {
+    reconcile_agent_container_with(name, "docker")
+}
+
+fn reconcile_agent_container_with(name: &str, docker: &str) -> Result<(), String> {
+    let inspect = std::process::Command::new(docker)
+        .args(["container", "inspect", "--format", "{{index .Config.Labels \"workctl.owner_pid\"}}|{{index .Config.Labels \"workctl.owner_start\"}}", name])
+        .output()
+        .map_err(|e| format!("cannot inspect agent container {name}: {e}"))?;
+    if !inspect.status.success() {
+        let stderr = String::from_utf8_lossy(&inspect.stderr);
+        if stderr.contains("No such container") || stderr.contains("No such object") {
+            return Ok(());
+        }
+        return Err(format!("cannot inspect agent container {name}: {}", stderr.trim()));
+    }
+    let labels = String::from_utf8_lossy(&inspect.stdout);
+    let (pid, started) = labels.trim().split_once('|').ok_or_else(|| format!("agent container {name} has no readable owner identity"))?;
+    let pid = pid.parse::<u32>().map_err(|_| format!("agent container {name} has no readable owner pid"))?;
+    if crate::process_matches(pid, if started.is_empty() { None } else { Some(started) }) {
+        return Err(format!("agent container {name} is still owned by live process {pid}; refusing a second writer"));
+    }
+    let removed = std::process::Command::new(docker)
+        .args(["container", "rm", "--force", name])
+        .output()
+        .map_err(|e| format!("cannot remove abandoned agent container {name}: {e}"))?;
+    if !removed.status.success() {
+        return Err(format!("cannot remove abandoned agent container {name}: {}", String::from_utf8_lossy(&removed.stderr).trim()));
+    }
+    Ok(())
 }
 
 /// Bring whatever the agent committed inside the sandbox back into the real
@@ -507,6 +565,10 @@ fn import_sandbox_work(workdir: &Path) -> Result<(), String> {
     let Some(iso) = prepared_isolation(workdir) else {
         return Ok(());
     };
+    // Never read or import a shadow repository while its container may still
+    // be changing refs. A failed Docker stop must remain a hard boundary even
+    // in the batch path, which imports after the vendor policy returns.
+    reconcile_agent_container(&agent_container_name(workdir))?;
     let (lines, imported) = import_and_report(&iso);
     for line in lines {
         println!("{}", line);
@@ -1285,4 +1347,3 @@ fn credential_exposure_note(config: &forge_core::SandboxConfig) -> Vec<String> {
         names, network
     )]
 }
-

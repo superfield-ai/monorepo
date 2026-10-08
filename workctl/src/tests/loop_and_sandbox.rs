@@ -275,6 +275,7 @@
         let worked = run_batch(&mut db, &db_path, &args, &ids, TEST_CALLER, &execs);
 
         assert_eq!(worked.worked.len(), 3, "all three should have run");
+        assert_eq!(worked.syncable.len(), 3, "all three completed cleanly");
         assert!(
             worked.outcome.succeeded(),
             "and a round in which everything worked reports success"
@@ -310,6 +311,29 @@
         // A round that dispatched nobody because the vendor does not exist is
         // not a round in which every agent worked.
         assert_eq!(worked.outcome.exit_code(), REFUSED);
+    }
+
+    #[test]
+    fn failed_vendor_round_is_not_syncable() {
+        let store = TempStore::new("batch-failed-vendor-no-sync");
+        let db_path = store.path();
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        register_test_flow(&mut db);
+        db.vendor_register(
+            "broken",
+            "sh",
+            vec!["-c".into(), "exit 1".into()],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+        let args = LoopArgs { worktree: false, ..loop_args("broken", "test-flow") };
+        let report = run_batch(&mut db, &db_path, &args, &["auth".to_string()], TEST_CALLER, &ExecutionStore::at(&db_path));
+        assert_eq!(report.worked, vec!["auth"]);
+        assert!(report.syncable.is_empty(), "failed vendor must not trigger forge sync");
+        assert!(!report.outcome.succeeded());
     }
 
     /// A feature that cannot be prepared must not stop the rest of the batch.
@@ -1863,6 +1887,55 @@
     }
 
 
+
+#[test]
+fn agent_container_recovery_refuses_live_owner_and_removes_dead_owner() {
+    let image = "forge-agent-opencode:latest";
+    let available = std::process::Command::new("docker")
+        .args(["image", "inspect", image])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !available {
+        eprintln!("skipping Docker recovery integration: {image} is not installed");
+        return;
+    }
+    let name = format!("workctl-recovery-{}", std::process::id());
+    let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+    let pid = std::process::id();
+    let started = process_start_time(pid).unwrap();
+    let started_container = std::process::Command::new("docker")
+        .args(["run", "-d", "--name", &name, "--label", &format!("workctl.owner_pid={pid}"),
+               "--label", &format!("workctl.owner_start={started}"), image, "sh", "-c", "sleep 30"])
+        .output().unwrap();
+    assert!(started_container.status.success(), "{}", String::from_utf8_lossy(&started_container.stderr));
+    let refused = reconcile_agent_container(&name).unwrap_err();
+    assert!(refused.contains("live process"), "{refused}");
+    let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+
+    let orphan = std::process::Command::new("docker")
+        .args(["run", "-d", "--name", &name, "--label", "workctl.owner_pid=4294967295",
+               "--label", "workctl.owner_start=dead", image, "sh", "-c", "sleep 30"])
+        .output().unwrap();
+    assert!(orphan.status.success(), "{}", String::from_utf8_lossy(&orphan.stderr));
+    reconcile_agent_container(&name).unwrap();
+    let inspect = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+    assert!(!inspect.status.success(), "orphan {name} survived reconciliation");
+}
+
+#[test]
+fn failed_docker_removal_blocks_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("workctl-stop-failure-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let docker = dir.join("fake-docker");
+    std::fs::write(&docker, "#!/bin/sh\ncase \"$*\" in\n  *inspect*) printf '4294967295|dead\\n'; exit 0;;\n  *rm*) echo 'injected stop failure' >&2; exit 1;;\nesac\n").unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = reconcile_agent_container_with("workctl-agent-fixture", docker.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("injected stop failure"), "{error}");
+    let _ = std::fs::remove_dir_all(dir);
+}
 
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_50b80272() {

@@ -318,6 +318,7 @@
             sandbox: None,
             steps: 1,
             finished: false,
+            failed: false,
             stopped: false,
         }];
         let stopped = renew_claims_or_stop(&mut db, &db_path, &mut items, TEST_CALLER, &execs);
