@@ -248,9 +248,11 @@ pub enum Commands {
         branch_name: String,
         #[arg(long, default_value = "proposed")]
         status: FeatureStatus,
-        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        /// One criterion per flag. Repeat the flag for multiple criteria.
+        #[arg(long, allow_hyphen_values = true)]
         acceptance_criteria: Vec<String>,
-        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        /// One test step per flag. Repeat the flag for multiple steps.
+        #[arg(long, allow_hyphen_values = true)]
         test_plan: Vec<String>,
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         agent_handoff: String,
