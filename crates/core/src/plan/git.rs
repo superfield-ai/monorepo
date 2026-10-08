@@ -1036,12 +1036,25 @@ fn materialise(store: &Path, published: &Published, desired: &BTreeMap<PathBuf, 
 /// contended `index.lock` costs a few short retries and then a printed note
 /// telling the human the one command that fixes it.
 fn adopt_into_the_checkouts_index(store: &Path, published: &Published) {
-    let touched: Vec<&PathBuf> = published.paths().collect();
-    let Ok(names) = touched
-        .iter()
-        .map(|path| self::arg(path))
-        .collect::<Result<Vec<&str>, String>>()
-    else {
+    let touched: Vec<PathBuf> = published.paths().cloned().collect();
+    refresh_checkout_index(store, &touched);
+}
+
+/// Set the checkout's own index entries for `paths` to what `HEAD` now holds,
+/// touching nothing else in the index or the working tree. See
+/// [`adopt_into_the_checkouts_index`] for why this exists and why it is best
+/// effort: it is the one post-commit refresh every plumbing commit path in
+/// this crate runs — ordinary saves through [`commit`], CI results through
+/// [`super::results::write_step_result`] — so a path committed through a
+/// private index never sits in `git status` as a staged deletion plus an
+/// untracked file, which a plain `git commit` in the store would turn into
+/// the record's removal from `HEAD`.
+///
+/// Callers must already hold the plan lock ([`super::lock::hold`]) and have
+/// landed their `update-ref`: the refresh reads `HEAD`, so running it before
+/// the compare-and-swap has succeeded would adopt somebody else's tip.
+pub(super) fn refresh_checkout_index(store: &Path, paths: &[PathBuf]) {
+    let Ok(names) = pathspec(paths) else {
         return;
     };
     if names.is_empty() {
