@@ -301,7 +301,7 @@ fn dispatch_one_unit(db_path: std::path::PathBuf, feature_id: String, cfg: Dispa
             ),
         };
     }
-    if !round.worked.contains(&feature_id) {
+    if !round.syncable.contains(&feature_id) {
         return DispatchOutcome::NoProgress("the agent round did not complete cleanly".to_string());
     }
     // `workctl-claim-execution-map`: the round's own renewal found the claim
@@ -375,12 +375,9 @@ fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Resu
 enum TimeoutOutcome<T> {
     /// The work finished within the timeout.
     Done(T),
-    /// It did not — the spawned thread is still running in the background.
-    /// Rust has no portable way to force a thread to stop; the caller treats
-    /// this as "move on", not "it is gone", and the thread is left to finish
-    /// (or not) on its own. Its eventual result, if any, is sent into a
-    /// channel nobody is listening to any more and simply dropped.
-    TimedOut,
+    /// The worker may still be running. The completion flag keeps its feature
+    /// out of selection until the thread has actually stopped.
+    TimedOut(std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// `shutdown` was set while waiting — the caller should stop, not retry.
     Interrupted,
 }
@@ -399,14 +396,23 @@ fn run_with_timeout<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> TimeoutOutcome<T> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let worker_running = std::sync::Arc::clone(&running);
     std::thread::spawn(move || {
+        struct Finished(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Finished {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _finished = Finished(worker_running);
         let _ = tx.send(f());
     });
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return TimeoutOutcome::TimedOut;
+            return TimeoutOutcome::TimedOut(running);
         }
         let poll = remaining.min(CONTINUOUS_POLL_INTERVAL);
         match rx.recv_timeout(poll) {
@@ -417,7 +423,7 @@ fn run_with_timeout<T: Send + 'static>(
                 // has no `panic!` in its own body, so this would mean a bug
                 // in something it calls, and it is exactly the kind of
                 // single-feature failure this loop must survive.
-                return TimeoutOutcome::TimedOut;
+                return TimeoutOutcome::TimedOut(running);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
@@ -830,6 +836,10 @@ fn run_continuous(
     let mut retry_state: HashMap<String, RetryState> = HashMap::new();
     let mut needs_operator: HashMap<String, String> = HashMap::new();
     let mut no_progress: HashMap<String, u32> = HashMap::new();
+    // A timed-out Rust thread cannot be killed. Keep its feature excluded
+    // until the thread has ended; the durable runtime record excludes it
+    // from other processes while this controller is alive.
+    let mut active_dispatches: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>> = HashMap::new();
     let mut units_done: u32 = 0;
     let mut idle_cycles: u32 = 0;
     let mut trouble = CommandOutcome::ok();
@@ -862,13 +872,50 @@ fn run_continuous(
             }
         }
 
+        let finished: Vec<String> = active_dispatches
+            .iter()
+            .filter(|(_, running)| !running.load(std::sync::atomic::Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in finished {
+            active_dispatches.remove(&id);
+            let park_ctx = ParkCtx {
+                db,
+                execs: &execution_store,
+                parking: &parking,
+                base_secs: cfg.idle_timeout.as_secs().max(1),
+                probe_secs: cfg.park_probe.as_secs().max(1),
+            };
+            record_no_progress(
+                &AbandonCtx {
+                    db_path,
+                    execs: &execution_store,
+                    cooldown_secs: cfg.cooldown.as_secs(),
+                    park: &park_ctx,
+                },
+                &id,
+                "exceeded the per-unit-of-work timeout".to_string(),
+                &mut no_progress,
+                &mut needs_operator,
+                cfg.max_stalls,
+                &mut on_event,
+            );
+        }
+
+        // The ordinary retry exclusion is also a strict same-process guard:
+        // a still-running timed-out thread cannot be offered again even when
+        // a parking record's probe or backoff would otherwise admit it.
+        let mut selection_retries = retry_state.clone();
+        for id in active_dispatches.keys() {
+            selection_retries.insert(id.clone(), RetryState { attempts: 0, retry_after: u64::MAX });
+        }
         let now = now_secs();
         let Some(feature_id) = pick_candidate(
             db,
             caller,
             now,
             &needs_operator,
-            &retry_state,
+            &selection_retries,
             &execution_store,
             &parking,
         ) else {
@@ -925,7 +972,7 @@ fn run_continuous(
                 on_event(&ContinuousEvent::ShuttingDown);
                 break;
             }
-            TimeoutOutcome::TimedOut => {
+            TimeoutOutcome::TimedOut(running) => {
                 on_event(&ContinuousEvent::Stalled {
                     id: feature_id.clone(),
                     timeout_secs: cfg.work_timeout.as_secs(),
@@ -936,20 +983,15 @@ fn run_continuous(
                 // record should see that it is known to have stalled, not
                 // just that it has not checked in *yet*.
                 let _ = execution_store.mark_stalled(&feature_id);
-                record_no_progress(
-                    &AbandonCtx {
-                        db_path,
-                        execs: &execution_store,
-                        cooldown_secs: cfg.cooldown.as_secs(),
-                        park: &park_ctx,
-                    },
+                park_feature(
+                    &park_ctx,
                     &feature_id,
-                    "exceeded the per-unit-of-work timeout".to_string(),
-                    &mut no_progress,
-                    &mut needs_operator,
-                    cfg.max_stalls,
+                    ParkReason::Busy,
+                    "timed-out dispatch is still running; waiting for its runtime to stop",
+                    now_secs(),
                     &mut on_event,
                 );
+                active_dispatches.insert(feature_id.clone(), running);
             }
             TimeoutOutcome::Done(DispatchOutcome::TakenByAnother) => {
                 // Not a failure of this process — another caller's claim

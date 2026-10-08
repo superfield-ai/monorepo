@@ -458,7 +458,8 @@ impl ExecutionStore {
                 }
                 if existing.owner != owner {
                     let in_cooldown = existing.cooldown_until.is_some_and(|until| now < until);
-                    let checkpoint_fresh = existing.worker_dead_at.is_none()
+                    let runtime_dead = existing.runtime.as_ref().is_some_and(|rt| rt.liveness() == Liveness::Dead);
+                    let checkpoint_fresh = !runtime_dead && existing.worker_dead_at.is_none()
                         && now.saturating_sub(existing.last_checkpoint_at) < stall_timeout_secs;
                     if in_cooldown || checkpoint_fresh {
                         return false;

@@ -9,6 +9,26 @@
     /// unset variable.
     const TEST_CALLER: &str = "test-caller";
 
+    #[test]
+    fn workctl_uses_the_forges_node_qualified_claim_identity() {
+        let store = TempStore::new("claim-identity");
+        let key = store.dir().join("node.key");
+        let (node, _) = forge_core::node::create(&key, "workctl test node").unwrap();
+        let mut config = forge_core::config::Config::default();
+        config.node_key_path.value = key;
+        config.agent_name.value = "worker".to_string();
+        let mut db = Database::new();
+        db.set_config(config);
+        let caller = caller_identity(&db);
+        assert_eq!(caller, format!("{}/worker", node.id));
+        db.add_feature(work_feature());
+        claim_feature(&mut db, "auth", &caller, now_secs());
+        assert_eq!(db.features["auth"].claimed_by.as_deref(), Some(caller.as_str()));
+        assert!(matches!(forge_core::claim_state(&db.features["auth"], now_secs()), forge_core::ClaimState::Held { by, .. } if by == caller));
+        forge_core::release_claim(db.get_feature_mut("auth").unwrap());
+        assert!(db.features["auth"].claimed_by.is_none());
+    }
+
     const TEST_FLOW_YAML: &str = r#"
 name: test-flow
 steps:
@@ -1745,6 +1765,34 @@ steps:
             TEST_CALLER,
         );
         assert!(db.features["auth"].claimed_by.is_none());
+    }
+
+    #[test]
+    fn failed_vendor_skips_forge_sync_and_releases_its_claim() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = TempStore::new("failed-vendor-no-sync");
+        let db_path = store.path();
+        let log = store.dir().join("forge-calls");
+        let forge = store.dir().join("fake-forgectl");
+        std::fs::write(&forge, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        let flow = forge_flow::parse_flow_yaml("name: failing\nsteps:\n  - id: call\n    prompt: fail\n    expect: text\n").unwrap();
+        db.register_flow("failing", &flow.name, None, "", flow.steps);
+        db.vendor_register("broken", "false", vec![], PromptDelivery::Stdin, VendorOutput::Text, None).unwrap();
+        let outcome = run_work(&mut db, &db_path, WorkArgs {
+            vendor: "broken".into(), flow: "failing".into(), feature: Some("auth".into()),
+            sync: true, forge: forge.display().to_string(), worktree: false,
+            allow_unsandboxed: true, max_steps: 1, timeout: 3, verbose: false, dry_run: false,
+        }, TEST_CALLER);
+        assert!(!outcome.succeeded(), "vendor exhaustion must reach the caller");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("--version"));
+        assert!(!calls.contains("sync-all"), "failed agent work must not run CI: {calls}");
+        let saved = Database::load(&db_path).unwrap();
+        assert!(saved.features["auth"].claimed_by.is_none());
     }
 
     #[test]

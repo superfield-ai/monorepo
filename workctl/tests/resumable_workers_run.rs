@@ -560,9 +560,9 @@ fn two_racing_supervisors_agree_on_exactly_one_owner() {
     // work — the surviving evidence of exactly-once assignment, independent
     // of which process happened to print `dispatching` first.
     if let Some(owner) = fx.execution_store().owner_for("auth") {
-        assert_eq!(
-            owner, winner,
-            "the surviving execution record must name the actual winner"
+        assert!(
+            owner.rsplit('/').next() == Some(winner),
+            "the surviving execution record must name the actual winner: {owner}"
         );
     }
 }

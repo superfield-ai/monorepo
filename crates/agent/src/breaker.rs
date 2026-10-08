@@ -124,6 +124,9 @@ pub fn classify_error(message: &str) -> FailureClass {
         "failed to open vendor",
         "failed to write prompt",
         "failed to poll vendor",
+        "cannot stop sandbox container",
+        "cannot verify sandbox container",
+        "may still be running after its client exited",
     ]) {
         return FailureClass::Engineering;
     }
@@ -411,6 +414,10 @@ mod tests {
         );
         assert_eq!(
             classify_error("working directory does not exist: /x"),
+            FailureClass::Engineering
+        );
+        assert_eq!(
+            classify_error("cannot stop sandbox container workctl-agent-1: daemon unavailable"),
             FailureClass::Engineering
         );
         assert_eq!(

@@ -638,7 +638,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             timeout,
             verbose,
             dry_run,
-        } => run_work(
+        } => {
+            let caller = caller_identity(db);
+            run_work(
             db,
             db_path,
             WorkArgs {
@@ -654,8 +656,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 verbose,
                 dry_run,
             },
-            &caller_identity(),
-        ),
+            &caller,
+        )
+        },
         Commands::Loop {
             vendor,
             flow,
@@ -669,7 +672,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             max_steps,
             timeout,
             verbose,
-        } => run_loop(
+        } => {
+            let caller = caller_identity(db);
+            run_loop(
             db,
             db_path,
             LoopArgs {
@@ -686,8 +691,9 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 timeout,
                 verbose,
             },
-            &caller_identity(),
-        ),
+            &caller,
+        )
+        },
         Commands::Run {
             vendor,
             flow,
@@ -764,7 +770,8 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 return CommandOutcome::ok();
             }
             let shutdown = install_sigterm_handler();
-            run_continuous(db, db_path, cfg, &caller_identity(), shutdown, print_continuous_event)
+            let caller = caller_identity(db);
+            run_continuous(db, db_path, cfg, &caller, shutdown, print_continuous_event)
         }
     }
 }

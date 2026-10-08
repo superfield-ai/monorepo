@@ -475,12 +475,9 @@
             .unwrap()
             .to_string();
         cfg.work_timeout = Duration::from_secs(1);
-        // One timeout is enough to exclude "stuck" from reselection (see
-        // `record_no_progress`, which a per-unit timeout feeds exactly like
-        // a no-progress agent round) — without this, `pick_candidate` would
-        // keep re-offering whichever of the two `select_next` ranks first,
-        // and the other would never be reached within any small `--limit`.
-        cfg.max_stalls = 1;
+        // A timeout must exclude the first dispatch while its thread is
+        // still alive, even before the no-progress budget is exhausted.
+        cfg.max_stalls = 2;
         cfg.idle_timeout = Duration::from_millis(50);
         cfg.max_idle = Some(5);
 
@@ -506,6 +503,15 @@
                 |e| matches!(e, ContinuousEvent::Dispatching { id } if id == "healthy"),
             ),
             "the healthy feature must still be dispatched in the same run: {:?}",
+            events
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, ContinuousEvent::Dispatching { id } if id == "stuck"))
+                .count(),
+            1,
+            "a timed-out worker must not be dispatched again while it is still running: {:?}",
             events
         );
     }
