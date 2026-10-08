@@ -13,24 +13,24 @@ Each product's canonical documents live in its own `docs/` folder. Search them b
 
 ## The loop
 
-Run every command from the repository root unless noted. `show-plan` also prints these steps.
+Plan features are developed through `workctl`. The coordinator does not hand-write feature code. The coordinator picks the feature, runs `workctl`, reads the result, then checks merge readiness and merges.
+
+Run every command from the repository root. Put `~/superfield/ctl/target/release` and `~/.bun/bin` on `PATH`. The pinned ctl build is `018a8f1`.
 
 ```sh
-F=~/superfield/ctl/target/release/forgectl
-$F show-plan                         # what is ready, in pick order
-$F show-feature <id>                 # criteria, test plan, handoff
-$F claim <id>
-$F ensure-worktree <id>              # creates ~/tmp/superfield-worktrees/monorepo/wt-<id>
-# implement with tests, then commit on the feature branch inside the worktree
-PATH=~/.bun/bin:$PATH bash scripts/ci-gates.sh fast    # inside the worktree
-$F sync-all <id>                     # from the main checkout, never from the worktree
-$F check-merge-ready <id>
-$F merge-feature <id> --no-push
+export PATH=~/superfield/ctl/target/release:~/.bun/bin:$PATH
+forgectl show-plan                   # what is ready, in pick order
+forgectl show-feature <id>           # criteria, test plan, handoff
+workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox --timeout 3600
+forgectl check-merge-ready <id>
+forgectl merge-feature <id> --no-push
 ```
 
-- `sync-all` runs the CI gates in the CI image through flowd. Run from a worktree, it records a pass under that branch's config, and `merge-feature` then refuses.
+- `workctl work` claims the feature, creates `~/tmp/superfield-worktrees/monorepo/wt-<id>`, drives the agent through the `develop-feature` flow in `ci/workctl-flows/`, and commits on the feature branch. `--sync` then runs the CI gates in the CI image through flowd and records the result on the feature.
+- Read the agent's reply before you merge. `DONE` names the commit and the files. `BLOCKED` names an owner decision or a ctl change. A blocked feature is not merged. Record the decision in the canonical document, or file the ctl feature, then run `workctl work` again.
+- Run `sync-all` only from the main checkout, never from a worktree. Run from a worktree, it records a pass under that branch's config, and `merge-feature` then refuses.
 - The coordinator merges any feature that passes the gates. The owner does not review work.
-- Always merge with `--no-push`. Pushing to GitHub is a backup, and flowd's push key does not load here. Run `git push origin main` by hand when you can. A failed push never blocks a merge.
+- Always merge with `--no-push`. Pushing to GitHub is a backup, and flowd's push key does not load here. `merge-feature` lands the merge even when the push key is unusable. The push stays pending, and `forgectl backup` retries it. Run `git push origin main` by hand when you can. A failed push never blocks a merge.
 - Status comes from git and CI. Never set it by hand. `set-status` takes only `wontfix`.
 - flowd runs as the systemd user unit `flowd.service` under the developer's uid, so all evidence is advisory. Say so in the feature record.
 - `scripts/ci-gates.sh fast` does not run `cargo test`. `full` does.
@@ -46,15 +46,7 @@ $F merge-feature <id> --no-push
 
 File any forgectl, workctl, or flowd defect as a feature in ctl's plan. Run ctl's own forgectl from `~/superfield/ctl` and add the feature to the `consumer-findings` group. Pin the root cause in ctl's code first. Give the feature criteria, a test plan with a defeat run, and a handoff that names files and lines.
 
-Known defects, with the workaround to use until each fix lands:
-
-| Defect                                                                                                     | Workaround                                                                                                                                                                              | ctl feature                           |
-| ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| `add-feature` splits `--acceptance-criteria` and `--test-plan` at every comma                              | Add the feature without criteria, then use `set-criteria` with one `--criterion` per item and `set-test-plan` with one `--step` per item                                                | `add-feature-comma-split`             |
-| `set-criteria` leaves an old `legacy-acceptance-criteria` checklist in place                               | If every item is still pending, replace the `checklist:` block with `checklist: []` in the feature's YAML file under `~/superfield/monorepo.plan/features/`, then commit only that file | `set-criteria-stale-legacy-checklist` |
-| Recording a CI result leaves the plan store's git index behind, so new CI records show as staged deletions | Never commit the whole index in the plan store. Commit only your own paths: `git commit -m "..." -- features/<file>.yaml`                                                               | `ci-result-leaves-store-index-stale`  |
-
-Remove a row once its ctl feature merges and the monorepo pins a ctl build that contains it.
+Until the fix lands, note the workaround in the feature's handoff in this plan. Remove the note once the monorepo pins a ctl build that contains the fix.
 
 ## Rules that must hold
 
