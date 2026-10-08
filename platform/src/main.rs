@@ -1,6 +1,7 @@
 //! Platform development server. The API edge runs on melt-http. It spawns a Git worker as a
 //! separate process and reaches it over melt-quic with mutual TLS. The worker holds no token.
 
+mod claims;
 mod discovery;
 mod edge;
 mod keys;
@@ -76,19 +77,29 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    let registry = match registry::options_from_env() {
-        Some(opts) => Some(Arc::new(
-            tokio::task::spawn_blocking(move || registry::Registry::open(opts))
+    let (registry, challenges) = match registry::options_from_env() {
+        Some(opts) => {
+            // A second read of the same settings: ConnectOptions is not Clone.
+            let pool = melt_pg::Pool::new(
+                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                4,
+            );
+            let registry = tokio::task::spawn_blocking(move || registry::Registry::open(opts))
                 .await?
-                .map_err(|e| format!("worker refuses to start: {e}"))?,
-        )),
-        None => None,
+                .map_err(|e| format!("worker refuses to start: {e}"))?;
+            (
+                Some(Arc::new(registry)),
+                Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
+            )
+        }
+        None => (None, None),
     };
     let config = worker::Config {
         root: data_root().await?,
         git_backend: git_backend_path().await?,
         registry,
         pairing_ttl: pairing::ttl_from_env()?,
+        challenges,
     };
     worker::run(config, &bundle).await
 }

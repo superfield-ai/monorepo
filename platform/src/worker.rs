@@ -21,6 +21,8 @@ pub struct Config {
     pub registry: Option<Arc<Registry>>,
     /// How long an unclaimed pairing address lives, in seconds.
     pub pairing_ttl: u64,
+    /// One-time claim and session challenges. Present exactly when `registry` is.
+    pub challenges: Option<Arc<melt_auth::challenge::ChallengeStore>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -65,6 +67,8 @@ async fn handle(config: Arc<Config>, call: Call) {
         "git.backend" => git_backend(&config, call).await,
         "pairing.register" => pairing_op(&config, call, true).await,
         "pairing.lookup" => pairing_op(&config, call, false).await,
+        "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
+        | "agent.get" => claims_op(&config, call).await,
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
@@ -121,9 +125,33 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
         Ok(Ok(State::Unknown)) => (404, 0),
         _ => (500, 0),
     };
+    let claims = if config.challenges.is_some() {
+        "claims"
+    } else {
+        ""
+    };
     let _ = call
-        .respond(status, format!("{address}\n{expires_at}").as_bytes())
+        .respond(
+            status,
+            format!("{address}\n{expires_at}\n{claims}").as_bytes(),
+        )
         .await;
+}
+
+async fn claims_op(config: &Config, mut call: Call) {
+    let Ok(body) = call.read_body(4096).await else {
+        return;
+    };
+    let op = call.head.op.clone();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let (registry, challenges) = (config.registry.clone(), config.challenges.clone());
+    let answer = tokio::task::spawn_blocking(move || {
+        let store = registry.as_deref().zip(challenges.as_deref());
+        crate::claims::handle(&op, &body, store)
+    })
+    .await
+    .unwrap_or(crate::claims::Answer(500, String::new()));
+    let _ = call.respond(answer.0, answer.1.as_bytes()).await;
 }
 
 async fn repo_create(config: &Config, mut call: Call) {

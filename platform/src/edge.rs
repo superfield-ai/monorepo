@@ -106,8 +106,16 @@ pub fn auth_layer(bootstrap: &str, verifier: Arc<Verifier>) -> Middleware {
 }
 
 fn is_open(path: &str) -> bool {
-    matches!(path, "/" | "/health" | "/v1/pairings" | discovery::PATH)
-        || path.strip_prefix('/').is_some_and(pairing::is_address)
+    matches!(
+        path,
+        "/" | "/health"
+            | "/v1/pairings"
+            | "/v1/claims/challenges"
+            | "/v1/claims"
+            | "/v1/sessions/challenges"
+            | "/v1/sessions"
+            | discovery::PATH
+    ) || path.strip_prefix('/').is_some_and(pairing::is_address)
 }
 
 /// 403 unless the verified token carries `scope`.
@@ -145,7 +153,8 @@ fn trace_of(req: &Request) -> TraceContext {
 
 pub fn router(api: Arc<Api>) -> Router {
     let (a, b, c, d) = (api.clone(), api.clone(), api.clone(), api.clone());
-    let (e, f) = (api.clone(), api);
+    let (e, f, g, h) = (api.clone(), api.clone(), api.clone(), api.clone());
+    let (i, j, k) = (api.clone(), api.clone(), api);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
         .get("/", |_| async {
@@ -156,6 +165,15 @@ pub fn router(api: Arc<Api>) -> Router {
         .post("/v1/tokens", move |req| mint_token(d.clone(), req))
         .post("/v1/repos", move |req| create_repo(a.clone(), req))
         .post("/v1/pairings", move |req| register_pairing(e.clone(), req))
+        .post("/v1/claims/challenges", move |req| {
+            claim_challenge(g.clone(), req)
+        })
+        .post("/v1/claims", move |req| claim_submit(h.clone(), req))
+        .post("/v1/sessions/challenges", move |req| {
+            session_challenge(i.clone(), req)
+        })
+        .post("/v1/sessions", move |req| session_submit(j.clone(), req))
+        .get("/v1/me", move |req| me(k.clone(), req))
         .get("/git/*path", move |req| git(b.clone(), req))
         .post("/git/*path", move |req| git(c.clone(), req))
         .get("/:address", move |req| pairing_page(f.clone(), req))
@@ -224,13 +242,241 @@ fn expired(req: &Request) -> Response {
     }
 }
 
+/// One call to any worker op. Returns its status and body.
+async fn worker_call(
+    api: &Api,
+    op: &str,
+    body: &str,
+    trace: &TraceContext,
+) -> Option<(u16, String)> {
+    let mut call = api.link.start(op, trace).await.ok()?;
+    call.request().write_all(body.as_bytes()).await.ok()?;
+    call.finish_request().ok()?;
+    let status = call.status().await.ok()?;
+    let reply = call.response().read_to_end(4096).await.ok()?;
+    Some((status, String::from_utf8(reply).ok()?))
+}
+
+/// The scope a claimed agent's session carries: it may read its own principal and nothing else yet.
+/// Repository scopes arrive with tenant-scoped ingress.
+pub const SCOPE_AGENT_SELF: &str = "agent:self";
+const SESSION_SECS: u64 = 3600;
+
+async fn json_body(req: Request) -> Option<serde_json::Value> {
+    let collected = Limited::new(req.body, 4096).collect().await.ok()?;
+    serde_json::from_slice(&collected.to_bytes()).ok()
+}
+
+fn field<'a>(doc: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    doc.get(name)?.as_str().filter(|v| !v.contains('\n'))
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    json(status, &serde_json::json!({ "error": code }))
+}
+
+fn worker_down() -> Response {
+    error(StatusCode::BAD_GATEWAY, "worker_unavailable")
+}
+
+/// What a signer needs: the challenge bytes and the prefix its signature covers.
+fn challenge_reply(id_name: &str, reply: &str) -> Response {
+    let mut parts = reply.split('\n');
+    let (Some(id), Some(exp), Some(message)) = (parts.next(), parts.next(), parts.next()) else {
+        return worker_down();
+    };
+    json(
+        StatusCode::CREATED,
+        &serde_json::json!({
+            id_name: id,
+            "expires_at": exp.parse::<u64>().unwrap_or(0),
+            "message": message,
+            "signature": {
+                "algorithm": "ES256",
+                "encoding": "64-byte r || s, low S, base64url",
+                "covers": "domain followed by the decoded message",
+                "domain": base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, melt_cred::ccsd::SIGN_DOMAIN),
+            },
+        }),
+    )
+}
+
+fn issue_session(api: &Api, agent_id: &str, status: StatusCode) -> Response {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let issue = IssueRequest::new(TokenKind::Agent, agent_id, SESSION_SECS, now)
+        .scopes(&[SCOPE_AGENT_SELF]);
+    match api.issuer.issue(&issue) {
+        Ok((token, claims)) => json(
+            status,
+            &serde_json::json!({
+                "principal": { "agent_id": agent_id },
+                "session": { "token": token, "expires_at": claims.exp, "scopes": claims.scopes },
+            }),
+        ),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "session_unavailable"),
+    }
+}
+
+/// `POST /v1/claims/challenges` with `{"pairing_address": "..", "public_key": ".."}`.
+async fn claim_challenge(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let (Some(address), Some(key)) = (field(&doc, "pairing_address"), field(&doc, "public_key"))
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "pairing_address_and_public_key_required",
+        );
+    };
+    let body = format!("{}\n{address}\n{key}", api.origin);
+    match worker_call(&api, "claim.challenge", &body, &trace).await {
+        Some((201, reply)) => challenge_reply("claim_id", &reply),
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
+        Some((410, _)) => error(StatusCode::GONE, "pairing_address_expired"),
+        Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
+        Some((400, _)) => error(
+            StatusCode::BAD_REQUEST,
+            "invalid_pairing_address_or_public_key",
+        ),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/claims` with `{"claim_id": "..", "public_key": "..", "signature": ".."}`. The first valid claim
+/// binds the address and gets a session. A repeat names the principal and gets no credential.
+async fn claim_submit(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let (Some(id), Some(key), Some(sig)) = (
+        field(&doc, "claim_id"),
+        field(&doc, "public_key"),
+        field(&doc, "signature"),
+    ) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "claim_id_public_key_and_signature_required",
+        );
+    };
+    match worker_call(&api, "claim.submit", &format!("{id}\n{key}\n{sig}"), &trace).await {
+        Some((201, agent)) => issue_session(&api, &agent, StatusCode::CREATED),
+        Some((409, reply)) if reply.starts_with("replay") => {
+            let agent = reply.split_once('\n').map(|(_, a)| a);
+            json(
+                StatusCode::CONFLICT,
+                &serde_json::json!({ "error": "claim_already_completed", "agent_id": agent }),
+            )
+        }
+        Some((409, _)) => error(StatusCode::CONFLICT, "conflicting_key"),
+        Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
+        Some((410, _)) => error(StatusCode::GONE, "expired"),
+        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/sessions/challenges` with `{"public_key": ".."}`, for an agent that has claimed before.
+async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let Some(key) = field(&doc, "public_key") else {
+        return error(StatusCode::BAD_REQUEST, "public_key_required");
+    };
+    match worker_call(
+        &api,
+        "session.challenge",
+        &format!("{}\n{key}", api.origin),
+        &trace,
+    )
+    .await
+    {
+        Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
+        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key"),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/sessions` with `{"challenge_id": "..", "public_key": "..", "signature": ".."}`.
+async fn session_submit(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let (Some(id), Some(key), Some(sig)) = (
+        field(&doc, "challenge_id"),
+        field(&doc, "public_key"),
+        field(&doc, "signature"),
+    ) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "challenge_id_public_key_and_signature_required",
+        );
+    };
+    match worker_call(
+        &api,
+        "session.submit",
+        &format!("{id}\n{key}\n{sig}"),
+        &trace,
+    )
+    .await
+    {
+        Some((200, agent)) => issue_session(&api, &agent, StatusCode::CREATED),
+        Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
+        Some((410, _)) => error(StatusCode::GONE, "expired"),
+        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `GET /v1/me`: the principal behind an agent session.
+async fn me(api: Arc<Api>, req: Request) -> Response {
+    if let Some(denied) = require_scope(&req, SCOPE_AGENT_SELF) {
+        return denied;
+    }
+    let Some(sub) = req.ctx.claims.as_ref().map(|c| c.sub.clone()) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    match worker_call(&api, "agent.get", &sub, &trace_of(&req)).await {
+        Some((200, reply)) => {
+            let p: Vec<&str> = reply.split('\n').collect();
+            let [id, address, key, created] = p.as_slice() else {
+                return worker_down();
+            };
+            json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "agent_id": id,
+                    "pairing_address": address,
+                    "public_key": key,
+                    "claimed_at": created,
+                }),
+            )
+        }
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
+        _ => worker_down(),
+    }
+}
+
 /// One call to a pairing op on the worker. Returns its status, address, and expiry.
 async fn pairing_call(
     api: &Api,
     op: &str,
     body: &str,
     trace: &TraceContext,
-) -> Option<(u16, String, u64)> {
+) -> Option<(u16, String, u64, bool)> {
     let mut call = api.link.start(op, trace).await.ok()?;
     call.request().write_all(body.as_bytes()).await.ok()?;
     call.finish_request().ok()?;
@@ -238,13 +484,14 @@ async fn pairing_call(
     let reply = call.response().read_to_end(1024).await.ok()?;
     // A refusal carries no address. Only a live answer must parse.
     let reply = String::from_utf8(reply).unwrap_or_default();
-    let parsed = reply
-        .split_once('\n')
-        .and_then(|(a, t)| Some((a.to_string(), t.parse().ok()?)));
-    match (status, parsed) {
+    let mut lines = reply.split('\n');
+    let address = lines.next().unwrap_or("").to_string();
+    let expires_at = lines.next().and_then(|t| t.parse::<u64>().ok());
+    let claims = lines.next() == Some("claims");
+    match (status, expires_at) {
         (200 | 201, None) => None,
-        (_, Some((address, expires_at))) => Some((status, address, expires_at)),
-        (_, None) => Some((status, String::new(), 0)),
+        (_, Some(t)) => Some((status, address, t, claims)),
+        (_, None) => Some((status, String::new(), 0, false)),
     }
 }
 
@@ -260,7 +507,7 @@ async fn register_pairing(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::BAD_REQUEST, "public_key is required");
     };
     match pairing_call(&api, "pairing.register", &key, &trace).await {
-        Some((code @ (200 | 201), address, expires_at)) => json(
+        Some((code @ (200 | 201), address, expires_at, _)) => json(
             StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
             &serde_json::json!({
                 "address": address,
@@ -268,11 +515,11 @@ async fn register_pairing(api: Arc<Api>, req: Request) -> Response {
                 "expires_at": expires_at,
             }),
         ),
-        Some((410, _, _)) => json(
+        Some((410, ..)) => json(
             StatusCode::GONE,
             &serde_json::json!({ "error": "pairing_address_expired" }),
         ),
-        Some((400, _, _)) => text(StatusCode::BAD_REQUEST, "public_key is not a P-256 point"),
+        Some((400, ..)) => text(StatusCode::BAD_REQUEST, "public_key is not a P-256 point"),
         _ => text(StatusCode::BAD_GATEWAY, "pairing unavailable"),
     }
 }
@@ -286,9 +533,9 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::NOT_FOUND, "not found");
     }
     match pairing_call(&api, "pairing.lookup", &address, &trace_of(&req)).await {
-        Some((200, address, expires_at)) => {
+        Some((200, address, expires_at, claims)) => {
             let url = format!("{}/{address}", api.origin);
-            let doc = pairing::discovery_for(&api.origin, &address, expires_at);
+            let doc = pairing::discovery_for(&api.origin, &address, expires_at, claims);
             let mut res = if wants_json(&req) {
                 json(StatusCode::OK, &doc)
             } else {
@@ -302,8 +549,8 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
             );
             res
         }
-        Some((410, _, _)) => expired(&req),
-        Some((404, _, _)) => text(StatusCode::NOT_FOUND, "not found"),
+        Some((410, ..)) => expired(&req),
+        Some((404, ..)) => text(StatusCode::NOT_FOUND, "not found"),
         _ => text(StatusCode::BAD_GATEWAY, "pairing unavailable"),
     }
 }

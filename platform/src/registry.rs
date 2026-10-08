@@ -111,6 +111,131 @@ impl Registry {
         })
     }
 
+    /// Whether an address can still be claimed: live and not yet claimed by anyone.
+    pub fn claimable(&self, address: &str, now: u64) -> Result<Claimable, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select expires_at, claimed_by is not null from pairings where address = $1",
+                &[Some(address)],
+            )?;
+            let Some(row) = r.rows.first() else {
+                return Ok(Claimable::Unknown);
+            };
+            if row[1].as_deref() == Some("t") {
+                return Ok(Claimable::Claimed);
+            }
+            let expires_at: u64 = row[0].as_deref().and_then(|v| v.parse().ok()).unwrap_or(0);
+            Ok(if now >= expires_at {
+                Claimable::Expired
+            } else {
+                Claimable::Yes
+            })
+        })
+    }
+
+    /// Remember which address and key a claim challenge is for.
+    pub fn record_claim(
+        &self,
+        claim_id: &str,
+        address: &str,
+        public_key: &str,
+    ) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into claims (claim_id, pairing_address, public_key) values ($1::uuid, $2, $3)",
+                &[Some(claim_id), Some(address), Some(public_key)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The address and key a claim challenge was issued for.
+    pub fn claim_target(&self, claim_id: &str) -> Result<Option<(String, String)>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select pairing_address, public_key from claims where claim_id = $1::uuid",
+                &[Some(claim_id)],
+            )?;
+            Ok(r.rows
+                .first()
+                .and_then(|row| Some((row[0].clone()?, row[1].clone()?))))
+        })
+    }
+
+    /// Bind the address to a new agent, in one statement: the address must still be live and unclaimed.
+    /// Returns the agent ID, or why it could not be bound.
+    pub fn complete_claim(
+        &self,
+        agent_id: &str,
+        address: &str,
+        public_key: &str,
+        now: u64,
+    ) -> Result<ClaimOutcome, PgError> {
+        let n = now.to_string();
+        let bound = self.with(|c| {
+            c.query(
+                "with p as (
+                    update pairings set claimed_by = $1::uuid, claimed_at = now()
+                    where address = $2 and claimed_by is null and expires_at > $4::bigint
+                    and not exists (select 1 from agents where public_key = $3)
+                    returning address
+                )
+                insert into agents (agent_id, public_key, pairing_address)
+                select $1::uuid, $3, address from p
+                returning agent_id",
+                &[Some(agent_id), Some(address), Some(public_key), Some(&n)],
+            )
+        })?;
+        if !bound.rows.is_empty() {
+            return Ok(ClaimOutcome::Claimed(agent_id.to_string()));
+        }
+        // Why not: the same key already holds it, another key does, or it expired.
+        let holder = self.with(|c| {
+            c.query(
+                "select agent_id::text, public_key, pairing_address from agents where pairing_address = $1 or public_key = $2",
+                &[Some(address), Some(public_key)],
+            )
+        })?;
+        if let Some(row) = holder.rows.first() {
+            let id = row[0].clone().unwrap_or_default();
+            return Ok(
+                if row[1].as_deref() == Some(public_key) && row[2].as_deref() == Some(address) {
+                    ClaimOutcome::AlreadyYours(id)
+                } else {
+                    ClaimOutcome::Conflict
+                },
+            );
+        }
+        Ok(ClaimOutcome::Expired)
+    }
+
+    /// The agent that holds `public_key`.
+    pub fn agent_by_key(&self, public_key: &str) -> Result<Option<String>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select agent_id::text from agents where public_key = $1",
+                &[Some(public_key)],
+            )?;
+            Ok(r.rows.first().and_then(|row| row[0].clone()))
+        })
+    }
+
+    /// `(pairing_address, public_key, created_at)` for an agent.
+    pub fn agent(&self, agent_id: &str) -> Result<Option<(String, String, String)>, PgError> {
+        if uuid_shape(agent_id).is_none() {
+            return Ok(None);
+        }
+        self.with(|c| {
+            let r = c.query(
+                "select pairing_address, public_key, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') from agents where agent_id = $1::uuid",
+                &[Some(agent_id)],
+            )?;
+            Ok(r.rows
+                .first()
+                .and_then(|row| Some((row[0].clone()?, row[1].clone()?, row[2].clone()?))))
+        })
+    }
+
     pub fn exists(&self, owner: &str, name: &str) -> Result<bool, PgError> {
         self.with(|c| {
             let r = c.query(
@@ -120,4 +245,32 @@ impl Registry {
             Ok(!r.rows.is_empty())
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claimable {
+    Yes,
+    Claimed,
+    Expired,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    Claimed(String),
+    /// This key already holds this address: the claim was completed before.
+    AlreadyYours(String),
+    /// Another key holds this address, or this key already holds another one.
+    Conflict,
+    Expired,
+}
+
+/// A UUID's canonical text shape, so a bad ID never reaches a `::uuid` cast as an error.
+pub fn uuid_shape(text: &str) -> Option<()> {
+    let ok = text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    ok.then_some(())
 }

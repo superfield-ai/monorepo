@@ -137,10 +137,17 @@ pub fn lookup_on_disk(root: &Path, address: &str) -> Result<State, std::io::Erro
 }
 
 /// The per-pairing discovery document: the origin document plus this address, its URL, and its expiry.
-pub fn discovery_for(origin: &str, address: &str, expires_at: u64) -> serde_json::Value {
+/// `claims` says whether this server takes claims now; the origin document always says it does not.
+pub fn discovery_for(
+    origin: &str,
+    address: &str,
+    expires_at: u64,
+    claims: bool,
+) -> serde_json::Value {
     let mut doc: serde_json::Value = serde_json::from_str(crate::discovery::DOCUMENT)
         .expect("the origin document is valid JSON");
     doc["document"] = "pairing".into();
+    doc["claim"]["available"] = claims.into();
     doc["pairing"] = serde_json::json!({
         "address": address,
         "url": format!("{origin}/{address}"),

@@ -186,14 +186,15 @@ fn only_the_versioned_document_is_open_and_other_methods_and_paths_fail() {
     );
     assert_eq!(status(&request(p, "GET", "/.well-known/", None)), 401);
 
-    // The document says the claim routes are not available yet, and the edge agrees: an unauthenticated claim
-    // attempt is refused rather than answered.
+    // The origin document never promises claims, because the origin cannot know whether a database is
+    // configured. The claim routes are open and need no token, and an empty claim is refused, never answered.
+    // tests/claims.rs covers a server that takes claims.
     let doc: serde_json::Value =
         serde_json::from_str(body(&request(p, "GET", PATH, None))).unwrap();
     assert_eq!(doc["claim"]["available"], false);
     let challenge = doc["claim"]["challenge_path"].as_str().unwrap();
     let submit = doc["claim"]["submit_path"].as_str().unwrap();
-    assert_eq!(status(&request(p, "POST", challenge, None)), 401);
-    assert_eq!(status(&request(p, "POST", submit, None)), 401);
+    assert_eq!(status(&request(p, "POST", challenge, None)), 400);
+    assert_eq!(status(&request(p, "POST", submit, None)), 400);
     let _ = std::fs::remove_dir_all(&dir);
 }

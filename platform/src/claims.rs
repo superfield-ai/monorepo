@@ -1,0 +1,230 @@
+//! The worker's side of claim and session proof of possession (`platform/docs/onboarding.md`, section 2).
+//!
+//! A claim binds a live, unclaimed pairing address to an agent that proves it holds a P-256 key. The
+//! challenge comes from `melt-auth`'s one-time challenge store and binds the origin, the protocol version,
+//! the pairing address, the public key, and the claim ID. The agent's CCSD daemon signs its domain prefix
+//! followed by the challenge bytes. The first valid claim wins. A repeat of a completed claim is refused
+//! with the recorded principal and no new credential. A session challenge lets a claimed agent prove
+//! possession again later.
+//!
+//! The worker records the principal. It holds no signing key, so the edge issues the session token.
+//!
+//! Operations, all plain text separated by newlines:
+//! - `claim.challenge`: `origin\naddress\npublic_key` -> 201 `claim_id\nexpires_at\nmessage`; 404 unknown
+//!   address; 410 expired; 409 already claimed; 400 bad input.
+//! - `claim.submit`: `claim_id\npublic_key\nsignature` -> 201 `agent_id`; 409 `replay\nagent_id` for a
+//!   completed claim or `conflict` when another key holds the address; 401 bad proof; 410 expired.
+//! - `session.challenge`: `origin\npublic_key` -> 201 `challenge_id\nexpires_at\nmessage`; 404 no agent.
+//! - `session.submit`: `challenge_id\npublic_key\nsignature` -> 200 `agent_id`; 401 bad proof; 410 expired.
+//! - `agent.get`: `agent_id` -> 200 `agent_id\naddress\npublic_key\ncreated_at`; 404.
+//!
+//! Every operation answers 503 when the worker has no database, and 500 when the store fails.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use melt_auth::challenge::{ChallengeError, ChallengeStore};
+use melt_cred::ccsd::SIGN_DOMAIN;
+
+use crate::pairing;
+use crate::registry::{uuid_shape, ClaimOutcome, Claimable, Registry};
+
+/// How long a claim or session challenge lives.
+pub const CHALLENGE_TTL_SECS: u64 = 120;
+/// The protocol version bound into every challenge.
+pub const PROTOCOL_VERSION: &str = "1";
+
+/// One operation's answer.
+pub struct Answer(pub u16, pub String);
+
+fn answer(status: u16, body: impl Into<String>) -> Answer {
+    Answer(status, body.into())
+}
+
+fn proof_failure(e: ChallengeError) -> Answer {
+    match e {
+        ChallengeError::Expired => answer(410, "expired"),
+        ChallengeError::Replayed => answer(409, "replay"),
+        ChallengeError::StoreUnavailable(_) | ChallengeError::Unavailable => answer(500, ""),
+        ChallengeError::Malformed
+        | ChallengeError::Unknown
+        | ChallengeError::KeyMismatch
+        | ChallengeError::HighS
+        | ChallengeError::BadSignature => answer(401, ""),
+    }
+}
+
+fn origin_ok(origin: &str) -> bool {
+    (origin.starts_with("https://") || origin.starts_with("http://"))
+        && origin.len() <= 256
+        && !origin.contains(['\n', '\r', ' '])
+}
+
+/// Dispatch one operation. Blocking: run it off the async threads.
+pub fn handle(op: &str, body: &str, store: Option<(&Registry, &ChallengeStore)>) -> Answer {
+    let Some((reg, challenges)) = store else {
+        return answer(503, "claims need the database");
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    let result = match (op, lines.as_slice()) {
+        ("claim.challenge", [origin, address, key]) => {
+            claim_challenge(reg, challenges, origin, address, key)
+        }
+        ("claim.submit", [id, key, sig]) => claim_submit(reg, challenges, id, key, sig),
+        ("session.challenge", [origin, key]) => session_challenge(reg, challenges, origin, key),
+        ("session.submit", [id, key, sig]) => session_submit(reg, challenges, id, key, sig),
+        ("agent.get", [id]) => agent_get(reg, id),
+        _ => Ok(answer(400, "")),
+    };
+    result.unwrap_or_else(|_| answer(500, ""))
+}
+
+type Result<T> = std::result::Result<T, melt_pg::PgError>;
+
+fn claim_challenge(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    origin: &str,
+    address: &str,
+    key: &str,
+) -> Result<Answer> {
+    let Some(raw) = pairing::parse_public_key(key) else {
+        return Ok(answer(400, ""));
+    };
+    if !pairing::is_address(address) || !origin_ok(origin) {
+        return Ok(answer(400, ""));
+    }
+    match reg.claimable(address, pairing::now())? {
+        Claimable::Yes => {}
+        Claimable::Claimed => return Ok(answer(409, "claimed")),
+        Claimable::Expired => return Ok(answer(410, "expired")),
+        Claimable::Unknown => return Ok(answer(404, "")),
+    }
+    let context = format!(
+        "superfield-claim\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}"
+    );
+    let issued = match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
+        Ok(c) => c,
+        Err(e) => return Ok(proof_failure(e)),
+    };
+    reg.record_claim(&issued.id, address, key)?;
+    Ok(answer(
+        201,
+        format!(
+            "{}\n{}\n{}",
+            issued.id,
+            issued.expires_at,
+            URL_SAFE_NO_PAD.encode(&issued.message)
+        ),
+    ))
+}
+
+fn decode_parts(key: &str, sig: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    Some((
+        pairing::parse_public_key(key)?,
+        URL_SAFE_NO_PAD.decode(sig.trim()).ok()?,
+    ))
+}
+
+fn claim_submit(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    id: &str,
+    key: &str,
+    sig: &str,
+) -> Result<Answer> {
+    let Some((raw, signature)) = decode_parts(key, sig) else {
+        return Ok(answer(400, ""));
+    };
+    if uuid_shape(id).is_none() {
+        return Ok(answer(401, ""));
+    }
+    let Some((address, claimed_key)) = reg.claim_target(id)? else {
+        return Ok(answer(401, ""));
+    };
+    match challenges.verify(id, &raw, SIGN_DOMAIN, &signature) {
+        Ok(()) => {}
+        Err(ChallengeError::Replayed) => {
+            // A completed claim keeps its outcome: name the principal, issue nothing.
+            return Ok(match reg.agent_by_key(&claimed_key)? {
+                Some(agent) if claimed_key == key => answer(409, format!("replay\n{agent}")),
+                _ => answer(409, "replay"),
+            });
+        }
+        Err(e) => return Ok(proof_failure(e)),
+    }
+    let agent_id = uuid::Uuid::new_v4().to_string();
+    Ok(
+        match reg.complete_claim(&agent_id, &address, key, pairing::now())? {
+            ClaimOutcome::Claimed(id) => answer(201, id),
+            ClaimOutcome::AlreadyYours(id) => answer(409, format!("replay\n{id}")),
+            ClaimOutcome::Conflict => answer(409, "conflict"),
+            ClaimOutcome::Expired => answer(410, "expired"),
+        },
+    )
+}
+
+fn session_challenge(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    origin: &str,
+    key: &str,
+) -> Result<Answer> {
+    let Some(raw) = pairing::parse_public_key(key) else {
+        return Ok(answer(400, ""));
+    };
+    if !origin_ok(origin) {
+        return Ok(answer(400, ""));
+    }
+    let Some(agent) = reg.agent_by_key(key)? else {
+        return Ok(answer(404, ""));
+    };
+    let context =
+        format!("superfield-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}");
+    Ok(
+        match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
+            Ok(c) => answer(
+                201,
+                format!(
+                    "{}\n{}\n{}",
+                    c.id,
+                    c.expires_at,
+                    URL_SAFE_NO_PAD.encode(&c.message)
+                ),
+            ),
+            Err(e) => proof_failure(e),
+        },
+    )
+}
+
+fn session_submit(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    id: &str,
+    key: &str,
+    sig: &str,
+) -> Result<Answer> {
+    let Some((raw, signature)) = decode_parts(key, sig) else {
+        return Ok(answer(400, ""));
+    };
+    // A claim challenge is not a session challenge, even for the same key.
+    if reg.claim_target(id).ok().flatten().is_some() {
+        return Ok(answer(401, ""));
+    }
+    if let Err(e) = challenges.verify(id, &raw, SIGN_DOMAIN, &signature) {
+        return Ok(match e {
+            ChallengeError::Replayed => answer(401, ""),
+            other => proof_failure(other),
+        });
+    }
+    Ok(match reg.agent_by_key(key)? {
+        Some(agent) => answer(200, agent),
+        None => answer(401, ""),
+    })
+}
+
+fn agent_get(reg: &Registry, id: &str) -> Result<Answer> {
+    Ok(match reg.agent(id)? {
+        Some((address, key, created)) => answer(200, format!("{id}\n{address}\n{key}\n{created}")),
+        None => answer(404, ""),
+    })
+}
