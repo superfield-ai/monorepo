@@ -6,6 +6,7 @@ publish = false
 description = "Hosted entry point for Superfield repositories and workloads"
 
 [dependencies]
+base64 = "0.23.1"
 bytes = "1"
 http = "1"
 http-body-util = { version = "0.1", features = ["channel"] }
@@ -17,6 +18,7 @@ melt-quic = { path = "../melt/crates/melt-quic" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 serde_json = "1"
+sha2 = "0.11.0"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]

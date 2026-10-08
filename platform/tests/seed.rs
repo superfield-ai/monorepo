@@ -277,7 +277,60 @@ fn registry_lives_in_postgres_and_the_worker_refuses_an_unseeded_database() {
     // A version mismatch also stops the worker.
     drop(api);
     conn(&pg, "seeded")
-        .batch_execute("update schema_meta set version = 2")
+        .batch_execute("update schema_meta set version = 999")
         .unwrap();
     assert!(start_api(&pg, "seeded").is_none());
+}
+
+#[test]
+fn pairings_live_in_postgres_and_keep_their_first_expiry() {
+    use base64::Engine as _;
+    let pg = melt_runtime::testpg::start();
+    new_db(&pg, "pairing");
+    assert!(seed(&pg, "pairing").status.success());
+    let api = start_api(&pg, "pairing").expect("API starts on a seeded database");
+    let key = melt_auth::token::generate_signing_key().unwrap();
+    let raw = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+    let public = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+    let body = format!("{{\"public_key\":\"{public}\"}}");
+    let post = || {
+        request(
+            api.port,
+            &format!(
+                "POST /v1/pairings HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+    let first = post();
+    assert!(first.starts_with("HTTP/1.1 201"), "{first}");
+    let second = post();
+    assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+    let rows = conn(&pg, "pairing")
+        .query("select address, expires_at from pairings", &[])
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    let address = rows[0][0].clone().unwrap();
+    let expires_at = rows[0][1].clone().unwrap();
+    assert!(
+        first.contains(&address) && second.contains(&expires_at),
+        "{second}"
+    );
+    // The page is served from the row.
+    let page = request(
+        api.port,
+        &format!("GET /{address} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAccept: application/json\r\n\r\n"),
+    );
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    // Once expired in the store, the address is refused.
+    conn(&pg, "pairing")
+        .batch_execute("update pairings set expires_at = 1")
+        .unwrap();
+    let gone = request(
+        api.port,
+        &format!("GET /{address} HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAccept: application/json\r\n\r\n"),
+    );
+    assert!(gone.starts_with("HTTP/1.1 410"), "{gone}");
+    assert!(post().starts_with("HTTP/1.1 410"));
 }

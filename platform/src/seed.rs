@@ -16,7 +16,7 @@
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 /// Advisory lock key, so two seeds never run at once.
 const LOCK_KEY: i64 = 7_101_001;
@@ -54,6 +54,12 @@ begin
             check (name ~ '^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$');
     end if;
 end $$;
+create table if not exists pairings (
+    address text primary key check (address ~ '^[A-Za-z0-9_-]{{43}}$'),
+    public_key text not null,
+    expires_at bigint not null,
+    created_at timestamptz not null default now()
+);
 insert into schema_meta (id, version) values (true, {v})
     on conflict (id) do update set version = excluded.version;
 commit;
