@@ -117,7 +117,7 @@ The Blueprint commit is local to the `blueprint` repository. Pushing it notifies
 
 ### Two forgectl instances
 
-`ctl` runs its own forgectl instance and its own plan, `ctl.plan`, to manage ctl's work. This repository runs a separate instance with its own plan directory. The two never share state, never import each other's features, and never overlap in scope. A finding about the harness that comes out of this repository's loop is filed as a feature in ctl's plan by ctl's own process, not copied between plans. A change that needs work on both sides is two features, one in each plan.
+`ctl` runs its own forgectl instance and its own plan, `ctl.plan`, to manage ctl's work. This repository runs a separate instance with its own plan directory. The two never share state, never import each other's features, and never overlap in scope. A finding about the harness that comes out of this repository's loop is filed directly as a feature in ctl's plan, in its `consumer-findings` group, by running ctl's own forgectl from `~/superfield/ctl`. Decided 8 October 2026. It is never copied between plans. A change that needs work on both sides is two features, one in each plan.
 
 ### Agent vendor
 
