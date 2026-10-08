@@ -164,10 +164,27 @@ impl Ccsd {
     fn start() -> Ccsd {
         let dir = Dir::new("ccsd");
         let socket = dir.0.join("ccsd.sock");
-        let uid = std::fs::metadata(&dir.0).unwrap().uid();
+        let child = Ccsd::spawn(&socket);
+        Ccsd {
+            child,
+            socket,
+            _dir: dir,
+        }
+    }
+
+    /// Stop the daemon and start a fresh one on the same socket. The fresh one holds no keys.
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket);
+        self.child = Ccsd::spawn(&self.socket);
+    }
+
+    fn spawn(socket: &Path) -> Child {
+        let uid = std::fs::metadata(socket.parent().unwrap()).unwrap().uid();
         let mut child = Command::new(ccsd_bin())
             .arg("--socket")
-            .arg(&socket)
+            .arg(socket)
             .arg("--allow-uid")
             .arg(uid.to_string())
             .stdin(Stdio::null())
@@ -182,11 +199,7 @@ impl Ccsd {
             assert!(started.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ccsd {
-            child,
-            socket,
-            _dir: dir,
-        }
+        child
     }
 }
 
@@ -408,4 +421,171 @@ fn sf_refuses_an_expired_address_and_a_server_without_claims() {
     let out = sf(&["pair", &url], &ccsd.socket, &state);
     assert_refused(&out, "does not take claims");
     assert!(!state.exists());
+}
+
+fn read_state(state: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(state).unwrap()).unwrap()
+}
+
+/// Mark the stored session expired, the way the clock would. The file keeps its mode.
+fn expire(state: &Path) {
+    let mut doc = read_state(state);
+    doc["expires_at"] = 1.into();
+    std::fs::write(state, doc.to_string()).unwrap();
+    assert_eq!(mode(state), 0o600);
+}
+
+fn key_id(saved: &serde_json::Value) -> [u8; 16] {
+    URL_SAFE_NO_PAD
+        .decode(saved["key_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn sf_renews_an_expired_session_with_the_ccsd_key() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(Some((&pg, "cli_renew")));
+    let ccsd = Ccsd::start();
+    let home = Dir::new("home");
+    let state = home.0.join("sf").join("session.json");
+    let (address, url) = browser_pairing(api.port);
+    assert!(sf(&["pair", &url], &ccsd.socket, &state).status.success());
+    let first = read_state(&state);
+    let agent = first["agent_id"].as_str().unwrap().to_string();
+
+    // whoami renews an expired session on its own, and says so in one line.
+    expire(&state);
+    let who = sf(&["whoami"], &ccsd.socket, &state);
+    assert!(who.status.success(), "{}", stderr(&who));
+    assert_eq!(
+        stderr(&who).trim_end().lines().count(),
+        1,
+        "{}",
+        stderr(&who)
+    );
+    assert!(stderr(&who).contains("renewed"), "{}", stderr(&who));
+    let me: serde_json::Value = serde_json::from_str(stdout(&who).trim()).unwrap();
+    assert_eq!(me["agent_id"], agent.as_str());
+    assert_eq!(me["pairing_address"], address.as_str());
+
+    // The state file holds the new session, still owner-only, still without key material.
+    let renewed = read_state(&state);
+    let token = renewed["token"].as_str().unwrap().to_string();
+    assert_ne!(renewed["token"], first["token"]);
+    assert!(renewed["expires_at"].as_u64().unwrap() > 1);
+    assert_eq!(renewed["agent_id"], first["agent_id"]);
+    assert_eq!(renewed["key_id"], first["key_id"]);
+    assert_eq!(mode(&state), 0o600);
+    assert_eq!(mode(state.parent().unwrap()), 0o700);
+    let mut keys: Vec<&str> = renewed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["agent_id", "expires_at", "key_id", "origin", "token"]
+    );
+    assert_no_private_key(&renewed.to_string().replace(&token, ""));
+    assert!(!stdout(&who).contains(&token) && !stderr(&who).contains(&token));
+    let (status, body) = http(api.port, "GET", "/v1/me", Some(&token), "");
+    assert_eq!(status, 200, "{body}");
+
+    // sf login renews now, even before expiry.
+    let login = sf(&["login"], &ccsd.socket, &state);
+    assert!(login.status.success(), "{}", stderr(&login));
+    assert!(stdout(&login).contains(&agent), "{}", stdout(&login));
+    assert!(!stdout(&login).contains(&token));
+    let again = read_state(&state);
+    assert_ne!(again["token"], renewed["token"]);
+    let (status, _) = http(
+        api.port,
+        "GET",
+        "/v1/me",
+        Some(again["token"].as_str().unwrap()),
+        "",
+    );
+    assert_eq!(status, 200);
+
+    // A session challenge binds what sf checks, and Platform refuses it the second time.
+    let mut client = CcsdClient::connect(&ccsd.socket, Duration::from_secs(10)).unwrap();
+    let key = client.inspect_key(&key_id(&again)).unwrap();
+    let public_key = URL_SAFE_NO_PAD.encode(key.public_key);
+    let body = serde_json::json!({ "public_key": public_key }).to_string();
+    let (status, c) = http(api.port, "POST", "/v1/sessions/challenges", None, &body);
+    assert_eq!(status, 201, "{c}");
+    let c: serde_json::Value = serde_json::from_str(&c).unwrap();
+    let message = URL_SAFE_NO_PAD
+        .decode(c["message"].as_str().unwrap())
+        .unwrap();
+    let context = format!(
+        "superfield-session\norigin={}\nprotocol=1\nagent={agent}",
+        api.origin()
+    );
+    assert!(
+        message
+            .windows(context.len())
+            .any(|w| w == context.as_bytes()),
+        "{}",
+        String::from_utf8_lossy(&message)
+    );
+    let sig = URL_SAFE_NO_PAD.encode(client.sign(&key.key_id, &message).unwrap());
+    let submit = serde_json::json!({
+        "challenge_id": c["challenge_id"], "public_key": public_key, "signature": sig,
+    })
+    .to_string();
+    assert_eq!(http(api.port, "POST", "/v1/sessions", None, &submit).0, 201);
+    let (status, body) = http(api.port, "POST", "/v1/sessions", None, &submit);
+    assert_eq!(status, 401, "{body}");
+
+    // An agent Platform no longer knows: both commands say to pair again.
+    Connection::connect(&opts(&pg, "cli_renew"))
+        .unwrap()
+        .batch_execute(&format!("delete from agents where agent_id = '{agent}'"))
+        .unwrap();
+    let kept = std::fs::read_to_string(&state).unwrap();
+    assert_refused(&sf(&["login"], &ccsd.socket, &state), "Pair again");
+    assert_refused(&sf(&["whoami"], &ccsd.socket, &state), "Pair again");
+    expire(&state);
+    let out = sf(&["whoami"], &ccsd.socket, &state);
+    assert_refused(&out, "no longer knows this agent");
+    assert!(stderr(&out).contains("renewal failed"), "{}", stderr(&out));
+    // A failed renewal keeps the stored session as it was.
+    let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(read_state(&state)["token"], kept["token"]);
+}
+
+#[test]
+fn sf_says_to_pair_again_when_ccsd_lost_the_key() {
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(Some((&pg, "cli_lost_key")));
+    let mut ccsd = Ccsd::start();
+    let home = Dir::new("home");
+    let state = home.0.join("sf").join("session.json");
+    let (_, url) = browser_pairing(api.port);
+    assert!(sf(&["pair", &url], &ccsd.socket, &state).status.success());
+
+    // A fresh daemon on the same socket does not hold the key that claimed.
+    ccsd.restart();
+    let before = std::fs::read_to_string(&state).unwrap();
+    let out = sf(&["login"], &ccsd.socket, &state);
+    assert_refused(&out, "no longer holds the key");
+    assert!(stderr(&out).contains("Pair again"), "{}", stderr(&out));
+    assert!(stderr(&out).contains(&ccsd.socket.display().to_string()));
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), before);
+
+    expire(&state);
+    let out = sf(&["whoami"], &ccsd.socket, &state);
+    assert_refused(&out, "renewal failed");
+    assert!(stderr(&out).contains("Pair again"), "{}", stderr(&out));
+    assert_no_private_key(&stderr(&out));
+
+    // Without a daemon at all, renewal names the socket.
+    drop(ccsd);
+    let gone = home.0.join("no-ccsd.sock");
+    assert_refused(&sf(&["login"], &gone, &state), &gone.display().to_string());
 }
