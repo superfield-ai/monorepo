@@ -1,7 +1,7 @@
 # Agent Ensure-Feature Registry
 
 Registry of shipped product capabilities and the shell commands that prove they
-still work. Run the relevant verify commands before opening any PR. Never delete
+still work. Run the relevant verify commands before merging any feature. Never delete
 entries.
 
 ---
