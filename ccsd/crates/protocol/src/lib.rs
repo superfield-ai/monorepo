@@ -21,18 +21,22 @@
 //! | 1    | `Ping`  | client → daemon  | byte string, echoed in the reply       |
 //! | 2    | `Pong`  | daemon → client  | the byte string of the matching `Ping` |
 //! | 16   | `KeyCreate` | client → daemon | empty byte string                  |
-//! | 17   | `KeyInfo`   | daemon → client | array `[key_id, public_key]`       |
+//! | 17   | `KeyInfo`   | daemon → client | array `[key_id, public_key]`; key is a 65-byte SEC1 point |
 //! | 18   | `KeyInspect`| client → daemon | `key_id`, 16 bytes                 |
 //! | 19   | `KeySign`   | client → daemon | array `[key_id, message]`          |
-//! | 20   | `Signature` | daemon → client | 64-byte Ed25519 signature          |
+//! | 20   | `Signature` | daemon → client | 64-byte ECDSA P-256 `r || s`, low S |
 //! | 127  | `Error` | daemon → client  | unsigned integer [`ErrorCode`]         |
 //!
-//! The key messages serve proof of possession. `KeyCreate` makes an Ed25519
-//! key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
+//! The key messages serve proof of possession. `KeyCreate` makes an ECDSA
+//! P-256 key owned by the creating peer's UID and answers `KeyInfo`. `KeyInspect`
 //! answers `KeyInfo` for a key the peer owns. `KeySign` signs
 //! [`SIGN_DOMAIN`] followed by `message` and answers `Signature`. The
 //! private key never leaves the daemon. A key is usable only by its owner:
 //! any other peer gets [`ErrorCode::Unauthorized`].
+//!
+//! Version 1 first shipped Ed25519 keys. It was amended to ECDSA P-256 on
+//! 8 October 2026, before any client existed, to match the signing profile in
+//! `ccsd/docs/adr/0001-approval-protocol.md`.
 //!
 //! A reply carries the request ID of the request it answers. An `Error` sent
 //! before a request could be decoded carries the all-zero request ID.
@@ -76,9 +80,10 @@ const DECODER_RECURSION_LIMIT: usize = 64;
 
 /// Length of a key ID.
 pub const KEY_ID_LEN: usize = 16;
-/// Length of an Ed25519 public key.
-pub const PUBLIC_KEY_LEN: usize = 32;
-/// Length of an Ed25519 signature.
+/// Length of a P-256 public key as an uncompressed SEC1 point: `0x04 || x || y`.
+pub const PUBLIC_KEY_LEN: usize = 65;
+/// Length of an ECDSA P-256 signature as fixed `r || s`, normalized to low S.
+/// It verifies as JOSE `ES256` over [`SIGN_DOMAIN`] followed by the message.
 pub const SIGNATURE_LEN: usize = 64;
 /// Prefix of every signed byte string. It keeps a proof-of-possession
 /// signature from being valid in any other protocol, so `KeySign` is not a
