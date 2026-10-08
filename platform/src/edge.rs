@@ -117,6 +117,8 @@ fn is_open(path: &str) -> bool {
             | "/v1/claims"
             | "/v1/sessions/challenges"
             | "/v1/sessions"
+            | "/v1/recoveries/challenges"
+            | "/v1/recoveries"
             | discovery::PATH
             | release::STABLE_PATH
             | release::SIGNATURE_PATH
@@ -163,6 +165,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let (e, f, g, h) = (api.clone(), api.clone(), api.clone(), api.clone());
     let (i, j, k, l) = (api.clone(), api.clone(), api.clone(), api);
     let release = l.release.clone();
+    let (m, n) = (l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
@@ -183,6 +186,10 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/sessions", move |req| session_submit(j.clone(), req))
         .get("/v1/me", move |req| me(k.clone(), req))
+        .post("/v1/recoveries/challenges", move |req| {
+            recovery_challenge(m.clone(), req)
+        })
+        .post("/v1/recoveries", move |req| recovery_submit(n.clone(), req))
         .get(release::STABLE_PATH, move |_| {
             release_file(r1.clone(), |r| (r.manifest.clone(), "application/json"))
         })
@@ -310,6 +317,23 @@ fn expired(req: &Request) -> Response {
         html(
             StatusCode::GONE,
             "<!doctype html><title>Superfield</title><p>This pairing address has expired. Open the home page again to get a new one.</p>".into(),
+        )
+    }
+}
+
+fn revoked(req: &Request) -> Response {
+    if wants_json(req) {
+        json(
+            StatusCode::GONE,
+            &serde_json::json!({
+                "error": "pairing_address_revoked",
+                "message": "This pairing address was revoked by a recovery. Open the Superfield home page again to get a new one.",
+            }),
+        )
+    } else {
+        html(
+            StatusCode::GONE,
+            "<!doctype html><title>Superfield</title><p>This pairing address was revoked by a recovery. Open the home page again to get a new one.</p>".into(),
         )
     }
 }
@@ -513,6 +537,94 @@ async fn session_submit(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
+/// `POST /v1/recoveries/challenges` with `{"public_key": "..", "pairing_address": ".."}`. The key must be an
+/// enrolled agent's, and the address a live, unclaimed one from a new browser.
+async fn recovery_challenge(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let (Some(address), Some(key)) = (field(&doc, "pairing_address"), field(&doc, "public_key"))
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "pairing_address_and_public_key_required",
+        );
+    };
+    let body = format!("{}\n{address}\n{key}", api.origin);
+    match worker_call(&api, "recovery.challenge", &body, &trace).await {
+        Some((201, reply)) => challenge_reply("challenge_id", &reply),
+        Some((404, reply)) if reply == "agent" => error(StatusCode::NOT_FOUND, "unknown_agent"),
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
+        Some((410, _)) => error(StatusCode::GONE, "pairing_address_expired"),
+        Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
+        Some((400, _)) => error(
+            StatusCode::BAD_REQUEST,
+            "invalid_pairing_address_or_public_key",
+        ),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/recoveries` with `{"challenge_id": "..", "public_key": "..", "signature": ".."}`. Moves the agent
+/// to the new address and revokes its old one. A repeat names the recorded outcome and changes nothing.
+async fn recovery_submit(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let (Some(id), Some(key), Some(sig)) = (
+        field(&doc, "challenge_id"),
+        field(&doc, "public_key"),
+        field(&doc, "signature"),
+    ) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "challenge_id_public_key_and_signature_required",
+        );
+    };
+    let outcome = |reply: &str| {
+        let p: Vec<&str> = reply.split('\n').collect();
+        match p.as_slice() {
+            [agent, new, old] => Some(serde_json::json!({
+                "principal": { "agent_id": agent },
+                "pairing_address": new,
+                "revoked_address": old,
+            })),
+            _ => None,
+        }
+    };
+    match worker_call(
+        &api,
+        "recovery.submit",
+        &format!("{id}\n{key}\n{sig}"),
+        &trace,
+    )
+    .await
+    {
+        Some((200, reply)) => match outcome(&reply) {
+            Some(doc) => json(StatusCode::OK, &doc),
+            None => worker_down(),
+        },
+        Some((409, reply)) if reply.starts_with("replay") => {
+            let mut doc = reply
+                .split_once('\n')
+                .and_then(|(_, rest)| outcome(rest))
+                .unwrap_or_else(|| serde_json::json!({}));
+            doc["error"] = "recovery_already_completed".into();
+            json(StatusCode::CONFLICT, &doc)
+        }
+        Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
+        Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
+        Some((410, _)) => error(StatusCode::GONE, "expired"),
+        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
 /// `GET /v1/me`: the principal behind an agent session.
 async fn me(api: Arc<Api>, req: Request) -> Response {
     if let Some(denied) = require_scope(&req, SCOPE_AGENT_SELF) {
@@ -542,13 +654,23 @@ async fn me(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
-/// One call to a pairing op on the worker. Returns its status, address, and expiry.
+/// The third line of a pairing answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flag {
+    /// A live address on a server that takes claims.
+    Claims,
+    /// A refused address that a recovery revoked.
+    Revoked,
+    None,
+}
+
+/// One call to a pairing op on the worker. Returns its status, address, expiry, and flag.
 async fn pairing_call(
     api: &Api,
     op: &str,
     body: &str,
     trace: &TraceContext,
-) -> Option<(u16, String, u64, bool)> {
+) -> Option<(u16, String, u64, Flag)> {
     let mut call = api.link.start(op, trace).await.ok()?;
     call.request().write_all(body.as_bytes()).await.ok()?;
     call.finish_request().ok()?;
@@ -559,11 +681,15 @@ async fn pairing_call(
     let mut lines = reply.split('\n');
     let address = lines.next().unwrap_or("").to_string();
     let expires_at = lines.next().and_then(|t| t.parse::<u64>().ok());
-    let claims = lines.next() == Some("claims");
+    let flag = match lines.next() {
+        Some("claims") => Flag::Claims,
+        Some("revoked") => Flag::Revoked,
+        _ => Flag::None,
+    };
     match (status, expires_at) {
         (200 | 201, None) => None,
-        (_, Some(t)) => Some((status, address, t, claims)),
-        (_, None) => Some((status, String::new(), 0, false)),
+        (_, Some(t)) => Some((status, address, t, flag)),
+        (_, None) => Some((status, String::new(), 0, flag)),
     }
 }
 
@@ -587,6 +713,10 @@ async fn register_pairing(api: Arc<Api>, req: Request) -> Response {
                 "expires_at": expires_at,
             }),
         ),
+        Some((410, _, _, Flag::Revoked)) => json(
+            StatusCode::GONE,
+            &serde_json::json!({ "error": "pairing_address_revoked" }),
+        ),
         Some((410, ..)) => json(
             StatusCode::GONE,
             &serde_json::json!({ "error": "pairing_address_expired" }),
@@ -605,7 +735,8 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::NOT_FOUND, "not found");
     }
     match pairing_call(&api, "pairing.lookup", &address, &trace_of(&req)).await {
-        Some((200, address, expires_at, claims)) => {
+        Some((200, address, expires_at, flag)) => {
+            let claims = flag == Flag::Claims;
             let url = format!("{}/{address}", api.origin);
             let doc = pairing::discovery_for(
                 &api.origin,
@@ -627,6 +758,7 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
             );
             res
         }
+        Some((410, _, _, Flag::Revoked)) => revoked(&req),
         Some((410, ..)) => expired(&req),
         Some((404, ..)) => text(StatusCode::NOT_FOUND, "not found"),
         _ => text(StatusCode::BAD_GATEWAY, "pairing unavailable"),

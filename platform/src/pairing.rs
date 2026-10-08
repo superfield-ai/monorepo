@@ -79,6 +79,8 @@ pub enum State {
     /// Already registered and still live until the given time.
     Live(u64),
     Expired,
+    /// Revoked by a recovery. It never comes back, and its browser key never registers again.
+    Revoked,
     Unknown,
 }
 
@@ -151,6 +153,7 @@ pub fn discovery_for(
         .expect("the origin document is valid JSON");
     doc["document"] = "pairing".into();
     doc["claim"]["available"] = claims.into();
+    doc["recovery"]["available"] = claims.into();
     doc["cli"]["available"] = release.is_some().into();
     if let Some(r) = release {
         if let (Some(cli), serde_json::Value::Object(extra)) =

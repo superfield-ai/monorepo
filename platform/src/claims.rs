@@ -17,6 +17,14 @@
 //! - `session.challenge`: `origin\npublic_key` -> 201 `challenge_id\nexpires_at\nmessage`; 404 no agent.
 //! - `session.submit`: `challenge_id\npublic_key\nsignature` -> 200 `agent_id`; 401 bad proof; 410 expired.
 //! - `agent.get`: `agent_id` -> 200 `agent_id\naddress\npublic_key\ncreated_at`; 404.
+//! - `recovery.challenge`: `origin\naddress\npublic_key` -> 201 `challenge_id\nexpires_at\nmessage`; 404
+//!   `agent` when the key is not an enrolled agent, 404 for an unknown address; 410 expired; 409 claimed.
+//! - `recovery.submit`: `challenge_id\npublic_key\nsignature` -> 200 `agent_id\nnew_address\nold_address`;
+//!   409 `replay\nagent_id\nnew_address\nold_address` for a completed recovery, or `claimed` when the new
+//!   address was taken first; 404 `agent`; 401 bad proof; 410 expired.
+//!
+//! Recovery is the policy in `platform/docs/onboarding.md`, section 2: an enrolled agent proves possession
+//! against a fresh challenge that binds the new address, and the agent's old address is revoked.
 //!
 //! Every operation answers 503 when the worker has no database, and 500 when the store fails.
 
@@ -26,7 +34,7 @@ use melt_auth::challenge::{ChallengeError, ChallengeStore};
 use melt_cred::ccsd::SIGN_DOMAIN;
 
 use crate::pairing;
-use crate::registry::{uuid_shape, ClaimOutcome, Claimable, Registry};
+use crate::registry::{uuid_shape, ClaimOutcome, Claimable, RecoveryOutcome, Registry};
 
 /// How long a claim or session challenge lives.
 pub const CHALLENGE_TTL_SECS: u64 = 120;
@@ -73,6 +81,10 @@ pub fn handle(op: &str, body: &str, store: Option<(&Registry, &ChallengeStore)>)
         ("session.challenge", [origin, key]) => session_challenge(reg, challenges, origin, key),
         ("session.submit", [id, key, sig]) => session_submit(reg, challenges, id, key, sig),
         ("agent.get", [id]) => agent_get(reg, id),
+        ("recovery.challenge", [origin, address, key]) => {
+            recovery_challenge(reg, challenges, origin, address, key)
+        }
+        ("recovery.submit", [id, key, sig]) => recovery_submit(reg, challenges, id, key, sig),
         _ => Ok(answer(400, "")),
     };
     result.unwrap_or_else(|_| answer(500, ""))
@@ -219,6 +231,88 @@ fn session_submit(
     Ok(match reg.agent_by_key(key)? {
         Some(agent) => answer(200, agent),
         None => answer(401, ""),
+    })
+}
+
+fn recovery_challenge(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    origin: &str,
+    address: &str,
+    key: &str,
+) -> Result<Answer> {
+    let Some(raw) = pairing::parse_public_key(key) else {
+        return Ok(answer(400, ""));
+    };
+    if !pairing::is_address(address) || !origin_ok(origin) {
+        return Ok(answer(400, ""));
+    }
+    let Some(agent) = reg.agent_by_key(key)? else {
+        return Ok(answer(404, "agent"));
+    };
+    match reg.claimable(address, pairing::now())? {
+        Claimable::Yes => {}
+        Claimable::Claimed => return Ok(answer(409, "claimed")),
+        Claimable::Expired => return Ok(answer(410, "expired")),
+        Claimable::Unknown => return Ok(answer(404, "")),
+    }
+    let context = format!(
+        "superfield-recovery\norigin={origin}\nprotocol={PROTOCOL_VERSION}\nagent={agent}\naddress={address}"
+    );
+    let issued = match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
+        Ok(c) => c,
+        Err(e) => return Ok(proof_failure(e)),
+    };
+    reg.record_recovery(&issued.id, &agent, address, key)?;
+    Ok(answer(
+        201,
+        format!(
+            "{}\n{}\n{}",
+            issued.id,
+            issued.expires_at,
+            URL_SAFE_NO_PAD.encode(&issued.message)
+        ),
+    ))
+}
+
+fn recovery_submit(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    id: &str,
+    key: &str,
+    sig: &str,
+) -> Result<Answer> {
+    let Some((raw, signature)) = decode_parts(key, sig) else {
+        return Ok(answer(400, ""));
+    };
+    if uuid_shape(id).is_none() {
+        return Ok(answer(401, ""));
+    }
+    let Some(target) = reg.recovery_target(id)? else {
+        return Ok(answer(401, ""));
+    };
+    match challenges.verify(id, &raw, SIGN_DOMAIN, &signature) {
+        Ok(()) => {}
+        Err(ChallengeError::Replayed) => {
+            // A completed recovery keeps its outcome and changes nothing.
+            return Ok(match target.revoked {
+                Some(old) if target.public_key == key => answer(
+                    409,
+                    format!("replay\n{}\n{}\n{old}", target.agent_id, target.address),
+                ),
+                _ => answer(409, "replay"),
+            });
+        }
+        Err(e) => return Ok(proof_failure(e)),
+    }
+    Ok(match reg.complete_recovery(id, &target, pairing::now())? {
+        RecoveryOutcome::Recovered(old) => answer(
+            200,
+            format!("{}\n{}\n{old}", target.agent_id, target.address),
+        ),
+        RecoveryOutcome::UnknownAgent => answer(404, "agent"),
+        RecoveryOutcome::Claimed => answer(409, "claimed"),
+        RecoveryOutcome::Expired => answer(410, "expired"),
     })
 }
 
