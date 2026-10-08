@@ -437,18 +437,17 @@ pub(super) fn execute(
         // list, since criteria routinely contain commas.
         Commands::SetCriteria { id, criteria } => match db.get_feature_mut(&id) {
             Some(f) => {
-                f.acceptance_criteria = criteria;
                 // Keep the checklist model in step with the legacy field it
-                // migrates from: a feature whose checklist has never been
-                // touched still shows its prose criteria as a checklist
-                // immediately, with no save-and-reload round trip required.
-                // A feature with a real checklist of its own is untouched —
-                // `checklist_with_legacy_migration` is a no-op once
-                // `checklist` is non-empty.
-                f.checklist = forge_core::checklist_with_legacy_migration(
-                    std::mem::take(&mut f.checklist),
-                    &f.acceptance_criteria,
-                );
+                // migrates from. `set_acceptance_criteria` synthesizes the
+                // legacy group when there is no checklist yet, rebuilds an
+                // all-pending legacy group from the new criteria, and refuses
+                // — touching neither field — when a legacy item is already
+                // complete, since the rewrite would discard that progress.
+                // A feature with a checklist group of its own is untouched.
+                if let Err(why) = f.set_acceptance_criteria(criteria) {
+                    println!("{}", why);
+                    return CommandOutcome::refused();
+                }
                 println!(
                     "Updated acceptance criteria for {} ({} item(s))",
                     id,
