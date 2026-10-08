@@ -171,6 +171,11 @@ pub fn auth_profile(vendor_id: &str) -> Option<forge_sandbox::AuthProfile> {
             ],
             expiry_json_path: vec!["claudeAiOauth".into(), "expiresAt".into()],
             login_hint: "Run `claude` on the host, sign in with /login, then retry.".into(),
+            // Resolved per host by `crate::credentials::auth_profile_for`:
+            // the config file, `$CLAUDE_CONFIG_DIR`, then `~/.claude`.
+            host_credential_files: Vec::new(),
+            container_env: Vec::new(),
+            source_note: String::new(),
         }),
         _ => None,
     }

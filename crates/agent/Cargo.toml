@@ -10,6 +10,10 @@ forge-core = { path = "../core" }
 # lives at the level `forge-ci` can reach too — see `ci-runs-unconfined`.
 forge-sandbox = { path = "../sandbox" }
 serde_json = "1"
+# `~/.config/workctl/config.yaml` (`workctl-credential-config`): the same
+# parser the plan store uses, for the same reason core gives.
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "1"
 
 [dev-dependencies]
 forge-core = { path = "../core" }

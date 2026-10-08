@@ -14,6 +14,9 @@ fn profile() -> AuthProfile {
         egress_hosts: vec!["api.fake.example".into()],
         expiry_json_path: vec!["oauth".into(), "expiresAt".into()],
         login_hint: "Run `fakecli login` on the host.".into(),
+        host_credential_files: Vec::new(),
+        container_env: Vec::new(),
+        source_note: String::new(),
     }
 }
 
@@ -327,3 +330,55 @@ fn open_networks_keep_the_existing_refusal_even_with_a_plan() {
 #[test]
 #[ignore = "needs a live policy proxy, a docker network and firewall rules; run by hand on a disposable host"]
 fn a_confined_fake_cli_reaches_the_proxy_but_not_a_direct_ip() {}
+
+/// `workctl-credential-config`: a profile whose host file was resolved to an
+/// absolute path mounts exactly that file at the mount path, tells the agent
+/// where it is, and never looks under the host HOME.
+#[test]
+fn a_resolved_host_file_is_mounted_and_the_agent_is_told_where() {
+    let elsewhere = scratch("resolved-src");
+    std::fs::write(
+        elsewhere.join("login.json"),
+        format!(r#"{{"oauth":{{"expiresAt":{}}}}}"#, (NOW + 3600) * 1000),
+    )
+    .unwrap();
+    let empty_home = scratch("resolved-home");
+    let mut p = profile();
+    p.host_credential_files = vec![elsewhere.join("login.json")];
+    p.container_env = vec![("FAKE_CONFIG_DIR".into(), format!("{}/.fake", LOGIN_HOME))];
+    p.source_note =
+        "source kind file chosen by credentials.fakecli in /cfg/workctl/config.yaml".into();
+
+    let cfg = apply_login_profile(&config(), &p, &empty_home, &no_env, NOW).unwrap();
+    let joined = cfg.docker_args.join(" ");
+    let want = format!(
+        "-v {}:{}/.fake/creds.json:ro",
+        elsewhere.join("login.json").display(),
+        LOGIN_HOME
+    );
+    assert!(joined.contains(&want), "got: {joined}");
+    assert!(
+        !joined.contains(&empty_home.display().to_string()),
+        "the host HOME must not be consulted once a file is resolved: {joined}"
+    );
+    assert!(
+        joined.contains(&format!("-e FAKE_CONFIG_DIR={}/.fake", LOGIN_HOME)),
+        "got: {joined}"
+    );
+
+    // Missing: the refusal names the file, how it was chosen, and the hint.
+    std::fs::remove_file(elsewhere.join("login.json")).unwrap();
+    let err = check_login(&p, &empty_home, NOW).unwrap_err();
+    assert!(err.contains("login not found"), "{err}");
+    assert!(
+        err.contains(&elsewhere.join("login.json").display().to_string()),
+        "{err}"
+    );
+    assert!(
+        err.contains("credentials.fakecli in /cfg/workctl/config.yaml"),
+        "{err}"
+    );
+    assert!(err.contains("fakecli login"), "{err}");
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    let _ = std::fs::remove_dir_all(&empty_home);
+}

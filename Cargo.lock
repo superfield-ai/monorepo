@@ -472,6 +472,8 @@ version = "0.1.0"
 dependencies = [
  "forge-core",
  "forge-sandbox",
+ "serde",
+ "serde-saphyr",
  "serde_json",
 ]
 

@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub mod breaker;
+pub mod credentials;
 pub mod policy;
 pub mod presets;
 
