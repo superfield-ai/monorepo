@@ -138,16 +138,27 @@ pub fn lookup_on_disk(root: &Path, address: &str) -> Result<State, std::io::Erro
 
 /// The per-pairing discovery document: the origin document plus this address, its URL, and its expiry.
 /// `claims` says whether this server takes claims now; the origin document always says it does not.
+/// With a signed CLI release configured, `cli` also names its manifest, signature, signing key, version,
+/// and each artifact's digest.
 pub fn discovery_for(
     origin: &str,
     address: &str,
     expires_at: u64,
     claims: bool,
+    release: Option<&crate::release::Release>,
 ) -> serde_json::Value {
     let mut doc: serde_json::Value = serde_json::from_str(crate::discovery::DOCUMENT)
         .expect("the origin document is valid JSON");
     doc["document"] = "pairing".into();
     doc["claim"]["available"] = claims.into();
+    doc["cli"]["available"] = release.is_some().into();
+    if let Some(r) = release {
+        if let (Some(cli), serde_json::Value::Object(extra)) =
+            (doc["cli"].as_object_mut(), r.discovery(origin))
+        {
+            cli.extend(extra);
+        }
+    }
     doc["pairing"] = serde_json::json!({
         "address": address,
         "url": format!("{origin}/{address}"),

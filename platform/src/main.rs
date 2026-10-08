@@ -8,6 +8,7 @@ mod keys;
 mod pairing;
 mod pki;
 mod registry;
+mod release;
 mod seed;
 mod wire;
 mod worker;
@@ -49,6 +50,10 @@ async fn main() -> BoxResult<()> {
     match std::env::args().nth(1).as_deref() {
         Some("worker") => run_worker().await,
         Some("seed") => run_seed(),
+        Some("release") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            release::run(&args).map_err(Into::into)
+        }
         _ => run_api().await,
     }
 }
@@ -118,6 +123,8 @@ async fn run_api() -> BoxResult<()> {
     git_backend_path().await?;
     data_root().await?;
     pairing::ttl_from_env()?;
+    // A release directory is checked whole before the server starts: a bad one is never served.
+    let cli_release = release::Release::from_env()?.map(Arc::new);
     // Pairing URLs are built on this origin. Behind a proxy, set it to the public one.
     let origin =
         std::env::var("PLATFORM_PUBLIC_ORIGIN").unwrap_or_else(|_| format!("http://{bind}"));
@@ -187,6 +194,7 @@ async fn run_api() -> BoxResult<()> {
         link: edge::Link::new(Client::new(&identity, &trust)?, worker_addr),
         issuer: Arc::new(melt_auth::token::Issuer::new(signing, keys::KEY_ID)),
         origin,
+        release: cli_release,
     });
     let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
     let listener = tokio::net::TcpListener::bind(bind).await?;

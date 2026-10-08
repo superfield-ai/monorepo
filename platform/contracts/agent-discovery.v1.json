@@ -29,6 +29,11 @@
   },
   "cli": {
     "release_manifest_path": "/v1/cli/releases/stable",
+    "signature_path": "/v1/cli/releases/stable.sig",
+    "signing_key_path": "/v1/cli/releases/key.pem",
+    "artifact_path": "/v1/cli/releases/{version}/{file}",
+    "manifest_signature": "ES256 over the exact manifest bytes, DER encoded",
+    "artifact_digest": "sha256, lowercase hex",
     "verification_required": true,
     "min_protocol_version": "1"
   },
