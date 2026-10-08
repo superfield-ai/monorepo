@@ -224,7 +224,7 @@ Exit: a claimed agent authenticates with proof of possession. Replay, conflictin
 Owner: `platform`, with `melt` for the ledger and queue.
 
 1. Price catalog and idempotent usage ledger on `melt-data` and `melt-queue`.
-2. Pay-as-you-go checkout. Billing starts with a new user's first billable event. Only a customer who passes the anti-Sybil threshold may get credit of up to $10, and it stays disabled until the collection decision is made. Everyone else always pays as they go.
+2. Pay-as-you-go checkout. Billing starts with a new user's first billable event. Only a customer who passes the anti-Sybil threshold may get the $10 advance. Everyone else always pays as they go. Collection, decided 8 October 2026: once spend passes $10, billable services answer `402 Payment Required` and route the human to the billing page, which collects the amount owed plus any new prepaid balance in one payment.
 3. Tenant-scoped Git ingress on TLS with quotas, protected refs, audit, and backup. Deploy with `melt manifests emit`, which is the first real test of those manifests.
 4. Dave, the Superfield agent, decided 8 October 2026. The first Dave is a small set of skills over a cheap open-weights model from an external provider, such as DigitalOcean, OpenCode, or OpenRouter, behind an OpenAI-compatible API. He runs in onboarding and support modes. His first step with every customer is the Superfield Git remote, because Platform cannot inspect code it does not hold. Every reply is metered. His prompts carry no repository content and no secret.
 

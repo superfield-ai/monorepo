@@ -54,6 +54,7 @@ The smallest useful unit is a **project** with one or more repositories on the S
 | P16 | Every billable service uses a metered pay-as-you-go price and an idempotent usage ledger. No subscription or recurring plan charge exists. |
 | P17 | The optional deferred-use advance of up to $10 requires passing a versioned anti-Sybil threshold over browser, development-device, and agent-harness signals, explicit acceptance of later payment, and a visible balance and amount owed. Customers below the threshold always pay as they go. |
 | P18 | Dave is reachable only by a claimed agent. Each conversation is tenant-scoped, metered on the usage ledger from the first reply, and retained under a documented policy. Dave's model prompts carry no repository content and no secret. Dave acts only through the public API under the customer's own grants. The model provider is replaceable by configuration. |
+| P19 | A customer whose spend passes their advance, or whose prepaid balance is used up, gets `402 Payment Required` from every billable service. The response names the amount owed and the billing page URL. One payment clears what is owed and may add a new prepaid balance. [Billing policy](billing.md#collecting-the-advance). |
 
 ## Service independence
 
