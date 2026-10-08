@@ -1,7 +1,7 @@
-//! `credd`: runs the core's local Unix socket daemon.
+//! `ccsd`: runs the core's local Unix socket daemon.
 //!
 //! ```text
-//! credd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
+//! ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]
 //! ```
 //!
 //! At least one `--allow-uid` is required; there is no default peer. The
@@ -12,11 +12,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use credd_core::daemon::{Config, Daemon, DEFAULT_FRAME_DEADLINE};
+use ccsd_core::daemon::{Config, Daemon, DEFAULT_FRAME_DEADLINE};
 use tokio::signal::unix::{signal, SignalKind};
 
 const USAGE: &str =
-    "usage: credd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]";
+    "usage: ccsd --socket PATH --allow-uid UID [--allow-uid UID ...] [--frame-deadline-ms MS]";
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Config, String> {
     let mut socket_path = None;
@@ -58,7 +58,7 @@ async fn main() -> ExitCode {
     let config = match parse_args(std::env::args().skip(1)) {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("credd: {e}\n{USAGE}");
+            eprintln!("ccsd: {e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -66,11 +66,11 @@ async fn main() -> ExitCode {
     let daemon = match Daemon::bind(config) {
         Ok(daemon) => daemon,
         Err(e) => {
-            eprintln!("credd: cannot bind {}: {e}", socket_path.display());
+            eprintln!("ccsd: cannot bind {}: {e}", socket_path.display());
             return ExitCode::FAILURE;
         }
     };
-    eprintln!("credd: listening on {}", socket_path.display());
+    eprintln!("ccsd: listening on {}", socket_path.display());
 
     let (mut sigint, mut sigterm) = match (
         signal(SignalKind::interrupt()),
@@ -78,7 +78,7 @@ async fn main() -> ExitCode {
     ) {
         (Ok(i), Ok(t)) => (i, t),
         (Err(e), _) | (_, Err(e)) => {
-            eprintln!("credd: cannot install signal handlers: {e}");
+            eprintln!("ccsd: cannot install signal handlers: {e}");
             let _ = std::fs::remove_file(&socket_path);
             return ExitCode::FAILURE;
         }
@@ -86,7 +86,7 @@ async fn main() -> ExitCode {
     let code = tokio::select! {
         result = daemon.run() => {
             if let Err(e) = result {
-                eprintln!("credd: accept failed: {e}");
+                eprintln!("ccsd: accept failed: {e}");
             }
             ExitCode::FAILURE
         }

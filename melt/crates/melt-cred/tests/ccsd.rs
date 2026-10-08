@@ -1,6 +1,6 @@
-//! The `ccsd` client against a real `credd` daemon.
+//! The `ccsd` client against a real `ccsd` daemon.
 //!
-//! Melt links no CCSD crate, so the test builds the `credd` binary with cargo and runs it as a separate
+//! Melt links no CCSD crate, so the test builds the `ccsd` binary with cargo and runs it as a separate
 //! process on a socket in a temporary directory. A test process has one UID, so the refused-peer case
 //! starts a daemon that allows a different UID.
 
@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Build `credd` once per test binary and return its path. Fails loudly: this test may not skip.
-fn credd_bin() -> &'static PathBuf {
+/// Build `ccsd` once per test binary and return its path. Fails loudly: this test may not skip.
+fn ccsd_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -25,23 +25,23 @@ fn credd_bin() -> &'static PathBuf {
                 "build",
                 "-q",
                 "-p",
-                "credd-core",
+                "ccsd-core",
                 "--bin",
-                "credd",
+                "ccsd",
                 "--message-format=json",
             ])
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .stderr(Stdio::inherit())
             .output()
-            .expect("run cargo build for credd");
-        assert!(out.status.success(), "cargo build -p credd-core failed");
+            .expect("run cargo build for ccsd");
+        assert!(out.status.success(), "cargo build -p ccsd-core failed");
         let stdout = String::from_utf8(out.stdout).unwrap();
         let path = stdout
             .lines()
             .filter_map(|line| line.split("\"executable\":\"").nth(1))
             .filter_map(|rest| rest.split('"').next())
-            .find(|p| p.ends_with("/credd"))
-            .expect("cargo reported no credd executable");
+            .find(|p| p.ends_with("/ccsd"))
+            .expect("cargo reported no ccsd executable");
         PathBuf::from(path)
     })
 }
@@ -55,8 +55,8 @@ struct Daemon {
 impl Daemon {
     fn start(allowed_uid: u32) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("credd.sock");
-        let mut child = Command::new(credd_bin())
+        let socket = dir.path().join("ccsd.sock");
+        let mut child = Command::new(ccsd_bin())
             .arg("--socket")
             .arg(&socket)
             .arg("--allow-uid")
@@ -68,9 +68,9 @@ impl Daemon {
         let started = Instant::now();
         while !socket.exists() {
             if let Some(status) = child.try_wait().unwrap() {
-                panic!("credd exited before listening: {status}");
+                panic!("ccsd exited before listening: {status}");
             }
-            assert!(started.elapsed() < TIMEOUT, "credd did not bind");
+            assert!(started.elapsed() < TIMEOUT, "ccsd did not bind");
             std::thread::sleep(Duration::from_millis(10));
         }
         Daemon {
@@ -111,10 +111,7 @@ fn create_inspect_and_sign_through_melt() {
     let challenge = b"claim challenge";
     let sig = client.sign(&key.key_id, challenge).unwrap();
     let signature = Signature::from_slice(&sig).unwrap();
-    assert!(
-        signature.normalize_s() == signature,
-        "credd returned high S"
-    );
+    assert!(signature.normalize_s() == signature, "ccsd returned high S");
     let verifying = VerifyingKey::from_sec1_bytes(&key.public_key).unwrap();
     let mut signed = SIGN_DOMAIN.to_vec();
     signed.extend_from_slice(challenge);

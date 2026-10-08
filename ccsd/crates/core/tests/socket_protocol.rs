@@ -1,8 +1,8 @@
-//! End-to-end tests of the `credd` daemon over its Unix socket.
+//! End-to-end tests of the `ccsd` daemon over its Unix socket.
 //!
-//! Each test starts the real `credd` binary on a socket in a fresh temporary
+//! Each test starts the real `ccsd` binary on a socket in a fresh temporary
 //! directory and talks to it with a blocking client built on
-//! `credd-protocol`. Authorization is exercised through the kernel's peer
+//! `ccsd-protocol`. Authorization is exercised through the kernel's peer
 //! credentials: the test process's UID is either in the daemon's allow list or
 //! deliberately left out of it.
 
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use credd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message, RequestId};
+use ccsd_protocol::{read_frame, write_frame, ErrorCode, Frame, Message, RequestId};
 
 struct Daemon {
     child: Child,
@@ -24,8 +24,8 @@ struct Daemon {
 impl Daemon {
     fn start(allowed_uids: &[u32], extra_args: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("credd.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_credd"));
+        let socket = dir.path().join("ccsd.sock");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
         cmd.arg("--socket").arg(&socket);
         for uid in allowed_uids {
             cmd.arg("--allow-uid").arg(uid.to_string());
@@ -37,11 +37,11 @@ impl Daemon {
         let started = Instant::now();
         while !socket.exists() {
             if let Some(status) = child.try_wait().unwrap() {
-                panic!("credd exited before listening: {status}");
+                panic!("ccsd exited before listening: {status}");
             }
             assert!(
                 started.elapsed() < Duration::from_secs(10),
-                "credd did not bind"
+                "ccsd did not bind"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -66,8 +66,8 @@ impl Daemon {
         let status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
         assert!(status.success());
         let exit = self.child.wait().unwrap();
-        assert!(exit.success(), "credd exited with {exit}");
-        assert!(!self.socket.exists(), "credd left its socket behind");
+        assert!(exit.success(), "ccsd exited with {exit}");
+        assert!(!self.socket.exists(), "ccsd left its socket behind");
         let mut stderr = String::new();
         self.child
             .stderr
@@ -133,7 +133,7 @@ fn authorized_peer_round_trips_frames() {
 
     // Several frames on one connection, each answered with its own request ID
     // and body, including an empty body and one at the string limit.
-    let bodies: [&[u8]; 3] = [b"hello credd", b"", &[0xa5; credd_protocol::MAX_STRING_LEN]];
+    let bodies: [&[u8]; 3] = [b"hello ccsd", b"", &[0xa5; ccsd_protocol::MAX_STRING_LEN]];
     for (seed, body) in bodies.iter().enumerate() {
         let request = ping(seed as u8, body);
         write_frame(&mut stream, &request).unwrap();
@@ -297,8 +297,8 @@ fn incomplete_frame_hits_the_assembly_deadline() {
 #[test]
 fn daemon_refuses_to_start_without_an_allowed_uid() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("credd.sock");
-    let out = Command::new(env!("CARGO_BIN_EXE_credd"))
+    let socket = dir.path().join("ccsd.sock");
+    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .arg("--socket")
         .arg(&socket)
         .output()
@@ -311,7 +311,7 @@ fn daemon_refuses_to_start_without_an_allowed_uid() {
 #[test]
 fn daemon_refuses_to_replace_an_existing_socket_path() {
     let first = Daemon::start(&[own_uid()], &[]);
-    let out = Command::new(env!("CARGO_BIN_EXE_credd"))
+    let out = Command::new(env!("CARGO_BIN_EXE_ccsd"))
         .arg("--socket")
         .arg(&first.socket)
         .args(["--allow-uid", &own_uid().to_string()])

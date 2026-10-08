@@ -1,7 +1,7 @@
 //! The core's local Unix socket daemon.
 //!
 //! The daemon listens on one pathname socket and speaks the version 1 frame
-//! protocol of `credd-protocol`. On every accepted connection it reads the
+//! protocol of `ccsd-protocol`. On every accepted connection it reads the
 //! peer's kernel credentials and refuses the connection, with an
 //! [`ErrorCode::Unauthorized`] frame, unless the peer's UID is in
 //! [`Config::allowed_uids`]. Pathname permissions are not relied on. If the
@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::keys::{KeyError, KeyStore};
-use credd_peercred::{peer_credentials, PeerCredentials};
-use credd_protocol::{check_length, ErrorCode, Frame, Message, RequestId, LENGTH_PREFIX_LEN};
+use ccsd_peercred::{peer_credentials, PeerCredentials};
+use ccsd_protocol::{check_length, ErrorCode, Frame, Message, RequestId, LENGTH_PREFIX_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -241,5 +241,5 @@ fn describe(peer: &PeerCredentials) -> String {
 }
 
 fn log(message: std::fmt::Arguments<'_>) {
-    eprintln!("credd: {message}");
+    eprintln!("ccsd: {message}");
 }

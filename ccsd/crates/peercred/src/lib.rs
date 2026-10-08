@@ -89,7 +89,7 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         let cred = peer_credentials(&a).unwrap();
         // A file this process creates is owned by its effective UID and GID.
-        let probe = std::env::temp_dir().join(format!("credd-peercred-{}", std::process::id()));
+        let probe = std::env::temp_dir().join(format!("ccsd-peercred-{}", std::process::id()));
         std::fs::write(&probe, b"").unwrap();
         let meta = std::fs::metadata(&probe).unwrap();
         std::fs::remove_file(&probe).unwrap();

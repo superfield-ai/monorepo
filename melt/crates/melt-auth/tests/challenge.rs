@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-/// credd's `SIGN_DOMAIN`, copied so this crate links no CCSD code. If credd changes it, the interop test
+/// ccsd's `SIGN_DOMAIN`, copied so this crate links no CCSD code. If ccsd changes it, the interop test
 /// here must change with it.
-const CREDD_SIGN_DOMAIN: &[u8] = b"credd-proof-of-possession-v1\0";
+const CCSD_SIGN_DOMAIN: &[u8] = b"ccsd-proof-of-possession-v1\0";
 const NOW: u64 = 1_800_000_000;
 
 fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
@@ -70,7 +70,7 @@ fn public(key: &SigningKey) -> [u8; PUBLIC_KEY_LEN] {
     out
 }
 
-/// Signs `domain || message` the way credd does: low-S, fixed `r || s`.
+/// Signs `domain || message` the way ccsd does: low-S, fixed `r || s`.
 fn sign(key: &SigningKey, domain: &[u8], message: &[u8]) -> Vec<u8> {
     let mut signed = domain.to_vec();
     signed.extend_from_slice(message);
@@ -89,10 +89,10 @@ fn challenge_lifecycle() {
     // A good response verifies once, then is a replay.
     let c = store.issue(&pk, context, 60).unwrap();
     assert_eq!(c.expires_at, NOW + 60);
-    let sig = sign(&key, CREDD_SIGN_DOMAIN, &c.message);
-    store.verify(&c.id, &pk, CREDD_SIGN_DOMAIN, &sig).unwrap();
+    let sig = sign(&key, CCSD_SIGN_DOMAIN, &c.message);
+    store.verify(&c.id, &pk, CCSD_SIGN_DOMAIN, &sig).unwrap();
     assert!(matches!(
-        store.verify(&c.id, &pk, CREDD_SIGN_DOMAIN, &sig),
+        store.verify(&c.id, &pk, CCSD_SIGN_DOMAIN, &sig),
         Err(ChallengeError::Replayed)
     ));
 
@@ -103,12 +103,12 @@ fn challenge_lifecycle() {
     // A signature under the wrong domain prefix does not verify, and does not consume the challenge.
     let sig_bare = sign(&key, b"", &other.message);
     assert!(matches!(
-        store.verify(&other.id, &pk, CREDD_SIGN_DOMAIN, &sig_bare),
+        store.verify(&other.id, &pk, CCSD_SIGN_DOMAIN, &sig_bare),
         Err(ChallengeError::BadSignature)
     ));
-    let sig_ok = sign(&key, CREDD_SIGN_DOMAIN, &other.message);
+    let sig_ok = sign(&key, CCSD_SIGN_DOMAIN, &other.message);
     store
-        .verify(&other.id, &pk, CREDD_SIGN_DOMAIN, &sig_ok)
+        .verify(&other.id, &pk, CCSD_SIGN_DOMAIN, &sig_ok)
         .unwrap();
 
     // An empty prefix works for a signer that signs the bytes as given.
