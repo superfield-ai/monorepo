@@ -1,5 +1,5 @@
 [package]
-name = "credd-peercred"
+name = "ccsd-peercred"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

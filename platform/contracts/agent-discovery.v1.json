@@ -44,7 +44,7 @@
     "algorithm": "ES256",
     "encoding": "64-byte r || s, low S, base64url",
     "covers": "domain followed by the decoded challenge message",
-    "domain": "Y3JlZGQtcHJvb2Ytb2YtcG9zc2Vzc2lvbi12MQA"
+    "domain": "Y2NzZC1wcm9vZi1vZi1wb3NzZXNzaW9uLXYxAA"
   },
   "after_claim": {
     "principal_path": "/v1/me",

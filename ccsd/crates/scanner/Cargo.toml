@@ -1,5 +1,5 @@
 [package]
-name = "credd-scanner"
+name = "ccsd-scanner"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

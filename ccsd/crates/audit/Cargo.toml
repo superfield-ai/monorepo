@@ -1,5 +1,5 @@
 [package]
-name = "credd-audit"
+name = "ccsd-audit"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

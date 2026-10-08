@@ -594,6 +594,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccsd-audit"
+version = "0.1.0"
+
+[[package]]
+name = "ccsd-core"
+version = "0.1.0"
+dependencies = [
+ "ccsd-peercred",
+ "ccsd-protocol",
+ "getrandom 0.4.3",
+ "p256",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "ccsd-peercred"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "ccsd-policy"
+version = "0.1.0"
+
+[[package]]
+name = "ccsd-protocol"
+version = "0.1.0"
+dependencies = [
+ "ciborium",
+]
+
+[[package]]
+name = "ccsd-scanner"
+version = "0.1.0"
+
+[[package]]
 name = "cdp-runner"
 version = "0.1.0"
 dependencies = [
@@ -902,45 +941,6 @@ checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
 dependencies = [
  "cfg-if",
 ]
-
-[[package]]
-name = "credd-audit"
-version = "0.1.0"
-
-[[package]]
-name = "credd-core"
-version = "0.1.0"
-dependencies = [
- "credd-peercred",
- "credd-protocol",
- "getrandom 0.4.3",
- "p256",
- "tempfile",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "credd-peercred"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "credd-policy"
-version = "0.1.0"
-
-[[package]]
-name = "credd-protocol"
-version = "0.1.0"
-dependencies = [
- "ciborium",
-]
-
-[[package]]
-name = "credd-scanner"
-version = "0.1.0"
 
 [[package]]
 name = "criterion"

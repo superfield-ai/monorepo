@@ -1,4 +1,4 @@
-//! A client for the CCSD `credd` daemon: key create, inspect, and sign over its local socket.
+//! A client for the CCSD `ccsd` daemon: key create, inspect, and sign over its local socket.
 //!
 //! Melt speaks the protocol and links no CCSD crate. The wire format is CCSD's version 1, defined in
 //! `ccsd/crates/protocol/src/lib.rs`: a 4-byte big-endian length, then a deterministic CBOR array
@@ -27,7 +27,7 @@ pub const PUBLIC_KEY_LEN: usize = 65;
 pub const SIGNATURE_LEN: usize = 64;
 /// Prefix the daemon signs before every message. Verifiers check the signature over this prefix
 /// followed by the message.
-pub const SIGN_DOMAIN: &[u8] = b"credd-proof-of-possession-v1\0";
+pub const SIGN_DOMAIN: &[u8] = b"ccsd-proof-of-possession-v1\0";
 /// Longest message the daemon will sign.
 pub const MAX_MESSAGE_LEN: usize = 65_536;
 
@@ -94,9 +94,9 @@ pub enum CcsdError {
 impl fmt::Display for CcsdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CcsdError::Io(e) => write!(f, "credd socket: {e}"),
-            CcsdError::Refused(r) => write!(f, "credd refused: {r:?}"),
-            CcsdError::Protocol(what) => write!(f, "credd protocol: {what}"),
+            CcsdError::Io(e) => write!(f, "ccsd socket: {e}"),
+            CcsdError::Refused(r) => write!(f, "ccsd refused: {r:?}"),
+            CcsdError::Protocol(what) => write!(f, "ccsd protocol: {what}"),
             CcsdError::MessageTooLong => write!(f, "message longer than {MAX_MESSAGE_LEN} bytes"),
         }
     }
@@ -117,7 +117,7 @@ pub struct KeyInfo {
     pub public_key: [u8; PUBLIC_KEY_LEN],
 }
 
-/// One connection to `credd`.
+/// One connection to `ccsd`.
 pub struct CcsdClient {
     stream: Option<UnixStream>,
 }
@@ -294,9 +294,9 @@ mod tests {
         core::array::from_fn(|i| i as u8)
     }
 
-    /// The `Ping` example pinned in credd's protocol docs, byte for byte.
+    /// The `Ping` example pinned in ccsd's protocol docs, byte for byte.
     #[test]
-    fn golden_ping_matches_credd() {
+    fn golden_ping_matches_ccsd() {
         let mut expected = vec![0x00, 0x00, 0x00, 0x16, 0x84, 0x01, 0x01, 0x50];
         expected.extend(0u8..16);
         expected.extend([0x41, 0x01]);

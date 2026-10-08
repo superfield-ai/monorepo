@@ -1,6 +1,6 @@
-//! End-to-end tests of key create, sign, and inspect over the `credd` socket.
+//! End-to-end tests of key create, sign, and inspect over the `ccsd` socket.
 //!
-//! The real `credd` binary runs on a socket in a temporary directory. A test
+//! The real `ccsd` binary runs on a socket in a temporary directory. A test
 //! process has one UID, so the wrong-peer cases use two routes: a daemon that
 //! does not allow this UID, and a key store asked on behalf of a second UID.
 
@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use credd_core::keys::{KeyError, KeyStore};
-use credd_protocol::{
+use ccsd_core::keys::{KeyError, KeyStore};
+use ccsd_protocol::{
     read_frame, write_frame, ErrorCode, Frame, KeyId, Message, KEY_ID_LEN, PUBLIC_KEY_LEN,
     SIGNATURE_LEN, SIGN_DOMAIN,
 };
@@ -27,8 +27,8 @@ struct Daemon {
 impl Daemon {
     fn start(allowed_uids: &[u32]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("credd.sock");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_credd"));
+        let socket = dir.path().join("ccsd.sock");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ccsd"));
         cmd.arg("--socket").arg(&socket);
         for uid in allowed_uids {
             cmd.arg("--allow-uid").arg(uid.to_string());
@@ -38,7 +38,7 @@ impl Daemon {
         let started = Instant::now();
         while !socket.exists() {
             if let Some(status) = child.try_wait().unwrap() {
-                panic!("credd exited before listening: {status}");
+                panic!("ccsd exited before listening: {status}");
             }
             assert!(started.elapsed() < Duration::from_secs(10), "no bind");
             std::thread::sleep(Duration::from_millis(10));

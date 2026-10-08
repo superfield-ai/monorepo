@@ -1,4 +1,4 @@
-//! Wire protocol types for credd-core ↔ guard communication.
+//! Wire protocol types for ccsd-core ↔ guard communication.
 //!
 //! Length-prefixed frames over a Unix domain socket. No JSON —
 //! the protocol is deliberately minimal to keep the core's attack surface small.
@@ -89,7 +89,7 @@ pub const SIGNATURE_LEN: usize = 64;
 /// signature from being valid in any other protocol, so `KeySign` is not a
 /// generic signing oracle. A verifier checks the signature over this prefix
 /// followed by the message.
-pub const SIGN_DOMAIN: &[u8] = b"credd-proof-of-possession-v1\0";
+pub const SIGN_DOMAIN: &[u8] = b"ccsd-proof-of-possession-v1\0";
 
 /// Identifies a key held by the daemon.
 pub type KeyId = [u8; KEY_ID_LEN];
