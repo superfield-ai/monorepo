@@ -5245,6 +5245,7 @@ dependencies = [
  "http-body-util",
  "melt-auth",
  "melt-core",
+ "melt-cred",
  "melt-http",
  "melt-pg",
  "melt-quic",
@@ -5254,6 +5255,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

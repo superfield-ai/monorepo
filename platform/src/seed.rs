@@ -16,13 +16,15 @@
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Advisory lock key, so two seeds never run at once.
 const LOCK_KEY: i64 = 7_101_001;
 
 pub fn seed_sql() -> String {
     let v = SCHEMA_VERSION;
+    // melt-auth's one-time challenge table. Platform owns its schema, so the seed carries it.
+    let challenge_ddl = melt_auth::challenge::CHALLENGE_DDL.join(";\n");
     format!(
         r#"
 begin;
@@ -58,6 +60,21 @@ create table if not exists pairings (
     address text primary key check (address ~ '^[A-Za-z0-9_-]{{43}}$'),
     public_key text not null,
     expires_at bigint not null,
+    created_at timestamptz not null default now()
+);
+alter table pairings add column if not exists claimed_by uuid;
+alter table pairings add column if not exists claimed_at timestamptz;
+{challenge_ddl};
+create table if not exists agents (
+    agent_id uuid primary key,
+    public_key text not null unique,
+    pairing_address text not null unique,
+    created_at timestamptz not null default now()
+);
+create table if not exists claims (
+    claim_id uuid primary key,
+    pairing_address text not null,
+    public_key text not null,
     created_at timestamptz not null default now()
 );
 insert into schema_meta (id, version) values (true, {v})

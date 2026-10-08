@@ -32,6 +32,20 @@
     "verification_required": true,
     "min_protocol_version": "1"
   },
+  "session": {
+    "challenge_path": "/v1/sessions/challenges",
+    "challenge_method": "POST",
+    "submit_path": "/v1/sessions",
+    "submit_method": "POST",
+    "proof": "signed-fresh-challenge",
+    "result": "short-lived scoped session credential"
+  },
+  "signature": {
+    "algorithm": "ES256",
+    "encoding": "64-byte r || s, low S, base64url",
+    "covers": "domain followed by the decoded challenge message",
+    "domain": "Y3JlZGQtcHJvb2Ytb2YtcG9zc2Vzc2lvbi12MQA"
+  },
   "after_claim": {
     "principal_path": "/v1/me",
     "catalog_path": "/v1/catalog"
