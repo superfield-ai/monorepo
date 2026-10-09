@@ -874,6 +874,29 @@ namespaces, channels, governed publication, semantic compression and the flowd
 context runtime described here still require implementation and their own plan
 features.
 
+Shipped by `ctx-jsonl-transactions` (2026-10-09): the namespace JSONL store of
+§4 as [`contextctl::store`](../../crates/contextctl/src/store/mod.rs) — one
+exclusive writer per namespace (an `flock` held for the store's lifetime),
+immutable objects at validated `<kind>/<id>/revisions/<revision>.jsonl` paths and
+digest-addressed artifacts, private staging, and the hash-linked commit journal
+as the sole visibility authority. A commit finalises and synchronises its
+objects, appends one complete record (sequence, transaction, principal, scoped
+idempotency key and request digest, object references and digests, head
+transitions, events, outbox intents, completed intents, purge markers, stored
+result and previous-record digest), synchronises the journal, installs the head
+view and only then acknowledges. Expected-head preconditions, exact-replay
+idempotency, changed-payload key reuse, same-identity object replacement and
+size limits are refused by name. Recovery trims only an incomplete trailing
+line and refuses digest-invalid complete records, interior corruption and
+missing committed objects. Rotation writes a synchronised snapshot before a
+segment may retire; sequence numbers continue; read pins and pending intents
+hold their segments; the replay window is advertised. Idempotency epochs are
+service-issued, retire with a marker that refuses their keys as expired, and
+cannot retire while pending work pins them. Not shipped here: the flowd-hosted
+service around it (authentication, limits, outbox dispatch, snapshot reads and
+dependency certificates), which remain `ctx-operation-runtime`,
+`ctx-flowd-service` and `ctx-snapshot-freshness`.
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
