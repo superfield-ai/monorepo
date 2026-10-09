@@ -103,18 +103,14 @@ pub fn run_step_commands(
     max_output_bytes: u64,
 ) -> Result<SpawnResult, String> {
     let started = std::time::Instant::now();
-    let (volume_mount, sandbox_workdir) = if workdir.is_absolute() {
-        (
-            format!("{}:{}", workdir.display(), workdir.display()),
-            workdir.to_path_buf(),
-        )
-    } else {
-        (
-            format!("{}:/workspace", workdir.display()),
-            Path::new("/workspace").to_path_buf(),
-        )
-    };
-    let volumes = vec![volume_mount];
+    // One stable in-container path for every checkout
+    // (`ci-target-cache-path-dependent-binaries`, `forge_sandbox::STABLE_WORKDIR`):
+    // the shared target cache is only valid when the compiler saw the same
+    // paths in every run that fills it. Host paths the caller computed for
+    // this directory — `FORGECTL_CI_REPORT` above all — are rewritten to the
+    // container's view; the caller keeps reading them at their host paths.
+    let mount = forge_sandbox::stable_workdir_mount(workdir);
+    let translated_env = forge_sandbox::translate_env(&request.env, workdir, &mount.container_dir);
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut container_bytes: Option<u64> = None;
@@ -133,17 +129,18 @@ pub fn run_step_commands(
     let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     for command in &request.commands {
-        let (mut sandbox_with_env, _env_file) = with_extra_env(sandbox, &request.env)?;
+        let (mut sandbox_with_env, _env_file) = with_extra_env(sandbox, &translated_env)?;
         // Second label: which flowd spawned this (`crate::reconcile`'s
         // module doc says why reconciliation needs it).
         sandbox_with_env.docker_args.push("--label".to_string());
         sandbox_with_env
             .docker_args
             .push(crate::reconcile::instance_label());
-        let (program, argv) = forge_sandbox::confine_retained(
+        let (program, argv) = forge_sandbox::confine_retained_in(
             &sandbox_with_env,
-            &sandbox_workdir,
-            &volumes,
+            workdir,
+            &mount,
+            &[],
             label,
             "sh",
             &["-c".to_string(), command.clone()],
@@ -616,5 +613,86 @@ mod tests {
         let name = scratch_network_name("gateway-absent");
         let err = network_gateway(&name).unwrap_err();
         assert!(err.contains(&name), "{err}");
+    }
+
+    /// `ci-target-cache-path-dependent-binaries`: two checkouts at two host
+    /// paths run at the same in-container path, and a host path the caller
+    /// handed in through `env` names the same file from inside — proven by
+    /// what the container wrote and where it landed on the host.
+    #[test]
+    fn two_working_directories_share_one_stable_container_path() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("flowd-stable-workdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sandbox = forge_core::SandboxConfig {
+            image: "alpine:3".to_string(),
+            ..forge_core::SandboxConfig::default()
+        };
+        for name in ["checkout-a", "checkout-b"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let report = dir.join(".forgectl-ci-report");
+            let request = RunStepRequest {
+                protocol: 1,
+                kind: "run_step".to_string(),
+                step_id: "where".to_string(),
+                capabilities: Vec::new(),
+                secrets: Vec::new(),
+                sandbox: Some(sandbox.clone()),
+                commands: vec![
+                    "pwd > where.txt; printf '%s' \"$FORGECTL_CI_REPORT\" > env.txt; echo written > \"$FORGECTL_CI_REPORT\"".to_string(),
+                ],
+                workdir: dir.display().to_string(),
+                env: vec![("FORGECTL_CI_REPORT".to_string(), report.display().to_string())],
+                cache: Vec::new(),
+                cache_root: None,
+                run_id: format!("stable-{name}"),
+                project: String::new(),
+                sha: String::new(),
+                workflow_hash: String::new(),
+                workflow_source: String::new(),
+                group: String::new(),
+                dry_run: false,
+                session_token: None,
+            };
+            let result = run_step_commands(
+                &request,
+                &sandbox,
+                &dir,
+                &format!("flowd.run=stable-{name}"),
+                1 << 20,
+            )
+            .expect("spawn");
+            assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("where.txt"))
+                    .unwrap()
+                    .trim(),
+                forge_sandbox::STABLE_WORKDIR
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("env.txt")).unwrap(),
+                format!("{}/.forgectl-ci-report", forge_sandbox::STABLE_WORKDIR)
+            );
+            assert_eq!(
+                std::fs::read_to_string(&report).unwrap().trim(),
+                "written",
+                "the report must land at its host path"
+            );
+            let _ = Command::new("docker")
+                .args([
+                    "container",
+                    "prune",
+                    "--force",
+                    "--filter",
+                    &format!("label=flowd.run=stable-{name}"),
+                ])
+                .output();
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

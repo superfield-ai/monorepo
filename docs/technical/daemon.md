@@ -587,9 +587,19 @@ via `RunExecutor::run_full_env_with_grants`):
    as today, but from flowd's uid.
 6. **Spawn.** `forge_sandbox::docker_argv` → `docker run`, with `--user
    <uid>:<gid>` from `SO_PEERCRED` so files the step writes into `workdir`
-   and the cache are owned by the caller, as they are today. Label the
-   container `flowd.run=<run-id>` (§8, crash recovery). Capture stdout and
-   stderr fully.
+   and the cache are owned by the caller, as they are today. `workdir` is
+   bind-mounted at one stable in-container path, `/workspace`
+   (`forge_sandbox::STABLE_WORKDIR`, `ci-target-cache-path-dependent-binaries`),
+   for every checkout — a worktree or the trunk — because the shared target
+   cache is only valid when the compiler saw the same paths in every run
+   that fills it; a cached test binary built in one worktree otherwise reads
+   `CARGO_MANIFEST_DIR` as another checkout's path. Values in the request's
+   `env` that name the host `workdir` or a path under it
+   (`FORGECTL_CI_REPORT`) are rewritten to the container's view; the caller
+   keeps reading them at their host paths, and the run ledger and per-run
+   log keep the host path. Commands are not rewritten. Label the container
+   `flowd.run=<run-id>` (§8, crash recovery). Capture stdout and stderr
+   fully.
 7. **Scrub.** For each resolved secret value, literal substring replacement
    with `***REDACTED:<name>***` in both streams, before anything is written
    or returned. Applied whenever the step had any secret, and skipped
