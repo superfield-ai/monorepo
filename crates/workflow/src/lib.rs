@@ -375,7 +375,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         from_history.unwrap_or_else(|| forge_ci::capacity::JobEstimate::pessimistic(&pess))
     };
     let reserved = forge_ci::capacity::current_reserved(&slot_dir, &disk_dir);
-    if let Err(why) = forge_ci::capacity::can_admit(&estimate, &usable, &reserved) {
+    let holders = forge_ci::capacity::disk_holders_now(&disk_dir);
+    if let Err(why) =
+        forge_ci::capacity::can_admit_with_holders(&estimate, &usable, &reserved, Some(&holders))
+    {
         return Err(format!("capacity busy (waiting): {}", why));
     }
     let slot =
@@ -530,16 +533,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         let _ = forge_git::git_checkout(&trunk);
     }
     let ended_at = now_secs();
-    // Disk reservation held until worktree+logs pruned (not released with slot)
-    {
-        let disk_bytes = ci.cost.disk_bytes.unwrap_or(estimate.disk_bytes);
-        if let Some(log) = &run_log {
-            let _ =
-                forge_ci::capacity::persist_disk_reservation(&disk_dir, log.run_id(), disk_bytes);
-        } else {
-            let _ = forge_ci::capacity::persist_disk_reservation(&disk_dir, feature_id, disk_bytes);
-        }
-    }
+    // The slot — and with it the worktree share this run was admitted
+    // against — goes back now: the container has exited. What the run still
+    // holds is its retained log, reserved below once the log is written
+    // (`ci-disk-reservations-never-released`).
     drop(slot);
 
     if let Some(log) = &run_log {
@@ -598,6 +595,14 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             Some(why) => format!(" log={}(incomplete: {})", log.path().display(), why),
             None => format!(" log={}", log.path().display()),
         };
+        // Persist what this finished run keeps holding: its retained log, as
+        // measured now that it is written. Released by `forgectl ci prune`
+        // once the log itself is gone.
+        let _ = forge_ci::capacity::persist_disk_reservation(
+            &disk_dir,
+            log.run_id(),
+            forge_ci::capacity::retained_log_reservation(log.path()),
+        );
     }
 
     // Keep what CI said, so a failure can be handed back to the agent.
@@ -741,7 +746,7 @@ fn enforce_log_policy(db: &Database, root: &std::path::Path, now: u64) -> Option
         let cfg = db.config();
         let node_root = forge_ci::log::node_root(cfg);
         let disk_dir = node_root.join("capacity").join("disk");
-        forge_ci::capacity::reconcile_disk_reservations(&disk_dir, root);
+        let _ = forge_ci::capacity::reconcile_disk_reservations(&disk_dir, root);
     }
     match prune_result {
         Ok(report) if report.changed_nothing() => None,
