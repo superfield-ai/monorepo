@@ -1240,21 +1240,12 @@ fn sandbox_for_config(
     docker_wrapper_prepared(sandbox, workdir).map(Some)
 }
 
-/// The sandbox config a vendor runs under: the configured one, or — for a
-/// vendor that declares a login profile — that config with the developer's
-/// CLI login mounted read-only into a private HOME and API key variables
-/// refused (`sandboxed-cli-login`). Refuses before any work starts when the
-/// login is missing or expired.
-fn login_sandbox_config(
-    config: &forge_core::SandboxConfig,
-    vendor_id: &str,
-) -> Result<forge_core::SandboxConfig, String> {
-    login_sandbox_config_with(config, vendor_id, &forge_agent::credentials::process_env)
-}
-
-/// [`login_sandbox_config`] against an explicit environment — `HOME`,
+/// The login-scoped sandbox config against an explicit environment — `HOME`,
 /// `XDG_CONFIG_HOME` and `CLAUDE_CONFIG_DIR` are what decide where the login
 /// is looked for (`workctl-credential-config`), so tests hand in their own.
+/// A `file` source only: a credential-manager source needs a run to receive
+/// it, which [`login_sandbox_config_for_run`] provides.
+#[cfg(test)]
 fn login_sandbox_config_with(
     config: &forge_core::SandboxConfig,
     vendor_id: &str,
@@ -1263,6 +1254,47 @@ fn login_sandbox_config_with(
     let Some(profile) = forge_agent::credentials::auth_profile_for(vendor_id, env)? else {
         return Ok(config.clone());
     };
+    apply_login(config, &profile, env)
+}
+
+/// Where a run's fetched login lives (`workctl-credential-manager`): one
+/// owner-only directory per worktree under the repository's shared git
+/// directory, beside the sandbox scratch trees — the run's own confined
+/// mount source, never the host HOME. Created by `prepare_login` when a
+/// manager source is fetched, removed when the run's lease drops.
+const LOGIN_DIR: &str = "forge-sandbox-login";
+
+fn login_dir_for(workdir: &Path) -> Result<PathBuf, String> {
+    let iso = GitIsolation::plan(workdir)?;
+    Ok(Path::new(&iso.common).join(LOGIN_DIR).join(&iso.name))
+}
+
+/// The login-scoped sandbox config for one run in `workdir`, plus the lease
+/// on a fetched login when the vendor's source is a credential manager. The
+/// caller holds the lease for exactly as long as the run; dropping it
+/// removes the fetched file and its directory.
+fn login_sandbox_config_for_run(
+    config: &forge_core::SandboxConfig,
+    vendor_id: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    workdir: &Path,
+) -> Result<(forge_core::SandboxConfig, Option<forge_agent::credentials::FetchedLogin>), String> {
+    let credentials = forge_agent::credentials::load_default(env)?;
+    let run_dir = login_dir_for(workdir)?;
+    let Some(prepared) =
+        forge_agent::credentials::prepare_login(vendor_id, &credentials, env, Some(&run_dir))?
+    else {
+        return Ok((config.clone(), None));
+    };
+    let scoped = apply_login(config, &prepared.profile, env)?;
+    Ok((scoped, prepared.fetched))
+}
+
+fn apply_login(
+    config: &forge_core::SandboxConfig,
+    profile: &forge_sandbox::AuthProfile,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<forge_core::SandboxConfig, String> {
     let home = env("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is not set, so the CLI login cannot be found".to_string())?;
@@ -1270,7 +1302,7 @@ fn login_sandbox_config_with(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    forge_sandbox::apply_login_profile(config, &profile, &home, env, now)
+    forge_sandbox::apply_login_profile(config, profile, &home, env, now)
 }
 
 /// [`login_sandbox_config_with`] for a bare host HOME and nothing else set:
@@ -1293,19 +1325,25 @@ fn login_sandbox_config_in(
 
 /// [`sandbox_for`] for a named vendor: applies the vendor's login profile
 /// first. An unconfined run still gets the login check, so a missing login
-/// fails before work starts either way.
+/// fails before work starts either way — and a login held by a credential
+/// manager is refused there outright, since only a confined run has a mount
+/// to receive it. The second half of the result is the lease on a fetched
+/// login; the caller keeps it alive for the whole run and no longer.
 fn sandbox_for_vendor(
     db: &Database,
     vendor_id: &str,
     workdir: Option<&PathBuf>,
     allow_unsandboxed: bool,
-) -> Result<Option<Vec<String>>, String> {
+) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
     let env = &forge_agent::credentials::process_env;
-    let Some(profile) = forge_agent::credentials::auth_profile_for(vendor_id, env)? else {
-        return sandbox_for(db, workdir, allow_unsandboxed);
-    };
+    if forge_agent::presets::auth_profile(vendor_id).is_none() {
+        return sandbox_for(db, workdir, allow_unsandboxed).map(|s| (s, None));
+    }
     if !db.sandbox.is_configured() {
         if allow_unsandboxed {
+            // Refuses a manager source by name: no confined mount to put it in.
+            let profile = forge_agent::credentials::auth_profile_for(vendor_id, env)?
+                .expect("a vendor with a preset profile resolves one");
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1313,10 +1351,15 @@ fn sandbox_for_vendor(
                 .unwrap_or(0);
             forge_sandbox::check_login(&profile, &home, now)?;
         }
-        return sandbox_for(db, workdir, allow_unsandboxed);
+        return sandbox_for(db, workdir, allow_unsandboxed).map(|s| (s, None));
     }
-    let config = login_sandbox_config(&db.sandbox, vendor_id)?;
-    sandbox_for_config(&config, workdir, allow_unsandboxed)
+    let Some(workdir) = workdir else {
+        // Says why a sandbox needs a directory, exactly as before.
+        return sandbox_for(db, None, allow_unsandboxed).map(|s| (s, None));
+    };
+    let (config, lease) = login_sandbox_config_for_run(&db.sandbox, vendor_id, env, workdir)?;
+    let argv = sandbox_for_config(&config, Some(workdir), allow_unsandboxed)?;
+    Ok((argv, lease))
 }
 
 /// Say what the combination of forwarded credentials and a network mode means.
