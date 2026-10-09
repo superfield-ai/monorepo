@@ -28,7 +28,13 @@ ci:
     - name: cargo-git
       paths:
         - /usr/local/cargo/git
+    # `ci-stable-workspace-path`: one build directory per live checkout. Every
+    # checkout is mounted at /workspace, so a shared target would let cargo's
+    # mtime freshness take another checkout's artifact for this one's. The
+    # first run of a new worktree is a cold build; that is the price of a
+    # verdict that is about this checkout.
     - name: target
+      key: 'per-${{ checkout }}'
       paths:
         - /workspace/target
 sandbox:

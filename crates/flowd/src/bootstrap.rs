@@ -414,6 +414,22 @@ mod tests {
         path
     }
 
+    /// The store's lifetime lock is released when its last handle drops,
+    /// which a background task of a store opened moments ago can delay by
+    /// a few milliseconds under load; wait for it rather than race it.
+    fn run_once_unlocked(request: &BootstrapRequest, invoker: Invoker) -> BootstrapOutcome {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match run(request, invoker) {
+                Ok(outcome) => return outcome,
+                Err(why) if why.contains("locked") && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(why) => panic!("{why}"),
+            }
+        }
+    }
+
     fn as_root() -> Invoker {
         Invoker {
             euid: 0,
@@ -422,13 +438,26 @@ mod tests {
         }
     }
 
+    /// Reopen the store a `run` just closed, waiting out the lifetime lock
+    /// its background task may still hold for a moment (see
+    /// `run_once_unlocked`).
     fn open_store(root: &Path) -> forge_flowd_proto_grpc::SessionStore {
-        let store = forge_flowd_proto_grpc::DurableStore::open(
-            root,
-            "test-install",
-            forge_flowd_proto_grpc::DurableConfig::default(),
-        )
-        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let store = loop {
+            match forge_flowd_proto_grpc::DurableStore::open(
+                root,
+                "test-install",
+                forge_flowd_proto_grpc::DurableConfig::default(),
+            ) {
+                Ok(store) => break store,
+                Err(forge_flowd_proto_grpc::DurableError::StoreLocked { .. })
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(why) => panic!("{why}"),
+            }
+        };
         forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::new(store))
     }
 
@@ -559,7 +588,7 @@ mod tests {
         };
         let err = run(&recover, flowd).unwrap_err();
         assert!(err.contains("--recover") && err.contains("root"), "{err}");
-        let second = run(&recover, as_root()).unwrap();
+        let second = run_once_unlocked(&recover, as_root());
         assert_eq!(second.revoked_sessions, 2, "operator plus its controller");
         assert_ne!(second.bearer_token.as_str(), old_token);
         let session = open_store(&second.durable_root);
