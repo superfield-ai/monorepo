@@ -23,7 +23,7 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 |---|---|---|---|---|
 | Container runtime | Docker, Kubernetes | OCI image spec, OCI runtime spec | fastenv | `melt-runtime` |
 | Secrets | HashiCorp Vault, Bitwarden | export formats for import only | ccsd design docs | `melt-cred` |
-| Telemetry | Datadog, Grafana, OTel Collector | OTLP, W3C Trace Context, semantic conventions | anomaly (designed here first) | `melt-telemetry` |
+| Telemetry | Datadog, Grafana, OTel Collector | OTLP, W3C Trace Context, semantic conventions | anomaly | `melt-telemetry` |
 | Synthetic monitoring | Checkly, Pingdom | HTTP, Chrome DevTools Protocol | anomaly probes, wham `cdp-runner` | `melt-probe` |
 | Database client | sqlx, tokio-postgres, Diesel, SeaORM | Postgres wire protocol | none | `melt-pg` |
 | Task queue | Redis, RabbitMQ, SQS | none, one Postgres table | blueprint task-queue and worker rules | `melt-queue`, `melt-worker` |
@@ -63,7 +63,7 @@ Each milestone ends with a design doc that one agent can rewrite the crate from.
 
 ### M3: telemetry and probes
 
-anomaly has no repo. melt writes the first design and the first implementation. If anomaly is later extracted, it is extracted from melt.
+anomaly is its own product in the monorepo, at `anomaly/`. Melt may depend on it as a Superfield library (owner decision, 9 October 2026, in `docs/decisions.md`). A gap in anomaly is filed as a feature in anomaly's plan group.
 
 - Write `docs/design/telemetry.md` on the OpenTelemetry data model.
 - `melt-telemetry`: an OTLP receiver over HTTP, an on-disk trace and metric store, a query for one trace across infra, app, and client tiers. Also the thin client layer every melt crate uses to emit.

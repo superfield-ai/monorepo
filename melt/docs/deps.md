@@ -17,7 +17,7 @@ These are never rewritten in melt. Not as a milestone, not as an experiment. Eac
 | `pbkdf2` | SCRAM-SHA-256 key derivation for Postgres auth (`melt-pg`). Also a reviewed construction, so not hand-written. |
 | `argon2` | recovery backup code hashing. |
 
-Well-known utilities near cryptography are bought, never rewritten: `zeroize`, `base64`, `getrandom`, `pbkdf2`, `blahaj`, and `bip39` (owner decision, 9 October 2026, `docs/decisions.md`). Melt currently writes Laplace noise, token buckets, and JWT encoding. The blueprint forbids a general JWT library, so the thin pinned token layer stays written in melt.
+Well-known utilities near cryptography are bought, never rewritten: `zeroize`, `base64`, `getrandom`, `pbkdf2`, `blahaj`, and `bip39` (owner decision, 9 October 2026, `docs/decisions.md`). Melt still writes two things in this area. `docs/plan.md` drops `jsonwebtoken`, so the thin pinned JWT token layer stays written in melt. The login rate limiter's token bucket stays written as part of melt-auth's login throttling policy (progressive delay, not lockout). Laplace noise is not written yet. It will be bought when differential privacy is built.
 
 ## Current dependencies
 
