@@ -512,9 +512,9 @@ are not this proposal's problem to solve; see
 > **Decision, 2026-10-08 (`workctl-credential-config`).** "workctl's own
 > vendor config" is now a file: `${XDG_CONFIG_HOME:-~/.config}/workctl/config.yaml`,
 > whose `credentials:` section names, per vendor, a source with a `kind`.
-> `file` is the only kind built; an unknown kind is refused by name so a
-> credential-manager kind (CCSD, Vault — `workctl-credential-manager`) adds a
-> variant, not a format. With no entry, `claude` resolves to
+> `file`, `vault` and `ccsd` are the kinds (`workctl-credential-manager`,
+> decision record `credential-sources.md`); an unknown kind is refused by name
+> so a further manager adds a variant, not a format. With no entry, `claude` resolves to
 > `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set, else
 > `~/.claude/.credentials.json`, matching the claude CLI. The sandbox mounts
 > exactly the resolved file and sets `CLAUDE_CONFIG_DIR` inside the container

@@ -77,6 +77,10 @@ fn run_batch(
     // feature must not strand the others — but the round as a whole is not a
     // success, and `run_loop` reads that from here.
     let mut failures = 0usize;
+    // `workctl-credential-manager`: a login fetched from a credential manager
+    // lives exactly as long as this round's items — held here, dropped (and
+    // the file removed) when the batch returns.
+    let mut login_leases: Vec<forge_agent::credentials::FetchedLogin> = Vec::new();
 
     // Serial setup: worktrees and flow executions.
     let mut items: Vec<BatchItem> = Vec::new();
@@ -109,7 +113,10 @@ fn run_batch(
         };
         // Resolved per feature: each agent is confined to its own worktree.
         let sandbox = match sandbox_for_vendor(db, &args.vendor, cwd.as_ref(), args.allow_unsandboxed) {
-            Ok(s) => s,
+            Ok((s, lease)) => {
+                login_leases.extend(lease);
+                s
+            }
             Err(e) => {
                 eprintln!("[batch] skipping {}: {}", id, e);
                 failures += 1;
@@ -910,19 +917,32 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         // here if it is missing — a dry run is where an operator checks that
         // the config file, `$CLAUDE_CONFIG_DIR` or the CLI default chose the
         // file they meant, before an agent is ever spawned on it.
+        // A manager source is fetched into a private directory that lives
+        // only for this block, so the dry run proves the manager answers and
+        // the field parses as a login, then leaves nothing on the host.
         let env = &forge_agent::credentials::process_env;
-        match forge_agent::credentials::auth_profile_for(&args.vendor, env) {
-            Ok(Some(profile)) => {
+        let dry_dir = std::env::temp_dir().join(format!("workctl-dry-run-login-{}", std::process::id()));
+        let prepared = forge_agent::credentials::load_default(env)
+            .and_then(|cfg| forge_agent::credentials::prepare_login(&args.vendor, &cfg, env, Some(&dry_dir)));
+        match prepared {
+            Ok(Some(prepared)) => {
                 let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-                if let Err(e) = forge_sandbox::check_login(&profile, &home, now_secs()) {
+                if let Err(e) = forge_sandbox::check_login(&prepared.profile, &home, now_secs()) {
                     println!("Error: {}", e);
                     return CommandOutcome::refused();
                 }
-                println!(
-                    "login:   {} ({})",
-                    profile.host_credential_path(0, &home).display(),
-                    profile.source_note
-                );
+                if prepared.fetched.is_some() {
+                    println!(
+                        "login:   fetched for this dry run and removed again ({})",
+                        prepared.profile.source_note
+                    );
+                } else {
+                    println!(
+                        "login:   {} ({})",
+                        prepared.profile.host_credential_path(0, &home).display(),
+                        prepared.profile.source_note
+                    );
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -1014,8 +1034,12 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         None
     };
 
+    // The lease on a login fetched from a credential manager lives until this
+    // function returns — the whole run, and nothing past it.
+    let mut _login_lease: Option<forge_agent::credentials::FetchedLogin> = None;
     let sandbox = match sandbox_for_vendor(db, &args.vendor, worktree.as_ref(), args.allow_unsandboxed) {
-        Ok(s) => {
+        Ok((s, lease)) => {
+            _login_lease = lease;
             if let Some(ref w) = s {
                 println!(
                     "sandbox: {} ({})",

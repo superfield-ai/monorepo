@@ -20,6 +20,7 @@ pub mod breaker;
 pub mod credentials;
 pub mod policy;
 pub mod presets;
+pub mod vault;
 
 /// Placeholder replaced by the prompt under [`PromptDelivery::Arg`].
 pub const PROMPT_PLACEHOLDER: &str = "{prompt}";

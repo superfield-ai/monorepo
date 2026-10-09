@@ -472,9 +472,13 @@ version = "0.1.0"
 dependencies = [
  "forge-core",
  "forge-sandbox",
+ "rustls",
+ "rustls-pemfile 2.2.0",
+ "rustls-pki-types",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

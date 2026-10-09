@@ -293,12 +293,12 @@ fn an_unknown_source_kind_is_refused_by_name() {
     let fx = Fixture::new("unknown-kind");
     fx.populate();
     fx.write_login(&fx.home.join(".claude"));
-    fx.write_config("credentials:\n  claude:\n    kind: vault\n    path: secret/claude\n");
+    fx.write_config("credentials:\n  claude:\n    kind: keychain\n    path: secret/claude\n");
     let out = fx.dry_run(None);
     assert!(!out.status.success(), "{}", all_of(&out));
     let text = all_of(&out);
     assert!(
-        text.contains("unknown credential source kind \"vault\""),
+        text.contains("unknown credential source kind \"keychain\""),
         "{text}"
     );
     assert!(
@@ -346,4 +346,128 @@ fn a_vendor_without_a_login_profile_is_unaffected() {
         .unwrap();
     assert!(out.status.success(), "{}", all_of(&out));
     assert!(!stdout_of(&out).contains("login:"), "{}", stdout_of(&out));
+}
+
+/// A loopback KV v2 double for the dry-run tests below.
+fn vault_double(token: &str, login_json: &str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let token = token.to_string();
+    let body_ok = format!(
+        r#"{{"data":{{"data":{{"credentials":{}}}}}}}"#,
+        serde_json::to_string(login_json).unwrap()
+    );
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let authed = head.lines().any(|l| {
+                l.to_ascii_lowercase().starts_with("x-vault-token:") && l.ends_with(&token)
+            });
+            let (status, body) = if authed {
+                (200, body_ok.clone())
+            } else {
+                (403, r#"{"errors":["permission denied"]}"#.to_string())
+            };
+            let _ = stream.write_all(
+                format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    address
+}
+
+#[test]
+fn a_vault_source_is_fetched_for_the_dry_run_and_leaves_nothing_behind() {
+    let fx = Fixture::new("vault-dry-run");
+    fx.populate();
+    let address = vault_double("s.good", LOGIN);
+    fx.write_config(&format!(
+        "credentials:\n  claude:\n    kind: vault\n    address: {address}\n    mount: secret\n    path: agents/claude\n    auth:\n      method: token\n      token: s.good\n"
+    ));
+    let out = fx.dry_run(None);
+    assert!(out.status.success(), "{}", all_of(&out));
+    let text = stdout_of(&out);
+    assert!(
+        text.contains("login:   fetched for this dry run and removed again"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "source kind vault (vault {address} secret/agents/claude#credentials)"
+        )),
+        "{text}"
+    );
+    assert!(
+        !fx.home.join(".claude").exists(),
+        "nothing may be written under HOME"
+    );
+    let dry_dirs: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("workctl-dry-run-login-")
+        })
+        .filter(|e| e.path().join(".credentials.json").exists())
+        .collect();
+    assert!(
+        dry_dirs.is_empty(),
+        "a dry run must remove its fetched login: {dry_dirs:?}"
+    );
+}
+
+#[test]
+fn an_unreachable_or_refusing_vault_stops_the_dry_run_naming_the_source() {
+    let fx = Fixture::new("vault-refused");
+    fx.populate();
+    let address = vault_double("s.good", LOGIN);
+    fx.write_config(&format!(
+        "credentials:\n  claude:\n    kind: vault\n    address: {address}\n    mount: secret\n    path: agents/claude\n    auth:\n      method: token\n      token: s.wrong\n"
+    ));
+    let out = fx.dry_run(None);
+    assert!(!out.status.success(), "{}", all_of(&out));
+    let text = all_of(&out);
+    assert!(
+        text.contains(&format!("vault {address} secret/agents/claude#credentials")),
+        "{text}"
+    );
+    assert!(text.contains("refused the read (HTTP 403)"), "{text}");
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    fx.write_config(&format!(
+        "credentials:\n  claude:\n    kind: vault\n    address: {dead}\n    mount: secret\n    path: agents/claude\n    auth:\n      method: token\n      token: s.good\n"
+    ));
+    let out = fx.dry_run(None);
+    assert!(!out.status.success(), "{}", all_of(&out));
+    let text = all_of(&out);
+    assert!(
+        text.contains(&format!("vault {dead} secret/agents/claude#credentials"))
+            && text.contains("cannot connect"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_ccsd_source_fails_closed_naming_the_socket() {
+    let fx = Fixture::new("ccsd");
+    fx.populate();
+    let socket = fx.root.join("ccsd.sock");
+    fx.write_config(&format!(
+        "credentials:\n  claude:\n    kind: ccsd\n    socket: {}\n    secret: claude-login\n",
+        socket.display()
+    ));
+    let out = fx.dry_run(None);
+    assert!(!out.status.success(), "{}", all_of(&out));
+    let text = all_of(&out);
+    assert!(
+        text.contains("ccsd") && text.contains("ccsd.sock") && text.contains("unreachable"),
+        "{text}"
+    );
 }
