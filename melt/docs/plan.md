@@ -1,5 +1,7 @@
 # melt plan
 
+This plan and the [README](../README.md) set Melt's direction. Only [decisions.md](decisions.md) changes it. Each change there names the owner's decision and its date.
+
 ## Premise
 
 Agents make software cheap to write. That changes what a dependency costs. A vendor library used to save months. Now it costs more than it saves: a large manifest, someone else's release schedule, someone else's security surface, someone else's opinions.
@@ -36,7 +38,7 @@ The table grows. Any vendor a melt app would reach for gets a row and a rewrite.
 
 ## Milestones
 
-Superseded. The full milestone list, crate list, and blueprint conformance approach are in [engineering-plan.md](engineering-plan.md). That plan changes three things below: PostgreSQL becomes a named exception, `melt-queue` becomes a single-table Postgres queue, and `melt-telemetry` stores into Postgres rather than its own on-disk store. The sections below are kept for the reasoning behind each crate.
+Superseded as a schedule. The current milestone list, crate list, and blueprint conformance approach are in [engineering-plan.md](engineering-plan.md), which maps Blueprint rules to this plan's work. Three choices differ from the milestone text below: PostgreSQL is a named exception, `melt-queue` is a single-table Postgres queue, and `melt-telemetry` stores into Postgres rather than its own on-disk store. Each is recorded in [decisions.md](decisions.md) under 29 September 2026 and waits for owner confirmation. The sections below are kept for the reasoning behind each crate.
 
 Each milestone ends with a design doc that one agent can rewrite the crate from. The design doc is the product. The code proves the doc is enough.
 

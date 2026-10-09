@@ -69,6 +69,11 @@ jobs:
       - run: scripts/check-ccsd-design-findings.sh
       - name: CCSD design-findings self-test
         run: tests/ccsd-design-findings-selftest.sh
+      # Melt doc authority: README and plan.md set direction, only decisions.md
+      # changes it, and no Melt doc adopts a vendor plan.md drops.
+      - run: scripts/check-melt-doc-authority.sh
+      - name: Melt doc-authority self-test
+        run: tests/melt-doc-authority-selftest.sh
       # Markdown prettier coverage (issue #903). This job has no paths filter,
       # so it executes on markdown-only PRs and will fail loudly on an
       # unformatted .md file instead of letting the `Format` bypass post a

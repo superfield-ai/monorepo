@@ -1,6 +1,40 @@
 # Decisions
 
-One entry per non-obvious choice: date, choice, alternatives, reason.
+This is the only place Melt's direction changes. `README.md` and `docs/plan.md` set the direction. An entry that changes direction names the owner's decision and its date. An entry marked "owner confirmation pending" records a past choice the owner has not confirmed. It agrees with the README and `docs/plan.md`, and it changes nothing until the owner confirms it. No other document, the engineering plan included, can change direction.
+
+Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
+
+## 2026-09-29: PostgreSQL is a named exception (owner confirmation pending)
+Status: owner confirmation pending. Origin: section 2 of `docs/engineering-plan.md`, 29 September 2026, commit b16fe06, which called it a decision forced by the blueprint. It moved here on 9 October 2026, because the engineering plan does not change direction.
+Choice: PostgreSQL is infrastructure, like the Linux kernel. melt does not rewrite the server. melt rewrites the client: `melt-pg` speaks the Postgres wire protocol. sqlx, tokio-postgres, and every ORM stay out.
+Alternatives: an on-disk store inside each crate, as the original M3 and M4 text in `docs/plan.md` describes.
+Reason: the blueprint puts the property graph (DATA-P-004), the task queue (TQ-A-001), telemetry (OBS-P-002), audit, the journal, flags, and the ETL journal in Postgres.
+Evidence it agrees: `docs/deps.md` lists PostgreSQL as a named exception. `docs/plan.md` rule 6 says each named exception is listed there. The `docs/plan.md` table drops sqlx, tokio-postgres, Diesel, and SeaORM for `melt-pg` on the Postgres wire protocol. PostgreSQL is in no Vendor dropped column. No entry here says otherwise.
+For the owner: commit b16fe06 wrote the deps.md row and the plan.md table row in the same change as the engineering plan. Rule 6 itself names only the kernel, Chromium, TLS, and cryptographic primitives.
+
+## 2026-09-29: melt-cred is the KMS (owner confirmation pending)
+Status: owner confirmation pending. Origin: section 2 of `docs/engineering-plan.md`, 29 September 2026, commit b16fe06. It moved here on 9 October 2026.
+Choice: `melt-cred` is the KMS. It does envelope encryption, key versions, rotation, leases, and audit, served over a local socket. Apps never see a key.
+Alternatives: a hosted KMS SDK. Keys in env vars, as the blueprint's `rs` files do.
+Reason: DATA-P-007 makes a KMS a hard dependency. DATA-C-007 forbids keys in env vars.
+Evidence it agrees: the `docs/plan.md` table drops hosted KMS SDKs for `melt-data` and `melt-cred` with an AES-GCM envelope. `docs/plan.md` M2 gives `melt-cred` an encrypted store, leases, a local socket, and an audit log, and keeps every secret out of argv and the environment. The README maps secrets to `melt-cred`. `docs/deps.md` lists the envelope crates for `melt-cred`.
+For the owner: commit b16fe06 added the Data layer row. Before it, `docs/plan.md` called `melt-cred` a secret store, not a KMS.
+
+## 2026-09-29: melt-telemetry is the direct-to-Postgres exporter (owner confirmation pending)
+Status: owner confirmation pending. Origin: section 2 of `docs/engineering-plan.md`, 29 September 2026, commit b16fe06. It moved here on 9 October 2026.
+Choice: spans and logs go into the `episodes` schema over the app's own pool. There is no collector and no hosted ingest. Probes stay external and write to the same schema over the API.
+Alternatives: an OTLP receiver with an on-disk trace and metric store, as the original M3 text in `docs/plan.md` describes.
+Reason: OBS-P-003 forbids collectors and hosted ingest. OBS-P-002 puts telemetry in Postgres.
+Evidence it agrees: the `docs/plan.md` table drops Datadog, Grafana, and the OTel Collector, and keeps OTLP. The PostgreSQL row in `docs/deps.md` names telemetry. The entries below, "telemetry uses the tracing crate and no OpenTelemetry crate" and the superseded two-stage telemetry entry, both store into Postgres.
+For the owner: the M3 text in `docs/plan.md` still says on-disk store. `docs/plan.md` marks that text superseded, and commit b16fe06 wrote that note. `docs/architecture.md` lists a dev loop collector, `melt-collector`, and calls the on-disk store pending. Both need a look against this entry.
+
+## 2026-09-29: melt-queue is the single-table Postgres queue (owner confirmation pending)
+Status: owner confirmation pending. Origin: section 2 of `docs/engineering-plan.md`, 29 September 2026, commit b16fe06. It moved here on 9 October 2026.
+Choice: one `task_queue` table, not an on-disk log. Atomic claim, bounded retries, dead rows kept, LISTEN/NOTIFY only in the API, fan-out over SSE, and polling as the source of truth.
+Alternatives: a durable append-only log on disk, as the original M4 text in `docs/plan.md` describes.
+Reason: TQ-A-001 puts the task queue in Postgres.
+Evidence it agrees: the `docs/plan.md` table drops Redis, RabbitMQ, and SQS for `melt-queue`, with "one Postgres table" as the protocol kept. The README maps the task queue to `melt-queue` and `melt-worker`. The PostgreSQL row in `docs/deps.md` names the queue. The entries below on the claim token and on per-type views build on that table.
+For the owner: commit b16fe06 wrote "one Postgres table" into the `docs/plan.md` table. The M4 text still says a log on disk, and `docs/plan.md` marks it superseded.
 
 ## 2026-09-29: testpg uses the docker CLI for now
 Choice: `melt-runtime::testpg` shells out to `docker` until the native OCI launcher exists (M9).
