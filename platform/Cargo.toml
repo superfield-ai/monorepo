@@ -22,8 +22,10 @@ http-body-util = { version = "0.1", features = ["channel"] }
 melt-auth = { path = "../melt/crates/melt-auth" }
 melt-core = { path = "../melt/crates/melt-core" }
 melt-cred = { path = "../melt/crates/melt-cred" }
+melt-data = { path = "../melt/crates/melt-data" }
 melt-http = { path = "../melt/crates/melt-http" }
 melt-pg = { path = "../melt/crates/melt-pg" }
+melt-queue = { path = "../melt/crates/melt-queue" }
 melt-quic = { path = "../melt/crates/melt-quic" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

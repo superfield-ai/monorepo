@@ -23,6 +23,8 @@ pub struct Config {
     pub pairing_ttl: u64,
     /// One-time claim and session challenges. Present exactly when `registry` is.
     pub challenges: Option<Arc<melt_auth::challenge::ChallengeStore>>,
+    /// The usage ledger and its queue. Present exactly when `registry` is.
+    pub billing: Option<Arc<crate::billing::Ledger>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -67,6 +69,7 @@ async fn handle(config: Arc<Config>, call: Call) {
         "git.backend" => git_backend(&config, call).await,
         "pairing.register" => pairing_op(&config, call, true).await,
         "pairing.lookup" => pairing_op(&config, call, false).await,
+        "usage.enqueue" | "ledger.totals" => billing_op(&config, call).await,
         "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
         | "agent.get" | "recovery.challenge" | "recovery.submit" => claims_op(&config, call).await,
         _ => {
@@ -142,6 +145,20 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
             format!("{address}\n{expires_at}\n{claims}").as_bytes(),
         )
         .await;
+}
+
+async fn billing_op(config: &Config, mut call: Call) {
+    let Ok(body) = call.read_body(4096).await else {
+        return;
+    };
+    let op = call.head.op.clone();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let ledger = config.billing.clone();
+    let (status, reply) =
+        tokio::task::spawn_blocking(move || crate::billing::handle(&op, &body, ledger.as_deref()))
+            .await
+            .unwrap_or((500, String::new()));
+    let _ = call.respond(status, reply.as_bytes()).await;
 }
 
 async fn claims_op(config: &Config, mut call: Call) {
