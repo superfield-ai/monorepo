@@ -910,3 +910,149 @@ fn sweep_dead_scratch_dirs_81966172() {
         }
     }
 }
+
+// --- `ci-stable-workspace-path` -------------------------------------------
+
+/// A step definition with one cache mounted at `/cache`, keyed as given.
+fn cached_step(key: &str, run: &str) -> String {
+    format!(
+        "name: ci\nsteps:\n  - id: gates\n    cache:\n      - name: shared\n        key: '{key}'\n        paths: [/cache]\n    run: {run}\n"
+    )
+}
+
+/// AC4: what one checkout builds runs from another after the first is gone.
+/// The "binary" is a script that bakes in the directory it was built in;
+/// with every checkout at the stable container path it still runs from a
+/// different checkout, and it fails the moment the mount is a host path.
+#[test]
+fn a_build_from_one_checkout_runs_from_another_after_the_first_is_deleted() {
+    if skip_without_docker() {
+        return;
+    }
+    let cache_root = scratch("stable-cache-root");
+    let cache = ["--cache-root", cache_root.to_str().unwrap()];
+    let builder = Node::new("stable-a");
+    let head_a = builder.head();
+    let out = builder.ci_exec(
+        &cached_step(
+            "fixed",
+            "mkdir -p /cache/bin && printf 'cd %s && cat marker.txt\\n' \"$(pwd)\" > /cache/bin/built.sh",
+        ),
+        &[&["--sha", &head_a, "--step", "-", "--image", TEST_IMAGE][..], &cache[..]].concat(),
+    );
+    assert!(
+        stdout(&out).contains("conclusion=success"),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    drop(builder);
+
+    let runner = Node::new("stable-b");
+    let head_b = runner.head();
+    let out = runner.ci_exec(
+        &cached_step("fixed", "sh /cache/bin/built.sh"),
+        &[
+            &["--sha", &head_b, "--step", "-", "--image", TEST_IMAGE][..],
+            &cache[..],
+        ]
+        .concat(),
+    );
+    assert!(
+        stdout(&out).contains("conclusion=success"),
+        "a build from a deleted checkout must still run here: stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let _ = std::fs::remove_dir_all(&cache_root);
+}
+
+/// AC3 and AC5: with the `${{ checkout }}` key two simultaneous runs from
+/// different checkouts get their own cache partition, and both finish with
+/// their own verdict.
+#[test]
+fn two_concurrent_runs_from_different_checkouts_keep_separate_partitions_and_verdicts() {
+    if skip_without_docker() {
+        return;
+    }
+    let cache_root = scratch("checkout-cache-root");
+    let nodes = [Node::new("concurrent-a"), Node::new("concurrent-b")];
+    let step = |tag: &str| {
+        cached_step(
+            "per-${{ checkout }}",
+            &format!(
+                "test ! -e /cache/other-than-{tag} && touch /cache/mine-{tag} && sleep 2 && \
+                 test -e /cache/mine-{tag} && ls /cache | grep -v mine-{tag} | grep -q . && exit 7 || true"
+            ),
+        )
+    };
+    let definitions = [step("a"), step("b")];
+    let mut handles = Vec::new();
+    for (node, definition) in nodes.iter().zip(definitions.iter()) {
+        let head = node.head();
+        let definition = definition.clone();
+        let cache_root = cache_root.clone();
+        let root = node.root.clone();
+        let xdg = node.xdg_config_home.clone();
+        handles.push(std::thread::spawn(move || {
+            let view = Node {
+                root,
+                xdg_config_home: xdg,
+            };
+            let out = view.ci_exec(
+                &definition,
+                &[
+                    "--sha",
+                    &head,
+                    "--step",
+                    "-",
+                    "--image",
+                    TEST_IMAGE,
+                    "--cache-root",
+                    cache_root.to_str().unwrap(),
+                ],
+            );
+            // The view must not remove the node's root when it drops.
+            std::mem::forget(view);
+            (stdout(&out), stderr(&out))
+        }));
+    }
+    let outcomes: Vec<(String, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for (stdout, stderr) in &outcomes {
+        assert!(
+            stdout.contains("conclusion=success"),
+            "stdout={stdout} stderr={stderr}"
+        );
+    }
+    // Two partitions on disk, one marker each: nothing crossed over.
+    let mut markers = Vec::new();
+    for entry in walkdir(&cache_root) {
+        if let Some(name) = entry.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("mine-") {
+                markers.push(entry.clone());
+            }
+        }
+    }
+    assert_eq!(markers.len(), 2, "one marker per checkout: {markers:?}");
+    assert_ne!(
+        markers[0].parent(),
+        markers[1].parent(),
+        "the two runs shared a partition"
+    );
+    let _ = std::fs::remove_dir_all(&cache_root);
+}
+
+fn walkdir(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walkdir(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

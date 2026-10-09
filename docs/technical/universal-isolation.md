@@ -559,11 +559,21 @@ two surfaces `capabilities:`/`ci.capabilities` already reach, following
 `ci.workflow` and not the plain `ci.command` almost every real project
 (including this one) actually configures has not really reached CI at all.
 
-`key` resolution (`cache::resolve_key`) recognises exactly one Actions
-expression idiom, `${{ hashFiles('path', …) }}` — a deliberate, narrow scope
-cut in the same spirit as `flow-ci-container-capabilities` landing one fully
-wired capability rather than three half-wired ones: enough to key a cache on
-`Cargo.lock`'s content, not a general expression evaluator or a glob engine.
+`key` resolution (`cache::resolve_key`) recognises exactly two expressions,
+deliberately — a narrow scope cut in the same spirit as
+`flow-ci-container-capabilities` landing one fully wired capability rather
+than three half-wired ones, not a general expression evaluator or a glob
+engine. `${{ hashFiles('path', …) }}` keys a cache on `Cargo.lock`'s content.
+`${{ checkout }}` (`ci-stable-workspace-path`) keys it on the checkout's own
+canonical host path: since every confined working directory is mounted at
+the same container path (`forge_sandbox::STABLE_WORKDIR`), a build cache
+shared between two checkouts lets cargo's mtime-based freshness take an
+artifact one checkout built for a source file another checkout has not
+changed — which is how a CI run once compiled a new test against a library
+built from the other checkout. This repository's `target` cache carries that
+token, so two simultaneously live checkouts never share a build directory;
+the first run of a new worktree pays a cold build for it, and a throwaway
+worktree (`ci-exec`'s) pays one every run.
 A `key` with no `hashFiles()` token at all is not an error; leaving `key`
 unset entirely gives a mount BuildKit's own unconditional "one persistent
 directory, no invalidation" behaviour, so both prior-art shapes — an

@@ -238,6 +238,10 @@ cargo fmt --all -- --check
   down in `.forgectl.yaml` at the repo root, which this project commits like
   any other project file — so a red suite blocks the merge gate rather than
   merely being untidy.
+- The CI `target` cache is partitioned per checkout (`ci.cache` key
+  `per-${{ checkout }}`, `ci-stable-workspace-path`): a feature worktree's
+  first recorded run is a cold build, and that is deliberate — a shared
+  build directory let cargo reuse another checkout's artifacts for this one.
 - A branch that changes only `docs/**` runs the `docs` CI profile instead
   (`ci.profiles` in `.forgectl.yaml`, `ci-docs-only-profile`): the formatter
   check and the tests that read `docs/`, listed there by name. The result

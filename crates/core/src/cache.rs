@@ -113,6 +113,14 @@ pub fn resolve_key(template: &str, workdir: &Path) -> String {
 }
 
 fn resolve_expr(expr: &str, workdir: &Path) -> String {
+    // `ci-stable-workspace-path`: the second recognised expression names
+    // the checkout itself. Every confined working directory is mounted at
+    // the same container path, so cargo's mtime-based freshness would read
+    // another checkout's artifact as this checkout's; a key carrying the
+    // host path gives each simultaneously live checkout its own partition.
+    if expr == "checkout" {
+        return checkout_token(workdir);
+    }
     let Some(inner) = expr
         .strip_prefix("hashFiles(")
         .and_then(|s| s.strip_suffix(')'))
@@ -138,6 +146,16 @@ fn resolve_expr(expr: &str, workdir: &Path) -> String {
         input.push(0);
     }
     crate::config::fnv1a_hex(&input)
+}
+
+/// The `${{ checkout }}` token: a short digest of the checkout's canonical
+/// host path (the path as given when it cannot be canonicalised, which still
+/// tells two paths apart). Two checkouts never share it; one checkout always
+/// gets the same one, however it was spelled.
+pub fn checkout_token(workdir: &Path) -> String {
+    let canonical = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let hex = crate::config::fnv1a_hex(canonical.to_string_lossy().as_bytes());
+    format!("checkout-{hex}")
 }
 
 /// The host directory one cache mount's data lives under, for one step, one
@@ -298,6 +316,37 @@ mod tests {
     fn a_literal_key_with_no_hashfiles_token_resolves_unchanged() {
         assert_eq!(resolve_key("cargo-v1", Path::new("/nowhere")), "cargo-v1");
         assert_eq!(resolve_key("", Path::new("/nowhere")), "");
+    }
+
+    /// `ci-stable-workspace-path`: different checkouts resolve to different
+    /// target partitions, the same checkout to the same one, however spelled.
+    #[test]
+    fn the_checkout_token_tells_checkouts_apart_and_is_stable_for_one() {
+        let root =
+            std::env::temp_dir().join(format!("forge-cache-checkout-{}", std::process::id()));
+        let a = root.join("wt-a");
+        let b = root.join("wt-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let key_a = resolve_key("target-${{ checkout }}", &a);
+        let key_b = resolve_key("target-${{ checkout }}", &b);
+        assert_ne!(key_a, key_b, "two checkouts must not share a partition");
+        assert!(key_a.starts_with("target-checkout-"), "{key_a}");
+        let spelled = root.join("wt-b").join(".").join("..").join("wt-a");
+        assert_eq!(
+            resolve_key("target-${{ checkout }}", &spelled),
+            key_a,
+            "same checkout, same key"
+        );
+        assert_ne!(
+            host_dir(&root, "ci", "target", &key_a),
+            host_dir(&root, "ci", "target", &key_b)
+        );
+        // A path that does not exist still yields a distinct, stable token.
+        let ghost = Path::new("/nowhere/at/all");
+        assert_eq!(checkout_token(ghost), checkout_token(ghost));
+        assert_ne!(checkout_token(ghost), checkout_token(&a));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
