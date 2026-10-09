@@ -5,10 +5,10 @@ Counts are from `docs/blueprint/conformance.yaml` on 2026-09-29. `melt check` pr
 | Domain | Done (framework, scaffold, lint) | Pending | What most of the pending ones wait for |
 |---|---|---|---|
 | UX | 0 | 118 | `melt-ui` and `melt-http`. Nothing renders yet. |
-| DEPLOY | 8 | 93 | A live cluster and the deploy step. Manifest-level checks exist (`melt manifests check`). Signing, short-lived rollout credentials, and human-only production rollout need the orchestration service. |
+| DEPLOY | 8 | 93 | `melt-runtime`'s OCI launcher and `melt deploy` on it. Melt does not target Kubernetes (`docs/decisions.md`, 2026-10-09), so the manifest-level checks were removed and their rules went back to pending. Signing, short-lived rollout credentials, and human-only production rollout need the orchestration service. |
 | PROCESS | 9 | 74 | GitHub itself (check names registered, ruleset applied, first PR, admin bypass tested), and human process evidence (PRD approval, plan audits, a session that resumed from `next-prompt.md`). None of it can be shown from inside the repo. |
 | TEST | 5 | 63 | `melt-http` for interception and live recording, the scheduled fixture refresh, and the browser suites (Playwright and Chromium). |
-| ENV | 10 | 59 | A cluster to provision, break, and recover: provisioning, failover, monitoring, recovery drills, firewall checks. |
+| ENV | 10 | 59 | `melt-runtime` hosts to provision, break, and recover: provisioning, failover, monitoring, recovery drills, firewall checks. |
 | DATA | 28 | 58 | Pseudonyms, differential privacy, retention, the journal, and the per-tenant rules. Most need the HTTP layer or a reference app. Some need an owner decision on whether the JSON Schema subset validator stays. |
 | AUTH | 29 | 43 | Passkeys (WebAuthn), cookies, and the HTTP middleware. Support recovery with M-of-N approval. |
 | WORKER | 20 | 42 | The API side of the worker protocol (needs `melt-http`), per-type SSE, and live network probing. |
@@ -29,7 +29,7 @@ Counts are from `docs/blueprint/conformance.yaml` on 2026-09-29. `melt check` pr
 
 - TLS for the IMAP adapter (`melt-pg` already has it).
 - IDLE for the IMAP adapter.
-- CronJobs in `melt manifests emit`.
+- `melt-oci-launcher`: `melt-runtime`'s own OCI launcher, with secret mounts, network policy, and health gates.
 - Unused-dependency detection and a transitive dependency audit in `melt check`.
 - `melt prune report` as a command, and the CI annotation scan.
 - M-of-N support recovery in `melt-auth`.
