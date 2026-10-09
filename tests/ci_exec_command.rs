@@ -384,29 +384,29 @@ fn the_json_report_carries_the_conclusion_and_where_the_log_went() {
         );
     }
 
-    // Where it ran: a throwaway worktree under --work-root, which is neither
-    // the repository nor anywhere the caller was standing.
+    // Where it ran: a throwaway worktree under --work-root, mounted at the
+    // one stable in-container path every run uses
+    // (`ci-target-cache-path-dependent-binaries`, `forge_sandbox::STABLE_WORKDIR`),
+    // so the command's `pwd` is that path and never the host worktree. The
+    // committed `marker.txt` the command tested for is what proves it ran in
+    // a checkout of the sha rather than the caller's repository; afterwards
+    // the work root holds no worktree at all.
     let work_root = node.root.join("work");
     let ran_in = report["outcome"]["stdout"]
         .as_str()
         .expect("the outcome carries what the command printed")
         .trim()
         .to_string();
-    assert!(
-        Path::new(&ran_in).starts_with(&work_root),
-        "the step ran in {} rather than under the work root {}",
-        ran_in,
-        work_root.display()
+    assert_eq!(
+        ran_in, "/workspace",
+        "the step must run at the stable container path, not a host path"
     );
-    assert_ne!(
-        Path::new(&ran_in).canonicalize().ok(),
-        node.repo().canonicalize().ok(),
-        "the step ran in the caller's repository instead of a worktree of the sha"
-    );
+    let leftover: Vec<_> = std::fs::read_dir(&work_root)
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
     assert!(
-        !Path::new(&ran_in).exists(),
-        "the throwaway worktree {} is still on disk",
-        ran_in
+        leftover.is_empty(),
+        "the throwaway worktree is gone again: {leftover:?}"
     );
 
     let log = report["log"].as_str().expect("a log path");

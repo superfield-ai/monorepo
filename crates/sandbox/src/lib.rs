@@ -457,11 +457,27 @@ fn docker_argv_with_lifecycle(
     volumes: &[String],
     run_label: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    docker_argv_with_lifecycle_in(config, workdir, workdir, volumes, run_label)
+}
+
+/// [`docker_argv_with_lifecycle`] with the two jobs `workdir` does split
+/// apart: `owner_dir` is the host directory whose owner picks `--user`, and
+/// `container_workdir` is the `-w` value — the directory the command runs in
+/// inside the container, which with [`stable_workdir_mount`] is not the host
+/// path.
+fn docker_argv_with_lifecycle_in(
+    config: &SandboxConfig,
+    owner_dir: &Path,
+    container_workdir: &Path,
+    volumes: &[String],
+    run_label: Option<&str>,
+) -> Result<Vec<String>, String> {
     if config.image.is_empty() {
         return Err("no sandbox image configured".to_string());
     }
     let image = resolve_image(&config.image, &config.docker_args)?;
-    let workdir_str = workdir.display().to_string();
+    let workdir_str = container_workdir.display().to_string();
+    let owner_str = owner_dir.display().to_string();
 
     let mut argv: Vec<String> = vec!["docker".into(), "run".into()];
     match run_label {
@@ -567,14 +583,14 @@ fn docker_argv_with_lifecycle(
     // hardening defaults (`--cap-drop=ALL`, `no-new-privileges`, non-root
     // `--user`) this opt-in, and only this opt-in, relaxes.
     if !config.nested_containers && !flag_supplied(&config.docker_args, &["--user", "-u"]) {
-        match owner_of(&workdir_str) {
+        match owner_of(&owner_str) {
             Ok((uid, gid)) => {
                 argv.push("--user".into());
                 argv.push(format!("{}:{}", uid, gid));
             }
             Err(e) => eprintln!(
                 "Warning: could not determine the owner of {}: {}",
-                workdir_str, e
+                owner_str, e
             ),
         }
     }
@@ -663,6 +679,105 @@ pub fn confine_retained(
 ) -> Result<(String, Vec<String>), String> {
     let wrapper = docker_argv_retained(config, workdir, volumes, run_label)?;
     apply_sandbox(&wrapper, program, args)
+}
+
+/// [`confine_retained`] for a working directory mounted with
+/// [`stable_workdir_mount`]: `host_workdir` picks the container's `--user`
+/// (its owner), the mount's container path is the `-w` value, and the
+/// mount's volume is added to `volumes`.
+pub fn confine_retained_in(
+    config: &SandboxConfig,
+    host_workdir: &Path,
+    mount: &StableMount,
+    extra_volumes: &[String],
+    run_label: &str,
+    program: &str,
+    args: &[String],
+) -> Result<(String, Vec<String>), String> {
+    let mut volumes = vec![mount.volume.clone()];
+    volumes.extend(extra_volumes.iter().cloned());
+    let wrapper = docker_argv_with_lifecycle_in(
+        config,
+        host_workdir,
+        &mount.container_dir,
+        &volumes,
+        Some(run_label),
+    )?;
+    apply_sandbox(&wrapper, program, args)
+}
+
+// --- The stable working-directory mount (`ci-target-cache-path-dependent-binaries`) ---
+
+/// Where a confined command's working directory is mounted inside its
+/// container, for every run of every checkout.
+///
+/// Confined CI runs share one cargo target cache across every feature
+/// worktree and the trunk checkout. Cargo does not rebuild a test binary
+/// when only the workspace path changed, and a binary that baked
+/// `env!("CARGO_MANIFEST_DIR")` into its code then runs against *another*
+/// checkout's path — which does not exist inside this run's container. The
+/// cure is to make the path the compiler sees identical for every run:
+/// the working directory is bind-mounted here, not at its host path, so
+/// `CARGO_MANIFEST_DIR` and every path a compiled artifact embeds read
+/// `/workspace/...` whichever checkout produced them.
+pub const STABLE_WORKDIR: &str = "/workspace";
+
+/// The bind mount for a run's working directory and the directory the
+/// command runs in: `<host>:/workspace`, `-w /workspace`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StableMount {
+    /// The `-v` value.
+    pub volume: String,
+    /// The in-container working directory.
+    pub container_dir: PathBuf,
+}
+
+/// Mount `host_workdir` at [`STABLE_WORKDIR`]. Unconditional: there is no
+/// run shape that mounts the working directory at its host path, so there is
+/// no run that could share the target cache under a different path.
+pub fn stable_workdir_mount(host_workdir: &Path) -> StableMount {
+    StableMount {
+        volume: format!("{}:{}", host_workdir.display(), STABLE_WORKDIR),
+        container_dir: PathBuf::from(STABLE_WORKDIR),
+    }
+}
+
+/// Rewrite one value the caller computed on the host for the container's
+/// view: a value that is `host_workdir` or lies under it gets the stable
+/// prefix instead, so a path like `FORGECTL_CI_REPORT=<worktree>/.report`
+/// names the same file from inside the container. Anything else — a path
+/// outside the working directory, or not a path at all — is returned as is.
+pub fn translate_host_path(value: &str, host_workdir: &Path, container_dir: &Path) -> String {
+    let host = host_workdir.to_string_lossy();
+    let host = host.trim_end_matches('/');
+    if host.is_empty() {
+        return value.to_string();
+    }
+    if value == host {
+        return container_dir.display().to_string();
+    }
+    match value.strip_prefix(host) {
+        Some(rest) if rest.starts_with('/') => format!("{}{}", container_dir.display(), rest),
+        _ => value.to_string(),
+    }
+}
+
+/// [`translate_host_path`] over every value of an environment list; keys are
+/// untouched. Commands are not rewritten — a `run:` step is written against
+/// its own directory, and a host-absolute path inside one is the author's.
+pub fn translate_env(
+    env: &[(String, String)],
+    host_workdir: &Path,
+    container_dir: &Path,
+) -> Vec<(String, String)> {
+    env.iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                translate_host_path(v, host_workdir, container_dir),
+            )
+        })
+        .collect()
 }
 
 // --- Vendor login profiles (`sandboxed-cli-login`) ---
@@ -1443,5 +1558,102 @@ mod tests {
         // And a required real binary still answers true right beside it, so
         // this is a property of the probe and not of every program name.
         assert!(program_answers_version("git"));
+    }
+
+    // --- `ci-target-cache-path-dependent-binaries` ---
+
+    #[test]
+    fn every_working_directory_is_mounted_at_the_stable_path() {
+        let a = stable_workdir_mount(Path::new("/drive2/home/u/superfield/ctl"));
+        let b = stable_workdir_mount(Path::new("/drive2/home/u/tmp/wt/wt-feature"));
+        assert_eq!(a.volume, "/drive2/home/u/superfield/ctl:/workspace");
+        assert_eq!(b.volume, "/drive2/home/u/tmp/wt/wt-feature:/workspace");
+        assert_eq!(a.container_dir, b.container_dir);
+        assert_eq!(a.container_dir, PathBuf::from(STABLE_WORKDIR));
+        let argv = docker_argv(
+            &SandboxConfig {
+                image: "alpine:3".into(),
+                ..SandboxConfig::default()
+            },
+            &b.container_dir,
+            std::slice::from_ref(&b.volume),
+        )
+        .unwrap();
+        let w = argv.iter().position(|x| x == "-w").unwrap();
+        assert_eq!(argv[w + 1], "/workspace");
+        assert!(argv.iter().any(|x| x == &b.volume));
+    }
+
+    /// The container's `--user` still comes from the *host* directory's
+    /// owner — `/workspace` has no owner on the host — while `-w` is the
+    /// stable path. This is the shape both flowd's step spawn and the
+    /// confined CI runner build through `confine_retained_in`.
+    #[test]
+    fn the_stable_mount_keeps_the_host_owner_for_user_and_the_stable_path_for_w() {
+        let host =
+            std::env::temp_dir().join(format!("forge-sandbox-stable-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&host).unwrap();
+        let mount = stable_workdir_mount(&host);
+        let (program, argv) = confine_retained_in(
+            &SandboxConfig {
+                image: "alpine:3".into(),
+                ..SandboxConfig::default()
+            },
+            &host,
+            &mount,
+            &[],
+            "forgectl.test=stable",
+            "sh",
+            &["-c".to_string(), "true".to_string()],
+        )
+        .unwrap();
+        assert_eq!(program, "docker");
+        let w = argv.iter().position(|x| x == "-w").unwrap();
+        assert_eq!(argv[w + 1], STABLE_WORKDIR);
+        let (uid, gid) = owner_of_path(&host).unwrap();
+        let u = argv
+            .iter()
+            .position(|x| x == "--user")
+            .expect("--user from the host owner");
+        assert_eq!(argv[u + 1], format!("{uid}:{gid}"));
+        assert!(argv.iter().any(|x| x == &mount.volume), "{argv:?}");
+        let _ = std::fs::remove_dir_all(&host);
+    }
+
+    #[test]
+    fn host_paths_under_the_working_directory_are_translated_and_nothing_else_is() {
+        let host = Path::new("/drive2/home/u/tmp/wt/wt-feature");
+        let container = Path::new(STABLE_WORKDIR);
+        let t = |v: &str| translate_host_path(v, host, container);
+        assert_eq!(
+            t("/drive2/home/u/tmp/wt/wt-feature/.forgectl-ci-report-1"),
+            "/workspace/.forgectl-ci-report-1"
+        );
+        assert_eq!(t("/drive2/home/u/tmp/wt/wt-feature"), "/workspace");
+        // A sibling that merely shares the prefix is not inside the directory.
+        assert_eq!(
+            t("/drive2/home/u/tmp/wt/wt-feature-two/x"),
+            "/drive2/home/u/tmp/wt/wt-feature-two/x"
+        );
+        assert_eq!(t("/workspace/target"), "/workspace/target");
+        assert_eq!(t("not a path"), "not a path");
+        assert_eq!(t("/etc/hosts"), "/etc/hosts");
+        let env = translate_env(
+            &[
+                (
+                    "FORGECTL_CI_REPORT".into(),
+                    "/drive2/home/u/tmp/wt/wt-feature/r".into(),
+                ),
+                ("CARGO_TARGET_DIR".into(), "/workspace/target".into()),
+            ],
+            host,
+            container,
+        );
+        assert_eq!(env[0].1, "/workspace/r");
+        assert_eq!(env[1].1, "/workspace/target");
+        assert_eq!(
+            translate_host_path("/x/y", Path::new(""), container),
+            "/x/y"
+        );
     }
 }
