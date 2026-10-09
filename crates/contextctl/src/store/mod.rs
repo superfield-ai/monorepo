@@ -1,0 +1,1187 @@
+//! The namespace JSONL store (`ctx-jsonl-transactions`, `architecture.md` §4):
+//! one exclusive writer per namespace, immutable objects at validated
+//! semantic paths, and a hash-linked commit journal that is the sole
+//! authority for what is visible.
+//!
+//! Publication order, exactly as §4 states it:
+//!
+//! 1. A transaction stages bounded immutable objects privately under
+//!    `staging/<transaction>/`; nothing staged is readable as knowledge.
+//! 2. `commit` takes the namespace write lock (held for the store's lifetime
+//!    by the single writer process; the in-process guard serialises
+//!    transactions), validates every expected head and resolves the
+//!    idempotency key. No model call, remote read or unbounded scan runs here:
+//!    the work under the lock is bounded by the request.
+//! 3. Objects are finalised to their immutable paths and synchronised, bytes
+//!    and directory entries; an existing object under the same identity is
+//!    never replaced.
+//! 4. One complete commit record is appended and synchronised: the durable
+//!    publication point.
+//! 5. The committed head view is installed, then the caller is acknowledged.
+//!    The rebuildable `derived/heads.jsonl` follows, best-effort.
+//!
+//! Recovery (`open`) rebuilds heads, idempotency results and pending outbox
+//! intents from the latest snapshot and the journal after it, trims only an
+//! incomplete trailing line, and refuses a digest-invalid complete record,
+//! interior corruption, or a committed object that is missing. Journals
+//! rotate behind synchronised snapshots; sequence numbers never restart;
+//! segments retire only once a snapshot covers them and no read pin, pending
+//! intent or operation input still needs them. Idempotency keys carry a
+//! service-issued epoch; a retired epoch leaves a marker, and a key under it
+//! is refused as expired rather than replayed or repeated.
+//!
+//! This is the service module of §15: it depends on the schema layer and the
+//! filesystem, and on nothing above it.
+
+pub mod journal;
+pub mod snapshot;
+
+use crate::schema::{validate_identifier, Digest, Identifier, NamespaceId, SchemaError};
+pub use journal::{CommitRecord, HeadTransition, IdempotencyKey, ObjectRef, OutboxIntent};
+use serde_json::Value;
+pub use snapshot::{IdempotencyEntry, Snapshot};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Where a fault may be injected: every boundary of the publication protocol
+/// a crash or a sync error can land on. Production uses [`NoFaults`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultPoint {
+    AfterStageWrite,
+    AfterObjectFinalize,
+    BeforeJournalAppend,
+    AfterJournalSync,
+    BeforeInstallHeads,
+    BeforeAck,
+    AfterSnapshotWrite,
+    BeforeSegmentDelete,
+}
+
+pub trait FaultHook: Send + Sync {
+    fn at(&self, point: FaultPoint) -> std::io::Result<()>;
+}
+
+pub struct NoFaults;
+
+impl FaultHook for NoFaults {
+    fn at(&self, _point: FaultPoint) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(std::io::Error),
+    Schema(SchemaError),
+    /// Another writer holds the namespace.
+    Locked(PathBuf),
+    /// The journal, a snapshot or a committed object is not what the record
+    /// says: recovery refuses rather than guessing.
+    Corrupt(String),
+    MissingObject {
+        path: String,
+        commit_seq: u64,
+    },
+    InvalidPath(String),
+    ExpectedHeadMismatch {
+        key: String,
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    IdempotencyConflict {
+        key: IdempotencyKey,
+    },
+    ExpiredEpoch {
+        epoch: u64,
+    },
+    UnknownEpoch {
+        epoch: u64,
+    },
+    EpochPinned {
+        epoch: u64,
+        by: Vec<String>,
+    },
+    ObjectExists {
+        path: String,
+    },
+    /// A staged object's bytes no longer match what was staged.
+    StagedObjectChanged {
+        path: String,
+    },
+    TooLarge {
+        path: String,
+        len: u64,
+        limit: u64,
+    },
+    PinnedPosition {
+        pin: String,
+        commit_seq: u64,
+    },
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Io(e) => write!(f, "io: {e}"),
+            StoreError::Schema(e) => write!(f, "{e}"),
+            StoreError::Locked(p) => write!(f, "namespace is held by another writer ({})", p.display()),
+            StoreError::Corrupt(why) => write!(f, "recovery refused: {why}"),
+            StoreError::MissingObject { path, commit_seq } => write!(
+                f,
+                "recovery refused: commit {commit_seq} references object {path} which is missing or changed"
+            ),
+            StoreError::InvalidPath(why) => write!(f, "invalid object path: {why}"),
+            StoreError::ExpectedHeadMismatch { key, expected, actual } => write!(
+                f,
+                "head {key} is {} but the transaction expected {}",
+                actual.as_deref().unwrap_or("absent"),
+                expected.as_deref().unwrap_or("absent")
+            ),
+            StoreError::IdempotencyConflict { key } => write!(
+                f,
+                "idempotency key {}/{} was used with a different request",
+                key.epoch, key.key
+            ),
+            StoreError::ExpiredEpoch { epoch } => write!(f, "idempotency epoch {epoch} is retired: the key is expired"),
+            StoreError::UnknownEpoch { epoch } => write!(f, "idempotency epoch {epoch} was never issued"),
+            StoreError::EpochPinned { epoch, by } => write!(
+                f,
+                "epoch {epoch} is pinned by pending work: {}",
+                by.join(", ")
+            ),
+            StoreError::ObjectExists { path } => write!(f, "object {path} already exists with different bytes"),
+            StoreError::StagedObjectChanged { path } => write!(f, "staged object {path} changed after staging"),
+            StoreError::TooLarge { path, len, limit } => write!(f, "object {path} is {len} bytes, over the {limit}-byte limit"),
+            StoreError::PinnedPosition { pin, commit_seq } => write!(f, "read pin {pin} holds commit {commit_seq}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// The object kinds §4 lays out as `<kind>/<id>/revisions/<revision>.jsonl`.
+pub const REVISIONED_KINDS: &[&str] = &[
+    "domains",
+    "sources",
+    "records",
+    "relationships",
+    "templates",
+    "projections",
+    "channels",
+    "policies",
+];
+
+/// A validated semantic object path: never user-supplied traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectPath {
+    kind: &'static str,
+    id: String,
+    revision: String,
+}
+
+impl ObjectPath {
+    /// `<kind>/<id>/revisions/<revision>.jsonl` for a revisioned kind.
+    pub fn revision(kind: &str, id: &str, revision: &str) -> StoreResult<Self> {
+        let kind = REVISIONED_KINDS
+            .iter()
+            .copied()
+            .find(|k| *k == kind)
+            .ok_or_else(|| StoreError::InvalidPath(format!("unknown object kind {kind:?}")))?;
+        validate_identifier("object", id).map_err(StoreError::Schema)?;
+        validate_identifier("revision", revision).map_err(StoreError::Schema)?;
+        Ok(ObjectPath {
+            kind,
+            id: id.to_string(),
+            revision: revision.to_string(),
+        })
+    }
+
+    /// The head key this object's revision advances: `<kind>/<id>`.
+    pub fn head_key(&self) -> String {
+        format!("{}/{}", self.kind, self.id)
+    }
+
+    pub fn revision_id(&self) -> &str {
+        &self.revision
+    }
+
+    pub fn relative(&self) -> String {
+        format!(
+            "{}/{}/revisions/{}.jsonl",
+            self.kind, self.id, self.revision
+        )
+    }
+
+    /// Parse a relative path a journal record names; refuses anything that
+    /// is not the shape this store writes.
+    pub fn parse(relative: &str) -> StoreResult<Self> {
+        let parts: Vec<&str> = relative.split('/').collect();
+        if parts.len() != 4 || parts[2] != "revisions" {
+            return Err(StoreError::InvalidPath(format!(
+                "{relative:?} is not <kind>/<id>/revisions/<revision>.jsonl"
+            )));
+        }
+        let revision = parts[3].strip_suffix(".jsonl").ok_or_else(|| {
+            StoreError::InvalidPath(format!("{relative:?} does not end in .jsonl"))
+        })?;
+        Self::revision(parts[0], parts[1], revision)
+    }
+}
+
+/// A staged object, private until its transaction commits.
+#[derive(Debug, Clone)]
+struct Staged {
+    path: ObjectPath,
+    staging_file: PathBuf,
+    digest: String,
+    len: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StagedArtifact {
+    staging_file: PathBuf,
+    digest: String,
+    len: u64,
+}
+
+/// A transaction: staged objects and artifacts waiting for `commit`.
+pub struct Transaction {
+    id: String,
+    dir: PathBuf,
+    objects: Vec<Staged>,
+    artifacts: Vec<StagedArtifact>,
+}
+
+impl Transaction {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// What a commit asks for, beyond the staged bytes.
+#[derive(Debug, Clone, Default)]
+pub struct CommitRequest {
+    pub principal: String,
+    pub idempotency: Option<IdempotencyKey>,
+    /// Digest of the caller's request; a reused key with a different digest
+    /// is a conflict.
+    pub request_digest: String,
+    /// Expected head per staged object's key (`None` = must be absent). A
+    /// staged object whose key is not listed moves from whatever the head is.
+    pub expected_heads: BTreeMap<String, Option<String>>,
+    pub events: Vec<Value>,
+    pub outbox: Vec<OutboxIntent>,
+    pub completed_intents: Vec<String>,
+    pub purge_markers: Vec<String>,
+    /// The mutation result stored with the commit and replayed to retries.
+    pub result: Value,
+}
+
+/// The acknowledgement: only ever returned after the committed head view is
+/// installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitAck {
+    pub commit_seq: u64,
+    pub result: Value,
+    /// The key had already been committed with the same request: nothing ran
+    /// again, the saved result is returned.
+    pub replayed: bool,
+}
+
+/// The committed state, in memory: installed only after the journal sync.
+#[derive(Debug, Clone, Default)]
+struct State {
+    last_commit_seq: u64,
+    last_digest: Option<String>,
+    heads: BTreeMap<String, String>,
+    retained_objects: BTreeMap<String, String>,
+    retained_artifacts: BTreeMap<String, u64>,
+    idempotency: BTreeMap<IdempotencyKey, IdempotencyEntry>,
+    current_epoch: u64,
+    retired_epochs: BTreeSet<u64>,
+    pending_outbox: BTreeMap<String, OutboxIntent>,
+    read_pins: BTreeMap<String, u64>,
+    purge_markers: BTreeSet<String>,
+    /// The first commit sequence still readable from the journal on disk.
+    oldest_retained_seq: u64,
+}
+
+impl State {
+    fn from_snapshot(s: Snapshot) -> Self {
+        State {
+            last_commit_seq: s.last_commit_seq,
+            last_digest: s.last_digest,
+            heads: s.heads,
+            retained_objects: s.retained_objects,
+            retained_artifacts: s.retained_artifacts,
+            idempotency: s
+                .idempotency
+                .into_iter()
+                .map(|row| {
+                    (
+                        IdempotencyKey {
+                            epoch: row.epoch,
+                            key: row.key,
+                        },
+                        IdempotencyEntry {
+                            request_digest: row.request_digest,
+                            result: row.result,
+                            commit_seq: row.commit_seq,
+                        },
+                    )
+                })
+                .collect(),
+            current_epoch: s.current_epoch,
+            retired_epochs: s.retired_epochs,
+            pending_outbox: s.pending_outbox,
+            read_pins: s.read_pins,
+            purge_markers: s.purge_markers,
+            oldest_retained_seq: s.last_commit_seq + 1,
+        }
+    }
+
+    fn to_snapshot(&self) -> Snapshot {
+        Snapshot {
+            format_version: snapshot::SNAPSHOT_FORMAT_VERSION,
+            last_commit_seq: self.last_commit_seq,
+            last_digest: self.last_digest.clone(),
+            heads: self.heads.clone(),
+            retained_objects: self.retained_objects.clone(),
+            retained_artifacts: self.retained_artifacts.clone(),
+            idempotency: self
+                .idempotency
+                .iter()
+                .map(|(k, e)| snapshot::IdempotencyRow {
+                    epoch: k.epoch,
+                    key: k.key.clone(),
+                    request_digest: e.request_digest.clone(),
+                    result: e.result.clone(),
+                    commit_seq: e.commit_seq,
+                })
+                .collect(),
+            current_epoch: self.current_epoch,
+            retired_epochs: self.retired_epochs.clone(),
+            pending_outbox: self.pending_outbox.clone(),
+            read_pins: self.read_pins.clone(),
+            purge_markers: self.purge_markers.clone(),
+        }
+    }
+
+    fn apply(&mut self, record: &CommitRecord, digest: &str) {
+        for o in &record.objects {
+            self.retained_objects
+                .insert(o.path.clone(), o.digest.clone());
+        }
+        for a in &record.artifacts {
+            self.retained_artifacts.insert(a.digest.clone(), a.len);
+        }
+        for h in &record.heads {
+            self.heads.insert(h.key.clone(), h.to.clone());
+        }
+        if let Some(key) = &record.idempotency {
+            self.idempotency.insert(
+                key.clone(),
+                IdempotencyEntry {
+                    request_digest: record.request_digest.clone(),
+                    result: record.result.clone(),
+                    commit_seq: record.commit_seq,
+                },
+            );
+        }
+        for intent in &record.outbox {
+            self.pending_outbox
+                .insert(intent.intent_id.clone(), intent.clone());
+        }
+        for done in &record.completed_intents {
+            self.pending_outbox.remove(done);
+        }
+        for epoch in &record.retired_epochs {
+            self.retired_epochs.insert(*epoch);
+            self.idempotency.retain(|k, _| k.epoch != *epoch);
+        }
+        self.purge_markers
+            .extend(record.purge_markers.iter().cloned());
+        self.last_commit_seq = record.commit_seq;
+        self.last_digest = Some(digest.to_string());
+    }
+}
+
+/// The replay window the store advertises: the oldest commit still in the
+/// journal on disk and the head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayWindow {
+    pub oldest_commit_seq: u64,
+    pub head_commit_seq: u64,
+}
+
+/// A pinned read position; drop it with [`NamespaceStore::release_pin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadPin {
+    pub name: String,
+    pub commit_seq: u64,
+}
+
+/// Limits the store enforces before anything is staged.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_object_bytes: u64,
+    pub max_artifact_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_object_bytes: 16 * 1024 * 1024,
+            max_artifact_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+/// One namespace's store: the exclusive writer.
+pub struct NamespaceStore {
+    namespace: NamespaceId,
+    root: PathBuf,
+    _lock: File,
+    state: Mutex<State>,
+    /// Serialises transactions' commits within this process.
+    commit_guard: Mutex<()>,
+    faults: Arc<dyn FaultHook>,
+    limits: Limits,
+    next_transaction: Mutex<u64>,
+    /// The journal segment commits append to.
+    active_segment: Mutex<u64>,
+}
+
+pub const LOCK_FILE: &str = "store.lock";
+
+impl NamespaceStore {
+    /// Open (creating if needed) `context_root/<namespace>` as its exclusive
+    /// writer, recovering committed state from disk.
+    pub fn open(context_root: &Path, namespace: &NamespaceId) -> StoreResult<Self> {
+        Self::open_with(
+            context_root,
+            namespace,
+            Arc::new(NoFaults),
+            Limits::default(),
+        )
+    }
+
+    pub fn open_with(
+        context_root: &Path,
+        namespace: &NamespaceId,
+        faults: Arc<dyn FaultHook>,
+        limits: Limits,
+    ) -> StoreResult<Self> {
+        let root = context_root.join(namespace.as_str());
+        for sub in [
+            "events/commits",
+            "staging",
+            "snapshots",
+            "artifacts",
+            "derived",
+        ] {
+            std::fs::create_dir_all(root.join(sub))?;
+        }
+        let lock = lock_exclusive(&root.join(LOCK_FILE))?;
+        let namespace_file = root.join("namespace.jsonl");
+        if !namespace_file.exists() {
+            write_file_synced(
+                &namespace_file,
+                format!(
+                    "{}\n",
+                    serde_json::json!({"namespace": namespace.as_str(), "format_version": 1})
+                )
+                .as_bytes(),
+            )?;
+        }
+        let (state, active_segment) = recover(&root)?;
+        // Staging is private to a transaction; nothing in it survived.
+        for entry in std::fs::read_dir(root.join("staging"))?.flatten() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+        let store = NamespaceStore {
+            namespace: namespace.clone(),
+            root,
+            _lock: lock,
+            state: Mutex::new(state),
+            commit_guard: Mutex::new(()),
+            faults,
+            limits,
+            next_transaction: Mutex::new(1),
+            active_segment: Mutex::new(active_segment),
+        };
+        store.write_derived_heads();
+        Ok(store)
+    }
+
+    pub fn namespace(&self) -> &NamespaceId {
+        &self.namespace
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    // --- reads ---------------------------------------------------------
+
+    /// The committed head revision of `key`, or `None`.
+    pub fn head(&self, key: &str) -> Option<String> {
+        self.state.lock().unwrap().heads.get(key).cloned()
+    }
+
+    pub fn heads(&self) -> BTreeMap<String, String> {
+        self.state.lock().unwrap().heads.clone()
+    }
+
+    pub fn head_commit_seq(&self) -> u64 {
+        self.state.lock().unwrap().last_commit_seq
+    }
+
+    /// A committed object's bytes, digest-verified; a staged or unknown path
+    /// is `None`.
+    pub fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
+        let digest = {
+            let state = self.state.lock().unwrap();
+            state.retained_objects.get(&path.relative()).cloned()
+        };
+        let Some(digest) = digest else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(self.root.join(path.relative()))?;
+        if crate::sha256_hex(&bytes) != digest {
+            return Err(StoreError::Corrupt(format!(
+                "object {} does not match its committed digest",
+                path.relative()
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    /// A committed artifact's bytes by digest, verified; uncommitted or
+    /// unknown digests are `None`. A narrative or a mutable path never stands
+    /// in for the retained bytes.
+    pub fn read_artifact(&self, digest: &Digest) -> StoreResult<Option<Vec<u8>>> {
+        let known = self
+            .state
+            .lock()
+            .unwrap()
+            .retained_artifacts
+            .contains_key(digest.as_str());
+        if !known {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(self.root.join("artifacts").join(digest.as_str()))?;
+        if crate::sha256_hex(&bytes) != digest.as_str() {
+            return Err(StoreError::Corrupt(format!(
+                "artifact {} does not match its digest",
+                digest.as_str()
+            )));
+        }
+        Ok(Some(bytes))
+    }
+
+    pub fn pending_outbox(&self) -> Vec<OutboxIntent> {
+        self.state
+            .lock()
+            .unwrap()
+            .pending_outbox
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn idempotency_result(&self, key: &IdempotencyKey) -> Option<IdempotencyEntry> {
+        self.state.lock().unwrap().idempotency.get(key).cloned()
+    }
+
+    pub fn replay_window(&self) -> ReplayWindow {
+        let state = self.state.lock().unwrap();
+        ReplayWindow {
+            oldest_commit_seq: state.oldest_retained_seq.min(state.last_commit_seq.max(1)),
+            head_commit_seq: state.last_commit_seq,
+        }
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.state.lock().unwrap().current_epoch
+    }
+
+    pub fn retired_epochs(&self) -> BTreeSet<u64> {
+        self.state.lock().unwrap().retired_epochs.clone()
+    }
+
+    // --- transactions --------------------------------------------------
+
+    pub fn begin(&self) -> StoreResult<Transaction> {
+        let n = {
+            let mut next = self.next_transaction.lock().unwrap();
+            let n = *next;
+            *next += 1;
+            n
+        };
+        let id = format!("tx-{}-{n}", std::process::id());
+        let dir = self.root.join("staging").join(&id);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Transaction {
+            id,
+            dir,
+            objects: Vec::new(),
+            artifacts: Vec::new(),
+        })
+    }
+
+    /// Stage one immutable object; its digest is what the commit will
+    /// record. Bounded by [`Limits::max_object_bytes`].
+    pub fn stage_object(
+        &self,
+        tx: &mut Transaction,
+        path: ObjectPath,
+        bytes: &[u8],
+    ) -> StoreResult<Digest> {
+        if bytes.len() as u64 > self.limits.max_object_bytes {
+            return Err(StoreError::TooLarge {
+                path: path.relative(),
+                len: bytes.len() as u64,
+                limit: self.limits.max_object_bytes,
+            });
+        }
+        let digest = crate::sha256_hex(bytes);
+        let staging_file = tx.dir.join(format!("obj-{}", tx.objects.len()));
+        write_file_synced(&staging_file, bytes)?;
+        self.faults.at(FaultPoint::AfterStageWrite)?;
+        tx.objects.push(Staged {
+            path,
+            staging_file,
+            digest: digest.clone(),
+            len: bytes.len() as u64,
+        });
+        Ok(Digest::new(digest).expect("sha256 hex"))
+    }
+
+    /// Stage an immutable binary artifact, addressed by its digest.
+    pub fn stage_artifact(&self, tx: &mut Transaction, bytes: &[u8]) -> StoreResult<Digest> {
+        if bytes.len() as u64 > self.limits.max_artifact_bytes {
+            return Err(StoreError::TooLarge {
+                path: "artifact".into(),
+                len: bytes.len() as u64,
+                limit: self.limits.max_artifact_bytes,
+            });
+        }
+        let digest = crate::sha256_hex(bytes);
+        let staging_file = tx.dir.join(format!("art-{}", tx.artifacts.len()));
+        write_file_synced(&staging_file, bytes)?;
+        self.faults.at(FaultPoint::AfterStageWrite)?;
+        tx.artifacts.push(StagedArtifact {
+            staging_file,
+            digest: digest.clone(),
+            len: bytes.len() as u64,
+        });
+        Ok(Digest::new(digest).expect("sha256 hex"))
+    }
+
+    /// Abandon a transaction: its staging directory goes, nothing else.
+    pub fn abort(&self, tx: Transaction) {
+        let _ = std::fs::remove_dir_all(&tx.dir);
+    }
+
+    /// Publish: steps 2–5 of §4. Returns only after the committed view is
+    /// installed, or an error with the old view intact.
+    pub fn commit(&self, tx: Transaction, request: CommitRequest) -> StoreResult<CommitAck> {
+        let _serial = self.commit_guard.lock().unwrap();
+        let (record, segment, dir) = {
+            // Everything validated against the current heads, under the lock
+            // and bounded by the request: no external work here.
+            let state = self.state.lock().unwrap();
+            if let Some(key) = &request.idempotency {
+                if state.retired_epochs.contains(&key.epoch) {
+                    drop(state);
+                    self.abort(tx);
+                    return Err(StoreError::ExpiredEpoch { epoch: key.epoch });
+                }
+                if key.epoch == 0 || key.epoch > state.current_epoch {
+                    drop(state);
+                    self.abort(tx);
+                    return Err(StoreError::UnknownEpoch { epoch: key.epoch });
+                }
+                if let Some(saved) = state.idempotency.get(key) {
+                    let outcome = if saved.request_digest == request.request_digest {
+                        Ok(CommitAck {
+                            commit_seq: saved.commit_seq,
+                            result: saved.result.clone(),
+                            replayed: true,
+                        })
+                    } else {
+                        Err(StoreError::IdempotencyConflict { key: key.clone() })
+                    };
+                    drop(state);
+                    self.abort(tx);
+                    return outcome;
+                }
+            }
+            let mut heads = Vec::new();
+            for staged in &tx.objects {
+                let key = staged.path.head_key();
+                let actual = state.heads.get(&key).cloned();
+                if let Some(expected) = request.expected_heads.get(&key) {
+                    if *expected != actual {
+                        let err = StoreError::ExpectedHeadMismatch {
+                            key,
+                            expected: expected.clone(),
+                            actual,
+                        };
+                        drop(state);
+                        self.abort(tx);
+                        return Err(err);
+                    }
+                }
+                if let Some(existing) = state.retained_objects.get(&staged.path.relative()) {
+                    if *existing != staged.digest {
+                        let err = StoreError::ObjectExists {
+                            path: staged.path.relative(),
+                        };
+                        drop(state);
+                        self.abort(tx);
+                        return Err(err);
+                    }
+                }
+                heads.push(HeadTransition {
+                    key,
+                    from: actual,
+                    to: staged.path.revision_id().to_string(),
+                });
+            }
+            for key in request.expected_heads.keys() {
+                if !tx.objects.iter().any(|o| o.path.head_key() == *key) {
+                    // A precondition on a head the transaction does not move
+                    // is still a precondition.
+                    let actual = state.heads.get(key).cloned();
+                    let expected = request.expected_heads.get(key).cloned().flatten();
+                    if expected != actual {
+                        let err = StoreError::ExpectedHeadMismatch {
+                            key: key.clone(),
+                            expected,
+                            actual,
+                        };
+                        drop(state);
+                        self.abort(tx);
+                        return Err(err);
+                    }
+                }
+            }
+            let epoch = request.idempotency.as_ref().map(|k| k.epoch);
+            let record = CommitRecord {
+                commit_seq: state.last_commit_seq + 1,
+                transaction_id: tx.id.clone(),
+                principal: request.principal.clone(),
+                idempotency: request.idempotency.clone(),
+                request_digest: request.request_digest.clone(),
+                objects: tx
+                    .objects
+                    .iter()
+                    .map(|o| ObjectRef {
+                        path: o.path.relative(),
+                        digest: o.digest.clone(),
+                        len: o.len,
+                    })
+                    .collect(),
+                artifacts: tx
+                    .artifacts
+                    .iter()
+                    .map(|a| ObjectRef {
+                        path: format!("artifacts/{}", a.digest),
+                        digest: a.digest.clone(),
+                        len: a.len,
+                    })
+                    .collect(),
+                heads,
+                events: request.events.clone(),
+                outbox: request
+                    .outbox
+                    .iter()
+                    .map(|i| OutboxIntent {
+                        epoch: i.epoch.or(epoch),
+                        ..i.clone()
+                    })
+                    .collect(),
+                completed_intents: request.completed_intents.clone(),
+                purge_markers: request.purge_markers.clone(),
+                retired_epochs: Vec::new(),
+                result: request.result.clone(),
+                prev: state.last_digest.clone(),
+            };
+            let segment = *self.active_segment.lock().unwrap();
+            (record, segment, tx.dir.clone())
+        };
+
+        // Step 3: finalise objects, bytes and directories synchronised.
+        for staged in &tx.objects {
+            let bytes = std::fs::read(&staged.staging_file)?;
+            if crate::sha256_hex(&bytes) != staged.digest {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(StoreError::StagedObjectChanged {
+                    path: staged.path.relative(),
+                });
+            }
+            self.finalize(
+                &staged.staging_file,
+                &self.root.join(staged.path.relative()),
+                &staged.digest,
+            )?;
+        }
+        for art in &tx.artifacts {
+            self.finalize(
+                &art.staging_file,
+                &self.root.join("artifacts").join(&art.digest),
+                &art.digest,
+            )?;
+        }
+        self.faults.at(FaultPoint::AfterObjectFinalize)?;
+
+        // Step 4: the durable publication point.
+        let (bytes, digest) = journal::encode(&record)?;
+        self.faults.at(FaultPoint::BeforeJournalAppend)?;
+        let segment_path = self.segment_path(segment);
+        journal::append_synced(&segment_path, &bytes)?;
+        sync_dir(&self.root.join("events/commits"))?;
+        self.faults.at(FaultPoint::AfterJournalSync)?;
+
+        // Step 5: install, then acknowledge.
+        self.faults.at(FaultPoint::BeforeInstallHeads)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.apply(&record, &digest);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        self.write_derived_heads();
+        self.faults.at(FaultPoint::BeforeAck)?;
+        Ok(CommitAck {
+            commit_seq: record.commit_seq,
+            result: record.result,
+            replayed: false,
+        })
+    }
+
+    fn finalize(&self, staging_file: &Path, target: &Path, digest: &str) -> StoreResult<()> {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if target.exists() {
+            // Concurrent inserts cannot replace an existing object under the
+            // same identity: equal bytes are the same object, others refuse.
+            let existing = std::fs::read(target)?;
+            if crate::sha256_hex(&existing) == digest {
+                let _ = std::fs::remove_file(staging_file);
+                return Ok(());
+            }
+            return Err(StoreError::ObjectExists {
+                path: target.display().to_string(),
+            });
+        }
+        // The staged bytes were synchronised when written; link them into
+        // place and synchronise the directory entry.
+        std::fs::rename(staging_file, target)?;
+        if let Some(parent) = target.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    fn segment_path(&self, index: u64) -> PathBuf {
+        self.root
+            .join("events/commits")
+            .join(journal::segment_name(index))
+    }
+
+    /// Rebuildable: the committed heads, one line each, after every commit.
+    fn write_derived_heads(&self) {
+        let state = self.state.lock().unwrap();
+        let mut out = String::new();
+        for (k, v) in &state.heads {
+            out.push_str(&serde_json::json!({"key": k, "revision": v}).to_string());
+            out.push('\n');
+        }
+        let _ = std::fs::write(self.root.join("derived/heads.jsonl"), out);
+    }
+
+    // --- epochs, pins, rotation ----------------------------------------
+
+    /// Issue a new idempotency epoch for callers to key under.
+    pub fn issue_epoch(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.current_epoch += 1;
+        state.current_epoch
+    }
+
+    /// Retire an epoch: its result history goes, a marker stays, and a key
+    /// under it is refused as expired from now on. Refused while pending
+    /// work still pins the epoch, so rotation cannot retire the identity
+    /// needed to finish accepted work. Recorded as a commit.
+    pub fn retire_epoch(&self, epoch: u64, principal: &str) -> StoreResult<CommitAck> {
+        {
+            let state = self.state.lock().unwrap();
+            let by: Vec<String> = state
+                .pending_outbox
+                .values()
+                .filter(|i| i.epoch == Some(epoch))
+                .map(|i| i.intent_id.clone())
+                .collect();
+            if !by.is_empty() {
+                return Err(StoreError::EpochPinned { epoch, by });
+            }
+            if epoch == 0 || epoch > state.current_epoch {
+                return Err(StoreError::UnknownEpoch { epoch });
+            }
+        }
+        let tx = self.begin()?;
+        let _serial = self.commit_guard.lock().unwrap();
+        let (record, segment) = {
+            let state = self.state.lock().unwrap();
+            let record = CommitRecord {
+                commit_seq: state.last_commit_seq + 1,
+                transaction_id: tx.id.clone(),
+                principal: principal.to_string(),
+                idempotency: None,
+                request_digest: crate::sha256_hex(format!("retire-epoch:{epoch}").as_bytes()),
+                objects: Vec::new(),
+                artifacts: Vec::new(),
+                heads: Vec::new(),
+                events: vec![serde_json::json!({"kind": "epoch-retired", "epoch": epoch})],
+                outbox: Vec::new(),
+                completed_intents: Vec::new(),
+                purge_markers: Vec::new(),
+                retired_epochs: vec![epoch],
+                result: serde_json::json!({"retired_epoch": epoch}),
+                prev: state.last_digest.clone(),
+            };
+            (record, *self.active_segment.lock().unwrap())
+        };
+        let (bytes, digest) = journal::encode(&record)?;
+        journal::append_synced(&self.segment_path(segment), &bytes)?;
+        sync_dir(&self.root.join("events/commits"))?;
+        self.state.lock().unwrap().apply(&record, &digest);
+        let _ = std::fs::remove_dir_all(&tx.dir);
+        Ok(CommitAck {
+            commit_seq: record.commit_seq,
+            result: record.result,
+            replayed: false,
+        })
+    }
+
+    /// Pin the current head position for a reader: segments holding it stay.
+    pub fn pin_read(&self, name: &str) -> ReadPin {
+        let mut state = self.state.lock().unwrap();
+        let commit_seq = state.last_commit_seq;
+        state.read_pins.insert(name.to_string(), commit_seq);
+        ReadPin {
+            name: name.to_string(),
+            commit_seq,
+        }
+    }
+
+    pub fn release_pin(&self, pin: &ReadPin) {
+        self.state.lock().unwrap().read_pins.remove(&pin.name);
+    }
+
+    /// Write a compacted snapshot of the committed state and synchronise it,
+    /// then start a new journal segment. Sequence numbers continue.
+    pub fn rotate(&self) -> StoreResult<PathBuf> {
+        let _serial = self.commit_guard.lock().unwrap();
+        let snapshot = self.state.lock().unwrap().to_snapshot();
+        let path = snapshot::write(&self.root.join("snapshots"), &snapshot)?;
+        self.faults.at(FaultPoint::AfterSnapshotWrite)?;
+        let mut active = self.active_segment.lock().unwrap();
+        *active += 1;
+        Ok(path)
+    }
+
+    /// Delete journal segments the latest snapshot covers, unless a read pin,
+    /// a pending intent's commit, or the active segment still needs them.
+    /// Returns the segments removed.
+    pub fn retire_segments(&self) -> StoreResult<Vec<PathBuf>> {
+        let _serial = self.commit_guard.lock().unwrap();
+        let Some(snapshot) = snapshot::load_latest(&self.root.join("snapshots"))? else {
+            return Ok(Vec::new());
+        };
+        let active = *self.active_segment.lock().unwrap();
+        let (min_pin, pending_seqs): (Option<u64>, Vec<u64>) = {
+            let state = self.state.lock().unwrap();
+            let min_pin = state.read_pins.values().copied().min();
+            let pending: Vec<u64> = state
+                .pending_outbox
+                .values()
+                .filter_map(|i| i.payload.get("commit_seq").and_then(|v| v.as_u64()))
+                .collect();
+            (min_pin, pending)
+        };
+        let mut removed = Vec::new();
+        let mut oldest_kept: Option<u64> = None;
+        let dir = self.root.join("events/commits");
+        let mut chain_prev: Option<String> = None;
+        let mut expected_seq = 1u64;
+        for (index, path) in journal::list_segments(&dir)? {
+            let bytes = std::fs::read(&path)?;
+            let (scan, prev, next_seq) =
+                journal::scan_segment(&path, &bytes, chain_prev.take(), expected_seq)?;
+            chain_prev = prev;
+            expected_seq = next_seq;
+            let last_seq = scan.records.last().map(|(r, _)| r.commit_seq).unwrap_or(0);
+            let covered = last_seq <= snapshot.last_commit_seq && index < active;
+            let pinned = min_pin.is_some_and(|p| p <= last_seq)
+                || pending_seqs.iter().any(|s| *s <= last_seq);
+            if covered && !pinned && !scan.records.is_empty() {
+                self.faults.at(FaultPoint::BeforeSegmentDelete)?;
+                std::fs::remove_file(&path)?;
+                removed.push(path);
+            } else if let Some(first) = scan.records.first() {
+                oldest_kept =
+                    Some(oldest_kept.map_or(first.0.commit_seq, |o| o.min(first.0.commit_seq)));
+            }
+        }
+        if !removed.is_empty() {
+            sync_dir(&dir)?;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.oldest_retained_seq = oldest_kept.unwrap_or(state.last_commit_seq + 1);
+        Ok(removed)
+    }
+}
+
+/// Rebuild committed state from the latest snapshot and the journal after
+/// it; trim an incomplete trailing line; refuse anything else that is wrong.
+fn recover(root: &Path) -> StoreResult<(State, u64)> {
+    let snapshot = snapshot::load_latest(&root.join("snapshots"))?;
+    let mut state = snapshot.map(State::from_snapshot).unwrap_or_default();
+    let dir = root.join("events/commits");
+    let segments = journal::list_segments(&dir)?;
+    let mut active = segments.keys().next_back().copied().unwrap_or(1);
+    if segments.is_empty() {
+        active = 1;
+    }
+    let last_index = segments.keys().next_back().copied();
+    // The chain is verified from the first segment on disk, snapshot or not:
+    // the snapshot says what the state is up to its commit, the journal
+    // proves every record after it.
+    let mut chain_prev: Option<String> = None;
+    let mut expected_seq: u64 = 1;
+    let mut first_seq_on_disk: Option<u64> = None;
+    for (index, path) in &segments {
+        let bytes = std::fs::read(path)?;
+        if chain_prev.is_none() && expected_seq == 1 && first_seq_on_disk.is_none() {
+            // Segments retired before this one: the chain starts where the
+            // first record says, which must be at or before the snapshot.
+            if let Some(first_line) = bytes.split(|b| *b == b'\n').next() {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(first_line) {
+                    if let Some(seq) = v.pointer("/record/commit_seq").and_then(|s| s.as_u64()) {
+                        if seq > 1 {
+                            if seq > state.last_commit_seq + 1 {
+                                return Err(StoreError::Corrupt(format!(
+                                    "{}: journal starts at commit {seq} but the snapshot covers only {}",
+                                    path.display(),
+                                    state.last_commit_seq
+                                )));
+                            }
+                            expected_seq = seq;
+                            chain_prev = v
+                                .pointer("/record/prev")
+                                .and_then(|p| p.as_str())
+                                .map(str::to_string);
+                        }
+                    }
+                }
+            }
+        }
+        let (scan, prev, next_seq) =
+            journal::scan_segment(path, &bytes, chain_prev.take(), expected_seq)?;
+        if let Some(garbage) = scan.trailing_garbage {
+            if Some(*index) != last_index {
+                return Err(StoreError::Corrupt(format!(
+                    "{}: an interior segment ends mid-record",
+                    path.display()
+                )));
+            }
+            journal::truncate_tail(path, garbage)?;
+        }
+        chain_prev = prev;
+        expected_seq = next_seq;
+        for (record, digest) in &scan.records {
+            if first_seq_on_disk.is_none() {
+                first_seq_on_disk = Some(record.commit_seq);
+            }
+            if record.commit_seq <= state.last_commit_seq {
+                // Covered by the snapshot; the chain check above still ran.
+                continue;
+            }
+            for o in record.objects.iter().chain(record.artifacts.iter()) {
+                let on_disk = std::fs::read(root.join(&o.path)).ok();
+                let ok = on_disk.is_some_and(|b| crate::sha256_hex(&b) == o.digest);
+                if !ok {
+                    return Err(StoreError::MissingObject {
+                        path: o.path.clone(),
+                        commit_seq: record.commit_seq,
+                    });
+                }
+            }
+            state.apply(record, digest);
+        }
+    }
+    if let Some(expected) = &state.last_digest {
+        if state.last_commit_seq >= 1
+            && chain_prev.as_ref() != Some(expected)
+            && !segments.is_empty()
+        {
+            // The journal's chain head and the state's must agree.
+            if chain_prev.is_some() {
+                return Err(StoreError::Corrupt(
+                    "journal chain head does not match the recovered state".to_string(),
+                ));
+            }
+        }
+    }
+    state.oldest_retained_seq = first_seq_on_disk.unwrap_or(state.last_commit_seq + 1);
+    Ok((state, active))
+}
+
+/// Exclusive `flock` on `path`, held while the file is open.
+fn lock_exclusive(path: &Path) -> StoreResult<File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock on an open descriptor we own.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(StoreError::Locked(path.to_path_buf()));
+        }
+    }
+    Ok(file)
+}
+
+/// Write `bytes` to `path` (truncating) and synchronise the file.
+pub(crate) fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Synchronise a directory's entries.
+pub(crate) fn sync_dir(dir: &Path) -> StoreResult<()> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}

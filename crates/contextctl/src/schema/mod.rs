@@ -44,8 +44,8 @@ pub use graphs::{
     TriggerLimits, TriggerRule,
 };
 pub use ids::{
-    ChannelId, DeliveryId, Identifier, NamespaceId, OperationId, OutcomeId, PolicyId, ProjectionId,
-    ProposalId, RecordId, RevisionId, Scoped, SourceId, TemplateId,
+    validate_identifier, ChannelId, DeliveryId, Identifier, NamespaceId, OperationId, OutcomeId,
+    PolicyId, ProjectionId, ProposalId, RecordId, RevisionId, Scoped, SourceId, TemplateId,
 };
 pub use runtime::{NamespaceRef, OperationRef, PinnedSnapshot};
 
