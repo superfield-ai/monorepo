@@ -119,12 +119,26 @@ fn is_open(path: &str) -> bool {
             | "/v1/sessions"
             | "/v1/recoveries/challenges"
             | "/v1/recoveries"
+            | "/v1/payments/notify"
             | discovery::PATH
             | release::STABLE_PATH
             | release::SIGNATURE_PATH
             | release::KEY_PATH
     ) || path.strip_prefix('/').is_some_and(pairing::is_address)
+        || is_billing_path(path)
         || release::is_artifact_path(path)
+}
+
+/// The billing page and the mock provider's page are open: a person opens them from a link. A billing ID is
+/// random and carries no credential; a mock session ID names one payment.
+fn is_billing_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("/billing/") {
+        let id = rest.strip_suffix("/checkout").unwrap_or(rest);
+        return pairing::is_address(id);
+    }
+    path.strip_prefix("/mock-pay/")
+        .and_then(|s| s.strip_prefix("mock-session-"))
+        .is_some_and(|id| crate::registry::uuid_shape(id).is_some())
 }
 
 /// 403 unless the verified token carries `scope`.
@@ -165,7 +179,8 @@ pub fn router(api: Arc<Api>) -> Router {
     let (e, f, g, h) = (api.clone(), api.clone(), api.clone(), api.clone());
     let (i, j, k, l) = (api.clone(), api.clone(), api.clone(), api);
     let release = l.release.clone();
-    let (m, n) = (l.clone(), l);
+    let (m, n) = (l.clone(), l.clone());
+    let (p1, p2, p3, p4, p5) = (l.clone(), l.clone(), l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
@@ -190,6 +205,19 @@ pub fn router(api: Arc<Api>) -> Router {
             recovery_challenge(m.clone(), req)
         })
         .post("/v1/recoveries", move |req| recovery_submit(n.clone(), req))
+        .get("/billing/:id", move |req| billing_page(p1.clone(), req))
+        .post("/billing/:id/checkout", move |req| {
+            billing_checkout(p2.clone(), req)
+        })
+        .post("/v1/payments/notify", move |req| {
+            payment_notice(p3.clone(), req)
+        })
+        .get("/mock-pay/:session", move |req| {
+            mock_pay_page(p4.clone(), req)
+        })
+        .post("/mock-pay/:session", move |req| {
+            mock_pay_confirm(p5.clone(), req)
+        })
         .get(release::STABLE_PATH, move |_| {
             release_file(r1.clone(), |r| (r.manifest.clone(), "application/json"))
         })
@@ -973,6 +1001,183 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         }
     }
     res
+}
+
+// ---- Checkout: the billing page and the mock payment provider ----
+
+/// Minor units as a decimal amount, for people. Every currency Platform prices in today has two decimals.
+fn money(minor: u64, currency: &str) -> String {
+    format!("{}.{:02} {currency}", minor / 100, minor % 100)
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+async fn read_text(req: Request, limit: usize) -> Option<String> {
+    let collected = Limited::new(req.body, limit).collect().await.ok()?;
+    String::from_utf8(collected.to_bytes().to_vec()).ok()
+}
+
+fn worker_json(status: Option<(u16, String)>) -> Response {
+    match status {
+        Some((code, body)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+            match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(doc) => json(status, &doc),
+                Err(_) if code == 404 => error(status, "unknown"),
+                Err(_) if code == 503 => error(status, "payments_unavailable"),
+                Err(_) => json(
+                    status,
+                    &serde_json::json!({ "error": "refused", "message": body }),
+                ),
+            }
+        }
+        None => worker_down(),
+    }
+}
+
+/// `GET /billing/<id>`: what is owed, and one form that pays it plus any new prepaid balance.
+async fn billing_page(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(id) = req.param("id").map(str::to_string) else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    let page = match worker_call(&api, "billing.page", &id, &trace).await {
+        Some((200, body)) => serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
+        Some((404, _)) => return text(StatusCode::NOT_FOUND, "not found"),
+        Some((503, _)) => {
+            return text(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "billing needs the database",
+            )
+        }
+        _ => return worker_down(),
+    };
+    let currency = escape(page["currency"].as_str().unwrap_or(""));
+    let owed = money(page["owed_minor"].as_u64().unwrap_or(0), &currency);
+    html(
+        StatusCode::OK,
+        format!(
+            r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Superfield billing</title>
+<style>body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; }}</style>
+</head>
+<body>
+<h1>Pay as you go</h1>
+<p>Amount owed: <strong id="owed">{owed}</strong></p>
+<p>One payment covers what is owed plus any prepaid balance you add. There is no subscription.</p>
+<label>Add prepaid balance ({currency}) <input id="prepaid" type="number" min="0" step="0.01" value="0"></label>
+<button id="pay" type="button">Pay</button>
+<p id="status"></p>
+<script>
+document.getElementById("pay").addEventListener("click", async function () {{
+  var prepaid = Math.round(parseFloat(document.getElementById("prepaid").value || "0") * 100);
+  var res = await fetch(location.pathname + "/checkout", {{
+    method: "POST", headers: {{ "Content-Type": "application/json" }},
+    body: JSON.stringify({{ prepaid_minor: prepaid }})
+  }});
+  var body = await res.json();
+  if (res.ok) {{ location.assign(body.pay_url); }} else {{ document.getElementById("status").textContent = body.message || body.error; }}
+}});
+</script>
+</body>
+</html>
+"#
+        ),
+    )
+}
+
+/// `POST /billing/<id>/checkout` with `{"prepaid_minor": n}`: open one payment for the amount owed plus `n`.
+async fn billing_checkout(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(id) = req.param("id").map(str::to_string) else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    let Some(body) = read_text(req, 1024).await else {
+        return error(StatusCode::BAD_REQUEST, "body_too_large");
+    };
+    let body = body.replace('\n', " ");
+    let reply = worker_call(
+        &api,
+        "billing.checkout",
+        &format!("{}\n{id}\n{body}", api.origin),
+        &trace,
+    )
+    .await;
+    worker_json(reply)
+}
+
+/// `POST /v1/payments/notify`: the provider's settlement notice. It is verified, then applied once.
+async fn payment_notice(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(body) = read_text(req, 4096).await else {
+        return error(StatusCode::BAD_REQUEST, "body_too_large");
+    };
+    worker_json(worker_call(&api, "payments.settle", body.trim(), &trace).await)
+}
+
+/// `GET /mock-pay/<session>`: the mock provider's own payment page.
+async fn mock_pay_page(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(session) = req.param("session").map(str::to_string) else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    let doc = match worker_call(&api, "mockpay.show", &session, &trace).await {
+        Some((200, body)) => serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
+        Some((404, _)) => return text(StatusCode::NOT_FOUND, "not found"),
+        _ => return worker_down(),
+    };
+    let amount = money(
+        doc["amount_minor"].as_u64().unwrap_or(0),
+        &escape(doc["currency"].as_str().unwrap_or("")),
+    );
+    html(
+        StatusCode::OK,
+        format!(
+            r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Mock payment</title>
+<style>body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; }}</style>
+</head>
+<body>
+<p>Mock payment provider. No money moves.</p>
+<p>Pay <strong>{amount}</strong> once.</p>
+<button id="pay" type="button">Confirm payment</button>
+<p id="status"></p>
+<script>
+document.getElementById("pay").addEventListener("click", async function () {{
+  var res = await fetch(location.pathname, {{ method: "POST" }});
+  var body = await res.json();
+  document.getElementById("status").textContent = res.ok ? "Paid." : (body.message || body.error);
+}});
+</script>
+</body>
+</html>
+"#
+        ),
+    )
+}
+
+/// `POST /mock-pay/<session>`: the mock's confirmation step. The mock settles and delivers its notice.
+async fn mock_pay_confirm(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(session) = req.param("session").map(str::to_string) else {
+        return text(StatusCode::NOT_FOUND, "not found");
+    };
+    worker_json(worker_call(&api, "mockpay.confirm", &session, &trace).await)
 }
 
 #[cfg(test)]

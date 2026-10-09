@@ -43,3 +43,14 @@ Every billable operation records a usage event with tenant, service, unit, quant
 Until the amount owed is paid, every billable service keeps answering `402`. Nothing else is decided yet for an advance that is never repaid.
 
 The payment method is whatever the billing page's payment provider accepts. Choosing that provider is a separate decision.
+
+**Owner decision, 9 October 2026: mock the payment provider.** Checkout runs against a mock payment provider behind a provider interface. The real provider is still to be chosen. The mock is the only implementation, and nothing outside it names a vendor. The mock is local and deterministic and uses no network. It opens a payment session for an amount and settles it when its confirmation step says so. It then delivers a signed settlement notice that Platform verifies, so a forged or tampered notice is refused. Each notice carries an idempotency key, so a replay is applied once.
+
+**What exists now, 9 October 2026.** `src/payments.rs` builds pay as you go on the usage ledger.
+
+- A principal's balance is its settled payments minus its usage. Both are rows that never change. The claimed agent stands in for the tenant; the tenant model is later work.
+- Every billable request is admitted before work starts, while the balance plus the advance headroom is above zero. The advance is the next feature, so the headroom is zero today, and a new principal pays before its first billable request. The request that crosses zero completes and is billed. After it, every billable request answers `402` with `amount_owed` (minor units and currency) and `billing_url`. Services call this gate around their work; none is billable yet.
+- The billing page is `/billing/<id>`. Its ID is random and holds no credential. It takes one payment of the amount owed plus a chosen prepaid amount through the provider interface. The mock provider's page is `/mock-pay/<session>`, and settlement notices arrive at `POST /v1/payments/notify`.
+- A settled payment is credited once. A replayed notice changes nothing, and a forged or altered one is refused. Admission resumes once the balance is above zero again.
+- A payment is one amount, paid once. No table or request can hold a period, an interval, or a recurring charge.
+- The mock's signing key and sessions live only in the worker process, so a restart forgets open mock sessions.

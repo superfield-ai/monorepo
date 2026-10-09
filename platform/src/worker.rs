@@ -25,6 +25,8 @@ pub struct Config {
     pub challenges: Option<Arc<melt_auth::challenge::ChallengeStore>>,
     /// The usage ledger and its queue. Present exactly when `registry` is.
     pub billing: Option<Arc<crate::billing::Ledger>>,
+    /// Admission, checkout, and settlement through the payment provider. Present exactly when `registry` is.
+    pub payments: Option<Arc<crate::payments::Payments>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -70,6 +72,8 @@ async fn handle(config: Arc<Config>, call: Call) {
         "pairing.register" => pairing_op(&config, call, true).await,
         "pairing.lookup" => pairing_op(&config, call, false).await,
         "usage.enqueue" | "ledger.totals" => billing_op(&config, call).await,
+        "billing.admit" | "billing.page" | "billing.checkout" | "payments.settle"
+        | "mockpay.show" | "mockpay.confirm" => payments_op(&config, call).await,
         "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
         | "agent.get" | "recovery.challenge" | "recovery.submit" => claims_op(&config, call).await,
         _ => {
@@ -158,6 +162,26 @@ async fn billing_op(config: &Config, mut call: Call) {
         tokio::task::spawn_blocking(move || crate::billing::handle(&op, &body, ledger.as_deref()))
             .await
             .unwrap_or((500, String::new()));
+    let _ = call.respond(status, reply.as_bytes()).await;
+}
+
+async fn payments_op(config: &Config, mut call: Call) {
+    let Ok(body) = call.read_body(8192).await else {
+        return;
+    };
+    let op = call.head.op.clone();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let (ledger, payments) = (config.billing.clone(), config.payments.clone());
+    let (status, reply) = tokio::task::spawn_blocking(move || {
+        crate::payments::handle(
+            &op,
+            &body,
+            ledger.as_ref().map(|l| &l.pool),
+            payments.as_deref(),
+        )
+    })
+    .await
+    .unwrap_or((500, String::new()));
     let _ = call.respond(status, reply.as_bytes()).await;
 }
 
