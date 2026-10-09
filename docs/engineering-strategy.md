@@ -45,7 +45,7 @@ GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pus
 | `ctl`       | `forgectl`, `workctl`, `flowd`                                                                                                                                            | Its own plan, released by tag, pinned by the monorepo |
 | `blueprint` | Rules, validator, audit model research                                                                                                                                    | Own repository and plan. Not mounted here.            |
 
-`ctl` stays external because the harness must not live inside the tree it manages. A broken commit there would break the tool needed to fix it. `blueprint` stays external because it is consumed as rule data with its own research track. This repository holds no copy and no pointer. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
+`ctl` and `blueprint` are cloned beside this checkout, at `~/superfield/ctl` and `~/superfield/blueprint`. This repository's loop never edits their code. A change there is a feature in their own plan. `ctl` stays external because the harness must not live inside the tree it manages. A broken commit there would break the tool needed to fix it. `blueprint` stays external because it is consumed as rule data with its own research track. This repository holds no copy and no pointer. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
 
 The move into `monorepo` uses `git subtree add`, so each product keeps its history under its own directory. `git-filter-repo` is not installed here and is not needed. Imported on 30 September 2026 on branch `consolidate-superfield`: `melt`, `platform`, `ccsd`, `wham`, and `studio`. Cleanup decision: `sf-connector` and `sf-notify` have no dependents today, but `docs/architecture.md` presents them as the PRD-required connector and notification seams. They stay until the owner decides to drop those seams. `sf-cli` and the `superfield` single-binary crate stay, because the daemon and `superfield migrate` use them. The retired TypeScript layer in `packages/` and `orchestrator/` is deleted. `sharp` now ships its own `ts-bridge/` for TypeScript semantic merge, and `superfield migrate` replaces the TypeScript migrator. The Studio web control panel (`packages/control`) was retired with it and is replaced by Chord surfaces rendered by Wham. The Bun, Vitest, ESLint, and Prettier configuration and the workflows that served only them are gone. Branch protection on GitHub still lists six deleted contexts, so a repository admin must update it.
 
@@ -53,7 +53,7 @@ Inside the workspace a dependency lint reads each product's allowed dependencies
 
 ### Licensing
 
-Decided 1 October 2026. `platform/` is closed source with no license and is never published. Every other product is dual licensed, MIT or Apache-2.0 at the licensee's option. `LICENSE.md` states the policy. `scripts/check-licenses.py` enforces it in CI. It requires the dual license on every Cargo package and `package.json` outside `platform/`, and `publish = false` with no license inside it. `scripts/product-deps.toml` lists no allowance for `platform`, so no open product can depend on it. The two external repositories follow the same split. `ctl` is MIT or Apache-2.0 at the licensee's option. `blueprint` is closed source with no license. Neither repository declares its license yet, so each needs its own change in its own plan: dual license files for `ctl`, and a proprietary notice for `blueprint`. Open products in this repository may cite Blueprint rule IDs, as Melt does in about 26 files, but must not copy Blueprint rule text. Review those citations before any open release. Third-party dependency licenses are not audited yet. Add a `cargo deny` check before any open release.
+Decided 1 October 2026. `platform/` is closed source with no license and is never published. Because `platform/` lives here, this repository is never made public. Every other product is dual licensed, MIT or Apache-2.0 at the licensee's option. `LICENSE.md` states the policy. `scripts/check-licenses.py` enforces it in CI. It requires the dual license on every Cargo package and `package.json` outside `platform/`, and `publish = false` with no license inside it. `scripts/product-deps.toml` lists no allowance for `platform`, so no open product can depend on it. The two external repositories follow the same split. `ctl` is MIT or Apache-2.0 at the licensee's option. `blueprint` is closed source with no license. Neither repository declares its license yet, so each needs its own change in its own plan: dual license files for `ctl`, and a proprietary notice for `blueprint`. Open products in this repository may cite Blueprint rule IDs, as Melt does in about 26 files, but must not copy Blueprint rule text. Review those citations before any open release. Third-party dependency licenses are not audited yet. Add a `cargo deny` check before any open release.
 
 ### Cargo workspace
 
@@ -84,6 +84,10 @@ Decided 1 October 2026: one Cargo workspace and one `Cargo.lock` at the reposito
 | Server-driven UI contract and publication checks                                                                 | `monorepo/chord` and `monorepo/studio`, rendered by `monorepo/wham` |
 
 A product is a directory and a plan group. "File the finding in the owning repo" means file it under the owning group, or in the `ctl` or `blueprint` plan for those two.
+
+### Where facts live
+
+Decided by the owner on 9 October 2026. An `AGENTS.md` file is not memory. It holds only how-to-work instructions: what to read first and in what order, the loop commands, how to file a harness defect, and pointers to canonical sections. Every fact, decision, host detail, and rule lives in the canonical document that owns it: this strategy, a product's `docs/` folder, or `LICENSE.md`. Each owner decision is recorded in the canonical document it changes, never in an `AGENTS.md`.
 
 ### The contribution rule, reconciled
 
@@ -117,13 +121,13 @@ The Blueprint commit is local to the `blueprint` repository. Pushing it notifies
 
 ### Two forgectl instances
 
-`ctl` runs its own forgectl instance and its own plan, `ctl.plan`, to manage ctl's work. This repository runs a separate instance with its own plan directory. The two never share state, never import each other's features, and never overlap in scope. A finding about the harness that comes out of this repository's loop is filed directly as a feature in ctl's plan, in its `consumer-findings` group, by running ctl's own forgectl from `~/superfield/ctl`. Decided 8 October 2026. It is never copied between plans. A change that needs work on both sides is two features, one in each plan.
+`ctl` runs its own forgectl instance and its own plan, `~/superfield/ctl.plan`, to manage ctl's work. This repository runs a separate instance with its own plan, `~/superfield/monorepo.plan`. That plan is this repository's only tracker. The two never share state, never import each other's features, and never overlap in scope. A finding about the harness that comes out of this repository's loop is filed directly as a feature in ctl's plan, in its `consumer-findings` group, by running ctl's own forgectl from `~/superfield/ctl`. Decided 8 October 2026. It is never copied between plans. A change that needs work on both sides is two features, one in each plan.
 
 ### Agent vendor
 
 `workctl` drives the Claude Code CLI as its vendor, using `--vendor claude`. It does not use Claude API access or an API token. The CLI authenticates with the developer's own login, and no API key is set in the environment or in repository secrets. This applies to the development harness only. The Forge's own evaluation workflow, `eval-tier2-nightly.yml`, is separate product code that reads `SF_LLM_API_KEY`. That secret is not set, so the nightly workflow currently has no key.
 
-Release binaries for this repository come from ctl trunk, not from this repo. On 1 October 2026 `forgectl` and `workctl` were built from ctl commit `b45af96`, clean, in `~/superfield/ctl/target/release`. On 8 October 2026 the pinned build moved to ctl commit `018a8f1`, which contains the `add-feature-comma-split`, `set-criteria-stale-legacy-checklist`, `ci-result-leaves-store-index-stale`, and `merge-lands-without-push-credential` fixes. Point at them with `FORGECTL_BIN=~/superfield/ctl/target/release/forgectl` and the same directory on the `PATH` for `workctl`. `flowd` was not rebuilt, because a daemon runs from that binary. A plain `cargo build --release` in ctl builds only `forgectl`, so build `workctl` with `cargo build --release -p workctl`. The `claude` vendor preset runs `claude -p --output-format json --dangerously-skip-permissions`, so an unattended run has no permission prompts. Until `sandboxed-cli-login` lands, a sandboxed run cannot reach the CLI login, and an unsandboxed run needs a human watching.
+The ctl binaries and the pinned ctl build are described under "Running the loop unattended" in section 5. The `claude` vendor preset runs `claude -p --output-format json --dangerously-skip-permissions`, so an unattended run has no permission prompts. Until `sandboxed-cli-login` lands, a sandboxed run cannot reach the CLI login, and an unsandboxed run needs a human watching.
 
 ```text
 Platform customer outcome
@@ -139,17 +143,19 @@ Platform customer outcome
 Rules that keep the loop honest:
 
 - A design, a stub, or a canned gRPC reply is not implementation evidence.
-- Local `flowd` under the developer's uid produces advisory evidence only. Say so in the plan record.
+- `flowd` runs as a systemd user unit under the developer's own uid ("Running the loop unattended" in section 5). Evidence it produces is advisory only. Say so in every feature record.
 - A lost outcome is `Unknown`, never success.
+- Status comes from git and CI. Never set it by hand. `forgectl set-status` accepts only `wontfix`.
+- Never skip or `#[ignore]` a failing test unless a feature in the plan tracks it.
 - The monorepo pins `ctl` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
-- Keep `tests/git_roundtrip.sh` green through every migration.
-- **A failed backup never interrupts work.** Pushing trunk and feature branches to GitHub is a backup. A missing push key, a refused push, or a down network must not block a merge, park a feature, or stop `workctl run`. The merge lands on local trunk, the push stays pending, and `forgectl backup` retries it. ctl's spec says the same (`docs/technical/daemon.md` section 9.2). ctl build `018a8f1` contains `merge-lands-without-push-credential`, so `merge-feature` lands the merge even when the push key is unusable and leaves the push pending for `forgectl backup`. Merge with `merge-feature --no-push` here, because flowd's push key does not load.
+- Keep `platform/tests/git_roundtrip.sh` green through every change.
+- **A failed backup never interrupts work.** Pushing trunk and feature branches to GitHub is a backup. A missing push key, a refused push, or a down network must not block a merge, park a feature, or stop `workctl run`. The merge lands on local trunk, the push stays pending, and `forgectl backup` retries it. ctl's spec says the same (`docs/technical/daemon.md` section 9.2). ctl build `018a8f1` contains `merge-lands-without-push-credential`, so `merge-feature` lands the merge even when the push key is unusable and leaves the push pending for `forgectl backup`. flowd's push key does not load on this host. So every merge here uses `merge-feature --no-push`, and trunk is pushed by hand with `git push origin main` when the network allows.
 
 ### What CI evidence covers
 
 Decided by the owner on 9 October 2026: CI runs Docker in Docker. The forgectl CI command is `bash scripts/ci-gates.sh ci`, set by `ci-switch-to-ci-mode`. It landed in two steps, because forgectl reads the CI definition from trunk ("Config on trunk first" in section 5). `ci-runs-integration-tests` put the `nested_containers` capability, the `ci-images` cache, the Docker-in-Docker image, and the `ci` mode on trunk. `ci-switch-to-ci-mode` then switched the command from `fast` to `ci`.
 
-CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only. They cover lints, doc checks, formatting, clippy, and `cargo check`, and no test at all. Integration tests then ran only on the developer's host.
+`scripts/ci-gates.sh fast` runs lints, doc checks, formatting, clippy, and `cargo check`. It runs no test. CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only, so they cover no test at all. Integration tests then ran only on the developer's host.
 
 The `ci` command runs everything `fast` runs, then:
 
@@ -173,11 +179,11 @@ What CI does not cover, and why:
 
 The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests across 112 test binaries and found one test red on trunk: melt-runtime's `no_source_points_at_a_host_postgres` matched `5432` inside test data in `melt-telemetry` and `melt-cli`. The test data was changed and the guard was left as it is. Nothing is skipped by name.
 
-A CI pass now requires executed tests. `ci.require_test_evidence` is `true`, set by `ci-require-test-evidence` after the first trunk run under `ci` recorded 992 collected and 992 executed. `check-merge-ready` refuses a feature whose CI result has no test report (`ci-report-missing`). It also refuses one whose report collected tests but executed none (`tests-did-not-execute`). A green exit code alone no longer passes the gate. Evidence stays advisory, because flowd runs under the developer's uid.
+A CI pass now requires executed tests. `.forgectl.yaml` sets `ci.require_test_evidence: true`. It was set by `ci-require-test-evidence` after the first trunk run under `ci` recorded 992 collected and 992 executed. `check-merge-ready` refuses a feature whose CI result has no test report (`ci-report-missing`). It also refuses one whose report collected tests but executed none (`tests-did-not-execute`). A green exit code alone no longer passes the gate. Evidence stays advisory, because flowd runs under the developer's uid.
 
 ### Roles
 
-Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: CI, the forgectl review verdict, and `merge-feature` decide what lands. The coordinator merges any feature that passes them, locally with `--no-push`. The owner's role is limited to three things:
+Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: CI, the forgectl review verdict, and `merge-feature` decide what lands. The coordinator merges any feature that passes them, locally with `--no-push`. The coordinator does not hand-write feature code. It picks a feature, has `workctl work` develop it, reads the agent's reply, then checks merge readiness and merges. The owner's role is limited to three things:
 
 - Decisions only the owner can make, such as OD-1 to OD-4 for FastEnv and the license and pricing choices.
 - Capabilities and credentials the loop cannot grant itself, such as the `gate` capability, push keys, and GitHub branch protection.
@@ -185,9 +191,13 @@ Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: 
 
 A feature whose criteria say "owner-approved" is the exception. Write such a criterion only for a real owner decision.
 
+### Capabilities
+
+forgectl gates plan edits by capability. `spec` edits criteria, test plans, and handoffs. `plan` adds features and groups. `replan` changes dependencies and priority ranks, and revives or removes planned work. The owner has granted all three, so plan edits here run with `FORGECTL_CAPS=spec,plan,replan`. `gate` is different. Only flowd's policy file grants it, never `FORGECTL_CAPS`. flowd's policy on this host grants `gate` to the developer. `forgectl show-capabilities` prints what the current caller holds.
+
 ## 5. Sequence
 
-The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Work that belongs to `ctl` or `blueprint` is filed in their plans, not here. The `anomaly` group holds the telemetry work.
+The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Platform's own work sits in the `platform` group and in those stage groups. Work that belongs to `ctl` or `blueprint` is filed in their plans, not here. The `anomaly` group holds the telemetry work.
 
 Each stage names the customer outcome, the owning product for the gap, and the exit evidence. Stages are ordered by what unblocks the next stage, not by product ambition.
 
@@ -207,7 +217,7 @@ Exit, revised: the forgectl-only loop is proven. The feature `ci-gates-script` w
 What the first run taught, and how to repeat it:
 
 - **Config on trunk first.** The gate is pinned to trunk's CI definition, so `.forgectl.yaml` and `ci/Dockerfile` had to land on trunk in a bootstrap commit before any feature could pass. ctl's `consumer-first-gate` covers this.
-- **Run from the worktree.** `sync-all` run from a feature worktree picks up that branch's config. Run it from the main checkout once trunk has the config.
+- **Run from the main checkout.** `sync-all` run from a feature worktree records its pass under that branch's config, and `merge-feature` then refuses the feature. Run `sync-all` only from the main checkout, once trunk has the config.
 - **flowd must be running.** CI runs through flowd. Start the per-user daemon with `nohup setsid ~/superfield/ctl/target/release/flowd --config ~/.config/flowd/config.yaml &`. It listens on `/tmp/lucas-flowd/flowd.sock`. Stop it by killing that process.
 - **Merge without pushing.** flowd's push key is unusable here, so use `merge-feature <id> --no-push` and push trunk with git.
 - **Trunk setting.** `set-default-branch` needs a flowd client, so `trunk: 'main'` was written into `.forgectl.yaml` by hand.
@@ -216,11 +226,14 @@ What the first run taught, and how to repeat it:
 
 Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all built, so `workctl` may now drive this repository. One feature, `platform-discovery-document`, went from claim to a local merge through `workctl work` with CI and review passing. Evidence is advisory, because flowd runs under the developer's uid. At the time CI reported no test counts. It does since `ci-switch-to-ci-mode`, as section 4 describes under "What CI evidence covers". How to run it:
 
-- **Binaries.** Build all three from ctl trunk with a bare `cargo build --release` in ctl. The last build was ctl commit `3359f70`.
-- **flowd.** It runs as the systemd user unit `~/.config/systemd/user/flowd.service` with `Restart=always`. Enable linger so it survives logout.
+- **Binaries.** Release binaries for this repository come from ctl trunk, not from this repo. They live in `~/superfield/ctl/target/release`. A bare `cargo build --release` in ctl builds all three: `forgectl`, `workctl`, and `flowd`. Put that directory and `~/.bun/bin` on the `PATH`, or point at forgectl with `FORGECTL_BIN=~/superfield/ctl/target/release/forgectl`.
+- **Pinned ctl build.** The pinned build is ctl commit `018a8f1`, set on 8 October 2026. It contains the `add-feature-comma-split`, `set-criteria-stale-legacy-checklist`, `ci-result-leaves-store-index-stale`, and `merge-lands-without-push-credential` fixes. Earlier pins were `b45af96` on 1 October 2026 and `3359f70` on 2 October 2026. At the `b45af96` build a plain `cargo build --release` built only `forgectl`, and `flowd` was not rebuilt because a daemon ran from that binary.
+- **flowd.** It runs as the systemd user unit `~/.config/systemd/user/flowd.service`, under the developer's own uid, with `Restart=always`. Enable linger so it survives logout. Its push key does not load, so it cannot push to GitHub.
+- **Worktrees.** Every worktree lives under `~/tmp/superfield-worktrees/monorepo/`. `workctl work` creates `wt-<id>` there. Never create a worktree inside or beside the repository.
 - **Login.** `workctl` reads `~/.claude/.credentials.json`. It is a symlink to the login under `~/.claude-lg`.
 - **Flow.** `develop-feature` is a registered workctl flow that implements one feature to its acceptance criteria, runs `scripts/ci-gates.sh fast`, and commits. Its definition is `ci/workctl-flows/develop-feature.yaml`. Register it with `workctl flow register develop-feature --file ci/workctl-flows/develop-feature.yaml`.
-- **Command.** `workctl run --vendor claude --flow develop-feature --merge --no-sandbox` run under a supervisor, with `FORGECTL_CAPS` including `gate`. Use `--limit N` for a bounded trial.
+- **One feature.** `workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox` claims the feature and creates its worktree. It drives the agent through `develop-feature` and commits on the feature branch. `--sync` then runs the CI gates in the CI image through flowd and records the result on the feature. The coordinator reads the agent's reply, runs `forgectl check-merge-ready <id>`, then `forgectl merge-feature <id> --no-push`.
+- **Unattended run.** `workctl run --vendor claude --flow develop-feature --merge --no-sandbox` run under a supervisor. The `gate` capability it needs comes from flowd's policy, not from `FORGECTL_CAPS` ("Capabilities" in section 4). Use `--limit N` for a bounded trial.
 - **Known gaps.** No sandbox image holds the `claude` CLI, so the agent runs unconfined. CI containers keep only stdout in forgectl's CI log. Trunk is pushed by hand because flowd's push key is unusable. Features that need an owner decision, such as `fastenv-open-decisions`, park as needs-operator.
 
 ### Stage 1: Platform becomes a Melt application
@@ -245,7 +258,7 @@ Owner: `ccsd`, then `melt`, then `platform`.
 1. Done 8 October 2026: CCSD ships M0 and M1, the socket protocol and key create, sign, and inspect, with tests.
 2. Melt adds a CCSD-protocol client inside `melt-cred` and challenge verification inside `melt-auth`.
 3. Platform implements the pairing page, discovery document, claim challenge, and principal record. The signed CLI release is a Platform deliverable.
-4. CCSD's key operations have shipped, so Platform builds no local key store. A claim may be called CCSD-backed only once the signed CLI release verifies.
+4. CCSD's key operations have shipped, so Platform builds no local key store. A claim may be called CCSD-backed only once it uses a CCSD-held key and the signed Superfield CLI release verifies.
 
 Exit: a claimed agent authenticates with proof of possession. Replay, conflicting key, expired address, and lost-browser recovery are exercised.
 
@@ -294,7 +307,9 @@ Parallel work is allowed where the arrows in section 4 do not cross. Stage 0 and
 
 ## 7. Planning rule for every feature
 
-Every feature in the monorepo, `ctl`, or `blueprint` plan that Platform depends on answers five questions in its forgectl record:
+The plan is the handoff between agents. What the next agent needs goes into feature criteria, test plans, handoffs, and dependency edges. Nobody writes todo or continuation files.
+
+Every feature in the monorepo, `ctl`, or `blueprint` plan that Platform depends on answers five questions in its forgectl record, in the handoff:
 
 1. Which Platform customer action and observable outcome does it serve?
 2. Which part is Platform policy, which is reusable Melt behaviour, and which lower tool owns the missing capability?
@@ -311,7 +326,7 @@ A feature that cannot answer question 5 with "protected" is not a release featur
 - Depend on an unmerged branch or an untagged `ctl` revision as a release path.
 - Open pull requests or issues on GitHub. The forge is `forgectl`; GitHub is a mirror.
 - Copy a sibling's stub into Platform or Melt to close a milestone.
-- Rewrite TLS, cryptography, JSON, HTTP, QUIC, or another mature ubiquitous library. Buy small, own the layers above.
+- Rewrite TLS, cryptography, JSON, HTTP, QUIC, model inference, or another mature ubiquitous library. Buy small, own the layers above.
 - Frame JavaScript UI frameworks as the alternative to Wham. Wham is the starting point.
 - Extend a review remediation branch indefinitely instead of merging and filing the remainder.
 
