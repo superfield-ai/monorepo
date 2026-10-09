@@ -30,6 +30,42 @@ pub(crate) fn pinned_group_commands(db: &Database, trunk: &str) -> Vec<CiGroupCo
         .unwrap_or_default()
 }
 
+/// The `ci.profiles` entries of `.forgectl.yaml` as committed on `trunk`,
+/// with the same fallback as [`pinned_group_commands`] and for the same
+/// reason: a candidate must not lighten its own gate (`ci-docs-only-profile`).
+pub(crate) fn pinned_profiles(
+    db: &Database,
+    trunk: &str,
+) -> Vec<forge_core::ci_profile::CiProfile> {
+    let root = db.config().project_root.clone();
+    let dir = root.as_ref().and_then(|p| p.to_str());
+    let shown = forge_git::run_in("git", &["show", &format!("{trunk}:.forgectl.yaml")], dir);
+    if shown.exit_ok {
+        if let Ok(project) = forge_core::config::ProjectConfig::parse(&shown.stdout) {
+            return project.ci.profiles;
+        }
+    }
+    root.and_then(|r| forge_core::config::ProjectConfig::load(&r).ok().flatten())
+        .map(|p| p.ci.profiles)
+        .unwrap_or_default()
+}
+
+/// The CI profile recorded for `feature_id`'s current branch head, read from
+/// the result record the last run wrote: `Some(name)` for a light profile,
+/// `None` when the full command ran or no result is recorded.
+pub fn recorded_ci_profile(db: &Database, feature_id: &str) -> Option<String> {
+    let f = db.features.get(feature_id)?;
+    let sha = f.branch_sha.clone()?;
+    let store = db.config().store_path.clone()?;
+    let key = forge_core::plan::results::ResultKey {
+        sha,
+        workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+        workflow_hash: db.config().ci_cost_workflow_hash(),
+        image: db.effective_ci_image().to_string(),
+    };
+    forge_core::plan::results::read_step_result(&store, &key, "ci")?.profile
+}
+
 /// Files the branch changes relative to trunk (`trunk...sha`, the merge-base
 /// diff), run in `dir` when given.
 pub(crate) fn changed_paths(

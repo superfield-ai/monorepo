@@ -615,11 +615,13 @@ pub(super) fn execute(
                         None => println!("  Branch: {} (not linked)", f.branch_name),
                     }
                     println!(
-                        "  CI: green={} collected={} executed={} (sha={})",
+                        "  CI: green={} collected={} executed={} (sha={}) profile={}",
                         f.ci_checks_green,
                         f.ci_tests_collected,
                         f.ci_tests_executed,
-                        f.ci_head_sha.as_deref().unwrap_or("none")
+                        f.ci_head_sha.as_deref().unwrap_or("none"),
+                        forge_workflow::recorded_ci_profile(db, &id)
+                            .unwrap_or_else(|| "full".to_string())
                     );
                     println!(
                         "  Review: {} (sha={})",

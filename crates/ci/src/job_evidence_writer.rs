@@ -75,6 +75,7 @@ pub fn write_job_evidence_result(
             recorded_at: finished_at,
             receipt: None,
             selection: Vec::new(),
+            profile: None,
             job_evidence: Some(evidence),
         },
     )?;

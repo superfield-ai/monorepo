@@ -77,6 +77,7 @@ fn record_selection(db: &Database, store: &Path, selection: Vec<forge_core::ci_q
         recorded_at: 1,
         receipt: None,
         selection,
+        profile: None,
         job_evidence: None,
     };
     forge_core::plan::results::write_step_result(store, &record).expect("write result");
@@ -232,5 +233,126 @@ fn run_ci_runs_the_default_when_the_diff_touches_no_group() {
     assert!(msg.contains("ci=PASS"), "{msg}");
     assert!(wt.join("ran-default").exists());
     assert!(!wt.join("ran-core").exists());
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+// --- `ci-docs-only-profile`: a lighter command when the whole diff is docs ---
+
+// Written with `std::fs::write`, not through `printf '...'`: the commands
+// carry single quotes of their own.
+const PROFILED_MANIFEST: &str = "ci:\n  command: touch ran-full && printf '{\"collected\":9,\"executed\":9}' > \"$FORGECTL_CI_REPORT\"\n  profiles:\n    - name: docs\n      when_only: [\"docs/**\"]\n      command: touch ran-docs && printf '{\"collected\":3,\"executed\":3}' > \"$FORGECTL_CI_REPORT\"\n";
+
+/// A repository whose trunk carries [`PROFILED_MANIFEST`] and whose feature
+/// branch changes exactly `files` (created as one-line text files); no group
+/// commands, so the profile path is the one in play.
+fn profiled_db(name: &str, files: &[&str]) -> (Database, PathBuf, PathBuf) {
+    let repo = repo_with_worktree(name);
+    std::fs::write(repo.join(".forgectl.yaml"), PROFILED_MANIFEST).unwrap();
+    sh(&repo, "git add -A && git commit -qm manifest");
+    let wt = repo.join("../wt-x");
+    let mut script = String::from("true");
+    for file in files {
+        script.push_str(&format!(" && mkdir -p $(dirname {file}) && echo text > {file}"));
+    }
+    script.push_str(" && git add -A && git commit -qm change");
+    sh(&wt, &script);
+    let sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&wt)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let store = repo.join("../proj.plan");
+    let mut db = Database::new();
+    let mut f = feature("x", "feature/x");
+    f.branch_sha = Some(sha);
+    db.add_feature(f);
+    db.set_config(forge_core::config::Config {
+        sandbox_image: forge_core::config::Resolved {
+            value: TEST_CI_IMAGE.to_string(),
+            layer: forge_core::config::Layer::Project,
+        },
+        ci_command: forge_core::config::Resolved {
+            // The full command as the manifest states it: the sync path reads it
+            // from the resolved config, the profiles from trunk's file.
+            value: "touch ran-full && printf '{\"collected\":9,\"executed\":9}' > \"$FORGECTL_CI_REPORT\""
+                .to_string(),
+            layer: forge_core::config::Layer::Project,
+        },
+        flowd_socket: forge_core::config::Resolved {
+            value: test_flowd_no_grants(),
+            layer: forge_core::config::Layer::Global,
+        },
+        store_path: Some(store.clone()),
+        project_root: Some(repo.clone()),
+        ..Default::default()
+    });
+    db.save(&store).expect("bootstrap store");
+    (db, repo, store)
+}
+
+fn recorded_ci(db: &Database, store: &Path) -> forge_core::plan::results::StepResultFile {
+    let key = forge_core::plan::results::ResultKey {
+        sha: db.features["x"].branch_sha.clone().unwrap(),
+        workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+        workflow_hash: db.config().ci_cost_workflow_hash(),
+        image: db.effective_ci_image().to_string(),
+    };
+    forge_core::plan::results::read_step_result(store, &key, "ci").expect("a recorded CI result")
+}
+
+#[test]
+fn a_docs_only_branch_runs_the_docs_profile_and_records_it_with_its_own_test_count() {
+    if skip_without_docker() {
+        return;
+    }
+    let _guard = lock_cwd();
+    let (mut db, repo, store) =
+        profiled_db("forge-workflow-profile-docs", &["docs/a.md", "docs/deep/b.md"]);
+    let wt = repo.join("../wt-x");
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&repo).unwrap();
+    let msg = run_ci(&mut db, "x");
+    std::env::set_current_dir(&previous).unwrap();
+    let msg = msg.unwrap();
+    assert!(msg.contains("ci=PASS"), "{msg}");
+    assert!(msg.contains("profile=docs"), "{msg}");
+    assert!(wt.join("ran-docs").exists(), "the light command ran");
+    assert!(!wt.join("ran-full").exists(), "the full command did not");
+    let record = recorded_ci(&db, &store);
+    assert_eq!(record.profile.as_deref(), Some("docs"));
+    assert_eq!(record.tests_executed, 3, "the light profile reports its own count");
+    assert_eq!(db.features["x"].ci_tests_executed, 3);
+    assert_eq!(recorded_ci_profile(&db, "x").as_deref(), Some("docs"));
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+#[test]
+fn a_branch_touching_docs_and_anything_else_runs_the_full_command() {
+    if skip_without_docker() {
+        return;
+    }
+    let _guard = lock_cwd();
+    let (mut db, repo, store) =
+        profiled_db("forge-workflow-profile-mixed", &["docs/a.md", "src/lib.rs"]);
+    let wt = repo.join("../wt-x");
+    let previous = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&repo).unwrap();
+    let msg = run_ci(&mut db, "x");
+    std::env::set_current_dir(&previous).unwrap();
+    let msg = msg.unwrap();
+    assert!(msg.contains("ci=PASS"), "{msg}");
+    assert!(!msg.contains("profile="), "{msg}");
+    assert!(wt.join("ran-full").exists());
+    assert!(!wt.join("ran-docs").exists());
+    let record = recorded_ci(&db, &store);
+    assert_eq!(record.profile, None);
+    assert_eq!(record.tests_executed, 9);
+    assert_eq!(recorded_ci_profile(&db, "x"), None);
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }

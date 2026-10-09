@@ -921,10 +921,16 @@ pub(super) fn execute(
                 return CommandOutcome::refused();
             }
             let reasons = db.check_merge_ready(&id);
+            // `ci-docs-only-profile`: the verdict names which CI profile the
+            // recorded result came from, so a light run is never mistaken
+            // for the full command.
+            let profile = forge_workflow::recorded_ci_profile(db, &id)
+                .map(|p| format!(" (ci profile: {p})"))
+                .unwrap_or_default();
             if reasons.is_empty() {
-                println!("{}: READY to merge", id);
+                println!("{}: READY to merge{}", id, profile);
             } else {
-                println!("{}: NOT ready — {}", id, reasons.join(", "));
+                println!("{}: NOT ready — {}{}", id, reasons.join(", "), profile);
             }
             // Exit 0 for both answers, deliberately, and this is a contract
             // rather than an oversight: the command's job is to answer, and

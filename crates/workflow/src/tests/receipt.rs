@@ -73,7 +73,7 @@ mod producer {
         let (root, store) = store("ok");
         let k = node_key();
         trust(&store, &k);
-        let rec = ci_step_record(&store, &key(), &ci(true), NOW, NOW - 5, &[], (Some(&k), Path::new("/nonexistent-repo"), "main"));
+        let rec = ci_step_record(&store, &key(), &ci(true), NOW, NOW - 5, &[], None, (Some(&k), Path::new("/nonexistent-repo"), "main"));
         let receipt = rec.receipt.clone().expect("receipt");
         assert_eq!(receipt.payload.source_oid, SHA);
         write_step_result(&store, &rec).unwrap();
@@ -87,7 +87,7 @@ mod producer {
         let k = node_key();
         trust(&store, &k);
         for (label, green, key_opt) in [("red", false, Some(&k)), ("no key", true, None)] {
-            let rec = ci_step_record(&store, &key(), &ci(green), NOW, NOW - 5, &[], (key_opt, Path::new("/nonexistent-repo"), "main"));
+            let rec = ci_step_record(&store, &key(), &ci(green), NOW, NOW - 5, &[], None, (key_opt, Path::new("/nonexistent-repo"), "main"));
             assert!(rec.receipt.is_none(), "{label}");
             write_step_result(&store, &rec).unwrap();
             assert_eq!(blockers(&store), vec!["executor-receipt-missing"], "{label}");
@@ -99,8 +99,8 @@ mod producer {
     fn without_a_policy_the_record_is_unchanged_and_no_key_is_needed() {
         let (root, store) = store("nopolicy");
         let k = node_key();
-        let with = ci_step_record(&store, &key(), &ci(true), NOW, NOW - 5, &[], (Some(&k), Path::new("/nonexistent-repo"), "main"));
-        let without = ci_step_record(&store, &key(), &ci(true), NOW, NOW - 5, &[], (None, Path::new("/nonexistent-repo"), "main"));
+        let with = ci_step_record(&store, &key(), &ci(true), NOW, NOW - 5, &[], None, (Some(&k), Path::new("/nonexistent-repo"), "main"));
+        let without = ci_step_record(&store, &key(), &ci(true), NOW, NOW - 5, &[], None, (None, Path::new("/nonexistent-repo"), "main"));
         assert!(with.receipt.is_none());
         assert_eq!(
             serde_json::to_string(&with).unwrap(),
@@ -160,7 +160,7 @@ mod producer {
         rk.sha = sha.clone();
         let signer = forge_core::node::Signer::default();
         forge_core::executor_trust::set_bindings(&store, "v1", &digest, 0, &signer).unwrap();
-        let rec = ci_step_record(&store, &rk, &ci(true), NOW, NOW - 5, &[], (Some(&k), &repo, "main"));
+        let rec = ci_step_record(&store, &rk, &ci(true), NOW, NOW - 5, &[], None, (Some(&k), &repo, "main"));
         assert_eq!(rec.receipt.as_ref().unwrap().payload.manifest_digest, digest);
         write_step_result(&store, &rec).unwrap();
         assert_eq!(
@@ -168,7 +168,7 @@ mod producer {
             Vec::<&str>::new()
         );
         forge_core::executor_trust::set_bindings(&store, "v1", "sha256:wrong", 0, &signer).unwrap();
-        let rec = ci_step_record(&store, &rk, &ci(true), NOW, NOW - 5, &[], (Some(&k), &repo, "main"));
+        let rec = ci_step_record(&store, &rk, &ci(true), NOW, NOW - 5, &[], None, (Some(&k), &repo, "main"));
         assert!(rec.receipt.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }

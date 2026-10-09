@@ -6,6 +6,14 @@ arbiter: ''
 peers: []
 ci:
   command: 'cargo fetch --locked && cargo test --workspace --jobs 2 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh'
+  # `ci-docs-only-profile`: a change touching only docs/** runs this instead
+  # of `command`: the formatter check plus every test that reads docs/, named
+  # here explicitly (grep -rl 'docs/' tests crates/*/tests), and the report
+  # counts exactly those selections. Anything else in the diff runs `command`.
+  profiles:
+    - name: docs
+      when_only: ['docs/**']
+      command: 'cargo fetch --locked && cargo fmt --all -- --check && cargo test -p forgectl --test consumer_first_gate --test flowd_v2_conformance --test group_path_ownership --test remove_feature_command --test select_batch_touchpoints --test shell_commands --test single_binary_name --test sparse_group_worktrees --test test_cwd_hygiene --test trunk_arbiter && cargo test -p forge-ci --test lazy_spawn && cargo test -p contextctl --test domain_model && cargo test -p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn && ci/write-test-report.sh "-p forgectl --test consumer_first_gate --test flowd_v2_conformance --test group_path_ownership --test remove_feature_command --test select_batch_touchpoints --test shell_commands --test single_binary_name --test sparse_group_worktrees --test test_cwd_hygiene --test trunk_arbiter" "-p forge-ci --test lazy_spawn" "-p contextctl --test domain_model" "-p forge-flowd --test dogfood_selfcheck --test gate_policy_reload --test lazy_spawn"'
   image: 'dockerfile:ci/Dockerfile:.'
   workflow: []
   required_checks: []

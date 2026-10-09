@@ -7,7 +7,22 @@ list_file=$(mktemp)
 ignored_file=$(mktemp)
 trap 'rm -f "$list_file" "$ignored_file"' EXIT HUP INT TERM
 
-cargo test --workspace -- --list >"$list_file"
+# `ci-docs-only-profile`: with no arguments this counts the whole workspace,
+# as the full `ci.command` runs it. A light profile passes the selections it
+# actually ran, one `cargo test` argument string per positional (word-split on
+# purpose, e.g. "-p forgectl --test trunk_arbiter"), and only those are
+# counted — a profile must never claim the workspace's tests as executed.
+if [ "$#" -eq 0 ]; then
+    set -- "--workspace"
+fi
+: >"$list_file"
+: >"$ignored_file"
+for selection in "$@"; do
+    # shellcheck disable=SC2086
+    cargo test $selection -- --list >>"$list_file"
+    # shellcheck disable=SC2086
+    cargo test $selection -- --list --ignored >>"$ignored_file"
+done
 collected=$(awk '/: test$/ { count++ } END { print count + 0 }' "$list_file")
 
 if [ "$collected" -eq 0 ]; then
@@ -21,7 +36,6 @@ fi
 # is the count of tests `cargo test --workspace` (no flags, earlier in the CI
 # command) skipped rather than ran. Collected counts every test the harness
 # knows about; executed must not claim credit for the ones it never ran.
-cargo test --workspace -- --list --ignored >"$ignored_file"
 ignored=$(awk '/: test$/ { count++ } END { print count + 0 }' "$ignored_file")
 
 executed=$((collected - ignored))

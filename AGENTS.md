@@ -238,6 +238,13 @@ cargo fmt --all -- --check
   down in `.forgectl.yaml` at the repo root, which this project commits like
   any other project file — so a red suite blocks the merge gate rather than
   merely being untidy.
+- A branch that changes only `docs/**` runs the `docs` CI profile instead
+  (`ci.profiles` in `.forgectl.yaml`, `ci-docs-only-profile`): the formatter
+  check and the tests that read `docs/`, listed there by name. The result
+  records `profile=docs`, and `show-feature`/`check-merge-ready` say so. Add a
+  test to that list when you write one that reads `docs/`; a diff touching
+  anything else runs the full command. The three host gates above are
+  unchanged by this.
 - Tests must cover the behaviour, not just compile alongside it.
 - **The three commands above are always run directly on the host, by you** —
   that is unaffected by anything below and is why `env -u FORGECTL_AGENT`

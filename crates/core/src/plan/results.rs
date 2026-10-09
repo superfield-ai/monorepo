@@ -142,6 +142,11 @@ pub struct StepResultFile {
     /// of the file then, so old results read and write byte-identically.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selection: Vec<crate::ci_queue::CiSelection>,
+    /// The `ci.profiles` entry that ran instead of the full command
+    /// (`ci-docs-only-profile`); `None` is the full command. A fact of the
+    /// run, recorded by the runner, never inferred from the diff later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// Explicit job DAG evidence (`dag-evidence-policy`). Left out of the file
     /// when absent, so every existing result reads and writes byte-identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,6 +415,7 @@ mod tests {
             recorded_at: 1,
             receipt: None,
             selection: Vec::new(),
+            profile: None,
             job_evidence: None,
         }
     }
@@ -625,6 +631,7 @@ mod tests {
                 recorded_at: 1,
                 receipt: None,
                 selection: Vec::new(),
+                profile: None,
                 job_evidence: None,
             },
         )
