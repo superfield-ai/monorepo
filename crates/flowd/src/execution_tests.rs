@@ -838,7 +838,9 @@ fn cancellation_waits_for_a_running_step_before_releasing_its_workspace_and_slot
     assert!(matches!(busy, Err(ProtocolError::ResourceExhausted(_))));
 
     release_tx.send(()).unwrap();
-    assert_eq!(run.join().unwrap().unwrap().attempt_status, AttemptStatus::Ready);
+    // The step finished after the cancel was requested: its result is
+    // discarded and the attempt ends cancelled (`execution_cancel.rs`).
+    assert_eq!(run.join().unwrap().unwrap().attempt_status, AttemptStatus::Cancelled);
     assert_eq!(cancel.join().unwrap().unwrap(), AttemptStatus::Cancelled);
     assert!(!Path::new(&first.workspace).exists());
     std::fs::remove_dir_all(&root).ok();

@@ -388,14 +388,25 @@ log "install complete (profile: ${PROFILE})."
 if [[ "$PROFILE" == "protected" && -z "$PREFIX" ]]; then
     cat <<EOF
 
-Next steps:
-  1. Add capability_grants (and, later, network_grants/secret_grants/push)
-     to ${CONFIG_YAML}.
+Next steps, in this order (daemon.md §9.4): install, bootstrap, start,
+verify the fingerprint, enrol controllers.
+  1. Finish ${CONFIG_YAML}: capability_grants (and, later,
+     network_grants/secret_grants/push), and for the v2 endpoint
+     endpoint:, tls_cert:, tls_key: and installation:.
   2. Add the operator's uid to flowd-clients: usermod -aG flowd-clients <uid's user>
      (and remove it from docker, per daemon.md §2/§9).
-  3. systemctl daemon-reload && systemctl enable --now flowd
+  3. Bootstrap the operator credential, once, before the first start:
+         flowd bootstrap operator --config ${CONFIG_YAML} --out /root/flowd-operator.token
+     It prints the server certificate's SHA-256 fingerprint and writes the
+     credential to that 0600 file exactly once; nothing else ever stores it.
+     A second run is refused. Lost it? \`--recover\` as root (daemon.md §9.4).
+  4. systemctl daemon-reload && systemctl enable --now flowd
      flowd's first log line names the active profile; it must say
      "install profile: protected", else it lists the failed checks.
+  5. On each client, verify the fingerprint from step 3 against the
+     endpoint out of band before trusting it, then enrol controllers with
+     the operator credential (EnrollController); worker sessions descend
+     from those and never reach the administrative route.
 EOF
 elif [[ "$PROFILE" == "developer" ]]; then
     cat <<EOF

@@ -157,6 +157,24 @@ impl DurableStore {
         Ok((info, cred_id, BearerToken::new(raw_token)))
     }
 
+    /// The live root operator sessions: depth 0, not revoked, holding
+    /// `admin.enroll`. `clean-vm-install-test`: the bootstrap command refuses
+    /// to mint a second operator while one of these exists, and recovery
+    /// revokes exactly these before minting a new one.
+    pub fn operator_sessions(&self) -> Vec<StoredSession> {
+        let inner = self.inner.read().unwrap();
+        let mut found: Vec<StoredSession> = inner
+            .sessions
+            .values()
+            .filter(|s| {
+                s.depth == 0 && s.revoked_at.is_none() && s.actions.contains("admin.enroll")
+            })
+            .cloned()
+            .collect();
+        found.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        found
+    }
+
     /// Register a simple session (for testing).
     pub fn register_simple_session(
         &self,
