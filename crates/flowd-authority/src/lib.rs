@@ -8,6 +8,7 @@
 //! `tests/boundary.rs`.
 
 pub mod budgets;
+pub mod context_ops;
 pub mod durable;
 pub mod status;
 
