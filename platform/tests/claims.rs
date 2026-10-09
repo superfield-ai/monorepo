@@ -237,7 +237,7 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
     let token = claimed["session"]["token"].as_str().unwrap().to_string();
     assert_eq!(
         claimed["session"]["scopes"],
-        serde_json::json!(["agent:self"])
+        serde_json::json!(["agent:self", "repo:create", "git:read", "git:write"])
     );
 
     // The principal record.
@@ -313,7 +313,10 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
     );
     assert_eq!(stranger.status, 404);
 
-    // An agent session reads only itself: it cannot create repositories.
+    // The first claim made a tenant. An agent session creates repositories only in it: an owner outside
+    // the tenant is not found.
+    let tenant = me["tenant_id"].as_str().unwrap().to_string();
+    assert!(uuid::Uuid::parse_str(&tenant).is_ok(), "{tenant}");
     let repos = http(
         api.port,
         "POST",
@@ -321,7 +324,19 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
         Some(&token),
         &serde_json::json!({ "owner": "acme", "name": "x" }),
     );
-    assert_eq!(repos.status, 403);
+    assert_eq!(repos.status, 404, "{}", repos.body);
+    let own = http(
+        api.port,
+        "POST",
+        "/v1/repos",
+        Some(&token),
+        &serde_json::json!({ "name": "x" }),
+    );
+    assert_eq!(own.status, 201, "{}", own.body);
+    assert_eq!(
+        own.json()["git_path"],
+        format!("/git/{tenant}/x.git").as_str()
+    );
 }
 
 #[test]
@@ -371,6 +386,15 @@ fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     assert_eq!(gone.status, 410);
     assert_eq!(gone.json()["error"], "pairing_address_expired");
 
+    // The bootstrap path cannot mint agent:self.
+    let refused = http(
+        api.port,
+        "POST",
+        "/v1/tokens",
+        Some(TOKEN),
+        &serde_json::json!({ "sub": "ops", "scopes": ["agent:self", "git:read"] }),
+    );
+    assert_eq!(refused.status, 400, "{}", refused.body);
     // A bootstrap-minted token has no agent:self scope.
     let minted = http(
         api.port,

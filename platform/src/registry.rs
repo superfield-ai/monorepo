@@ -56,12 +56,13 @@ impl Registry {
         f(slot.as_mut().expect("connection was just set"))
     }
 
-    /// True when the repository was new, false when it already existed.
-    pub fn register(&self, owner: &str, name: &str) -> Result<bool, PgError> {
+    /// True when the repository was new, false when it already existed. `tenant` is `None` for the
+    /// development space. The seed's checks hold a tenant's repository to its tenant ID as owner.
+    pub fn register(&self, owner: &str, name: &str, tenant: Option<&str>) -> Result<bool, PgError> {
         self.with(|c| {
             let r = c.query(
-                "insert into repos (owner, name) values ($1, $2) on conflict do nothing",
-                &[Some(owner), Some(name)],
+                "insert into repos (owner, name, tenant_id) values ($1, $2, $3::uuid) on conflict do nothing",
+                &[Some(owner), Some(name), tenant],
             )?;
             Ok(r.affected() == Some(1))
         })
@@ -166,11 +167,13 @@ impl Registry {
         })
     }
 
-    /// Bind the address to a new agent, in one statement: the address must still be live and unclaimed.
-    /// Returns the agent ID, or why it could not be bound.
+    /// Bind the address to a new agent in a new tenant, in one statement: the address must still be live and
+    /// unclaimed. The tenant is created only when the agent is. Returns the agent ID, or why it could not be
+    /// bound.
     pub fn complete_claim(
         &self,
         agent_id: &str,
+        tenant_id: &str,
         address: &str,
         public_key: &str,
         now: u64,
@@ -183,11 +186,19 @@ impl Registry {
                     where address = $2 and claimed_by is null and expires_at > $4::bigint
                     and not exists (select 1 from agents where public_key = $3)
                     returning address
+                ), t as (
+                    insert into tenants (tenant_id) select $5::uuid from p returning tenant_id
                 )
-                insert into agents (agent_id, public_key, pairing_address)
-                select $1::uuid, $3, address from p
+                insert into agents (agent_id, public_key, pairing_address, tenant_id)
+                select $1::uuid, $3, p.address, t.tenant_id from p, t
                 returning agent_id",
-                &[Some(agent_id), Some(address), Some(public_key), Some(&n)],
+                &[
+                    Some(agent_id),
+                    Some(address),
+                    Some(public_key),
+                    Some(&n),
+                    Some(tenant_id),
+                ],
             )
         })?;
         if !bound.rows.is_empty() {
@@ -224,19 +235,25 @@ impl Registry {
         })
     }
 
-    /// `(pairing_address, public_key, created_at)` for an agent.
-    pub fn agent(&self, agent_id: &str) -> Result<Option<(String, String, String)>, PgError> {
+    /// `(pairing_address, public_key, created_at, tenant_id)` for an agent. The tenant is empty for an agent
+    /// enrolled before tenants existed.
+    pub fn agent(&self, agent_id: &str) -> Result<Option<AgentRecord>, PgError> {
         if uuid_shape(agent_id).is_none() {
             return Ok(None);
         }
         self.with(|c| {
             let r = c.query(
-                "select pairing_address, public_key, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') from agents where agent_id = $1::uuid",
+                "select pairing_address, public_key, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), coalesce(tenant_id::text, '') from agents where agent_id = $1::uuid",
                 &[Some(agent_id)],
             )?;
-            Ok(r.rows
-                .first()
-                .and_then(|row| Some((row[0].clone()?, row[1].clone()?, row[2].clone()?))))
+            Ok(r.rows.first().and_then(|row| {
+                Some((
+                    row[0].clone()?,
+                    row[1].clone()?,
+                    row[2].clone()?,
+                    row[3].clone()?,
+                ))
+            }))
         })
     }
 
@@ -372,16 +389,59 @@ impl Registry {
         })
     }
 
-    pub fn exists(&self, owner: &str, name: &str) -> Result<bool, PgError> {
+    /// Whether the repository exists in `tenant`, or in the development space when `tenant` is `None`.
+    /// A repository in any other space answers false, the same as one that does not exist.
+    pub fn exists(&self, owner: &str, name: &str, tenant: Option<&str>) -> Result<bool, PgError> {
         self.with(|c| {
             let r = c.query(
-                "select 1 from repos where owner = $1 and name = $2",
-                &[Some(owner), Some(name)],
+                "select 1 from repos where owner = $1 and name = $2 and tenant_id is not distinct from $3::uuid",
+                &[Some(owner), Some(name), tenant],
             )?;
             Ok(!r.rows.is_empty())
         })
     }
+
+    /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown agent, or one
+    /// enrolled before tenants existed that has not renewed its session since.
+    pub fn agent_tenant(&self, agent_id: &str) -> Result<Option<String>, PgError> {
+        if uuid_shape(agent_id).is_none() {
+            return Ok(None);
+        }
+        self.with(|c| {
+            let r = c.query(
+                "select tenant_id::text from agents where agent_id = $1::uuid",
+                &[Some(agent_id)],
+            )?;
+            Ok(r.rows.first().and_then(|row| row[0].clone()))
+        })
+    }
+
+    /// Give an agent enrolled before tenants existed its own new tenant, `tenant_id`. An agent that has a
+    /// tenant keeps it. The agent row is locked, so two renewals never make two tenants. Returns the
+    /// agent's tenant afterwards, or `None` for an unknown agent.
+    pub fn adopt_tenant(&self, agent_id: &str, tenant_id: &str) -> Result<Option<String>, PgError> {
+        if uuid_shape(agent_id).is_none() {
+            return Ok(None);
+        }
+        self.with(|c| {
+            c.query(
+                "with a as (
+                    select agent_id from agents where agent_id = $1::uuid and tenant_id is null for update
+                ), t as (
+                    insert into tenants (tenant_id) select $2::uuid from a returning tenant_id
+                )
+                update agents set tenant_id = (select tenant_id from t)
+                where agent_id in (select agent_id from a) and exists (select 1 from t)",
+                &[Some(agent_id), Some(tenant_id)],
+            )
+            .map(|_| ())
+        })?;
+        self.agent_tenant(agent_id)
+    }
 }
+
+/// `(pairing_address, public_key, created_at, tenant_id)`.
+pub type AgentRecord = (String, String, String, String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Claimable {

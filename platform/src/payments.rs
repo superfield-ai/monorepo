@@ -6,7 +6,7 @@
 //!
 //! **Balance.** A principal's balance is its credits minus its usage, both ledger rows that never change:
 //! `balance_credits` holds settled payments, and `usage_ledger` holds metered usage. There is no mutable
-//! counter. The claimed agent stands in for the tenant; the tenant model is later work.
+//! counter. The claimed agent stands in for its tenant, which holds only that agent today.
 //!
 //! **Admission** ([`admit`]) happens before work starts. A request is admitted while the balance plus the
 //! advance headroom is above zero. The advance is the next feature, so the headroom is zero today: a new

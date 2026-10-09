@@ -1,5 +1,8 @@
 //! The API edge on melt-http. It checks the token, validates the path, and forwards to the Git
 //! worker over melt-quic. It never touches a repository directory or runs a process.
+//!
+//! The edge checks scopes only. It passes the verified principal to the worker with every repository
+//! call, and the worker decides which tenant's repositories that principal reaches.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -172,6 +175,22 @@ fn git_scope(method: &Method, rest: &str, query: &str) -> &'static str {
     } else {
         SCOPE_GIT_WRITE
     }
+}
+
+/// The principal the worker resolves to a tenant: `agent:<agent_id>` for a claimed agent's session, which
+/// alone carries `agent:self`, or `dev:<sub>` for a bootstrap-minted development token. The bootstrap path
+/// cannot mint `agent:self`, so a development token never speaks for an agent, whatever `sub` it names.
+fn principal_of(req: &Request) -> Option<String> {
+    let claims = req.ctx.claims.as_ref()?;
+    if !valid_component(&claims.sub) {
+        return None;
+    }
+    let agent = claims.scopes.iter().any(|s| s == SCOPE_AGENT_SELF);
+    Some(format!(
+        "{}:{}",
+        if agent { "agent" } else { "dev" },
+        claims.sub
+    ))
 }
 
 fn trace_of(req: &Request) -> TraceContext {
@@ -392,9 +411,15 @@ async fn worker_call(
     Some((status, String::from_utf8(reply).ok()?))
 }
 
-/// The scope a claimed agent's session carries: it may read its own principal and nothing else yet.
-/// Repository scopes arrive with tenant-scoped ingress.
+/// The scope that marks a claimed agent's session. It reads `GET /v1/me`. The session also carries the three
+/// repository scopes, which the worker confines to the agent's own tenant on every request.
 pub const SCOPE_AGENT_SELF: &str = "agent:self";
+const SESSION_SCOPES: [&str; 4] = [
+    SCOPE_AGENT_SELF,
+    SCOPE_REPO_CREATE,
+    SCOPE_GIT_READ,
+    SCOPE_GIT_WRITE,
+];
 const SESSION_SECS: u64 = 3600;
 
 async fn json_body(req: Request) -> Option<serde_json::Value> {
@@ -441,8 +466,8 @@ fn issue_session(api: &Api, agent_id: &str, status: StatusCode) -> Response {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let issue = IssueRequest::new(TokenKind::Agent, agent_id, SESSION_SECS, now)
-        .scopes(&[SCOPE_AGENT_SELF]);
+    let issue =
+        IssueRequest::new(TokenKind::Agent, agent_id, SESSION_SECS, now).scopes(&SESSION_SCOPES);
     match api.issuer.issue(&issue) {
         Ok((token, claims)) => json(
             status,
@@ -675,7 +700,7 @@ async fn me(api: Arc<Api>, req: Request) -> Response {
     match worker_call(&api, "agent.get", &sub, &trace_of(&req)).await {
         Some((200, reply)) => {
             let p: Vec<&str> = reply.split('\n').collect();
-            let [id, address, key, created] = p.as_slice() else {
+            let [id, address, key, created, tenant] = p.as_slice() else {
                 return worker_down();
             };
             json(
@@ -685,6 +710,7 @@ async fn me(api: Arc<Api>, req: Request) -> Response {
                     "pairing_address": address,
                     "public_key": key,
                     "claimed_at": created,
+                    "tenant_id": (!tenant.is_empty()).then_some(tenant),
                 }),
             )
         }
@@ -875,47 +901,46 @@ async fn mint_token(api: Arc<Api>, req: Request) -> Response {
     }
 }
 
+/// `POST /v1/repos` with `{"owner": "..", "name": ".."}`. A claimed agent may omit `owner`: the worker supplies
+/// its tenant ID. An owner outside the caller's space answers 404, the same whether or not it exists.
 async fn create_repo(api: Arc<Api>, req: Request) -> Response {
     if let Some(denied) = require_scope(&req, SCOPE_REPO_CREATE) {
         return denied;
     }
+    let Some(principal) = principal_of(&req) else {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    };
     let trace = trace_of(&req);
     let Ok(collected) = Limited::new(req.body, 4096).collect().await else {
         return text(StatusCode::BAD_REQUEST, "bad body");
     };
     let body = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
-    let (Some(owner), Some(name)) = (json_field(&body, "owner"), json_field(&body, "name")) else {
-        return text(StatusCode::BAD_REQUEST, "owner and name are required");
+    let Some(name) = json_field(&body, "name") else {
+        return text(StatusCode::BAD_REQUEST, "name is required");
     };
-    if !valid_component(&owner) || !valid_component(&name) {
+    let owner = json_field(&body, "owner").unwrap_or_default();
+    if !valid_component(&name) || !(owner.is_empty() || valid_component(&owner)) {
         return text(StatusCode::BAD_REQUEST, "invalid owner or name");
     }
-    let Ok(mut call) = api.link.start("repo.create", &trace).await else {
-        return text(StatusCode::BAD_GATEWAY, "worker unavailable");
-    };
-    let payload = format!("{owner}\n{name}");
-    if call.request().write_all(payload.as_bytes()).await.is_err() || call.finish_request().is_err()
-    {
-        return text(StatusCode::BAD_GATEWAY, "worker unavailable");
-    }
-    match call.status().await {
-        Ok(201) => {
-            let mut res = http::Response::new(full(format!(
-                "{{\"git_path\":\"/git/{owner}/{name}.git\"}}"
-            )));
-            *res.status_mut() = StatusCode::CREATED;
-            res.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/json"),
-            );
-            res
-        }
-        Ok(400) => text(StatusCode::BAD_REQUEST, "invalid owner or name"),
-        Ok(409) => text(StatusCode::CONFLICT, "repository exists"),
-        _ => text(
+    let payload = format!("{principal}\n{owner}\n{name}");
+    match worker_call(&api, "repo.create", &payload, &trace).await {
+        Some((201, owner)) if valid_component(&owner) => json(
+            StatusCode::CREATED,
+            &serde_json::json!({
+                "owner": owner,
+                "name": name,
+                "git_path": format!("/git/{owner}/{name}.git"),
+            }),
+        ),
+        Some((400, _)) if owner.is_empty() => text(StatusCode::BAD_REQUEST, "owner is required"),
+        Some((400, _)) => text(StatusCode::BAD_REQUEST, "invalid owner or name"),
+        Some((404, _)) => text(StatusCode::NOT_FOUND, "not found"),
+        Some((409, _)) => text(StatusCode::CONFLICT, "repository exists"),
+        Some(_) => text(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not create the repository",
         ),
+        None => text(StatusCode::BAD_GATEWAY, "worker unavailable"),
     }
 }
 
@@ -938,6 +963,9 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
     if let Some(denied) = require_scope(&req, git_scope(req.method(), &path, &query)) {
         return denied;
     }
+    let Some(principal) = principal_of(&req) else {
+        return text(StatusCode::FORBIDDEN, "forbidden");
+    };
     let content_type = req.header("content-type").unwrap_or("").to_string();
     let length = req.header("content-length").unwrap_or("").to_string();
     let method = req.method().to_string();
@@ -950,7 +978,7 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::BAD_GATEWAY, "worker unavailable");
     };
     let (mut send, mut recv) = call.into_streams();
-    let head = format!("{method}\t/{path}\t{query}\t{content_type}\t{length}\n\n");
+    let head = format!("{method}\t/{path}\t{query}\t{content_type}\t{length}\t{principal}\n\n");
     let mut body = req.body;
     // The request streams to the worker while the response streams back.
     tokio::spawn(async move {

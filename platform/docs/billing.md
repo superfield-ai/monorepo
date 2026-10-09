@@ -28,7 +28,7 @@ Every billable operation records a usage event with tenant, service, unit, quant
 - Billable services put usage events on melt-queue under the same key. The worker drains the queue into the ledger. Delivery is at least once and the ledger key makes the effect exactly once.
 - The worker also runs melt-queue's sweep, every `PLATFORM_QUEUE_SWEEP_SECS` seconds (default 30). A usage task held by a worker that died goes back to the queue once its claim expires, and the redelivered event is recorded once. Each reset is written to melt-data's audit log first. That log sits in the app database for now, sealed with `audit.key` from the data directory (mode 0600). A separate audit database with an insert-only role is later work.
 - A usage task that keeps failing ends as `dead` in `task_queue`. It is kept and never billed. The worker logs each one once, with its request ID and last error, so an operator can fix the cause and requeue it.
-- The ledger answers per-tenant totals. `tenant_id` holds the claimed agent ID today, because the agent is the only principal. The tenant model, the advance, `402`, and checkout are later work.
+- The ledger answers per-tenant totals. `tenant_id` holds the claimed agent ID today. The [tenant model](architecture.md#tenants-and-git-ingress) now exists, and one tenant holds exactly one agent, so the two keys map one to one. Moving the ledger key to the tenant ID is later work. The advance, `402`, and checkout are later work too.
 
 ## Collecting the advance
 
@@ -48,7 +48,7 @@ The payment method is whatever the billing page's payment provider accepts. Choo
 
 **What exists now, 9 October 2026.** `src/payments.rs` builds pay as you go on the usage ledger.
 
-- A principal's balance is its settled payments minus its usage. Both are rows that never change. The claimed agent stands in for the tenant; the tenant model is later work.
+- A principal's balance is its settled payments minus its usage. Both are rows that never change. The claimed agent stands in for its tenant, which holds only that agent today.
 - Every billable request is admitted before work starts, while the balance plus the advance headroom is above zero. The advance is the next feature, so the headroom is zero today, and a new principal pays before its first billable request. The request that crosses zero completes and is billed. After it, every billable request answers `402` with `amount_owed` (minor units and currency) and `billing_url`. Services call this gate around their work; none is billable yet.
 - The billing page is `/billing/<id>`. Its ID is random and holds no credential. The page and its checkout open only for the browser that holds the billing role for that principal, after it proves possession of its installation key (onboarding, [browser roles](onboarding.md#browser-roles)). A request with only the link, or from another principal's browser, is refused and shows no amount. `sf billing` turns a `402` body into one line the agent can hand its person. It takes one payment of the amount owed plus a chosen prepaid amount through the provider interface. The mock provider's page is `/mock-pay/<session>`, and settlement notices arrive at `POST /v1/payments/notify`.
 - A settled payment is credited once. A replayed notice changes nothing, and a forged or altered one is refused. Admission resumes once the balance is above zero again.
