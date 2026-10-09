@@ -601,8 +601,11 @@ fn run_confined(
             )
         }
     };
-    let workdir_str = workdir.display().to_string();
-    let volumes = vec![format!("{}:{}", workdir_str, workdir_str)];
+    // The same stable mount flowd's step spawn uses
+    // (`forge_sandbox::STABLE_WORKDIR`, `ci-target-cache-path-dependent-binaries`):
+    // the cost report is written inside the container at the translated
+    // path and read back here at its host path.
+    let mount = forge_sandbox::stable_workdir_mount(&workdir);
     let report_path = unique_cost_path(&workdir, "report");
     let _ = std::fs::remove_file(&report_path);
     let token = report_path
@@ -610,25 +613,31 @@ fn run_confined(
         .and_then(|name| name.to_str())
         .unwrap_or("unknown");
     let run_label = format!("{}={}", COST_CONTAINER_LABEL, token);
+    let report_in_container = forge_sandbox::translate_host_path(
+        &report_path.display().to_string(),
+        &workdir,
+        &mount.container_dir,
+    );
     let args = vec![
         "-c".to_string(),
         COST_WRAPPER.to_string(),
         "forgectl-cost".to_string(),
         command.to_string(),
-        report_path.display().to_string(),
+        report_in_container,
     ];
-    let cfg = if extra_env.is_empty() {
+    let translated_env = forge_sandbox::translate_env(extra_env, &workdir, &mount.container_dir);
+    let cfg = if translated_env.is_empty() {
         std::borrow::Cow::Borrowed(cfg)
     } else {
         let mut with_env = cfg.clone();
-        for (key, value) in extra_env {
+        for (key, value) in &translated_env {
             with_env.docker_args.push("-e".to_string());
             with_env.docker_args.push(format!("{}={}", key, value));
         }
         std::borrow::Cow::Owned(with_env)
     };
     sweep_stopped_cost_containers();
-    match forge_sandbox::confine_retained(&cfg, &workdir, &volumes, &run_label, "sh", &args) {
+    match forge_sandbox::confine_retained_in(&cfg, &workdir, &mount, &[], &run_label, "sh", &args) {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let mut result = forge_git::run_in(&program, &argv_refs, None);

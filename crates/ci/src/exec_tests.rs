@@ -797,20 +797,26 @@ use forge_core::FlowExpect;
         assert_eq!(report.conclusion_label(), "success");
         assert_eq!(report.exit_code, Some(0));
 
+        // `ci-target-cache-path-dependent-binaries`: the checkout is mounted
+        // at the one stable in-container path for every run, so `pwd` names
+        // that path — never the host worktree — and `marker.txt` above is
+        // what proves the commands ran in a checkout of the sha.
         let ran_in = report.outcome["stdout"]
             .as_str()
             .unwrap()
             .trim()
             .to_string();
-        assert!(
-            ran_in.starts_with(roots.work.to_str().unwrap()),
-            "the step ran in {} rather than under the work root {}",
+        assert_eq!(
             ran_in,
-            roots.work.display()
+            forge_sandbox::STABLE_WORKDIR,
+            "the step must run at the stable container path, not a host path"
         );
+        let leftover: Vec<_> = std::fs::read_dir(&roots.work)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
         assert!(
-            !std::path::Path::new(&ran_in).exists(),
-            "the throwaway worktree is gone again"
+            leftover.is_empty(),
+            "the throwaway worktree is gone again: {leftover:?}"
         );
         assert!(report.cleaned_up, "{:?}", report.cleanup_note);
 

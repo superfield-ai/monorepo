@@ -586,6 +586,20 @@ grants nothing beyond what a bind mount of a harness-owned, empty-by-default
 directory always grants — no more reach into the host than the worktree bind
 mount every confined step already gets.
 
+### One path for every checkout
+
+Added 2026-10-09 (`ci-target-cache-path-dependent-binaries`). A shared target
+cache is only valid when every run that fills it compiled against the same
+paths: cargo does not rebuild a test binary when only the workspace path
+changed, and a binary that baked `env!("CARGO_MANIFEST_DIR")` into its code
+then fails inside another checkout's container with "No such file or
+directory" for a path that exists only on the host. So the confined working
+directory is always mounted at `/workspace` (`forge_sandbox::STABLE_WORKDIR`),
+for a feature worktree and for the trunk checkout alike, and host-path values
+the caller hands the container through `env` are translated to that view
+(`forge_sandbox::translate_env`). Nothing is mounted at its host path, so no
+run can share the cache under a different path.
+
 ### A key miss is cold, not a refusal
 
 `prepare_mounts` never returns an `Err`. A resolved key that has never been
