@@ -192,15 +192,18 @@ pub fn release_reminder_lines(
 pub fn release_due_groups(db: &mut Database, trunk: &str) -> Vec<String> {
     db.thaw_groups();
     let tags = release_tags_on(trunk);
-    let due = release_untagged_groups(db, &tags);
-    for group in &due {
-        for fid in release_leaf_features(db, group) {
+    // Thaw the features of every untagged candidate *before* deciding: an
+    // archived feature stub reads as merged whatever its file says, and a
+    // group closed by `wontfix` alone must not be asked for a tag
+    // (`release-due-ignores-wontfix-stubs`).
+    for group in release_untagged_groups(db, &tags) {
+        for fid in release_leaf_features(db, &group) {
             if let Err(why) = db.thaw_feature(&fid) {
                 eprintln!("{why}");
             }
         }
     }
-    due
+    release_untagged_groups(db, &tags)
 }
 
 /// What `merge-feature` prints after landing `feature_id`: a reminder for

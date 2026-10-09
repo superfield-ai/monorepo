@@ -41,13 +41,20 @@ fn a_complete_group_without_a_release_tag_is_due_and_a_tagged_or_open_one_is_not
         ],
     ));
     db.add_group(group_with("empty", &[]));
+    let mut dropped = make_feature("dropped");
+    dropped.status = FeatureStatus::Wontfix;
+    db.add_feature(dropped);
+    db.add_group(group_with(
+        "wontfix-only",
+        &[GroupChild::Feature("dropped".into())],
+    ));
     db.add_group(group_with("parent", &[GroupChild::Group("done".into())]));
 
     let tags = vec!["tagged/v2026.10.01".to_string(), "other/v1".to_string()];
     assert_eq!(
         forgectl::release_complete_groups(&db),
         vec!["done", "parent", "tagged"],
-        "complete groups with features beneath them, and nothing else"
+        "complete groups with a merged feature beneath them, and nothing else (not the wontfix-only one)"
     );
     assert_eq!(
         forgectl::release_untagged_groups(&db, &tags),
