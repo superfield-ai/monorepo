@@ -20,6 +20,14 @@ The precise thresholds, renewal rules, and abuse controls are still to be define
 
 Every billable operation records a usage event with tenant, service, unit, quantity, price version, amount, and request/run ID. Each Dave reply is a billable operation; its usage event also records the model provider, model ID, and token counts. The ledger shows the advance granted, amount consumed, remaining advance, amount owed, prepaid balance, and subsequent pay-as-you-go charges. Retries cannot bill the same operation twice. The agent-visible billing API and any generated human billing surface must display these figures and the applicable repayment terms. No recurring subscription charge is created.
 
+**What exists now, 9 October 2026.** The price catalog and the usage ledger are built in `src/billing.rs`. Their tables are part of Platform's master seed, which melt-data applies. No production price is in source: prices are an owner decision, and an operator loads them with `superfield-platform prices load <file>`.
+
+- A price version holds one currency and a unit price for each service and unit, in integer minor units. The highest version is in force. Versions and prices never change in place, so a new price is a new version, and it applies to new usage only.
+- A price is always per unit of metered usage. The catalog has no period, interval, or recurring field. The loader refuses unknown fields. A database check refuses a unit that names a period or a plan, such as `month`, `monthly`, `seat`, or `subscription`. A usage unit such as `gb-month` stays allowed.
+- Each usage event carries the request or run ID as its idempotency key. A unique index and an insert that does nothing on conflict record it once, even under concurrent retries. A replay returns the original entry. The amount is computed once, at recording, and stored with its price version. Ledger rows never change.
+- Billable services put usage events on melt-queue under the same key. The worker drains the queue into the ledger. Delivery is at least once and the ledger key makes the effect exactly once.
+- The ledger answers per-tenant totals. `tenant_id` holds the claimed agent ID today, because the agent is the only principal. The tenant model, the advance, `402`, and checkout are later work.
+
 ## Collecting the advance
 
 **Owner decision, 8 October 2026.** The $10 advance is extended up front, at acceptance. Collection is triggered by spend, not by date:

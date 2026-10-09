@@ -1,6 +1,7 @@
 //! Platform development server. The API edge runs on melt-http. It spawns a Git worker as a
 //! separate process and reaches it over melt-quic with mutual TLS. The worker holds no token.
 
+mod billing;
 mod claims;
 mod discovery;
 mod edge;
@@ -50,6 +51,10 @@ async fn main() -> BoxResult<()> {
     match std::env::args().nth(1).as_deref() {
         Some("worker") => run_worker().await,
         Some("seed") => run_seed(),
+        Some("prices") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            billing::run_prices(&args).map_err(Into::into)
+        }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             release::run(&args).map_err(Into::into)
@@ -62,9 +67,24 @@ async fn main() -> BoxResult<()> {
 fn run_seed() -> BoxResult<()> {
     let opts = registry::options_from_env().ok_or("PLATFORM_DB_* settings are required")?;
     let mut conn = melt_pg::Connection::connect(&opts).map_err(|e| format!("connect: {e:?}"))?;
-    seed::apply(&mut conn).map_err(|e| format!("seed failed: {e:?}"))?;
+    seed::apply(&mut conn).map_err(|e| format!("seed failed: {e}"))?;
     println!("platform schema seeded at version {}", seed::SCHEMA_VERSION);
     Ok(())
+}
+
+/// Drain queued usage events into the ledger, for as long as the worker lives.
+fn drain_usage(ledger: &billing::Ledger) {
+    loop {
+        let pause = match billing::drain(&ledger.queue, &ledger.pool, "platform-worker", 100) {
+            Ok(d) if d.recorded + d.replayed + d.failed > 0 => Duration::from_millis(50),
+            Ok(_) => Duration::from_secs(1),
+            Err(e) => {
+                eprintln!("usage ledger: {e}");
+                Duration::from_secs(5)
+            }
+        };
+        std::thread::sleep(pause);
+    }
 }
 
 async fn run_worker() -> BoxResult<()> {
@@ -82,7 +102,7 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    let (registry, challenges) = match registry::options_from_env() {
+    let (registry, challenges, ledger) = match registry::options_from_env() {
         Some(opts) => {
             // A second read of the same settings: ConnectOptions is not Clone.
             let pool = melt_pg::Pool::new(
@@ -92,12 +112,20 @@ async fn run_worker() -> BoxResult<()> {
             let registry = tokio::task::spawn_blocking(move || registry::Registry::open(opts))
                 .await?
                 .map_err(|e| format!("worker refuses to start: {e}"))?;
+            // Usage events wait on melt-queue; this loop records them into the ledger, once each.
+            let ledger = Arc::new(billing::Ledger::new(melt_pg::Pool::new(
+                registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                2,
+            )));
+            let drainer = ledger.clone();
+            std::thread::spawn(move || drain_usage(&drainer));
             (
                 Some(Arc::new(registry)),
                 Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
+                Some(ledger),
             )
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let config = worker::Config {
         root: data_root().await?,
@@ -105,6 +133,7 @@ async fn run_worker() -> BoxResult<()> {
         registry,
         pairing_ttl: pairing::ttl_from_env()?,
         challenges,
+        billing: ledger,
     };
     worker::run(config, &bundle).await
 }
