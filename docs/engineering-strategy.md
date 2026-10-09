@@ -145,6 +145,36 @@ Rules that keep the loop honest:
 - Keep `tests/git_roundtrip.sh` green through every migration.
 - **A failed backup never interrupts work.** Pushing trunk and feature branches to GitHub is a backup. A missing push key, a refused push, or a down network must not block a merge, park a feature, or stop `workctl run`. The merge lands on local trunk, the push stays pending, and `forgectl backup` retries it. ctl's spec says the same (`docs/technical/daemon.md` section 9.2). ctl build `018a8f1` contains `merge-lands-without-push-credential`, so `merge-feature` lands the merge even when the push key is unusable and leaves the push pending for `forgectl backup`. Merge with `merge-feature --no-push` here, because flowd's push key does not load.
 
+### What CI evidence covers
+
+Decided by the owner on 9 October 2026: CI runs Docker in Docker. Today the forgectl CI command is still `scripts/ci-gates.sh fast`. It runs lints, doc checks, formatting, clippy, and `cargo check`, and no test at all. Every CI pass recorded so far covers only those. Integration tests run only on the developer's host.
+
+The change lands in two steps, because forgectl reads the CI definition from trunk ("Config on trunk first" in section 5). `ci-runs-integration-tests` puts the `nested_containers` capability, the `ci-images` cache, the Docker-in-Docker image, and the `ci` mode on trunk, and keeps `fast` as the command. A follow-up feature switches the command to `bash scripts/ci-gates.sh ci`. The rest of this subsection takes effect with that follow-up. Until it merges, CI evidence covers the fast gates only.
+
+Once the follow-up lands, the forgectl CI command is `bash scripts/ci-gates.sh ci`. It runs everything `fast` runs, then:
+
+- `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`. That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, and the CCSD daemon tests.
+- `platform/tests/git_roundtrip.sh`.
+- A test report. `ci/write-test-report.py` sums cargo's per-binary summaries and writes `{"collected": N, "executed": M}` to `FORGECTL_CI_REPORT`, so forgectl records test counts on the CI result. An `#[ignore]`d test counts as collected, never as executed.
+
+How the run gets what the tests need:
+
+- **Docker.** `.forgectl.yaml` requests the `nested_containers` capability, and flowd's policy grants it to the `ci` step. Under that grant ctl's sandbox runs the step `--privileged` with `FORGE_NESTED_CONTAINERS=1`, and never mounts the host's `docker.sock`. `ci/docker-entrypoint.sh` then starts the image's own `dockerd` with its own storage in `/var/lib/forge-dind` and points `DOCKER_HOST` at it. It refuses to run if a host socket is mounted. Melt's `testpg` starts Postgres on that inner daemon.
+- **Images.** `ci/prime-test-images.sh` loads `postgres:16` and the Greenmail image into the inner daemon before any test runs. It keeps them as tarballs in the `ci-images` forgectl cache, so later runs do not pull again.
+- **Binaries.** The `ccsd` daemon and the `sf` CLI the Platform tests run are built by cargo inside the CI run, into the CI's own target cache. Nothing is taken from the host.
+- **Chromium.** The image carries Debian's `chromium` and sets `CDP_CHROME_BIN`, for Platform's browser script tests.
+
+None of these tests skip. A test that cannot reach Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
+
+What CI does not cover, and why:
+
+- The older Forge crates under `crates/` (`superfield`, `sf-*`, `sharp`, `nexum`, `fastenv`), `wham`, and `studio/chord-server-rs` are not tested in CI. Their database tests return early when `DATABASE_URL`, `initdb`, or a pgvector image is missing, and many are `#[ignore]`d. A green run there would not prove they ran. `scripts/ci-gates.sh full` still runs `cargo test --workspace` on a developer host. Bringing a crate into CI needs a feature that removes its silent skips first.
+- `#[ignore]`d tests inside the CI package set are reported as collected, not executed.
+
+The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests across 112 test binaries and found one test red on trunk: melt-runtime's `no_source_points_at_a_host_postgres` matched `5432` inside test data in `melt-telemetry` and `melt-cli`. The test data was changed and the guard was left as it is. Nothing is skipped by name.
+
+Evidence stays advisory, because flowd runs under the developer's uid. `ci.require_test_evidence` stays `false` until a trunk CI run under forgectl has recorded nonzero counts, which first happens after the follow-up.
+
 ### Roles
 
 Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: CI, the forgectl review verdict, and `merge-feature` decide what lands. The coordinator merges any feature that passes them, locally with `--no-push`. The owner's role is limited to three things:
@@ -184,7 +214,7 @@ What the first run taught, and how to repeat it:
 
 ### Running the loop unattended
 
-Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all built, so `workctl` may now drive this repository. One feature, `platform-discovery-document`, went from claim to a local merge through `workctl work` with CI and review passing. Evidence is advisory, because flowd runs under the developer's uid and CI reported no test counts. How to run it:
+Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all built, so `workctl` may now drive this repository. One feature, `platform-discovery-document`, went from claim to a local merge through `workctl work` with CI and review passing. Evidence is advisory, because flowd runs under the developer's uid. At the time CI reported no test counts. It will once the follow-up to `ci-runs-integration-tests` switches the command to `ci`, as section 4 describes under "What CI evidence covers". How to run it:
 
 - **Binaries.** Build all three from ctl trunk with a bare `cargo build --release` in ctl. The last build was ctl commit `3359f70`.
 - **flowd.** It runs as the systemd user unit `~/.config/systemd/user/flowd.service` with `Restart=always`. Enable linger so it survives logout.

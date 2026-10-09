@@ -8,6 +8,32 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/lib/x86_64-linux-gnu/libnss_wrapper.so /usr/local/lib/libnss_wrapper.so
 
+# Under `nested_containers` the step runs as root over a source tree the host
+# user owns. Git refuses such a tree as "dubious ownership", and both the doc
+# gates and Platform's release tests run git on it. Git honours safe.directory
+# only from system or global config, and a local file:// clone drops GIT_CONFIG_*
+# variables, so it is set here. The image only ever holds a throwaway CI run.
+RUN git config --system --add safe.directory '*'
+
+# Docker in Docker, decided by the owner on 9 October 2026. The integration
+# tests start Postgres in containers (melt-runtime's testpg), so CI needs a
+# container engine. forgectl grants `nested_containers` (see .forgectl.yaml)
+# and never hands over the host's docker.sock, so this image carries its own
+# dockerd. iptables is dockerd's bridge-networking dependency.
+# ci/docker-entrypoint.sh starts that daemon.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends docker.io docker-cli iptables \
+    && rm -rf /var/lib/apt/lists/*
+
+# Platform's browser tests drive a real headless Chromium over CDP and never
+# skip. They find it through CDP_CHROME_BIN. Debian's package installs the
+# binary at /usr/bin/chromium.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium fonts-liberation \
+    && rm -rf /var/lib/apt/lists/* \
+    && /usr/bin/chromium --version
+ENV CDP_CHROME_BIN=/usr/bin/chromium
+
 # Bun runs prettier for the document format check. Pinned to the version the
 # repository is developed against.
 RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v1.3.14"
@@ -16,6 +42,15 @@ RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v1.3
 # Re-open the toolchain directories so any uid can write cache entries.
 RUN rustup component add rustfmt clippy \
     && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
+
+# The inner dockerd's storage. A volume sits on the host's filesystem, not on
+# this container's overlay root, so the inner daemon can use overlay2. Each
+# run gets a fresh anonymous volume, removed with the container.
+VOLUME /var/lib/forge-dind
+
+COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
+RUN chmod 0755 /usr/local/bin/ci-entrypoint
+ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]
 
 # There is deliberately no COPY of the source and no dependency fetch. The
 # source arrives as a per-run bind mount, and caches are per-step mounts named
