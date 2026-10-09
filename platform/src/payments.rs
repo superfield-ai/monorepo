@@ -87,6 +87,8 @@ pub enum PaymentError {
     Forged,
     /// The notice verified but does not match the payment it names.
     Mismatch(String),
+    /// The browser does not hold the billing role for this principal.
+    Forbidden,
 }
 
 impl fmt::Display for PaymentError {
@@ -97,6 +99,9 @@ impl fmt::Display for PaymentError {
             PaymentError::Unknown => write!(f, "unknown"),
             PaymentError::Forged => write!(f, "the settlement notice does not verify"),
             PaymentError::Mismatch(m) => write!(f, "the settlement does not match: {m}"),
+            PaymentError::Forbidden => {
+                write!(f, "this browser holds no billing role for this page")
+            }
         }
     }
 }
@@ -465,6 +470,30 @@ fn checkout_currency(c: &mut Connection) -> Result<String> {
         .ok_or_else(|| PaymentError::Invalid("no price version is in force".into()))
 }
 
+/// The principal behind a billing link, when the browser may bill for it: its session names the role
+/// `billing:<principal>`, and its address is still that principal's current, unrevoked pairing address.
+/// The second check runs on every request, so a recovery takes the role away at once.
+pub fn authorize(
+    c: &mut Connection,
+    billing_id: &str,
+    address: &str,
+    scopes: &[&str],
+) -> Result<String> {
+    let tenant = tenant_of_link(c, billing_id)?;
+    if !scopes.contains(&format!("billing:{tenant}").as_str()) {
+        return Err(PaymentError::Forbidden);
+    }
+    let r = c.query(
+        "select 1 from agents a join pairings p on p.address = a.pairing_address
+         where a.agent_id::text = $1 and a.pairing_address = $2 and p.revoked_at is null",
+        &[Some(&tenant), Some(address)],
+    )?;
+    if r.rows.is_empty() {
+        return Err(PaymentError::Forbidden);
+    }
+    Ok(tenant)
+}
+
 /// What the billing page shows.
 pub fn page(c: &mut Connection, billing_id: &str) -> Result<Page> {
     let tenant_id = tenant_of_link(c, billing_id)?;
@@ -641,8 +670,10 @@ fn applied_body(a: &Applied, notice: Option<&str>) -> Value {
 
 /// The worker's payment operations, for the API to call:
 /// - `billing.admit`: `origin\ntenant\nservice\nunit` -> 200 `admitted`, or 402 with the JSON body.
-/// - `billing.page`: `billing_id` -> 200 JSON `{owed_minor, balance_minor, currency}`; 404.
-/// - `billing.checkout`: `origin\nbilling_id\n{"prepaid_minor": n}` -> 201 JSON checkout; 400; 404.
+/// - `billing.page`: `billing_id\naddress\nscopes` -> 200 JSON `{owed_minor, balance_minor, currency}`; 403
+///   when the browser at `address` holds no billing role for the page's principal; 404.
+/// - `billing.checkout`: `origin\nbilling_id\naddress\nscopes\n{"prepaid_minor": n}` -> 201 JSON checkout;
+///   403; 400; 404.
 /// - `payments.settle`: a settlement notice -> 200 JSON `{applied: new|replayed, ...}`; 401 forged; 404; 409.
 /// - `mockpay.show`: `session_id` -> 200 JSON `{amount_minor, currency}`; 404.
 /// - `mockpay.confirm`: `session_id` -> the mock's payer pays, and its notice is applied as `payments.settle`
@@ -662,7 +693,8 @@ pub fn handle(
         Ok(c) => c,
         Err(_) => return (500, String::new()),
     };
-    let lines: Vec<&str> = body.splitn(4, '\n').collect();
+    let lines: Vec<&str> = body.splitn(5, '\n').collect();
+    let scopes = |list: &str| -> Vec<String> { list.split(',').map(str::to_string).collect() };
     let provider = payments.provider.as_ref();
     let result: Result<(u16, String)> = match (op, lines.as_slice()) {
         ("billing.admit", [origin, tenant, service, unit]) => {
@@ -671,21 +703,35 @@ pub fn handle(
                 Admission::PaymentRequired(p) => (402, p.body().to_string()),
             })
         }
-        ("billing.page", [id]) => page(&mut c, id.trim()).map(|p| {
-            let doc = serde_json::json!({ "owed_minor": p.owed_minor, "balance_minor": p.balance_minor, "currency": p.currency });
-            (200, doc.to_string())
-        }),
-        ("billing.checkout", [origin, id, request]) => parse_checkout_request(request).and_then(|prepaid| {
-            let tenant = tenant_of_link(&mut c, id)?;
-            checkout(&mut c, provider, &tenant, prepaid).map(|k| (201, k.body(origin).to_string()))
-        }),
+        ("billing.page", [id, address, list]) => {
+            let list = scopes(list);
+            let list: Vec<&str> = list.iter().map(String::as_str).collect();
+            authorize(&mut c, id, address, &list)
+                .and_then(|_| page(&mut c, id))
+                .map(|p| {
+                    let doc = serde_json::json!({ "owed_minor": p.owed_minor, "balance_minor": p.balance_minor, "currency": p.currency });
+                    (200, doc.to_string())
+                })
+        }
+        ("billing.checkout", [origin, id, address, list, request]) => {
+            let list = scopes(list);
+            let list: Vec<&str> = list.iter().map(String::as_str).collect();
+            authorize(&mut c, id, address, &list).and_then(|tenant| {
+                let prepaid = parse_checkout_request(request)?;
+                checkout(&mut c, provider, &tenant, prepaid)
+                    .map(|k| (201, k.body(origin).to_string()))
+            })
+        }
         ("payments.settle", _) => apply_settlement(&mut c, provider, body)
             .map(|a| (200, applied_body(&a, None).to_string())),
         ("mockpay.show", [id]) => payments
             .mock
             .session(id.trim())
             .map(|(amount, currency)| {
-                (200, serde_json::json!({ "amount_minor": amount, "currency": currency }).to_string())
+                (
+                    200,
+                    serde_json::json!({ "amount_minor": amount, "currency": currency }).to_string(),
+                )
             })
             .ok_or(PaymentError::Unknown),
         ("mockpay.confirm", [id]) => payments.mock.confirm(id.trim()).and_then(|notice| {
@@ -698,6 +744,7 @@ pub fn handle(
         Ok(answer) => answer,
         Err(PaymentError::Invalid(m)) => (400, m),
         Err(PaymentError::Unknown) => (404, String::new()),
+        Err(PaymentError::Forbidden) => (403, "forbidden".into()),
         Err(PaymentError::Forged) => (401, "the settlement notice does not verify".into()),
         Err(PaymentError::Mismatch(m)) => (409, m),
         Err(PaymentError::Billing(BillingError::NotPriced { service, unit })) => {

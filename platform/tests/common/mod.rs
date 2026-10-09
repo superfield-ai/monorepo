@@ -7,6 +7,7 @@
 // Each test file compiles this module on its own and uses part of it.
 #![allow(dead_code)]
 
+pub mod browser;
 pub mod ccsd;
 pub mod release;
 

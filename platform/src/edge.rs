@@ -68,6 +68,8 @@ pub struct Api {
     pub origin: String,
     /// The signed CLI release from `PLATFORM_CLI_RELEASE_DIR`, already verified. `None` serves 404.
     pub release: Option<Arc<Release>>,
+    /// Checks the browser-session cookie the billing page needs. The same key signs every token.
+    pub verifier: Arc<Verifier>,
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
@@ -120,6 +122,8 @@ fn is_open(path: &str) -> bool {
             | "/v1/recoveries/challenges"
             | "/v1/recoveries"
             | "/v1/payments/notify"
+            | "/v1/browser-sessions/challenges"
+            | "/v1/browser-sessions"
             | discovery::PATH
             | release::STABLE_PATH
             | release::SIGNATURE_PATH
@@ -180,7 +184,8 @@ pub fn router(api: Arc<Api>) -> Router {
     let (i, j, k, l) = (api.clone(), api.clone(), api.clone(), api);
     let release = l.release.clone();
     let (m, n) = (l.clone(), l.clone());
-    let (p1, p2, p3, p4, p5) = (l.clone(), l.clone(), l.clone(), l.clone(), l);
+    let (p1, p2, p3, p4, p5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (b1, b2) = (l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
@@ -205,6 +210,12 @@ pub fn router(api: Arc<Api>) -> Router {
             recovery_challenge(m.clone(), req)
         })
         .post("/v1/recoveries", move |req| recovery_submit(n.clone(), req))
+        .post("/v1/browser-sessions/challenges", move |req| {
+            browser_challenge(b1.clone(), req)
+        })
+        .post("/v1/browser-sessions", move |req| {
+            browser_session(b2.clone(), req)
+        })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {
             billing_checkout(p2.clone(), req)
@@ -1046,8 +1057,20 @@ async fn billing_page(api: Arc<Api>, req: Request) -> Response {
     let Some(id) = req.param("id").map(str::to_string) else {
         return text(StatusCode::NOT_FOUND, "not found");
     };
-    let page = match worker_call(&api, "billing.page", &id, &trace).await {
+    // Nothing about the page's principal is read until the browser has a session.
+    let Some((address, scopes)) = browser_of(&api, &req) else {
+        return refused_page(StatusCode::UNAUTHORIZED);
+    };
+    let page = match worker_call(
+        &api,
+        "billing.page",
+        &format!("{id}\n{address}\n{scopes}"),
+        &trace,
+    )
+    .await
+    {
         Some((200, body)) => serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
+        Some((403, _)) => return refused_page(StatusCode::FORBIDDEN),
         Some((404, _)) => return text(StatusCode::NOT_FOUND, "not found"),
         Some((503, _)) => {
             return text(
@@ -1102,6 +1125,9 @@ async fn billing_checkout(api: Arc<Api>, req: Request) -> Response {
     let Some(id) = req.param("id").map(str::to_string) else {
         return text(StatusCode::NOT_FOUND, "not found");
     };
+    let Some((address, scopes)) = browser_of(&api, &req) else {
+        return error(StatusCode::UNAUTHORIZED, "browser_session_required");
+    };
     let Some(body) = read_text(req, 1024).await else {
         return error(StatusCode::BAD_REQUEST, "body_too_large");
     };
@@ -1109,11 +1135,14 @@ async fn billing_checkout(api: Arc<Api>, req: Request) -> Response {
     let reply = worker_call(
         &api,
         "billing.checkout",
-        &format!("{}\n{id}\n{body}", api.origin),
+        &format!("{}\n{id}\n{address}\n{scopes}\n{body}", api.origin),
         &trace,
     )
     .await;
-    worker_json(reply)
+    match reply {
+        Some((403, _)) => error(StatusCode::FORBIDDEN, "no_billing_role"),
+        other => worker_json(other),
+    }
 }
 
 /// `POST /v1/payments/notify`: the provider's settlement notice. It is verified, then applied once.
@@ -1178,6 +1207,229 @@ async fn mock_pay_confirm(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::NOT_FOUND, "not found");
     };
     worker_json(worker_call(&api, "mockpay.confirm", &session, &trace).await)
+}
+
+// ---- Browser sessions: a browser proves possession of its installation key ----
+
+/// The cookie that carries a browser session.
+pub const BROWSER_COOKIE: &str = "sf_browser";
+/// How long a browser session lasts. The role is checked again on every request regardless.
+const BROWSER_SESSION_SECS: u64 = 900;
+
+/// The browser session on a request: the browser's pairing address and the roles it was granted, comma
+/// separated. `None` without a valid cookie. The worker checks the role again against the database.
+fn browser_of(api: &Api, req: &Request) -> Option<(String, String)> {
+    let cookies = req.header("cookie")?;
+    let token = cookies
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == BROWSER_COOKIE)
+        .map(|(_, v)| v.trim())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let claims = api.verifier.verify(token, now).ok()?;
+    let address = claims.sub.strip_prefix("browser:")?;
+    if !pairing::is_address(address) {
+        return None;
+    }
+    let scopes: Vec<&str> = claims
+        .scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with("billing:") && !s.contains([',', '\n']))
+        .collect();
+    Some((address.to_string(), scopes.join(",")))
+}
+
+/// `POST /v1/browser-sessions/challenges` with `{"public_key": ".."}`, the browser's installation key.
+async fn browser_challenge(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let Some(key) = field(&doc, "public_key") else {
+        return error(StatusCode::BAD_REQUEST, "public_key_required");
+    };
+    let body = format!("{}\n{key}", api.origin);
+    match worker_call(&api, "browser.challenge", &body, &trace).await {
+        Some((201, reply)) => {
+            let mut parts = reply.split('\n');
+            let (Some(id), Some(exp), Some(message)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return worker_down();
+            };
+            json(
+                StatusCode::CREATED,
+                &serde_json::json!({
+                    "challenge_id": id,
+                    "expires_at": exp.parse::<u64>().unwrap_or(0),
+                    "message": message,
+                    "signature": {
+                        "algorithm": "ES256",
+                        "encoding": "64-byte r || s, low S, base64url",
+                        "covers": "the decoded message, with no domain prefix",
+                    },
+                }),
+            )
+        }
+        Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
+        Some((410, _)) => error(StatusCode::GONE, "pairing_address_revoked"),
+        Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key"),
+        Some((503, _)) => error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => worker_down(),
+    }
+}
+
+/// `POST /v1/browser-sessions` with `{"challenge_id", "public_key", "signature"}`. A browser that holds a
+/// role gets a short-lived session cookie naming its key and that role.
+async fn browser_session(api: Arc<Api>, req: Request) -> Response {
+    let trace = trace_of(&req);
+    let Some(doc) = json_body(req).await else {
+        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    };
+    let (Some(id), Some(key), Some(sig)) = (
+        field(&doc, "challenge_id"),
+        field(&doc, "public_key"),
+        field(&doc, "signature"),
+    ) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "challenge_id_public_key_and_signature_required",
+        );
+    };
+    let reply = worker_call(
+        &api,
+        "browser.submit",
+        &format!("{id}\n{key}\n{sig}"),
+        &trace,
+    )
+    .await;
+    let (address, agent) = match reply {
+        Some((200, r)) => match r.split_once('\n') {
+            Some((a, g)) => (a.to_string(), g.to_string()),
+            None => return worker_down(),
+        },
+        Some((403, _)) => return error(StatusCode::FORBIDDEN, "no_role"),
+        Some((401, _)) => return error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
+        Some((410, _)) => return error(StatusCode::GONE, "expired"),
+        Some((400, _)) => return error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
+        Some((503, _)) => return error(StatusCode::SERVICE_UNAVAILABLE, "claims_unavailable"),
+        _ => return worker_down(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let sub = format!("browser:{address}");
+    let role = format!("billing:{agent}");
+    let roles = [role.as_str()];
+    let issue = IssueRequest::new(TokenKind::User, &sub, BROWSER_SESSION_SECS, now).scopes(&roles);
+    let Ok((token, claims)) = api.issuer.issue(&issue) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "session_unavailable");
+    };
+    let secure = if api.origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let mut res = json(
+        StatusCode::CREATED,
+        &serde_json::json!({ "roles": claims.scopes, "expires_at": claims.exp }),
+    );
+    if let Ok(v) = header::HeaderValue::from_str(&format!(
+        "{BROWSER_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={BROWSER_SESSION_SECS}{secure}"
+    )) {
+        res.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    res
+}
+
+/// The billing page without a role: no amount, no principal. Its script proves possession of this
+/// browser's installation key, which the bootstrap page keeps in IndexedDB, and reloads once it holds a
+/// session. WebCrypto does not normalize S, so the script does before it submits.
+fn refused_page(status: StatusCode) -> Response {
+    let line = if status == StatusCode::FORBIDDEN {
+        "This browser does not hold the billing role for this page. Open it in the browser you paired with."
+    } else {
+        "Checking that this is the browser you paired with."
+    };
+    let auto = status == StatusCode::UNAUTHORIZED;
+    html(
+        status,
+        format!(
+            r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Superfield billing</title>
+<style>body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; }}</style>
+</head>
+<body>
+<p id="status">{line}</p>
+<button id="prove" type="button">Prove this browser</button>
+<script>
+(function () {{
+  var N = BigInt("0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+  function b64url(buf) {{
+    var s = "", b = new Uint8Array(buf);
+    for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }}
+  function unb64url(t) {{
+    var s = atob(t.replace(/-/g, "+").replace(/_/g, "/")), b = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+    return b;
+  }}
+  function lowS(sig) {{
+    var b = new Uint8Array(sig), s = 0n;
+    for (var i = 32; i < 64; i++) s = (s << 8n) | BigInt(b[i]);
+    if (s > N / 2n) {{
+      s = N - s;
+      for (var j = 63; j >= 32; j--) {{ b[j] = Number(s & 0xffn); s >>= 8n; }}
+    }}
+    return b;
+  }}
+  function key() {{
+    return new Promise(function (ok, fail) {{
+      var r = indexedDB.open("superfield", 1);
+      r.onupgradeneeded = function () {{ r.result.createObjectStore("installation"); }};
+      r.onerror = function () {{ fail(r.error); }};
+      r.onsuccess = function () {{
+        var t = r.result.transaction("installation", "readonly"), g = t.objectStore("installation").get("key");
+        g.onsuccess = function () {{ ok(g.result); }};
+        g.onerror = function () {{ fail(g.error); }};
+      }};
+    }});
+  }}
+  async function post(path, body) {{
+    return fetch(path, {{ method: "POST", credentials: "same-origin",
+      headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify(body) }});
+  }}
+  async function prove() {{
+    var status = document.getElementById("status");
+    var pair = await key();
+    if (!pair) {{ status.textContent = "This browser has no Superfield key. Open this page in the browser you paired with."; return; }}
+    var publicKey = b64url(await crypto.subtle.exportKey("raw", pair.publicKey));
+    var c = await post("/v1/browser-sessions/challenges", {{ public_key: publicKey }});
+    if (!c.ok) {{ status.textContent = "This browser cannot open this billing page. Open it in the browser you paired with."; return; }}
+    c = await c.json();
+    var sig = await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-256" }}, pair.privateKey, unb64url(c.message));
+    var s = await post("/v1/browser-sessions", {{ challenge_id: c.challenge_id, public_key: publicKey, signature: b64url(lowS(sig)) }});
+    if (s.ok) {{ location.reload(); }} else {{ status.textContent = "This browser does not hold the billing role. Open this page in the browser you paired with."; }}
+  }}
+  document.getElementById("prove").addEventListener("click", function () {{ prove().catch(function (e) {{ document.getElementById("status").textContent = e.message; }}); }});
+  if ({auto}) {{ prove().catch(function (e) {{ document.getElementById("status").textContent = e.message; }}); }}
+}})();
+</script>
+</body>
+</html>
+"#
+        ),
+    )
 }
 
 #[cfg(test)]

@@ -57,6 +57,16 @@ A person who loses the browser installation key, by clearing storage or by movin
 
 An organization recovery policy for a person who lost every enrolled agent is not defined yet.
 
+### Browser roles
+
+A browser that wants a company surface proves possession of its own installation key first. This is today's rule, and the owner may widen it.
+
+1. The browser asks `POST /v1/browser-sessions/challenges` with its public key for a fresh, single-use challenge. Its context starts `superfield-browser-session\norigin=...\nprotocol=1\naddress=...`, where the address is the key's own pairing address. A revoked address gets no challenge.
+2. The browser signs the challenge with WebCrypto and no domain prefix, normalizes the signature to low S, and sends `POST /v1/browser-sessions`. Platform refuses a high-S signature.
+3. The browser whose key registered the pairing address an agent currently holds gets the `billing` role for that agent. No other browser gets it. Recovery moves an agent's address, so it moves the role to the new browser, and the revoked browser loses it.
+4. Platform answers with a short-lived session cookie: HttpOnly, SameSite=Strict, Path=/, and Secure on an https origin. It names the browser key and the role granted at issue time. Every request checks the role again, so a recovery takes effect at once.
+5. The billing page and its checkout need that cookie with the billing role for the principal the page belongs to. A request with only the link, or from another principal's browser, is refused and shows no amount.
+
 Possession of the pairing URL enables a first-claim race until the invitation expires. The URL therefore needs unpredictable key-derived entropy, short expiry, one-time consumption, rate limits, and a visible claim/recovery record. A predictable hash of browser attributes would not meet this protocol. Claim authorization never depends on an agent merely asserting a role or sending a chosen URL string.
 
 ## 3. Dave

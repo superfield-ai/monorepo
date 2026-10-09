@@ -30,6 +30,10 @@
 //! challenge that binds the origin, the protocol version, the stored agent, the new address, and the key.
 //! Platform then revokes the old address. The agent keeps its ID and key.
 //!
+//! `sf billing` reads a `402 Payment Required` body on stdin, from any billable call, and prints the one
+//! line an agent needs: what is owed, and the billing page URL to give its person, who must open it in the
+//! browser they paired with. Any `sf` command that meets a 402 says the same.
+//!
 //! Every refusal prints one line on stderr that says what happened and what to do next, and exits 1.
 //! A usage error exits 2. Nothing printed or stored is key material: CCSD never hands it out.
 
@@ -51,7 +55,7 @@ const PROTOCOL_VERSION: &str = "1";
 const PROTOCOL: &str = "superfield-agent-onboarding";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const CCSD_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami, each with [--ccsd-socket PATH] [--state PATH]";
+const USAGE: &str = "usage: sf pair <pairing-url> | sf recover <new-pairing-url> | sf login | sf whoami, each with [--ccsd-socket PATH] [--state PATH] | sf billing < 402-body.json";
 /// Renew a session this close to its expiry, so a request does not race the clock.
 const RENEW_MARGIN_SECS: u64 = 30;
 const ORIGIN_DOCUMENT_PATH: &str = "/.well-known/superfield-agent.json";
@@ -155,6 +159,25 @@ fn run(args: &[String]) -> R<()> {
             } else {
                 whoami(a.socket, &path)
             }
+        }
+        "billing" => {
+            let mut body = String::new();
+            std::io::Read::read_to_string(
+                &mut std::io::Read::take(std::io::stdin(), 65_536),
+                &mut body,
+            )
+            .map_err(|e| {
+                Fail::new(format!(
+                    "cannot read stdin: {e}. Pipe the 402 body into sf billing."
+                ))
+            })?;
+            let doc: Value = serde_json::from_str(&body).map_err(|_| {
+                Fail::usage(
+                    "sf billing reads the JSON body of a 402 Payment Required answer on stdin.",
+                )
+            })?;
+            println!("{}", payment_required(&doc)?);
+            Ok(())
         }
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
@@ -457,6 +480,28 @@ fn pair_again(why: &str) -> Fail {
     ))
 }
 
+/// The line for a `402 Payment Required` body: what is owed, and the billing page the agent hands over.
+fn payment_required(doc: &Value) -> R<String> {
+    let url = text(doc, "/billing_url")
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .ok_or_else(|| {
+            Fail::new("the 402 answer names no billing URL. Ask the Superfield operator.")
+        })?;
+    let currency = text(doc, "/amount_owed/currency").unwrap_or("");
+    let minor = doc
+        .pointer("/amount_owed/minor")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let owed = if minor == 0 {
+        "Nothing is owed yet, but the balance is used up".to_string()
+    } else {
+        format!("{}.{:02} {currency} is owed", minor / 100, minor % 100)
+    };
+    Ok(format!(
+        "payment required: {owed}. Give your person this link and ask them to open it in the browser they paired with: {url}"
+    ))
+}
+
 fn claims_unavailable() -> Fail {
     Fail::new("this Superfield server does not take claims right now. Try again later, or ask the Superfield operator.")
 }
@@ -484,6 +529,9 @@ fn refusal(step: &str, r: &Reply) -> Fail {
         }
         (409, "conflicting_key") => "another key holds this address, or this key already belongs to another agent. Ask for a new pairing URL and pair with a new --state file.".into(),
         (401, _) => "Platform rejected the proof of possession. Run sf pair again for a fresh challenge. If it repeats, check that ccsd and sf match.".into(),
+        (402, _) => {
+            return payment_required(&r.body).map_or_else(|f| f, Fail::new);
+        }
         (503, _) => return claims_unavailable(),
         (status, code) => format!(
             "{step} failed with HTTP {status}{}. Try again later, or ask the Superfield operator.",

@@ -75,7 +75,8 @@ async fn handle(config: Arc<Config>, call: Call) {
         "billing.admit" | "billing.page" | "billing.checkout" | "payments.settle"
         | "mockpay.show" | "mockpay.confirm" => payments_op(&config, call).await,
         "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
-        | "agent.get" | "recovery.challenge" | "recovery.submit" => claims_op(&config, call).await,
+        | "agent.get" | "recovery.challenge" | "recovery.submit" | "browser.challenge"
+        | "browser.submit" => claims_op(&config, call).await,
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
