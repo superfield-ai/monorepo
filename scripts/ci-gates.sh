@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, doc checks, formatting, clippy, cargo check (default)
+#   scripts/ci-gates.sh fast   lints, doc checks, formatting, clippy, cargo check, melt check (default)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -64,6 +64,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 step "cargo check"
 cargo check --workspace --all-targets
+
+step "melt check"
+# Melt's own lint (melt/scripts/verify.sh runs it too). Every Melt dependency
+# has a line in melt/docs/deps.md, melt/docs/architecture.md names every crate,
+# browser and server crates stay apart, no dependency goes unused, and the
+# conformance ledger is valid. It reads files only, so it needs no git directory.
+(cd melt && cargo run -q -p melt-cli -- check)
 
 if [ "$mode" = "ci" ]; then
   step "integration test packages"
