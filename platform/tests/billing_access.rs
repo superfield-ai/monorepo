@@ -132,6 +132,16 @@ fn only_the_paired_browser_with_a_proven_key_opens_the_billing_page() {
     let page_x = format!("{origin}/billing/{LINK_X}");
     let checkout_x = format!("{page_x}/checkout");
     let prepaid = serde_json::json!({ "prepaid_minor": 500 });
+    // These rows are keyed by agent, as before billing was keyed by tenant; reads count them as the tenant's.
+    let tenant_x = db
+        .query(
+            "select tenant_id::text from agents where agent_id::text = $1",
+            &[Some(&x)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
 
     // Only the link: refused, and nothing is shown.
     let r = call(&page_x, "GET", None, None);
@@ -165,7 +175,7 @@ fn only_the_paired_browser_with_a_proven_key_opens_the_billing_page() {
     assert_eq!(low.status, 201, "{}", low.body);
     assert_eq!(
         low.json()["roles"],
-        serde_json::json!([format!("billing:{x}")])
+        serde_json::json!([format!("billing:{tenant_x}")])
     );
     let set = low.cookie.unwrap();
     for attr in [
@@ -281,6 +291,101 @@ fn only_the_paired_browser_with_a_proven_key_opens_the_billing_page() {
         "{line}"
     );
     assert!(line.contains("the browser they paired with"), "{line}");
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn every_agent_in_a_tenant_opens_the_tenants_one_billing_page() {
+    let pg = melt_runtime::testpg::start();
+    pg.psql(&format!("create database {DB}")).unwrap();
+    assert!(platform(&pg).arg("seed").status().unwrap().success());
+    let prices =
+        std::env::temp_dir().join(format!("platform-access-{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &prices,
+        r#"{"version":1,"currency":"USD","prices":[{"service":"dave","unit":"reply","unit_price_minor":1501}]}"#,
+    )
+    .unwrap();
+    assert!(platform(&pg)
+        .arg("prices")
+        .arg("load")
+        .arg(&prices)
+        .status()
+        .unwrap()
+        .success());
+    let _ = std::fs::remove_file(&prices);
+    let data = std::env::temp_dir().join(format!("platform-access-data-{}", uuid::Uuid::new_v4()));
+    let (child, port) = common::spawn_ready(
+        platform(&pg)
+            .env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", &data),
+    );
+    let _api = Api(child);
+    let origin = format!("http://127.0.0.1:{port}");
+    let ccsd = Ccsd::start();
+    let home = std::env::temp_dir().join(format!("platform-access-home-{}", uuid::Uuid::new_v4()));
+    let (state_1, state_2) = (home.join("1/session.json"), home.join("2/session.json"));
+
+    // Two agents, each paired through its own browser. Each claim made its own tenant.
+    let (b1, b2, stranger) = (Browser::new(), Browser::new(), Browser::new());
+    let (_, url_1) = b1.pair(&origin);
+    let (_, url_2) = b2.pair(&origin);
+    let (_, url_s) = stranger.pair(&origin);
+    sf(&["pair", &url_1], &ccsd.socket, &state_1);
+    sf(&["pair", &url_2], &ccsd.socket, &state_2);
+    sf(
+        &["pair", &url_s],
+        &ccsd.socket,
+        &home.join("s/session.json"),
+    );
+    let (a1, a2) = (agent_of(&state_1), agent_of(&state_2));
+
+    // No product path adds a second agent to a tenant yet, so the test moves agent 2 into agent 1's.
+    let mut db = Connection::connect(&ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: DB.into(),
+        timeout: Some(Duration::from_secs(30)),
+    })
+    .unwrap();
+    let tenant = db
+        .query(
+            "select tenant_id::text from agents where agent_id::text = $1",
+            &[Some(&a1)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .clone()
+        .unwrap();
+    db.batch_execute(&format!(
+        "update agents set tenant_id = '{tenant}' where agent_id = '{a2}';
+         insert into usage_ledger (idempotency_key, tenant_id, agent_id, service, unit, quantity,
+             price_version, unit_price_minor, amount_minor, currency)
+         values ('reply-1', '{tenant}', '{a1}', 'dave', 'reply', 1, 1, 1001, 1001, 'USD'),
+                ('reply-2', '{tenant}', '{a2}', 'dave', 'reply', 1, 1, 500, 500, 'USD');
+         insert into billing_links (billing_id, tenant_id) values ('{LINK_X}', '{tenant}')"
+    ))
+    .unwrap();
+    let page = format!("{origin}/billing/{LINK_X}");
+
+    // Both agents' paired browsers hold the tenant's billing role and see one bill: 10.01 + 5.00.
+    for b in [&b1, &b2] {
+        let cookie = b
+            .prove(&origin)
+            .unwrap_or_else(|r| panic!("{} {}", r.status, r.body));
+        let r = call(&page, "GET", Some(&cookie), None);
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(r.body.contains("15.01 USD"), "{}", r.body);
+    }
+    // A browser of another tenant's agent does not.
+    let cookie = stranger.prove(&origin).unwrap();
+    let r = call(&page, "GET", Some(&cookie), None);
+    assert_eq!(r.status, 403);
+    reveals_nothing(&r.body, &tenant);
 
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&data);

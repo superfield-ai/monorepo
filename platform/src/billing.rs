@@ -18,8 +18,10 @@
 //! and the worker drains the queue into the ledger ([`drain`]). melt-queue delivers at least once; the
 //! ledger's key makes the effect exactly once.
 //!
-//! **Tenant.** The only principal today is the claimed agent, so `tenant_id` holds the agent ID. The
-//! tenant model is later work. [`tenant_totals`] answers per-tenant totals for the advance and checkout
+//! **Tenant.** Usage is keyed by the real tenant ID, and each row also names the agent that caused it, so
+//! two agents in one tenant share one balance and one bill. Rows written before that key hold an agent ID
+//! in `tenant_id` and no `agent_id`; the data moves in `moves.rs` re-key them, and until they do, every read
+//! counts such a row as its agent's tenant's ([`TENANT_ROWS`]). [`tenant_totals`] answers per-tenant totals for the advance and checkout
 //! features to build on.
 
 use melt_pg::{Connection, PgError, Pool};
@@ -80,9 +82,33 @@ pub const BILLING_DDL: &[&str] = &[
         for each row execute function billing_rows_are_immutable()",
     "create or replace trigger prices_immutable before update or delete on prices
         for each row execute function billing_rows_are_immutable()",
+    // The agent that caused the usage. Null only on a row written before usage was keyed by tenant.
+    "alter table usage_ledger add column if not exists agent_id text",
+    // Ledger rows never change, except once: the data move that re-keys a row written under an agent ID to
+    // that agent's tenant, recording the agent. Every other column must stay as it was.
+    "create or replace function billing_rows_rekey_only() returns trigger as $$
+    declare
+        o jsonb := to_jsonb(OLD);
+        n jsonb := to_jsonb(NEW);
+    begin
+        if TG_OP = 'UPDATE'
+            and (o - 'tenant_id' - 'agent_id') = (n - 'tenant_id' - 'agent_id')
+            and exists (select 1 from agents a
+                        where a.agent_id::text = o->>'tenant_id' and a.tenant_id::text = n->>'tenant_id')
+            and (not (n ? 'agent_id') or (o->>'agent_id' is null and n->>'agent_id' = o->>'tenant_id'))
+        then
+            return NEW;
+        end if;
+        raise exception '% rows never change: a usage correction is a new entry', TG_TABLE_NAME;
+    end $$ language plpgsql",
     "create or replace trigger usage_ledger_immutable before update or delete on usage_ledger
-        for each row execute function billing_rows_are_immutable()",
+        for each row execute function billing_rows_rekey_only()",
 ];
+
+/// Rows that belong to tenant `$1`: keyed by it, or written before the tenant key under one of its
+/// agents' IDs and not yet moved.
+pub const TENANT_ROWS: &str =
+    "(tenant_id = $1 or tenant_id in (select agent_id::text from agents where tenant_id::text = $1))";
 
 #[derive(Debug)]
 pub enum BillingError {
@@ -343,8 +369,10 @@ pub struct ModelUsage {
 pub struct UsageEvent {
     /// The request or run ID. The ledger records each key once.
     pub idempotency_key: String,
-    /// The claimed agent ID today; the tenant model is later work.
+    /// The tenant the usage is billed to.
     pub tenant_id: String,
+    /// The agent that caused it.
+    pub agent_id: String,
     pub service: String,
     pub unit: String,
     pub quantity: u64,
@@ -357,14 +385,17 @@ impl UsageEvent {
         if k.is_empty() || k.len() > 256 || k.contains('\0') {
             return invalid("the idempotency key is 1 to 256 characters");
         }
-        let t = &self.tenant_id;
-        if t.is_empty()
-            || t.len() > 128
-            || !t
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
-        {
-            return invalid("the tenant ID is 1 to 128 characters of A-Z, a-z, 0-9, _ . : -");
+        for t in [&self.tenant_id, &self.agent_id] {
+            if t.is_empty()
+                || t.len() > 128
+                || !t
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+            {
+                return invalid(
+                    "the tenant and agent IDs are 1 to 128 characters of A-Z, a-z, 0-9, _ . : -",
+                );
+            }
         }
         if !name_ok(&self.service) || !name_ok(&self.unit) {
             return invalid("service and unit are catalog names");
@@ -391,6 +422,7 @@ impl UsageEvent {
         let mut p = serde_json::json!({
             "request_id": self.idempotency_key,
             "tenant": self.tenant_id,
+            "agent": self.agent_id,
             "service": self.service,
             "unit": self.unit,
             "quantity": self.quantity,
@@ -425,9 +457,16 @@ impl UsageEvent {
         } else {
             None
         };
+        let tenant = s("tenant")?;
         let ev = UsageEvent {
             idempotency_key: s("request_id")?,
-            tenant_id: s("tenant")?,
+            // A payload queued before the tenant key names only the agent, in `tenant`. [`drain`] then
+            // looks up the agent's tenant.
+            agent_id: p["agent"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| tenant.clone()),
+            tenant_id: tenant,
             service: s("service")?,
             unit: s("unit")?,
             quantity: n("quantity")?,
@@ -458,7 +497,7 @@ pub enum Recorded {
     Replayed(LedgerEntry),
 }
 
-const ENTRY_COLUMNS: &str = "entry_id::text, idempotency_key, tenant_id, service, unit, quantity::text, price_version::text, unit_price_minor::text, amount_minor::text, currency, provider, model_id, input_tokens::text, output_tokens::text";
+const ENTRY_COLUMNS: &str = "entry_id::text, idempotency_key, tenant_id, service, unit, quantity::text, price_version::text, unit_price_minor::text, amount_minor::text, currency, provider, model_id, input_tokens::text, output_tokens::text, agent_id";
 
 fn entry_of(row: &[Option<String>]) -> Result<LedgerEntry, BillingError> {
     let s = |i: usize| {
@@ -485,6 +524,8 @@ fn entry_of(row: &[Option<String>]) -> Result<LedgerEntry, BillingError> {
         event: UsageEvent {
             idempotency_key: s(1)?,
             tenant_id: s(2)?,
+            // A row written before the tenant key holds the agent in `tenant_id`.
+            agent_id: row[14].clone().map_or_else(|| s(2), Ok)?,
             service: s(3)?,
             unit: s(4)?,
             quantity: n(5)?,
@@ -520,9 +561,10 @@ pub fn record(c: &mut Connection, ev: &UsageEvent) -> Result<Recorded, BillingEr
                   and p.service = $3 and p.unit = $4
             )
             insert into usage_ledger (idempotency_key, tenant_id, service, unit, quantity, price_version,
-                unit_price_minor, amount_minor, currency, provider, model_id, input_tokens, output_tokens)
+                unit_price_minor, amount_minor, currency, provider, model_id, input_tokens, output_tokens,
+                agent_id)
             select $1, $2, $3, $4, $5::bigint, p.price_version, p.unit_price_minor,
-                p.unit_price_minor * $5::bigint, p.currency, $6, $7, $8::bigint, $9::bigint
+                p.unit_price_minor * $5::bigint, p.currency, $6, $7, $8::bigint, $9::bigint, $10
             from p
             on conflict (idempotency_key) do nothing
             returning {ENTRY_COLUMNS}"
@@ -537,6 +579,7 @@ pub fn record(c: &mut Connection, ev: &UsageEvent) -> Result<Recorded, BillingEr
             model_id.as_deref(),
             input.as_deref(),
             output.as_deref(),
+            Some(&ev.agent_id),
         ],
     )?;
     if let Some(row) = inserted.rows.first() {
@@ -549,7 +592,14 @@ pub fn record(c: &mut Connection, ev: &UsageEvent) -> Result<Recorded, BillingEr
     match existing.rows.first() {
         Some(row) => {
             let entry = entry_of(row)?;
-            if entry.event != *ev {
+            // A row not yet re-keyed holds the agent where the tenant now goes; it is the same event.
+            let stored = &entry.event;
+            let same_tenant = stored.tenant_id == ev.tenant_id || stored.tenant_id == ev.agent_id;
+            let rest_same = UsageEvent {
+                tenant_id: ev.tenant_id.clone(),
+                ..stored.clone()
+            } == *ev;
+            if !(same_tenant && rest_same) {
                 return Err(BillingError::KeyReused(ev.idempotency_key.clone()));
             }
             Ok(Recorded::Replayed(entry))
@@ -559,6 +609,15 @@ pub fn record(c: &mut Connection, ev: &UsageEvent) -> Result<Recorded, BillingEr
             unit: ev.unit.clone(),
         }),
     }
+}
+
+/// The tenant an agent belongs to, or `None` for an agent enrolled before tenants that has not renewed.
+pub fn tenant_of_agent(c: &mut Connection, agent_id: &str) -> Result<Option<String>, BillingError> {
+    let r = c.query(
+        "select tenant_id::text from agents where agent_id::text = $1",
+        &[Some(agent_id)],
+    )?;
+    Ok(r.rows.first().and_then(|row| row[0].clone()))
 }
 
 /// One currency's total for a tenant.
@@ -572,8 +631,10 @@ pub struct Total {
 /// What a tenant has consumed, per currency. The advance and checkout features build on this.
 pub fn tenant_totals(c: &mut Connection, tenant_id: &str) -> Result<Vec<Total>, BillingError> {
     let r = c.query(
-        "select currency, sum(amount_minor)::text, count(*)::text from usage_ledger
-         where tenant_id = $1 group by currency order by currency",
+        &format!(
+            "select currency, sum(amount_minor)::text, count(*)::text from usage_ledger
+             where {TENANT_ROWS} group by currency order by currency"
+        ),
         &[Some(tenant_id)],
     )?;
     r.rows
@@ -623,7 +684,22 @@ pub fn handle(op: &str, body: &str, ledger: Option<&Ledger>) -> (u16, String) {
     let result = match op {
         "usage.enqueue" => serde_json::from_str::<Value>(body)
             .map_err(|_| BillingError::Invalid("the event is not JSON".into()))
-            .and_then(|v| UsageEvent::from_payload(&v))
+            .and_then(|mut v| {
+                // The tenant comes from the agent, never from the caller.
+                let agent = v["agent"]
+                    .as_str()
+                    .ok_or_else(|| BillingError::Invalid("the event names its agent".into()))?
+                    .to_string();
+                let mut c = ledger.pool.get(Duration::from_secs(5))?;
+                let tenant = tenant_of_agent(&mut c, &agent)?.ok_or_else(|| {
+                    BillingError::Invalid("the agent has no tenant yet; renew its session".into())
+                })?;
+                if v.get("tenant").is_some_and(|t| t != tenant.as_str()) {
+                    return Err(BillingError::Invalid("the event names another tenant".into()));
+                }
+                v["tenant"] = tenant.into();
+                UsageEvent::from_payload(&v)
+            })
             .and_then(|ev| enqueue(&ledger.queue, &ev))
             .map(|q| {
                 let how = if q.created { "created" } else { "existing" };
@@ -716,8 +792,14 @@ pub fn drain(
             break;
         };
         queue.start(&task.id, &task.token)?;
-        let outcome = UsageEvent::from_payload(&task.payload).and_then(|ev| {
+        let outcome = UsageEvent::from_payload(&task.payload).and_then(|mut ev| {
             let mut c = pool.get(Duration::from_secs(5))?;
+            // A payload queued before the tenant key names its agent in both places: bill its tenant.
+            if ev.agent_id == ev.tenant_id {
+                if let Some(t) = tenant_of_agent(&mut c, &ev.agent_id)? {
+                    ev.tenant_id = t;
+                }
+            }
             record(&mut c, &ev)
         });
         match outcome {
@@ -818,6 +900,7 @@ mod tests {
         UsageEvent {
             idempotency_key: key.into(),
             tenant_id: tenant.into(),
+            agent_id: format!("{tenant}.agent"),
             service: "dave".into(),
             unit: "reply".into(),
             quantity,
@@ -1064,9 +1147,24 @@ mod tests {
         insert_price_version(&mut c, &version(1, 3, 7)).unwrap();
         let pool = Pool::new(opts(&pg, "queued"), 4);
         let ledger = Ledger::new(pool.clone());
+        // One tenant with one agent.
+        let (t, a) = (
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+        c.batch_execute(&format!(
+            "insert into tenants (tenant_id) values ('{t}');
+             insert into agents (agent_id, public_key, pairing_address, tenant_id)
+             values ('{a}', 'k', 'addr', '{t}')"
+        ))
+        .unwrap();
+        let by = |key: &str, q: u64| UsageEvent {
+            agent_id: a.clone(),
+            ..reply(key, &t, q)
+        };
 
         // A retried producer enqueues the same request twice: one task.
-        let ev = reply("req-1", "agent-a", 2);
+        let ev = by("req-1", 2);
         let first = enqueue(&ledger.queue, &ev).unwrap();
         let second = enqueue(&ledger.queue, &ev).unwrap();
         assert!(first.created && !second.created);
@@ -1098,15 +1196,19 @@ mod tests {
         assert_eq!(count(&mut c, "req-1"), 1);
 
         // The worker's operations: enqueue as JSON, and totals per tenant.
-        let (status, body) = handle(
-            "usage.enqueue",
-            &reply("req-2", "agent-a", 1).to_payload().to_string(),
-            Some(&ledger),
-        );
+        // The worker resolves the tenant from the agent, and refuses a payload that names another.
+        let mut payload = by("req-2", 1).to_payload();
+        payload.as_object_mut().unwrap().remove("tenant");
+        let (status, body) = handle("usage.enqueue", &payload.to_string(), Some(&ledger));
         assert_eq!(status, 202, "{body}");
         assert!(body.ends_with("\ncreated"));
+        payload["tenant"] = "someone-else".into();
+        assert_eq!(
+            handle("usage.enqueue", &payload.to_string(), Some(&ledger)).0,
+            400
+        );
         drain(&ledger.queue, &ledger.pool, "test-worker", 10).unwrap();
-        let (status, body) = handle("ledger.totals", "agent-a", Some(&ledger));
+        let (status, body) = handle("ledger.totals", &t, Some(&ledger));
         assert_eq!(status, 200);
         let totals: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(totals[0]["amount_minor"], 9);

@@ -93,10 +93,13 @@ fn a_person_pays_what_is_owed_plus_a_prepaid_balance_in_one_payment() {
     let _api = Api(child);
     let origin = format!("http://127.0.0.1:{port}");
 
-    // The principal's browser paired, and its agent holds that address.
+    // The tenant's browser paired, and the tenant's agent holds that address.
     let browser = common::browser::Browser::new();
     let (address, _) = browser.pair(&origin);
-    let agent = uuid::Uuid::new_v4().to_string();
+    let (agent, tenant) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
 
     // The principal used one reply it has not paid for, and has a billing page.
     let mut c = Connection::connect(&ConnectOptions {
@@ -109,11 +112,13 @@ fn a_person_pays_what_is_owed_plus_a_prepaid_balance_in_one_payment() {
     })
     .unwrap();
     c.batch_execute(&format!(
-        "insert into agents (agent_id, public_key, pairing_address) values ('{agent}', 'agent-key', '{address}');
-         insert into usage_ledger (idempotency_key, tenant_id, service, unit, quantity, price_version,
-             unit_price_minor, amount_minor, currency)
-         values ('reply-1', '{agent}', 'dave', 'reply', 1, 1, 1501, 1501, 'USD');
-         insert into billing_links (billing_id, tenant_id) values ('{LINK}', '{agent}')"
+        "insert into tenants (tenant_id) values ('{tenant}');
+         insert into agents (agent_id, public_key, pairing_address, tenant_id)
+             values ('{agent}', 'agent-key', '{address}', '{tenant}');
+         insert into usage_ledger (idempotency_key, tenant_id, agent_id, service, unit, quantity,
+             price_version, unit_price_minor, amount_minor, currency)
+         values ('reply-1', '{tenant}', '{agent}', 'dave', 'reply', 1, 1, 1501, 1501, 'USD');
+         insert into billing_links (billing_id, tenant_id) values ('{LINK}', '{tenant}')"
     ))
     .unwrap();
     let cookie = browser
@@ -130,7 +135,11 @@ fn a_person_pays_what_is_owed_plus_a_prepaid_balance_in_one_payment() {
     assert_eq!(status, 200);
     assert!(page.contains("15.01 USD"), "{page}");
     assert!(page.contains("no subscription"));
-    assert!(!page.contains(&agent) && !page.to_ascii_lowercase().contains("token"));
+    assert!(
+        !page.contains(&agent)
+            && !page.contains(&tenant)
+            && !page.to_ascii_lowercase().contains("token")
+    );
     let unknown = "c".repeat(43);
     assert_eq!(
         call_as(
@@ -196,7 +205,7 @@ fn a_person_pays_what_is_owed_plus_a_prepaid_balance_in_one_payment() {
         .query(
             "select ((select sum(amount_minor) from balance_credits where tenant_id = $1)
                    - (select sum(amount_minor) from usage_ledger where tenant_id = $1))::text",
-            &[Some(&agent)],
+            &[Some(&tenant)],
         )
         .unwrap();
     assert_eq!(balance.rows[0][0].as_deref(), Some("500"));
