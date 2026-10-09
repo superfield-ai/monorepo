@@ -68,6 +68,16 @@ impl Host {
             .collect()
     }
 
+    fn get(&self, name: &str, path: &str) -> String {
+        let (status, body) = self
+            .rt()
+            .with_container(name, |c| c.http_get(8080, path, Duration::from_secs(5)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
     fn exists(&self, name: &str, path: &str) -> bool {
         let (_, body) = self
             .rt()
@@ -326,6 +336,115 @@ fn a_failed_exec_names_its_step() {
             assert_eq!(errno, libc::ENOENT);
         }
         other => panic!("expected a launch error, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_dir(&host._cgroup.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count(),
+        0
+    );
+    assert_eq!(
+        fs::read_dir(host.rt().root().join("containers"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+/// An image whose own `/etc/passwd` and `/etc/group` define `app`.
+fn image_with_users(version: &str, user: &str) -> Image {
+    let mut i = hello_image(version);
+    i.layers.push(vec![
+        Entry::Dir("etc"),
+        file(
+            "etc/passwd",
+            b"root:x:0:0:root:/root:/bin/sh\napp:x:1000:1001:App:/home/app:/bin/sh\n",
+            0o644,
+        ),
+        file(
+            "etc/group",
+            b"root:x:0:\nappgrp:x:1001:\nstaff:x:50:app\n",
+            0o644,
+        ),
+    ]);
+    i.user = user.into();
+    i
+}
+
+#[test]
+fn the_default_seccomp_filter_refuses_dangerous_calls() {
+    let host = Host::new("seccomp");
+    let image = host.add(&hello_image("s"));
+    host.rt().deploy(&spec("svc", &image)).unwrap();
+    // get_mempolicy needs no privilege from the kernel. Only the filter refuses it.
+    assert_eq!(
+        host.get("svc", "/syscall/get_mempolicy"),
+        format!("errno {}", libc::EPERM)
+    );
+    let info = host.info("svc");
+    assert_eq!(info["seccomp"], "2", "PID 1 runs in seccomp filter mode");
+    assert_eq!(
+        info["seccomp_filters"], "2",
+        "the allow list and the clone3 program"
+    );
+    // clone3 answers ENOSYS, so glibc falls back to clone, which the filter allows without namespace flags.
+    assert_eq!(host.get("svc", "/thread"), "ok", "threads still start");
+    assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
+}
+
+#[test]
+fn containers_get_their_own_dev_pts() {
+    let host = Host::new("pts");
+    let image = host.add(&hello_image("p"));
+    host.rt().deploy(&spec("svc", &image)).unwrap();
+    let pty = host.get("svc", "/pty");
+    assert!(pty.starts_with("ok /dev/pts/"), "{pty}");
+    assert_eq!(
+        pty, "ok /dev/pts/0",
+        "a new devpts instance numbers from zero"
+    );
+    assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
+}
+
+#[test]
+fn named_users_resolve_from_the_image_files() {
+    let host = Host::new("named");
+    let by_name = host.add(&image_with_users("n", "app"));
+    host.rt().deploy(&spec("svc", &by_name)).unwrap();
+    let info = host.info("svc");
+    assert_eq!(info["uid"], "1000");
+    assert_eq!(info["gid"], "1001", "the passwd entry's group");
+    assert_eq!(info["groups"], "50", "supplementary groups from /etc/group");
+    assert_eq!(info["home"], "/home/app");
+    assert_eq!(info["cap_eff"], "0000000000000000");
+
+    let with_group = host.add(&image_with_users("g", "app:staff"));
+    host.rt().deploy(&spec("svc", &with_group)).unwrap();
+    assert_eq!(host.info("svc")["gid"], "50");
+    assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
+}
+
+#[test]
+fn a_user_the_image_does_not_define_is_refused_by_step() {
+    let host = Host::new("ghost");
+    let ghost = host.add(&image_with_users("x", "ghost"));
+    // A layer above that whites out /etc/passwd hides the lower file, so `app` is gone too.
+    let hidden = host.add(&{
+        let mut i = image_with_users("y", "app");
+        i.layers
+            .push(vec![Entry::Dir("etc"), Entry::Whiteout("etc/passwd")]);
+        i
+    });
+    for image in [ghost, hidden] {
+        match host.rt().deploy(&spec("svc", &image)) {
+            Err(Error::Refused { step, reason }) => {
+                assert_eq!(step, "resolve the image user");
+                assert!(reason.contains("/etc/passwd"), "{reason}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
     assert_eq!(
         fs::read_dir(&host._cgroup.0)

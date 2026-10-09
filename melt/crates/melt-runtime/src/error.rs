@@ -35,6 +35,11 @@ pub enum Error {
         step: &'static str,
         errno: i32,
     },
+    /// A step of the container launch refused what the image asked for, for example a user it does not define.
+    Refused {
+        step: &'static str,
+        reason: String,
+    },
     /// The new container did not become healthy in time.
     Unhealthy(String),
     /// No such service, or no previous digest to roll back to.
@@ -68,6 +73,9 @@ impl fmt::Display for Error {
                 "container launch failed at {step}: {}",
                 io::Error::from_raw_os_error(*errno)
             ),
+            Error::Refused { step, reason } => {
+                write!(f, "container launch refused at {step}: {reason}")
+            }
             Error::Unhealthy(m) => write!(f, "unhealthy: {m}"),
             Error::Service(m) => write!(f, "service: {m}"),
             Error::Io(e) => write!(f, "{e}"),
