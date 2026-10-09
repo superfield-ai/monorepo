@@ -798,8 +798,107 @@
              lands and B's CI result on that one feature is lost. That is the \
              last-writer-wins limit, and pinning it here is the point — a merge that \
              tried to be cleverer, field by field, would have to decide whether a false \
-             ci_checks_green is a value or an absence, and it cannot"
+             ci_checks_green is a value or an absence, and it cannot. The one exception \
+             is the lease (`claimed_by`/`claimed_at`), tested on its own below"
         );
+
+        cleanup(&path);
+    }
+
+    /// `sync-all-clobbers-renewed-claim`: a long-running save that changed a
+    /// feature's derived facts but never touched its lease must not write the
+    /// stale lease it loaded back over a claim renewed while it ran.
+    #[test]
+    fn a_claim_renewed_during_another_processs_long_save_survives_that_save() {
+        let path = store("forgectl-plan-sidecar-lease-survives");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("auth"));
+        {
+            let f = seed.get_feature_mut("auth").unwrap();
+            f.claimed_by = Some("node/codex".to_string());
+            f.claimed_at = Some(1_000);
+        }
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        // A is `sync-all`: loads, then runs CI for a long time.
+        let mut a = Database::new();
+        a.add_feature(feature("auth"));
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+        // B is `forgectl claim`, renewing the lease while A is busy.
+        let mut b = Database::new();
+        b.add_feature(feature("auth"));
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+        b.get_feature_mut("auth").unwrap().claimed_at = Some(20_000);
+        write(&path, &b, &mut b_baseline).unwrap();
+
+        // A finishes: it records CI facts on the same entry and saves.
+        {
+            let f = a.get_feature_mut("auth").unwrap();
+            f.ci_checks_green = true;
+            f.ci_head_sha = Some("abc".to_string());
+        }
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        let mut back = Database::new();
+        back.add_feature(feature("auth"));
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        assert!(back.features["auth"].ci_checks_green, "A's CI facts land");
+        assert_eq!(
+            back.features["auth"].claimed_at,
+            Some(20_000),
+            "B's renewal must survive A's save: A never touched the lease"
+        );
+        assert_eq!(back.features["auth"].claimed_by.as_deref(), Some("node/codex"));
+
+        cleanup(&path);
+    }
+
+    /// The other side of the same rule: a lease *we* changed — a claim we took
+    /// or a release we made — is ours, even on a contended entry.
+    #[test]
+    fn a_lease_we_changed_is_ours_even_when_the_entry_is_contended() {
+        let path = store("forgectl-plan-sidecar-lease-ours");
+
+        let mut seed = Database::new();
+        seed.add_feature(feature("auth"));
+        seed.add_feature(feature("storage"));
+        seed.get_feature_mut("storage").unwrap().claimed_by = Some("node/old".to_string());
+        write(&path, &seed, &mut Baseline::default()).unwrap();
+
+        let mut a = Database::new();
+        a.add_feature(feature("auth"));
+        a.add_feature(feature("storage"));
+        let mut a_baseline = hydrate(&path, &mut a).expect("A loads the sidecars");
+        let mut b = Database::new();
+        b.add_feature(feature("auth"));
+        b.add_feature(feature("storage"));
+        let mut b_baseline = hydrate(&path, &mut b).expect("B loads the sidecars");
+
+        // B writes CI facts on both entries first.
+        b.get_feature_mut("auth").unwrap().ci_checks_green = true;
+        b.get_feature_mut("storage").unwrap().ci_checks_green = true;
+        write(&path, &b, &mut b_baseline).unwrap();
+        // A claims auth and releases storage, and also touches each entry's
+        // derived state, so both entries are contended.
+        {
+            let f = a.get_feature_mut("auth").unwrap();
+            f.claimed_by = Some("node/a".to_string());
+            f.claimed_at = Some(5);
+            f.branch_sha = Some("x".to_string());
+            let g = a.get_feature_mut("storage").unwrap();
+            g.claimed_by = None;
+            g.branch_sha = Some("y".to_string());
+        }
+        write(&path, &a, &mut a_baseline).unwrap();
+
+        let mut back = Database::new();
+        back.add_feature(feature("auth"));
+        back.add_feature(feature("storage"));
+        hydrate(&path, &mut back).expect("the sidecars must reload");
+        assert_eq!(back.features["auth"].claimed_by.as_deref(), Some("node/a"));
+        assert_eq!(back.features["auth"].claimed_at, Some(5));
+        assert_eq!(back.features["storage"].claimed_by, None, "a release we made stands");
 
         cleanup(&path);
     }

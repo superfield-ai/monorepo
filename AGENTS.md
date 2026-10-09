@@ -284,7 +284,10 @@ survived in a codebase whose docs describe confinement at length.
     the `Claimed <id> for <caller>` line back — that is the only thing that
     tells you which layer answered.
   - **The lease runs 4 hours from `claimed_at` and is refreshed only by
-    claiming again.** Nothing else extends it — not committing, not syncing,
+    claiming again.** Renewing while a long `sync-all`/`merge-feature` of the
+    same feature is running is safe since `sync-all-clobbers-renewed-claim`:
+    that command's save keeps the lease it did not touch and lands only its
+    own facts. Nothing else extends it — not committing, not syncing,
     not a worktree that still exists — so a session outliving four hours is
     holding a feature the selectors will hand to the next caller who asks.
   - **Give it back rather than letting it lapse**: `forgectl release-claim <id>`,
