@@ -1872,6 +1872,7 @@ pub fn execute_command(
 }
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
+include!("fragments/ci_capacity_cli.rs");
 include!("fragments/job_evidence_cli.rs");
 include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");

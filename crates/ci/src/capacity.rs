@@ -360,13 +360,56 @@ pub fn current_reserved(slot_dir: &Path, disk_dir: &Path) -> Reserved {
             }
             if let Ok(text) = std::fs::read_to_string(&path) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                    let d = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
-                    r.disk_bytes = r.disk_bytes.saturating_add(d);
+                    let stored = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let run_id = v
+                        .get("run_id")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    r.disk_bytes = r
+                        .disk_bytes
+                        .saturating_add(effective_disk_reservation(disk_dir, &run_id, stored));
                 }
             }
         }
     }
     r
+}
+
+/// Where this node keeps the retained logs the reservations under
+/// `disk_dir` stand for: `<node_root>/logs/ci`, beside
+/// `<node_root>/capacity/disk` (`crate::log::log_root`, `disk_reservation_dir`).
+pub fn log_root_of(disk_dir: &Path) -> Option<PathBuf> {
+    Some(disk_dir.parent()?.parent()?.join("logs").join("ci"))
+}
+
+/// The retained log file for `run_id`, when the node still has one.
+pub fn retained_log_file(log_root: &Path, run_id: &str) -> Option<PathBuf> {
+    let parts = crate::log::partitions(log_root).ok()?;
+    parts.iter().find_map(|part| {
+        [
+            part.dir.join(format!("{}.jsonl", run_id)),
+            part.dir.join(format!("{}.jsonl.gz", run_id)),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+    })
+}
+
+/// What a finished run holds *now*: the measured size of its retained log
+/// (`ci-capacity-remeasures-finished-reservations`), never the working-set
+/// bytes a record written under the old model still carries. A record whose
+/// log cannot be found keeps its stored bytes until `prune` releases it.
+pub fn effective_disk_reservation(disk_dir: &Path, run_id: &str, stored: u64) -> u64 {
+    log_root_of(disk_dir)
+        .and_then(|root| retained_log_file(&root, run_id))
+        .map(|log| retained_log_reservation(&log))
+        .unwrap_or(stored)
 }
 
 pub fn headroom_from_config(config: &forge_core::config::Config) -> Headroom {
@@ -444,7 +487,12 @@ pub fn retained_log_reservation(log_path: &Path) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistedReservation {
     pub run_id: String,
+    /// What the run holds now: its retained log, measured.
     pub disk_bytes: u64,
+    /// What the record on disk says; larger than `disk_bytes` for a record
+    /// written before finished runs were measured by their logs.
+    #[serde(default)]
+    pub stored_bytes: u64,
     /// Seconds since the record was written, as of the listing.
     pub age_secs: u64,
 }
@@ -482,9 +530,11 @@ pub fn persisted_reservations(disk_dir: &Path, now: u64) -> Vec<PersistedReserva
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(now);
+        let stored = v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0);
         out.push(PersistedReservation {
+            disk_bytes: effective_disk_reservation(disk_dir, &run_id, stored),
+            stored_bytes: stored,
             run_id,
-            disk_bytes: v.get("disk_bytes").and_then(|x| x.as_u64()).unwrap_or(0),
             age_secs: now.saturating_sub(written),
         });
     }
@@ -551,7 +601,40 @@ pub fn reconcile_disk_reservations(disk_dir: &Path, log_root: &Path) -> Vec<Pers
     for r in &stale {
         remove_disk_reservation(disk_dir, &r.run_id);
     }
+    let _ = remeasure_disk_reservations(disk_dir, log_root, now);
     stale
+}
+
+/// A record rewritten to its retained log's measured size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remeasured {
+    pub run_id: String,
+    pub stored_bytes: u64,
+    pub measured_bytes: u64,
+}
+
+/// Rewrite every finished run's reservation whose record disagrees with its
+/// retained log's measured size, so the record on disk says what the node
+/// counts (`ci-capacity-remeasures-finished-reservations`). Records whose
+/// logs are gone are left for `stale_disk_reservations`.
+pub fn remeasure_disk_reservations(disk_dir: &Path, log_root: &Path, now: u64) -> Vec<Remeasured> {
+    let mut out = Vec::new();
+    for r in persisted_reservations(disk_dir, now) {
+        let Some(log) = retained_log_file(log_root, &r.run_id) else {
+            continue;
+        };
+        let measured = retained_log_reservation(&log);
+        if measured != r.stored_bytes
+            && persist_disk_reservation(disk_dir, &r.run_id, measured).is_ok()
+        {
+            out.push(Remeasured {
+                run_id: r.run_id,
+                stored_bytes: r.stored_bytes,
+                measured_bytes: measured,
+            });
+        }
+    }
+    out
 }
 
 /// How many slots are currently held (flock'd).
@@ -1088,6 +1171,7 @@ mod tests {
             oldest: Some(PersistedReservation {
                 run_id: "20260831T230330Z-ci-capacity-invisible-to-peers".into(),
                 disk_bytes: 1_178_935_296,
+                stored_bytes: 1_178_935_296,
                 age_secs: 40 * 86_400,
             }),
         };
@@ -1172,6 +1256,82 @@ mod tests {
 
     /// Criterion 1, library level: a reservation is stale exactly when no
     /// retained log carries its run id, and reconciling releases only those.
+    /// `ci-capacity-remeasures-finished-reservations`: a record written
+    /// under the old model carries the run's whole estimate; what the node
+    /// counts is the retained log, and prune rewrites the record to say so.
+    #[test]
+    fn a_finished_runs_reservation_counts_as_its_retained_log_not_the_stored_bytes() {
+        let node = scratch("remeasure");
+        let disk_dir = node.join("capacity").join("disk");
+        let slot_dir = node.join("slots");
+        let log_root = node.join("logs").join("ci");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let log = crate::log::RunLog::open(&log_root, "old-model", now).unwrap();
+        std::fs::write(log.path(), vec![b'x'; 50_000]).unwrap();
+        // The old model persisted the run's working set: a gigabyte.
+        persist_disk_reservation(&disk_dir, log.run_id(), 1_102_581_760).unwrap();
+        assert_eq!(log_root_of(&disk_dir).unwrap(), log_root);
+        let reserved = current_reserved(&slot_dir, &disk_dir);
+        assert_eq!(
+            reserved.disk_bytes, 50_000,
+            "the retained log is what is held"
+        );
+        let holders = disk_holders(&disk_dir, now);
+        assert_eq!(holders.bytes, 50_000);
+        assert_eq!(holders.oldest.as_ref().unwrap().stored_bytes, 1_102_581_760);
+        // Prune rewrites the record and reports what it released.
+        let remeasured = remeasure_disk_reservations(&disk_dir, &log_root, now);
+        assert_eq!(remeasured.len(), 1);
+        assert_eq!(remeasured[0].stored_bytes, 1_102_581_760);
+        assert_eq!(remeasured[0].measured_bytes, 50_000);
+        let rewritten = persisted_reservations(&disk_dir, now);
+        assert_eq!(
+            rewritten[0].stored_bytes, 50_000,
+            "the record now says what is counted"
+        );
+        assert!(
+            remeasure_disk_reservations(&disk_dir, &log_root, now).is_empty(),
+            "idempotent"
+        );
+        // 175 such records and ample real disk admit a gigabyte run.
+        for i in 0..175 {
+            let l = crate::log::RunLog::open(&log_root, &format!("stale-{i}"), now).unwrap();
+            persist_disk_reservation(&disk_dir, l.run_id(), 1_102_581_760).unwrap();
+        }
+        let usable = UsableCapacity {
+            cores_millicores: 8000,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            disk_bytes: 149 * 1024 * 1024 * 1024,
+        };
+        let reserved = current_reserved(&slot_dir, &disk_dir);
+        assert!(
+            reserved.disk_bytes < 176 * MIN_RETAINED_LOG_RESERVATION + 50_000,
+            "{reserved:?}"
+        );
+        let estimate = JobEstimate::pessimistic(&Pessimistic::default());
+        can_admit_with_holders(
+            &estimate,
+            &usable,
+            &reserved,
+            Some(&disk_holders(&disk_dir, now)),
+        )
+        .unwrap();
+        // A record whose log is gone keeps its stored bytes until released.
+        let gone = crate::log::RunLog::open(&log_root, "gone", now).unwrap();
+        persist_disk_reservation(&disk_dir, gone.run_id(), 777).unwrap();
+        std::fs::remove_file(gone.path()).unwrap();
+        let listed = persisted_reservations(&disk_dir, now);
+        let gone_row = listed.iter().find(|r| r.run_id == gone.run_id()).unwrap();
+        assert_eq!(gone_row.disk_bytes, 777);
+        let released = reconcile_disk_reservations(&disk_dir, &log_root);
+        assert_eq!(released.len(), 1);
+        let _ = std::fs::remove_dir_all(&node);
+    }
+
     #[test]
     fn reconcile_releases_only_reservations_whose_logs_are_gone() {
         let dir = scratch("reconcile");
