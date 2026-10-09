@@ -1,5 +1,12 @@
 //! The Git worker. It runs as its own process, holds no API token, and serves only over
 //! mutual-TLS QUIC. It creates bare repositories and runs `git-http-backend`.
+//!
+//! The worker is the authority for tenant isolation (`platform/docs/architecture.md`, "Tenants and Git
+//! ingress"). The edge passes the principal it verified with every `repo.create` and `git.backend` call:
+//! `agent:<agent_id>` for a claimed agent's session, or `dev:<sub>` for a bootstrap-minted development
+//! token. The worker looks up an agent's tenant on every call and refuses an owner path component that is
+//! not that tenant's ID. A development token reaches only repositories with no tenant. Every refusal of a
+//! repository answers the same 404 as a repository that does not exist.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -11,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::pairing::{self, State};
-use crate::registry::Registry;
+use crate::registry::{uuid_shape, Registry};
 use crate::wire::{clean_line, read_head, valid_component, MAX_HEAD};
 
 pub struct Config {
@@ -202,28 +209,111 @@ async fn claims_op(config: &Config, mut call: Call) {
     let _ = call.respond(answer.0, answer.1.as_bytes()).await;
 }
 
+/// The space a principal may reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Space {
+    /// One tenant's repositories, named by the tenant ID.
+    Tenant(String),
+    /// Repositories with no tenant. Only bootstrap-minted development tokens reach them.
+    Development,
+}
+
+impl Space {
+    /// Whether `owner` names a repository in this space. UUID-shaped owners are reserved for tenants, so a
+    /// development token can never name a tenant's repository, even one it guessed.
+    fn owns(&self, owner: &str) -> bool {
+        match self {
+            Space::Tenant(t) => owner == t,
+            Space::Development => uuid_shape(owner).is_none(),
+        }
+    }
+
+    fn tenant(&self) -> Option<&str> {
+        match self {
+            Space::Tenant(t) => Some(t),
+            Space::Development => None,
+        }
+    }
+}
+
+/// Resolve the principal the edge sent to the space it may reach, reading an agent's tenant from the
+/// database now. `Ok(None)` when it may reach nothing: an unknown agent, an agent with no tenant yet, an agent
+/// on a server without a database, or a malformed principal. `Err` when the store fails.
+async fn space_of(config: &Config, principal: &str) -> Result<Option<Space>, ()> {
+    if let Some(sub) = principal.strip_prefix("dev:") {
+        return Ok(valid_component(sub).then_some(Space::Development));
+    }
+    let Some(agent) = principal.strip_prefix("agent:") else {
+        return Ok(None);
+    };
+    let (Some(registry), Some(())) = (config.registry.clone(), uuid_shape(agent)) else {
+        return Ok(None);
+    };
+    let agent = agent.to_string();
+    match tokio::task::spawn_blocking(move || registry.agent_tenant(&agent)).await {
+        Ok(Ok(tenant)) => Ok(tenant.map(Space::Tenant)),
+        _ => Err(()),
+    }
+}
+
+/// `repo.create`: `principal\nowner\nname` -> 201 `owner`; 404 when the owner is outside the principal's
+/// space; 409 when the name is taken in it; 400 bad input. An agent may leave the owner empty, and gets its
+/// tenant ID.
 async fn repo_create(config: &Config, mut call: Call) {
     let body = match call.read_body(1024).await {
         Ok(b) => b,
         Err(_) => return,
     };
     let text = String::from_utf8_lossy(&body).into_owned();
-    let status = match text.split_once('\n') {
-        Some((owner, name)) if valid_component(owner) && valid_component(name) => {
-            create(config, owner, name).await
-        }
-        _ => 400,
+    let lines: Vec<&str> = text.split('\n').collect();
+    let [principal, owner, name] = lines.as_slice() else {
+        let _ = call.respond(400, b"").await;
+        return;
     };
-    let _ = call.respond(status, b"").await;
+    if !valid_component(name) || !(owner.is_empty() || valid_component(owner)) {
+        let _ = call.respond(400, b"").await;
+        return;
+    }
+    let space = match space_of(config, principal).await {
+        Ok(Some(space)) => space,
+        Ok(None) => {
+            let _ = call.respond(404, b"").await;
+            return;
+        }
+        Err(()) => {
+            let _ = call.respond(500, b"").await;
+            return;
+        }
+    };
+    let owner = match (&space, owner.is_empty()) {
+        (Space::Tenant(t), true) => t.clone(),
+        (Space::Development, true) => {
+            let _ = call.respond(400, b"").await;
+            return;
+        }
+        (_, false) => owner.to_string(),
+    };
+    // Another tenant's ID, or any owner outside this space: refused before any lookup, so the answer says
+    // nothing about what exists there.
+    if !space.owns(&owner) {
+        let _ = call.respond(404, b"").await;
+        return;
+    }
+    let status = create(config, &owner, name, space.tenant()).await;
+    let _ = call.respond(status, owner.as_bytes()).await;
 }
 
-async fn create(config: &Config, owner: &str, name: &str) -> u16 {
+async fn create(config: &Config, owner: &str, name: &str, tenant: Option<&str>) -> u16 {
     let Some(registry) = config.registry.clone() else {
         return create_on_disk(config, owner, name).await;
     };
-    let (o, n) = (owner.to_string(), name.to_string());
+    let (o, n, t) = (
+        owner.to_string(),
+        name.to_string(),
+        tenant.map(str::to_string),
+    );
     let reg = registry.clone();
-    match tokio::task::spawn_blocking(move || reg.register(&o, &n)).await {
+    match tokio::task::spawn_blocking(move || reg.register(&o, &n, t.as_deref())).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => return 409,
         _ => return 500,
@@ -281,7 +371,8 @@ async fn git_backend(config: &Config, call: Call) {
         return;
     };
     let mut fields = head.split('\t');
-    let (method, path, query, content_type, length) = (
+    let (method, path, query, content_type, length, principal) = (
+        fields.next().unwrap_or(""),
         fields.next().unwrap_or(""),
         fields.next().unwrap_or(""),
         fields.next().unwrap_or(""),
@@ -292,15 +383,31 @@ async fn git_backend(config: &Config, call: Call) {
         reject(responder, 404, b"not found").await;
         return;
     }
+    let mut parts = path.trim_start_matches('/').splitn(3, '/');
+    let owner = parts.next().unwrap_or("").to_string();
+    let repo = parts
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".git")
+        .to_string();
+    // The tenant comes from the principal, never from the path. A repository outside the principal's space
+    // answers exactly as one that does not exist.
+    let space = match space_of(config, principal).await {
+        Ok(Some(space)) if space.owns(&owner) => space,
+        Ok(_) => {
+            reject(responder, 404, b"not found").await;
+            return;
+        }
+        Err(()) => {
+            reject(responder, 500, b"registry unavailable").await;
+            return;
+        }
+    };
     if let Some(registry) = config.registry.clone() {
-        let mut parts = path.trim_start_matches('/').splitn(3, '/');
-        let owner = parts.next().unwrap_or("").to_string();
-        let repo = parts
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(".git")
-            .to_string();
-        let known = tokio::task::spawn_blocking(move || registry.exists(&owner, &repo)).await;
+        let tenant = space.tenant().map(str::to_string);
+        let known =
+            tokio::task::spawn_blocking(move || registry.exists(&owner, &repo, tenant.as_deref()))
+                .await;
         if !matches!(known, Ok(Ok(true))) {
             reject(responder, 404, b"not found").await;
             return;
@@ -314,7 +421,7 @@ async fn git_backend(config: &Config, call: Call) {
         .env("REQUEST_METHOD", method)
         .env("QUERY_STRING", query)
         .env("CONTENT_TYPE", content_type)
-        .env("REMOTE_USER", "platform-token");
+        .env("REMOTE_USER", principal);
     if !length.is_empty() {
         cmd.env("CONTENT_LENGTH", length);
     }
@@ -384,14 +491,23 @@ async fn git_backend(config: &Config, call: Call) {
     let _ = child.wait().await;
 }
 
+/// A path names one repository and one smart-HTTP endpoint inside it, and nothing else: no dot segments, no
+/// dumb-protocol file paths, so no input can reach past the repository the owner check approved.
 fn valid_repo_path(root: &std::path::Path, path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
     };
     let mut parts = rest.splitn(3, '/');
-    let (Some(owner), Some(repo_git), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+    let (Some(owner), Some(repo_git), Some(endpoint)) = (parts.next(), parts.next(), parts.next())
+    else {
         return false;
     };
+    if !matches!(
+        endpoint,
+        "info/refs" | "git-upload-pack" | "git-receive-pack"
+    ) {
+        return false;
+    }
     let Some(repo) = repo_git.strip_suffix(".git") else {
         return false;
     };
@@ -457,6 +573,47 @@ mod tests {
         assert_eq!(cgi_boundary(b"a: b\r\n\r\nbody"), Some((4, 4)));
         assert_eq!(cgi_boundary(b"a: b\n\nbody"), Some((4, 2)));
         assert_eq!(cgi_boundary(b"a: b\n"), None);
+    }
+
+    #[test]
+    fn a_repository_path_names_one_smart_http_endpoint() {
+        let root =
+            std::env::temp_dir().join(format!("platform-worker-path-{}", std::process::id()));
+        let repo = root.join("repos/acme/app.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        for ok in [
+            "/acme/app.git/info/refs",
+            "/acme/app.git/git-upload-pack",
+            "/acme/app.git/git-receive-pack",
+        ] {
+            assert!(valid_repo_path(&root, ok), "{ok}");
+        }
+        for bad in [
+            "/acme/app.git/../../other/app.git/info/refs",
+            "/acme/app.git/HEAD",
+            "/acme/app.git/objects/info/packs",
+            "/acme/app.git/info/refs/",
+            "/acme/app.git",
+            "/acme/missing.git/info/refs",
+            "acme/app.git/info/refs",
+        ] {
+            assert!(!valid_repo_path(&root, bad), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_space_owns_only_its_own_names() {
+        let t = "6f1c2e7a-0000-4000-8000-000000000001";
+        let tenant = Space::Tenant(t.to_string());
+        assert!(tenant.owns(t));
+        assert!(!tenant.owns(&t.to_ascii_uppercase()));
+        assert!(!tenant.owns("6f1c2e7a-0000-4000-8000-000000000002"));
+        assert!(!tenant.owns("acme"));
+        assert!(Space::Development.owns("acme"));
+        assert!(!Space::Development.owns(t));
+        assert!(!Space::Development.owns(&t.to_ascii_uppercase()));
     }
 
     #[test]

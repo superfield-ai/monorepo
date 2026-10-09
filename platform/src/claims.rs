@@ -7,6 +7,10 @@
 //! with the recorded principal and no new credential. A session challenge lets a claimed agent prove
 //! possession again later.
 //!
+//! The first claim also creates the agent's tenant, in the same statement (`platform/docs/architecture.md`,
+//! "Tenants and Git ingress"). A recovery keeps it. An agent enrolled before tenants existed gets a new
+//! tenant when it next proves possession for a session.
+//!
 //! The worker records the principal. It holds no signing key, so the edge issues the session token.
 //!
 //! Operations, all plain text separated by newlines:
@@ -16,7 +20,7 @@
 //!   completed claim or `conflict` when another key holds the address; 401 bad proof; 410 expired.
 //! - `session.challenge`: `origin\npublic_key` -> 201 `challenge_id\nexpires_at\nmessage`; 404 no agent.
 //! - `session.submit`: `challenge_id\npublic_key\nsignature` -> 200 `agent_id`; 401 bad proof; 410 expired.
-//! - `agent.get`: `agent_id` -> 200 `agent_id\naddress\npublic_key\ncreated_at`; 404.
+//! - `agent.get`: `agent_id` -> 200 `agent_id\naddress\npublic_key\ncreated_at\ntenant_id`; 404.
 //! - `recovery.challenge`: `origin\naddress\npublic_key` -> 201 `challenge_id\nexpires_at\nmessage`; 404
 //!   `agent` when the key is not an enrolled agent, 404 for an unknown address; 410 expired; 409 claimed.
 //! - `recovery.submit`: `challenge_id\npublic_key\nsignature` -> 200 `agent_id\nnew_address\nold_address`;
@@ -171,8 +175,9 @@ fn claim_submit(
         Err(e) => return Ok(proof_failure(e)),
     }
     let agent_id = uuid::Uuid::new_v4().to_string();
+    let tenant_id = uuid::Uuid::new_v4().to_string();
     Ok(
-        match reg.complete_claim(&agent_id, &address, key, pairing::now())? {
+        match reg.complete_claim(&agent_id, &tenant_id, &address, key, pairing::now())? {
             ClaimOutcome::Claimed(id) => answer(201, id),
             ClaimOutcome::AlreadyYours(id) => answer(409, format!("replay\n{id}")),
             ClaimOutcome::Conflict => answer(409, "conflict"),
@@ -306,10 +311,12 @@ fn session_submit(
             other => proof_failure(other),
         });
     }
-    Ok(match reg.agent_by_key(key)? {
-        Some(agent) => answer(200, agent),
-        None => answer(401, ""),
-    })
+    let Some(agent) = reg.agent_by_key(key)? else {
+        return Ok(answer(401, ""));
+    };
+    // An agent enrolled before tenants existed gets its own tenant now. Any other agent keeps its tenant.
+    reg.adopt_tenant(&agent, &uuid::Uuid::new_v4().to_string())?;
+    Ok(answer(200, agent))
 }
 
 fn recovery_challenge(
@@ -396,7 +403,9 @@ fn recovery_submit(
 
 fn agent_get(reg: &Registry, id: &str) -> Result<Answer> {
     Ok(match reg.agent(id)? {
-        Some((address, key, created)) => answer(200, format!("{id}\n{address}\n{key}\n{created}")),
+        Some((address, key, created, tenant)) => {
+            answer(200, format!("{id}\n{address}\n{key}\n{created}\n{tenant}"))
+        }
         None => answer(404, ""),
     })
 }

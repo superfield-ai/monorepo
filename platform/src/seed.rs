@@ -25,7 +25,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -56,7 +56,7 @@ const PLATFORM_DDL: &[&str] = &[
     "alter table pairings add column if not exists claimed_at timestamptz",
 ];
 
-/// Tables after melt-auth's challenge table.
+/// Tables after melt-auth's challenge table, then tenants, which `agents` and `repos` point at.
 const IDENTITY_DDL: &[&str] = &[
     "create table if not exists agents (
         agent_id uuid primary key,
@@ -86,6 +86,28 @@ const IDENTITY_DDL: &[&str] = &[
         pairing_address text not null,
         created_at timestamptz not null default now()
     )",
+    // Tenants (docs/architecture.md, "Tenants and Git ingress"). The first claim creates one; a recovery keeps it.
+    "create table if not exists tenants (
+        tenant_id uuid primary key,
+        created_at timestamptz not null default now()
+    )",
+    // Null only for an agent enrolled before tenants existed. Its next session gives it one.
+    "alter table agents add column if not exists tenant_id uuid references tenants (tenant_id)",
+    // Null for the development space, which only bootstrap-minted tokens reach.
+    "alter table repos add column if not exists tenant_id uuid references tenants (tenant_id)",
+    // A tenant's repository is named by its tenant ID. UUID-shaped owners are reserved for tenants.
+    "do $$
+    begin
+        if not exists (select 1 from pg_constraint where conname = 'repos_tenant_owner') then
+            alter table repos add constraint repos_tenant_owner
+                check (tenant_id is null or owner = tenant_id::text);
+        end if;
+        if not exists (select 1 from pg_constraint where conname = 'repos_development_owner') then
+            alter table repos add constraint repos_development_owner
+                check (tenant_id is not null
+                    or owner !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$');
+        end if;
+    end $$",
 ];
 
 /// Platform's whole seed, built once.
