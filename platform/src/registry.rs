@@ -240,6 +240,45 @@ impl Registry {
         })
     }
 
+    /// Remember which pairing address a browser-session challenge is for.
+    pub fn record_browser_challenge(
+        &self,
+        challenge_id: &str,
+        address: &str,
+    ) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into browser_challenges (challenge_id, pairing_address) values ($1::uuid, $2)",
+                &[Some(challenge_id), Some(address)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The pairing address a browser-session challenge was issued for.
+    pub fn browser_challenge_target(&self, challenge_id: &str) -> Result<Option<String>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select pairing_address from browser_challenges where challenge_id = $1::uuid",
+                &[Some(challenge_id)],
+            )?;
+            Ok(r.rows.first().and_then(|row| row[0].clone()))
+        })
+    }
+
+    /// The agent whose current pairing address this is, when the address is not revoked. That agent's
+    /// billing role belongs to the browser that registered the address.
+    pub fn agent_at_address(&self, address: &str) -> Result<Option<String>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select a.agent_id::text from agents a join pairings p on p.address = a.pairing_address
+                 where a.pairing_address = $1 and p.revoked_at is null",
+                &[Some(address)],
+            )?;
+            Ok(r.rows.first().and_then(|row| row[0].clone()))
+        })
+    }
+
     /// Remember which agent, address, and key a recovery challenge is for.
     pub fn record_recovery(
         &self,

@@ -304,6 +304,7 @@ async fn run_api() -> BoxResult<()> {
         issuer: Arc::new(melt_auth::token::Issuer::new(signing, keys::KEY_ID)),
         origin,
         release: cli_release,
+        verifier: verifier.clone(),
     });
     let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
     // The ready line. It carries the bound address, so a caller that asked for port 0 learns the port.

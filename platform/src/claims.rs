@@ -22,6 +22,10 @@
 //! - `recovery.submit`: `challenge_id\npublic_key\nsignature` -> 200 `agent_id\nnew_address\nold_address`;
 //!   409 `replay\nagent_id\nnew_address\nold_address` for a completed recovery, or `claimed` when the new
 //!   address was taken first; 404 `agent`; 401 bad proof; 410 expired.
+//! - `browser.challenge`: `origin\npublic_key` -> 201 `challenge_id\nexpires_at\nmessage`; 404 unknown
+//!   address; 410 `revoked`.
+//! - `browser.submit`: `challenge_id\npublic_key\nsignature` -> 200 `address\nagent_id`; 403 `no_role`;
+//!   401 bad proof, a high-S signature included; 410 expired.
 //!
 //! Recovery is the policy in `platform/docs/onboarding.md`, section 2: an enrolled agent proves possession
 //! against a fresh challenge that binds the new address, and the agent's old address is revoked.
@@ -85,6 +89,8 @@ pub fn handle(op: &str, body: &str, store: Option<(&Registry, &ChallengeStore)>)
             recovery_challenge(reg, challenges, origin, address, key)
         }
         ("recovery.submit", [id, key, sig]) => recovery_submit(reg, challenges, id, key, sig),
+        ("browser.challenge", [origin, key]) => browser_challenge(reg, challenges, origin, key),
+        ("browser.submit", [id, key, sig]) => browser_submit(reg, challenges, id, key, sig),
         _ => Ok(answer(400, "")),
     };
     result.unwrap_or_else(|_| answer(500, ""))
@@ -173,6 +179,78 @@ fn claim_submit(
             ClaimOutcome::Expired => answer(410, "expired"),
         },
     )
+}
+
+/// A browser proves possession of its installation key. Its address is derived from the key, so a
+/// browser can only ever speak for its own address. A revoked address gets nothing.
+fn browser_challenge(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    origin: &str,
+    key: &str,
+) -> Result<Answer> {
+    let Some(raw) = pairing::parse_public_key(key) else {
+        return Ok(answer(400, ""));
+    };
+    if !origin_ok(origin) {
+        return Ok(answer(400, ""));
+    }
+    let address = pairing::address_of(&raw);
+    match reg.lookup_pairing(&address, pairing::now())? {
+        pairing::State::Unknown => return Ok(answer(404, "")),
+        pairing::State::Revoked => return Ok(answer(410, "revoked")),
+        // An address an agent claimed long ago is past its pairing expiry and still its browser's.
+        _ => {}
+    }
+    let context = format!(
+        "superfield-browser-session\norigin={origin}\nprotocol={PROTOCOL_VERSION}\naddress={address}"
+    );
+    let issued = match challenges.issue(&raw, context.as_bytes(), CHALLENGE_TTL_SECS) {
+        Ok(c) => c,
+        Err(e) => return Ok(proof_failure(e)),
+    };
+    reg.record_browser_challenge(&issued.id, &address)?;
+    Ok(answer(
+        201,
+        format!(
+            "{}\n{}\n{}",
+            issued.id,
+            issued.expires_at,
+            URL_SAFE_NO_PAD.encode(&issued.message)
+        ),
+    ))
+}
+
+/// Check a browser's proof. WebCrypto signs the challenge itself, with no domain prefix. Answers the
+/// address and the agent whose billing role it holds now; 403 `no_role` when it holds none.
+fn browser_submit(
+    reg: &Registry,
+    challenges: &ChallengeStore,
+    id: &str,
+    key: &str,
+    sig: &str,
+) -> Result<Answer> {
+    let Some((raw, signature)) = decode_parts(key, sig) else {
+        return Ok(answer(400, ""));
+    };
+    if uuid_shape(id).is_none() {
+        return Ok(answer(401, ""));
+    }
+    // Only a browser-session challenge, for this key's own address, counts.
+    let address = pairing::address_of(&raw);
+    if reg.browser_challenge_target(id)?.as_deref() != Some(address.as_str()) {
+        return Ok(answer(401, ""));
+    }
+    if let Err(e) = challenges.verify(id, &raw, b"", &signature) {
+        return Ok(match e {
+            ChallengeError::Replayed => answer(401, ""),
+            other => proof_failure(other),
+        });
+    }
+    Ok(match reg.agent_at_address(&address)? {
+        Some(agent) => answer(200, format!("{address}\n{agent}")),
+        None => answer(403, "no_role"),
+    })
 }
 
 fn session_challenge(

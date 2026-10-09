@@ -25,7 +25,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -80,6 +80,12 @@ const IDENTITY_DDL: &[&str] = &[
     )",
     "alter table recoveries add column if not exists previous_address text",
     "alter table recoveries add column if not exists completed_at timestamptz",
+    // Which pairing address a browser-session challenge was issued for.
+    "create table if not exists browser_challenges (
+        challenge_id uuid primary key,
+        pairing_address text not null,
+        created_at timestamptz not null default now()
+    )",
 ];
 
 /// Platform's whole seed, built once.
