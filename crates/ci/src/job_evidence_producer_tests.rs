@@ -122,6 +122,7 @@ fn record(store: &Path, ev: Option<forge_flowd_protocol::job_evidence::JobEviden
             recorded_at: 1,
             receipt: None,
             selection: Vec::new(),
+            profile: None,
             job_evidence: ev,
         },
     )

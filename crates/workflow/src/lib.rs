@@ -1,7 +1,7 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
 mod scope;
-pub use scope::{expected_selection, verify_recorded_selection};
+pub use scope::{expected_selection, recorded_ci_profile, verify_recorded_selection};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
@@ -18,6 +18,8 @@ fn now_secs() -> u64 {
 /// when the plan store has an executor trust policy, the run was green and
 /// this node holds a receipt key (`executor-trust-receipts-producer`);
 /// otherwise the record is the one written before receipts existed.
+// Eight facts of one run; a struct would only rename the call site's one use.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ci_step_record(
     store: &std::path::Path,
     key: &forge_core::plan::results::ResultKey,
@@ -25,6 +27,7 @@ pub(crate) fn ci_step_record(
     ended_at: u64,
     started_at: u64,
     selection: &[forge_core::ci_queue::CiSelection],
+    profile: Option<&str>,
     // The node's receipt key, then the code repository and its trunk ref (the
     // latter two are read only for a policy that pins a manifest).
     (receipt_key, repo, trunk_ref): (
@@ -66,6 +69,7 @@ pub(crate) fn ci_step_record(
         recorded_at: ended_at,
         receipt,
         selection: selection.to_vec(),
+        profile: profile.map(str::to_string),
         job_evidence: None,
     }
 }
@@ -304,8 +308,25 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         chosen
     };
     let scoped = !selection.is_empty();
+    // `ci-docs-only-profile`: with no group scoping in play, the first pinned
+    // profile covering every changed path replaces the full command. Which
+    // one ran is recorded on the result; the diff is never re-read for it.
+    let profile: Option<forge_core::ci_profile::CiProfile> = if scoped {
+        None
+    } else {
+        let profiles = scope::pinned_profiles(db, &trunk);
+        if profiles.is_empty() {
+            None
+        } else {
+            let sha = branch_sha.clone().unwrap_or_else(|| branch.clone());
+            let changed = scope::changed_paths(worktree.as_deref(), &trunk, &sha)?;
+            forge_core::ci_profile::select_ci_profile(&profiles, &changed).cloned()
+        }
+    };
     let commands_to_run: Vec<String> = if scoped {
         selection.iter().map(|s| s.command.clone()).collect()
+    } else if let Some(p) = &profile {
+        vec![p.command.clone()]
     } else {
         vec![ci_command.clone()]
     };
@@ -413,6 +434,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                         "sha": branch_sha,
                         "command": ci_command,
                         "selection": selection,
+                        "profile": profile.as_ref().map(|p| p.name.clone()),
                     }),
                 );
                 (Some(log), String::new())
@@ -566,6 +588,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 "duration_secs": ended_at.saturating_sub(started_at),
                 "worktree": worktree,
                 "selection": selection,
+                "profile": profile.as_ref().map(|p| p.name.clone()),
             }),
         ));
         // A scoped run's cost is not the default command's cost, and the
@@ -657,6 +680,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 ended_at,
                 started_at,
                 &selection,
+                profile.as_ref().map(|p| p.name.as_str()),
                 (receipt_key.as_ref(), &repo_dir, &trunk),
             );
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
@@ -702,12 +726,17 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     } else {
         String::new()
     };
+    let profile_label = match &profile {
+        Some(p) => format!(" profile={}", p.name),
+        None => String::new(),
+    };
     Ok(format!(
-        "{}: ci={}{}{}{}{} stdout={} stderr={}",
+        "{}: ci={}{}{}{}{}{} stdout={} stderr={}",
         feature_id,
         status_label,
         where_label,
         selection_label,
+        profile_label,
         log_note,
         retention_note,
         truncate(&ci.stdout, 200),

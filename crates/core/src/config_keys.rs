@@ -81,6 +81,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "pessimistic_cpu_millicores",
             "pessimistic_disk_bytes",
             "pessimistic_memory_bytes",
+            "profiles",
             "require_test_evidence",
             "required_checks",
             "workflow",
@@ -91,6 +92,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         &["cache", "capabilities", "name", "run", "secrets"],
     ),
     ("ci.groups[]", &["command", "group"]),
+    ("ci.profiles[]", &["command", "name", "when_only"]),
     ("sandbox", &["image"]),
     ("sparse", &["shared"]),
 ];

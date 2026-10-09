@@ -431,6 +431,7 @@ fn put(store: &std::path::Path, cfg: &Config, ev: Option<JobEvidence>) {
             recorded_at: 1,
             receipt: None,
             selection: Vec::new(),
+            profile: None,
             job_evidence: ev,
         },
     )

@@ -114,6 +114,14 @@ impl Database {
         &self.config.ci_cache.value
     }
 
+    /// The `ci.profiles` list as this invocation's config resolved it
+    /// (`ci-docs-only-profile`). The sync path pins the list to trunk's own
+    /// `.forgectl.yaml` instead (`forge_workflow::scope`); this is the
+    /// unpinned view for display and for a repository with no trunk copy.
+    pub fn ci_profiles(&self) -> &[crate::ci_profile::CiProfile] {
+        &self.config.ci_profiles.value
+    }
+
     pub fn add_feature(&mut self, feature: Feature) {
         self.features.insert(feature.id.clone(), feature);
     }

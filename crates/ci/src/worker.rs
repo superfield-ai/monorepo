@@ -465,6 +465,7 @@ pub(crate) fn ran_record(
         recorded_at: now,
         receipt,
         selection: Vec::new(),
+        profile: None,
         job_evidence: None,
     }
 }

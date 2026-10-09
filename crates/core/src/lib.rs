@@ -3,6 +3,7 @@ pub mod barrier;
 pub mod bound;
 pub mod cache;
 pub mod capability_names;
+pub mod ci_profile;
 pub mod ci_queue;
 pub mod claim_ack;
 pub mod claim_owner;
