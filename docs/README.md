@@ -40,6 +40,7 @@ Each row is the **single canonical owner** of its design topic.
 | flowd daemon lifecycle (lazy spawn; amends `daemon.md` §9) | [`technical/lazy-spawn.md`](technical/lazy-spawn.md) | definitive |
 | Universal isolation: one confinement policy for agents and CI | [`technical/universal-isolation.md`](technical/universal-isolation.md) | adopted |
 | Flow DSL: one state machine for agent flows and CI workflows | [`technical/statemachine-dsl-unification.md`](technical/statemachine-dsl-unification.md) | adopted |
+| Control flow for CI, agent graphs and runbooks: problem definition, past failures, requirements | [`technical/control-flow-problem-definition.md`](technical/control-flow-problem-definition.md) | proposal — problem statement and requirements, no design decided |
 | Plan store: the plan as a git repo, nodes as peers | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) | adopted |
 | Store formats: which format for which kind of state | [`technical/store-formats.md`](technical/store-formats.md) | decision record |
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
