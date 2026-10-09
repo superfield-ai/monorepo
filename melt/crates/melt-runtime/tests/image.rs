@@ -3,8 +3,8 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -249,6 +249,11 @@ struct FakeRegistry {
 const TOKEN: &str = "t0k3n";
 
 fn serve_registry(layout: PathBuf, mode: Mode) -> FakeRegistry {
+    serve(layout, mode, None)
+}
+
+/// The same registry, behind TLS with the given server configuration.
+fn serve(layout: PathBuf, mode: Mode, tls: Option<Arc<rustls::ServerConfig>>) -> FakeRegistry {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -256,39 +261,54 @@ fn serve_registry(layout: PathBuf, mode: Mode) -> FakeRegistry {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            let _ = answer(stream, &layout, mode, port, &log);
+            let _ = match &tls {
+                None => answer(stream, &layout, mode, port, &log),
+                Some(config) => match rustls::ServerConnection::new(config.clone()) {
+                    Ok(conn) => answer(
+                        rustls::StreamOwned::new(conn, stream),
+                        &layout,
+                        mode,
+                        port,
+                        &log,
+                    ),
+                    Err(_) => continue,
+                },
+            };
         }
     });
     FakeRegistry { port, requests }
 }
 
-fn answer(
-    mut s: TcpStream,
+fn answer<S: Read + Write>(
+    mut s: S,
     layout: &std::path::Path,
     mode: Mode,
     port: u16,
     log: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
-    let mut reader = BufReader::new(s.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let mut auth = None;
-    loop {
-        let mut h = String::new();
-        reader.read_line(&mut h)?;
-        if h.trim().is_empty() {
+    // Read the request head one byte at a time, which works the same over TCP and over TLS.
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+        if s.read(&mut byte)? == 0 {
             break;
         }
-        if let Some(v) = h
-            .strip_prefix("Authorization:")
-            .or_else(|| h.strip_prefix("authorization:"))
-        {
-            auth = Some(v.trim().to_string());
-        }
+        head.push(byte[0]);
     }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let path = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    let auth = head.lines().find_map(|h| {
+        h.strip_prefix("Authorization:")
+            .or_else(|| h.strip_prefix("authorization:"))
+            .map(|v| v.trim().to_string())
+    });
     log.lock().unwrap().push(path.clone());
-    let send = |s: &mut TcpStream, status: &str, extra: &str, body: &[u8]| {
+    let send = |s: &mut S, status: &str, extra: &str, body: &[u8]| {
         write!(
             s,
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
@@ -396,4 +416,190 @@ fn https_needs_a_real_authority() {
         Registry::new("registry.example", Trust::Authority(b"not pem".to_vec())),
         Err(Error::Registry(_))
     ));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The registry over TLS, with a test authority made by openssl the way melt's other TLS tests make theirs.
+
+struct Certs {
+    _dir: TempDir,
+    leaf: Vec<u8>,
+    key: Vec<u8>,
+    ca: Vec<u8>,
+}
+
+fn openssl(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("openssl")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("the TLS registry test needs the openssl command");
+    assert!(
+        out.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A real authority that signs a leaf for 127.0.0.1. A self-signed leaf would also be marked as a CA, which
+/// rustls rightly refuses as its own trust anchor.
+fn make_certs(cn: &str) -> Certs {
+    let dir = TempDir::new("certs");
+    let p = dir.path();
+    let ec = [
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+    ];
+    let mut ca_args = vec!["req", "-x509"];
+    ca_args.extend(ec);
+    let subj = format!("/CN={cn}");
+    ca_args.extend([
+        "-keyout",
+        "ca.key",
+        "-out",
+        "ca.pem",
+        "-days",
+        "2",
+        "-subj",
+        &subj,
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign",
+    ]);
+    openssl(p, &ca_args);
+    let mut leaf_args = vec!["req"];
+    leaf_args.extend(ec);
+    leaf_args.extend([
+        "-keyout",
+        "leaf.key",
+        "-out",
+        "leaf.csr",
+        "-subj",
+        "/CN=127.0.0.1",
+    ]);
+    openssl(p, &leaf_args);
+    std::fs::write(
+        p.join("ext.cnf"),
+        "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n",
+    )
+    .unwrap();
+    openssl(
+        p,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            "leaf.pem",
+            "-days",
+            "2",
+            "-extfile",
+            "ext.cnf",
+        ],
+    );
+    let read = |n: &str| std::fs::read(p.join(n)).unwrap();
+    Certs {
+        leaf: read("leaf.pem"),
+        key: read("leaf.key"),
+        ca: read("ca.pem"),
+        _dir: dir,
+    }
+}
+
+fn server_config(certs: &Certs) -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&certs.leaf)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&certs.key).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap(),
+    )
+}
+
+enum Client {
+    /// Trust the authority that signed the registry's certificate.
+    RegistryAuthority,
+    /// Trust some other authority.
+    Authority(Vec<u8>),
+    Plain,
+}
+
+fn pull_over_tls(client: Client) -> (Built, Result<Digest, Error>, Arc<Mutex<Vec<String>>>) {
+    let certs = make_certs("melt-runtime-test-ca");
+    let src = TempDir::new("tls-layout");
+    let a = write_image(src.path(), &small_image("a"));
+    let reg = serve(
+        src.path().to_path_buf(),
+        Mode::Open,
+        Some(server_config(&certs)),
+    );
+    let store_dir = TempDir::new("store");
+    let store = ImageStore::open(store_dir.path()).unwrap();
+    let r = ImageRef::parse(&format!("127.0.0.1:{}/team/hello@{}", reg.port, a.digest)).unwrap();
+    let trust = match client {
+        Client::RegistryAuthority => Trust::Authority(certs.ca.clone()),
+        Client::Authority(pem) => Trust::Authority(pem),
+        Client::Plain => Trust::PlainHttp,
+    };
+    let result = Registry::new(r.registry().unwrap(), trust).and_then(|reg| store.pull(&reg, &r));
+    if result.is_ok() {
+        assert!(store.resolve(&a.digest).is_ok());
+    }
+    (a, result, reg.requests)
+}
+
+#[test]
+fn pull_over_tls_with_the_registry_authority() {
+    let (a, result, requests) = pull_over_tls(Client::RegistryAuthority);
+    assert_eq!(result.unwrap(), a.digest);
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("/blobs/")),
+        "the blobs came over TLS"
+    );
+}
+
+#[test]
+fn pull_over_tls_refuses_another_authority() {
+    let other = make_certs("some-other-ca");
+    let (_, result, requests) = pull_over_tls(Client::Authority(other.ca.clone()));
+    match result {
+        Err(Error::Registry(m)) => assert!(
+            m.to_lowercase().contains("certificate") || m.to_lowercase().contains("issuer"),
+            "{m}"
+        ),
+        other => panic!("expected a TLS refusal, got {other:?}"),
+    }
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "no request got past the handshake"
+    );
+}
+
+#[test]
+fn plain_http_to_a_tls_registry_fails_and_never_downgrades() {
+    let (_, result, requests) = pull_over_tls(Client::Plain);
+    assert!(matches!(result, Err(Error::Registry(_))), "{result:?}");
+    assert!(requests.lock().unwrap().is_empty());
 }

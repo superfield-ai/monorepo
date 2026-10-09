@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 
 use crate::cgroup::Cgroup;
 use crate::error::{Error, Result};
+use crate::seccomp::{self, Programs};
 use crate::store::{ImageStore, ResolvedImage};
 use crate::sys::{self, cstr, WaitStatus};
 use crate::unpack::ensure_layer;
+use crate::users;
 
 /// Which network namespace the container gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -125,6 +127,8 @@ const STEPS: &[&str] = &[
     "set capabilities",
     "enter the working directory",
     "execve the entrypoint",
+    "mount /dev/pts",
+    "install the seccomp filter",
 ];
 const S_WAIT: u32 = 0;
 const S_CGROUPNS: u32 = 1;
@@ -150,6 +154,8 @@ const S_USER: u32 = 20;
 const S_CAPS: u32 = 21;
 const S_WORKDIR: u32 = 22;
 const S_EXEC: u32 = 23;
+const S_PTS: u32 = 24;
+const S_SECCOMP: u32 = 25;
 
 struct Device {
     path: CString,
@@ -182,6 +188,8 @@ struct Plan {
     envp_ptrs: Vec<*const libc::c_char>,
     uid: u32,
     gid: u32,
+    groups: Vec<libc::gid_t>,
+    seccomp: Programs,
     read_only: bool,
     private_net: bool,
     keep_caps: u64,
@@ -318,12 +326,20 @@ fn plan(
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         );
     }
-    let (uid, gid) = parse_user(
+    let layer_dirs: Vec<PathBuf> = lowers
+        .iter()
+        .map(|hex| store.root().join("layers").join(hex))
+        .collect();
+    let user = users::resolve(
         process
             .and_then(|p| p.user().clone())
             .as_deref()
             .unwrap_or(""),
+        &layer_dirs,
     )?;
+    if !env.iter().any(|(k, _)| k == "HOME") {
+        set_env(&mut env, "HOME", &user.home);
+    }
     let workdir = process
         .and_then(|p| p.working_dir().clone())
         .filter(|w| !w.is_empty())
@@ -382,6 +398,7 @@ fn plan(
         ("/proc/self/fd/1", "dev/stdout"),
         ("/proc/self/fd/2", "dev/stderr"),
         ("/proc/kcore", "dev/core"),
+        ("pts/ptmx", "dev/ptmx"),
     ]
     .iter()
     .map(|(target, at)| Ok((c(target)?, under(at)?)))
@@ -411,8 +428,10 @@ fn plan(
         argv_ptrs,
         _envp: envp_c,
         envp_ptrs,
-        uid,
-        gid,
+        uid: user.uid,
+        gid: user.gid,
+        groups: user.groups,
+        seccomp: seccomp::default_programs()?,
         read_only: spec.read_only_root,
         private_net: spec.network == Network::Private,
         keep_caps: default_capabilities(),
@@ -426,30 +445,6 @@ fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
         Some(slot) => slot.1 = v.to_string(),
         None => env.push((k.to_string(), v.to_string())),
     }
-}
-
-/// The image `User` field. Only numeric `uid[:gid]` is supported; a name needs the image's `/etc/passwd`.
-fn parse_user(user: &str) -> Result<(u32, u32)> {
-    if user.is_empty() {
-        return Ok((0, 0));
-    }
-    let (u, g) = match user.split_once(':') {
-        Some((u, g)) => (u, Some(g)),
-        None => (user, None),
-    };
-    let num = |s: &str| {
-        s.parse::<u32>().map_err(|_| {
-            Error::Unsupported(format!(
-                "image user {user:?} is a name; only a numeric uid[:gid] is supported"
-            ))
-        })
-    };
-    let uid = num(u)?;
-    let gid = match g {
-        Some(g) => num(g)?,
-        None => uid,
-    };
-    Ok((uid, gid))
 }
 
 fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network) -> Result<i32> {
@@ -644,6 +639,16 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
             Some(c"mode=1777,size=65536k")
         )
     );
+    must!(
+        S_PTS,
+        mount(
+            c"devpts",
+            &p.pts_dir,
+            c"devpts",
+            libc::MS_NOSUID | libc::MS_NOEXEC,
+            Some(c"newinstance,ptmxmode=0666,mode=0620,gid=5")
+        )
+    );
     let ro = libc::MS_RDONLY | nosuid_nodev | libc::MS_NOEXEC;
     must!(S_SYS, mount(c"sysfs", &p.sys_dir, c"sysfs", ro, None));
     must!(
@@ -727,7 +732,7 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
     // after a raw clone it still believes the parent's threads exist here, so the wrappers wait forever.
     must!(
         S_USER,
-        libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) as libc::c_int
+        libc::syscall(libc::SYS_setgroups, p.groups.len(), p.groups.as_ptr()) as libc::c_int
     );
     must!(
         S_USER,
@@ -764,6 +769,18 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
     }
     must!(S_WORKDIR, libc::chdir(p.workdir.as_ptr()));
     libc::umask(0o022);
+    // Last, so that nothing above runs under the filter. Installing it makes no allocation.
+    for prog in [&p.seccomp.allow, &p.seccomp.clone3] {
+        if let Err(e) = seccompiler::apply_filter(prog) {
+            let errno = match &e {
+                seccompiler::Error::Prctl(io) | seccompiler::Error::Seccomp(io) => {
+                    io.raw_os_error().unwrap_or(libc::EINVAL)
+                }
+                _ => libc::EINVAL,
+            };
+            fail_with(err, S_SECCOMP, errno);
+        }
+    }
     let mut last = libc::ENOENT;
     for cand in &p.candidates {
         libc::execve(cand.as_ptr(), p.argv_ptrs.as_ptr(), p.envp_ptrs.as_ptr());
@@ -950,14 +967,6 @@ impl Drop for Container {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn numeric_users_only() {
-        assert_eq!(parse_user("").unwrap(), (0, 0));
-        assert_eq!(parse_user("1000").unwrap(), (1000, 1000));
-        assert_eq!(parse_user("1000:50").unwrap(), (1000, 50));
-        assert!(matches!(parse_user("postgres"), Err(Error::Unsupported(_))));
-    }
 
     #[test]
     fn default_capabilities_match_docker() {

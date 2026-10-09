@@ -14,10 +14,13 @@ mod health;
 mod launch;
 mod reference;
 mod registry;
+mod seccomp;
+mod seccomp_profile;
 mod service;
 mod store;
 mod sys;
 mod unpack;
+mod users;
 
 pub mod testmail;
 pub mod testpg;

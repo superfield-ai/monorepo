@@ -1,6 +1,6 @@
 # Runtime: the OCI launcher
 
-Status: design, first slice built (`melt-oci-launcher`). Pattern source: fastenv (`crates/fastenv`, read, not linked). Crate: `melt-runtime`.
+Status: built in two features, `melt-oci-launcher` and `melt-runtime-hardening`. Pattern source: fastenv (`crates/fastenv`, read, not linked). Crate: `melt-runtime`.
 
 This document is the product of plan M1. One agent should be able to rewrite `melt-runtime`'s launcher from it in one day.
 
@@ -23,16 +23,47 @@ The host process that links `melt-runtime` runs as root. One call, `Runtime::dep
    - sets the hostname to the service name;
    - makes every mount private;
    - mounts overlayfs at `containers/<id>/rootfs`, with the layer directories as `lowerdir` (top layer first) and a fresh `upper` and `work`;
-   - mounts `/proc`, a small `/dev` tmpfs with `null`, `zero`, `full`, `random`, `urandom`, and `tty`, a read-only `/sys`, a read-only cgroup2 at `/sys/fs/cgroup`, and tmpfs at `/tmp`, `/run`, and `/dev/shm`;
+   - mounts `/proc`, a small `/dev` tmpfs with `null`, `zero`, `full`, `random`, `urandom`, and `tty`, a private `devpts` instance at `/dev/pts` with `/dev/ptmx` linked to it, a read-only `/sys`, a read-only cgroup2 at `/sys/fs/cgroup`, and tmpfs at `/tmp`, `/run`, and `/dev/shm`;
    - `pivot_root`s into the overlay, detaches the old root, and remounts `/` read-only;
    - brings up `lo` in a private network namespace;
    - sends stdout and stderr to `containers/<id>/log`, and stdin to `/dev/null`;
-   - sets `no_new_privs`, drops every capability outside the default set from the bounding set, switches to the image's numeric `User`, and for a root user lowers the effective, permitted, and inheritable sets to the default set.
+   - sets `no_new_privs`, drops every capability outside the default set from the bounding set, switches to the image's `User` with its supplementary groups (see Users below), and for a root user lowers the effective, permitted, and inheritable sets to the default set;
+   - installs the default seccomp filter (see Seccomp below), last, so that nothing before `execve` runs under it.
 6. Wait for the health probe. A healthy new container replaces the old one. An unhealthy one is stopped, and the old one keeps running.
 
 The child does no heap allocation between `clone` and `execve`. The test harness and the host process are multi-threaded, and a raw `clone` skips glibc's fork handlers, so an allocation there could deadlock on a lock another thread held. Every path, argument, and environment string is prepared before `clone`. For the same reason the child switches user with the raw `setgroups`, `setresgid`, and `setresuid` system calls. glibc's wrappers signal every thread they believe exists, and after a raw `clone` they still believe the parent's threads exist, so they wait forever. The first privileged test run hung exactly there. The child reports a failure as a fixed eight-byte record (step, errno) on a close-on-exec pipe. End of file on that pipe means `execve` succeeded.
 
 The default capability set is Docker's default set, kept so that ordinary images run: `CHOWN`, `DAC_OVERRIDE`, `FSETID`, `FOWNER`, `MKNOD`, `NET_RAW`, `SETGID`, `SETUID`, `SETFCAP`, `SETPCAP`, `NET_BIND_SERVICE`, `SYS_CHROOT`, `KILL`, `AUDIT_WRITE`.
+
+## Seccomp
+
+Every container runs under a default seccomp filter. The source is moby's default profile, the profile the OCI runtime spec's `linux.seccomp` field is usually filled from: <https://github.com/moby/profiles/blob/6fe7deb1b9fb7c0397a4593480d7d22b9ee8caef/seccomp/default.json>, commit `6fe7deb` of 17 September 2026. The OCI runtime spec defines the field and its format, not a default list, so that profile is the documented default every OCI runtime ships.
+
+The filter is that profile as it applies to a melt container, which holds the default capability set above and never `CAP_SYS_ADMIN`:
+
+- An allow list. A call not on it fails with `EPERM`, the profile's default action. The list is the profile's unconditional group, its group for kernels from 4.8 (`ptrace`, `process_vm_readv`, `process_vm_writev`), its group for this architecture, and `chroot`, the only capability-gated group whose capability melt keeps. So `mount`, `umount2`, `unshare`, `setns`, `pivot_root`, `keyctl`, `add_key`, `bpf`, `perf_event_open`, the module calls, `kexec_load`, `reboot`, the new mount API (`fsopen`, `open_tree`, `move_mount`), `io_uring_setup`, `userfaultfd`, and the NUMA policy calls are refused.
+- `socket` only for the address families the profile lists, `personality` only for its five personas, and `clone` only when its flags carry none of the namespace bits (`0x7E020000`).
+- `clone3` fails with `ENOSYS`, as in the profile. Its flags sit behind a pointer that seccomp cannot read, and `ENOSYS` makes glibc fall back to `clone`, whose flags the allow list checks. A test starts a thread inside the filter to prove the fallback works.
+
+An allow list, not a deny list, was chosen because it refuses what it has never heard of: a system call added to the kernel later, and every x32 call number on x86_64, which a deny list keyed on x86_64 numbers would let through.
+
+`seccompiler`, the rust-vmm crate that Firecracker uses, compiles the two programs to BPF before `clone`. It is pure Rust with `libc` as its only dependency, so no C toolchain or `libseccomp` is needed. The child installs them with `seccompiler::apply_filter`, which makes no allocation. Syscall numbers come from seccompiler's generated tables, plus the four `*xattrat` calls of Linux 6.13 (463 to 466), which those tables predate. The list in `crates/melt-runtime/src/seccomp_profile.rs` is generated, never edited by hand. The generator is `melt/scripts/gen-seccomp-profile.py`. Its inputs are local:
+
+- `crates/melt-runtime/seccomp/moby-default.json`, a vendored copy of the profile at <https://github.com/moby/profiles/blob/6fe7deb1b9fb7c0397a4593480d7d22b9ee8caef/seccomp/default.json>, commit `6fe7deb1b9fb7c0397a4593480d7d22b9ee8caef`. The profile is Apache-2.0, like the rest of moby. The generator refuses a copy whose SHA-256 is not `6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6`.
+- `crates/melt-runtime/seccomp/syscall-numbers.json`, the syscall numbers for x86_64 and aarch64, taken from seccompiler 0.5.0's generated tables (`src/syscall_table/` in the crate source) plus the four `*xattrat` calls of Linux 6.13. The generator refuses a copy whose SHA-256 is not `c164fc0f52beb15de63a7e3bd559d56a09854c0a05b485ddb0efa531b5f6d663`.
+
+Run it from the repository root: `python3 melt/scripts/gen-seccomp-profile.py` rewrites the file, and `--check` fails when the file differs from what the generator outputs. Both read only the two vendored files and need `rustfmt`, so they work in a CI container whatever its cargo cache holds. The numbers file is rewritten by hand with `python3 melt/scripts/gen-seccomp-profile.py --refresh-numbers --tables <seccompiler source>/src/syscall_table`, which prints the new hash to pin in the generator and here. `scripts/ci-gates.sh` runs `--selftest` and `--check` in the `fast` and `ci` gates, so a hand edit to the list, or to the vendored profile, fails CI. Nothing is fetched from the network. To move to a newer profile, replace the vendored copy, update the commit and hash in the generator and here, and run the generator. To move to a newer seccompiler, refresh the numbers file the same way. A name with no number on the architecture, such as the 32-bit `fcntl64`, is left out, because no such call exists there. x86_64 and aarch64 are supported. Another architecture is refused at launch by name.
+
+## Users
+
+The image `User` field is resolved against the image's own `/etc/passwd` and `/etc/group`, never the host's. The files are read from the unpacked layers, top layer first, as the overlay would show them. The first layer that has the file wins. A whiteout of the file or of `etc`, or an opaque `etc`, hides every layer below it. A symlinked passwd file is refused rather than followed. The rules follow runc's `GetExecUser`, so an image runs as it does under Docker:
+
+- empty means uid 0 and gid 0;
+- `name` or `uid`, then optionally `:group` or `:gid`;
+- a name the image does not define refuses the launch as `Error::Refused` at the step "resolve the image user", before any cgroup or process exists;
+- a numeric uid need not be in the file. Its gid is the entry's gid when it is there, and 0 when it is not. The first slice gave such a uid a gid equal to the uid. It now gets 0, as under runc and Docker, because an image must run as it does under Docker;
+- the supplementary groups are every group in `/etc/group` that lists the user's name;
+- `HOME` comes from the passwd entry when the image and the spec do not set it, and is `/` when there is no entry.
 
 ## Images
 
@@ -45,7 +76,7 @@ Two sources fill the store:
 - `ImageStore::import_layout(dir, reference)` copies one image out of an OCI image layout directory, such as the output of `docker save`, `skopeo copy oci:`, `buildah push oci:`, or `umoci`. It starts from the digest in the reference, not from `index.json`, so a tag in `index.json` cannot pick the image.
 - `ImageStore::pull(registry, reference)` fetches the manifest and every blob from an OCI distribution registry with `GET /v2/<repository>/manifests/<digest>` and `GET /v2/<repository>/blobs/<digest>`, through `ureq`. The anonymous bearer-token challenge that public registries send is answered. Every response body goes through the same verifying writer.
 
-A registry is reached over TLS with one trust authority given as PEM, following the melt rule for TLS. A registry on a trusted network may be reached over plain HTTP, but only by asking for it by name (`Trust::PlainHttp`). Plain HTTP cannot change what runs, because every byte is checked against its digest, but it shows image names and contents to the network.
+A registry is reached over TLS with one trust authority given as PEM, following the melt rule for TLS. A test serves the registry over TLS with a certificate signed by a test authority, and pulls through it. Another authority is refused at the handshake, and plain HTTP to the TLS registry fails rather than downgrades. A registry on a trusted network may be reached over plain HTTP, but only by asking for it by name (`Trust::PlainHttp`). Plain HTTP cannot change what runs, because every byte is checked against its digest, but it shows image names and contents to the network.
 
 ### References
 
@@ -102,6 +133,7 @@ A shared OCI library that fastenv and melt-runtime both link would remove the du
 
 Each has a line in `docs/deps.md`.
 
+- `seccompiler`: compiles the seccomp filter to BPF. Pure Rust, from rust-vmm. melt writes no BPF.
 - `libc`: the system calls (`clone`, `mount`, `pivot_root`, `setns`, `unshare`, `prctl`, `capset`, `mknod`, `setxattr`). Already bought by `melt-cred` and `melt-worker`. Each call is wrapped once in `sys.rs`.
 - `oci-spec` (image feature only): the OCI image manifest, index, configuration, and descriptor types.
 - `tar` and `flate2`: reading layer archives.
@@ -113,17 +145,15 @@ Each has a line in `docs/deps.md`.
 
 - Firecracker microVMs, the jailer, and eBPF monitoring: melt runs services on hosts it owns. Isolation is namespaces and cgroups.
 - Per-fork copy-on-write workspaces and project quotas: a service's writable state is a mount, not a fork.
-- Seccomp filters: not built in this slice. The default profile Docker ships is the model to follow.
 
 ## Not built in this slice
 
-- Seccomp filters, AppArmor or SELinux labels, and `/dev/pts`.
-- Named users in the image `User` field. Only numeric `uid[:gid]` is accepted, and a name is refused with a message.
+- AppArmor or SELinux labels.
+- A per-service seccomp profile. Every container gets the default.
 - Exec probes.
 - Adopting running containers after the host process restarts. The service state file keeps `current` and `previous`, but running containers are tracked only in memory.
 - veth networking, port publishing, per-container network policy, and secret mounts. These are `melt deploy` (`melt-manifests-deploy`).
-- Moving `testpg` and `testmail` off the docker CLI. They need published ports and a Postgres image's named user. Both wait on the networking above.
-- An integration test of the TLS registry path. The plain HTTP path is tested against an in-test registry.
+- Moving `testpg` and `testmail` off the docker CLI. Named users now resolve, but both need published ports, which wait on the networking above.
 - Rootless mode.
 
 ## Tests
@@ -136,6 +166,9 @@ The tests that need root live in `crates/melt-runtime/tests/launcher.rs`. Each b
 - the health probe reads the service's HTTP endpoint; deploying a second digest replaces the first, a rollback returns to the first, and the previous image survives `gc`;
 - an unhealthy new digest leaves the old one running;
 - `stop` ends the service with a clean exit after `SIGTERM`, and removes its cgroup;
-- a tampered layer blob in the store is refused at launch.
+- a tampered layer blob in the store is refused at launch;
+- the service runs in seccomp filter mode with two filters, `get_mempolicy` (which the kernel allows anyone) fails with `EPERM`, and a thread still starts;
+- `/dev/ptmx` opens and its peer appears as `/dev/pts/0` in the container's own devpts instance;
+- a named user takes its uid, gid, supplementary groups, and home from the image's files, `name:group` picks the group, and an undefined user, or one whose passwd file a higher layer whites out, is refused at "resolve the image user".
 
-The tests that need no root live in `crates/melt-runtime/tests/image.rs`: reference parsing, a tag-only reference refused, layout import, a tampered layout blob refused, and a pull from an in-test registry, with a tampered blob and a token challenge.
+The tests that need no root live in `crates/melt-runtime/tests/image.rs`: reference parsing, a tag-only reference refused, layout import, a tampered layout blob refused, and a pull from an in-test registry, with a tampered blob and a token challenge, and over TLS with a test authority made by `openssl`.

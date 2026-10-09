@@ -23,7 +23,18 @@ extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn getpid() -> i32;
     fn getuid() -> u32;
+    fn getgid() -> u32;
+    fn getgroups(size: i32, list: *mut u32) -> i32;
+    fn syscall(number: i64, ...) -> i64;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn __errno_location() -> *mut i32;
 }
+
+#[cfg(target_arch = "x86_64")]
+const SYS_GET_MEMPOLICY: i64 = 239;
+#[cfg(target_arch = "aarch64")]
+const SYS_GET_MEMPOLICY: i64 = 236;
+const TIOCGPTN: u64 = 0x8004_5430;
 
 fn main() {
     // SAFETY: the handler only stores to an atomic.
@@ -85,6 +96,29 @@ fn route(path: &str) -> (u16, String) {
         let there = std::fs::symlink_metadata(p).is_ok();
         return (200, if there { "yes" } else { "no" }.into());
     }
+    if path == "/syscall/get_mempolicy" {
+        // Allowed by the kernel to anyone, refused by the default seccomp filter.
+        // SAFETY: null pointers and zero lengths ask only for the policy mode, which is not written.
+        let r = unsafe { syscall(SYS_GET_MEMPOLICY, 0usize, 0usize, 0usize, 0usize, 0usize) };
+        // SAFETY: errno is thread-local and always readable.
+        let errno = unsafe { *__errno_location() };
+        return (200, if r == 0 { "ok".into() } else { format!("errno {errno}") });
+    }
+    if path == "/thread" {
+        // Threads use clone3, which the filter answers with ENOSYS so glibc falls back to clone.
+        let r = std::thread::Builder::new().spawn(|| 41 + 1);
+        return (
+            200,
+            match r.map(|h| h.join()) {
+                Ok(Ok(42)) => "ok".into(),
+                Ok(_) => "thread failed".into(),
+                Err(e) => format!("spawn: {e}"),
+            },
+        );
+    }
+    if path == "/pty" {
+        return (200, pty());
+    }
     if path == "/info" {
         return (200, info());
     }
@@ -111,13 +145,41 @@ fn status_field(name: &str) -> String {
         .unwrap_or_default()
 }
 
+fn pty() -> String {
+    use std::os::fd::AsRawFd;
+    let f = match std::fs::OpenOptions::new().read(true).write(true).open("/dev/ptmx") {
+        Ok(f) => f,
+        Err(e) => return format!("open /dev/ptmx: {e}"),
+    };
+    let mut n: u32 = 0;
+    // SAFETY: TIOCGPTN writes one unsigned int.
+    if unsafe { ioctl(f.as_raw_fd(), TIOCGPTN, &mut n as *mut u32) } != 0 {
+        return "TIOCGPTN failed".into();
+    }
+    let slave = format!("/dev/pts/{n}");
+    if std::fs::symlink_metadata(&slave).is_ok() {
+        format!("ok {slave}")
+    } else {
+        format!("{slave} is missing")
+    }
+}
+
 fn info() -> String {
     // SAFETY: getpid and getuid take no arguments.
-    let (pid, uid) = unsafe { (getpid(), getuid()) };
+    let (pid, uid, gid) = unsafe { (getpid(), getuid(), getgid()) };
+    let mut groups = [0u32; 64];
+    // SAFETY: the buffer holds 64 entries.
+    let n = unsafe { getgroups(64, groups.as_mut_ptr()) }.max(0) as usize;
+    let groups: Vec<String> = groups[..n].iter().map(|g| g.to_string()).collect();
     let lines = [
         ("version", std::env::var("HELLO_VERSION").unwrap_or_default()),
         ("pid", pid.to_string()),
         ("uid", uid.to_string()),
+        ("gid", gid.to_string()),
+        ("groups", groups.join(",")),
+        ("home", std::env::var("HOME").unwrap_or_default()),
+        ("seccomp", status_field("Seccomp")),
+        ("seccomp_filters", status_field("Seccomp_filters")),
         ("hostname", read("/proc/sys/kernel/hostname")),
         ("root_write", write_result("/melt-write-test")),
         ("tmp_write", write_result("/tmp/melt-write-test")),
