@@ -67,8 +67,8 @@ cargo check --workspace --all-targets
 
 step "seccomp profile"
 # melt-runtime's seccomp allow list is generated from a vendored, hash-pinned copy of moby's default
-# profile. A hand edit to the generated file, or to the vendored copy, fails here. It reads only local
-# files (seccompiler's tables come from the cargo registry through cargo metadata --offline).
+# profile and a vendored, hash-pinned syscall-number table. A hand edit to the generated file, or to
+# either vendored file, fails here. It reads only those files and needs no cargo registry or network.
 python3 melt/scripts/gen-seccomp-profile.py --selftest
 python3 melt/scripts/gen-seccomp-profile.py --check
 

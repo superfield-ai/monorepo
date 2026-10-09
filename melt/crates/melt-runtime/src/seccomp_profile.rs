@@ -5,11 +5,12 @@
 //! Do not edit it by hand: `scripts/ci-gates.sh` runs the generator with `--check`.
 //!
 //! What is taken: the unconditional allow group, the group allowed on kernels from 4.8, the group for this
-//! architecture, and `chroot`, the only capability-gated group whose capability (`CAP_SYS_CHROOT`) melt keeps. Numbers
-//! come from seccompiler's generated tables, plus the four `*xattrat` calls of Linux 6.13 (463 to 466), which those
-//! tables predate. Names with no number on the architecture (32-bit compat calls such as `fcntl64`) are left out,
-//! because no such system call exists there. `socket`, `personality`, `clone`, and `clone3` carry conditions and live
-//! in `seccomp.rs`. See `docs/design/runtime.md`.
+//! architecture, and `chroot`, the only capability-gated group whose capability (`CAP_SYS_CHROOT`) melt keeps.
+//! Numbers come from the vendored `seccomp/syscall-numbers.json`: seccompiler's generated tables, plus the four
+//! `*xattrat` calls of Linux 6.13 (463 to 466), which those tables predate. Names with no number on the
+//! architecture (32-bit compat calls such as `fcntl64`) are left out, because no such system call exists there.
+//! `socket`, `personality`, `clone`, and `clone3` carry conditions and live in `seccomp.rs`. See
+//! `docs/design/runtime.md`.
 
 /// The allowed system calls on x86_64, by name and number.
 #[cfg(target_arch = "x86_64")]

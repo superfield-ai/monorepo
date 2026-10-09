@@ -5,14 +5,16 @@ Usage, from the repository root:
     python3 melt/scripts/gen-seccomp-profile.py            # rewrite src/seccomp_profile.rs
     python3 melt/scripts/gen-seccomp-profile.py --check    # fail if the file differs from the output
     python3 melt/scripts/gen-seccomp-profile.py --selftest # prove --check catches a hand edit
+    python3 melt/scripts/gen-seccomp-profile.py --refresh-numbers --tables DIR   # by hand only
 
-Inputs, both local, so nothing is fetched from the network:
-  - melt/crates/melt-runtime/seccomp/moby-default.json, a vendored copy of
+Inputs, both vendored and SHA-256 pinned below, so --check reads no cargo registry and no network:
+  - melt/crates/melt-runtime/seccomp/moby-default.json, a copy of
     https://github.com/moby/profiles/blob/6fe7deb1b9fb7c0397a4593480d7d22b9ee8caef/seccomp/default.json
-    (Apache-2.0). Its SHA-256 is pinned below, so an edit to the copy fails too.
-  - seccompiler's generated syscall tables (src/syscall_table/{x86_64,aarch64}.rs), found through
-    `cargo metadata --offline` in the cargo registry. seccompiler is melt-runtime's own dependency, so
-    the tables are already on disk once the workspace has been built. --tables DIR overrides the lookup.
+    (Apache-2.0).
+  - melt/crates/melt-runtime/seccomp/syscall-numbers.json, the syscall numbers for x86_64 and aarch64.
+    --refresh-numbers rewrites it from seccompiler's generated tables (src/syscall_table/ in the
+    seccompiler crate source, given as --tables DIR) plus the four Linux 6.13 *xattrat calls, and prints
+    the new SHA-256 to pin here. It is run by hand, never by CI.
 
 The output goes through rustfmt, so it matches what `cargo fmt` leaves. The rules for what is taken
 from the profile are in melt/docs/design/runtime.md, section Seccomp.
@@ -32,6 +34,12 @@ PROFILE = os.path.join(CRATE, "seccomp", "moby-default.json")
 OUT = os.path.join(CRATE, "src", "seccomp_profile.rs")
 PROFILE_URL = "https://github.com/moby/profiles/blob/6fe7deb1b9fb7c0397a4593480d7d22b9ee8caef/seccomp/default.json"
 PROFILE_SHA256 = "6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6"
+NUMBERS = os.path.join(CRATE, "seccomp", "syscall-numbers.json")
+NUMBERS_SHA256 = "c164fc0f52beb15de63a7e3bd559d56a09854c0a05b485ddb0efa531b5f6d663"
+NUMBERS_SOURCE = (
+    "seccompiler 0.5.0, src/syscall_table/x86_64.rs and aarch64.rs, plus setxattrat, getxattrat, "
+    "listxattrat, and removexattrat (Linux 6.13, 463 to 466)"
+)
 
 # The four *xattrat calls of Linux 6.13 have the same numbers on x86_64 and in the generic table that
 # aarch64 uses. seccompiler 0.5's tables predate them.
@@ -49,40 +57,40 @@ def fail(msg):
     sys.exit(1)
 
 
-def find_tables():
-    try:
-        out = subprocess.run(
-            ["cargo", "metadata", "--offline", "--format-version", "1"],
-            cwd=ROOT, check=True, capture_output=True, text=True,
-        ).stdout
-    except (OSError, subprocess.CalledProcessError) as e:
-        fail(f"cargo metadata --offline failed ({e}); build the workspace first, or pass --tables")
-    for p in json.loads(out)["packages"]:
-        if p["name"] == "seccompiler":
-            return os.path.join(os.path.dirname(p["manifest_path"]), "src", "syscall_table")
-    fail("seccompiler is not in the cargo metadata; is melt-runtime still using it?")
-
-
-def table(path):
-    with open(path) as fh:
-        t = {n: int(v) for n, v in re.findall(r'\("(\w+)", (\d+)\)', fh.read())}
-    if not t:
-        fail(f"no syscall numbers found in {path}")
-    for n, v in LATE.items():
-        t.setdefault(n, v)
-    return t
-
-
-def load_profile(path):
+def pinned(path, sha):
     with open(path, "rb") as fh:
         raw = fh.read()
     digest = hashlib.sha256(raw).hexdigest()
-    if digest != PROFILE_SHA256:
-        fail(f"{path} has sha256 {digest}, not the pinned {PROFILE_SHA256}")
+    if digest != sha:
+        fail(f"{path} has sha256 {digest}, not the pinned {sha}")
     return json.loads(raw)
 
 
-def generate(profile, tables_dir):
+def read_tables(tables_dir):
+    out = {}
+    for arch, _ in ARCHES:
+        path = os.path.join(tables_dir, f"{arch}.rs")
+        with open(path) as fh:
+            t = {n: int(v) for n, v in re.findall(r'\("(\w+)", (\d+)\)', fh.read())}
+        if not t:
+            fail(f"no syscall numbers found in {path}")
+        for n, v in LATE.items():
+            t.setdefault(n, v)
+        out[arch] = dict(sorted(t.items()))
+    return out
+
+
+def refresh_numbers(tables_dir):
+    doc = {"source": NUMBERS_SOURCE, **read_tables(tables_dir)}
+    text = json.dumps(doc, indent=1, sort_keys=True) + "\n"
+    with open(NUMBERS, "w") as fh:
+        fh.write(text)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    print(f"wrote {os.path.relpath(NUMBERS, ROOT)}, sha256 {digest}")
+    print("pin it: set NUMBERS_SHA256 in this script, and the hash in melt/docs/design/runtime.md")
+
+
+def generate(profile, numbers):
     groups = profile["syscalls"]
     main = groups[0]
     if main["action"] != "SCMP_ACT_ALLOW" or main.get("args") or main.get("includes") or main.get("excludes"):
@@ -94,7 +102,6 @@ def generate(profile, tables_dir):
 
     lists = []
     for arch, tags in ARCHES:
-        numbers = table(os.path.join(tables_dir, f"{arch}.rs"))
         for_arch = [
             n
             for g in groups
@@ -104,7 +111,8 @@ def generate(profile, tables_dir):
             for n in g["names"]
         ]
         wanted = sorted(set(main["names"] + kernel48 + chroot + for_arch))
-        rows = "\n".join(f'    ("{n}", {numbers[n]}),' for n in wanted if n in numbers)
+        nums = numbers[arch]
+        rows = "\n".join(f'    ("{n}", {nums[n]}),' for n in wanted if n in nums)
         lists.append(
             f"/// The allowed system calls on {arch}, by name and number.\n"
             f'#[cfg(target_arch = "{arch}")]\n'
@@ -124,11 +132,12 @@ def generate(profile, tables_dir):
 //! Do not edit it by hand: `scripts/ci-gates.sh` runs the generator with `--check`.
 //!
 //! What is taken: the unconditional allow group, the group allowed on kernels from 4.8, the group for this
-//! architecture, and `chroot`, the only capability-gated group whose capability (`CAP_SYS_CHROOT`) melt keeps. Numbers
-//! come from seccompiler's generated tables, plus the four `*xattrat` calls of Linux 6.13 (463 to 466), which those
-//! tables predate. Names with no number on the architecture (32-bit compat calls such as `fcntl64`) are left out,
-//! because no such system call exists there. `socket`, `personality`, `clone`, and `clone3` carry conditions and live
-//! in `seccomp.rs`. See `docs/design/runtime.md`.
+//! architecture, and `chroot`, the only capability-gated group whose capability (`CAP_SYS_CHROOT`) melt keeps.
+//! Numbers come from the vendored `seccomp/syscall-numbers.json`: seccompiler's generated tables, plus the four
+//! `*xattrat` calls of Linux 6.13 (463 to 466), which those tables predate. Names with no number on the
+//! architecture (32-bit compat calls such as `fcntl64`) are left out, because no such system call exists there.
+//! `socket`, `personality`, `clone`, and `clone3` carry conditions and live in `seccomp.rs`. See
+//! `docs/design/runtime.md`.
 """
     body = "\n".join(lists)
     tail = f"""
@@ -173,10 +182,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--profile", default=PROFILE)
-    ap.add_argument("--tables")
+    ap.add_argument("--refresh-numbers", action="store_true")
+    ap.add_argument("--tables", help="seccompiler's src/syscall_table directory, for --refresh-numbers")
     args = ap.parse_args()
-    expected = generate(load_profile(args.profile), args.tables or find_tables())
+    if args.refresh_numbers:
+        if not args.tables:
+            fail("--refresh-numbers needs --tables DIR (seccompiler's src/syscall_table)")
+        refresh_numbers(args.tables)
+        return
+    expected = generate(pinned(PROFILE, PROFILE_SHA256), pinned(NUMBERS, NUMBERS_SHA256))
     if args.selftest:
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "seccomp_profile.rs")
