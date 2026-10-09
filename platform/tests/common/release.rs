@@ -34,6 +34,26 @@ pub fn git(repo: &Path, args: &[&str]) {
         .args(args));
 }
 
+/// Make `repo` a fresh repository with one commit tagged `tag`, and return that commit.
+///
+/// The release tool reads only the tag and its commit, and the artifact comes from `--artifact`, so a
+/// one-file tree is enough. The repository is built from nothing. It never clones or reads the
+/// checkout's own git, because CI mounts a worktree whose `.git` file names a host path that does not
+/// exist inside the CI container.
+pub fn tagged_repo(repo: &Path, tag: &str) -> String {
+    std::fs::create_dir_all(repo).unwrap();
+    git(repo, &["init", "-q"]);
+    std::fs::write(repo.join("README"), "release test\n").unwrap();
+    git(repo, &["add", "README"]);
+    git(repo, &["commit", "-q", "-m", "one"]);
+    git(repo, &["tag", tag]);
+    let head = run(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"]));
+    String::from_utf8(head.stdout).unwrap().trim().to_string()
+}
+
 /// A P-256 release key made by openssl at `path`, owner-only.
 pub fn openssl_key(path: &Path) -> PathBuf {
     run(Command::new("openssl")

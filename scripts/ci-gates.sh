@@ -2,14 +2,13 @@
 # The monorepo's gates in one command.
 #
 #   scripts/ci-gates.sh fast   lints, doc checks, formatting, clippy, cargo check (default)
-#   scripts/ci-gates.sh ci     fast, plus the integration tests (run in the CI image)
+#   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
 # Each step prints its name. The script stops at the first failure and exits
-# non-zero. `.forgectl.yaml` sets `fast` as the forgectl CI command for now.
-# A follow-up switches it to `ci` once trunk carries the nested_containers
-# capability and the Docker-in-Docker image, because forgectl reads the CI
-# definition from trunk.
+# non-zero. `.forgectl.yaml` sets `ci` as the forgectl CI command. It runs in
+# the CI image under the nested_containers capability, so Docker comes from the
+# image's own inner dockerd (ci/docker-entrypoint.sh).
 #
 # `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
 # anomaly/. Those tests never skip: Postgres comes from melt-runtime's testpg on

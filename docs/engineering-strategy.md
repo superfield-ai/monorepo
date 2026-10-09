@@ -147,11 +147,11 @@ Rules that keep the loop honest:
 
 ### What CI evidence covers
 
-Decided by the owner on 9 October 2026: CI runs Docker in Docker. Today the forgectl CI command is still `scripts/ci-gates.sh fast`. It runs lints, doc checks, formatting, clippy, and `cargo check`, and no test at all. Every CI pass recorded so far covers only those. Integration tests run only on the developer's host.
+Decided by the owner on 9 October 2026: CI runs Docker in Docker. The forgectl CI command is `bash scripts/ci-gates.sh ci`, set by `ci-switch-to-ci-mode`. It landed in two steps, because forgectl reads the CI definition from trunk ("Config on trunk first" in section 5). `ci-runs-integration-tests` put the `nested_containers` capability, the `ci-images` cache, the Docker-in-Docker image, and the `ci` mode on trunk. `ci-switch-to-ci-mode` then switched the command from `fast` to `ci`.
 
-The change lands in two steps, because forgectl reads the CI definition from trunk ("Config on trunk first" in section 5). `ci-runs-integration-tests` puts the `nested_containers` capability, the `ci-images` cache, the Docker-in-Docker image, and the `ci` mode on trunk, and keeps `fast` as the command. A follow-up feature switches the command to `bash scripts/ci-gates.sh ci`. The rest of this subsection takes effect with that follow-up. Until it merges, CI evidence covers the fast gates only.
+CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only. They cover lints, doc checks, formatting, clippy, and `cargo check`, and no test at all. Integration tests then ran only on the developer's host.
 
-Once the follow-up lands, the forgectl CI command is `bash scripts/ci-gates.sh ci`. It runs everything `fast` runs, then:
+The `ci` command runs everything `fast` runs, then:
 
 - `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`. That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, and the CCSD daemon tests.
 - `platform/tests/git_roundtrip.sh`.
@@ -173,7 +173,7 @@ What CI does not cover, and why:
 
 The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests across 112 test binaries and found one test red on trunk: melt-runtime's `no_source_points_at_a_host_postgres` matched `5432` inside test data in `melt-telemetry` and `melt-cli`. The test data was changed and the guard was left as it is. Nothing is skipped by name.
 
-Evidence stays advisory, because flowd runs under the developer's uid. `ci.require_test_evidence` stays `false` until a trunk CI run under forgectl has recorded nonzero counts, which first happens after the follow-up.
+Evidence stays advisory, because flowd runs under the developer's uid. `ci.require_test_evidence` stays `false` until a trunk CI run under forgectl has recorded nonzero counts.
 
 ### Roles
 
@@ -214,7 +214,7 @@ What the first run taught, and how to repeat it:
 
 ### Running the loop unattended
 
-Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all built, so `workctl` may now drive this repository. One feature, `platform-discovery-document`, went from claim to a local merge through `workctl work` with CI and review passing. Evidence is advisory, because flowd runs under the developer's uid. At the time CI reported no test counts. It will once the follow-up to `ci-runs-integration-tests` switches the command to `ci`, as section 4 describes under "What CI evidence covers". How to run it:
+Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all built, so `workctl` may now drive this repository. One feature, `platform-discovery-document`, went from claim to a local merge through `workctl work` with CI and review passing. Evidence is advisory, because flowd runs under the developer's uid. At the time CI reported no test counts. It does since `ci-switch-to-ci-mode`, as section 4 describes under "What CI evidence covers". How to run it:
 
 - **Binaries.** Build all three from ctl trunk with a bare `cargo build --release` in ctl. The last build was ctl commit `3359f70`.
 - **flowd.** It runs as the systemd user unit `~/.config/systemd/user/flowd.service` with `Restart=always`. Enable linger so it survives logout.

@@ -27,7 +27,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use common::ccsd::Ccsd;
-use common::release::{git, openssl_key, openssl_sha256, openssl_verifies, release_tool, run};
+use common::release::{
+    openssl_key, openssl_sha256, openssl_verifies, release_tool, run, tagged_repo,
+};
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{TestPg, USER};
@@ -245,26 +247,13 @@ fn install_verified_sf(doc: &Value, into: &Dir) -> PathBuf {
 
 #[test]
 fn m1_onboarding_end_to_end() {
-    // ---- 1. A signed release from a tagged throwaway clone ----
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // ---- 1. A signed release from a tagged throwaway repository ----
     let work = Dir::new("work");
-    let clone = work.join("clone");
-    run(Command::new("git")
-        .args(["clone", "-q", "--depth", "1", "--no-tags"])
-        .arg(format!("file://{}", root.display()))
-        .arg(&clone));
-    git(&clone, &["tag", &format!("platform/v{VERSION}")]);
-    let head = String::from_utf8(
-        run(Command::new("git")
-            .arg("-C")
-            .arg(&clone)
-            .args(["rev-parse", "HEAD"]))
-        .stdout,
-    )
-    .unwrap();
+    let repo = work.join("repo");
+    let head = tagged_repo(&repo, &format!("platform/v{VERSION}"));
     let key = openssl_key(&work.join("release.pem"));
     let release_dir = work.join("release");
-    let made = release_tool(&clone, VERSION, &key, &release_dir);
+    let made = release_tool(&repo, VERSION, &key, &release_dir);
     assert!(
         made.status.success(),
         "{}",
@@ -273,7 +262,7 @@ fn m1_onboarding_end_to_end() {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(release_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["tag"], format!("platform/v{VERSION}"));
-    assert_eq!(manifest["commit"], head.trim());
+    assert_eq!(manifest["commit"], head);
 
     // ---- 2. Platform on Postgres, serving the release ----
     let pg = melt_runtime::testpg::start();

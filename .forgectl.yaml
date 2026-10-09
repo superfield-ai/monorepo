@@ -5,7 +5,7 @@ plan_path: ''
 arbiter: ''
 peers: []
 ci:
-  command: 'bash scripts/ci-gates.sh fast'
+  command: 'bash scripts/ci-gates.sh ci'
   capabilities: ['network', 'nested_containers']
   cache:
     - name: cargo-registry
