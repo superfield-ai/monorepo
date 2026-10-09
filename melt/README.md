@@ -6,7 +6,7 @@ A reference implementation of a business application that owns its whole stack, 
 
 ## Why
 
-Agents make software cheap to write. A vendor dependency now costs more than it saves. melt keeps protocols (OCI, OTLP, W3C Trace Context, HTTP/1.1) and drops vendors (Docker, Vault, Datadog, Redis, axum). Sibling superfield repos such as [fastenv](../fastenv), [ccsd](../ccsd), and [ctl](../ctl) live in the same monorepo as melt but are never linked: melt speaks their protocols and rewrites the slice it needs. A gap in a sibling is filed as a feature in the sibling's plan group, not worked around in melt and not sent as a pull request. See the [strategy](../docs/engineering-strategy.md).
+Agents make software cheap to write. A vendor dependency now costs more than it saves. melt keeps protocols (OCI, OTLP, W3C Trace Context, HTTP/1.1) and drops vendors (Docker, Vault, Datadog, Redis, axum). Sibling Superfield products such as [fastenv](../fastenv), [ccsd](../ccsd), [anomaly](../anomaly), and [wham](../wham) live in the same monorepo as melt. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`. Where no library fits, melt speaks the sibling's protocol and rewrites the slice it needs. A gap in a sibling is filed as a feature in the sibling's plan group, not worked around in melt and not sent as a pull request. See the [strategy](../docs/engineering-strategy.md).
 
 ## Crates
 

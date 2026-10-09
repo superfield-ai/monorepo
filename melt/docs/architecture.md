@@ -12,13 +12,13 @@
 
 ## Pattern sources
 
-Sibling repos are read, not linked. melt takes their designs and rewrites what it needs.
+Melt may depend on Superfield libraries and utilities that `scripts/product-deps.toml` allows (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Today that is `anomaly`, and `wham` for the demo. For the other sources below, melt reads their designs and rewrites what it needs.
 
 | Crate | Pattern source | What melt keeps | What melt drops |
 |---|---|---|---|
 | `melt-runtime` | fastenv | OCI images, per-task isolation, resource limits | Firecracker microVMs, jailer, eBPF host monitoring |
 | `melt-cred` | ccsd | leases, revocation, audit, approval | multi-process guards, remote identity, out-of-band leak monitoring |
-| `melt-telemetry` (adapter) | anomaly (`anomaly/crates/anomaly`, includes the probes) | OTLP, external probes | the `anomaly` crate, the only sibling link Melt may make |
+| `melt-telemetry` (adapter) | anomaly (`anomaly/crates/anomaly`, includes the probes) | OTLP, external probes | nothing: melt imports the `anomaly` crate, an allowed link |
 | `melt-flow` | ctl flowd and workctl | the wire protocol, so workctl can drive melt | forgectl, the plan store, CI sweeps |
 | `melt-queue`, `melt-worker` | blueprint rules | every rule as a test | rules that do not fit, listed with a reason |
 
@@ -41,7 +41,7 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | `melt-quic` | built | Internal transport on quinn and rustls with mutual TLS, trace context on every stream, and streaming bodies. |
 | `melt-queue` | built | Single table Postgres task queue. |
 | `melt-worker` | built | API only worker loop and process spawning. |
-| `melt-telemetry` | partial | Tracing facade, direct Postgres exporter, and the dev loop collector (`melt-collector`: the anomaly OTLP/HTTP receiver on `melt-pg`, tenant-bound tokens, bounded retention; see `docs/loop-collector.md`). The on disk store and the cross-tier trace query are pending. |
+| `melt-telemetry` | partial | Postgres is the telemetry store (owner decision, 9 October 2026, in [decisions.md](decisions.md)). Tracing facade and a direct exporter into the `episodes` schema on `melt-pg`. The cross-tier trace query (`store::trace_query`, `melt telemetry trace`) reads that schema. The dev loop collector, `melt-collector`, is the `anomaly` OTLP/HTTP receiver on `melt-pg`. It takes OTLP traces and logs from `workctl`, `flowd`, and CI containers and writes them into the same `episodes` schema, with tenant-bound tokens and bounded retention. It is not a second store. The deployment is in `docs/loop-collector.md` at the monorepo root. |
 | `melt-probe` | partial | Probe core. API, HTTP, and Chromium transports are pending. |
 | `melt-etl` | built | Journaled resumable ingestion with an IMAP adapter. |
 | `melt-ui` | stub | Server driven UI and HTML rendering are pending. |

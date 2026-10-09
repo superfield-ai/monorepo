@@ -17,7 +17,7 @@ These are never rewritten in melt. Not as a milestone, not as an experiment. Eac
 | `pbkdf2` | SCRAM-SHA-256 key derivation for Postgres auth (`melt-pg`). Also a reviewed construction, so not hand-written. |
 | `argon2` | recovery backup code hashing. |
 
-Small pieces near cryptography are written in melt, not imported: zeroize-on-drop, base64url, BIP-39 wordlist and checksum, Laplace noise, token buckets, JWT encoding.
+Well-known utilities near cryptography are bought, never rewritten: `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj` (owner decision, 9 October 2026, `docs/decisions.md`). Melt currently writes the BIP-39 wordlist and checksum, Laplace noise, token buckets, and JWT encoding. The blueprint forbids a general JWT library, so the thin pinned token layer stays written in melt.
 
 ## Current dependencies
 

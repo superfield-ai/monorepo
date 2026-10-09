@@ -4,8 +4,8 @@
 # to the product named "core". A path dependency that leaves its own product must
 # be listed here. The default is that products link nothing from each other.
 #
-# Melt owns its runtime stack and speaks sibling protocols instead of linking
-# sibling crates. Wham is the one named exception, for the example renderer.
+# Melt may depend on Superfield libraries and utilities (owner decision,
+# 9 October 2026, melt/docs/decisions.md). Each allowed link is listed here.
 # See docs/engineering-strategy.md, section 3.
 
 # Nothing may depend on platform. It is proprietary and the rest is MIT or

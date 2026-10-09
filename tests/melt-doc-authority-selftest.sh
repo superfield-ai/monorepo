@@ -8,8 +8,8 @@
 #              replaced, or used only as an import format still pass;
 #   direction — the engineering plan claiming to change plan.md, a "decisions
 #              forced" heading, a decision with no decisions.md entry, a
-#              decision that does not cite decisions.md, a removed pending
-#              entry, and a dangling decisions.md date each fail;
+#              decision that does not cite decisions.md, a removed owner
+#              entry, a pending claim with no entry, and a dangling decisions.md date each fail;
 #   vendor   — a dropped vendor named as a target, as an adopted dependency,
 #              or as a deps.md row each fail, and a vendor added to the plan.md
 #              table is caught (the list is read, not hard-coded);
@@ -92,7 +92,8 @@ PY
 # Zero-assertions guard: the anchors the mutations rely on exist in the live tree.
 grep -F "## 2. Where the blueprint meets Melt's direction" melt/docs/engineering-plan.md >/dev/null
 grep -F "## What melt replaces" melt/docs/plan.md >/dev/null
-grep -F "## 2026-09-29: PostgreSQL is a named exception (owner confirmation pending)" melt/docs/decisions.md >/dev/null
+grep -F "## 2026-10-09: PostgreSQL is a named exception" melt/docs/decisions.md >/dev/null
+grep -F "## 2026-10-09: Melt buys well-known utilities" melt/docs/decisions.md >/dev/null
 
 # --- positive ---------------------------------------------------------------
 
@@ -128,9 +129,17 @@ run_case decided-wrong-topic fail \
   'rw(eplan, lambda s: s.replace(SEC2, SEC2 + "\n**Melt adds a GraphQL edge.** The owner decided this on 9 October 2026 (`docs/decisions.md`).\n", 1))' \
   'FAIL  engineering-plan.md:[0-9]+ claims a direction change with no matching owner entry in decisions.md \(dates cited: 2026-10-09\)'
 
-run_case pending-entry-removed fail \
-  'rw(decisions, lambda s: re.sub(r"^## 2026-09-29: PostgreSQL is a named exception \(owner confirmation pending\)\n.*?(?=^## )", "", s, count=1, flags=re.M | re.S))' \
+run_case confirmed-entry-removed fail \
+  'rw(decisions, lambda s: re.sub(r"^## 2026-10-09: PostgreSQL is a named exception\n.*?(?=^## |\Z)", "", s, count=1, flags=re.M | re.S))' \
+  "FAIL  engineering-plan.md:[0-9]+ claims a direction change with no matching owner entry in decisions.md \(dates cited: 2026-10-09\): 'The owner decided this on 9 October 2026"
+
+run_case pending-claim-no-entry fail \
+  'rw(eplan, lambda s: s.replace(SEC2, SEC2 + "\n**melt-search is the full-text index.** Owner confirmation pending (`docs/decisions.md`, 2026-09-29).\n", 1))' \
   "FAIL  engineering-plan.md:[0-9]+ claims a direction change with no matching owner entry in decisions.md \(dates cited: 2026-09-29\): 'Owner confirmation pending"
+
+run_case owner-entry-removed fail \
+  'rw(decisions, lambda s: re.sub(r"^## 2026-10-09: Melt buys well-known utilities\n.*?(?=^## |\Z)", "", s, count=1, flags=re.M | re.S))' \
+  "FAIL  engineering-plan.md:[0-9]+ claims a direction change with no matching owner entry in decisions.md \(dates cited: 2026-10-09\): 'The owner decided this on 9 October 2026"
 
 run_case dangling-decisions-date fail \
   'rw(eplan, lambda s: s.replace(SEC2, SEC2 + "\nSee `docs/decisions.md`, 2026-01-15, for the reasoning.\n", 1))' \
