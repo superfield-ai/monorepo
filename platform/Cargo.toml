@@ -38,3 +38,5 @@ uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
 melt-runtime = { path = "../melt/crates/melt-runtime" }
+# A websocket client for the Chrome DevTools Protocol, so a test drives a real browser.
+tungstenite = "0.29.0"
