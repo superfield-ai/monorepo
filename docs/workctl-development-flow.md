@@ -100,6 +100,18 @@ cargo release-all
 scripts/check-release.sh
 ```
 
+If that merge completed a plan group, `merge-feature` prints a `release:`
+line naming the group and the tag command; `show-plan` keeps listing it
+under `RELEASE DUE` until the tag exists on trunk. Cut it then
+(`AGENTS.md`, "Cutting a release tag"):
+
+```sh
+./target/release/forgectl release-tag <group> <YYYY.MM.DD> --sha <commit>
+# or, on a node whose flowd withholds the push credential:
+git tag -a <group>/v<YYYY.MM.DD> <commit> -m "<group>: <YYYY.MM.DD>"
+./target/release/forgectl backup
+```
+
 ## How the file is kept honest
 
 - `tests/workflow_convert_command.rs` converts `flows/monorepo-development.yaml`

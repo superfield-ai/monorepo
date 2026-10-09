@@ -869,6 +869,9 @@ fn flags_from(config: &forge_core::config::Config) -> forge_core::config::Overri
 pub struct BackupReport {
     branch: String,
     outcome: forge_git::PushOutcome,
+    /// `release-tag-cadence`: how many `<group>/v*` tags went with trunk,
+    /// or why they did not.
+    tags: Option<Result<usize, String>>,
     /// A pending push record (from a merge that landed locally without
     /// pushing) was cleared by this push.
     cleared: bool,
@@ -879,11 +882,19 @@ impl BackupReport {
     /// words rather than summarising them — "push failed" alone leaves the
     /// operator to re-run git by hand just to find out why.
     pub fn message(&self) -> String {
+        let tags = match &self.tags {
+            Some(Ok(0)) | None => String::new(),
+            Some(Ok(n)) => format!("; {n} release tag(s) pushed"),
+            Some(Err(why)) => format!("; release tags not pushed: {why}"),
+        };
         match &self.outcome {
             forge_git::PushOutcome::Pushed if self.cleared => {
-                format!("pushed origin/{}; the pending push is cleared", self.branch)
+                format!(
+                    "pushed origin/{}; the pending push is cleared{tags}",
+                    self.branch
+                )
             }
-            forge_git::PushOutcome::Pushed => format!("pushed origin/{}", self.branch),
+            forge_git::PushOutcome::Pushed => format!("pushed origin/{}{tags}", self.branch),
             forge_git::PushOutcome::NoRemote => format!(
                 "no 'origin' remote configured — nothing to push {} to",
                 self.branch
@@ -963,6 +974,7 @@ pub fn backup(db: &Database, branch: Option<String>) -> BackupReport {
     };
     // A pushed trunk settles a landing whose push was pending.
     let mut cleared = false;
+    let mut tags = None;
     if matches!(outcome, forge_git::PushOutcome::Pushed) && branch == trunk {
         if let Some((pending_trunk, _, _)) = forge_git::pending_push() {
             if pending_trunk == branch {
@@ -970,11 +982,39 @@ pub fn backup(db: &Database, branch: Option<String>) -> BackupReport {
                 cleared = true;
             }
         }
+        // `release-tag-cadence`: trunk's release tags travel with trunk. A
+        // tag cut by hand on a node whose flowd withholds the push credential
+        // (AGENTS.md, "Cutting a release tag") reaches the remote here.
+        let remote = if arbiter.is_empty() { "origin" } else { arbiter.as_str() };
+        tags = Some(push_release_tags(remote, &branch));
     }
     BackupReport {
         branch,
         outcome,
+        tags,
         cleared,
+    }
+}
+
+/// Push every local `<group>/v*` tag reachable from `trunk` to `remote`,
+/// each by its fully qualified refspec (never `--tags`, never a glob git
+/// could read as something else). Returns how many were sent.
+pub fn push_release_tags(remote: &str, trunk: &str) -> Result<usize, String> {
+    let tags = crate::release_tags_on(trunk);
+    if tags.is_empty() {
+        return Ok(0);
+    }
+    let refspecs: Vec<String> = tags
+        .iter()
+        .map(|t| format!("refs/tags/{t}:refs/tags/{t}"))
+        .collect();
+    let mut args: Vec<&str> = vec!["push", remote];
+    args.extend(refspecs.iter().map(String::as_str));
+    let push = forge_git::run("git", &args);
+    if push.exit_ok {
+        Ok(tags.len())
+    } else {
+        Err(push.stderr.trim().to_string())
     }
 }
 

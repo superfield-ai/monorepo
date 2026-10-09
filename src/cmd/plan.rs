@@ -679,7 +679,24 @@ pub(super) fn execute(
                         })
                     })
                     .collect();
+                let release_due: Vec<serde_json::Value> = crate::release_due_groups(db, &trunk)
+                    .into_iter()
+                    .map(|g| {
+                        serde_json::json!({
+                            "group": g,
+                            "sha": crate::release_sha_for(db, &g),
+                            "command": format!(
+                                "forgectl release-tag {g} {}{}",
+                                crate::release_calver(now),
+                                crate::release_sha_for(db, &g)
+                                    .map(|s| format!(" --sha {s}"))
+                                    .unwrap_or_default()
+                            ),
+                        })
+                    })
+                    .collect();
                 let out = serde_json::json!({
+                    "release_due": release_due,
                     "summary": {
                         "features_total": total,
                         "features_done": done,
@@ -731,6 +748,22 @@ pub(super) fn execute(
                     trunk,
                     dirty.len()
                 );
+            }
+
+            // `release-tag-cadence`: a complete group with no `<group>/v*`
+            // tag on trunk is a release nobody cut. Named here, with the
+            // command, because this is the view read first; never cut here.
+            let release_due = crate::release_due_groups(db, &trunk);
+            if !release_due.is_empty() {
+                println!();
+                println!(
+                    "RELEASE DUE ({} complete group(s) without a release tag on {})",
+                    release_due.len(),
+                    trunk
+                );
+                for line in crate::release_reminder_lines(db, &trunk, &release_due, now) {
+                    println!("  {line}");
+                }
             }
 
             println!();

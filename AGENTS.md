@@ -75,6 +75,45 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   says so outright: building it is the operator's job. The merge is the moment
   it matters, and nothing downstream of the merge will remind you.
 
+### Cutting a release tag
+
+- The cadence is one tag per plan group, cut when the merge that completes
+  the group lands and the release binaries above are promoted. ctl had
+  `forgectl release-tag` for a week and no tags, because nothing said when;
+  this is when.
+- The tag is `<group>/v<version>`. The version is the date the tag is cut,
+  `YYYY.MM.DD`; a second tag of the same group on one day appends `.1`,
+  then `.2`. Nothing semantic: a plan group is a unit of delivered work, and
+  the day it landed is what anyone comparing two tags wants to know.
+- The tag points at the branch head of the group's last merged feature — the
+  exact commit its recorded CI run tested, on trunk through the merge. When
+  no branch head was recorded, the feature's merge commit stands in.
+- The command, with its preconditions:
+  ```sh
+  forgectl release-tag <group> <version> --sha <commit>
+  ```
+  flowd pushes the tag only when a run of that group's gate is recorded
+  green for that commit and hash (`sync-all` records the group with every
+  run), the commit is reachable from trunk, the node has a `push:`
+  credential, and `policy.yaml` grants `release-tag` to the caller. It
+  refuses otherwise, by name, and tags nothing. Promote the release binaries
+  before cutting, so the tag names a state the dogfood build has run.
+- The loop tells you when: `merge-feature` prints a `release:` line for each
+  group the merge completed that has no `<group>/v*` tag on trunk, and
+  `show-plan` lists every such group under `RELEASE DUE`, each with the
+  command. Neither cuts the tag.
+- **On this node** flowd withholds the push credential from its `legacy_uid`
+  listener (see `ctl-flowd-legacy-uid-no-push` in the plan), so
+  `release-tag` here fails before pushing. The documented fallback is the
+  same tag cut by hand and pushed by `forgectl backup`, which sends trunk's
+  `<group>/v*` tags with trunk:
+  ```sh
+  git tag -a <group>/v<version> <commit> -m "<group>: <version>"
+  ./target/release/forgectl backup
+  ```
+  The first tags for the groups completed before this cadence existed were
+  cut this way on 2026-10-09.
+
 ### Promoting workctl and flowd
 
 - `workctl` and `flowd` are promoted by the same command as forgectl, and

@@ -113,6 +113,56 @@ fn a_backup_that_reaches_origin_exits_zero() {
 /// A push that never happened exits non-zero, so a script can branch on it
 /// instead of grepping stdout for a phrase. This is the case the plugin prompt
 /// could only handle by asking an agent to read git's output and judge.
+/// `release-tag-cadence`: trunk's `<group>/v*` tags travel with trunk, each
+/// by its own refspec; other tags stay local.
+#[test]
+fn a_backup_pushes_trunks_release_tags_with_it() {
+    let root = scratch("release-tags");
+    let repo = repo_with_commit(&root);
+    let origin = root.join("origin.git");
+    sh(&repo, &format!("git init -q --bare {}", origin.display()));
+    sh(
+        &repo,
+        &format!("git remote add origin {}", origin.display()),
+    );
+    sh(
+        &repo,
+        "git tag web/v2026.10.09 && git tag api/v1.2.0 && git tag scratch-note",
+    );
+
+    let out = backup_in(&repo, &root.join("proj.plan"), &[]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("2 release tag(s) pushed"),
+        "stdout:\n{stdout}"
+    );
+
+    // Read the bare repository's refs directly: what landed is what it holds.
+    let remote_tags = Command::new("git")
+        .args(["-C", origin.to_str().unwrap(), "for-each-ref", "refs/tags"])
+        .output()
+        .unwrap();
+    let listed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&remote_tags.stdout),
+        String::from_utf8_lossy(&remote_tags.stderr)
+    );
+    assert!(listed.contains("refs/tags/web/v2026.10.09"), "{listed}");
+    assert!(listed.contains("refs/tags/api/v1.2.0"), "{listed}");
+    assert!(
+        !listed.contains("scratch-note"),
+        "a plain tag is not a release: {listed}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_backup_with_no_origin_exits_non_zero_and_says_why() {
     let root = scratch("no-origin");
