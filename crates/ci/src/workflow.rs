@@ -181,7 +181,8 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
         let raw = crate::capacity::observe_raw(request.work_root, request.work_root);
         let usable = crate::capacity::usable_from_raw(&raw, &crate::capacity::Headroom::default());
         let reserved = crate::capacity::current_reserved(request.slot_dir, &disk_dir);
-        crate::capacity::can_admit(&est, &usable, &reserved)?;
+        let holders = crate::capacity::disk_holders_now(&disk_dir);
+        crate::capacity::can_admit_with_holders(&est, &usable, &reserved, Some(&holders))?;
     }
     let slot = match crate::slots::acquire_with_reservation(
         request.slot_dir,

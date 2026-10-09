@@ -283,7 +283,10 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
             .join("capacity")
             .join("disk");
         let reserved = crate::capacity::current_reserved(req.slot_dir, &disk_dir);
-        if let Err(reason) = crate::capacity::can_admit(&estimate, &usable, &reserved) {
+        let holders = crate::capacity::disk_holders(&disk_dir, req.now);
+        if let Err(reason) =
+            crate::capacity::can_admit_with_holders(&estimate, &usable, &reserved, Some(&holders))
+        {
             capacity_reasons.push(format!("{}: {reason}", job.step.id));
             continue;
         }
@@ -335,7 +338,13 @@ pub fn run_once(req: &WorkerRequest) -> Result<WorkerOutcome, String> {
                 .join("capacity")
                 .join("disk");
             let reserved = crate::capacity::current_reserved(req.slot_dir, &disk_dir);
-            if let Err(reason) = crate::capacity::can_admit(&estimate, &usable, &reserved) {
+            let holders = crate::capacity::disk_holders(&disk_dir, req.now);
+            if let Err(reason) = crate::capacity::can_admit_with_holders(
+                &estimate,
+                &usable,
+                &reserved,
+                Some(&holders),
+            ) {
                 forge_core::plan::git::delete_ref(
                     req.plan_store,
                     &claim_ack::claim_ref(req.self_node, &job.job_id),
