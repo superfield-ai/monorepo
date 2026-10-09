@@ -34,7 +34,7 @@ Each row is the **single canonical owner** of its design topic.
 | Implementation evidence, proven gaps, production delivery order | [`architecture-status.md`](architecture-status.md) | canonical |
 | The committed workctl development flow for this repo: registration, dry run, bounded work, host gates, promotion | [`workctl-development-flow.md`](workctl-development-flow.md) | adopted |
 | Vendor credential sources: config file, file/vault/ccsd kinds, per-run fetched logins | [`technical/credential-sources.md`](technical/credential-sources.md) | decision record |
-| flowd v2 transport, authority, durability and protected push (target contract) | [`flowd-transports.md`](flowd-transports.md) | revised proposal — target behaviour, not current daemon |
+| flowd v2 transport, authority, durability and protected push (target contract) | [`flowd-transports.md`](flowd-transports.md) | revised proposal — target behaviour, not current daemon; amended 2026-10-09 to permit bounded namespaced context operations |
 | flowd v2 single production carrier (gRPC over TLS) | [`flowd-transports-comparison.md`](flowd-transports-comparison.md) | decision record on top of `flowd-transports.md` |
 | flowd daemon specification (protocol, gate authority, secrets, egress, install) | [`technical/daemon.md`](technical/daemon.md) | definitive |
 | flowd daemon lifecycle (lazy spawn; amends `daemon.md` §9) | [`technical/lazy-spawn.md`](technical/lazy-spawn.md) | definitive |
@@ -46,8 +46,8 @@ Each row is the **single canonical owner** of its design topic.
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
 | Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
 | Phase-2 delivery plan (this repo's working roadmap) | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) | plan, proposed |
-| contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl |
-| contextctl target architecture (JSONL authority, channels, projections, durable operations and application profiles) | [`contextctl/architecture.md`](contextctl/architecture.md) | proposal — implementation design and explicit flowd extensions, not current behavior |
+| contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl; §17 maps R1–R10/O1–O9 to plan features (amended 2026-10-09) |
+| contextctl target architecture (JSONL authority, channels, projections, durable operations and application profiles) | [`contextctl/architecture.md`](contextctl/architecture.md) | proposal — implementation design and explicit flowd extensions, not current behavior; §15 module boundaries (amended 2026-10-09) |
 
 Where a canonical document points to a precise section for a subtopic, that
 anchor is part of the contract. Code and ledger handoffs reference

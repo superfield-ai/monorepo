@@ -939,6 +939,53 @@ when the response is lost. If later ref changes prevent a conclusive result,
 report uncertainty. Never blindly re-run a possibly completed privileged action
 or declare success because the client retried.
 
+### 2026-10-09 Amendment: Bounded namespaced context operations
+
+Owner: `ctx-contract-alignment`. Status: proposal — permits an extension; it
+does not describe behavior the daemon has today.
+
+**What stands.** The review decision above — "Reserve capacity and admit, or
+immediately return busy", no durable pending execution queue, no workflow DAG
+scheduler — is unchanged for everything this paper covers today: CI execution
+attempts, protected ref updates, work selection and retry ownership stay with
+workctl and forgectl, and a full node still returns `RESOURCE_EXHAUSTED` rather
+than queueing a build. The execution-attempt lifecycle in §7.1, its evidence,
+its leases and its receipts are not reinterpreted by anything below.
+
+**What is permitted.** The [contextctl PRD](contextctl/prd.md#101-flowd-managed-context-operations)
+requires durable context operations — retrieval, compaction, update,
+distillation, challenge — that span steps and process lifetimes. flowd may host
+these as a **separate, namespaced, bounded operation facility**
+([architecture §7](contextctl/architecture.md#7-flowd-managed-operations)):
+
+- Every operation belongs to one context namespace and is admitted under that
+  namespace's declared limits — operation count, concurrency, retry and cost
+  budgets. Busy admission refuses; it never silently drops accepted work. A
+  bounded per-namespace set of admitted, durably recorded operations is not the
+  general pending queue the decision table rejects.
+- Operation state is flowd's, recorded with the same atomic file-per-object
+  checkpointing as the 2026-09-14 amendment, under its own operation root, with
+  leases, fencing tokens, explicit cancellation and crash recovery. contextctl
+  owns operation definitions, input snapshots and publication acceptance; it
+  never acquires the runtime guard in the opposite order (architecture §7.2).
+- Steps run through the same executor and confinement path as execution
+  attempts (`forge_sandbox`), with explicitly scoped credentials and egress.
+  No step publishes knowledge by virtue of having run.
+- Clients learn the facility exists through versioned capability negotiation:
+  `GetServerInfo` advertises protocol and schema versions, backend type, custody
+  profile, supported step kinds, query capabilities and size limits; a client
+  that needs a guarantee the installation does not advertise refuses rather
+  than degrading, and a required capability is rechecked at admission.
+
+**Ownership after the amendment.** forgectl remains unaware of context
+operations and of agents. workctl is one optional executor or caller. flowd
+hosts the context service and its runtime without deciding what is relevant or
+canonical. These are the same boundaries as §5; the amendment adds a facility,
+not an owner.
+
+**Implementation status.** None. `ctx-flowd-service` and
+`ctx-operation-runtime` carry it; the PRD's §17 maps the rest.
+
 ### 8.3 Deadlines, cancellation, and concurrency
 
 Set explicit deadlines for connection establishment, TLS handshake, small RPCs,
