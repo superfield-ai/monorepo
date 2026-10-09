@@ -637,7 +637,16 @@ fn run_confined(
         std::borrow::Cow::Owned(with_env)
     };
     sweep_stopped_cost_containers();
-    match forge_sandbox::confine_retained_in(&cfg, &workdir, &mount, &[], &run_label, "sh", &args) {
+    let git_mounts = forge_sandbox::git_common_dir_mounts(&workdir);
+    match forge_sandbox::confine_retained_in(
+        &cfg,
+        &workdir,
+        &mount,
+        &git_mounts,
+        &run_label,
+        "sh",
+        &args,
+    ) {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let mut result = forge_git::run_in(&program, &argv_refs, None);

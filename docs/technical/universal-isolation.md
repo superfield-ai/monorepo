@@ -598,7 +598,10 @@ directory is always mounted at `/workspace` (`forge_sandbox::STABLE_WORKDIR`),
 for a feature worktree and for the trunk checkout alike, and host-path values
 the caller hands the container through `env` are translated to that view
 (`forge_sandbox::translate_env`). Nothing is mounted at its host path, so no
-run can share the cache under a different path.
+run can share the cache under a different path — with one read-only
+exception: a linked worktree's repository common git directory is mounted
+read-only at the host path its gitfile names, so git works inside the step
+(`ci-worktree-git-unusable-in-container`, `forge_sandbox::git_common_dir_mounts`).
 
 ### A key miss is cold, not a refusal
 

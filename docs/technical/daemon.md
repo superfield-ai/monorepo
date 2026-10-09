@@ -597,7 +597,14 @@ via `RunExecutor::run_full_env_with_grants`):
    `env` that name the host `workdir` or a path under it
    (`FORGECTL_CI_REPORT`) are rewritten to the container's view; the caller
    keeps reading them at their host paths, and the run ledger and per-run
-   log keep the host path. Commands are not rewritten. Label the container
+   log keep the host path. Commands are not rewritten. A linked worktree's
+   `.git` is a gitfile naming a host gitdir, so its repository's common git
+   directory is bind-mounted **read-only** at that host path
+   (`forge_sandbox::git_common_dir_mounts`, `ci-worktree-git-unusable-in-container`):
+   `git rev-parse HEAD`, `log`, `describe` and `clone file:///workspace`
+   work in the step and HEAD is the run's sha, while nothing in the host's
+   object store or any other worktree is writable to it; a main checkout
+   needs no extra mount. Label the container
    `flowd.run=<run-id>` (§8, crash recovery). Capture stdout and stderr
    fully.
 7. **Scrub.** For each resolved secret value, literal substring replacement

@@ -780,6 +780,61 @@ pub fn translate_env(
         .collect()
 }
 
+// --- git inside the container (`ci-worktree-git-unusable-in-container`) ---
+
+/// The read-only mounts that make `git` work against a linked worktree
+/// mounted at [`STABLE_WORKDIR`].
+///
+/// A worktree's `.git` is a *gitfile*, one line naming its private gitdir on
+/// the host (`<repo>/.git/worktrees/<name>`); that gitdir's `commondir` file
+/// names the repository's common `.git`. Neither exists inside the container
+/// when only the worktree is mounted, so every git command there fails with
+/// "fatal: not a git repository". Mounting the common directory read-only at
+/// its host path makes the gitfile resolve: `rev-parse`, `log`, `describe`
+/// and `clone file:///workspace` all read; nothing in the host's object store
+/// or any other worktree becomes writable to the step. A main checkout, whose
+/// `.git` is a directory inside the mounted workdir, needs nothing.
+///
+/// Read-only means a step cannot commit, and `git status` cannot write its
+/// index lock either — the build script's commit stamp already arrives through
+/// `FORGE_GIT_COMMIT_OVERRIDE` for that reason (`crates/core/build.rs`).
+pub fn git_common_dir_mounts(host_workdir: &Path) -> Vec<String> {
+    let gitfile = host_workdir.join(".git");
+    let Ok(meta) = std::fs::metadata(&gitfile) else {
+        return Vec::new();
+    };
+    if meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&gitfile) else {
+        return Vec::new();
+    };
+    let Some(gitdir) = text.lines().find_map(|l| l.trim().strip_prefix("gitdir:")) else {
+        return Vec::new();
+    };
+    let gitdir = {
+        let raw = PathBuf::from(gitdir.trim());
+        if raw.is_absolute() {
+            raw
+        } else {
+            host_workdir.join(raw)
+        }
+    };
+    let Ok(gitdir) = gitdir.canonicalize() else {
+        return Vec::new();
+    };
+    let common = std::fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .map(|c| gitdir.join(c.trim()))
+        .and_then(|c| c.canonicalize().ok())
+        .unwrap_or_else(|| gitdir.clone());
+    let mut mounts = vec![format!("{}:{}:ro", common.display(), common.display())];
+    if !gitdir.starts_with(&common) {
+        mounts.push(format!("{}:{}:ro", gitdir.display(), gitdir.display()));
+    }
+    mounts
+}
+
 // --- Vendor login profiles (`sandboxed-cli-login`) ---
 
 /// Where a login profile's private HOME sits inside the container.
@@ -1655,5 +1710,46 @@ mod tests {
             translate_host_path("/x/y", Path::new(""), container),
             "/x/y"
         );
+    }
+
+    /// `ci-worktree-git-unusable-in-container`: a linked worktree gets its
+    /// repository's common git directory mounted read-only at the host path
+    /// its gitfile names; a main checkout gets nothing extra.
+    #[test]
+    fn a_linked_worktree_mounts_its_common_git_dir_read_only_and_a_main_checkout_mounts_nothing() {
+        let root =
+            std::env::temp_dir().join(format!("forge-sandbox-gitmount-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |dir: &Path, script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{script}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        sh(&repo, "git init -qb main && git config user.email t@t.t && git config user.name t && echo x > f && git add -A && git commit -qm init && git worktree add -q ../wt -b feature/x main");
+        let wt = root.join("wt");
+        let mounts = git_common_dir_mounts(&wt);
+        let common = repo.join(".git").canonicalize().unwrap();
+        assert_eq!(
+            mounts,
+            vec![format!("{}:{}:ro", common.display(), common.display())]
+        );
+        assert!(
+            git_common_dir_mounts(&repo).is_empty(),
+            "a main checkout needs no extra mount"
+        );
+        assert!(
+            git_common_dir_mounts(&root).is_empty(),
+            "a plain directory needs none either"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

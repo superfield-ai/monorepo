@@ -111,6 +111,10 @@ pub fn run_step_commands(
     // container's view; the caller keeps reading them at their host paths.
     let mount = forge_sandbox::stable_workdir_mount(workdir);
     let translated_env = forge_sandbox::translate_env(&request.env, workdir, &mount.container_dir);
+    // A linked worktree's gitfile points at a host gitdir; mount the common
+    // git directory read-only so git works in the step
+    // (`ci-worktree-git-unusable-in-container`).
+    let git_mounts = forge_sandbox::git_common_dir_mounts(workdir);
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut container_bytes: Option<u64> = None;
@@ -140,7 +144,7 @@ pub fn run_step_commands(
             &sandbox_with_env,
             workdir,
             &mount,
-            &[],
+            &git_mounts,
             label,
             "sh",
             &["-c".to_string(), command.clone()],
@@ -693,6 +697,116 @@ mod tests {
                 ])
                 .output();
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `ci-worktree-git-unusable-in-container`: against a linked worktree
+    /// mounted at the stable path, `git rev-parse HEAD`, `log`, `describe`
+    /// and `clone file:///workspace` all succeed inside the step, and the
+    /// HEAD the step sees is the sha the run was recorded for. Needs an image
+    /// with git; the CI base image is the one every CI run here already has.
+    #[test]
+    fn git_works_against_a_linked_worktree_inside_the_step() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let image = "rust:1.97";
+        let present = Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !present {
+            eprintln!("skipping: {image} is not installed");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("flowd-git-in-step-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |dir: &Path, script: &str| -> String {
+            let out = Command::new("sh")
+                .args(["-c", script])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{script}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        sh(&repo, "git init -qb main && git config user.email t@t.t && git config user.name t && echo x > f && git add -A && git commit -qm init && git tag -a v0 -m v0 && git worktree add -q ../wt -b feature/x main");
+        let wt = root.join("wt");
+        let sha = sh(&wt, "git rev-parse HEAD");
+        let sandbox = forge_core::SandboxConfig {
+            image: image.to_string(),
+            ..forge_core::SandboxConfig::default()
+        };
+        let request = RunStepRequest {
+            protocol: 1,
+            kind: "run_step".to_string(),
+            step_id: "git".to_string(),
+            capabilities: Vec::new(),
+            secrets: Vec::new(),
+            sandbox: Some(sandbox.clone()),
+            commands: vec![
+                "git rev-parse HEAD > sha.txt && git log -1 --oneline > log.txt && git describe --always > describe.txt && git clone -q file:///workspace /tmp/clone && git -C /tmp/clone rev-parse HEAD > clone.txt".to_string(),
+            ],
+            workdir: wt.display().to_string(),
+            env: Vec::new(),
+            cache: Vec::new(),
+            cache_root: None,
+            run_id: "git-in-step".to_string(),
+            project: String::new(),
+            sha: sha.clone(),
+            workflow_hash: String::new(),
+            workflow_source: String::new(),
+            group: String::new(),
+            dry_run: false,
+            session_token: None,
+        };
+        let result = run_step_commands(&request, &sandbox, &wt, "flowd.run=git-in-step", 1 << 20)
+            .expect("spawn");
+        assert_eq!(
+            result.exit_code,
+            Some(0),
+            "stdout:\n{}\nstderr:\n{}",
+            result.stdout,
+            result.stderr
+        );
+        let read = |name: &str| {
+            std::fs::read_to_string(wt.join(name))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(
+            read("sha.txt"),
+            request.sha,
+            "HEAD inside the step must be the run's recorded sha"
+        );
+        assert!(read("log.txt").ends_with("init"), "{}", read("log.txt"));
+        assert_eq!(read("describe.txt"), "v0");
+        assert_eq!(
+            read("clone.txt"),
+            sha,
+            "a clone of file:///workspace must reach the same commit"
+        );
+        // Read-only: the step could not have written into the host's object store.
+        assert!(result.stdout.is_empty(), "{}", result.stdout);
+        let _ = Command::new("docker")
+            .args([
+                "container",
+                "prune",
+                "--force",
+                "--filter",
+                "label=flowd.run=git-in-step",
+            ])
+            .output();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
