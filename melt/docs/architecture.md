@@ -45,7 +45,7 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | `melt-probe` | partial | Probe core. API, HTTP, and Chromium transports are pending. |
 | `melt-etl` | built | Journaled resumable ingestion with an IMAP adapter. |
 | `melt-ui` | stub | Server driven UI and HTML rendering are pending. |
-| `melt-runtime` | partial | Test container helpers. The OCI launcher (`melt-oci-launcher`) and image assembly are pending. It is the only runtime Melt targets. |
+| `melt-runtime` | partial | OCI launcher (`docs/design/runtime.md`): images by digest from an OCI layout or a registry, every blob verified, Linux namespaces, cgroup v2 limits, an overlay root mounted read-only, an HTTP or TCP health gate, replace, rollback, and image collection. Networking between containers, secret mounts, seccomp, and image assembly are pending. The test container helpers still use the docker CLI. It is the only runtime Melt targets. |
 | `melt-runbook` | built | Validation, step catalog, sealed records, and execution engine. |
 | `melt-flow` | stub | Flowd graph runner is pending. |
 | `melt-test` | partial | Fixture recorder, shape comparison, and test lint. Conformance and replay harnesses are pending. |
@@ -53,7 +53,7 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 
 ## Deploy
 
-`melt-runtime` is the runtime. `melt deploy` is the deploy step. Melt does not target Kubernetes and writes no cluster manifests (owner decision, 9 October 2026, in [decisions.md](decisions.md)). `melt deploy` starts each workload as an OCI image on `melt-runtime`, with its own read-only secret mount, a network policy, and health gates. It waits on `melt-oci-launcher`, and `melt-manifests-deploy` then builds it.
+`melt-runtime` is the runtime. `melt deploy` is the deploy step. Melt does not target Kubernetes and writes no cluster manifests (owner decision, 9 October 2026, in [decisions.md](decisions.md)). `melt deploy` starts each workload as an OCI image on `melt-runtime`, with its own read-only secret mount, a network policy, and health gates. The launcher it needs is built (`melt-oci-launcher`, `docs/design/runtime.md`), and `melt-manifests-deploy` builds `melt deploy` on it.
 
 ## Server-driven UI (planned)
 
