@@ -6,7 +6,7 @@ A reference implementation of a business application that owns its whole stack, 
 
 ## Why
 
-Agents make software cheap to write. A vendor dependency now costs more than it saves. melt keeps protocols (OCI, OTLP, W3C Trace Context, HTTP/1.1) and drops vendors (Docker, Vault, Datadog, Redis, axum). Sibling superfield repos such as [fastenv](../fastenv), [ccsd](../ccsd), and [ctl](../ctl) live in the same monorepo as melt but are never linked: melt speaks their protocols and rewrites the slice it needs. A gap in a sibling is filed as a feature in the sibling's plan group, not worked around in melt and not sent as a pull request. See the [strategy](../docs/engineering-strategy.md).
+Agents make software cheap to write. A vendor dependency now costs more than it saves. melt keeps protocols (OCI, OTLP, W3C Trace Context, HTTP/1.1) and drops vendors (Docker, Vault, Datadog, Redis, axum). Sibling Superfield products such as [fastenv](../fastenv), [ccsd](../ccsd), [anomaly](../anomaly), and [wham](../wham) live in the same monorepo as melt. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`. Where no library fits, melt speaks the sibling's protocol and rewrites the slice it needs. A gap in a sibling is filed as a feature in the sibling's plan group, not worked around in melt and not sent as a pull request. See the [strategy](../docs/engineering-strategy.md).
 
 ## Crates
 
@@ -23,8 +23,11 @@ Agents make software cheap to write. A vendor dependency now costs more than it 
 
 ## Docs
 
+This README and the [plan](docs/plan.md) set Melt's direction. Only [decisions](docs/decisions.md) changes it. Each change there names the owner's decision and its date. Every other document follows these.
+
 - [Architecture](docs/architecture.md): principles, pattern sources, crates.
 - [Engineering plan](docs/engineering-plan.md): every crate, every milestone, and how melt satisfies the superfield blueprint.
 - [Engineering handbook](docs/engineering-handbook.md): coding rules and bad patterns.
 - [Plan](docs/plan.md): premise, rules, and the vendor replacement table.
 - [Dependencies](docs/deps.md): the budget and the named exceptions.
+- [Decisions](docs/decisions.md): owner decisions that change direction, and engineering choices inside it.

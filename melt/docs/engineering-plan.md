@@ -1,5 +1,7 @@
 # melt engineering plan
 
+This plan maps Blueprint rules to Melt work. It never changes Melt's direction. The [README](../README.md) and [plan.md](plan.md) set the direction, and only [decisions.md](decisions.md) changes it. When a Blueprint rule conflicts with that direction, this plan records the conflict as a deviation that waits for an owner decision.
+
 melt is the reference implementation of an enterprise application built the superfield way. Users build their own apps on melt and follow the [superfield blueprint](../../blueprint). This plan covers every feature melt needs so that a user's app passes the blueprint by default.
 
 Source of truth for the rules: `../blueprint/rules/` at commit `2bca19f` (2026-06-11). 1372 rules in 14 domains, plus Rust implementation notes under `rules/implementations/rs/`.
@@ -28,21 +30,21 @@ The mapping lives in `docs/blueprint/conformance.yaml`. One entry per rule. Each
 
 `melt check` fails if any rule lacks an entry. This is the first lint melt ships.
 
-## 2. Decisions forced by the blueprint
+## 2. Where the blueprint meets Melt's direction
 
-These change what `docs/plan.md` said before this plan existed.
+This section does not change Melt's direction. Each item below points to its entry in `docs/decisions.md`, or it is a recorded deviation that waits for an owner decision.
 
-**PostgreSQL is a named exception.** The blueprint puts everything in Postgres: the property graph (DATA-P-004), the task queue (TQ-A-001), telemetry (OBS-P-002), audit, journal, flags, and the ETL journal. Postgres is infrastructure here, like the kernel. melt does not rewrite it. melt does rewrite the client: `melt-pg` speaks the Postgres wire protocol directly. sqlx, tokio-postgres, and every ORM stay out.
+**melt-runtime is the runtime, and `melt deploy` is the deploy step.** The owner decided this on 9 October 2026 (`docs/decisions.md`, 2026-10-09). Melt does not target Kubernetes. It emits no cluster manifests and links no cluster client. The blueprint's ENV and DEPLOY domains assume a cluster with its own secrets, network policy, and scheduled jobs. melt meets each of those rules with a melt-runtime equivalent: a read-only secret mount per workload, a network policy per container, health gates, and one-shot and scheduled jobs that `melt deploy` starts. The same OCI images run for development, tests, workers, probes, and production. Until the launcher exists, those rules stay pending in the ledger. The next steps are `melt-oci-launcher`, melt-runtime's own OCI launcher, and then `melt-manifests-deploy`, which builds `melt deploy` on it.
 
-**melt-runtime is the runtime, and `melt deploy` is the deploy step.** The owner decided this on 9 October 2026 (`docs/decisions.md`). Melt does not target Kubernetes. It emits no cluster manifests and links no cluster client. The blueprint's ENV and DEPLOY domains assume a cluster with its own secrets, network policy, and scheduled jobs. melt meets each of those rules with a melt-runtime equivalent: a read-only secret mount per workload, a network policy per container, health gates, and one-shot and scheduled jobs that `melt deploy` starts. The same OCI images run for development, tests, workers, probes, and production. Until the launcher exists, those rules stay pending in the ledger. The next steps are `melt-oci-launcher`, melt-runtime's own OCI launcher, and then `melt-manifests-deploy`, which builds `melt deploy` on it.
+**PostgreSQL is a named exception.** The owner decided this on 9 October 2026 (`docs/decisions.md`, 2026-10-09). Blueprint rules that rest on it: the property graph (DATA-P-004), the task queue (TQ-A-001), telemetry (OBS-P-002), audit, journal, flags, and the ETL journal. Work: `melt-pg` speaks the Postgres wire protocol, and `melt-runtime` gives tests a throwaway server.
 
-**melt-cred is the KMS.** DATA-P-007 makes a KMS a hard dependency and DATA-C-007 forbids keys in env vars. The `rs` files put keys in env vars anyway. melt resolves this by making `melt-cred` the KMS: envelope encryption, key versions, rotation, leases, and audit, served over a local socket. Apps never see a key.
+**melt-cred is the KMS.** The owner decided this on 9 October 2026 (`docs/decisions.md`, 2026-10-09). Blueprint rules: DATA-P-007 makes a KMS a hard dependency, and DATA-C-007 forbids keys in env vars. The `rs` files put keys in env vars anyway (section 8). Work: envelope encryption, key versions, rotation, leases, and audit in `melt-cred`, served over a local socket.
 
-**melt-telemetry is the direct-to-Postgres exporter.** OBS-P-003 forbids collectors and hosted ingest. That matches melt. Spans and logs go into the `episodes` schema over the app's own pool. Probes stay external and write to the same schema over the API.
+**melt-telemetry is the direct-to-Postgres exporter.** The owner decided this on 9 October 2026 (`docs/decisions.md`, 2026-10-09). Blueprint rules: OBS-P-003 forbids collectors and hosted ingest. Work: spans and logs go into the `episodes` schema over the app's own pool. Probes stay external and write to the same schema over the API.
 
-**melt-queue is the single-table Postgres queue.** Not an on-disk log. Atomic claim with `UPDATE ... RETURNING`, bounded retries, dead rows kept, LISTEN/NOTIFY only in the API, fan-out over SSE, polling as the source of truth.
+**melt-queue is the single-table Postgres queue.** The owner decided this on 9 October 2026 (`docs/decisions.md`, 2026-10-09). Blueprint rule: TQ-A-001. Work: atomic claim with `UPDATE ... RETURNING`, bounded retries, dead rows kept, LISTEN/NOTIFY only in the API, fan-out over SSE, polling as the source of truth.
 
-**The cryptography exception list is now concrete.** `aes-gcm`, `hkdf`, `hmac`, `sha2`, `p256`, `ecdsa`, `argon2`, and `rustls`. Nothing else in that area. `zeroize`, base64url, BIP-39 wordlists, Laplace noise, token buckets, and JWT encoding are small and are written in melt.
+**Melt buys well-known utilities.** The owner decided this on 9 October 2026 (`docs/decisions.md`, 2026-10-09). melt never rewrites TLS or cryptographic primitives (`docs/plan.md` rule 6). Well-known utilities, such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`, are bought and never rewritten. `docs/deps.md` lists each crate with its reason.
 
 ## 3. Crates
 
@@ -86,10 +88,10 @@ Mixed crates keep a module boundary at each line below, so extraction later is a
 ### 3b. What that means for the sibling repos
 
 - ccsd, anomaly, and fastenv are each thinner today than what melt needs. melt's versions become the fuller implementations. If a sibling is later made canonical, it is extracted from melt, not merged into.
-- anomaly is its own crate in this repository (`anomaly/crates/anomaly`), decided 2 October 2026. `melt-telemetry` is now a thin adapter that imports it, and the `melt-probe` code lives in `anomaly::probe`. `melt-probe` no longer exists.
+- anomaly is its own crate in this repository (`anomaly/crates/anomaly`). `melt-telemetry` is now a thin adapter that imports it, and the `melt-probe` code lives in `anomaly::probe`. `melt-probe` no longer exists. The link is allowed: melt may depend on Superfield libraries and utilities, by owner decision on 9 October 2026 (`docs/decisions.md`, 2026-10-09), and `scripts/product-deps.toml` lists `anomaly`.
 - ctl already has flowd and workctl. `melt-flow` speaks their protocol and stays compatible. The process parts of `melt-cli` restate forgectl's job in melt's shape.
 - blueprint stays the spec. `melt-cli check` is the enforcement tool it lacks.
-- wham is imported, not rewritten. It is the only sibling melt links.
+- wham is imported, not rewritten, by `examples/wham-demo`, which sits outside the workspace.
 
 Milestones by home: M12 is ctl work. M2 and the credential half of M4 are ccsd work. M3 and M6 are anomaly work. The local half of M9 is fastenv work. M10 is ctl work. M0, M1, M5, M8, and most of M7 and M9 are melt's alone.
 

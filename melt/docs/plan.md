@@ -1,5 +1,7 @@
 # melt plan
 
+This plan and the [README](../README.md) set Melt's direction. Only [decisions.md](decisions.md) changes it. Each change there names the owner's decision and its date.
+
 ## Premise
 
 Agents make software cheap to write. That changes what a dependency costs. A vendor library used to save months. Now it costs more than it saves: a large manifest, someone else's release schedule, someone else's security surface, someone else's opinions.
@@ -8,7 +10,7 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 
 ## Rules
 
-1. Melt links no sibling crate, even though ccsd, fastenv, and the other products share one Cargo workspace with it. Melt speaks their protocols (CCSD socket frames, OCI, OTLP, W3C Trace Context) and rewrites the slice it needs inside melt. `scripts/check-product-deps.py` enforces this. When Platform, as customer, finds that a sibling cannot do what its README claims, the finding is filed as a feature under that product's group in the monorepo plan, or in the ctl or blueprint plan. There are no pull requests. A change to melt and a sibling together is one feature and one merge. Melt never copies a stub from a sibling and never absorbs a sibling's product. See `docs/engineering-strategy.md`, section 3.
+1. Melt may depend on Superfield libraries and utilities, which share one Cargo workspace with it (owner decision, 9 October 2026, in `docs/decisions.md`). Each allowed link is listed in `scripts/product-deps.toml`, and `scripts/check-product-deps.py` fails on any other. Where no library fits, Melt speaks the sibling's protocol (CCSD socket frames, OCI, OTLP, W3C Trace Context) and rewrites the slice it needs inside melt. When Platform, as customer, finds that a sibling cannot do what its README claims, the finding is filed as a feature under that product's group in the monorepo plan, or in the ctl or blueprint plan. There are no pull requests. A change to melt and a sibling together is one feature and one merge. Melt never copies a stub from a sibling and never absorbs a sibling's product. See `docs/engineering-strategy.md`, section 3.
 2. Keep protocols, drop vendors. A protocol is small, stable, and written down. A vendor is a moving product. OTLP stays. Datadog goes. The OCI image format stays. The Docker daemon goes.
 3. Every dependency in `Cargo.lock` has a one-line reason in `docs/deps.md`. No reason means it gets rewritten or removed.
 4. Compatibility means speaking the protocol, not linking the product. `melt-runtime` runs OCI images. `melt-cred` imports Vault and Bitwarden export formats. Neither links the vendor.
@@ -36,7 +38,7 @@ The table grows. Any vendor a melt app would reach for gets a row and a rewrite.
 
 ## Milestones
 
-Superseded. The full milestone list, crate list, and blueprint conformance approach are in [engineering-plan.md](engineering-plan.md). That plan changes three things below: PostgreSQL becomes a named exception, `melt-queue` becomes a single-table Postgres queue, and `melt-telemetry` stores into Postgres rather than its own on-disk store. The sections below are kept for the reasoning behind each crate.
+Superseded as a schedule. The current milestone list, crate list, and blueprint conformance approach are in [engineering-plan.md](engineering-plan.md), which maps Blueprint rules to this plan's work. Three choices differ from the milestone text below: PostgreSQL is a named exception, `melt-queue` is a single-table Postgres queue, and `melt-telemetry` stores into Postgres rather than its own on-disk store. Each began on 29 September 2026 and is an owner decision of 9 October 2026 in [decisions.md](decisions.md). Postgres is the telemetry store. The sections below are kept for the reasoning behind each crate.
 
 Each milestone ends with a design doc that one agent can rewrite the crate from. The design doc is the product. The code proves the doc is enough.
 

@@ -53,6 +53,8 @@ bash scripts/check-doc-conformance.sh
 bash tests/doc-conformance-selftest.sh
 bash scripts/check-ccsd-design-findings.sh
 bash tests/ccsd-design-findings-selftest.sh
+bash scripts/check-melt-doc-authority.sh
+bash tests/melt-doc-authority-selftest.sh
 
 step "rustfmt"
 cargo fmt --all --check
