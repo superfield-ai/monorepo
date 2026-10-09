@@ -2879,6 +2879,17 @@ dependencies = [
 [[package]]
 name = "melt-runtime"
 version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "oci-spec",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "ureq",
+]
 
 [[package]]
 name = "melt-telemetry"

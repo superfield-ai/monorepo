@@ -1,0 +1,134 @@
+//! cgroup v2: one cgroup per container under the runtime's cgroup root, with `memory.max`, `pids.max`, and
+//! `cpu.max` written before the child runs.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::Duration;
+
+use crate::error::{Error, Result};
+use crate::launch::Limits;
+
+const CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
+const CPU_PERIOD_US: u64 = 100_000;
+
+/// Check cgroup v2 and the controllers, create `root`, and delegate the controllers to its children.
+pub(crate) fn prepare_root(root: &Path) -> Result<()> {
+    let mount = Path::new("/sys/fs/cgroup");
+    if !mount.join("cgroup.controllers").is_file() {
+        return Err(Error::Host(
+            "cgroup v2 is not mounted at /sys/fs/cgroup; melt-runtime needs the unified hierarchy"
+                .into(),
+        ));
+    }
+    if !root.starts_with(mount) || root == mount {
+        return Err(Error::Host(format!(
+            "cgroup root {} must be a cgroup below /sys/fs/cgroup",
+            root.display()
+        )));
+    }
+    fs::create_dir_all(root).map_err(|e| {
+        Error::Host(format!(
+            "cannot create cgroup {} ({e}); the launcher must run as root with a writable cgroup2 mount",
+            root.display()
+        ))
+    })?;
+    let available = fs::read_to_string(root.join("cgroup.controllers"))?;
+    let enabled = fs::read_to_string(root.join("cgroup.subtree_control"))?;
+    for c in CONTROLLERS {
+        if enabled.split_whitespace().any(|x| x == c) {
+            continue;
+        }
+        if !available.split_whitespace().any(|x| x == c) {
+            let parent = root.parent().unwrap_or(mount);
+            return Err(Error::Host(format!(
+                "the {c} controller is not delegated to {}; add +{c} to {}/cgroup.subtree_control",
+                root.display(),
+                parent.display()
+            )));
+        }
+        fs::write(root.join("cgroup.subtree_control"), format!("+{c}")).map_err(|e| {
+            Error::Host(format!(
+                "cannot enable the {c} controller under {} ({e})",
+                root.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct Cgroup {
+    path: PathBuf,
+}
+
+impl Cgroup {
+    pub(crate) fn create(root: &Path, id: &str, limits: &Limits) -> Result<Cgroup> {
+        let path = root.join(id);
+        fs::create_dir(&path)?;
+        let cg = Cgroup { path };
+        let set = |file: &str, value: String| -> Result<()> {
+            fs::write(cg.path.join(file), &value).map_err(|e| {
+                Error::Host(format!(
+                    "cannot write {value:?} to {} ({e})",
+                    cg.path.join(file).display()
+                ))
+            })
+        };
+        let outcome = (|| {
+            if let Some(m) = limits.memory_bytes {
+                set("memory.max", m.to_string())?;
+                // Without this, a memory limit only moves pages to swap.
+                if cg.path.join("memory.swap.max").exists() {
+                    set("memory.swap.max", "0".into())?;
+                }
+            }
+            if let Some(p) = limits.pids {
+                set("pids.max", p.to_string())?;
+            }
+            if let Some(ms) = limits.cpu_millis {
+                set(
+                    "cpu.max",
+                    format!("{} {CPU_PERIOD_US}", ms * CPU_PERIOD_US / 1000),
+                )?;
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => Ok(cg),
+            Err(e) => {
+                let _ = fs::remove_dir(&cg.path);
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn add(&self, pid: i32) -> io::Result<()> {
+        fs::write(self.path.join("cgroup.procs"), pid.to_string())
+    }
+
+    /// Kill every process in the cgroup. Returns false when the kernel has no `cgroup.kill` (before 5.14).
+    pub(crate) fn kill(&self) -> bool {
+        let f = self.path.join("cgroup.kill");
+        f.exists() && fs::write(f, "1").is_ok()
+    }
+
+    /// Remove the cgroup, waiting briefly for the kernel to finish emptying it.
+    pub(crate) fn remove(&self) -> io::Result<()> {
+        let mut last = None;
+        for _ in 0..250 {
+            match fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+            sleep(Duration::from_millis(20));
+        }
+        Err(last.unwrap_or_else(|| io::Error::other("cgroup did not empty")))
+    }
+}

@@ -1,7 +1,31 @@
 //! OCI container launcher: namespaces, cgroups, overlay. Replaces Docker.
 //!
-//! Scaffold, except `testpg`: an ephemeral Postgres for tests. Its interim backend is the
-//! `docker` CLI. The native launcher replaces it in M9 without changing the `testpg` API.
+//! Design: `docs/design/runtime.md`. A service is an OCI image named by digest. [`ImageStore`] fills a local OCI
+//! image layout from a layout directory or a distribution registry, verifying every blob. [`Runtime`] launches an
+//! image with Linux namespaces, cgroup v2 limits, and an overlay root, checks its health, replaces it with a new
+//! digest, and rolls back to the previous one. There is no daemon and no other runtime binary.
+//!
+//! `testpg` and `testmail` are test helpers whose interim backend is still the `docker` CLI
+//! (`docs/decisions.md`, 2026-09-29). They move to the launcher once it has published ports.
+
+mod cgroup;
+mod error;
+mod health;
+mod launch;
+mod reference;
+mod registry;
+mod service;
+mod store;
+mod sys;
+mod unpack;
 
 pub mod testmail;
 pub mod testpg;
+
+pub use error::Error;
+pub use health::{Health, HealthCheck, Probe};
+pub use launch::{Container, Exit, Limits, Network};
+pub use reference::{Digest, ImageRef, RefError};
+pub use registry::{Registry, Trust};
+pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};
+pub use store::{ImageStore, ResolvedImage};

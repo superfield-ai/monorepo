@@ -1,0 +1,967 @@
+//! Launch one container: a cgroup, a `clone(2)` into new namespaces, an overlay root, `pivot_root`, and `execve`.
+//!
+//! The child runs between `clone` and `execve` in a copy of a multi-threaded process, and a raw `clone` skips
+//! glibc's fork handlers, so the child must not allocate or take a lock. Everything it needs is built into a
+//! [`Plan`] before `clone`. It reports a failure as an eight-byte (step, errno) record on a close-on-exec pipe;
+//! end of file on that pipe means `execve` succeeded.
+
+use std::ffi::{CStr, CString};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use crate::cgroup::Cgroup;
+use crate::error::{Error, Result};
+use crate::store::{ImageStore, ResolvedImage};
+use crate::sys::{self, cstr, WaitStatus};
+use crate::unpack::ensure_layer;
+
+/// Which network namespace the container gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Network {
+    /// A new network namespace with only `lo`, brought up. The launcher reaches it through `setns`.
+    #[default]
+    Private,
+    /// The host's network namespace.
+    Host,
+}
+
+/// cgroup v2 limits. `None` leaves the controller's default (no limit).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// `memory.max`, in bytes. Swap is set to zero alongside it.
+    pub memory_bytes: Option<u64>,
+    /// `pids.max`.
+    pub pids: Option<u64>,
+    /// `cpu.max`, in thousandths of one CPU.
+    pub cpu_millis: Option<u64>,
+}
+
+/// How PID 1 of a container ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+impl Exit {
+    /// Exit code zero: the service shut itself down.
+    pub fn is_clean(&self) -> bool {
+        *self == Exit::Code(0)
+    }
+}
+
+impl From<WaitStatus> for Exit {
+    fn from(w: WaitStatus) -> Exit {
+        match w {
+            WaitStatus::Exited(c) => Exit::Code(c),
+            WaitStatus::Signaled(s) => Exit::Signal(s),
+        }
+    }
+}
+
+pub(crate) struct LaunchSpec<'a> {
+    pub id: String,
+    pub hostname: String,
+    pub image: &'a ResolvedImage,
+    pub args: Option<Vec<String>>,
+    pub env: Vec<(String, String)>,
+    pub limits: Limits,
+    pub network: Network,
+    pub read_only_root: bool,
+}
+
+// Docker's default capability set, so ordinary images run (docs/design/runtime.md).
+const KEEP_CAPS: &[u32] = &[
+    0,  // CHOWN
+    1,  // DAC_OVERRIDE
+    3,  // FOWNER
+    4,  // FSETID
+    5,  // KILL
+    6,  // SETGID
+    7,  // SETUID
+    8,  // SETPCAP
+    10, // NET_BIND_SERVICE
+    13, // NET_RAW
+    18, // SYS_CHROOT
+    27, // MKNOD
+    29, // AUDIT_WRITE
+    31, // SETFCAP
+];
+
+/// The default capability mask, as `/proc/<pid>/status` prints `CapEff` for a root process.
+pub fn default_capabilities() -> u64 {
+    KEEP_CAPS.iter().fold(0u64, |m, c| m | (1 << c))
+}
+
+const STEPS: &[&str] = &[
+    "wait for the parent",
+    "enter a cgroup namespace",
+    "set the hostname",
+    "make mounts private",
+    "enter the layer directory",
+    "mount the overlay root",
+    "make mount points",
+    "mount /proc",
+    "mount /dev",
+    "make device nodes",
+    "mount /sys",
+    "mount the cgroup file system",
+    "mount /tmp and /run",
+    "pivot_root",
+    "detach the old root",
+    "remount the root read-only",
+    "bring up loopback",
+    "redirect stdio",
+    "set no_new_privs",
+    "drop bounding capabilities",
+    "switch user",
+    "set capabilities",
+    "enter the working directory",
+    "execve the entrypoint",
+];
+const S_WAIT: u32 = 0;
+const S_CGROUPNS: u32 = 1;
+const S_HOSTNAME: u32 = 2;
+const S_PRIVATE: u32 = 3;
+const S_LAYERS: u32 = 4;
+const S_OVERLAY: u32 = 5;
+const S_MKDIR: u32 = 6;
+const S_PROC: u32 = 7;
+const S_DEV: u32 = 8;
+const S_DEVNODES: u32 = 9;
+const S_SYS: u32 = 10;
+const S_CGROUP: u32 = 11;
+const S_TMP: u32 = 12;
+const S_PIVOT: u32 = 13;
+const S_OLDROOT: u32 = 14;
+const S_READONLY: u32 = 15;
+const S_LOOPBACK: u32 = 16;
+const S_STDIO: u32 = 17;
+const S_NNP: u32 = 18;
+const S_BOUNDING: u32 = 19;
+const S_USER: u32 = 20;
+const S_CAPS: u32 = 21;
+const S_WORKDIR: u32 = 22;
+const S_EXEC: u32 = 23;
+
+struct Device {
+    path: CString,
+    major: u32,
+    minor: u32,
+}
+
+/// Everything the child needs, built before `clone` so the child never allocates.
+struct Plan {
+    layers_dir: CString,
+    rootfs: CString,
+    overlay_opts: CString,
+    hostname: CString,
+    mkdirs: Vec<CString>,
+    proc_dir: CString,
+    dev_dir: CString,
+    devices: Vec<Device>,
+    links: Vec<(CString, CString)>,
+    shm_dir: CString,
+    pts_dir: CString,
+    sys_dir: CString,
+    cgroup_dir: CString,
+    tmp_dir: CString,
+    run_dir: CString,
+    workdir: CString,
+    candidates: Vec<CString>,
+    _argv: Vec<CString>,
+    argv_ptrs: Vec<*const libc::c_char>,
+    _envp: Vec<CString>,
+    envp_ptrs: Vec<*const libc::c_char>,
+    uid: u32,
+    gid: u32,
+    read_only: bool,
+    private_net: bool,
+    keep_caps: u64,
+    cap_last: u32,
+    log_fd: RawFd,
+}
+
+/// One launch at a time per process. A concurrent `clone` would hold a copy of this launch's error pipe until it
+/// execs, which only delays end of file, but serialising keeps the reasoning simple.
+static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// A running (or exited, not yet stopped) container.
+pub struct Container {
+    id: String,
+    pid: i32,
+    cgroup: Cgroup,
+    dir: PathBuf,
+    network: Network,
+    exit: Mutex<Option<Exit>>,
+    cleaned: Mutex<bool>,
+}
+
+impl std::fmt::Debug for Container {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Container")
+            .field("id", &self.id)
+            .field("pid", &self.pid)
+            .finish()
+    }
+}
+
+pub(crate) fn launch(
+    store: &ImageStore,
+    cgroup_root: &Path,
+    containers: &Path,
+    spec: LaunchSpec<'_>,
+) -> Result<Container> {
+    let mut lowers = Vec::new();
+    for layer in spec.image.layers.iter().rev() {
+        ensure_layer(store, layer)?;
+        lowers.push(layer.digest.hex().to_string());
+    }
+    if lowers.is_empty() {
+        return Err(Error::Invalid(format!(
+            "image {} has no layers",
+            spec.image.digest
+        )));
+    }
+    let dir = containers.join(&spec.id);
+    for d in ["upper", "work", "rootfs"] {
+        fs::create_dir_all(dir.join(d))?;
+    }
+    fs::set_permissions(dir.join("upper"), fs::Permissions::from_mode(0o755))?;
+    let log = File::create(dir.join("log"))?;
+    let outcome = (|| {
+        let plan = plan(store, &dir, &lowers, &spec, log.as_raw_fd())?;
+        let cgroup = Cgroup::create(cgroup_root, &spec.id, &spec.limits)?;
+        match spawn(&plan, &cgroup, spec.network) {
+            Ok(pid) => Ok(Container {
+                id: spec.id.clone(),
+                pid,
+                cgroup,
+                dir: dir.clone(),
+                network: spec.network,
+                exit: Mutex::new(None),
+                cleaned: Mutex::new(false),
+            }),
+            Err(e) => {
+                let _ = cgroup.remove();
+                Err(e)
+            }
+        }
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    outcome
+}
+
+fn plan(
+    store: &ImageStore,
+    dir: &Path,
+    lowers: &[String],
+    spec: &LaunchSpec<'_>,
+    log_fd: RawFd,
+) -> Result<Plan> {
+    let rootfs = dir.join("rootfs");
+    let opts = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        lowers.join(":"),
+        dir.join("upper").display(),
+        dir.join("work").display()
+    );
+    // The kernel copies at most one page of mount options.
+    if opts.len() >= 4000 {
+        return Err(Error::Unsupported(format!(
+            "image {} has too many layers ({}) for one overlay mount",
+            spec.image.digest,
+            lowers.len()
+        )));
+    }
+    let process = spec.image.process();
+    let mut argv: Vec<String> = process
+        .and_then(|p| p.entrypoint().clone())
+        .unwrap_or_default();
+    match &spec.args {
+        Some(a) => argv.extend(a.iter().cloned()),
+        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
+    }
+    if argv.is_empty() {
+        return Err(Error::Invalid(format!(
+            "image {} has no entrypoint or cmd, and no arguments were given",
+            spec.image.digest
+        )));
+    }
+    let mut env: Vec<(String, String)> = Vec::new();
+    for kv in process.and_then(|p| p.env().clone()).unwrap_or_default() {
+        if let Some((k, v)) = kv.split_once('=') {
+            set_env(&mut env, k, v);
+        }
+    }
+    for (k, v) in &spec.env {
+        if k.is_empty() || k.contains('=') {
+            return Err(Error::Invalid(format!(
+                "environment name {k:?} is not valid"
+            )));
+        }
+        set_env(&mut env, k, v);
+    }
+    if !env.iter().any(|(k, _)| k == "PATH") {
+        set_env(
+            &mut env,
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
+    }
+    let (uid, gid) = parse_user(
+        process
+            .and_then(|p| p.user().clone())
+            .as_deref()
+            .unwrap_or(""),
+    )?;
+    let workdir = process
+        .and_then(|p| p.working_dir().clone())
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "/".into());
+    if !workdir.starts_with('/') {
+        return Err(Error::Invalid(format!(
+            "working directory {workdir:?} is not absolute"
+        )));
+    }
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let candidates: Vec<String> = if argv[0].contains('/') {
+        vec![argv[0].clone()]
+    } else {
+        path_var
+            .split(':')
+            .filter(|d| d.starts_with('/'))
+            .map(|d| format!("{}/{}", d.trim_end_matches('/'), argv[0]))
+            .collect()
+    };
+    let c =
+        |s: &str| CString::new(s).map_err(|_| Error::Invalid(format!("{s:?} holds a NUL byte")));
+    let under = |rel: &str| cstr(&rootfs.join(rel)).map_err(Error::from);
+    let argv_c: Vec<CString> = argv.iter().map(|a| c(a)).collect::<Result<_>>()?;
+    let envp_c: Vec<CString> = env
+        .iter()
+        .map(|(k, v)| c(&format!("{k}={v}")))
+        .collect::<Result<_>>()?;
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+    let mut envp_ptrs: Vec<*const libc::c_char> = envp_c.iter().map(|a| a.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+    let devices = [
+        ("null", 1, 3),
+        ("zero", 1, 5),
+        ("full", 1, 7),
+        ("random", 1, 8),
+        ("urandom", 1, 9),
+        ("tty", 5, 0),
+    ]
+    .iter()
+    .map(|(n, major, minor)| {
+        Ok(Device {
+            path: under(&format!("dev/{n}"))?,
+            major: *major,
+            minor: *minor,
+        })
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let links = [
+        ("/proc/self/fd", "dev/fd"),
+        ("/proc/self/fd/0", "dev/stdin"),
+        ("/proc/self/fd/1", "dev/stdout"),
+        ("/proc/self/fd/2", "dev/stderr"),
+        ("/proc/kcore", "dev/core"),
+    ]
+    .iter()
+    .map(|(target, at)| Ok((c(target)?, under(at)?)))
+    .collect::<Result<Vec<_>>>()?;
+    Ok(Plan {
+        layers_dir: cstr(&store.root().join("layers"))?,
+        rootfs: cstr(&rootfs)?,
+        overlay_opts: c(&opts)?,
+        hostname: c(&spec.hostname)?,
+        mkdirs: ["proc", "dev", "sys", "tmp", "run"]
+            .iter()
+            .map(|d| under(d))
+            .collect::<Result<_>>()?,
+        proc_dir: under("proc")?,
+        dev_dir: under("dev")?,
+        devices,
+        links,
+        shm_dir: under("dev/shm")?,
+        pts_dir: under("dev/pts")?,
+        sys_dir: under("sys")?,
+        cgroup_dir: under("sys/fs/cgroup")?,
+        tmp_dir: under("tmp")?,
+        run_dir: under("run")?,
+        workdir: c(&workdir)?,
+        candidates: candidates.iter().map(|s| c(s)).collect::<Result<_>>()?,
+        _argv: argv_c,
+        argv_ptrs,
+        _envp: envp_c,
+        envp_ptrs,
+        uid,
+        gid,
+        read_only: spec.read_only_root,
+        private_net: spec.network == Network::Private,
+        keep_caps: default_capabilities(),
+        cap_last: sys::cap_last_cap(),
+        log_fd,
+    })
+}
+
+fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
+    match env.iter_mut().find(|(ek, _)| ek == k) {
+        Some(slot) => slot.1 = v.to_string(),
+        None => env.push((k.to_string(), v.to_string())),
+    }
+}
+
+/// The image `User` field. Only numeric `uid[:gid]` is supported; a name needs the image's `/etc/passwd`.
+fn parse_user(user: &str) -> Result<(u32, u32)> {
+    if user.is_empty() {
+        return Ok((0, 0));
+    }
+    let (u, g) = match user.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (user, None),
+    };
+    let num = |s: &str| {
+        s.parse::<u32>().map_err(|_| {
+            Error::Unsupported(format!(
+                "image user {user:?} is a name; only a numeric uid[:gid] is supported"
+            ))
+        })
+    };
+    let uid = num(u)?;
+    let gid = match g {
+        Some(g) => num(g)?,
+        None => uid,
+    };
+    Ok((uid, gid))
+}
+
+fn spawn(plan: &Plan, cgroup: &Cgroup, network: Network) -> Result<i32> {
+    let _one_at_a_time = LAUNCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (sync_r, sync_w) = sys::pipe()?;
+    let (err_r, err_w) = sys::pipe()?;
+    let mut flags =
+        libc::CLONE_NEWNS | libc::CLONE_NEWPID | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC;
+    if network == Network::Private {
+        flags |= libc::CLONE_NEWNET;
+    }
+    // SAFETY: a clone without CLONE_VM and with a null stack behaves like fork(2). The child only runs `child`,
+    // which makes system calls on memory prepared before this point and never returns.
+    let pid = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            (flags | libc::SIGCHLD) as libc::c_ulong,
+            0usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    };
+    if pid < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::EPERM {
+            return Err(Error::Host(
+                "clone into new namespaces was refused (EPERM); the launcher needs root with CAP_SYS_ADMIN".into(),
+            ));
+        }
+        return Err(Error::Launch {
+            step: "clone",
+            errno,
+        });
+    }
+    if pid == 0 {
+        // SAFETY: this is the child of the clone above.
+        unsafe { child(plan, sync_r.as_raw_fd(), err_w.as_raw_fd()) }
+    }
+    let pid = pid as i32;
+    drop(sync_r);
+    drop(err_w);
+    let abort = |e: Error| {
+        let _ = sys::kill(pid, libc::SIGKILL);
+        let _ = sys::waitpid(pid, true);
+        e
+    };
+    if let Err(e) = cgroup.add(pid) {
+        return Err(abort(Error::Host(format!(
+            "cannot move the container into {} ({e})",
+            cgroup.path().display()
+        ))));
+    }
+    sys::write_all(&sync_w, &[1]).map_err(|e| abort(e.into()))?;
+    drop(sync_w);
+    let mut rec = [0u8; 8];
+    let n = sys::read_full(&err_r, &mut rec).map_err(|e| abort(e.into()))?;
+    match n {
+        0 => Ok(pid),
+        8 => {
+            let step = u32::from_ne_bytes(rec[..4].try_into().unwrap());
+            let errno = i32::from_ne_bytes(rec[4..].try_into().unwrap());
+            let _ = sys::waitpid(pid, true);
+            Err(Error::Launch {
+                step: STEPS.get(step as usize).copied().unwrap_or("unknown step"),
+                errno,
+            })
+        }
+        _ => Err(abort(Error::Launch {
+            step: "read the child's report",
+            errno: libc::EIO,
+        })),
+    }
+}
+
+/// Report `step` with the current errno and exit. Async-signal-safe.
+unsafe fn fail(err: RawFd, step: u32) -> ! {
+    fail_with(err, step, *libc::__errno_location())
+}
+
+unsafe fn fail_with(err: RawFd, step: u32, errno: i32) -> ! {
+    let mut rec = [0u8; 8];
+    rec[..4].copy_from_slice(&step.to_ne_bytes());
+    rec[4..].copy_from_slice(&errno.to_ne_bytes());
+    libc::write(err, rec.as_ptr().cast(), 8);
+    libc::_exit(127)
+}
+
+const NONE: *const libc::c_char = std::ptr::null();
+
+unsafe fn mount(
+    src: &CStr,
+    target: &CStr,
+    fstype: &CStr,
+    flags: libc::c_ulong,
+    data: Option<&CStr>,
+) -> libc::c_int {
+    libc::mount(
+        src.as_ptr(),
+        target.as_ptr(),
+        fstype.as_ptr(),
+        flags,
+        data.map_or(std::ptr::null(), |d| d.as_ptr().cast()),
+    )
+}
+
+/// The container's PID 1, between `clone` and `execve`. No allocation, no locks, no panics.
+unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
+    macro_rules! must {
+        ($step:expr, $call:expr) => {
+            if $call < 0 {
+                fail(err, $step)
+            }
+        };
+    }
+    libc::umask(0);
+    let mut byte = 0u8;
+    if libc::read(sync, (&mut byte as *mut u8).cast(), 1) != 1 {
+        fail(err, S_WAIT);
+    }
+    libc::close(sync);
+    // The parent has moved us into our cgroup. Make it the root of what we see.
+    must!(S_CGROUPNS, libc::unshare(libc::CLONE_NEWCGROUP));
+    must!(
+        S_HOSTNAME,
+        libc::sethostname(p.hostname.as_ptr(), p.hostname.as_bytes().len())
+    );
+    must!(
+        S_PRIVATE,
+        libc::mount(
+            NONE,
+            c"/".as_ptr(),
+            NONE,
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null()
+        )
+    );
+    // Layer directories are named relative to here, which keeps the overlay options inside one page.
+    must!(S_LAYERS, libc::chdir(p.layers_dir.as_ptr()));
+    must!(
+        S_OVERLAY,
+        mount(c"overlay", &p.rootfs, c"overlay", 0, Some(&p.overlay_opts))
+    );
+    for d in &p.mkdirs {
+        if libc::mkdir(d.as_ptr(), 0o755) < 0 && *libc::__errno_location() != libc::EEXIST {
+            fail(err, S_MKDIR);
+        }
+    }
+    let nosuid_nodev = libc::MS_NOSUID | libc::MS_NODEV;
+    must!(
+        S_PROC,
+        mount(
+            c"proc",
+            &p.proc_dir,
+            c"proc",
+            nosuid_nodev | libc::MS_NOEXEC,
+            None
+        )
+    );
+    must!(
+        S_DEV,
+        mount(
+            c"tmpfs",
+            &p.dev_dir,
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_STRICTATIME,
+            Some(c"mode=755,size=65536k")
+        )
+    );
+    for d in &p.devices {
+        must!(
+            S_DEVNODES,
+            libc::mknod(
+                d.path.as_ptr(),
+                libc::S_IFCHR | 0o666,
+                libc::makedev(d.major, d.minor)
+            )
+        );
+    }
+    for (target, at) in &p.links {
+        must!(S_DEVNODES, libc::symlink(target.as_ptr(), at.as_ptr()));
+    }
+    must!(S_DEVNODES, libc::mkdir(p.shm_dir.as_ptr(), 0o1777));
+    must!(S_DEVNODES, libc::mkdir(p.pts_dir.as_ptr(), 0o755));
+    must!(
+        S_DEV,
+        mount(
+            c"shm",
+            &p.shm_dir,
+            c"tmpfs",
+            nosuid_nodev | libc::MS_NOEXEC,
+            Some(c"mode=1777,size=65536k")
+        )
+    );
+    let ro = libc::MS_RDONLY | nosuid_nodev | libc::MS_NOEXEC;
+    must!(S_SYS, mount(c"sysfs", &p.sys_dir, c"sysfs", ro, None));
+    must!(
+        S_CGROUP,
+        mount(c"cgroup", &p.cgroup_dir, c"cgroup2", ro, None)
+    );
+    must!(
+        S_TMP,
+        mount(
+            c"tmpfs",
+            &p.tmp_dir,
+            c"tmpfs",
+            nosuid_nodev,
+            Some(c"mode=1777")
+        )
+    );
+    must!(
+        S_TMP,
+        mount(
+            c"tmpfs",
+            &p.run_dir,
+            c"tmpfs",
+            nosuid_nodev,
+            Some(c"mode=755")
+        )
+    );
+    // pivot_root(".", ".") stacks the old root on top of the new one, and the detach removes it.
+    must!(S_PIVOT, libc::chdir(p.rootfs.as_ptr()));
+    must!(
+        S_PIVOT,
+        libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) as libc::c_int
+    );
+    must!(S_OLDROOT, libc::umount2(c".".as_ptr(), libc::MNT_DETACH));
+    must!(S_OLDROOT, libc::chdir(c"/".as_ptr()));
+    if p.read_only {
+        must!(
+            S_READONLY,
+            libc::mount(
+                NONE,
+                c"/".as_ptr(),
+                NONE,
+                libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                std::ptr::null()
+            )
+        );
+    }
+    if p.private_net {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+        must!(S_LOOPBACK, fd);
+        let mut ifr: libc::ifreq = std::mem::zeroed();
+        ifr.ifr_name[0] = b'l' as libc::c_char;
+        ifr.ifr_name[1] = b'o' as libc::c_char;
+        must!(
+            S_LOOPBACK,
+            libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr)
+        );
+        ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+        must!(S_LOOPBACK, libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr));
+        libc::close(fd);
+    }
+    must!(S_STDIO, libc::dup2(p.log_fd, 1));
+    must!(S_STDIO, libc::dup2(p.log_fd, 2));
+    let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+    must!(S_STDIO, null);
+    must!(S_STDIO, libc::dup2(null, 0));
+    if null > 2 {
+        libc::close(null);
+    }
+    must!(S_NNP, libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+    let mut cap = 0u32;
+    while cap <= p.cap_last {
+        if cap < 64 && p.keep_caps & (1u64 << cap) == 0 {
+            must!(
+                S_BOUNDING,
+                libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0)
+            );
+        }
+        cap += 1;
+    }
+    // Raw system calls, not the glibc wrappers: glibc's set*id broadcast to every thread it believes exists, and
+    // after a raw clone it still believes the parent's threads exist here, so the wrappers wait forever.
+    must!(
+        S_USER,
+        libc::syscall(libc::SYS_setgroups, 0usize, std::ptr::null::<libc::gid_t>()) as libc::c_int
+    );
+    must!(
+        S_USER,
+        libc::syscall(libc::SYS_setresgid, p.gid, p.gid, p.gid) as libc::c_int
+    );
+    must!(
+        S_USER,
+        libc::syscall(libc::SYS_setresuid, p.uid, p.uid, p.uid) as libc::c_int
+    );
+    if p.uid == 0 {
+        // A root process keeps its capabilities across execve, so lower them to the kept set now.
+        let header = CapHeader {
+            version: 0x2008_0522,
+            pid: 0,
+        };
+        let lo = p.keep_caps as u32;
+        let hi = (p.keep_caps >> 32) as u32;
+        let data = [
+            CapData {
+                effective: lo,
+                permitted: lo,
+                inheritable: lo,
+            },
+            CapData {
+                effective: hi,
+                permitted: hi,
+                inheritable: hi,
+            },
+        ];
+        must!(
+            S_CAPS,
+            libc::syscall(libc::SYS_capset, &header, data.as_ptr()) as libc::c_int
+        );
+    }
+    must!(S_WORKDIR, libc::chdir(p.workdir.as_ptr()));
+    libc::umask(0o022);
+    let mut last = libc::ENOENT;
+    for cand in &p.candidates {
+        libc::execve(cand.as_ptr(), p.argv_ptrs.as_ptr(), p.envp_ptrs.as_ptr());
+        let e = *libc::__errno_location();
+        if e != libc::ENOENT && e != libc::ENOTDIR {
+            last = e;
+        }
+    }
+    fail_with(err, S_EXEC, last)
+}
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+#[repr(C)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+impl Container {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// PID 1 of the container, as the host sees it.
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn cgroup(&self) -> &Path {
+        self.cgroup.path()
+    }
+
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// The service's stdout and stderr.
+    pub fn log_path(&self) -> PathBuf {
+        self.dir.join("log")
+    }
+
+    /// The last `n` bytes of the log, for error messages.
+    pub fn log_tail(&self, n: u64) -> String {
+        let Ok(mut f) = File::open(self.log_path()) else {
+            return String::new();
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = f.seek(SeekFrom::Start(len.saturating_sub(n)));
+        let mut s = String::new();
+        let _ = f.take(n).read_to_string(&mut s);
+        s
+    }
+
+    /// The exit, if PID 1 has ended. Reaps it.
+    pub fn try_wait(&self) -> Result<Option<Exit>> {
+        let mut exit = self.exit.lock().unwrap();
+        if exit.is_none() {
+            if let Some(w) = sys::waitpid(self.pid, false)? {
+                *exit = Some(w.into());
+            }
+        }
+        Ok(*exit)
+    }
+
+    /// Run `f` inside the container's network namespace, on a short-lived thread.
+    pub(crate) fn in_netns<T: Send>(&self, f: impl FnOnce() -> T + Send) -> Result<T> {
+        if self.network == Network::Host {
+            return Ok(f());
+        }
+        if self.try_wait()?.is_some() {
+            return Err(Error::Unhealthy(format!(
+                "container {} has exited",
+                self.id
+            )));
+        }
+        let ns = File::open(format!("/proc/{}/ns/net", self.pid))?;
+        std::thread::scope(|s| {
+            s.spawn(|| -> Result<T> {
+                sys::setns_net(&ns)?;
+                Ok(f())
+            })
+            .join()
+            .unwrap_or_else(|_| Err(Error::Unhealthy("probe thread panicked".into())))
+        })
+    }
+
+    /// `GET http://127.0.0.1:<port><path>` inside the container. Returns the status and up to 1 MiB of body.
+    pub fn http_get(&self, port: u16, path: &str, timeout: Duration) -> Result<(u16, String)> {
+        let url = format!("http://127.0.0.1:{port}{path}");
+        self.in_netns(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(timeout)
+                .redirects(0)
+                .build();
+            let resp = match agent.get(&url).call() {
+                Ok(r) => r,
+                Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => return Err(Error::Unhealthy(format!("GET {url}: {e}"))),
+            };
+            let status = resp.status();
+            let mut body = String::new();
+            resp.into_reader()
+                .take(1 << 20)
+                .read_to_string(&mut body)
+                .map_err(|e| Error::Unhealthy(format!("GET {url}: {e}")))?;
+            Ok((status, body))
+        })?
+    }
+
+    /// A TCP connect to `127.0.0.1:<port>` inside the container.
+    pub fn tcp_connect(&self, port: u16, timeout: Duration) -> Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        self.in_netns(move || {
+            TcpStream::connect_timeout(&addr, timeout)
+                .map(drop)
+                .map_err(|e| Error::Unhealthy(format!("connect {addr}: {e}")))
+        })?
+    }
+
+    /// Stop the container: `SIGTERM` to PID 1, then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
+    /// removes the cgroup and the container directory.
+    pub fn stop(&self, grace: Duration) -> Result<Exit> {
+        let exit = self.end(grace)?;
+        self.cleanup()?;
+        Ok(exit)
+    }
+
+    fn end(&self, grace: Duration) -> Result<Exit> {
+        if let Some(e) = self.try_wait()? {
+            return Ok(e);
+        }
+        let _ = sys::kill(self.pid, libc::SIGTERM);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if let Some(e) = self.try_wait()? {
+                return Ok(e);
+            }
+            sleep(Duration::from_millis(20));
+        }
+        if !self.cgroup.kill() {
+            let _ = sys::kill(self.pid, libc::SIGKILL);
+        }
+        let mut exit = self.exit.lock().unwrap();
+        if exit.is_none() {
+            *exit = sys::waitpid(self.pid, true)?.map(Exit::from);
+        }
+        Ok(exit.unwrap_or(Exit::Signal(libc::SIGKILL)))
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        let mut cleaned = self.cleaned.lock().unwrap();
+        if *cleaned {
+            return Ok(());
+        }
+        // Once PID 1 is gone the kernel kills the rest of the PID namespace. Wait for the cgroup to empty.
+        self.cgroup.remove().map_err(|e| {
+            Error::Host(format!(
+                "cgroup {} did not empty ({e})",
+                self.cgroup.path().display()
+            ))
+        })?;
+        fs::remove_dir_all(&self.dir)?;
+        *cleaned = true;
+        Ok(())
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let cleaned = *self.cleaned.lock().unwrap_or_else(|p| p.into_inner());
+        if !cleaned {
+            let _ = self.end(Duration::ZERO);
+            let _ = self.cleanup();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_users_only() {
+        assert_eq!(parse_user("").unwrap(), (0, 0));
+        assert_eq!(parse_user("1000").unwrap(), (1000, 1000));
+        assert_eq!(parse_user("1000:50").unwrap(), (1000, 50));
+        assert!(matches!(parse_user("postgres"), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn default_capabilities_match_docker() {
+        // CapEff of a root process in a Docker container with the default set.
+        assert_eq!(default_capabilities(), 0x0000_0000_a804_25fb);
+    }
+}
