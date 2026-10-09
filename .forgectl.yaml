@@ -29,6 +29,6 @@ ci:
     - CARGO_TARGET_DIR=/workspace/target
     - -e
     - CI_IMAGE_CACHE=/var/cache/ci-images
-  require_test_evidence: false
+  require_test_evidence: true
 sandbox:
   image: ''

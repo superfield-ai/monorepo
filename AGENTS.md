@@ -34,6 +34,7 @@ forgectl merge-feature <id> --no-push
 - Status comes from git and CI. Never set it by hand. `set-status` takes only `wontfix`.
 - flowd runs as the systemd user unit `flowd.service` under the developer's uid, so all evidence is advisory. Say so in the feature record.
 - The forgectl CI command is `scripts/ci-gates.sh ci`. It runs the `fast` gates, then `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`, then `platform/tests/git_roundtrip.sh`, and records test counts. Postgres comes from Docker in Docker inside the CI image. CCSD and `sf` are built inside the run. These tests never skip.
+- A CI pass requires executed tests. `.forgectl.yaml` sets `require_test_evidence: true`, so `check-merge-ready` refuses a feature whose CI result has no test counts or executed none. A green exit code alone does not pass.
 - CI does not test the older Forge crates under `crates/`, `wham`, or `studio`, because their database tests skip silently. `full` runs the whole workspace on your host. CI passes recorded before `ci-switch-to-ci-mode` merged cover lint, format, clippy, and `cargo check` only. See strategy section 4, "What CI evidence covers".
 - `scripts/ci-gates.sh fast` runs no test. Run it before you commit. When you change tests or CI, run `ci` in the CI image the way forgectl does:
 
