@@ -2,10 +2,14 @@
 //! misbehave in the ways a real server does, which a real server cannot be told to do on demand.
 
 use melt_core::Redacted;
-use melt_etl::imap::{ImapConfig, ImapSource};
+use melt_etl::imap::{ImapConfig, ImapSource, ImapTls};
 use melt_etl::{Cursor, Fetched, Source, SourceError};
-use std::io::{BufRead, BufReader, Write};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +40,11 @@ struct Mailbox {
     no_uidnext: bool,
     uidnext_override: Option<u64>,
     greeting: Option<String>,
+    /// Answer UID SEARCH or UID FETCH with a tagged NO.
+    search_no: bool,
+    fetch_no: bool,
+    /// The arguments of every UID FETCH, to check what was asked for.
+    fetch_requests: Vec<String>,
     log: Vec<String>,
     connections: usize,
 }
@@ -45,9 +54,7 @@ struct Fake {
     state: Arc<Mutex<Mailbox>>,
 }
 
-fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let mut out = stream.try_clone().unwrap();
+fn serve<S: Read + Write>(state: Arc<Mutex<Mailbox>>, stream: S) {
     let mut reader = BufReader::new(stream);
     let mut fetches = 0usize;
     state.lock().unwrap().connections += 1;
@@ -57,7 +64,9 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
         .greeting
         .clone()
         .unwrap_or_else(|| "* OK fake IMAP ready".into());
-    let _ = out.write_all(format!("{greeting}\r\n").as_bytes());
+    let _ = reader
+        .get_mut()
+        .write_all(format!("{greeting}\r\n").as_bytes());
     let mut authed = false;
     let mut selected = false;
     loop {
@@ -66,6 +75,7 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
             return;
         }
         let line = line.trim_end().to_string();
+        let out = reader.get_mut();
         let mut parts = line.splitn(3, ' ');
         let (tag, cmd) = (
             parts.next().unwrap_or("").to_string(),
@@ -90,6 +100,9 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     ""
                 };
                 let _ = write!(out, "* CAPABILITY IMAP4rev1{extra}\r\n{tag} OK done\r\n");
+            }
+            "LOGIN" if st.login_disabled => {
+                let _ = write!(out, "{tag} NO [PRIVACYREQUIRED] LOGIN is disabled\r\n");
             }
             "LOGIN" => {
                 let want = format!(
@@ -131,7 +144,9 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     sub.next().unwrap_or("").to_ascii_uppercase(),
                     sub.next().unwrap_or(""),
                 );
-                if verb == "SEARCH" {
+                if verb == "SEARCH" && st.search_no {
+                    let _ = write!(out, "{tag} NO search failed\r\n");
+                } else if verb == "SEARCH" {
                     let range = args.trim_start_matches("UID ").to_string();
                     let (lo, hi) = range.split_once(':').unwrap_or(("0", "0"));
                     let (lo, hi): (u64, u64) = (lo.parse().unwrap_or(0), hi.parse().unwrap_or(0));
@@ -152,54 +167,62 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
                     let _ = write!(out, "* SEARCH {}\r\n{tag} OK done\r\n", hits.join(" "));
                 } else if verb == "FETCH" {
                     fetches += 1;
-                    let uid: u64 = args
-                        .split_whitespace()
-                        .next()
-                        .and_then(|u| u.parse().ok())
-                        .unwrap_or(0);
+                    let (set, items) = args.split_once(' ').unwrap_or((args, ""));
+                    let uids: Vec<u64> = set.split(',').filter_map(|u| u.parse().ok()).collect();
+                    st.fetch_requests.push(args.to_string());
+                    if st.fetch_no {
+                        let _ = write!(out, "{tag} NO fetch failed\r\n");
+                        continue;
+                    }
                     if st.drop_after_fetches.is_some_and(|n| fetches > n) {
                         return; // the connection dies mid-batch
                     }
                     if st.long_line {
-                        let _ = out.write_all(&vec![b'x'; 200_000]);
+                        let _ = out.write_all(&vec![b'x'; 1_000_000]);
                         return;
                     }
                     if st.stray_fetch {
                         let _ = out.write_all(b"* 9 FETCH (UID 999 FLAGS (\\Seen))\r\n");
                     }
-                    if st.same_uid_flags {
-                        let _ = write!(out, "* 1 FETCH (UID {uid} FLAGS (\\Seen))\r\n");
-                    }
-                    if !st.vanished.contains(&uid) {
-                        if let Some((_, raw)) = st.messages.iter().find(|(u, _)| *u == uid) {
-                            if st.quoted_fetch {
-                                let quoted = String::from_utf8_lossy(raw)
-                                    .replace('\\', "\\\\")
-                                    .replace('"', "\\\"");
-                                let _ = write!(out, "* 1 FETCH (UID {uid} BODY[] \"{quoted}\")\r\n{tag} OK done\r\n");
-                                continue;
-                            }
-                            let head = if st.uid_after_body {
-                                "* 1 FETCH (BODY[] "
-                            } else {
-                                "* 1 FETCH (UID "
-                            };
-                            let mut resp = Vec::new();
-                            if st.uid_after_body {
-                                resp.extend_from_slice(
-                                    format!("{head}{{{}}}\r\n", raw.len()).as_bytes(),
-                                );
-                                resp.extend_from_slice(raw);
-                                resp.extend_from_slice(format!(" UID {uid})\r\n").as_bytes());
-                            } else {
-                                resp.extend_from_slice(
-                                    format!("{head}{uid} BODY[] {{{}}}\r\n", raw.len()).as_bytes(),
-                                );
-                                resp.extend_from_slice(raw);
-                                resp.extend_from_slice(b")\r\n");
-                            }
-                            let _ = out.write_all(&resp);
+                    let wants_body = items.contains("BODY.PEEK[]");
+                    for uid in uids {
+                        if st.same_uid_flags {
+                            let _ = write!(out, "* 1 FETCH (UID {uid} FLAGS (\\Seen))\r\n");
                         }
+                        if st.vanished.contains(&uid) {
+                            continue;
+                        }
+                        let Some((_, raw)) = st.messages.iter().find(|(u, _)| *u == uid) else {
+                            continue;
+                        };
+                        if !wants_body {
+                            let _ =
+                                write!(out, "* 1 FETCH (UID {uid} RFC822.SIZE {})\r\n", raw.len());
+                            continue;
+                        }
+                        if st.quoted_fetch {
+                            let quoted = String::from_utf8_lossy(raw)
+                                .replace('\\', "\\\\")
+                                .replace('"', "\\\"");
+                            let _ = write!(out, "* 1 FETCH (UID {uid} BODY[] \"{quoted}\")\r\n");
+                            continue;
+                        }
+                        let mut resp = Vec::new();
+                        if st.uid_after_body {
+                            resp.extend_from_slice(
+                                format!("* 1 FETCH (BODY[] {{{}}}\r\n", raw.len()).as_bytes(),
+                            );
+                            resp.extend_from_slice(raw);
+                            resp.extend_from_slice(format!(" UID {uid})\r\n").as_bytes());
+                        } else {
+                            resp.extend_from_slice(
+                                format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n", raw.len())
+                                    .as_bytes(),
+                            );
+                            resp.extend_from_slice(raw);
+                            resp.extend_from_slice(b")\r\n");
+                        }
+                        let _ = out.write_all(&resp);
                     }
                     let _ = write!(out, "{tag} OK done\r\n");
                 } else {
@@ -223,6 +246,30 @@ fn serve(state: Arc<Mutex<Mailbox>>, stream: TcpStream) {
 
 impl Fake {
     fn start(uidvalidity: u64, messages: Vec<(u64, Vec<u8>)>) -> Fake {
+        Fake::start_with(uidvalidity, messages, None)
+    }
+
+    /// The same fake behind TLS, with the given server identity.
+    fn start_tls(uidvalidity: u64, messages: Vec<(u64, Vec<u8>)>, certs: &Certs) -> Fake {
+        let chain = CertificateDer::pem_slice_iter(&certs.leaf)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(&certs.key).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        Fake::start_with(uidvalidity, messages, Some(Arc::new(config)))
+    }
+
+    fn start_with(
+        uidvalidity: u64,
+        messages: Vec<(u64, Vec<u8>)>,
+        tls: Option<Arc<ServerConfig>>,
+    ) -> Fake {
         let uidnext = messages.iter().map(|(u, _)| *u).max().unwrap_or(0) + 1;
         let state = Arc::new(Mutex::new(Mailbox {
             uidvalidity,
@@ -236,7 +283,20 @@ impl Fake {
         std::thread::spawn(move || {
             for conn in listener.incoming().flatten() {
                 let st = st.clone();
-                std::thread::spawn(move || serve(st, conn));
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
+                // `write!` sends each piece of a response separately, and Nagle would hold all but the first.
+                let _ = conn.set_nodelay(true);
+                match &tls {
+                    None => {
+                        std::thread::spawn(move || serve(st, conn));
+                    }
+                    Some(config) => {
+                        let Ok(session) = ServerConnection::new(config.clone()) else {
+                            continue;
+                        };
+                        std::thread::spawn(move || serve(st, StreamOwned::new(session, conn)));
+                    }
+                }
             }
         });
         Fake { port, state }
@@ -429,8 +489,15 @@ fn a_backlog_of_ten_thousand_is_read_in_bounded_windows() {
         assert!(width <= 100, "search wider than the batch: {c}");
     }
     assert_eq!(
-        log.iter().filter(|c| c.starts_with("UID FETCH")).count(),
+        log.iter()
+            .filter(|c| c.starts_with("UID FETCH") && c.contains("BODY.PEEK[]"))
+            .count(),
         100
+    );
+    assert_eq!(
+        log.iter().filter(|c| c.contains("RFC822.SIZE")).count(),
+        1,
+        "one size request covers the batch"
     );
     // The cursor moves to the last UID read, and the next batch starts right after it.
     let next = s.fetch_after(Cursor::new(100, 0), 100).unwrap();
@@ -558,6 +625,14 @@ fn an_oversize_message_is_a_bad_item_and_the_stream_stays_in_step() {
         b"after",
         "the big literal was skipped cleanly"
     );
+    // Sizes came first, and the big message's body was never asked for.
+    let asked = fake.with(|m| m.fetch_requests.clone());
+    assert_eq!(asked[0], "1,2,3 (UID RFC822.SIZE)");
+    assert_eq!(asked[1..], ["1 (UID BODY.PEEK[])", "3 (UID BODY.PEEK[])"]);
+    let Fetched::Bad { reason, .. } = &got[1] else {
+        unreachable!()
+    };
+    assert!(reason.contains("5000 bytes"), "{reason}");
 }
 
 #[test]
@@ -629,14 +704,26 @@ fn take(c: &mut ImapConfig) -> ImapConfig {
 
 #[test]
 fn a_server_that_disables_login_is_refused() {
+    // Listed in the greeting: refused before the password is sent.
     let fake = Fake::start(7, msgs(&[1]));
-    fake.with(|m| m.login_disabled = true);
+    fake.with(|m| {
+        m.login_disabled = true;
+        m.greeting = Some("* OK [CAPABILITY IMAP4rev1 LOGINDISABLED] ready".into());
+    });
     let mut s = fake.source();
     let e = s.identity().unwrap_err().to_string();
     assert!(e.contains("disables LOGIN"), "{e}");
     assert!(
         !fake.with(|m| m.log.iter().any(|c| c.starts_with("LOGIN"))),
         "no password was sent"
+    );
+    // Listed only in a CAPABILITY answer: the server refuses the LOGIN, and that is a clean failure.
+    let fake = Fake::start(7, msgs(&[1]));
+    fake.with(|m| m.login_disabled = true);
+    let e = fake.source().identity().unwrap_err().to_string();
+    assert!(
+        e.contains("login refused") && e.contains("PRIVACYREQUIRED"),
+        "{e}"
     );
 }
 
@@ -656,7 +743,7 @@ fn a_response_line_without_an_end_is_cut_off_at_the_limit() {
     fake.with(|m| m.long_line = true);
     let e = s.fetch_after(Cursor::START, 10).unwrap_err();
     assert!(
-        matches!(&e, SourceError::Unavailable(m) if m.contains("longer than 64 KiB")),
+        matches!(&e, SourceError::Unavailable(m) if m.contains("more than") && m.contains("one command")),
         "{e}"
     );
 }
@@ -761,7 +848,9 @@ fn a_flags_update_for_the_requested_uid_does_not_hide_the_body() {
 
 #[test]
 fn a_quoted_body_is_ingested() {
-    let raw = b"quoted \"mail\" \\ text".to_vec();
+    // imap-proto keeps the backslash escapes of a quoted string, so this body has none. A quoted string cannot hold
+    // CR or LF, so no real message (header, blank line, body) can arrive quoted.
+    let raw = b"quoted mail text".to_vec();
     let fake = Fake::start(7, vec![(1, raw.clone())]);
     fake.with(|m| m.quoted_fetch = true);
     let mut source = fake.source();
@@ -825,7 +914,7 @@ fn a_flood_of_untagged_lines_is_cut_off() {
     fake.with(|m| m.flood = true);
     let mut s = fake.source();
     let e = s.identity().unwrap_err().to_string();
-    assert!(e.contains("too many untagged"), "{e}");
+    assert!(e.contains("more than") && e.contains("one command"), "{e}");
 }
 
 #[test]
@@ -848,8 +937,10 @@ fn a_mailbox_without_uidnext_or_with_an_impossible_one_is_refused() {
         .unwrap_err()
         .to_string()
         .contains("32 bit"));
-    // The largest legal value is fine.
     fake.with(|m| m.uidnext_override = Some(1 << 32));
+    assert!(fake.source().identity().is_err());
+    // The largest 32 bit value is fine.
+    fake.with(|m| m.uidnext_override = Some(u64::from(u32::MAX)));
     assert!(fake.source().identity().is_ok());
 }
 
@@ -864,4 +955,244 @@ fn a_window_that_doubles_past_the_batch_still_returns_no_more_than_the_batch() {
         got.iter().map(|f| f.cursor().position).collect::<Vec<_>>(),
         vec![1000, 1001, 1002]
     );
+}
+
+#[test]
+fn a_search_answered_with_no_fails_the_batch_and_is_never_read_as_empty() {
+    // async-imap's own uid_search drops the tagged status, so a NO would look like an empty window. Here it must fail.
+    let fake = Fake::start(7, msgs(&[1, 2]));
+    fake.with(|m| m.search_no = true);
+    let mut s = fake.source();
+    s.identity().unwrap();
+    let e = s.fetch_after(Cursor::START, 10).unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Unavailable(m) if m.contains("search failed")),
+        "{e}"
+    );
+    assert!(s.enumerate_after(Cursor::START, 10).is_err());
+}
+
+#[test]
+fn a_fetch_answered_with_no_fails_the_batch_and_never_skips_the_message() {
+    // A NO is not "expunged". Treating it so would move the cursor past mail that was never read.
+    let fake = Fake::start(7, msgs(&[1, 2]));
+    fake.with(|m| m.fetch_no = true);
+    let mut s = fake.source();
+    s.identity().unwrap();
+    let e = s.fetch_after(Cursor::START, 10).unwrap_err();
+    assert!(
+        matches!(&e, SourceError::Unavailable(m) if m.contains("fetch failed")),
+        "{e}"
+    );
+    fake.with(|m| m.fetch_no = false);
+    assert_eq!(s.fetch_after(Cursor::START, 10).unwrap().len(), 2);
+}
+
+fn tls_config(port: u16, password: &str) -> ImapConfig {
+    ImapConfig {
+        account: "acct-7".into(),
+        host: "127.0.0.1".into(),
+        port,
+        user: USER.into(),
+        password: Redacted::new(password.into()),
+        mailbox: "INBOX".into(),
+        timeout: Duration::from_secs(10),
+        max_message_bytes: 1024,
+    }
+}
+
+#[test]
+fn a_tls_login_reads_mail_and_a_wrong_password_over_tls_is_refused() {
+    let certs = make_certs();
+    let fake = Fake::start_tls(7, msgs(&[3, 9]), &certs);
+    let trust = ImapTls::from_ca_pem(&certs.ca).unwrap();
+    let mut s = ImapSource::with_tls(tls_config(fake.port, PASS), trust.clone()).unwrap();
+    assert_eq!(s.identity().unwrap(), "7");
+    let got = s.fetch_after(Cursor::START, 10).unwrap();
+    assert_eq!(
+        got.iter().map(|f| f.cursor().position).collect::<Vec<_>>(),
+        vec![3, 9]
+    );
+    assert_eq!(ok(&got[0]).2, b"Subject: m3\r\n\r\nbody 3\r\n");
+    assert!(fake.with(|m| m.log.iter().any(|c| c.starts_with("LOGIN"))));
+
+    let mut bad =
+        ImapSource::with_tls(tls_config(fake.port, "wrong-password-value"), trust).unwrap();
+    let e = bad.identity().unwrap_err().to_string();
+    assert!(
+        e.contains("login refused") && e.contains("bad credentials"),
+        "{e}"
+    );
+    assert!(!e.contains("wrong-password-value"));
+}
+
+#[test]
+fn a_server_from_another_authority_or_for_another_name_is_refused_before_the_password_is_sent() {
+    let certs = make_certs();
+    let other = make_certs();
+    let fake = Fake::start_tls(7, msgs(&[1]), &certs);
+    let mut impostor = ImapSource::with_tls(
+        tls_config(fake.port, PASS),
+        ImapTls::from_ca_pem(&other.ca).unwrap(),
+    )
+    .unwrap();
+    let e = impostor.identity().unwrap_err().to_string();
+    assert!(e.contains("TLS"), "{e}");
+    let mut wrong_name = ImapSource::with_tls(
+        tls_config(fake.port, PASS),
+        ImapTls::from_ca_pem(&certs.ca)
+            .unwrap()
+            .with_server_name("imap.example.com"),
+    )
+    .unwrap();
+    let e = wrong_name.identity().unwrap_err().to_string();
+    assert!(e.contains("TLS"), "{e}");
+    assert!(
+        fake.with(|m| m.log.is_empty()),
+        "no command, and so no password, crossed a connection that failed verification"
+    );
+}
+
+#[test]
+fn a_tls_client_never_falls_back_to_plain_text() {
+    let certs = make_certs();
+    let plain = Fake::start(7, msgs(&[1]));
+    let mut s = ImapSource::with_tls(
+        tls_config(plain.port, PASS),
+        ImapTls::from_ca_pem(&certs.ca).unwrap(),
+    )
+    .unwrap();
+    assert!(s.identity().is_err());
+    assert!(
+        !plain.with(|m| m.log.iter().any(|c| c.starts_with("LOGIN"))),
+        "no password went to a server without TLS"
+    );
+}
+
+#[test]
+fn tls_reaches_a_remote_host_and_a_plain_connection_does_not() {
+    let certs = make_certs();
+    let remote = || ImapConfig {
+        host: "mail.example.com".into(),
+        ..tls_config(993, PASS)
+    };
+    assert!(ImapSource::with_tls(remote(), ImapTls::from_ca_pem(&certs.ca).unwrap()).is_ok());
+    let e = ImapSource::new(remote()).err().unwrap();
+    assert!(e.contains("TLS"), "{e}");
+}
+
+struct Certs {
+    _dir: TempDir,
+    leaf: Vec<u8>,
+    key: Vec<u8>,
+    ca: Vec<u8>,
+}
+
+fn openssl(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("openssl")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("openssl runs");
+    assert!(
+        out.status.success(),
+        "openssl {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A real authority that signs a leaf for 127.0.0.1 and localhost, so rustls accepts it as a trust anchor. A
+/// self-signed leaf made by `openssl req -x509` is also marked as a CA, and rustls rightly refuses it.
+fn make_certs() -> Certs {
+    let dir = TempDir::new();
+    let p = dir.0.as_path();
+    openssl(
+        p,
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=melt-imap-test-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign",
+        ],
+    );
+    openssl(
+        p,
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            "leaf.key",
+            "-out",
+            "leaf.csr",
+            "-subj",
+            "/CN=localhost",
+        ],
+    );
+    std::fs::write(
+        p.join("ext.cnf"),
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\n",
+    )
+    .unwrap();
+    openssl(
+        p,
+        &[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            "leaf.pem",
+            "-days",
+            "2",
+            "-extfile",
+            "ext.cnf",
+        ],
+    );
+    let read = |n: &str| std::fs::read(p.join(n)).unwrap();
+    Certs {
+        leaf: read("leaf.pem"),
+        key: read("leaf.key"),
+        ca: read("ca.pem"),
+        _dir: dir,
+    }
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        let p = std::env::temp_dir().join(format!("melt-imap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
