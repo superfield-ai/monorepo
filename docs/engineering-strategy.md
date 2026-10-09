@@ -173,7 +173,7 @@ What CI does not cover, and why:
 
 The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests across 112 test binaries and found one test red on trunk: melt-runtime's `no_source_points_at_a_host_postgres` matched `5432` inside test data in `melt-telemetry` and `melt-cli`. The test data was changed and the guard was left as it is. Nothing is skipped by name.
 
-Evidence stays advisory, because flowd runs under the developer's uid. `ci.require_test_evidence` stays `false` until a trunk CI run under forgectl has recorded nonzero counts.
+A CI pass now requires executed tests. `ci.require_test_evidence` is `true`, set by `ci-require-test-evidence` after the first trunk run under `ci` recorded 992 collected and 992 executed. `check-merge-ready` refuses a feature whose CI result has no test report (`ci-report-missing`). It also refuses one whose report collected tests but executed none (`tests-did-not-execute`). A green exit code alone no longer passes the gate. Evidence stays advisory, because flowd runs under the developer's uid.
 
 ### Roles
 
