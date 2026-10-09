@@ -65,6 +65,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 step "cargo check"
 cargo check --workspace --all-targets
 
+step "seccomp profile"
+# melt-runtime's seccomp allow list is generated from a vendored, hash-pinned copy of moby's default
+# profile. A hand edit to the generated file, or to the vendored copy, fails here. It reads only local
+# files (seccompiler's tables come from the cargo registry through cargo metadata --offline).
+python3 melt/scripts/gen-seccomp-profile.py --selftest
+python3 melt/scripts/gen-seccomp-profile.py --check
+
 step "melt check"
 # Melt's own lint (melt/scripts/verify.sh runs it too). Every Melt dependency
 # has a line in melt/docs/deps.md, melt/docs/architecture.md names every crate,

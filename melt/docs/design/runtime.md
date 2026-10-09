@@ -47,7 +47,12 @@ The filter is that profile as it applies to a melt container, which holds the de
 
 An allow list, not a deny list, was chosen because it refuses what it has never heard of: a system call added to the kernel later, and every x32 call number on x86_64, which a deny list keyed on x86_64 numbers would let through.
 
-`seccompiler`, the rust-vmm crate that Firecracker uses, compiles the two programs to BPF before `clone`. It is pure Rust with `libc` as its only dependency, so no C toolchain or `libseccomp` is needed. The child installs them with `seccompiler::apply_filter`, which makes no allocation. Syscall numbers come from seccompiler's generated tables, plus the four `*xattrat` calls of Linux 6.13 (463 to 466), which those tables predate. The list was generated once from the pinned profile into `crates/melt-runtime/src/seccomp_profile.rs`. A name with no number on the architecture, such as the 32-bit `fcntl64`, is left out, because no such call exists there. x86_64 and aarch64 are supported. Another architecture is refused at launch by name.
+`seccompiler`, the rust-vmm crate that Firecracker uses, compiles the two programs to BPF before `clone`. It is pure Rust with `libc` as its only dependency, so no C toolchain or `libseccomp` is needed. The child installs them with `seccompiler::apply_filter`, which makes no allocation. Syscall numbers come from seccompiler's generated tables, plus the four `*xattrat` calls of Linux 6.13 (463 to 466), which those tables predate. The list in `crates/melt-runtime/src/seccomp_profile.rs` is generated, never edited by hand. The generator is `melt/scripts/gen-seccomp-profile.py`. Its inputs are local:
+
+- `crates/melt-runtime/seccomp/moby-default.json`, a vendored copy of the profile at <https://github.com/moby/profiles/blob/6fe7deb1b9fb7c0397a4593480d7d22b9ee8caef/seccomp/default.json>, commit `6fe7deb1b9fb7c0397a4593480d7d22b9ee8caef`. The profile is Apache-2.0, like the rest of moby. The generator refuses a copy whose SHA-256 is not `6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6`.
+- seccompiler's syscall tables, found in the cargo registry with `cargo metadata --offline`.
+
+Run it from the repository root: `python3 melt/scripts/gen-seccomp-profile.py` rewrites the file, and `--check` fails when the file differs from what the generator outputs. `scripts/ci-gates.sh` runs `--selftest` and `--check` in the `fast` and `ci` gates, so a hand edit to the list, or to the vendored profile, fails CI. Nothing is fetched from the network. To move to a newer profile, replace the vendored copy, update the commit and hash in the generator and here, and run the generator. A name with no number on the architecture, such as the 32-bit `fcntl64`, is left out, because no such call exists there. x86_64 and aarch64 are supported. Another architecture is refused at launch by name.
 
 ## Users
 
@@ -56,7 +61,7 @@ The image `User` field is resolved against the image's own `/etc/passwd` and `/e
 - empty means uid 0 and gid 0;
 - `name` or `uid`, then optionally `:group` or `:gid`;
 - a name the image does not define refuses the launch as `Error::Refused` at the step "resolve the image user", before any cgroup or process exists;
-- a numeric uid need not be in the file. Its gid is the entry's gid when it is there, and 0 when it is not;
+- a numeric uid need not be in the file. Its gid is the entry's gid when it is there, and 0 when it is not. The first slice gave such a uid a gid equal to the uid. It now gets 0, as under runc and Docker, because an image must run as it does under Docker;
 - the supplementary groups are every group in `/etc/group` that lists the user's name;
 - `HOME` comes from the passwd entry when the image and the spec do not set it, and is `/` when there is no entry.
 
