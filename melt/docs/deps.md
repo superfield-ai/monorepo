@@ -17,7 +17,7 @@ These are never rewritten in melt. Not as a milestone, not as an experiment. Eac
 | `pbkdf2` | SCRAM-SHA-256 key derivation for Postgres auth (`melt-pg`). Also a reviewed construction, so not hand-written. |
 | `argon2` | recovery backup code hashing. |
 
-Well-known utilities near cryptography are bought, never rewritten: `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj` (owner decision, 9 October 2026, `docs/decisions.md`). Melt currently writes the BIP-39 wordlist and checksum, Laplace noise, token buckets, and JWT encoding. The blueprint forbids a general JWT library, so the thin pinned token layer stays written in melt.
+Well-known utilities near cryptography are bought, never rewritten: `zeroize`, `base64`, `getrandom`, `pbkdf2`, `blahaj`, and `bip39` (owner decision, 9 October 2026, `docs/decisions.md`). Melt currently writes Laplace noise, token buckets, and JWT encoding. The blueprint forbids a general JWT library, so the thin pinned token layer stays written in melt.
 
 ## Current dependencies
 
@@ -63,7 +63,9 @@ Crates that arrive through wham are wham's to justify. melt lists them so the lo
 
 | `tracing`, `tracing-subscriber` (`registry`, `std` only) | `melt-telemetry` | The standard Rust API for spans and events. Bought. The bridge to OTLP-shaped rows is written in melt. |
 | `getrandom` | `melt-telemetry` | Trace and span ids. Already bought for `melt-cred` and `melt-auth`. |
-| `argon2` (`alloc`), `sha2`, `zeroize` | `melt-auth` recovery | Argon2id for the recovery shard key. The BIP-39 checksum. Wiping the phrase and entropy. Crypto exceptions listed above. |
+| `argon2` (`alloc`), `zeroize` | `melt-auth` recovery | Argon2id for the recovery shard key. Wiping the phrase and entropy. Crypto exceptions listed above. |
+| `bip39` (`zeroize` only, with `bitcoin_hashes`, `hex-conservative`, `arrayvec`) | `melt-auth` recovery | The BIP-39 English word list, checksum, and phrase encoding. It is the rust-bitcoin implementation, a well-known utility, so melt buys it (owner decision, 9 October 2026, `docs/decisions.md`). Tests prove it decodes the phrases melt's old encoder made and the official vectors. |
+| `sha2` | `melt-auth`, tests only | Pins the `bip39` word list to the SHA-256 of the standard list. A named crypto exception above. |
 | `serde-saphyr` (with `serde`) | `melt-runbook`, `melt-cli` | YAML for runbooks and `melt doctor`. It is the parser workctl itself uses, so a runbook that parses here parses there. A general-purpose parser, so bought. |
 | `glob` | `melt-runbook` | `MELT_DEPENDS_ON` patterns that decide when a receipt is stale. Small, mature, and ubiquitous, so bought. |
 | `blahaj` (with `rand`, `hashbrown`, `zeroize`) | `melt-cred` | Shamir secret sharing over GF(256). Secret sharing is cryptography-adjacent, so melt buys it and does not write the arithmetic. It is the maintained fork of `sharks` that fixed a coefficient bias in the original. Melt wraps it for checksummed shares, a verifier, and safe limits, and its field arithmetic is checked in a test against an independent Python computation. |
