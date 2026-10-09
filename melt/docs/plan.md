@@ -31,10 +31,12 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 | Authentication | Auth0, Clerk, jsonwebtoken | WebAuthn, JWT with pinned ES256 | blueprint auth rules | `melt-auth` |
 | ETL | Airbyte, Fivetran | IMAP, source adapter trait | blueprint etl rules | `melt-etl` |
 | Agent graphs | LangGraph, Temporal | flowd wire protocol | ctl flowd and workctl | `melt-flow` |
-| HTTP server and client | axum, actix, reqwest | HTTP/1.1 | none | `melt-http` |
+| HTTP server and client | axum, actix, reqwest | HTTP/1.1, HTTP/2 | none, melt buys `hyper` and `hyper-util`'s client and writes the layers above | `melt-http` |
 | Web pages and server-driven UI | none, wham is the starting point | HTTP, HTML, WebAssembly, a melt UI wire format | wham as the exemplar wasm renderer | `melt-ui`, `examples/wham-demo` |
 
 The table grows. Any vendor a melt app would reach for gets a row and a rewrite.
+
+The HTTP row drops products, not the protocol library. Melt writes no HTTP (owner ruling of 30 September 2026, `docs/decisions.md`, 2026-10-01). Melt buys `hyper` for the server and `hyper-util`'s small pooled client, and writes only the layer above them: request ids, trace context propagation, bearer tokens, and timeouts. reqwest is dropped because it is a large client framework with its own redirect, cookie, proxy, and root store policy, which Melt would have to switch off or work around. The client choice is in `docs/decisions.md`, 2026-10-09.
 
 ## Milestones
 
@@ -79,7 +81,7 @@ anomaly is its own product in the monorepo, at `anomaly/`. Melt may depend on it
 
 ### M5: HTTP
 
-- `melt-http`: HTTP/1.1 server and client. Enough for JSON APIs and probes.
+- `melt-http`: HTTP/1.1 server and client. Enough for JSON APIs and probes. Both are thin layers on bought `hyper` and `hyper-util` (see the note under the table).
 - Exit: `melt-telemetry` ingest and `melt-probe` HTTP checks run on it. axum and reqwest are gone from the lockfile.
 
 ### M6: agent graphs
