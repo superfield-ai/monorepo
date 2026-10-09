@@ -5241,6 +5241,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "getrandom 0.4.3",
  "http 1.4.1",
  "http-body-util",
  "melt-auth",
