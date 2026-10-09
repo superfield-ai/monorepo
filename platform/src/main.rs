@@ -72,17 +72,76 @@ fn run_seed() -> BoxResult<()> {
     Ok(())
 }
 
-/// Drain queued usage events into the ledger, for as long as the worker lives.
-fn drain_usage(ledger: &billing::Ledger) {
+/// How often the worker runs melt-queue's sweep, from `PLATFORM_QUEUE_SWEEP_SECS` (default 30).
+fn sweep_interval() -> Result<Duration, String> {
+    match std::env::var("PLATFORM_QUEUE_SWEEP_SECS") {
+        Err(_) => Ok(Duration::from_secs(30)),
+        Ok(v) => match v.parse::<u64>() {
+            Ok(n) if (1..=3600).contains(&n) => Ok(Duration::from_secs(n)),
+            _ => Err("PLATFORM_QUEUE_SWEEP_SECS must be a whole number from 1 to 3600".into()),
+        },
+    }
+}
+
+/// Keep the usage ledger fed, for as long as the worker lives. Drain queued usage events into the ledger.
+/// Run melt-queue's sweep, so a task held by a worker that died goes back to the queue once its claim
+/// expires, audited. Log every dead-lettered usage task with its key, once per process.
+fn drain_usage(
+    ledger: &billing::Ledger,
+    audit: &melt_data::audit::AuditLog,
+    sweep_every: Duration,
+) {
+    let mut reported = std::collections::HashSet::new();
+    let mut last_sweep: Option<std::time::Instant> = None;
+    // Report dead tasks already there when the worker starts.
+    let mut check_dead = true;
     loop {
+        if last_sweep.is_none_or(|t| t.elapsed() >= sweep_every) {
+            last_sweep = Some(std::time::Instant::now());
+            match ledger.queue.sweep(audit) {
+                Ok(r) => {
+                    if r.requeued > 0 {
+                        eprintln!(
+                            "usage ledger: the sweep returned {} expired usage task(s) to the queue",
+                            r.requeued
+                        );
+                    }
+                    check_dead |= r.dead > 0;
+                }
+                Err(e) => eprintln!("usage ledger: sweep: {e}"),
+            }
+        }
         let pause = match billing::drain(&ledger.queue, &ledger.pool, "platform-worker", 100) {
-            Ok(d) if d.recorded + d.replayed + d.failed > 0 => Duration::from_millis(50),
-            Ok(_) => Duration::from_secs(1),
+            Ok(d) => {
+                check_dead |= !d.dead.is_empty();
+                if d.recorded + d.replayed + d.failed > 0 {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_secs(1)
+                }
+            }
             Err(e) => {
                 eprintln!("usage ledger: {e}");
                 Duration::from_secs(5)
             }
         };
+        if check_dead {
+            match billing::dead_letters(&ledger.pool) {
+                Ok(dead) => {
+                    check_dead = false;
+                    for d in dead
+                        .into_iter()
+                        .filter(|d| reported.insert(d.task_id.clone()))
+                    {
+                        eprintln!(
+                            "usage ledger: dead-lettered usage task {} for request {} after {} attempt(s): {}. It stays in task_queue with status dead and is not billed until an operator requeues it.",
+                            d.task_id, d.idempotency_key, d.attempts, d.last_error
+                        );
+                    }
+                }
+                Err(e) => eprintln!("usage ledger: cannot list dead usage tasks: {e}"),
+            }
+        }
         std::thread::sleep(pause);
     }
 }
@@ -117,8 +176,20 @@ async fn run_worker() -> BoxResult<()> {
                 registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
                 2,
             )));
+            // melt-queue's sweep audits each reset through melt-data's audit log, in the same database.
+            let audit = melt_data::audit::AuditLog::new(
+                melt_pg::Pool::new(
+                    registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
+                    1,
+                ),
+                Arc::new(
+                    melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
+                        .map_err(|e| format!("audit key: {e:?}"))?,
+                ),
+            );
+            let sweep_every = sweep_interval()?;
             let drainer = ledger.clone();
-            std::thread::spawn(move || drain_usage(&drainer));
+            std::thread::spawn(move || drain_usage(&drainer, &audit, sweep_every));
             (
                 Some(Arc::new(registry)),
                 Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
@@ -179,6 +250,7 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_PASSWORD",
         "PLATFORM_DB_NAME",
         "PLATFORM_PAIRING_TTL_SECS",
+        "PLATFORM_QUEUE_SWEEP_SECS",
     ] {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);

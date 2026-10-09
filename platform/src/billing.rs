@@ -669,6 +669,37 @@ pub struct Drained {
     pub recorded: usize,
     pub replayed: usize,
     pub failed: usize,
+    /// Idempotency keys whose task this drain dead-lettered.
+    pub dead: Vec<String>,
+}
+
+/// A usage task melt-queue gave up on. It stays in `task_queue` with status `dead`, unbilled, for an
+/// operator to fix and requeue. It is never dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadUsage {
+    pub task_id: String,
+    pub idempotency_key: String,
+    pub attempts: u32,
+    pub last_error: String,
+}
+
+/// Every dead-lettered usage task, oldest first.
+pub fn dead_letters(pool: &Pool) -> Result<Vec<DeadUsage>, BillingError> {
+    let mut c = pool.get(Duration::from_secs(5))?;
+    let r = c.query(
+        "select id::text, idempotency_key, attempts::text, coalesce(last_error, '')
+         from task_queue where agent_type = $1 and status = 'dead' order by updated_at",
+        &[Some(QUEUE_AGENT)],
+    )?;
+    Ok(r.rows
+        .iter()
+        .map(|row| DeadUsage {
+            task_id: row[0].clone().unwrap_or_default(),
+            idempotency_key: row[1].clone().unwrap_or_default(),
+            attempts: row[2].as_deref().and_then(|a| a.parse().ok()).unwrap_or(0),
+            last_error: row[3].clone().unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// Record queued usage events into the ledger, up to `max` of them. A task whose event was recorded
@@ -701,7 +732,10 @@ pub fn drain(
             Err(e) => {
                 // A bad payload or a reused key never succeeds; a missing price or a store error may.
                 let terminal = matches!(e, BillingError::Invalid(_) | BillingError::KeyReused(_));
-                queue.fail(&task.id, &task.token, &e.to_string(), terminal)?;
+                if queue.fail(&task.id, &task.token, &e.to_string(), terminal)? {
+                    let key = task.payload["request_id"].as_str().unwrap_or(&task.id);
+                    done.dead.push(key.to_string());
+                }
                 done.failed += 1;
             }
         }
@@ -1042,8 +1076,7 @@ mod tests {
             d,
             Drained {
                 recorded: 1,
-                replayed: 0,
-                failed: 0
+                ..Drained::default()
             }
         );
         assert_eq!(count(&mut c, "req-1"), 1);

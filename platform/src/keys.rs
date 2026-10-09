@@ -69,6 +69,52 @@ fn read(path: &Path) -> Result<SigningKey, String> {
     SigningKey::from_slice(&bytes).map_err(|_| "the signing key file is not a P-256 key".into())
 }
 
+/// The master key for melt-data's audit log, which seals audit justifications. It lives in the data
+/// directory as `audit.key`, 32 bytes in hex, mode 0600, created on the first start. Later starts read it
+/// and refuse a file that other users can read.
+pub const AUDIT_KEY_FILE: &str = "audit.key";
+
+pub fn audit_key(dir: &Path) -> Result<[u8; 32], String> {
+    let path = dir.join(AUDIT_KEY_FILE);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            let mut key = [0u8; 32];
+            getrandom::fill(&mut key).map_err(|e| format!("no randomness: {e}"))?;
+            f.write_all(format!("{}\n", hex(&key)).as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&path);
+                    format!("cannot write {}: {e}", path.display())
+                })?;
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mode = std::fs::metadata(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "{} is readable by other users (mode {mode:o}). Make it 0600",
+                    path.display()
+                ));
+            }
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            unhex(text.trim())
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .ok_or_else(|| format!("{} is not 32 bytes of hex", path.display()))
+        }
+        Err(e) => Err(format!("cannot create {}: {e}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +138,24 @@ mod tests {
         assert_eq!(mode, 0o600);
         let again = load_or_create(&d).unwrap();
         assert_eq!(first.to_bytes(), again.to_bytes());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_audit_key_is_created_once_private_and_refused_when_open() {
+        let d = scratch("audit");
+        let first = audit_key(&d).unwrap();
+        assert_eq!(audit_key(&d).unwrap(), first);
+        let path = d.join(AUDIT_KEY_FILE);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(audit_key(&d).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, "abcd").unwrap();
+        assert!(audit_key(&d).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

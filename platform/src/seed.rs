@@ -15,8 +15,9 @@
 //!   version before it runs (`Registry::open`).
 //!
 //! melt-data's own framework tables (the property graph and the data-move journal) come first. Then
-//! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`), and
-//! melt-queue's task table, which carries usage events to the ledger.
+//! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`),
+//! melt-queue's task table, which carries usage events to the ledger, and melt-data's audit log, which
+//! the queue's sweep writes to.
 
 use std::sync::OnceLock;
 
@@ -24,7 +25,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -93,6 +94,9 @@ pub fn seed() -> &'static Seed {
             .chain(crate::billing::BILLING_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
+            // melt-data's audit log, which melt-queue's sweep writes before it resets a claim. It lives
+            // in the app database for now; a separate audit database and insert-only role are later work.
+            .chain(melt_data::audit::AUDIT_DDL)
             .map(|sql| Stmt::Sql(sql))
             .collect();
         Seed {
