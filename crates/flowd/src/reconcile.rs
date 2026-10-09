@@ -191,9 +191,27 @@ pub fn reconcile_orphans_as(
     own: Option<&str>,
     keep: &HashSet<String>,
 ) -> Result<ReconcileReport, String> {
+    reconcile_orphans_in_instance(run_root, own, keep, &instance_label())
+}
+
+/// [`reconcile_orphans_as`] scoped to the containers carrying `instance` (a
+/// full `flowd.instance=<id>` label) instead of this process's own label.
+///
+/// Production never needs this: a daemon reconciles what it itself spawned.
+/// It exists so a test of the reconciler can give its fixture containers a
+/// label private to that test and reconcile exactly those, leaving alone
+/// every other test in the same process that is running a real step under
+/// the process label at the same moment (`flowd-docker-tests-race-reconciler`:
+/// the reconciler tests used to remove those steps' containers mid-run).
+pub fn reconcile_orphans_in_instance(
+    run_root: &Path,
+    own: Option<&str>,
+    keep: &HashSet<String>,
+    instance: &str,
+) -> Result<ReconcileReport, String> {
     let mut report = ReconcileReport::default();
 
-    let ids = crate::spawn::containers_with_labels(&[RUN_LABEL_KEY, &instance_label()])?;
+    let ids = crate::spawn::containers_with_labels(&[RUN_LABEL_KEY, instance])?;
     for id in ids {
         if let Some(own) = own {
             if is_own_container(&id, own) {
@@ -396,7 +414,11 @@ mod tests {
         let dir = scratch_dir("missing-root");
         let run_root = dir.join("runs");
         assert!(!run_root.exists());
-        let report = reconcile_orphans(&run_root).unwrap();
+        // A private instance label: this test is about the run root, and
+        // must not sweep containers other tests in this process are running.
+        let instance = test_instance_label("missing-root");
+        let report =
+            reconcile_orphans_in_instance(&run_root, None, &HashSet::new(), &instance).unwrap();
         assert!(run_root.exists());
         assert!(report.removed_run_entries.is_empty());
         std::fs::remove_dir_all(&dir).ok();
@@ -416,7 +438,13 @@ mod tests {
         std::fs::write(run_root.join("orphan-run-1").join("marker"), b"x").unwrap();
         assert!(run_root.join("orphan-run-1").exists());
 
-        let report = reconcile_orphans(&run_root).unwrap();
+        let report = reconcile_orphans_in_instance(
+            &run_root,
+            None,
+            &HashSet::new(),
+            &test_instance_label("leftover-rundir"),
+        )
+        .unwrap();
 
         assert!(
             !run_root.join("orphan-run-1").exists(),
@@ -487,13 +515,14 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
+        // An instance label private to this test, so reconciling it cannot
+        // reach a container another test in this process is running a real
+        // step in under the process label (`flowd-docker-tests-race-reconciler`).
+        let instance = test_instance_label(&label_value);
         // A labeled, retained (no --rm) container — the exact shape a
         // crashed flowd would leave behind mid-run — carrying both labels
         // *this* flowd would have put on it.
-        let labeled_id = run_sleeper(&[
-            &format!("{}={}", RUN_LABEL_KEY, label_value),
-            &instance_label(),
-        ]);
+        let labeled_id = run_sleeper(&[&format!("{}={}", RUN_LABEL_KEY, label_value), &instance]);
 
         // A `flowd.run`-labeled container some *other* flowd spawned (a
         // different instance value) — must survive reconciliation. This is
@@ -508,7 +537,8 @@ mod tests {
 
         let dir = scratch_dir("labeled-container");
         let run_root = dir.join("runs");
-        let report = reconcile_orphans(&run_root).unwrap();
+        let report =
+            reconcile_orphans_in_instance(&run_root, None, &HashSet::new(), &instance).unwrap();
 
         let cleanup = || {
             for id in [&foreign_id, &unlabeled_id] {
@@ -563,6 +593,54 @@ mod tests {
 
     /// `docker run -d alpine sleep 300` with `labels` (each `key=value`);
     /// returns the full container id.
+    /// A `flowd.instance=` label no spawning test shares: unique per test
+    /// and per process.
+    fn test_instance_label(tag: &str) -> String {
+        format!(
+            "{INSTANCE_LABEL_KEY}=test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    /// `flowd-docker-tests-race-reconciler`: reconciling a test's private
+    /// instance leaves a container that carries the *process* instance
+    /// label — the shape every real step another test spawns has — alive.
+    /// This is the property that keeps the reconciler tests from killing
+    /// `spawn::tests`' and `server::tests`' running steps.
+    #[test]
+    fn reconciling_a_private_instance_leaves_the_process_instances_containers_alone() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let run_label = format!("{RUN_LABEL_KEY}=bystander-{}", std::process::id());
+        let bystander = run_sleeper(&[&run_label, &instance_label()]);
+        let instance = test_instance_label("private");
+        let mine = run_sleeper(&[&run_label, &instance]);
+
+        let dir = scratch_dir("private-instance");
+        let report =
+            reconcile_orphans_in_instance(&dir.join("runs"), None, &HashSet::new(), &instance)
+                .unwrap();
+
+        let bystander_survived = container_exists(&bystander);
+        let mine_survived = container_exists(&mine);
+        for id in [&bystander, &mine] {
+            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(
+            bystander_survived,
+            "a container under the process label must survive another test's reconcile: {report:?}"
+        );
+        assert!(!mine_survived, "{report:?}");
+    }
+
     fn run_sleeper(labels: &[&str]) -> String {
         let mut args = vec!["run", "-d"];
         for label in labels {
@@ -658,12 +736,18 @@ mod tests {
         }
         let _lock = lock_against_concurrent_real_flowd_starts();
         let run_label = format!("{RUN_LABEL_KEY}=self-guard-{}", std::process::id());
-        let own = run_sleeper(&[&run_label, &instance_label()]);
-        let sibling = run_sleeper(&[&run_label, &instance_label()]);
+        let instance = test_instance_label("self-guard");
+        let own = run_sleeper(&[&run_label, &instance]);
+        let sibling = run_sleeper(&[&run_label, &instance]);
 
         let dir = scratch_dir("self-guard");
-        let report =
-            reconcile_orphans_as(&dir.join("runs"), Some(&own[..12]), &HashSet::new()).unwrap();
+        let report = reconcile_orphans_in_instance(
+            &dir.join("runs"),
+            Some(&own[..12]),
+            &HashSet::new(),
+            &instance,
+        )
+        .unwrap();
 
         let own_survived = container_exists(&own);
         let sibling_survived = container_exists(&sibling);
