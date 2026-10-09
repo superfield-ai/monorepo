@@ -2,6 +2,8 @@
 //! with no token. Linux only, because it reads /proc.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -49,28 +51,18 @@ fn mint(port: u16, scopes: &str) -> String {
 }
 
 fn start() -> Api {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let dir = std::env::temp_dir().join(format!("platform-link-{}-{port}", std::process::id()));
-    let child = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .env("PLATFORM_TOKEN", TOKEN)
-        .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
-        .env("PLATFORM_DATA_DIR", &dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let api = Api { child, port, dir };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return api;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("API did not start");
+    let dir = std::env::temp_dir().join(format!(
+        "platform-link-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let (child, port) = common::spawn_ready(
+        Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
+            .env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", &dir)
+            .stderr(Stdio::null()),
+    );
+    Api { child, port, dir }
 }
 
 fn children_of(pid: u32) -> Vec<u32> {

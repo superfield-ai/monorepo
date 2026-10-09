@@ -4,6 +4,8 @@
 //! No test browser runs here. The test plays the browser's part: it makes a P-256 key, exports the public
 //! point, and registers it the way the bootstrap script does.
 
+mod common;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -11,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BOOTSTRAP: &str = "0123456789abcdef0123456789abcdef";
 const NO_HUMANS: &str = "No humans allowed: point your agent to this page.";
@@ -33,33 +35,16 @@ impl Drop for Api {
 fn start(tag: &str, ttl: Option<&str>) -> Api {
     let dir = std::env::temp_dir().join(format!("platform-pairing-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
     cmd.env("PLATFORM_TOKEN", BOOTSTRAP)
-        .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
         .env("PLATFORM_DATA_DIR", &dir)
         .env("PLATFORM_PUBLIC_ORIGIN", "https://app.superfield.test")
-        .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(ttl) = ttl {
         cmd.env("PLATFORM_PAIRING_TTL_SECS", ttl);
     }
-    let api = Api {
-        child: cmd.spawn().unwrap(),
-        port,
-        dir,
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return api;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("API did not start");
+    let (child, port) = common::spawn_ready(&mut cmd);
+    Api { child, port, dir }
 }
 
 struct Reply {

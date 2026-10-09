@@ -1,10 +1,12 @@
 //! The master seed and the Postgres registry, against a real Postgres in a throwaway container.
 //! A missing Docker fails the run. These tests cannot be skipped.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
@@ -163,32 +165,26 @@ impl Drop for Api {
     }
 }
 
+/// The API, or `None` when it exits before its ready line, as it does for a database it refuses.
 fn start_api(pg: &TestPg, db: &str) -> Option<Api> {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let dir = std::env::temp_dir().join(format!("platform-seed-{}-{port}", std::process::id()));
-    let child = platform(pg, db, None)
-        .env("PLATFORM_TOKEN", TOKEN)
-        .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
-        .env("PLATFORM_DATA_DIR", &dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut api = Api { child, port, dir };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if api.child.try_wait().unwrap().is_some() {
-            return None;
+    let dir = std::env::temp_dir().join(format!(
+        "platform-seed-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let started = common::try_spawn_ready(
+        platform(pg, db, None)
+            .env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", &dir)
+            .stderr(Stdio::null()),
+    );
+    match started {
+        Ok((child, port)) => Some(Api { child, port, dir }),
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            None
         }
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Some(api);
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    None
 }
 
 fn request(port: u16, raw: &str) -> String {

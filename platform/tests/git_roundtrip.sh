@@ -15,16 +15,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 export PLATFORM_TOKEN=0123456789abcdef0123456789abcdef
-PLATFORM_BIND="127.0.0.1:$port" PLATFORM_DATA_DIR="$test_dir/data" \
+# The server binds a port the kernel picks and names it in its ready line, so no port is chosen and
+# released for another process to take first.
+PLATFORM_BIND="127.0.0.1:0" PLATFORM_DATA_DIR="$test_dir/data" \
   "$target_dir/debug/superfield-platform" >"$test_dir/server.log" 2>&1 &
 server_pid=$!
-base="http://127.0.0.1:$port"
-for _ in $(seq 1 50); do
-  if curl -fsS "$base/health" >/dev/null 2>&1; then break; fi
+base=""
+for _ in $(seq 1 300); do
+  base=$(sed -n 's|^platform development server listening on \(http://127\.0\.0\.1:[0-9]*\)$|\1|p' "$test_dir/server.log")
+  if [[ -n "$base" ]]; then break; fi
+  if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
   sleep 0.1
 done
+if [[ -z "$base" ]]; then
+  echo "the server sent no ready line" >&2
+  cat "$test_dir/server.log" >&2
+  exit 1
+fi
 curl -fsS "$base/health" >/dev/null
 unauthorized=$(curl -s -o /dev/null -w '%{http_code}' "$base/git/acme/blank.git/info/refs?service=git-upload-pack")
 test "$unauthorized" = 401

@@ -2,6 +2,8 @@
 //! built with cargo, and the real `sf` binary. A browser pairing is registered the way the bootstrap page
 //! does it, then `sf pair` claims it through CCSD and `sf whoami` reads the principal.
 
+mod common;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::Redacted;
@@ -72,16 +74,12 @@ impl Drop for Api {
 
 fn start_api(pg: Option<(&TestPg, &str)>) -> Api {
     let dir = Dir::new("api");
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // No PLATFORM_PUBLIC_ORIGIN: the server defaults it to the address it bound.
     let platform = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
         cmd.env("PLATFORM_TOKEN", TOKEN)
-            .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
             .env("PLATFORM_DATA_DIR", &dir.0)
-            .env("PLATFORM_PUBLIC_ORIGIN", format!("http://127.0.0.1:{port}"))
+            .env_remove("PLATFORM_PUBLIC_ORIGIN")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Some((pg, db)) = pg {
@@ -105,20 +103,12 @@ fn start_api(pg: Option<(&TestPg, &str)>) -> Api {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let child = platform().spawn().unwrap();
-    let api = Api {
+    let (child, port) = common::spawn_ready(&mut platform());
+    Api {
         child,
         port,
         _dir: dir,
-    };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return api;
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("API did not start");
 }
 
 // ---- ccsd, built with cargo ----

@@ -2,10 +2,12 @@
 //! release tool with an openssl-made key, the real Platform serving the release, and a clean directory
 //! that checks it with the `openssl` binary only.
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -122,12 +124,13 @@ impl Drop for Api {
     }
 }
 
-fn platform(release_dir: Option<&Path>, port: u16, data: &Path) -> Command {
+/// The server binds a port the kernel picks, and defaults its public origin to that address.
+fn platform(release_dir: Option<&Path>, data: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
     cmd.env("PLATFORM_TOKEN", TOKEN)
-        .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
+        .env("PLATFORM_BIND", "127.0.0.1:0")
         .env("PLATFORM_DATA_DIR", data)
-        .env("PLATFORM_PUBLIC_ORIGIN", format!("http://127.0.0.1:{port}"))
+        .env_remove("PLATFORM_PUBLIC_ORIGIN")
         .env_remove("PLATFORM_CLI_RELEASE_DIR")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -137,31 +140,15 @@ fn platform(release_dir: Option<&Path>, port: u16, data: &Path) -> Command {
     cmd
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn start_api(release_dir: Option<&Path>) -> Api {
     let dir = Dir::new("api");
-    let port = free_port();
-    let child = platform(release_dir, port, &dir.0).spawn().unwrap();
-    let api = Api {
+    // Nobody reads stderr while the server runs, so it must not fill a pipe.
+    let (child, port) = common::spawn_ready(platform(release_dir, &dir.0).stderr(Stdio::null()));
+    Api {
         child,
         port,
         _dir: dir,
-    };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return api;
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("API did not start");
 }
 
 fn get(port: u16, path: &str) -> (u16, Vec<u8>) {
@@ -426,9 +413,7 @@ fn platform_refuses_to_serve_a_tampered_release() {
     let file = manifest["artifacts"][0]["file"].as_str().unwrap();
     flip_byte(&out.join(file), 1000);
     let data = Dir::new("data");
-    let o = platform(Some(&out.0), free_port(), &data.0)
-        .output()
-        .unwrap();
+    let o = platform(Some(&out.0), &data.0).output().unwrap();
     assert!(!o.status.success());
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("does not match its manifest digest"),
