@@ -41,7 +41,7 @@ git -c http.extraHeader="Authorization: Bearer $PLATFORM_TOKEN" clone \
   http://127.0.0.1:8080/git/acme/app.git
 ```
 
-The server binds to loopback only. `PLATFORM_DATA_DIR` defaults to `./data`. The token grants access to every repository in this development server; use a throwaway token and local data. The eventual `superfield.co` service needs TLS, per-user and per-repo authorization, quotas, repository admission controls, and protected push policy before accepting customer code.
+The server binds to loopback only. `PLATFORM_BIND` may name port 0. The server then picks a free port, prints `platform development server listening on http://<address>` once it is bound, and defaults `PLATFORM_PUBLIC_ORIGIN` to that address. Tests read that line instead of choosing a port. `PLATFORM_DATA_DIR` defaults to `./data`. The token grants access to every repository in this development server; use a throwaway token and local data. The eventual `superfield.co` service needs TLS, per-user and per-repo authorization, quotas, repository admission controls, and protected push policy before accepting customer code.
 
 For a greenfield project, create the repository through `/v1/repos` first, then clone its empty Git URL and make the first commit there. For an existing local repository, add the Superfield remote as shown above. Both paths are exercised by `bash tests/git_roundtrip.sh`.
 

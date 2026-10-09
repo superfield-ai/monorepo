@@ -2,6 +2,8 @@
 //! through `melt-cred`, and the real Platform binary. `ccsd` is built with cargo and run as a process, so
 //! Platform links no CCSD crate.
 
+mod common;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::Redacted;
@@ -32,10 +34,9 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
     }
 }
 
-fn platform(pg: Option<(&TestPg, &str)>, dir: &PathBuf, port: u16) -> Command {
+fn platform(pg: Option<(&TestPg, &str)>, dir: &PathBuf) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
     cmd.env("PLATFORM_TOKEN", TOKEN)
-        .env("PLATFORM_BIND", format!("127.0.0.1:{port}"))
         .env("PLATFORM_DATA_DIR", dir)
         .env("PLATFORM_PUBLIC_ORIGIN", ORIGIN)
         .stdout(Stdio::null())
@@ -73,7 +74,7 @@ fn start_api(pg: Option<(&TestPg, &str)>, tag: &str) -> Api {
         admin
             .batch_execute(&format!("create database {db}"))
             .unwrap();
-        let mut seed = platform(Some((pg, db)), &dir, 0);
+        let mut seed = platform(Some((pg, db)), &dir);
         let out = seed.arg("seed").output().unwrap();
         assert!(
             out.status.success(),
@@ -81,20 +82,8 @@ fn start_api(pg: Option<(&TestPg, &str)>, tag: &str) -> Api {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let child = platform(pg, &dir, port).spawn().unwrap();
-    let api = Api { child, port, dir };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return api;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("API did not start");
+    let (child, port) = common::spawn_ready(&mut platform(pg, &dir));
+    Api { child, port, dir }
 }
 
 // ---- ccsd, built with cargo ----

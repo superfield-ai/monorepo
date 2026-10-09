@@ -125,9 +125,13 @@ async fn run_api() -> BoxResult<()> {
     pairing::ttl_from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
+    // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
+    // take it between a choice and a bind.
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let bound = listener.local_addr()?;
     // Pairing URLs are built on this origin. Behind a proxy, set it to the public one.
     let origin =
-        std::env::var("PLATFORM_PUBLIC_ORIGIN").unwrap_or_else(|_| format!("http://{bind}"));
+        std::env::var("PLATFORM_PUBLIC_ORIGIN").unwrap_or_else(|_| format!("http://{bound}"));
     if !(origin.starts_with("http://") || origin.starts_with("https://")) || origin.ends_with('/') {
         return Err(
             "PLATFORM_PUBLIC_ORIGIN must be an http(s) origin with no trailing slash".into(),
@@ -197,8 +201,8 @@ async fn run_api() -> BoxResult<()> {
         release: cli_release,
     });
     let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    println!("platform development server listening on http://{bind}");
+    // The ready line. It carries the bound address, so a caller that asked for port 0 learns the port.
+    println!("platform development server listening on http://{bound}");
     // Holding `stdin` open keeps the worker alive. Dropping it when this process exits stops the worker.
     let _keep = stdin;
     server
