@@ -1,7 +1,8 @@
 # contextctl product requirements
 
-**Status:** proposal, 2026-10-06. This document owns the proposed product scope
-for contextctl. Requirements below describe target behavior unless explicitly
+**Status:** proposal, 2026-10-06; amended 2026-10-09 (`ctx-contract-alignment`,
+see §17 and the matching [flowd transport amendment](../flowd-transports.md#2026-10-09-amendment-bounded-namespaced-context-operations)).
+This document owns the proposed product scope for contextctl. Requirements below describe target behavior unless explicitly
 identified as implemented. Delivery stages are proposals; the forgectl plan
 remains the source of truth for scheduled work and completion.
 
@@ -531,6 +532,18 @@ workflow mechanism applies to:
   assemble evidence and counterevidence, create a proposal, and route it through
   the target's approval rules. Repetition alone is not acceptance.
 
+**Contract amendment, 2026-10-09.** The flowd transport contract excludes a
+general pending execution queue and a workflow DAG scheduler, and that exclusion
+stands for CI execution and work selection. What this section requires is a
+different, narrower facility, and the transport paper now permits it by name:
+*bounded, namespaced context operations* — durably admitted under per-namespace
+limits, leased, cancellable, reconciled through contextctl's outbox, and owned by
+flowd as operation records. It is an explicit extension of flowd, not a
+reinterpretation of execution attempts: the execution-attempt lifecycle,
+evidence and ownership in the transport paper are unchanged, forgectl still owns
+merge readiness, and workctl still owns work selection. The facility is a
+proposal until `ctx-flowd-service` and `ctx-operation-runtime` ship it.
+
 Flowd owns durable operation identity, step dependencies, retry/lease state,
 resource limits, cancellation, and recovery after an executor or flowd restart.
 Contextctl owns the requested input snapshot, authority envelope, projection
@@ -655,9 +668,18 @@ reinterpret existing caller-declared trust as authenticated authority.
 | Stage | Scope | Exit evidence |
 |---|---|---|
 | A: durable continuation | Flowd-backed JSONL store in semantic directories; immutable sources; versioned records and channels; templates with fixed and generated sections; explicit capture; checkpoints plus tails; flowd-managed sequential, restartable capture/compaction/retrieval operations with an external executor seam; basic policy enforcement; export/restore | An interrupted worker using no workctl flow resumes in a new process from flowd-backed public context artifacts; an interrupted compaction operation resumes or fails visibly; concurrent writes and crash recovery preserve acknowledged input; generated updates preserve fixed sections |
-| B: shared governed channels | Authenticated remote reads/writes; replayable events; configurable information classes; promotion proposals; dependency invalidation; one workctl adapter and one independent consumer | Two distinct consumers share a channel, reconnect without silent loss, and cannot publish beyond their authority; policy changes invalidate dependent views |
-| C: bounded maintenance | Cascading update rules; multiple projection purposes; retrieval expansion; budgets, parking, corrections, and retention propagation | Continuous updates converge or park observably under failures and racing edits; evaluation shows useful compression and controlled cost |
-| D: organizational scale | Optional graph/vector capabilities and alternative authoritative backends; more connectors, schema evolution tools, delegated domain administration, and availability improvements guided by measured demand | Backend conformance and JSONL round trips preserve core semantics; measured graph/vector benefits justify their cost; cross-domain access, backup, deletion, and performance meet workload targets |
+| B: shared governed channels | Authenticated remote reads/writes; replayable events; configurable information classes; promotion proposals; current-read snapshot validation and immediate purge/revocation withdrawal; one independent consumer, then the workctl adapter | Two distinct consumers share a channel, reconnect without silent loss, and cannot publish beyond their authority; a read admitted after a policy, membership or purge change never delivers the old projection as current; a real consumer that is not workctl completes a task through the public contract |
+| C: bounded maintenance | Maintained projections and cascading update rules — only after stage B's snapshot validation, purge withdrawal and independent consumer exist; multiple projection purposes; budgets, parking, corrections, and retention propagation | Continuous updates converge or park observably under failures and racing edits; evaluation shows useful compression and controlled cost |
+| D: organizational scale (deferred) | Optional graph/vector retrieval providers and alternative authoritative backends; more connectors, schema evolution tools, delegated domain administration, and availability improvements — scheduled only against measured demand from stages A–C | Backend conformance and JSONL round trips preserve core semantics; measured graph/vector benefits justify their cost; cross-domain access, backup, deletion, and performance meet workload targets |
+
+**Binding prerequisites (amendment 2026-10-09).** Maintained projections cannot
+ship before three things exist and are tested: current-read snapshot validation
+(§10, R3), immediate purge and revocation withdrawal (§12, R4) and a real
+independent consumer that is not workctl (§3, O3/O8). The stage matrix above is
+tightened accordingly; stage C starts where those gates close, not before. Stage
+D is deferred as a whole pending measured demand; its conformance requirements
+in §7 and §16 stay normative so a provider or backend adopted later meets the
+same gates. See §17 for which plan feature carries each requirement.
 
 Each stage needs its own plan features and engineering contracts. Production
 adoption must follow installed-system evidence, not only passing library tests.
@@ -752,3 +774,60 @@ does not establish product value.
 These decisions refine implementation. The durable channel, explicit authority,
 traceable derivation, observable freshness, and independent-consumer contracts
 above define the product they must support.
+
+## 17. Requirement traceability and delivery scope (amendment 2026-10-09)
+
+Owner: `ctx-contract-alignment`. This section maps every finding of the
+[continuity and authority review](../code-reviews/20261006-contextctl-prd-adversarial-review.md)
+(R1–R10) and the [outcome review](../code-reviews/20261007-contextctl-outcomes-adversarial-review.md)
+(O1–O9) to the plan feature that implements it and the one that evaluates it.
+Feature ids are the forgectl plan's; the plan stays the scheduling authority and
+this table is a reading aid, not a schedule. Retired feature ids (recovery,
+basic retrieval, change streams, portable artifacts, outcome feedback, provider
+conformance/evaluation, backend migration) are history: their requirements
+moved to the consolidated owners below and are not prerequisites of anything.
+
+| Finding | Requirement | Implementation owner | Evaluation owner |
+|---|---|---|---|
+| R1 | Exact checkpoint coverage; every acknowledged event accounted for | `ctx-capture-streams`, `ctx-continuation` | `ctx-continuation-qualification` |
+| R2 | Superseded input cannot starve continuation | `ctx-bounded-compaction` | `ctx-continuation-qualification` |
+| R3 | Current reads validate at an authoritative snapshot; no false-current delivery | `ctx-snapshot-freshness` | `ctx-continuation-qualification` |
+| R4 | Disclosure envelope, provenance boundary, immediate withdrawal | `ctx-policy-applicability`, `ctx-purge-withdrawal` | `ctx-support-profile` |
+| R5 | A checkpoint never describes work that no longer exists; portable artifacts | `ctx-continuation` | `ctx-continuation-qualification` |
+| R6 | Channel head, variant and delivery identities | `ctx-channel-deliveries` (includes baseline retrieval and change streams) | `ctx-continuation-qualification` |
+| R7 | Incremental maintenance under the derivation graph | `ctx-maintained-projections`, `ctx-bounded-maintenance` | `ctx-company-profile` |
+| R8 | Bounded long-session compaction with a capacity contract | `ctx-bounded-compaction`, `ctx-executor-budgets` | `ctx-continuation-qualification` |
+| R9 | Semantic fidelity as a release gate | `ctx-governed-proposals` (includes outcome feedback) | all three profiles below |
+| R10 | Stage prerequisites precede stage claims | this amendment (§14) | `ctx-continuation-qualification` |
+| O1 | Maintenance forms a learning loop | `ctx-governed-proposals`, `ctx-bounded-maintenance` | `ctx-company-profile` |
+| O2 | Freshness and applicability are separate requirements | `ctx-policy-applicability`, `ctx-snapshot-freshness` | `ctx-support-profile` |
+| O3 | The coding claim matches the specified integration | `ctx-independent-coding-adapter`, `ctx-workctl-adapter` | `ctx-continuation-qualification` |
+| O4 | Policy delivery has a decision and adoption contract | `ctx-support-profile` | `ctx-support-profile` |
+| O5 | Bottom-up evidence cannot manufacture corroboration | `ctx-governed-proposals`, `ctx-policy-applicability` | `ctx-support-profile` |
+| O6 | Publication closes the correction loop | `ctx-support-profile` | `ctx-support-profile` |
+| O7 | Value gates cannot be met by narrowed or selected outcomes | preregistered margins in each profile | `ctx-continuation-qualification`, `ctx-company-profile`, `ctx-support-profile` |
+| O8 | A usable protected deployment | `ctx-flowd-service`, `clean-vm-install-test` | `ctx-continuation-qualification` |
+| O9 | Prior-art conclusions carry evidence boundaries | deferred — retained as an adoption requirement for any provider (§9, architecture §9.1) | on adoption, the adopting profile |
+
+Foundations that every row above stands on, in dependency order:
+`ctx-domain-model`, `ctx-jsonl-transactions` (includes crash recovery),
+`ctx-operation-runtime`, `ctx-flowd-service`, `ctx-operation-publication`,
+`ctx-template-patches`, `ctx-retention-export`.
+
+**Simplified delivery scope.** The first durable release is JSONL authority plus
+baseline exact and text selection (§9), with the module boundaries and capability
+negotiation in the [architecture](architecture.md#15-module-boundaries-and-capability-negotiation).
+Optional retrieval providers and migration to an alternative authoritative
+backend are deferred pending measured demand; their conformance requirements
+(§7, §16, architecture §12.1) remain normative so adoption later meets the same
+gates, and no provider or backend adoption is implied by this scope.
+
+**Who owns evaluation and observability.** Evaluation belongs to each profile:
+coding to `ctx-continuation-qualification`, company knowledge to
+`ctx-company-profile`, customer support to `ctx-support-profile`; a profile has
+no production-readiness claim without its declared margins and results (§15).
+Observability, quotas, status and limits (architecture §12.3) belong to the
+capabilities that produce them — `ctx-flowd-service`, `ctx-operation-runtime`
+and `ctx-channel-deliveries` — with integration checks in
+`ctx-continuation-qualification`. Company and support outcomes stay in scope.
+

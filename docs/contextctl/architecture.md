@@ -1,7 +1,8 @@
 # contextctl architecture
 
-**Status:** proposal, 2026-10-07. This document owns the target architecture for
-the [contextctl PRD](prd.md). It resolves design choices for implementation; it
+**Status:** proposal, 2026-10-07; amended 2026-10-09 (`ctx-contract-alignment`:
+§13 scope, §14 owners, §15 module boundaries). This document owns the target
+architecture for the [contextctl PRD](prd.md). It resolves design choices for implementation; it
 does not describe capabilities already shipped. The repository's
 [system architecture](../architecture.md) and
 [implementation evidence](../architecture-status.md) retain their existing scope.
@@ -386,11 +387,14 @@ Transport retry is not permission to repeat an external action.
 
 ### 7.1 Required extension and ownership
 
-The current [flowd transport contract](../flowd-transports.md) explicitly excludes
-a general pending queue and DAG scheduler. The PRD requires durable context
+The [flowd transport contract](../flowd-transports.md) explicitly excludes a
+general pending queue and DAG scheduler. The PRD requires durable context
 workflows. This design introduces a namespaced, bounded operation facility as an
 explicit flowd extension; it does not reinterpret the existing execution-attempt
-API as already providing that facility.
+API as already providing that facility. The transport paper's
+[2026-10-09 amendment](../flowd-transports.md#2026-10-09-amendment-bounded-namespaced-context-operations)
+permits exactly this facility while keeping the execution-attempt lifecycle and
+every existing owner unchanged.
 
 Contextctl compiles a registered, versioned operation definition into a normalized
 plan. Flowd persists that plan and its state in JSONL under its own operation root.
@@ -792,7 +796,22 @@ remains the scheduling authority:
 This tightens the PRD stage matrix: minimal invalidation, purge withdrawal and a
 real consumer are prerequisites for maintained projections, not optional later
 enhancements. The flowd workflow extension is a prerequisite for durable context
-operations, while multi-step workctl participation remains optional.
+operations, while multi-step workctl participation remains optional. The PRD
+records both as binding in its §14 (amendment 2026-10-09).
+
+**Simplified delivery scope (2026-10-09).** The first durable release is JSONL
+authority (§4) plus the baseline retrieval contract of §9.1 — exact identifiers,
+relationships, metadata predicates and text search. Optional graph/vector
+providers and migration to an alternative authoritative backend are deferred
+pending measured demand from a running profile; §12.1's conformance
+requirements stay normative so adoption later clears the same gates, and this
+scope implies no provider or backend adoption. Evaluation belongs to each
+profile (§11; `ctx-continuation-qualification` for coding, `ctx-company-profile`,
+`ctx-support-profile`). Observability, quotas, status and limits (§12.3) belong
+to the capabilities that produce them — `ctx-flowd-service`,
+`ctx-operation-runtime`, `ctx-channel-deliveries` — with integration checks in
+`ctx-continuation-qualification`. The existing assembler (§14) keeps its scope
+and remains callable throughout.
 
 The PRD's phrase "unopinionated about ... workflow engine" is narrowed by its
 explicit flowd dependency: operation definitions and executors are configurable;
@@ -820,17 +839,20 @@ retrieval improvements from end-task outcomes and authority guarantees.
 
 ## 14. Traceability and existing implementation
 
-| Requirement or review | Architectural resolution |
-|---|---|
-| PRD §5–7: sources, hierarchies, templates and storage | §§3–4, §9.2, §10, §12: orthogonal metadata, structured sections and one commit authority |
-| PRD §8–9; R3, R6: channels and freshness | §§5–6: authoritative read snapshot, dependency certificate, variant/delivery identities |
-| PRD §10–11; R2, R7, R8: long operations and maintenance | §§3, 7–9: separate graphs, durable operation/outbox protocol, bounded prefix reduction |
-| R1, R5: exact recovery | §8: capture identity/coverage, late-event handling, recovery profiles and retained artifacts |
-| R4; O5: disclosure and circular evidence | §10: fixed input envelope, producer trust and explicit ancestry/independence |
-| R9; O1, O7: fidelity and improvement evidence | §11.4 and §13: outcome linkage, independent evaluation, chronological utility gates |
-| R10; O8: viable release/deployment | §2 and §13: capability handshake and ordered prerequisites for reference profiles |
-| O2, O3, O4, O6: coding/support outcomes | §3.1, §11.1–11.3: applicability, code evidence, policy decisions, challenge/adoption lifecycle |
-| O9: research reproducibility | §9.1 and §13: provider experiments require pinned versions and measured contract traces |
+| Requirement or review | Architectural resolution | Plan owners (implementation; evaluation) |
+|---|---|---|
+| PRD §5–7: sources, hierarchies, templates and storage | §§3–4, §9.2, §10, §12: orthogonal metadata, structured sections and one commit authority | `ctx-domain-model`, `ctx-jsonl-transactions`, `ctx-template-patches`, `ctx-retention-export`; `ctx-continuation-qualification` |
+| PRD §8–9; R3, R6: channels and freshness | §§5–6: authoritative read snapshot, dependency certificate, variant/delivery identities | `ctx-snapshot-freshness`, `ctx-channel-deliveries`; `ctx-continuation-qualification` |
+| PRD §10–11; R2, R7, R8: long operations and maintenance | §§3, 7–9: separate graphs, durable operation/outbox protocol, bounded prefix reduction | `ctx-operation-runtime`, `ctx-flowd-service`, `ctx-operation-publication`, `ctx-executor-budgets`, `ctx-bounded-compaction`, `ctx-maintained-projections`, `ctx-bounded-maintenance`; `ctx-continuation-qualification`, `ctx-company-profile` |
+| R1, R5: exact recovery | §8: capture identity/coverage, late-event handling, recovery profiles and retained artifacts | `ctx-capture-streams`, `ctx-continuation`; `ctx-continuation-qualification` |
+| R4; O5: disclosure and circular evidence | §10: fixed input envelope, producer trust and explicit ancestry/independence | `ctx-policy-applicability`, `ctx-purge-withdrawal`, `ctx-governed-proposals`; `ctx-support-profile` |
+| R9; O1, O7: fidelity and improvement evidence | §11.4 and §13: outcome linkage, independent evaluation, chronological utility gates | `ctx-governed-proposals`; all three profiles |
+| R10; O8: viable release/deployment | §2, §13 and §15: capability handshake and ordered prerequisites for reference profiles | `ctx-flowd-service`, `clean-vm-install-test`; `ctx-continuation-qualification` |
+| O2, O3, O4, O6: coding/support outcomes | §3.1, §11.1–11.3: applicability, code evidence, policy decisions, challenge/adoption lifecycle | `ctx-independent-coding-adapter`, `ctx-workctl-adapter`, `ctx-support-profile`; `ctx-continuation-qualification`, `ctx-support-profile` |
+| O9: research reproducibility | §9.1 and §13: provider experiments require pinned versions and measured contract traces | deferred pending demand; retained as an adoption requirement |
+
+The PRD's [§17](prd.md#17-requirement-traceability-and-delivery-scope-amendment-2026-10-09)
+carries the finding-by-finding version of this table.
 
 Today [the contextctl crate](../../crates/contextctl/src/lib.rs) provides explicit
 file assembly and manifests. Its [CLI](../../crates/contextctl/src/main.rs) exposes
@@ -842,3 +864,38 @@ context runtime described here require implementation and their own plan feature
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
+
+## 15. Module boundaries and capability negotiation
+
+Added 2026-10-09 (`ctx-contract-alignment`). Proposed module layout for the
+dependency direction in §2; crate names may be refined while the ownership and
+the arrows stay. Nothing below exists yet except the assembler.
+
+| Module | Owns | May depend on | Must not depend on |
+|---|---|---|---|
+| `contextctl-schema` (pure) | Versioned record, revision, relationship, policy, template, projection, channel and proposal schemas (§3); selector and applicability evaluation; dependency validation; projection assembly and section patching (§9.2); authority rules (§10) as pure functions over resolved authority | `forge-core` serialization and digest conventions | workctl, forgectl, a vendor SDK, the flowd executable, any store or network |
+| `contextctl-service` | The namespace JSONL transaction protocol and commit journal (§4); snapshot reads and dependency certificates (§5); publication acceptance under the runtime guard (§7.2); outbox dispatch; retention and purge (§12.2) | `contextctl-schema`, a store interface, flowd host capabilities (resolved authority, limits, credentials, files) | an LLM, a prompt, a vendor, workctl |
+| `contextctl-client` and CLI | Channel reads and pins, change cursors, evidence fetch, observation and proposal publication, operation inspection, offline bundle reading; JSON/JSONL rendering | `contextctl-schema`, the flowd client crate | the service module, the store |
+| flowd host | Authentication, scope and limits, the durable namespaced operation runtime (§7, transport amendment 2026-10-09), executor leases and confinement, storage custody | `forge-sandbox`, the generic durable operation runtime | knowledge semantics: what is relevant, canonical or publishable |
+| Source and session adapters, workctl adapter | Capture, rendering of delivered context, delivery receipts | `contextctl-client` | the service or store directly |
+| `crates/contextctl` (existing assembler) | Explicit-file assembly, manifests, `assemble`/`cache-key`/`policy-version` — unchanged scope (§14) | as today | nothing new; its caller-declared trust labels are never read as authenticated authority |
+
+Versioned capability negotiation is how a client and an installation agree on
+what the installation can promise:
+
+- The handshake (§2) advertises `protocol_version`, `schema_version`, backend
+  type, custody profile (`protected`, `cooperative`), supported operation step
+  kinds, retrieval capabilities (exact, relationship, metadata, text; optional
+  provider kinds by name), and size limits. All are versioned; a field a client
+  does not know is ignored, a capability it requires and does not find is a
+  refusal before any request.
+- A client states required capabilities per request; the service rechecks them
+  at admission, since discovery is not a reservation (transport §8.1).
+- Schema versions are explicit on every stored object (§12.1). A reader refuses
+  an unsupported required field before accepting a mutation; an upgrade never
+  rewrites the meaning or digest of a published revision.
+- Guarantees this document labels proposal stay refusable until implemented:
+  an installation never advertises a capability its build does not carry, so a
+  client cannot be told a maintained projection or a purge barrier exists before
+  the feature that provides it has shipped.
+
