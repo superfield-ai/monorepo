@@ -9,6 +9,7 @@
 
 pub mod browser;
 pub mod ccsd;
+pub mod chromium;
 pub mod release;
 
 use std::io::{BufRead, BufReader};
