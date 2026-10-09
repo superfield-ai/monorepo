@@ -1877,4 +1877,5 @@ include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");
 include!("fragments/workflow_convert.rs");
 include!("fragments/view_support.rs");
+include!("fragments/release_support.rs");
 include!("fragments/runtime.rs");

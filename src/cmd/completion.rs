@@ -107,6 +107,9 @@ fn land_locally(
     // it. See `git_branch_delete_freeing_worktree`'s own doc.
     let _ = forge_git::git_branch_delete_freeing_worktree(branch);
     println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+    for line in crate::release_reminders_after_merge(db, id, trunk) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -349,6 +352,11 @@ pub(super) fn execute(
             let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
             println!("{}", output);
+            // `release-tag-cadence`: the moment a group completes is the
+            // moment its tag is due, and nothing downstream says so.
+            for line in crate::release_reminders_after_merge(db, &id, &trunk) {
+                println!("{line}");
+            }
             CommandOutcome::changed()
         }
 
