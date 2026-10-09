@@ -6,6 +6,7 @@ mod claims;
 mod discovery;
 mod edge;
 mod keys;
+mod moves;
 mod pairing;
 mod payments;
 mod pki;
@@ -52,6 +53,10 @@ async fn main() -> BoxResult<()> {
     match std::env::args().nth(1).as_deref() {
         Some("worker") => run_worker().await,
         Some("seed") => run_seed(),
+        Some("moves") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            moves::run_cli(&args).map_err(Into::into)
+        }
         Some("prices") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             billing::run_prices(&args).map_err(Into::into)

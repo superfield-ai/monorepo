@@ -15,6 +15,7 @@ pub struct Browser {
 }
 
 /// A reply: status, `Set-Cookie`, body.
+#[derive(Debug)]
 pub struct Reply {
     pub status: u16,
     pub cookie: Option<String>,

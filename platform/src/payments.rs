@@ -6,7 +6,8 @@
 //!
 //! **Balance.** A principal's balance is its credits minus its usage, both ledger rows that never change:
 //! `balance_credits` holds settled payments, and `usage_ledger` holds metered usage. There is no mutable
-//! counter. The claimed agent stands in for its tenant, which holds only that agent today.
+//! counter. Both are keyed by the tenant, so every agent in a tenant draws on one balance and gets one
+//! bill. A row written before the tenant key still counts as its agent's tenant's ([`billing::TENANT_ROWS`]).
 //!
 //! **Admission** ([`admit`]) happens before work starts. A request is admitted while the balance plus the
 //! advance headroom is above zero. The advance is the next feature, so the headroom is zero today: a new
@@ -63,10 +64,11 @@ pub const PAYMENTS_DDL: &[&str] = &[
     "create unique index if not exists balance_credits_payment on balance_credits (payment_id)",
     "create unique index if not exists balance_credits_settlement on balance_credits (settlement_key)",
     "create index if not exists balance_credits_tenant on balance_credits (tenant_id, currency)",
+    // Payments and credits never change, except the data move that re-keys an agent ID to its tenant.
     "create or replace trigger payments_immutable before update or delete on payments
-        for each row execute function billing_rows_are_immutable()",
+        for each row execute function billing_rows_rekey_only()",
     "create or replace trigger balance_credits_immutable before update or delete on balance_credits
-        for each row execute function billing_rows_are_immutable()",
+        for each row execute function billing_rows_rekey_only()",
     "create table if not exists billing_links (
         billing_id text primary key check (billing_id ~ '^[A-Za-z0-9_-]{43}$'),
         tenant_id text not null unique,
@@ -277,8 +279,11 @@ impl Payments {
 /// A principal's balance in one currency: credits minus usage, in minor units. It may be negative.
 pub fn balance(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<i64> {
     let r = c.query(
-        "select (coalesce((select sum(amount_minor) from balance_credits where tenant_id = $1 and currency = $2), 0)
-               - coalesce((select sum(amount_minor) from usage_ledger where tenant_id = $1 and currency = $2), 0))::text",
+        &format!(
+            "select (coalesce((select sum(amount_minor) from balance_credits where {t} and currency = $2), 0)
+                   - coalesce((select sum(amount_minor) from usage_ledger where {t} and currency = $2), 0))::text",
+            t = billing::TENANT_ROWS
+        ),
         &[Some(tenant_id), Some(currency)],
     )?;
     r.rows[0][0]
@@ -382,7 +387,7 @@ pub fn admit(
 #[derive(Debug)]
 pub enum Billed<T> {
     /// The work ran and its usage was recorded.
-    Done(T, Recorded),
+    Done(T, Box<Recorded>),
     /// The work did not run.
     PaymentRequired(PaymentRequired),
 }
@@ -402,7 +407,7 @@ pub fn billable<T>(
         Admission::Admitted => {
             let out = work();
             let recorded = billing::record(c, usage)?;
-            Ok(Billed::Done(out, recorded))
+            Ok(Billed::Done(out, Box::new(recorded)))
         }
     }
 }
@@ -448,8 +453,10 @@ pub struct Page {
 }
 
 fn tenant_of_link(c: &mut Connection, billing_id: &str) -> Result<String> {
+    // A link made before the tenant key names an agent; it is that agent's tenant's page.
     let r = c.query(
-        "select tenant_id from billing_links where billing_id = $1",
+        "select coalesce(a.tenant_id::text, l.tenant_id) from billing_links l
+         left join agents a on a.agent_id::text = l.tenant_id where l.billing_id = $1",
         &[Some(billing_id)],
     )?;
     r.rows
@@ -470,8 +477,9 @@ fn checkout_currency(c: &mut Connection) -> Result<String> {
         .ok_or_else(|| PaymentError::Invalid("no price version is in force".into()))
 }
 
-/// The principal behind a billing link, when the browser may bill for it: its session names the role
-/// `billing:<principal>`, and its address is still that principal's current, unrevoked pairing address.
+/// The tenant behind a billing link, when the browser may bill for it: its session names the role
+/// `billing:<tenant>`, and its address is still the current, unrevoked pairing address of an agent in that
+/// tenant.
 /// The second check runs on every request, so a recovery takes the role away at once.
 pub fn authorize(
     c: &mut Connection,
@@ -485,7 +493,7 @@ pub fn authorize(
     }
     let r = c.query(
         "select 1 from agents a join pairings p on p.address = a.pairing_address
-         where a.agent_id::text = $1 and a.pairing_address = $2 and p.revoked_at is null",
+         where a.tenant_id::text = $1 and a.pairing_address = $2 and p.revoked_at is null",
         &[Some(&tenant), Some(address)],
     )?;
     if r.rows.is_empty() {
@@ -669,7 +677,8 @@ fn applied_body(a: &Applied, notice: Option<&str>) -> Value {
 }
 
 /// The worker's payment operations, for the API to call:
-/// - `billing.admit`: `origin\ntenant\nservice\nunit` -> 200 `admitted`, or 402 with the JSON body.
+/// - `billing.admit`: `origin\nagent\nservice\nunit` -> 200 `admitted`, or 402 with the JSON body. The
+///   agent's tenant is looked up; an agent with no tenant yet is refused with 400.
 /// - `billing.page`: `billing_id\naddress\nscopes` -> 200 JSON `{owed_minor, balance_minor, currency}`; 403
 ///   when the browser at `address` holds no billing role for the page's principal; 404.
 /// - `billing.checkout`: `origin\nbilling_id\naddress\nscopes\n{"prepaid_minor": n}` -> 201 JSON checkout;
@@ -697,11 +706,17 @@ pub fn handle(
     let scopes = |list: &str| -> Vec<String> { list.split(',').map(str::to_string).collect() };
     let provider = payments.provider.as_ref();
     let result: Result<(u16, String)> = match (op, lines.as_slice()) {
-        ("billing.admit", [origin, tenant, service, unit]) => {
-            admit(&mut c, origin, tenant, service, unit).map(|a| match a {
-                Admission::Admitted => (200, "admitted".into()),
-                Admission::PaymentRequired(p) => (402, p.body().to_string()),
-            })
+        ("billing.admit", [origin, agent, service, unit]) => {
+            billing::tenant_of_agent(&mut c, agent)
+                .map_err(PaymentError::from)
+                .and_then(|t| {
+                    t.ok_or_else(|| PaymentError::Invalid("the agent has no tenant yet".into()))
+                })
+                .and_then(|tenant| admit(&mut c, origin, &tenant, service, unit))
+                .map(|a| match a {
+                    Admission::Admitted => (200, "admitted".into()),
+                    Admission::PaymentRequired(p) => (402, p.body().to_string()),
+                })
         }
         ("billing.page", [id, address, list]) => {
             let list = scopes(list);
@@ -800,6 +815,7 @@ mod tests {
         UsageEvent {
             idempotency_key: key.into(),
             tenant_id: "agent-a".into(),
+            agent_id: "agent-a.agent".into(),
             service: "dave".into(),
             unit: "reply".into(),
             quantity: 1,
@@ -881,6 +897,88 @@ mod tests {
             billable(&mut c, ORIGIN, &reply("r-4"), || ()).unwrap(),
             Billed::Done(..)
         ));
+    }
+
+    #[test]
+    fn two_agents_in_one_tenant_share_one_balance_and_one_bill() {
+        let pg = melt_runtime::testpg::start();
+        let mut c = seeded(&pg, "shared");
+        let (t, a1, a2) = (
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+        // A second agent in a tenant has no product path yet, so the test places it there directly.
+        c.batch_execute(&format!(
+            "insert into tenants (tenant_id) values ('{t}');
+             insert into agents (agent_id, public_key, pairing_address, tenant_id)
+             values ('{a1}', 'k1', 'addr-1', '{t}'), ('{a2}', 'k2', 'addr-2', '{t}')"
+        ))
+        .unwrap();
+        let by = |agent: &str, key: &str| UsageEvent {
+            idempotency_key: key.into(),
+            tenant_id: t.clone(),
+            agent_id: agent.into(),
+            service: "dave".into(),
+            unit: "reply".into(),
+            quantity: 1,
+            model: None,
+        };
+        let p = Payments::mock().unwrap();
+        let k = checkout(&mut c, p.provider.as_ref(), &t, 2000).unwrap();
+        let notice = p.mock.confirm(&k.session.session_id).unwrap();
+        apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
+
+        // Both agents draw on the one balance: 20.00, then 4.99 left, then 10.02 below zero.
+        assert!(matches!(
+            billable(&mut c, ORIGIN, &by(&a1, "a1-1"), || ()).unwrap(),
+            Billed::Done(..)
+        ));
+        assert_eq!(balance(&mut c, &t, "USD").unwrap(), 499);
+        assert!(matches!(
+            billable(&mut c, ORIGIN, &by(&a2, "a2-1"), || ()).unwrap(),
+            Billed::Done(..)
+        ));
+        assert_eq!(balance(&mut c, &t, "USD").unwrap(), -1002);
+
+        // One 402 for the tenant: both agents see the same amount and the same billing page.
+        let one = |agent: &str, key: &str, c: &mut Connection| match billable(
+            c,
+            ORIGIN,
+            &by(agent, key),
+            || (),
+        )
+        .unwrap()
+        {
+            Billed::PaymentRequired(p) => p,
+            Billed::Done(..) => panic!("{key} was admitted"),
+        };
+        let (r1, r2) = (one(&a1, "a1-2", &mut c), one(&a2, "a2-2", &mut c));
+        assert_eq!(r1, r2);
+        assert_eq!(r1.owed_minor, 1002);
+        let link = r1.billing_url.rsplit('/').next().unwrap().to_string();
+        assert_eq!(page(&mut c, &link).unwrap().tenant_id, t);
+
+        // Each usage row names the tenant it bills and the agent that caused it.
+        let rows = c
+            .query(
+                "select agent_id from usage_ledger where tenant_id = $1 order by idempotency_key",
+                &[Some(&t)],
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![Some(a1.clone())], vec![Some(a2.clone())]]);
+
+        // One payment clears the tenant's bill, and both agents are admitted again.
+        let k = checkout(&mut c, p.provider.as_ref(), &t, 500).unwrap();
+        assert_eq!(k.amount_minor, 1502);
+        let notice = p.mock.confirm(&k.session.session_id).unwrap();
+        apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
+        assert_eq!(balance(&mut c, &t, "USD").unwrap(), 500);
+        assert_eq!(
+            admit(&mut c, ORIGIN, &t, "dave", "reply").unwrap(),
+            Admission::Admitted
+        );
     }
 
     #[test]

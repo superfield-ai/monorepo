@@ -1334,7 +1334,7 @@ async fn browser_session(api: Arc<Api>, req: Request) -> Response {
         &trace,
     )
     .await;
-    let (address, agent) = match reply {
+    let (address, tenant) = match reply {
         Some((200, r)) => match r.split_once('\n') {
             Some((a, g)) => (a.to_string(), g.to_string()),
             None => return worker_down(),
@@ -1351,7 +1351,7 @@ async fn browser_session(api: Arc<Api>, req: Request) -> Response {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let sub = format!("browser:{address}");
-    let role = format!("billing:{agent}");
+    let role = format!("billing:{tenant}");
     let roles = [role.as_str()];
     let issue = IssueRequest::new(TokenKind::User, &sub, BROWSER_SESSION_SECS, now).scopes(&roles);
     let Ok((token, claims)) = api.issuer.issue(&issue) else {

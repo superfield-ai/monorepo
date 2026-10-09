@@ -28,7 +28,7 @@
 //!   address was taken first; 404 `agent`; 401 bad proof; 410 expired.
 //! - `browser.challenge`: `origin\npublic_key` -> 201 `challenge_id\nexpires_at\nmessage`; 404 unknown
 //!   address; 410 `revoked`.
-//! - `browser.submit`: `challenge_id\npublic_key\nsignature` -> 200 `address\nagent_id`; 403 `no_role`;
+//! - `browser.submit`: `challenge_id\npublic_key\nsignature` -> 200 `address\ntenant_id`; 403 `no_role`;
 //!   401 bad proof, a high-S signature included; 410 expired.
 //!
 //! Recovery is the policy in `platform/docs/onboarding.md`, section 2: an enrolled agent proves possession
@@ -227,7 +227,7 @@ fn browser_challenge(
 }
 
 /// Check a browser's proof. WebCrypto signs the challenge itself, with no domain prefix. Answers the
-/// address and the agent whose billing role it holds now; 403 `no_role` when it holds none.
+/// address and the tenant whose billing role it holds now; 403 `no_role` when it holds none.
 fn browser_submit(
     reg: &Registry,
     challenges: &ChallengeStore,
@@ -252,8 +252,14 @@ fn browser_submit(
             other => proof_failure(other),
         });
     }
-    Ok(match reg.agent_at_address(&address)? {
-        Some(agent) => answer(200, format!("{address}\n{agent}")),
+    // Billing is per tenant: the role names the tenant of the agent that holds this address now. An agent
+    // with no tenant yet gets no role until its next session renewal gives it one.
+    let tenant = match reg.agent_at_address(&address)? {
+        Some(agent) => reg.agent_tenant(&agent)?,
+        None => None,
+    };
+    Ok(match tenant {
+        Some(tenant) => answer(200, format!("{address}\n{tenant}")),
         None => answer(403, "no_role"),
     })
 }
