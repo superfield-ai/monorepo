@@ -34,7 +34,8 @@ Melt crates avoid dependencies when a rewrite is cheap. They buy when a mature, 
 
 | Crate | Used by | Reason |
 |---|---|---|
-| `hyper`, `hyper-util`, `http`, `http-body-util`, `bytes` | `melt-http` | HTTP/1.1 and HTTP/2 server. Bought, not rewritten: the owner ruled on 30 September 2026 that melt writes no HTTP (`docs/decisions.md`, 2026-10-01). Melt writes only the router and middleware above it. |
+| `hyper`, `hyper-util`, `http`, `http-body-util`, `bytes` | `melt-http` | HTTP/1.1 and HTTP/2 server and client. Bought, not rewritten: the owner ruled on 30 September 2026 that melt writes no HTTP (`docs/decisions.md`, 2026-10-01). The client is `hyper-util`'s pooled client (`client-legacy`). Melt writes only the router, the middleware, and the client layer above it. |
+| `hyper-rustls` (`http1`, `http2`, `ring`, `tls12`, default features off) | `melt-http` | The `rustls` connector under the `hyper-util` client. It is the rustls project's own connector, small and mature, so bought (`docs/decisions.md`, 2026-10-09, melt-http's client). No root store feature is on: trust is the authorities the caller passes as PEM, with no system roots and no way to turn verification off. It brings `tower-service`, a trait-only crate that `hyper-util` already uses. No tower middleware is linked. reqwest stays out (see `docs/plan.md`, What melt replaces). |
 | `tokio` | `melt-http` | Async runtime that `hyper` and `quinn` require. Blocking crates keep their thread pools. |
 | `rustls`, `tokio-rustls` | `melt-http` | TLS termination. Named exception above. |
 | `uuid` (v4) | `melt-http` | Request ids and trace span ids. Bought: ubiquitous. |

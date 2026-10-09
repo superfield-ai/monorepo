@@ -2855,6 +2855,7 @@ dependencies = [
  "http 1.4.1",
  "http-body-util",
  "hyper 1.10.1",
+ "hyper-rustls",
  "hyper-util",
  "melt-auth",
  "rustls",

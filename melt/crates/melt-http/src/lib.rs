@@ -1,11 +1,14 @@
-//! HTTP server for melt applications, built on `hyper` and `rustls`.
+//! HTTP server and client for melt applications, built on `hyper` and `rustls`.
 //!
-//! Melt buys the protocol (hyper, rustls, tokio) and owns the layers above it: a thin router,
-//! middleware for request ids, W3C trace context, bearer authentication, and rate limiting,
-//! and health endpoints. There is no axum and no tower (blueprint ARCH-D-002). Bodies are
+//! Melt buys the protocol (hyper, hyper-util, hyper-rustls, rustls, tokio) and owns the layers
+//! above it: a thin router, middleware for request ids, W3C trace context, bearer
+//! authentication, and rate limiting, and health endpoints. The client is `hyper-util`'s
+//! pooled client with a thin layer that propagates trace context and request ids, attaches a
+//! bearer token, and sets a deadline (see `client`). There is no axum and no tower (blueprint ARCH-D-002). Bodies are
 //! streamed in both directions, so a handler can pass a request body straight through to a
 //! response, as git smart HTTP needs.
 
+mod client;
 mod middleware;
 mod router;
 mod server;
@@ -20,6 +23,7 @@ pub use bytes::Bytes;
 pub use http::{header, Method, StatusCode};
 pub use hyper::body::Incoming;
 
+pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
 pub use router::Router;
 pub use server::{Server, ServerError};
