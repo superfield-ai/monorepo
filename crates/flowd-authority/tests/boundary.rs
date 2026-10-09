@@ -42,10 +42,21 @@ fn declared_dependencies(crate_dir: &str) -> Vec<String> {
     names
 }
 
+/// The one `forge-flow*` crate the authority domain may use: the pure flow
+/// model (types, readiness and transition functions). It spawns nothing,
+/// knows no vendor and touches no persistence — its own boundary test says
+/// so — and `ctx-operation-runtime` reuses its sequential semantics rather
+/// than growing a second scheduler. The executor crate `forge-flow` stays
+/// banned.
+const ALLOWED_PURE_MODEL: &[&str] = &["forge-flow-model"];
+
 fn assert_no_dependency(crate_dir: &str, forbidden: &[&str]) {
     let deps = declared_dependencies(crate_dir);
     assert!(!deps.is_empty(), "{crate_dir}: no dependencies parsed");
     for dep in &deps {
+        if ALLOWED_PURE_MODEL.contains(&dep.as_str()) {
+            continue;
+        }
         for banned in forbidden {
             assert!(
                 dep != banned && !dep.starts_with(&format!("{banned}-")),

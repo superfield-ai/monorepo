@@ -897,6 +897,29 @@ service around it (authentication, limits, outbox dispatch, snapshot reads and
 dependency certificates), which remain `ctx-operation-runtime`,
 `ctx-flowd-service` and `ctx-snapshot-freshness`.
 
+Shipped by `ctx-operation-runtime` (2026-10-09): the bounded, namespaced
+context-operation facility of §7 and the transport amendment as
+[`flowd_authority::context_ops`](../../crates/flowd-authority/src/context_ops/mod.rs)
+— normalized versioned sequential plans (every §7.1 budget declared; fan-out,
+fan-in, unsupported step kinds, concurrency above one and zero budgets refused
+before admission), the §7.2 state machine as one pure transition over the
+shared flow engine's readiness rule, and a durable runtime under declared
+per-namespace limits (operation count, per-domain operations and concurrency,
+retry attempts, deadline reach, and separate capture/reads/maintenance
+concurrency reservations). Admission is recorded with the authority store's
+atomic checkpointing and fault points before anything dispatches, is
+idempotent on the scoped key, and refuses busy by the limit's name. Leases
+carry fencing tokens; a lapsed lease is replaced and a superseded fence cannot
+report; cancellation records its fence before acknowledging and a publication
+receipt found afterwards completes the operation rather than being undone.
+Recovery requeues a running operation whose lease lapsed with its attempt
+count intact and never invents an output; blocked and parked work is visible
+with an owner and a public reason while private labels stay in the record;
+per-operation and per-domain usage is persisted. Not shipped here: the gRPC
+surface, authentication and the executor adapter (`ctx-flowd-service`), and
+contextctl's acceptance under the publication transaction
+(`ctx-operation-publication`). The execution-attempt API is unchanged.
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.

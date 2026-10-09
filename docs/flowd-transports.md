@@ -983,8 +983,14 @@ hosts the context service and its runtime without deciding what is relevant or
 canonical. These are the same boundaries as §5; the amendment adds a facility,
 not an owner.
 
-**Implementation status.** None. `ctx-flowd-service` and
-`ctx-operation-runtime` carry it; the PRD's §17 maps the rest.
+**Implementation status.** The runtime half shipped with
+`ctx-operation-runtime` on 2026-10-09 as `flowd_authority::context_ops`: the
+normalized sequential plan, the §7.2 state machine, durable admission under
+declared namespace limits with separate capacity pools, fenced leases,
+cancellation fences and recovery (architecture §14 lists exactly what). The
+service surface — advertising the facility through `GetServerInfo`, admitting
+over gRPC, the executor adapter — is `ctx-flowd-service`; the PRD's §17 maps
+the rest.
 
 ### 8.3 Deadlines, cancellation, and concurrency
 
