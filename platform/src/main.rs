@@ -7,6 +7,7 @@ mod discovery;
 mod edge;
 mod keys;
 mod pairing;
+mod payments;
 mod pki;
 mod registry;
 mod release;
@@ -161,7 +162,7 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    let (registry, challenges, ledger) = match registry::options_from_env() {
+    let (registry, challenges, ledger, payments) = match registry::options_from_env() {
         Some(opts) => {
             // A second read of the same settings: ConnectOptions is not Clone.
             let pool = melt_pg::Pool::new(
@@ -194,9 +195,11 @@ async fn run_worker() -> BoxResult<()> {
                 Some(Arc::new(registry)),
                 Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
                 Some(ledger),
+                // The owner chose a mock payment provider; the real one is still to be chosen.
+                Some(Arc::new(payments::Payments::mock()?)),
             )
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     let config = worker::Config {
         root: data_root().await?,
@@ -205,6 +208,7 @@ async fn run_worker() -> BoxResult<()> {
         pairing_ttl: pairing::ttl_from_env()?,
         challenges,
         billing: ledger,
+        payments,
     };
     worker::run(config, &bundle).await
 }

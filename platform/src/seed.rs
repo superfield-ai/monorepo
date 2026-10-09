@@ -25,7 +25,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 6;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -92,6 +92,7 @@ pub fn seed() -> &'static Seed {
             .chain(melt_auth::challenge::CHALLENGE_DDL)
             .chain(IDENTITY_DDL)
             .chain(crate::billing::BILLING_DDL)
+            .chain(crate::payments::PAYMENTS_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
             // melt-data's audit log, which melt-queue's sweep writes before it resets a claim. It lives
