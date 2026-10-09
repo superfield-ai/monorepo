@@ -25,6 +25,7 @@
 //! only, one byte sequence per value — so digests are comparable across
 //! builds and hosts.
 
+pub mod authority;
 mod canonical;
 mod envelope;
 mod graphs;
