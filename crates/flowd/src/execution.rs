@@ -47,7 +47,7 @@
 //! a crash between an effect and its reply is reconciled at startup
 //! ([`AttemptEngine::reconcile`]) rather than forgotten.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -198,6 +198,8 @@ pub struct AttemptEngine {
     /// "lease expired, slot freed" assertion is not a race against a fixed
     /// sleep under a loaded CI host.
     pub(crate) reaper_interval: std::time::Duration,
+    /// Attempts whose running step was asked to stop (`execution_cancel.rs`).
+    cancel_requested: Mutex<HashSet<OperationId>>,
     /// The install profile this node qualified for (`crate::profile`),
     /// stamped on every attempt record this engine creates.
     install_profile: forge_flowd_protocol::InstallProfile,
@@ -216,6 +218,7 @@ fn now_secs() -> u64 {
 }
 
 include!("execution_validation.rs");
+include!("execution_cancel.rs");
 
 impl AttemptEngine {
     /// Build an engine over `projects` (from policy.yaml) with the durable
@@ -241,6 +244,7 @@ impl AttemptEngine {
             state: Mutex::new(EngineState::default()),
             attempt_locks: Mutex::new(HashMap::new()),
             step_runner: Arc::new(ConfinedStepRunner),
+            cancel_requested: Mutex::new(HashSet::new()),
             docker_ready: Arc::new(forge_sandbox::docker_available),
             clock: Arc::new(now_secs),
             watchdog_manager,
@@ -1204,130 +1208,7 @@ fn manifest_network(network_rules: &[String]) -> String {
         .unwrap_or_else(|| forge_sandbox::DEFAULT_SANDBOX_NETWORK.to_string())
 }
 
-/// Parse the recipe's `FROM [--platform=<p>] <image> [AS <name>]` and the
-/// exec-form `ENTRYPOINT ["a", "b"]` line — the provenance inputs a pinned
-/// digest alone cannot prove (§7.1: "A pinned resulting image digest alone
-/// does not prove that an approved recipe, context, base image, entrypoint,
-/// or test command produced the result").
-fn parse_dockerfile(
-    recipe: &[u8],
-    default_platform: &str,
-) -> Option<(String, String, Vec<String>)> {
-    let text = std::str::from_utf8(recipe).ok()?;
-    let mut base_image = None;
-    let mut platform = default_platform.to_string();
-    let mut entrypoint = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if base_image.is_none() {
-            if let Some(rest) = line
-                .strip_prefix("FROM")
-                .or_else(|| line.strip_prefix("from"))
-                .map(str::trim_start)
-            {
-                let mut tokens = rest.split_whitespace();
-                while let Some(token) = tokens.next() {
-                    if let Some(value) = token.strip_prefix("--platform=") {
-                        platform = value.to_string();
-                    } else if token == "--platform" {
-                        if let Some(value) = tokens.next() {
-                            platform = value.to_string();
-                        }
-                    } else if token.eq_ignore_ascii_case("as") {
-                        break;
-                    } else {
-                        base_image = Some(token.to_string());
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if entrypoint.is_empty() {
-            if let Some(rest) = line
-                .strip_prefix("ENTRYPOINT")
-                .or_else(|| line.strip_prefix("entrypoint"))
-                .map(str::trim_start)
-            {
-                if let Some(args) = parse_exec_form(rest) {
-                    entrypoint = args;
-                }
-            }
-        }
-    }
-    Some((base_image?, platform, entrypoint))
-}
-
-/// Parse `["a", "b"]` — the exec form Dockerfile entrypoint.
-fn parse_exec_form(s: &str) -> Option<Vec<String>> {
-    let s = s.trim();
-    if !s.starts_with('[') || !s.ends_with(']') {
-        return None;
-    }
-    let inner = &s[1..s.len() - 1];
-    if inner.trim().is_empty() {
-        return Some(Vec::new());
-    }
-    let mut args = Vec::new();
-    for part in split_quoted(inner) {
-        args.push(part);
-    }
-    Some(args)
-}
-
-fn split_quoted(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut in_string = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                if in_string {
-                    in_string = false;
-                    out.push(std::mem::take(&mut current));
-                } else {
-                    in_string = true;
-                }
-            }
-            '\\' if in_string => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            ',' if !in_string => {
-                let trimmed = current.trim().to_string();
-                if !trimmed.is_empty() {
-                    out.push(trimmed);
-                }
-                current.clear();
-            }
-            _ if in_string => current.push(c),
-            _ => current.push(c),
-        }
-    }
-    let trimmed = current.trim().to_string();
-    if !trimmed.is_empty() {
-        out.push(trimmed);
-    }
-    out
-}
-
-/// FNV-1a, 64-bit — content-addressing the built image tag by the recipe
-/// bytes, the same non-cryptographic choice `forge_sandbox::resolve_image`
-/// already makes (a tag needs to change when the recipe does, not to resist
-/// forgery).
-fn fnv1a(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in data {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
+include!("execution_dockerfile.rs");
 
 impl ExecutionBackend for AttemptEngine {
     fn begin(
@@ -1618,6 +1499,9 @@ impl ExecutionBackend for AttemptEngine {
 
         let _ = self.watchdog_manager.disarm(&wd.watchdog_id);
         record.active_watchdog_id = None;
+        if self.take_cancel_request(record.execution_id) {
+            return self.finish_cancelled_step(&mut record, next_index, &step.step_id, now);
+        }
         // Secret files go only once the runtime is confirmed gone; otherwise
         // they stay until the confirmed-terminal release removes them.
         if self.supervisor.probe(&record) == crate::attempt_state::RuntimeProbe::Absent {
@@ -1776,6 +1660,7 @@ impl ExecutionBackend for AttemptEngine {
     /// confirms the runtime is gone and cleanup is done; otherwise it stays
     /// `Reconciling` with its slot held and the executor marked degraded.
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError> {
+        self.request_cancel_of_running(execution_id);
         let attempt_lock = self.attempt_lock(execution_id);
         let _attempt_guard = attempt_lock.lock().unwrap();
         let now = (self.clock)();
@@ -1990,6 +1875,7 @@ impl AttemptEngine {
 #[cfg(test)]
 mod tests {
     include!("execution_tests.rs");
+    include!("execution_cancel_tests.rs");
     include!("attempt_state_tests.rs");
     include!("profile_limits_tests.rs");
     include!("runtime_identity_tests.rs");

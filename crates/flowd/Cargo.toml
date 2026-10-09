@@ -45,12 +45,20 @@ flowd-watchdog = { path = "../flowd-watchdog" }
 forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
 ring = "0.17"
 tonic = { version = "0.12", features = ["tls"] }
+# The server's TLS handshake needs a process-level CryptoProvider chosen
+# explicitly (`main.rs`): this graph links both `ring` and `aws-lc-rs`.
+rustls = { version = "0.23", features = ["ring"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tokio-stream = "0.1"
 tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"
+# `tests/protected_install_container.rs` drives the installed daemon over
+# its real TLS endpoint with the production client (`clean-vm-install-test`).
+# No cycle: the client depends on this crate only as a dev-dependency.
+forge-flowd-client = { path = "../flowd-client" }
+forge-git = { path = "../git" }
 
 # The idle-start test drives `forge_ci::lazy_spawn` against the real serve
 # harness. Dev-only on both sides (forge-ci already dev-depends on this

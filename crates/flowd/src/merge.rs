@@ -209,11 +209,32 @@ pub(crate) fn ensure_clone(
     Ok(())
 }
 
+/// `safe.directory=<caller repo>`: on a protected install the caller's
+/// repository belongs to the worker's uid, not flowd's, and git (2.35.2+)
+/// refuses to read a repository owned by someone else unless told so by
+/// name. Named exactly, never `*`: the only foreign repository this path
+/// reads is the one the request pointed at (`clean-vm-install-test` found
+/// the fetch refused with "dubious ownership" in the CI container).
+pub(crate) fn caller_safe_directory(caller_repo: &Path) -> String {
+    format!("safe.directory={}", caller_repo.display())
+}
+
+/// The `--upload-pack` command for fetching from the caller's repository:
+/// git starts `git-upload-pack` with its own `-c` configuration unset, so
+/// the ownership exception has to ride inside that command. The path is
+/// single-quoted for the shell git hands the command to.
+pub(crate) fn caller_upload_pack(caller_repo: &Path) -> String {
+    let quoted = caller_repo.display().to_string().replace('\'', "'\\''");
+    format!("git -c 'safe.directory={quoted}' upload-pack")
+}
+
 /// The remote URL `push.remote` should point to, learned from the caller's
 /// own repository — see this module's own doc comment above.
 pub(crate) fn discover_remote_url(caller_repo: &Path, remote_name: &str) -> String {
     let output = Command::new("git")
         .args([
+            "-c",
+            &caller_safe_directory(caller_repo),
             "-C",
             &caller_repo.display().to_string(),
             "remote",
@@ -316,6 +337,8 @@ pub fn perform(args: MergeArgs) -> MergeOutcome {
         &repo_dir,
         &[
             "fetch",
+            "--upload-pack",
+            &caller_upload_pack(args.caller_repo),
             &args.caller_repo.display().to_string(),
             &format!("+{}:{}", args.head_sha, incoming_ref),
         ],

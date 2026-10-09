@@ -784,11 +784,36 @@ WantedBy=multi-user.target
 ```
 
 Install (once, as root; `flowd-bound-scaffold` ships this as
-`scripts/install-flowd.sh`): create user and groups; create the paths in
-§3 with their modes; `chgrp flowd-clients /run/flowd` is done by
-`RuntimeDirectory`; add the operator's uid to `flowd-clients`; remove it
-from `docker`; `systemctl enable --now flowd`. Then write `config.yaml` and
-`policy.yaml`.
+`scripts/install-flowd.sh`), in this order — **install, bootstrap, start,
+verify the fingerprint, enrol controllers** (`clean-vm-install-test`):
+
+1. **Install.** `scripts/install-flowd.sh --profile protected`: create user
+   and groups; create the paths in §3 with their modes; `chgrp
+   flowd-clients /run/flowd` is done by `RuntimeDirectory`; add the
+   operator's uid to `flowd-clients`; remove it from `docker`. Write
+   `config.yaml` (including `endpoint:`, `tls_cert:`, `tls_key:` and
+   `installation:` for the v2 endpoint) and `policy.yaml`.
+2. **Bootstrap.** `flowd bootstrap operator --config /etc/flowd/config.yaml
+   --out <0600 file>` as root (or as `flowd`), before the first start. This
+   mints the installation's first operator credential exactly as
+   [`flowd-transports.md`](../flowd-transports.md) §6.1–6.2 describe and
+   prints the server certificate's SHA-256 fingerprint. §9.4 has the
+   details; it is never a network method.
+3. **Start.** `systemctl enable --now flowd`. The first log line must read
+   `install profile: protected (8 protected checks passed)` (§9.1).
+4. **Verify the fingerprint.** On every client, compare the fingerprint
+   printed at step 2 against the endpoint's certificate out of band
+   (`openssl s_client ... | openssl x509 -noout -fingerprint -sha256`)
+   before trusting it; a discovered address is a routing hint, never a
+   trust anchor.
+5. **Enrol controllers.** With the operator credential, `EnrollController`
+   on the administrative service (`flowd-transports.md` §6.1). Worker
+   sessions are children of a controller and are refused the
+   administrative route by action.
+
+A developer-profile install (`--profile developer --prefix <dir>`) has no
+bootstrap step and behaves exactly as before: it reports `developer` by
+design and nothing in §9.4 applies to it.
 
 ### 9.1 Install profiles (`protected-install-profile`)
 
@@ -928,6 +953,40 @@ Implemented in `crates/flowd-client/src/trust.rs` (client) and the `trust:` bloc
 **Receipt key retirement.** Retired receipt public keys are listed in `trust.retired_receipt_keys` (`key_id`, `retired_at`). They are honoured only when `trust.historical_receipts` names an explicit reason, and only for receipts issued at or before `retired_at`. Listing retired keys without that policy makes the config load fail. With no policy a retired key is never accepted. A key that is compromised belongs in `revoked_keys`, not here.
 
 **Redirects.** A request that carries a credential never follows an HTTP redirect (301, 302, 303, 307, 308). `trust::check_redirect` refuses it and names the target.
+
+### 9.4 Operator bootstrap and lost-credential recovery (`clean-vm-install-test`)
+
+Implemented in `crates/flowd/src/bootstrap.rs` as the `flowd bootstrap
+operator` subcommand; `scripts/install-flowd.sh` names it in its next steps.
+
+**Bootstrap.** `flowd bootstrap operator [--config <path>] [--out <file>]`
+runs on the installation's own disk, as root or as the `flowd` account, and
+refuses every other caller by name. It opens the durable session store at
+`durable_root`, mints the operator session (`operator`, depth 0, every
+administrative action) with 256 bits from the OS random generator, stores
+only the credential id and a SHA-256 verifier, and appends a
+`session.bootstrap` line to the store's audit log that names the session and
+never the secret. The secret is returned exactly once: on stdout, as the
+last line, or into the file `--out` names, which is created `0600` and must
+not already exist. It never appears in process arguments, logs, the audit
+log or a URL. Run as root, the command hands the store's files to `flowd`
+afterwards so the daemon can write them. With `tls_cert:` configured it also
+prints `server certificate fingerprint: sha256:<hex>` — the digest of the
+certificate's DER bytes, what `openssl x509 -fingerprint -sha256` prints —
+so a client can verify the trust anchor out of band instead of trusting the
+first process listening. A second run while an operator session is live is
+refused, naming that session and the recovery command.
+
+**Recovery from a lost operator credential** is the same command with
+`--recover`, root only. This is the smallest mechanism that works: it revokes
+the existing operator session and every session descended from it (recorded
+as `session.revoke` with outcome `emergency` in the audit log, one line per
+session), then mints a new operator exactly as above. Nothing about it is
+reachable over the network: there is no reset RPC, no pairing token and no
+default credential, and the daemon need not be running. Controllers enrolled
+under the old operator are gone with it and are re-enrolled from the new
+credential. The choice of mechanism was the implementing agent's, within the
+constraint that recovery needs root and revokes the old tree.
 
 ## 10. What forgectl and workctl change
 

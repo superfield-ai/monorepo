@@ -40,6 +40,14 @@ fn main() -> ExitCode {
         return grants_command(&args[1..]);
     }
 
+    // `flowd bootstrap operator [--config <path>] [--out <file>] [--recover]`:
+    // the out-of-band administrative command that mints the first operator
+    // credential (`clean-vm-install-test`, `flowd-transports.md` §6.1–6.2).
+    // Local disk only, root or the flowd account; never a network method.
+    if args.first().map(|s| s.as_str()) == Some("bootstrap") {
+        return bootstrap_command(&args[1..]);
+    }
+
     // `--version`/`--help` are answered before anything touches the config.
     // They used to fall through to `parse_config_path`, which ignores every
     // flag it does not recognise: `flowd --version` on a host with no
@@ -66,6 +74,7 @@ fn main() -> ExitCode {
         println!();
         println!("Usage: flowd [--config <path>]");
         println!("       flowd grants list [--config <path>] [--json]");
+        println!("       flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
         println!();
         println!("Options:");
         println!("      --config <path>  Config file to load [default: {DEFAULT_CONFIG_PATH}]");
@@ -674,6 +683,15 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        // tonic's server picks rustls's process-level CryptoProvider at the
+        // first handshake. This binary links both `ring` and `aws-lc-rs`
+        // through its dependency graph, so rustls cannot choose one from
+        // crate features and panics the accept task instead — every TLS
+        // client was refused at the handshake, which the in-process tests
+        // never saw because the client crate installs the provider for
+        // the whole process (`clean-vm-install-test` caught it against the
+        // installed daemon). Install `ring` before the listener exists.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let identity = tonic::transport::Identity::from_pem(cert, key);
         let addr: std::net::SocketAddr = config
             .endpoint
@@ -809,6 +827,45 @@ fn main() -> ExitCode {
 /// flags — a socket-path override belongs to config.yaml, not the CLI
 /// (criterion 2's "configuration, not a constant" applies to flowd's own
 /// side too).
+/// `flowd bootstrap operator`: mint the installation's first operator
+/// credential, or replace a lost one (`--recover`, root only). Local disk,
+/// never the network — see `crate::bootstrap`.
+fn bootstrap_command(args: &[String]) -> ExitCode {
+    if args.first().map(|s| s.as_str()) != Some("operator") {
+        eprintln!("Usage: flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
+        return ExitCode::FAILURE;
+    }
+    let rest = &args[1..];
+    let config_path = parse_config_path(rest.iter().cloned());
+    let out = rest
+        .iter()
+        .position(|a| a == "--out")
+        .and_then(|i| rest.get(i + 1).cloned())
+        .map(PathBuf::from);
+    let recover = rest.iter().any(|a| a == "--recover");
+    let request = forge_flowd::bootstrap::BootstrapRequest {
+        config_path,
+        out,
+        recover,
+    };
+    match forge_flowd::bootstrap::run(&request, forge_flowd::bootstrap::Invoker::real()) {
+        Ok(outcome) => {
+            for line in outcome.lines() {
+                println!("flowd: bootstrap: {line}");
+            }
+            if outcome.written_to.is_none() {
+                // The one place the secret is ever shown: stdout, once.
+                println!("{}", outcome.bearer_token.as_str());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("flowd: bootstrap: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `flowd grants list`: print the node's grant inventory.
 fn grants_command(args: &[String]) -> ExitCode {
     if args.first().map(|s| s.as_str()) != Some("list") {
