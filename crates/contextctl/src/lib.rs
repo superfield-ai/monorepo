@@ -14,12 +14,18 @@
 //! Same inputs produce a byte-identical manifest. The cache key covers the
 //! source digest, the task id and spec revision, the selection-policy version
 //! and the budget.
+//!
+//! [`schema`] is the durable domain model (`ctx-domain-model`): versioned,
+//! namespace-scoped identities and envelopes with canonical serialization and
+//! validation, and no store, network or execution state. The assembler above
+//! is unchanged by it.
 
 mod assemble;
 mod digest;
 mod manifest;
 mod policy;
 mod request;
+pub mod schema;
 mod source;
 
 pub use assemble::{assemble, cache_key, Assembled, Error};
