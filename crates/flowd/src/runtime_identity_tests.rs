@@ -230,8 +230,13 @@ fn the_sweep_keeps_the_workspace_of_a_live_attempt_and_removes_the_rest() {
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(run_root.join("leftover"), b"x").unwrap();
     let keep = HashSet::from([id.to_string()]);
-    let report = crate::reconcile::reconcile_orphans_as(&run_root, None, &keep)
-        .expect("sweep; docker ps may be skipped");
+    // A private instance label (`flowd-docker-tests-race-reconciler`): this
+    // test sweeps its own run root, never the containers other tests in this
+    // process are running under the process label.
+    let instance = test_instance_label("rn-sweep-root");
+    let report =
+        crate::reconcile::reconcile_orphans_in_instance(&run_root, None, &keep, &instance)
+            .expect("sweep; docker ps may be skipped");
     assert!(Path::new(&workspace).exists(), "{report:?}");
     assert!(!stale.exists(), "{report:?}");
     assert!(!run_root.join("leftover").exists(), "{report:?}");
@@ -251,12 +256,15 @@ fn the_sweep_leaves_a_live_attempts_container_alone_and_removes_a_dead_ones() {
     let _lock = lock_real_flowd_starts();
     let live = OperationId::new();
     let dead = OperationId::new();
+    // Fixtures and sweep share one private instance label, so the sweep
+    // cannot reach a step another test in this process is running.
+    let instance = test_instance_label("rn-sweep-docker");
     let run = |attempt: OperationId| -> String {
         let name = runtime_identity::runtime_name(crate::reconcile::instance_id(), attempt);
         let mut args = vec!["run".to_string(), "-d".to_string()];
         args.extend(runtime_identity::docker_args(&name, attempt));
         args.push("--label".to_string());
-        args.push(crate::reconcile::instance_label());
+        args.push(instance.clone());
         args.extend(["alpine:3", "sleep", "300"].map(str::to_string));
         let out = Command::new("docker").args(&args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -268,7 +276,13 @@ fn the_sweep_leaves_a_live_attempts_container_alone_and_removes_a_dead_ones() {
 
     let root = scratch_root("rn-sweep-docker");
     let keep = HashSet::from([live.to_string()]);
-    let report = crate::reconcile::reconcile_orphans_as(&root.join("runs"), None, &keep).unwrap();
+    let report = crate::reconcile::reconcile_orphans_in_instance(
+        &root.join("runs"),
+        None,
+        &keep,
+        &instance,
+    )
+    .unwrap();
 
     let live_after = runtime_identity::inspect_container(&live_name);
     let dead_after = runtime_identity::inspect_container(
@@ -300,4 +314,18 @@ fn lock_real_flowd_starts() -> std::fs::File {
     let rc = unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
     assert_eq!(rc, 0, "flock({}) failed", path.display());
     file
+}
+
+/// A `flowd.instance=` label unique to one test in one process
+/// (`flowd-docker-tests-race-reconciler`).
+fn test_instance_label(tag: &str) -> String {
+    format!(
+        "{}=test-{tag}-{}-{}",
+        crate::reconcile::INSTANCE_LABEL_KEY,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )
 }
