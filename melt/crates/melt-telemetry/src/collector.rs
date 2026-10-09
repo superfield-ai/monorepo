@@ -367,7 +367,7 @@ mod tests {
     fn base() -> Vec<(&'static str, String)> {
         vec![
             ("MELT_DB_HOST", "127.0.0.1".into()),
-            ("MELT_DB_PORT", "5432".into()),
+            ("MELT_DB_PORT", "6543".into()),
             ("MELT_DB_USER", "app_rw".into()),
             ("MELT_DB_PASSWORD", "pw".into()),
             ("MELT_DB_NAME", "superfield_app".into()),

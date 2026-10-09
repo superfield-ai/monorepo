@@ -2,16 +2,31 @@
 # The monorepo's gates in one command.
 #
 #   scripts/ci-gates.sh fast   lints, doc checks, formatting, clippy, cargo check (default)
-#   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace
+#   scripts/ci-gates.sh ci     fast, plus the integration tests (run in the CI image)
+#   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
 # Each step prints its name. The script stops at the first failure and exits
-# non-zero. `.forgectl.yaml` sets `fast` as the forgectl CI command.
+# non-zero. `.forgectl.yaml` sets `fast` as the forgectl CI command for now.
+# A follow-up switches it to `ci` once trunk carries the nested_containers
+# capability and the Docker-in-Docker image, because forgectl reads the CI
+# definition from trunk.
+#
+# `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
+# anomaly/. Those tests never skip: Postgres comes from melt-runtime's testpg on
+# Docker, CCSD and sf are built by cargo inside the run, and Chromium comes from
+# CDP_CHROME_BIN. A missing Docker, Postgres, or Chromium is a test failure.
+# The older Forge crates (crates/*, wham, studio) are left out of `ci` on
+# purpose. Their database tests return early, or are #[ignore]d, when
+# DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
+# would not prove they ran. `full` still runs them on a developer host.
+# `ci` also runs platform/tests/git_roundtrip.sh, and writes test counts to
+# FORGECTL_CI_REPORT through ci/write-test-report.py.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | full) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|full]" >&2
+case "$mode" in fast | ci | full) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|ci|full]" >&2
   exit 2
   ;;
 esac
@@ -49,8 +64,54 @@ cargo clippy --workspace --all-targets -- -D warnings
 step "cargo check"
 cargo check --workspace --all-targets
 
-if [ "$mode" = "full" ]; then
+if [ "$mode" = "ci" ]; then
+  step "integration test packages"
+  python3 ci/write-test-report.py --selftest
+  mapfile -t packages < <(cargo metadata --no-deps --format-version 1 | python3 -c '
+import json, os, sys
+meta = json.load(sys.stdin)
+root = meta["workspace_root"]
+for p in meta["packages"]:
+    rel = os.path.relpath(p["manifest_path"], root)
+    if rel.split(os.sep)[0] in ("platform", "melt", "ccsd", "anomaly"):
+        print(p["name"])
+')
+  if [ "${#packages[@]}" -eq 0 ]; then
+    echo "found no package under platform/, melt/, ccsd/, or anomaly/" >&2
+    exit 1
+  fi
+  printf '%s\n' "${packages[@]}"
+
+  step "container engine"
+  # Under forgectl this is the CI image's own inner dockerd (ci/docker-entrypoint.sh).
+  # `docker info` exits 0 even when no daemon answers. `docker version` does not.
+  if ! docker version --format 'docker server {{.Server.Version}}'; then
+    echo "the integration tests need a Docker daemon and none answers. They cannot be skipped." >&2
+    exit 1
+  fi
+
+  step "test images"
+  bash ci/prime-test-images.sh
+
+  step "cargo test"
   # No test is skipped. Do not add a skip without a feature in the plan.
+  test_log=$(mktemp)
+  trap 'rm -f "$test_log"' EXIT
+  pkg_args=()
+  for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
+  cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+
+  step "git round trip"
+  bash platform/tests/git_roundtrip.sh
+
+  step "test report"
+  python3 ci/write-test-report.py "$test_log"
+fi
+
+if [ "$mode" = "full" ]; then
+  # Some older Forge crates return early from database tests when DATABASE_URL,
+  # initdb, or a pgvector image is absent, and some tests are #[ignore]d. See
+  # `ci` above for the set that never skips.
   step "cargo test"
   cargo test --workspace
 fi

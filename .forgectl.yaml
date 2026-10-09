@@ -6,7 +6,7 @@ arbiter: ''
 peers: []
 ci:
   command: 'bash scripts/ci-gates.sh fast'
-  capabilities: ['network']
+  capabilities: ['network', 'nested_containers']
   cache:
     - name: cargo-registry
       paths:
@@ -17,6 +17,9 @@ ci:
     - name: target
       paths:
         - /workspace/target
+    - name: ci-images
+      paths:
+        - /var/cache/ci-images
   workflow: []
   required_checks: []
   image: 'dockerfile:ci/Dockerfile:.'
@@ -24,6 +27,8 @@ ci:
   docker_args:
     - -e
     - CARGO_TARGET_DIR=/workspace/target
+    - -e
+    - CI_IMAGE_CACHE=/var/cache/ci-images
   require_test_evidence: false
 sandbox:
   image: ''

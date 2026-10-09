@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 const TRACE_A: &str = "0123456789abcdef0123456789abcdef";
-const TRACE_B: &str = "fedcba9876543210fedcba9876543210";
+const TRACE_B: &str = "fedcba98fedcba98fedcba98fedcba98";
 const DB: &str = "superfield_app";
 
 fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
