@@ -4,6 +4,8 @@
 
 mod common;
 
+use common::ccsd::Ccsd;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::Redacted;
@@ -12,11 +14,9 @@ use melt_pg::{ConnectOptions, Connection};
 use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const ORIGIN: &str = "https://app.superfield.test";
@@ -84,100 +84,6 @@ fn start_api(pg: Option<(&TestPg, &str)>, tag: &str) -> Api {
     }
     let (child, port) = common::spawn_ready(&mut platform(pg, &dir));
     Api { child, port, dir }
-}
-
-// ---- ccsd, built with cargo ----
-
-fn ccsd_bin() -> &'static PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let out = Command::new(cargo)
-            .args([
-                "build",
-                "-q",
-                "-p",
-                "ccsd-core",
-                "--bin",
-                "ccsd",
-                "--message-format=json",
-            ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("run cargo build for ccsd");
-        assert!(out.status.success(), "cargo build -p ccsd-core failed");
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        PathBuf::from(
-            stdout
-                .lines()
-                .filter_map(|l| l.split("\"executable\":\"").nth(1))
-                .filter_map(|r| r.split('"').next())
-                .find(|p| p.ends_with("/ccsd"))
-                .expect("cargo reported no ccsd executable"),
-        )
-    })
-}
-
-struct Credd {
-    child: Child,
-    socket: PathBuf,
-    _dir: tempfile_dir::Dir,
-}
-
-mod tempfile_dir {
-    pub struct Dir(pub std::path::PathBuf);
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
-
-impl Credd {
-    fn start() -> Credd {
-        let dir = std::env::temp_dir().join(format!(
-            "platform-claims-ccsd-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("ccsd.sock");
-        let uid = std::fs::metadata(&dir).unwrap().uid();
-        let mut child = Command::new(ccsd_bin())
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--allow-uid")
-            .arg(uid.to_string())
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let started = Instant::now();
-        while !socket.exists() {
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("ccsd exited: {status}");
-            }
-            assert!(started.elapsed() < Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Credd {
-            child,
-            socket,
-            _dir: tempfile_dir::Dir(dir),
-        }
-    }
-
-    fn client(&self) -> CcsdClient {
-        CcsdClient::connect(&self.socket, Duration::from_secs(10)).unwrap()
-    }
-}
-
-impl Drop for Credd {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 // ---- HTTP ----
@@ -288,7 +194,7 @@ fn submit(port: u16, id: &str, key: &KeyInfo, sig: &str) -> Reply {
 fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
     let pg = melt_runtime::testpg::start();
     let api = start_api(Some((&pg, "claims_flow")), "flow");
-    let ccsd = Credd::start();
+    let ccsd = Ccsd::start();
     let mut ccsd = ccsd.client();
     let key = ccsd.create_key().unwrap();
     let address = pair(api.port);
@@ -422,7 +328,7 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
 fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     let pg = melt_runtime::testpg::start();
     let api = start_api(Some((&pg, "claims_refuse")), "refuse");
-    let ccsd = Credd::start();
+    let ccsd = Ccsd::start();
     let mut ccsd = ccsd.client();
     let (a, b) = (ccsd.create_key().unwrap(), ccsd.create_key().unwrap());
     let address = pair(api.port);
@@ -491,7 +397,7 @@ fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
 #[test]
 fn without_a_database_claims_are_unavailable_and_say_so() {
     let api = start_api(None, "nodb");
-    let ccsd = Credd::start();
+    let ccsd = Ccsd::start();
     let key = ccsd.client().create_key().unwrap();
     let address = pair(api.port);
     let doc = http(

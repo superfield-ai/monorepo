@@ -4,6 +4,8 @@
 
 mod common;
 
+use common::release::{git, openssl_key, openssl_sha256, openssl_verifies, release_tool, run};
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -35,31 +37,13 @@ impl Drop for Dir {
     }
 }
 
-fn run(cmd: &mut Command) -> Output {
-    let out = cmd.output().unwrap();
-    assert!(
-        out.status.success(),
-        "{cmd:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
+/// A P-256 key made by openssl, owner-only.
+fn key(dir: &Dir, name: &str) -> PathBuf {
+    openssl_key(&dir.join(name))
 }
 
-fn git(repo: &Path, args: &[&str]) {
-    run(Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "tag.gpgsign=false",
-        ])
-        .args(args));
+fn release(repo: &Path, version: &str, key: &Path, out: &Path) -> Output {
+    release_tool(repo, version, key, out)
 }
 
 /// A throwaway repository with one commit tagged `platform/v0.0.1`.
@@ -71,38 +55,6 @@ fn tagged_repo() -> Dir {
     git(&repo.0, &["commit", "-q", "-m", "one"]);
     git(&repo.0, &["tag", "platform/v0.0.1"]);
     repo
-}
-
-/// A P-256 key made by openssl, owner-only.
-fn key(dir: &Dir, name: &str) -> PathBuf {
-    let path = dir.join(name);
-    run(Command::new("openssl")
-        .args([
-            "genpkey",
-            "-algorithm",
-            "EC",
-            "-pkeyopt",
-            "ec_paramgen_curve:P-256",
-            "-out",
-        ])
-        .arg(&path));
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    path
-}
-
-fn release(repo: &Path, version: &str, key: &Path, out: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-        .arg("release")
-        .args(["--version", version, "--key"])
-        .arg(key)
-        .arg("--out")
-        .arg(out)
-        .arg("--repo")
-        .arg(repo)
-        .arg("--artifact")
-        .arg(env!("CARGO_BIN_EXE_sf"))
-        .output()
-        .unwrap()
 }
 
 fn refused(o: &Output, want: &str) {
@@ -176,38 +128,6 @@ fn post_json(port: u16, path: &str, body: &serde_json::Value) -> serde_json::Val
         .send_string(&body.to_string())
         .unwrap();
     serde_json::from_str(&res.into_string().unwrap()).unwrap()
-}
-
-/// `openssl dgst -sha256 -verify` on a clean directory. True when the signature verifies.
-fn openssl_verifies(dir: &Path) -> bool {
-    Command::new("openssl")
-        .args([
-            "dgst",
-            "-sha256",
-            "-verify",
-            "key.pem",
-            "-signature",
-            "manifest.sig",
-            "manifest.json",
-        ])
-        .current_dir(dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
-}
-
-/// `openssl dgst -sha256 -r`, the lowercase hex digest of a file.
-fn openssl_sha256(file: &Path) -> String {
-    let out = run(Command::new("openssl")
-        .args(["dgst", "-sha256", "-r"])
-        .arg(file));
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string()
 }
 
 fn flip_byte(file: &Path, at: usize) {
