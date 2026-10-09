@@ -292,8 +292,24 @@ pub fn git_commit_with_subject(base: &str, subject: &str) -> Option<String> {
     }
     result.stdout.lines().find_map(|line| {
         let (sha, found) = line.split_once(' ')?;
-        (found == subject).then(|| sha.to_string())
+        subject_matches(found, subject).then(|| sha.to_string())
     })
+}
+
+/// Whether a commit subject is `subject`, or `subject` followed by one
+/// space and a parenthesised note (`merge-marker-accepts-operator-note`):
+/// an operator who merges by hand annotates the marker — `merge: <id>
+/// (operator override: ...)` — and the landing is no less real for it.
+/// Anything else after the subject is a different subject: `merge: <id>-2`
+/// and `merge: <id> extra` must never be read as `<id>`'s merge.
+pub fn subject_matches(found: &str, subject: &str) -> bool {
+    if found == subject {
+        return true;
+    }
+    match found.strip_prefix(subject) {
+        Some(rest) => rest.starts_with(" (") && rest.ends_with(')'),
+        None => false,
+    }
 }
 
 pub fn git_branch_ahead(branch: &str, base: &str) -> u32 {
@@ -1091,6 +1107,49 @@ mod tests {
             // and treating it as one would attribute another feature's merge.
             assert!(git_commit_with_subject("main", "merge: show").is_none());
             assert!(git_commit_with_subject("main", "merge: never-merged").is_none());
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `merge-marker-accepts-operator-note`: an operator's annotated marker
+    /// is the feature's merge; a longer id or trailing words are not.
+    #[test]
+    fn git_commit_with_subject_accepts_a_parenthesised_operator_note_and_nothing_else() {
+        assert!(subject_matches("merge: cf", "merge: cf"));
+        assert!(subject_matches(
+            "merge: cf (operator override: CI red from stale-path cache bug, see x)",
+            "merge: cf"
+        ));
+        assert!(!subject_matches("merge: cf-2", "merge: cf"));
+        assert!(!subject_matches("merge: cf extra words", "merge: cf"));
+        assert!(!subject_matches("merge: cf (unterminated", "merge: cf"));
+        assert!(!subject_matches("merge: cf(note)", "merge: cf"));
+        assert!(!subject_matches("merge: c", "merge: cf"));
+
+        let _guard = lock_cwd();
+        let root = {
+            sweep_dead_scratch_dirs_1e26de7f();
+            std::env::temp_dir()
+        }
+        .join(scratch_name("fg-subject-note"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        sh(
+            &root,
+            "git init -qb main && git config user.email t@t.t && git config user.name t",
+        );
+        sh(&root, "git commit -q --allow-empty -m init");
+        sh(
+            &root,
+            "git commit -q --allow-empty -m 'merge: cf-2' && git commit -q --allow-empty -m 'merge: cf (operator override: by hand)'",
+        );
+        in_repo(&root, || {
+            let found = git_commit_with_subject("main", "merge: cf").expect("the annotated marker");
+            let subject = run("git", &["log", "-1", "--format=%s", &found]).stdout;
+            assert!(
+                subject.trim().ends_with("(operator override: by hand)"),
+                "{subject}"
+            );
         });
         let _ = std::fs::remove_dir_all(&root);
     }
