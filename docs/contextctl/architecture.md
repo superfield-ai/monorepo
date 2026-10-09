@@ -857,9 +857,22 @@ carries the finding-by-finding version of this table.
 Today [the contextctl crate](../../crates/contextctl/src/lib.rs) provides explicit
 file assembly and manifests. Its [CLI](../../crates/contextctl/src/main.rs) exposes
 `assemble`, `cache-key` and `policy-version`. Its source pinning, digests, ordered
-assembly and omission reporting are reusable delivery components. Persistent
+assembly and omission reporting are reusable delivery components.
+
+Shipped by `ctx-domain-model` (2026-10-09): the schema layer of §15 as
+[`contextctl::schema`](../../crates/contextctl/src/schema/mod.rs) — the
+namespace-scoped identifiers and the record, revision, source, policy, template,
+projection, channel, proposal, delivery and outcome envelopes of §3 and §6, the
+five independent dimensions of §3.1, the evidence DAG, live dependency map and
+trigger graph as three separate structures, canonical JSON with SHA-256 digests,
+the shared `NamespaceRef`/`PinnedSnapshot`/`OperationRef` envelopes of §7 with no
+execution state, and validation that refuses unsupported required semantics,
+conflicting identities, traversal identifiers and revision cycles or forward
+references by name. It is data and validation only: no store, no service, no
+network, and no dependency on workctl or the flowd executable. Persistent
 namespaces, channels, governed publication, semantic compression and the flowd
-context runtime described here require implementation and their own plan features.
+context runtime described here still require implementation and their own plan
+features.
 
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
