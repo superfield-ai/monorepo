@@ -49,11 +49,7 @@ fn release(repo: &Path, version: &str, key: &Path, out: &Path) -> Output {
 /// A throwaway repository with one commit tagged `platform/v0.0.1`.
 fn tagged_repo() -> Dir {
     let repo = Dir::new("repo");
-    git(&repo.0, &["init", "-q"]);
-    std::fs::write(repo.join("README"), "release test\n").unwrap();
-    git(&repo.0, &["add", "README"]);
-    git(&repo.0, &["commit", "-q", "-m", "one"]);
-    git(&repo.0, &["tag", "platform/v0.0.1"]);
+    common::release::tagged_repo(&repo.0, "platform/v0.0.1");
     repo
 }
 
