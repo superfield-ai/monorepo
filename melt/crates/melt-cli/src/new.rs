@@ -1,5 +1,6 @@
 //! `melt new <name>`: writes the blueprint layout for a new app (ARCH-A-001, IMPL-ARCH-RS-011).
-//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI, rulesets, and k8s arrive in M9 and M10.
+//! M0 scope: layout, docs stubs, toolchain pin, ledger. CI and rulesets arrive in M10. The deploy spec for `melt deploy`
+//! on melt-runtime arrives in M9.
 
 use std::fs;
 use std::io;

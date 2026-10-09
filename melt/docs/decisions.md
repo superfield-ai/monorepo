@@ -236,14 +236,14 @@ Secrets are derived, not stored in a database: the only root is the phrase. HKDF
 The run proves each derived password by logging in before it writes a file, so a host is never left holding secret files that do not work. A write failure removes the files already written.
 Mutation testing: 6 of 21 mutants survived first. Tests were added for refusing to overwrite a secret, a role that cannot log in (made real with `connection limit 0`), cleanup after a write fails at each file, the key file's version equalling the epoch, and the master key being the derived one.
 
-## 2026-09-29: manifests are generated and also checked by rules that any manifest must meet
+## 2026-09-29: manifests are generated and also checked by rules that any manifest must meet (SUPERSEDED, see 2026-10-09 melt does not target Kubernetes)
 A generator alone proves nothing about what a team later edits. The checker takes any manifest set, generated or not, and reports each rule it breaks by resource, and `emit` runs it on its own output as a self-test. Each rule has a test that breaks exactly that one thing and expects exactly one finding.
 Two choices came from the tests. A name such as `MELT_SECRETS_DIR` or `DB_PASSWORD_FILE` is a pointer to a mounted secret, which is the safe way to pass one, so names ending in `_DIR`, `_FILE`, or `_PATH` are exempt from the plain-secret rule. And a NetworkPolicy that lists no ports allows every port, so it counts as opening the database port.
 The rules are about what a manifest says. Whether a cluster enforces them is checked again against the live cluster by the deploy step. The ledger notes say "manifest level" so nobody reads them as live proof.
 A plain NetworkPolicy cannot limit egress to named hosts, so WORKER-C-024 needs a CNI with FQDN policy and stays pending.
 Mutation testing: 9 of 42 mutants survived or did not match first. Tests were added for two equal probe paths that hold no banned word, a default-deny that carries an egress rule, a frontend selector qualified by a namespace or an IP block, and the exact digest and image-name shapes.
 
-## 2026-09-29: jobs are their own component, not a kind of frontend
+## 2026-09-29: jobs are their own component, not a kind of frontend (SUPERSEDED, see 2026-10-09 melt does not target Kubernetes)
 The scheduler and the queue sweep need the database, and the worker may not have it. Labelling job pods as the frontend would have given them database access, but it would also have put them behind the frontend Service, so a request could land on a job. Jobs are a third component with their own label. The database policy admits the frontend and jobs by name, and the checker accepts exactly those two selectors, so a worker added later is still refused.
 Each job has its own service account and Secret, like every other workload, and the checker holds it to the same rules. Probes do not apply to a run-to-completion pod, and `concurrencyPolicy: Forbid` stops a slow sweep from overlapping the next one.
 Mutation testing: 16 of 18 job mutants died at once, and the two that the formatter hid were run again and died.
@@ -311,3 +311,8 @@ Choice: a step's `secrets` list names secrets in lowercase with dashes. The engi
 Alternatives: pass the whole parent environment. Leave refusals out of the log.
 Reason: the child process runs with a cleared environment so nothing leaks to it, which also meant a declared secret could never arrive. Naming each one keeps the allowlist. Without refusals in the log, a blocked or probing attempt left no trace. Whether workctl delivers secrets as environment variables was not checked. This is the engine's side only.
 Mutation testing: not run on the new code yet.
+
+## 2026-10-09: melt does not target Kubernetes
+Choice: owner decision, 9 October 2026. Melt does not target Kubernetes. `melt-runtime` is the runtime and `melt deploy` is the deploy step. `melt manifests emit` and `melt manifests check` are removed with their 22 tests. Nothing in the workspace read their output. The six ledger rules they marked at manifest level (DEPLOY-C-003, C-016, C-030, WORKER-C-006, ENV-C-007, ENV-C-021) go back to pending. Each note names the melt-runtime equivalent that will satisfy it: a secret mount per workload, a digest check at launch, health gates, a network policy per container, and frontend instances on separate hosts. The key file loader keeps following links. Its reason is now melt-runtime's secret mount, which rotates a key by swapping one link.
+Alternatives: keep the manifests as an optional export with no place in the deploy path. Keep the ledger marks because the rules still hold for the YAML.
+Reason: the README and `docs/plan.md` already said melt drops Docker and Kubernetes and launches OCI images itself. The engineering plan and the M9 work drifted from that. An export nobody deploys from is code to maintain with no user, and a ledger mark for a file nobody runs is not evidence. The next features are `melt-oci-launcher`, melt-runtime's own OCI launcher, and `melt-manifests-deploy`, re-scoped to `melt deploy` on melt-runtime. Those rules are marked again when `melt deploy` checks them on a running host.

@@ -4,7 +4,6 @@ mod arch;
 mod doctor;
 mod init_host;
 mod ledger;
-mod manifests;
 mod migrate_cmd;
 mod new;
 mod prune_cmd;
@@ -123,20 +122,6 @@ fn main() -> ExitCode {
             }
             done(init_host::cli(&args[1..], &input), |text| print!("{text}"))
         }
-        Some("manifests") => {
-            let read =
-                |p: &str| std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"));
-            match manifests::cli(&args[1..], &read) {
-                Ok(text) => {
-                    print!("{text}");
-                    ExitCode::SUCCESS
-                }
-                Err((code, msg)) => {
-                    eprintln!("{msg}");
-                    ExitCode::from(code as u8)
-                }
-            }
-        }
         Some("migrate") => {
             let env = |k: &str| std::env::var(k).ok();
             let read =
@@ -242,7 +227,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt manifests emit|check ... | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry trace <trace-id> [--tenant T]"
+        "usage: melt new <name> | melt check [--strict] | melt init-host --port N --out DIR [flags] | melt migrate seed|check|status [--file db/seed.json] | melt prune report --port N [flags] | melt doctor [dir] | melt lint-tests [dir] | melt fixtures check [dir] | melt new-upgrade <name> | melt runbook validate <file> | melt runbook emit <name> | melt runbook todo <step-id> | melt runbook step|gate|attest|status | melt telemetry trace <trace-id> [--tenant T]"
     );
     ExitCode::from(2)
 }

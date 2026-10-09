@@ -22,7 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const LISTEN_KEY: &str = "MELT_COLLECTOR_LISTEN";
 /// Credentials as `tenant:token` entries separated by whitespace or commas.
 pub const CREDENTIALS_KEY: &str = "MELT_COLLECTOR_CREDENTIALS";
-/// A file of credentials, one `tenant:token` per line, `#` comments allowed. Normally a mounted Secret.
+/// A file of credentials, one `tenant:token` per line, `#` comments allowed. Normally a read-only melt-runtime
+/// secret mount.
 pub const CREDENTIALS_FILE_KEY: &str = "MELT_COLLECTOR_CREDENTIALS_FILE";
 /// How long telemetry is kept, such as `72h` or `7d`. Required. At most [`MAX_RETENTION`].
 pub const RETENTION_KEY: &str = "MELT_COLLECTOR_RETENTION";
