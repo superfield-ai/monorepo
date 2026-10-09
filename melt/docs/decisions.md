@@ -353,7 +353,8 @@ Choice: spans and logs go into the `episodes` schema over the app's own pool, wi
 Alternatives: an OTLP receiver with an on-disk trace and metric store, as the original M3 text in `docs/plan.md` describes.
 Reason: OBS-P-003 forbids collectors and hosted ingest. OBS-P-002 puts telemetry in Postgres.
 Evidence it agrees: the `docs/plan.md` table drops Datadog, Grafana, and the OTel Collector, and keeps OTLP. The PostgreSQL row in `docs/deps.md` names telemetry. The earlier entries, "telemetry uses the tracing crate and no OpenTelemetry crate" and the superseded two-stage telemetry entry, both store into Postgres.
-The owner chose: Postgres is the telemetry store. There is no on-disk store. The dev loop collector, `melt-collector`, stays: it is the `anomaly` OTLP/HTTP receiver, and it writes what `workctl`, `flowd`, and CI containers send into the same `episodes` schema. `docs/architecture.md` now says so.
+The owner chose: Postgres is the telemetry store. There is no on-disk store.
+Fact, not an owner choice: the dev loop collector, `melt-collector`, is the `anomaly` OTLP/HTTP receiver for `workctl`, `flowd`, and CI containers. It writes what they send into the same `episodes` schema. It is not between an app and Postgres. A melt app exports straight to Postgres over its own pool. `docs/architecture.md` says so.
 Noted at review: the M3 text in `docs/plan.md` still says on-disk store. `docs/plan.md` marks that text superseded.
 
 ## 2026-10-09: melt-queue is the single-table Postgres queue

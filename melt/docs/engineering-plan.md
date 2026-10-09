@@ -50,7 +50,7 @@ This section does not change Melt's direction. Each item below points to its ent
 
 Every crate is standard library only except where `docs/deps.md` lists an exception. Each crate has a `docs/design/<name>.md` that one agent can rewrite the crate from in a day.
 
-The **Home** column names the sibling repo whose concern the crate covers. melt still writes every crate here. The home repo is the pattern source now and the extraction target later. `melt` means the crate has no sibling and stays in melt. Section 3a lists the sub-parts of mixed crates.
+The **Home** column names the sibling product whose concern the crate covers. The home product is the pattern source. melt writes the slice it needs and links the sibling only where `scripts/product-deps.toml` allows it. `melt` means the crate has no sibling and stays in melt. Section 3a lists the sub-parts of mixed crates.
 
 | Crate | Home | Blueprint domains | What it provides |
 |---|---|---|---|
@@ -74,7 +74,7 @@ The **Home** column names the sibling repo whose concern the crate covers. melt 
 
 ### 3a. Sub-parts of mixed crates by home
 
-Mixed crates keep a module boundary at each line below, so extraction later is a move, not a rewrite.
+Mixed crates keep a module boundary at each line below, so each slice stays easy to read against its home product.
 
 | Home | Sub-parts |
 |---|---|
@@ -87,7 +87,7 @@ Mixed crates keep a module boundary at each line below, so extraction later is a
 
 ### 3b. What that means for the sibling repos
 
-- ccsd, anomaly, and fastenv are each thinner today than what melt needs. melt's versions become the fuller implementations. If a sibling is later made canonical, it is extracted from melt, not merged into.
+- ccsd, anomaly, and fastenv are each thinner today than what melt needs. melt never absorbs a sibling's whole product and never copies a sibling's stub. A gap in a sibling is filed as a feature in that sibling's plan group. This follows the owner decision that melt may depend on Superfield libraries and utilities (`docs/decisions.md`, 2026-10-09).
 - anomaly is its own crate in this repository (`anomaly/crates/anomaly`). `melt-telemetry` is now a thin adapter that imports it, and the `melt-probe` code lives in `anomaly::probe`. `melt-probe` no longer exists. The link is allowed: melt may depend on Superfield libraries and utilities, by owner decision on 9 October 2026 (`docs/decisions.md`, 2026-10-09), and `scripts/product-deps.toml` lists `anomaly`.
 - ctl already has flowd and workctl. `melt-flow` speaks their protocol and stays compatible. The process parts of `melt-cli` restate forgectl's job in melt's shape.
 - blueprint stays the spec. `melt-cli check` is the enforcement tool it lacks.
