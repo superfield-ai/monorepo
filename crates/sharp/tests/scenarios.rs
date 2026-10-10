@@ -145,7 +145,7 @@ pub fn load_rust_scenarios() -> Vec<Scenario> {
             }
             let raw = std::fs::read_to_string(&meta_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", meta_path.display()));
-            let meta: ScenarioMeta = serde_yaml::from_str(&raw)
+            let meta: ScenarioMeta = serde_saphyr::from_str(&raw)
                 .unwrap_or_else(|e| panic!("parse {}: {e}", meta_path.display()));
 
             // Physical layout is the source of truth; meta drift is a bug.
