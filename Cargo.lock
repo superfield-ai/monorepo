@@ -719,9 +719,12 @@ version = "0.1.0"
 name = "cdp-runner"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "image",
  "serde",
  "serde_json",
+ "tungstenite",
+ "ureq",
 ]
 
 [[package]]

@@ -1,6 +1,12 @@
-# Chromium-Driven Testing (No Third Party)
+# Chromium-Driven Testing
 
-This project includes a minimal Chromium driver (`cdp-runner`) that uses the Chrome DevTools Protocol over a raw WebSocket implementation built with Rust stdlib only.
+This project includes a minimal Chromium driver (`cdp-runner`). It speaks the Chrome DevTools Protocol. It buys the protocol plumbing and never hand-writes it:
+
+- `tungstenite` is the WebSocket client. It sends a random key on each connection. It refuses a server whose Sec-WebSocket-Accept does not match.
+- `ureq` makes the HTTP calls to Chromium's `/json` endpoints.
+- `base64` decodes the PNG screenshots.
+
+Its own tests run a local server that answers with a wrong Sec-WebSocket-Accept. The client must refuse it. They need no browser.
 
 ## Build WASM
 ```bash
