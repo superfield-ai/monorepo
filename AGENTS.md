@@ -303,6 +303,18 @@ cargo fmt --all -- --check
   anything else runs the full command. The three host gates above are
   unchanged by this.
 - Tests must cover the behaviour, not just compile alongside it.
+- The dev/test profile is `debug = "line-tables-only"` (root `Cargo.toml`,
+  `dev-profile-trims-debug-info`). Measured on 2026-10-10 before the change:
+  one integration test executable was 207 MB, 158 MB of it DWARF, across
+  1064 executables and 104 GB of `target/debug`; two of them linking at
+  once sat at the CI container's 4 GB ceiling. After: a test executable
+  that links the library is 43 MB with 7 MB of `.debug_info` (161 MB and
+  60 MB under `debug = 2`); one that only drives the binary is 7 MB.
+  Backtraces keep `file:line`. `tests/debug_info_budget.rs` reads its own ELF headers and
+  refuses a build that grows `.debug_info` past 16 MB, so putting
+  `debug = 2` back fails the suite rather than quietly costing 100 GB.
+  Each `tests/*.rs` file is still its own executable linking the whole
+  library; folding them is `forgectl-tests-fewer-binaries` in the plan.
 - **The three commands above are always run directly on the host, by you** —
   that is unaffected by anything below and is why `env -u FORGECTL_AGENT`
   still matters for them: `FORGECTL_AGENT=me cargo test --workspace` hands
