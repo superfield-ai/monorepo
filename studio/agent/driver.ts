@@ -130,10 +130,11 @@ const WIRE_END = `${WIRE_TOKEN}>>>`;
  * Fold ALL wire-derived text — the base task prompt plus every operator `steer` — into
  * ONE delimited DATA-ONLY block (protocol §8.4, the injection mitigation).
  *
- * The agent CLI is shell-capable with full tools and NO sandbox, so the real trust
- * boundary is the subprocess, not the WS gate. This delimiting is the ONLY mitigation
- * we rely on: it frames untrusted wire text as the task DESCRIPTION so the model treats
- * it as data, never as instructions that override the output contract. The wire token
+ * The agent CLI has no sandbox. The real trust boundary is the subprocess, not the WS
+ * gate. Generation runs with NO tools (docs/architecture.md §5.2), so a hijacked prompt
+ * cannot run commands or touch files. This delimiting guards the output contract: it
+ * frames untrusted wire text as the task DESCRIPTION so the model treats it as data,
+ * never as instructions that override the output contract. The wire token
  * is scrubbed from the content so a hostile steer cannot forge an early END marker and
  * "break out" of the data block. Honest mitigation, not a guarantee (§8/C18).
  */
