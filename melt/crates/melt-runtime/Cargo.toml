@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 flate2 = "1"
+getrandom = "0.4.3"
 libc = "0.2"
 oci-spec = { version = "0.10", default-features = false, features = ["image"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

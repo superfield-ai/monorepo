@@ -33,7 +33,7 @@ The full list with blueprint domains is in the engineering plan. Current impleme
 | Crate | Status | Implemented scope |
 |---|---|---|
 | `melt-core` | built | Config, redaction, lifecycle, shared domain types. |
-| `melt-pg` | built | Postgres wire protocol client, TLS, connection pools. COPY is pending. |
+| `melt-pg` | built | Thin blocking layer over the bought `postgres-protocol` codec ([design/pg.md](design/pg.md)). Role pools, LISTEN/NOTIFY, and TLS from a caller-supplied authority. COPY is pending. |
 | `melt-data` | partial | Entity registry, field encryption, audit, the master seed and data moves, flags, and pruning signals. Journal, pseudonyms, differential privacy, and retention are pending. |
 | `melt-cred` | partial | KMS envelope encryption, rotation, Shamir shares, and key files. Leases, a local socket, and Vault and Bitwarden imports are pending. |
 | `melt-auth` | partial | JWTs, revocation, agent and delegated tokens, recovery. Passkeys and cookies are pending. |

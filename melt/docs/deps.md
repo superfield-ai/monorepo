@@ -12,9 +12,8 @@ These are never rewritten in melt. Not as a milestone, not as an experiment. Eac
 | Chromium | browser probes. No credible rewrite exists. |
 | PostgreSQL | the blueprint puts the graph, queue, telemetry, audit, and journal in Postgres. It is infrastructure. melt does not rewrite the server. The wire client is bought, and `melt-pg` is a thin layer above it (`docs/decisions.md`, 2026-10-10). |
 | `rustls` | TLS. One mistake leaks every secret. |
-| `aes-gcm`, `hkdf`, `hmac`, `sha2` | field encryption envelope, key derivation, event signatures, SCRAM auth to Postgres. |
+| `aes-gcm`, `hkdf`, `hmac`, `sha2` | field encryption envelope, key derivation, event signatures. `postgres-protocol` also uses `hmac` and `sha2` for SCRAM auth to Postgres. |
 | `p256`, `ecdsa` | ES256 JWT signatures and WebAuthn assertion verification. |
-| `pbkdf2` | SCRAM-SHA-256 key derivation for Postgres auth (`melt-pg`). Also a reviewed construction, so not hand-written. |
 | `argon2` | recovery backup code hashing. |
 
 Well-known utilities near cryptography are bought, never rewritten: `zeroize`, `base64`, `getrandom`, `pbkdf2`, `blahaj`, and `bip39` (owner decision, 9 October 2026, `docs/decisions.md`). Melt still writes two things in this area. `docs/plan.md` drops `jsonwebtoken`, so the thin pinned JWT token layer stays written in melt. The login rate limiter's token bucket stays written as part of melt-auth's login throttling policy (progressive delay, not lockout). Laplace noise is not written yet. It will be bought when differential privacy is built.
@@ -25,7 +24,14 @@ The buy-versus-build procedure in `docs/engineering-strategy.md` section 3 decid
 
 | Crate | Used by | Reason |
 |---|---|---|
-| `sha2`, `hmac`, `pbkdf2` | `melt-pg` | SCRAM-SHA-256 auth. Crypto exceptions listed above. |
+| `postgres-protocol` (default features) | `melt-pg` | The Postgres wire codec. It encodes and parses every message. It runs SCRAM-SHA-256 with SASLprep. Steps 4 and 5 decide it. The wire protocol is stable, spec-bound computation (`docs/decisions.md`, 2026-10-10). It is the codec under `tokio-postgres`, from the rust-postgres project. Its source has no pool, no migrations, no macros, and no schema model. `melt-pg` is the thin blocking layer above it (`docs/design/pg.md`). |
+| `bytes`, `fallible-iterator` | `melt-pg` | The buffer and iterator types in the codec's API. Both come with `postgres-protocol`. Step 5. |
+| `byteorder`, `memchr`, `base64`, `hmac`, `sha2`, `md-5`, `rand`, `stringprep` (with `unicode-bidi`, `unicode-normalization`, `unicode-properties`) | via `postgres-protocol` | Its framing, SCRAM, and SASLprep. Step 5. The SCRAM nonce comes from `rand`'s thread generator, which `getrandom` seeds. `md-5` serves MD5 auth, which `melt-pg` refuses. |
+
+Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first rule. It is mostly macros. Diesel, SeaORM, and other ORMs are refused under step 6. Each brings a schema model. `tokio-postgres` and `postgres` do not fit `melt-pg`'s blocking text API. They ask for binary results for every column. Their `&str` parameter binds only to text types. They run each connection as a background task. `postgres` also builds a tokio runtime for each connection. Every caller of `melt-pg` would have to change.
+
+| Crate | Used by | Reason |
+|---|---|---|
 | `aes-gcm`, `hkdf`, `sha2`, `zeroize`, `getrandom`, `base64` | `melt-cred` | Field encryption envelope, per-key derivation, key wiping, OS randomness, envelope encoding. Crypto crates are named exceptions above. `zeroize`, `getrandom`, and `base64` are small, mature, and ubiquitous, so they are bought. |
 | `p256` (ecdsa) | `melt-auth` | ES256 signing and verification. A named crypto exception. The token format around it is written in melt because the blueprint forbids a general JWT library. |
 | `base64`, `getrandom`, `uuid`, `serde_json` | `melt-auth` | Token encoding, key generation, token ids, claims. Bought. |
@@ -77,6 +83,7 @@ Crates that arrive through wham are wham's to justify. melt lists them so the lo
 | `oci-spec` (`image` feature only), `tar`, `flate2` | `melt-runtime` | The OCI image formats Melt keeps as protocols: manifest, index, configuration, and descriptor types, and the layer archives (tar, optionally gzip). Each is the well-known Rust implementation of its format, so melt buys it and writes the store, the verification, and the whiteout handling above it (`docs/design/runtime.md`). |
 | `ureq` (`tls`, through `rustls`) | `melt-runtime` | The registry client for pulls by digest. A small, mature blocking HTTP client that `anomaly`, which melt links, already uses. TLS trusts one authority given as PEM. Every body is checked against its digest. |
 | `libc`, `sha2`, `serde`, `serde_json` | `melt-runtime` | System calls for namespaces, mounts, cgroups, and capabilities (wrapped once in `sys.rs` and the launch child), blob digests, and the service state file. Each is already bought above. |
+| `getrandom` | `melt-runtime` | The password for each throwaway test Postgres in `testpg`. Already bought above. |
 | `seccompiler` (default features off) | `melt-runtime` | Compiles the default seccomp filter to BPF. It is rust-vmm's seccomp compiler, the one Firecracker uses, pure Rust with `libc` as its only dependency, so no C toolchain or `libseccomp` is needed. A well-known utility, so melt buys it and writes only the allow list, taken from moby's default profile (`docs/design/runtime.md`). That profile is vendored as data at `crates/melt-runtime/seccomp/moby-default.json` for the generator, beside `syscall-numbers.json`, the syscall numbers taken from seccompiler's own tables (Apache-2.0 or BSD-3-Clause). It is Apache-2.0, which allows it in this repository. It is not a crate and nothing links it. |
 | `async-imap` (`runtime-tokio` only, default features off) | `melt-etl` | The IMAP client under the IMAP source adapter. It is the maintained Rust IMAP client, the one Delta Chat ships, so melt buys it and writes only the adapter above it (`docs/decisions.md`, 2026-10-09, melt-etl buys async-imap). melt sends `UID SEARCH` and `UID FETCH` through its `run_command` and reads the tagged status itself, because the crate's own helpers drop it. It brings `imap-proto` (the IMAP parser), `nom`, `async-channel`, `stop-token`, `self_cell`, `pin-project`, `pin-utils`, `futures`, `chrono`, `base64`, `thiserror`, and `log`. `async-compression` and its codecs appear in `Cargo.lock` only through the crate's `compress` feature, which is off, so they are never built. |
 | `tokio` (`rt`, `net`, `time`, `io-util`), `tokio-rustls` (`ring`, `tls12`, default features off), `rustls` | `melt-etl` | The socket, a single-threaded runtime each blocking `ImapSource` owns, and implicit TLS for IMAP. Each is already bought above. Trust is one authority given as PEM, with no system roots and no way to turn verification off. |
