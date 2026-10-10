@@ -1,0 +1,124 @@
+// `forgectl ci prune` and `forgectl ci capacity`: the two surfaces that
+// read and release the persisted disk reservations (`ci-disk-reservations-
+// never-released`, `ci-capacity-remeasures-finished-reservations`). Split
+// from `ci_support.rs` to keep that file under the navigation ceiling.
+
+fn run_ci_prune(db: &Database, root: &std::path::Path, dry_run: bool, now: u64) -> CommandOutcome {
+    // `ci-disk-reservations-never-released`: the disk a finished run
+    // kept reserved for its log goes back when the log does, and this
+    // is the command the refusal names — so it has to do it, dry run
+    // reporting what it would do.
+    let release = |dry_run: bool| {
+        let node_root = forge_ci::log::node_root(db.config());
+        let disk_dir = node_root.join("capacity").join("disk");
+        // `ci-capacity-remeasures-finished-reservations`: records
+        // whose logs are still retained count as the log's measured
+        // size. Measure the overstatement before reconcile rewrites
+        // the records, so both modes report what it gives back.
+        let overstated: u64 = forge_ci::capacity::persisted_reservations(&disk_dir, now)
+            .iter()
+            .map(|r| r.stored_bytes.saturating_sub(r.disk_bytes))
+            .sum();
+        let stale = if dry_run {
+            forge_ci::capacity::stale_disk_reservations(&disk_dir, root, now)
+        } else {
+            forge_ci::capacity::reconcile_disk_reservations(&disk_dir, root)
+        };
+        if overstated > 0 {
+            println!(
+                "  {} {} bytes of stored working-set estimates down to retained log sizes",
+                if dry_run { "would re-measure" } else { "re-measured" },
+                overstated
+            );
+        }
+        let verb = if dry_run { "would release" } else { "released" };
+        if stale.is_empty() {
+            println!("  no disk reservation to release: every persisted one still has its log");
+        } else {
+            for r in &stale {
+                println!("  {} disk reservation {} ({} bytes)", verb, r.run_id, r.disk_bytes);
+            }
+            println!(
+                "  {} {} disk reservation(s), {} bytes",
+                verb,
+                stale.len(),
+                stale.iter().map(|r| r.disk_bytes).sum::<u64>()
+            );
+        }
+    };
+    match forge_ci::log::prune(root, db, now, dry_run) {
+        Ok(report) => {
+            for line in report.lines() {
+                println!("{}", line);
+            }
+            release(dry_run);
+            CommandOutcome::ok()
+        }
+        // The report travels with the failure: this command deletes
+        // directories oldest first, so what it managed before it
+        // stopped is the half that cannot be undone and has to be
+        // printed.
+        Err(failure) => {
+            for line in failure.lines() {
+                println!("{}", line);
+            }
+            CommandOutcome::failed()
+        }
+    }
+}
+
+fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
+    let cfg = db.config();
+    let node_root = forge_ci::log::node_root(cfg);
+    let slot_dir = node_root.join("slots");
+    let disk_dir = node_root.join("capacity").join("disk");
+    let raw = forge_ci::capacity::observe_raw(&cfg.state_dir.value, &node_root);
+    let usable = forge_ci::capacity::usable_from_raw(&raw, &forge_ci::capacity::headroom_from_config(cfg));
+    let reserved = forge_ci::capacity::current_reserved(&slot_dir, &disk_dir);
+    let (total_slots, which) = forge_ci::capacity::effective_slots(cfg, &raw);
+    let free = forge_ci::capacity::Reserved {
+        cpu_millicores: usable.cores_millicores.saturating_sub(reserved.cpu_millicores),
+        memory_bytes: usable.memory_bytes.saturating_sub(reserved.memory_bytes),
+        disk_bytes: usable.disk_bytes.saturating_sub(reserved.disk_bytes),
+    };
+    let reservations = forge_ci::capacity::persisted_reservations(&disk_dir, now);
+    if json {
+        return print_json(&serde_json::json!({
+            "reservations": reservations,
+            "release_command": forge_ci::capacity::RELEASE_COMMAND,
+            "raw": { "cores_millicores": raw.cores_millicores, "memory_bytes": raw.memory_bytes, "disk_bytes": raw.disk_bytes },
+            "usable": { "cores_millicores": usable.cores_millicores, "memory_bytes": usable.memory_bytes, "disk_bytes": usable.disk_bytes },
+            "reserved": { "cpu_millicores": reserved.cpu_millicores, "memory_bytes": reserved.memory_bytes, "disk_bytes": reserved.disk_bytes },
+            "free": { "cpu_millicores": free.cpu_millicores, "memory_bytes": free.memory_bytes, "disk_bytes": free.disk_bytes },
+            "slots_total": total_slots,
+            "slots_which": which,
+            "headroom": { "cpu": cfg.ci_cpu_headroom.value, "memory": cfg.ci_memory_headroom.value, "disk": cfg.ci_disk_headroom.value },
+        }));
+    }
+    println!("capacity computed: cores={}m memory={}B disk={}B", raw.cores_millicores, raw.memory_bytes, raw.disk_bytes);
+    println!("capacity usable (after headroom cpu={:.2} mem={:.2} disk={:.2}): cores={}m memory={}B disk={}B", cfg.ci_cpu_headroom.value, cfg.ci_memory_headroom.value, cfg.ci_disk_headroom.value, usable.cores_millicores, usable.memory_bytes, usable.disk_bytes);
+    println!("capacity reserved: cpu={}m memory={}B disk={}B", reserved.cpu_millicores, reserved.memory_bytes, reserved.disk_bytes);
+    println!("capacity free: cpu={}m memory={}B disk={}B", free.cpu_millicores, free.memory_bytes, free.disk_bytes);
+    let limit_which = if cfg.ci_max_concurrent.value.is_some() { "override (ci.max_concurrent)" } else { "derived" };
+    println!("limit: {} slots ({})", total_slots, limit_which);
+    // Who holds the disk, one line each, oldest first — and the one
+    // command that lets go of a holder whose log is gone.
+    let held: u64 = reservations.iter().map(|r| r.disk_bytes).sum();
+    println!(
+        "persisted disk reservations: {} holding {}B; released by `{}` once a run's log is gone",
+        reservations.len(),
+        held,
+        forge_ci::capacity::RELEASE_COMMAND
+    );
+    for r in &reservations {
+        if r.stored_bytes != r.disk_bytes {
+            println!(
+                "  {}  {}B  {}s old  (estimated {}B at reservation)",
+                r.run_id, r.disk_bytes, r.age_secs, r.stored_bytes
+            );
+        } else {
+            println!("  {}  {}B  {}s old", r.run_id, r.disk_bytes, r.age_secs);
+        }
+    }
+    CommandOutcome::ok()
+}

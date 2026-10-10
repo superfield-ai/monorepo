@@ -2,6 +2,10 @@
 //! run's persisted disk reservation is released by `forgectl ci prune` once
 //! its log is gone, and `forgectl ci capacity` lists every holder and names
 //! that command. Real binary, own state directory — `ci prune` deletes.
+//!
+//! `ci-capacity-remeasures-finished-reservations`: a run whose log is still
+//! retained holds the log's measured size, not the working-set estimate it
+//! stored; the estimate is shown beside it and prune reports the difference.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -93,20 +97,41 @@ fn ci_capacity_lists_every_persisted_reservation_and_names_the_release_command()
     let out = forgectl(&root, &store, &["ci", "capacity"]);
     assert_eq!(code(&out), 0, "{}", stdout(&out));
     let text = stdout(&out);
+    // Every log is a few bytes of "ok", so each run holds the minimum
+    // retained-log reservation, not the 4096/8192/12288 it stored.
+    let min = forge_ci::capacity::MIN_RETAINED_LOG_RESERVATION;
     assert!(
-        text.contains("persisted disk reservations: 3 holding 24576B"),
+        text.contains(&format!(
+            "persisted disk reservations: 3 holding {}B",
+            3 * min
+        )),
         "{text}"
     );
     assert!(text.contains("released by `forgectl ci prune`"), "{text}");
     for (i, run) in runs.iter().enumerate() {
+        let stored = 4096 * (i as u64 + 1);
         assert!(
-            text.contains(&format!("  {run}  {}B  ", 4096 * (i + 1))),
+            text.contains(&format!("  {run}  {min}B  ")),
             "{run} missing from:\n{text}"
+        );
+        let note = format!("(estimated {stored}B at reservation)");
+        assert_eq!(
+            text.lines().any(|l| l.contains(run) && l.contains(&note)),
+            stored != min,
+            "{run} estimate note wrong in:\n{text}"
         );
     }
     let json = forgectl(&root, &store, &["ci", "capacity", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&json)).expect("json");
     assert_eq!(v["reservations"].as_array().map(|a| a.len()), Some(3));
+    let two = v["reservations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == runs[1])
+        .expect("the second run is listed");
+    assert_eq!(two["disk_bytes"], min);
+    assert_eq!(two["stored_bytes"], 8192);
     assert_eq!(v["release_command"], "forgectl ci prune");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -131,10 +156,26 @@ fn ci_prune_releases_exactly_the_reservations_whose_logs_are_gone() {
         !text.contains(&format!("release disk reservation {}", runs[0])),
         "{text}"
     );
+    // runs[2] stored 12288 and holds the minimum; runs[0] stored exactly the
+    // minimum; runs[1] has no log to measure against.
+    let min = forge_ci::capacity::MIN_RETAINED_LOG_RESERVATION;
+    let overstated = 12288 - min;
+    assert!(
+        text.contains(&format!("would re-measure {overstated} bytes")),
+        "{text}"
+    );
     assert_eq!(
         std::fs::read_dir(&disk_dir).unwrap().count(),
         3,
         "a dry run released something"
+    );
+    assert_eq!(
+        forge_ci::capacity::persisted_reservations(&disk_dir, 0)
+            .iter()
+            .map(|r| r.stored_bytes)
+            .sum::<u64>(),
+        24576,
+        "a dry run rewrote the stored estimates"
     );
 
     let done = forgectl(&root, &store, &["ci", "prune"]);
@@ -151,6 +192,10 @@ fn ci_prune_releases_exactly_the_reservations_whose_logs_are_gone() {
         text.contains("released 1 disk reservation(s), 8192 bytes"),
         "{text}"
     );
+    assert!(
+        text.contains(&format!("re-measured {overstated} bytes")),
+        "{text}"
+    );
     assert!(disk_dir.join(format!("{}.json", runs[0])).exists());
     assert!(
         !disk_dir.join(format!("{}.json", runs[1])).exists(),
@@ -160,7 +205,10 @@ fn ci_prune_releases_exactly_the_reservations_whose_logs_are_gone() {
 
     let after = forgectl(&root, &store, &["ci", "capacity"]);
     assert!(
-        stdout(&after).contains("persisted disk reservations: 2 holding 16384B"),
+        stdout(&after).contains(&format!(
+            "persisted disk reservations: 2 holding {}B",
+            2 * min
+        )),
         "{}",
         stdout(&after)
     );
@@ -169,6 +217,11 @@ fn ci_prune_releases_exactly_the_reservations_whose_logs_are_gone() {
     assert!(
         stdout(&again).contains("no disk reservation to release"),
         "{}",
+        stdout(&again)
+    );
+    assert!(
+        !stdout(&again).contains("re-measured"),
+        "the records were not rewritten by the first prune:\n{}",
         stdout(&again)
     );
     let _ = std::fs::remove_dir_all(&root);
