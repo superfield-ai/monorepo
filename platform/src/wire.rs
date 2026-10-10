@@ -7,6 +7,8 @@
 //! - `pairing.register` request body: a base64url P-256 public key. `pairing.lookup` request body: an address.
 //!   Both answer `address\nexpires_at`: 201 newly registered, 200 live, 410 expired, 404 unknown, 400 bad
 //!   input, 500 store failure. A refusal may carry an empty body.
+//! - `refs.list` request body: `principal\nowner\nname`. `refs.protect` adds a fourth line, the ref to protect.
+//!   Both answer the default branch, then each named protected ref, one per line (`worker.rs`, `refs_op`).
 //! - `git.backend` request: `METHOD<tab>PATH<tab>QUERY<tab>CONTENT_TYPE<tab>CONTENT_LENGTH`, a blank
 //!   line, then the request body. PATH is `/owner/repo.git/...`. The response status is the Git backend's, then `name: value` header lines,
 //!   a blank line, and the response body.

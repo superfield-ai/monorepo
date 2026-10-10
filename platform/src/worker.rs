@@ -7,6 +7,9 @@
 //! token. The worker looks up an agent's tenant on every call and refuses an owner path component that is
 //! not that tenant's ID. A development token reaches only repositories with no tenant. Every refusal of a
 //! repository answers the same 404 as a repository that does not exist.
+//!
+//! The worker also enforces protected refs (`refs.rs`). Every `git-http-backend` it runs uses the worker's own
+//! `pre-receive` hook. Just before a push runs, the worker reads its named protected refs from the registry.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::pairing::{self, State};
-use crate::registry::{uuid_shape, Registry};
+use crate::registry::{uuid_shape, Protect, Registry};
 use crate::wire::{clean_line, read_head, valid_component, MAX_HEAD};
 
 pub struct Config {
@@ -48,6 +51,8 @@ pub fn parse_bundle(text: &str) -> Option<(String, String, String)> {
 
 pub async fn run(config: Config, bundle: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (ca, cert, key) = parse_bundle(bundle).ok_or("worker bundle is malformed")?;
+    // The hook is in place before the worker serves its first push.
+    crate::refs::install_hook(&config.root)?;
     let identity = Identity::from_pem(cert.as_bytes(), key.as_bytes())?;
     let trust = Trust::from_ca_pem(ca.as_bytes())?;
     let server = Server::bind("127.0.0.1:0".parse::<SocketAddr>()?, &identity, &trust)?;
@@ -76,6 +81,7 @@ async fn handle(config: Arc<Config>, call: Call) {
     match call.head.op.as_str() {
         "repo.create" => repo_create(&config, call).await,
         "git.backend" => git_backend(&config, call).await,
+        "refs.list" | "refs.protect" => refs_op(&config, call).await,
         "pairing.register" => pairing_op(&config, call, true).await,
         "pairing.lookup" => pairing_op(&config, call, false).await,
         "usage.enqueue" | "ledger.totals" => billing_op(&config, call).await,
@@ -256,6 +262,103 @@ async fn space_of(config: &Config, principal: &str) -> Result<Option<Space>, ()>
     }
 }
 
+/// The space through which `principal` reaches the repository `owner/name`. `Err(404)` when the repository is
+/// outside that space or does not exist, both with the same answer. `Err(500)` when the store fails.
+async fn reach(config: &Config, principal: &str, owner: &str, name: &str) -> Result<Space, u16> {
+    let space = match space_of(config, principal).await {
+        Ok(Some(space)) if space.owns(owner) => space,
+        Ok(_) => return Err(404),
+        Err(()) => return Err(500),
+    };
+    if let Some(registry) = config.registry.clone() {
+        let (o, n, tenant) = (
+            owner.to_string(),
+            name.to_string(),
+            space.tenant().map(str::to_string),
+        );
+        let known =
+            tokio::task::spawn_blocking(move || registry.exists(&o, &n, tenant.as_deref())).await;
+        match known {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Err(404),
+            _ => return Err(500),
+        }
+    }
+    Ok(space)
+}
+
+/// `refs.list`: `principal\nowner\nname`. `refs.protect`: the same and a fourth line, the ref to protect. Both
+/// answer the default branch on the first line, then each named protected ref on its own line. `refs.protect`
+/// answers 201 when it added the ref and 200 when it was protected already. 400 for a bad ref name, 404 for a
+/// repository outside the principal's space, 409 when the repository holds as many named refs as it may, 501
+/// without a registry, and 500 when the store fails.
+async fn refs_op(config: &Config, mut call: Call) {
+    let Ok(body) = call.read_body(1024).await else {
+        return;
+    };
+    let protect = call.head.op == "refs.protect";
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (principal, owner, name, wanted) = match (protect, lines.as_slice()) {
+        (false, [p, o, n]) => (*p, *o, *n, None),
+        (true, [p, o, n, r]) => (*p, *o, *n, Some(r.to_string())),
+        _ => {
+            let _ = call.respond(400, b"").await;
+            return;
+        }
+    };
+    if !valid_component(owner) || !valid_component(name) {
+        let _ = call.respond(400, b"").await;
+        return;
+    }
+    let repo = config
+        .root
+        .join("repos")
+        .join(owner)
+        .join(format!("{name}.git"));
+    let status = match reach(config, principal, owner, name).await {
+        Ok(_) if repo.join("HEAD").is_file() => None,
+        Ok(_) => Some(404),
+        Err(status) => Some(status),
+    };
+    if let Some(status) = status {
+        let _ = call.respond(status, b"").await;
+        return;
+    }
+    let (registry, o, n) = (config.registry.clone(), owner.to_string(), name.to_string());
+    let answer = tokio::task::spawn_blocking(move || {
+        let mut status = 200;
+        if let Some(r) = &wanted {
+            if !crate::refs::valid_ref_name(r) {
+                return Ok((400, String::new()));
+            }
+            let Some(registry) = &registry else {
+                return Ok((501, String::new()));
+            };
+            match registry.protect_ref(&o, &n, r, crate::refs::MAX_NAMED) {
+                Ok(Protect::Added) => status = 201,
+                Ok(Protect::Held) => {}
+                Ok(Protect::Full) => return Ok((409, String::new())),
+                Err(_) => return Err(()),
+            }
+        }
+        let default = crate::refs::default_ref(&repo).ok_or(())?;
+        let named = match &registry {
+            Some(registry) => registry.protected_refs(&o, &n).map_err(|_| ())?,
+            None => Vec::new(),
+        };
+        let mut out = vec![default];
+        out.extend(named);
+        Ok((status, out.join("\n")))
+    })
+    .await;
+    let (status, reply) = match answer {
+        Ok(Ok(answer)) => answer,
+        _ => (500, String::new()),
+    };
+    let _ = call.respond(status, reply.as_bytes()).await;
+}
+
 /// `repo.create`: `principal\nowner\nname` -> 201 `owner`; 404 when the owner is outside the principal's
 /// space; 409 when the name is taken in it; 400 bad input. An agent may leave the owner empty, and gets its
 /// tenant ID.
@@ -392,29 +495,44 @@ async fn git_backend(config: &Config, call: Call) {
         .to_string();
     // The tenant comes from the principal, never from the path. A repository outside the principal's space
     // answers exactly as one that does not exist.
-    let space = match space_of(config, principal).await {
-        Ok(Some(space)) if space.owns(&owner) => space,
-        Ok(_) => {
+    match reach(config, principal, &owner, &repo).await {
+        Ok(_) => {}
+        Err(404) => {
             reject(responder, 404, b"not found").await;
             return;
         }
-        Err(()) => {
+        Err(_) => {
             reject(responder, 500, b"registry unavailable").await;
             return;
         }
-    };
-    if let Some(registry) = config.registry.clone() {
-        let tenant = space.tenant().map(str::to_string);
-        let known =
-            tokio::task::spawn_blocking(move || registry.exists(&owner, &repo, tenant.as_deref()))
-                .await;
-        if !matches!(known, Ok(Ok(true))) {
-            reject(responder, 404, b"not found").await;
+    }
+    // A push runs the protected-ref hook. Git skips a missing hook without a word, so a missing one refuses.
+    let mut named = Vec::new();
+    if path.ends_with("/git-receive-pack") {
+        if !crate::refs::hook_installed(&config.root) {
+            reject(responder, 500, b"protected-ref hook unavailable").await;
             return;
         }
+        if let Some(registry) = config.registry.clone() {
+            let (o, n) = (owner.clone(), repo.clone());
+            match tokio::task::spawn_blocking(move || registry.protected_refs(&o, &n)).await {
+                Ok(Ok(refs)) => named = refs,
+                _ => {
+                    reject(responder, 500, b"registry unavailable").await;
+                    return;
+                }
+            }
+        }
     }
+    let Ok(hook_env) = crate::refs::hook_env(&config.root, &named) else {
+        reject(responder, 500, b"protected-ref hook unavailable").await;
+        return;
+    };
     let mut cmd = Command::new(&config.git_backend);
     cmd.env_clear()
+        .envs(hook_env)
+        // The hook runs `git`. PATH carries no secret.
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GIT_PROJECT_ROOT", config.root.join("repos"))
         .env("GIT_HTTP_EXPORT_ALL", "1")
         .env("PATH_INFO", path)

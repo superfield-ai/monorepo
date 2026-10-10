@@ -22,7 +22,7 @@ Human browser -> pairing page -> local agent + verified sf CLI + CCSD key
 
 Dave sits beside the control plane. He reaches a third-party model provider through an OpenAI-compatible API and reaches Platform only through its public API under the customer's grants. No repository content or secret crosses to the provider. The Superfield Git remote is the first service every customer uses, because every later service reads source from it.
 
-The local server in `src/main.rs` implements only a small portion of the Git ingress box. It binds to loopback and delegates Git smart HTTP to the installed `git-http-backend`. With a database, a claimed agent reaches only its own tenant's repositories, under the [tenant policy](#tenants-and-git-ingress) below. A process-wide bootstrap token still mints development tokens for the development space. Production ingress must still add TLS at the edge, limits, audit events, and protected ref updates.
+The local server in `src/main.rs` implements only a small portion of the Git ingress box. It binds to loopback and delegates Git smart HTTP to the installed `git-http-backend`. With a database, a claimed agent reaches only its own tenant's repositories, under the [tenant policy](#tenants-and-git-ingress) below. A process-wide bootstrap token still mints development tokens for the development space. Production ingress must still add TLS at the edge, limits, and audit events. The worker already enforces [protected refs](#protected-refs).
 
 The browser URL is derived from a persistent browser installation public key, not from ambient device attributes. The URL is a short-lived pairing rendezvous. The CLI signs a fresh claim challenge with a CCSD-held agent key; subsequent authorization uses the enrolled principal and scoped sessions, not the route hash. See [onboarding](onboarding.md) for recovery and one-time claim semantics.
 After claim, the browser must also prove possession of its installation key and receive an audience role before Platform serves a company surface or data.
@@ -48,6 +48,20 @@ This is Platform policy, decided for the `platform-tenant-git-ingress` feature. 
 6. **The Git worker is the authority.** The edge passes the verified principal to the worker with every `repo.create` and `git.backend` call. The worker resolves the principal's tenant and checks the owner component itself. The edge checks only the scope.
 7. **A refusal reveals nothing.** A request for a repository outside the caller's tenant answers `404 not found`, byte for byte the same answer as a repository that does not exist. A create under another tenant's ID answers `404` too, before any lookup.
 8. **The development space.** A token minted with the bootstrap token (`POST /v1/tokens`) has no tenant. It reaches only repositories that have no tenant, whose owner is any safe name that is not shaped like a UUID. UUID-shaped owners are reserved for tenants. An agent session never reaches the development space, and a development token never reaches a tenant. Repositories created through the bootstrap path before tenants existed stay in the development space. `tests/git_roundtrip.sh` runs entirely there. Without a database there are no tenants, so only the development space exists.
+
+### Protected refs
+
+This is Platform policy, decided for the `platform-protected-refs` feature. The Git worker enforces it on the server. The client is never trusted to enforce it.
+
+1. **What a protected ref refuses.** A push may not delete a protected ref. A push may not move a protected ref to a commit that does not contain its current commit. A fast-forward lands. Creating a protected ref that does not exist yet also lands.
+2. **The default.** Every repository protects its default branch. That is the ref its `HEAD` names, `refs/heads/main` today. The default cannot be lifted.
+3. **Naming more.** The repository's owner names more refs with `POST /v1/repos/<owner>/<name>/protected-refs` and the body `{"ref": "<full ref name>"}`. The call needs `git:write`. It answers 201 for a new name. It answers 200 for a name already held. A name is a full ref name under `refs/` that `git check-ref-format` accepts. It is at most 255 bytes long. It matches one ref exactly. Patterns are not supported. A repository holds at most 100 named refs. `GET` on the same path lists the default and the named refs. It needs `git:read`. A repository outside the caller's space answers 404, the same as one that does not exist.
+4. **No call removes a protection.** Naming a ref only tightens the policy. A stolen session can add a protection. It can never lift one. Who may lift a protection is not defined yet.
+5. **A refusal is whole.** The worker's `pre-receive` hook checks every update in a push before Git applies any of them. One refused update refuses the whole push. No ref changes, not even an update that was allowed. The remote names each refused ref.
+6. **Where it runs.** The worker runs `git-http-backend` with `core.hooksPath` set to a hook directory it owns. That directory sits beside the repositories. Git never serves it. The hook runs the Platform binary itself. Before each push the worker reads the named refs from the registry and passes them to the hook. A push is refused when the hook is missing. It is refused when the registry cannot be read. The named refs live in the `protected_refs` table. They go when their repository goes.
+7. **Without a database.** Only the default branch is protected. A call to name a ref answers 501.
+
+Git itself refuses to delete the branch that `HEAD` names. Platform does not rely on that default.
 
 ## Integration contracts
 

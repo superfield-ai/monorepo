@@ -10,6 +10,7 @@ mod moves;
 mod pairing;
 mod payments;
 mod pki;
+mod refs;
 mod registry;
 mod release;
 mod seed;
@@ -53,6 +54,8 @@ async fn main() -> BoxResult<()> {
     match std::env::args().nth(1).as_deref() {
         Some("worker") => run_worker().await,
         Some("seed") => run_seed(),
+        // Git runs this as the worker's `pre-receive` hook (`refs.rs`).
+        Some("pre-receive") => std::process::exit(refs::run_hook()),
         Some("moves") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             moves::run_cli(&args).map_err(Into::into)

@@ -15,9 +15,9 @@
 //!   version before it runs (`Registry::open`).
 //!
 //! melt-data's own framework tables (the property graph and the data-move journal) come first. Then
-//! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`),
-//! melt-queue's task table, which carries usage events to the ledger, and melt-data's audit log, which
-//! the queue's sweep writes to.
+//! Platform's tables, melt-auth's challenge table, the protected refs (`refs.rs`), the billing catalog and
+//! ledger (`billing.rs`), melt-queue's task table, which carries usage events to the ledger, and melt-data's
+//! audit log, which the queue's sweep writes to.
 
 use std::sync::OnceLock;
 
@@ -25,7 +25,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -119,6 +119,8 @@ pub fn seed() -> &'static Seed {
             // melt-auth's one-time challenge table. Platform owns its schema, so the seed carries it.
             .chain(melt_auth::challenge::CHALLENGE_DDL)
             .chain(IDENTITY_DDL)
+            // The refs a repository's owner named as protected (`refs.rs`).
+            .chain(crate::refs::REFS_DDL)
             .chain(crate::billing::BILLING_DDL)
             .chain(crate::payments::PAYMENTS_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
