@@ -10,7 +10,7 @@ These are never rewritten in melt. Not as a milestone, not as an experiment. Eac
 |---|---|
 | Linux kernel | namespaces, cgroups, overlayfs. Not software melt writes. |
 | Chromium | browser probes. No credible rewrite exists. |
-| PostgreSQL | the blueprint puts the graph, queue, telemetry, audit, and journal in Postgres. It is infrastructure. melt rewrites the client (`melt-pg`), not the server. |
+| PostgreSQL | the blueprint puts the graph, queue, telemetry, audit, and journal in Postgres. It is infrastructure. melt does not rewrite the server. The wire client is bought, and `melt-pg` is a thin layer above it (`docs/decisions.md`, 2026-10-10). |
 | `rustls` | TLS. One mistake leaks every secret. |
 | `aes-gcm`, `hkdf`, `hmac`, `sha2` | field encryption envelope, key derivation, event signatures, SCRAM auth to Postgres. |
 | `p256`, `ecdsa` | ES256 JWT signatures and WebAuthn assertion verification. |
@@ -21,7 +21,7 @@ Well-known utilities near cryptography are bought, never rewritten: `zeroize`, `
 
 ## Current dependencies
 
-Melt crates avoid dependencies when a rewrite is cheap. They buy when a mature, widely used crate exists and the rewrite is not trivial (blueprint ARCH-D-002).
+The buy-versus-build procedure in `docs/engineering-strategy.md` section 3 decides each line. Each reason names the step that decides it.
 
 | Crate | Used by | Reason |
 |---|---|---|

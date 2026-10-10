@@ -31,7 +31,8 @@ SCRIPT="scripts/check-doc-conformance.sh"
 # root from $(dirname "$0")/.., i.e. the temp tree itself.
 TMP_TREE="$TMP/tree"
 mkdir -p "$TMP_TREE"
-find . -mindepth 1 -maxdepth 1 -not -name '.git' -exec cp -a {} "$TMP_TREE/" \;
+# Skip build output: target/ holds tens of gigabytes and no document.
+find . -mindepth 1 -maxdepth 1 -not -name '.git' -not -name target -not -name node_modules -exec cp -a {} "$TMP_TREE/" \;
 
 # Zero-assertions guard: the asserted file must exist in the temp tree.
 if [ ! -f "$TMP_TREE/$README" ]; then
