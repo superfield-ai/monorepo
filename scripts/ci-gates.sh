@@ -14,10 +14,15 @@
 # anomaly/. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # Docker, CCSD and sf are built by cargo inside the run, and Chromium comes from
 # CDP_CHROME_BIN. A missing Docker, Postgres, or Chromium is a test failure.
-# The older Forge crates (crates/*, wham, studio) are left out of `ci` on
+# The older Forge crates (crates/*, wham, studio) are left out of that step on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
+# nexum is the exception: ci/nexum-db-tests.sh builds a pgvector database from
+# the master seed and runs nexum's database tests against it, with
+# NEXUM_REQUIRE_DB=1 so a missing database fails. The tests that need the
+# embedding weights are skipped by exact name until nexum-local-model-weights
+# lands and CI installs the weights.
 # `ci` also runs platform/tests/git_roundtrip.sh, and writes test counts to
 # FORGECTL_CI_REPORT through ci/write-test-report.py.
 set -euo pipefail
@@ -115,6 +120,10 @@ for p in meta["packages"]:
   pkg_args=()
   for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
   cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+
+  step "nexum database tests"
+  # nexum's tests against a database built by the master seed. Its counts join the test report.
+  bash ci/nexum-db-tests.sh 2>&1 | tee -a "$test_log"
 
   step "git round trip"
   bash platform/tests/git_roundtrip.sh

@@ -3,7 +3,8 @@
 # inner Docker daemon, before any test runs.
 #
 # The image names come from the test helpers themselves (`pub const IMAGE` in
-# melt-runtime's testpg.rs and testmail.rs), so this list cannot drift from
+# melt-runtime's testpg.rs and testmail.rs, and in sf-db's test helper, whose
+# pgvector image ci/nexum-db-tests.sh starts), so this list cannot drift from
 # what the tests start.
 #
 # When CI_IMAGE_CACHE names a writable directory (a forgectl cache, see
@@ -15,9 +16,10 @@ cd "$(dirname "$0")/.."
 cache="${CI_IMAGE_CACHE:-}"
 
 mapfile -t images < <(sed -n 's/^pub const IMAGE: &str = "\(.*\)";$/\1/p' \
-  melt/crates/melt-runtime/src/testpg.rs melt/crates/melt-runtime/src/testmail.rs)
+  melt/crates/melt-runtime/src/testpg.rs melt/crates/melt-runtime/src/testmail.rs \
+  crates/sf-db/tests/common/mod.rs)
 if [ "${#images[@]}" -eq 0 ]; then
-  echo "prime-test-images: found no IMAGE constant in melt-runtime" >&2
+  echo "prime-test-images: found no IMAGE constant in melt-runtime or sf-db" >&2
   exit 1
 fi
 

@@ -221,17 +221,18 @@ Decided by the owner on 9 October 2026: CI runs Docker in Docker. The forgectl C
 The `ci` command runs everything `fast` runs, then:
 
 - `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`. That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, and the CCSD daemon tests.
+- nexum's database tests, through `ci/nexum-db-tests.sh`. It builds a pgvector database from the master seed and runs `cargo test -p nexum -- --include-ignored` with `NEXUM_REQUIRE_DB=1`, so a missing database fails. The tests that need the embedding weights are skipped by exact name, and the script prints them. `nexum-local-model-weights` tracks them. The script fails if a skipped name is not a real test.
 - `platform/tests/git_roundtrip.sh`.
 - A test report. `ci/write-test-report.py` sums cargo's per-binary summaries and writes `{"collected": N, "executed": M}` to `FORGECTL_CI_REPORT`, so forgectl records test counts on the CI result. An `#[ignore]`d test counts as collected, never as executed.
 
 How the run gets what the tests need:
 
 - **Docker.** `.forgectl.yaml` requests the `nested_containers` capability, and flowd's policy grants it to the `ci` step. Under that grant ctl's sandbox runs the step `--privileged` with `FORGE_NESTED_CONTAINERS=1`, and never mounts the host's `docker.sock`. `ci/docker-entrypoint.sh` then starts the image's own `dockerd` with its own storage in `/var/lib/forge-dind` and points `DOCKER_HOST` at it. It refuses to run if a host socket is mounted. Melt's `testpg` starts Postgres on that inner daemon.
-- **Images.** `ci/prime-test-images.sh` loads `postgres:16` and the Greenmail image into the inner daemon before any test runs. It keeps them as tarballs in the `ci-images` forgectl cache, so later runs do not pull again.
+- **Images.** `ci/prime-test-images.sh` loads `postgres:16`, the Greenmail image, and the pgvector image into the inner daemon before any test runs. It keeps them as tarballs in the `ci-images` forgectl cache, so later runs do not pull again.
 - **Binaries.** The `ccsd` daemon and the `sf` CLI the Platform tests run are built by cargo inside the CI run, into the CI's own target cache. Nothing is taken from the host.
 - **Chromium.** The image carries Debian's `chromium` and sets `CDP_CHROME_BIN`, for Platform's browser script tests.
 
-None of these tests skip. A test that cannot reach Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
+None of these tests skip, except nexum's named weight tests above. A test that cannot reach Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
 
 What CI does not cover, and why:
 
