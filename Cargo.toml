@@ -17,7 +17,7 @@ debug = "line-tables-only"
 
 [package]
 name = "forgectl"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
 [lib]
