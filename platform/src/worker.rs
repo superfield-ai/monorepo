@@ -34,6 +34,8 @@ pub struct Config {
     pub billing: Option<Arc<crate::billing::Ledger>>,
     /// Admission, checkout, and settlement through the payment provider. Present exactly when `registry` is.
     pub payments: Option<Arc<crate::payments::Payments>>,
+    /// The repository and tenant size caps a push must fit in.
+    pub sizes: Arc<crate::quota::SizeCaps>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -413,6 +415,13 @@ async fn git_backend(config: &Config, call: Call) {
             return;
         }
     }
+    let push = match size_gate(config, method, path, query).await {
+        Ok(push) => push,
+        Err(message) => {
+            reject_text(responder, 413, &message).await;
+            return;
+        }
+    };
     let mut cmd = Command::new(&config.git_backend);
     cmd.env_clear()
         .env("GIT_PROJECT_ROOT", config.root.join("repos"))
@@ -424,6 +433,9 @@ async fn git_backend(config: &Config, call: Call) {
         .env("REMOTE_USER", principal);
     if !length.is_empty() {
         cmd.env("CONTENT_LENGTH", length);
+    }
+    if let Some((_, room)) = &push {
+        receive_limit(&mut cmd, *room);
     }
     let Ok(mut child) = cmd
         .stdin(Stdio::piped())
@@ -489,6 +501,59 @@ async fn git_backend(config: &Config, call: Call) {
     let _ = out.finish().await;
     let _ = feeder.await;
     let _ = child.wait().await;
+}
+
+/// A push holds its owner's lock while it runs, with the room left under the size caps. `Ok(None)` for a
+/// request that is not a push. A push, or the advertisement that starts one, is refused once no room is
+/// left. Git shows the message of a refused advertisement to the person pushing.
+async fn size_gate(
+    config: &Config,
+    method: &str,
+    path: &str,
+    query: &str,
+) -> Result<Option<(tokio::sync::OwnedMutexGuard<()>, u64)>, String> {
+    let push = method == "POST" && path.ends_with("/git-receive-pack");
+    let advert = method == "GET"
+        && path.ends_with("/info/refs")
+        && query.split('&').any(|kv| kv == "service=git-receive-pack");
+    if !push && !advert {
+        return Ok(None);
+    }
+    let mut parts = path.trim_start_matches('/').splitn(3, '/');
+    let owner = parts.next().unwrap_or("").to_string();
+    let name = parts
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".git")
+        .to_string();
+    let guard = if push {
+        Some(config.sizes.lock(&owner).await)
+    } else {
+        None
+    };
+    let (sizes, repos) = (config.sizes.clone(), config.root.join("repos"));
+    let room = tokio::task::spawn_blocking(move || sizes.room(&repos, &owner, &name))
+        .await
+        .map_err(|_| "push refused: the size check failed.\n".to_string())?;
+    match (room, guard) {
+        (crate::quota::Room::Full(message), _) => Err(message),
+        (crate::quota::Room::Bytes(room), Some(guard)) => Ok(Some((guard, room))),
+        (crate::quota::Room::Bytes(_), None) => Ok(None),
+    }
+}
+
+/// Git refuses an incoming pack larger than `room` as it arrives, and deletes its quarantine.
+fn receive_limit(cmd: &mut Command, room: u64) {
+    cmd.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "receive.maxInputSize")
+        .env("GIT_CONFIG_VALUE_0", room.to_string());
+}
+
+/// A refusal Git shows to the person: a plain text body.
+async fn reject_text(responder: melt_quic::Responder, status: u16, message: &str) {
+    let mut body = b"content-type: text/plain; charset=utf-8\n\n".to_vec();
+    body.extend_from_slice(message.as_bytes());
+    let _ = responder.respond(status, &body).await;
 }
 
 /// A path names one repository and one smart-HTTP endpoint inside it, and nothing else: no dot segments, no

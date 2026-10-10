@@ -73,6 +73,8 @@ pub struct Api {
     pub release: Option<Arc<Release>>,
     /// Checks the browser-session cookie the billing page needs. The same key signs every token.
     pub verifier: Arc<Verifier>,
+    /// The push rate cap, per principal.
+    pub push_limit: Arc<crate::quota::PushLimiter>,
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
@@ -966,6 +968,9 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
     let Some(principal) = principal_of(&req) else {
         return text(StatusCode::FORBIDDEN, "forbidden");
     };
+    if let Some(refused) = push_rate_refusal(&api, &req, &path, &principal) {
+        return refused;
+    }
     let content_type = req.header("content-type").unwrap_or("").to_string();
     let length = req.header("content-length").unwrap_or("").to_string();
     let method = req.method().to_string();
@@ -1040,6 +1045,20 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         }
     }
     res
+}
+
+/// 429 with `Retry-After` when this push is over the principal's push rate cap. A push is one
+/// `POST .../git-receive-pack`. The edge refuses it before the worker sees it.
+fn push_rate_refusal(api: &Api, req: &Request, path: &str, principal: &str) -> Option<Response> {
+    if req.method() != Method::POST || !path.ends_with("/git-receive-pack") {
+        return None;
+    }
+    let (secs, message) = api.push_limit.check(principal)?;
+    let mut res = text(StatusCode::TOO_MANY_REQUESTS, &message);
+    if let Ok(v) = header::HeaderValue::from_str(&secs.to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    Some(res)
 }
 
 // ---- Checkout: the billing page and the mock payment provider ----
