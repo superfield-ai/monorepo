@@ -886,6 +886,20 @@ fn resolve_run_step(
         };
         sandbox.docker_args.extend(prepared.docker_args);
         cache_partitions = prepared.partitions;
+        // `ci-container-drops-root`: the image's entrypoint restores the
+        // caller's ownership of these paths when its command had to run as
+        // root (see ci/docker-entrypoint.sh).
+        let cache_paths: Vec<&str> = request
+            .cache
+            .iter()
+            .flat_map(|m| m.paths.iter().map(String::as_str))
+            .collect();
+        if !cache_paths.is_empty() {
+            sandbox.docker_args.push("-e".into());
+            sandbox
+                .docker_args
+                .push(format!("FORGE_CI_CACHE_PATHS={}", cache_paths.join(":")));
+        }
         (!prepared.warnings.is_empty()).then(|| prepared.warnings.join("; "))
     } else {
         Some(format!(

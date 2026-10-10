@@ -17,7 +17,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends docker.io docker-cli iptables \
     && rm -rf /var/lib/apt/lists/*
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
-RUN chmod 0755 /usr/local/bin/ci-entrypoint
+COPY ci/restore-ownership.sh /usr/local/bin/ci-restore-ownership
+RUN chmod 0755 /usr/local/bin/ci-entrypoint /usr/local/bin/ci-restore-ownership
+# `ci-container-drops-root`: this image's own suite has tests that must run
+# as root inside the container (crates/flowd/tests/protected_install_*.rs
+# create system users), so the CI command keeps root and the entrypoint
+# gives every root-owned file in /workspace and the cache mounts back to the
+# caller on exit. An image without such tests leaves this unset and the
+# entrypoint drops to the caller's uid before the command starts.
+ENV FORGE_CI_KEEP_ROOT=1
 # `eng-plan-tests` added `cargo fmt --all -- --check` and `cargo clippy` to
 # the real recorded CI gate (`.forgectl.yaml`'s `ci.command`) so either
 # regressing can no longer merge clean — but `rust:1.97`'s toolchain does not

@@ -334,7 +334,8 @@
         assert_eq!(
             sandbox_summary(&loaded.sandbox),
             "network bridge, cpus 1, memory 512m, pids 64, nested containers: GRANTED \
-             (privileged, no-new-privileges off, runs as image default user)"
+             (privileged, no-new-privileges off, entrypoint told the caller's uid:gid via \
+             FORGE_CI_UID/FORGE_CI_GID)"
         );
     }
 
