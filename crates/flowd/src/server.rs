@@ -810,6 +810,7 @@ fn resolve_run_step(
     sandbox.image = resolved_image;
 
     let workdir = Path::new(&request.workdir);
+    let mut cache_partitions: Vec<String> = Vec::new();
     let cache_warning = if request.cache.is_empty() {
         None
     } else if let Some(cache_root) = request.cache_root.as_deref().map(Path::new) {
@@ -827,11 +828,16 @@ fn resolve_run_step(
         // `flowd-stale-executor-refused`: a cache key this build cannot
         // read refuses the step here, before a container exists, naming
         // the mount and the expression — never a silently shared partition.
-        let (mounts, warnings) = match forge_core::cache::prepare_mounts(
+        // `ci-target-cache-serves-stale-builds-across-worktrees`: a mount
+        // under the stable container workdir is served per checkout, so one
+        // checkout's target never passes as another's; the partitions used
+        // are returned with the run as evidence.
+        let prepared = match forge_core::cache::prepare_mounts_in(
             &partition,
             &request.step_id,
             &request.cache,
             workdir,
+            forge_sandbox::STABLE_WORKDIR,
         ) {
             Ok(prepared) => prepared,
             Err(message) => {
@@ -841,8 +847,9 @@ fn resolve_run_step(
                 };
             }
         };
-        sandbox.docker_args.extend(mounts);
-        (!warnings.is_empty()).then(|| warnings.join("; "))
+        sandbox.docker_args.extend(prepared.docker_args);
+        cache_partitions = prepared.partitions;
+        (!prepared.warnings.is_empty()).then(|| prepared.warnings.join("; "))
     } else {
         Some(format!(
             "step '{}' declares cache: but no cache_root was configured for this run — \
@@ -1006,6 +1013,7 @@ fn resolve_run_step(
         duration_ms: spawned.duration_ms,
         container_bytes: spawned.container_bytes,
         failed_command: spawned.failed_command,
+        cache_partitions,
     }
 }
 

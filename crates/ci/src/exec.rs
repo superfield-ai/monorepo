@@ -135,6 +135,12 @@ pub struct RunCost {
     pub peak_memory_bytes: Option<u64>,
     /// Allocated bytes added to the bind-mounted worktree.
     pub worktree_disk_bytes: Option<u64>,
+    /// `ci-target-cache-serves-stale-builds-across-worktrees`: the cache
+    /// partitions flowd served this step from, one `<name>=<dir>` per
+    /// mount (relative to the node's cache root). Evidence, not a measure:
+    /// it is what lets a verdict be traced to the build directory it used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cache_partitions: Vec<String>,
     /// Writable-layer bytes added across the command containers.
     pub container_disk_bytes: Option<u64>,
     /// Total disk left by the run. For a confined run this is only known when
@@ -417,6 +423,7 @@ fn finish_cost(
         worktree_disk_bytes,
         container_disk_bytes: confined.then_some(container_cost.disk_bytes).flatten(),
         disk_bytes,
+        cache_partitions: Vec::new(),
     }
 }
 
@@ -944,6 +951,7 @@ impl RunExecutor {
                     wall_time_ms: Some(ran.duration_ms),
                     container_disk_bytes: ran.container_bytes,
                     disk_bytes: ran.container_bytes,
+                    cache_partitions: ran.cache_partitions,
                     ..RunCost::default()
                 },
                 failed_command: ran.failed_command,

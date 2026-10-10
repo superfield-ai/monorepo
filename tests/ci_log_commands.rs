@@ -148,6 +148,7 @@ fn seed_cost(root: &Path, store: &Path, at: u64, wall: u64, cpu: u64) {
                 worktree_disk_bytes: Some(4096),
                 container_disk_bytes: Some(2048),
                 disk_bytes: Some(6144),
+                cache_partitions: Vec::new(),
             },
         },
     )

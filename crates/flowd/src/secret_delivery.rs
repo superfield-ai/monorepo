@@ -262,6 +262,13 @@ pub fn cache_mount_args(
             paths: vec![m.path.clone()],
         })
         .collect();
-    forge_core::cache::prepare_mounts(&root, step_id, &mounts, workdir)
-        .expect("registered mounts carry the empty key, which always resolves")
+    let prepared = forge_core::cache::prepare_mounts_in(
+        &root,
+        step_id,
+        &mounts,
+        workdir,
+        forge_sandbox::STABLE_WORKDIR,
+    )
+    .expect("registered mounts carry the empty key, which always resolves");
+    (prepared.docker_args, prepared.warnings)
 }
