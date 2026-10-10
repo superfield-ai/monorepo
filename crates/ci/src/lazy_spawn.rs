@@ -141,6 +141,14 @@ pub fn ensure_flowd_reachable_with(socket_path: &Path, inputs: &SpawnInputs) -> 
         // or caller-selected writable binary in protected mode).
         return SpawnOutcome::PolicyRefused(refusal.to_string());
     }
+    // `concurrent-ci-runs-killed-together`: the spawned daemon reads
+    // `config_path` and reconciles that config's run_root on startup —
+    // removing every container of a flowd already serving there. So a spawn
+    // is only ever for the socket that config names; asked about any other
+    // socket (a test's scratch path, a typo), there is nothing to start.
+    if let Err(why) = socket_is_the_configured_daemons(socket_path, &inputs.config_path) {
+        return SpawnOutcome::PolicyRefused(why);
+    }
     if let Err(e) = spawn_flowd_detached(binary, &inputs.config_path) {
         return SpawnOutcome::SpawnFailed(e.to_string());
     }
@@ -231,6 +239,78 @@ fn spawn_poll_timeout_from_env() -> Duration {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(5);
     Duration::from_secs(secs)
+}
+
+/// Does `config_path` name `socket_path` as the daemon's socket? `Err` names
+/// why not: the config cannot be read, names no socket, or names another.
+/// Only a `socket:` line is read, with no claim to understand the rest of
+/// flowd's config: an auto-spawn for a socket the config does not name is
+/// never right, whatever else the file says.
+pub fn socket_is_the_configured_daemons(
+    socket_path: &Path,
+    config_path: &Path,
+) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    struct SocketOnly {
+        socket: Option<PathBuf>,
+    }
+    let text = std::fs::read_to_string(config_path).map_err(|e| {
+        format!(
+            "not spawning flowd for {}: its config {} cannot be read ({e})",
+            socket_path.display(),
+            config_path.display()
+        )
+    })?;
+    let parsed: SocketOnly = serde_yaml::from_str(&text).map_err(|e| {
+        format!(
+            "not spawning flowd for {}: its config {} does not parse ({e})",
+            socket_path.display(),
+            config_path.display()
+        )
+    })?;
+    let Some(configured) = parsed.socket else {
+        return Err(format!(
+            "not spawning flowd for {}: its config {} names no socket",
+            socket_path.display(),
+            config_path.display()
+        ));
+    };
+    let same = configured == socket_path
+        || match (
+            std::fs::canonicalize(&configured),
+            std::fs::canonicalize(socket_path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+        || normalize(&configured) == normalize(socket_path);
+    if same {
+        Ok(())
+    } else {
+        Err(format!(
+            "not spawning flowd for {}: {} configures the daemon at {}; a flowd started for \
+             another socket would reconcile (remove) the running daemon's containers",
+            socket_path.display(),
+            config_path.display(),
+            configured.display()
+        ))
+    }
+}
+
+/// Component-wise normalisation without touching the filesystem (the socket
+/// may not exist yet on either side).
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Spawn `binary --config config_path` detached: no inherited stdio, and in
@@ -412,5 +492,96 @@ mod config_path_tests {
     fn no_home_at_all_still_yields_the_system_path() {
         let got = resolve_flowd_config_path(None, None, None, &always);
         assert_eq!(got, PathBuf::from(DEFAULT_FLOWD_CONFIG_PATH));
+    }
+}
+
+#[cfg(test)]
+mod socket_match_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-ci-lazy-spawn-socket-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_configured_socket_is_spawnable_and_any_other_is_refused_by_name() {
+        let dir = scratch("match");
+        let config = dir.join("config.yaml");
+        let socket = dir.join("run").join("flowd.sock");
+        std::fs::write(
+            &config,
+            format!(
+                "socket: {}\nrun_root: {}\n",
+                socket.display(),
+                dir.join("runs").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(socket_is_the_configured_daemons(&socket, &config), Ok(()));
+        let other = dir.join("elsewhere.sock");
+        let why = socket_is_the_configured_daemons(&other, &config).unwrap_err();
+        assert!(
+            why.contains("elsewhere.sock") && why.contains("flowd.sock"),
+            "{why}"
+        );
+        assert!(why.contains("reconcile"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_that_names_no_socket_or_cannot_be_read_refuses() {
+        let dir = scratch("nosocket");
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, "run_root: /tmp/x\n").unwrap();
+        let why = socket_is_the_configured_daemons(Path::new("/tmp/a.sock"), &config).unwrap_err();
+        assert!(why.contains("names no socket"), "{why}");
+        let why =
+            socket_is_the_configured_daemons(Path::new("/tmp/a.sock"), &dir.join("missing.yaml"))
+                .unwrap_err();
+        assert!(why.contains("cannot be read"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole refusal through the public entry point: a usable binary, a
+    /// permitted policy, and a config naming another socket — nothing is
+    /// spawned.
+    #[test]
+    fn ensure_flowd_reachable_refuses_before_spawning_for_a_socket_the_config_does_not_name() {
+        let dir = scratch("refuse");
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, "socket: /tmp/some-other-daemon.sock\n").unwrap();
+        // A "binary" that would scream if it ran.
+        let binary = dir.join("flowd");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\ntouch \"$(dirname \"$0\")/SPAWNED\"\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let inputs = SpawnInputs {
+            binary: Some(binary.clone()),
+            profile: None,
+            endpoint: None,
+            config_path: config.clone(),
+            poll_timeout: std::time::Duration::from_millis(50),
+        };
+        let outcome = ensure_flowd_reachable_with(&dir.join("asked.sock"), &inputs);
+        assert!(
+            matches!(&outcome, SpawnOutcome::PolicyRefused(why) if why.contains("some-other-daemon.sock")),
+            "{outcome:?}"
+        );
+        assert!(!dir.join("SPAWNED").exists(), "the binary was spawned");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

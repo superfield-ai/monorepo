@@ -35,7 +35,14 @@ use forge_core::FlowExpect;
 
     impl EnvGuard {
         fn blank_flowd_bin_and_path() -> Self {
-            let vars: &[(&str, Option<&str>)] = &[("FLOWD_BIN", None), ("PATH", Some("/usr/bin:/bin"))];
+            // `concurrent-ci-runs-killed-together`: set, not unset. An unset
+            // FLOWD_BIN let `resolve_flowd_binary` fall through to this
+            // repository's own target/release/flowd, and the test spawned a
+            // real daemon on the real run_root.
+            let vars: &[(&str, Option<&str>)] = &[
+                ("FLOWD_BIN", Some("/nonexistent/forge-ci-tests/flowd")),
+                ("PATH", Some("/usr/bin:/bin")),
+            ];
             let mut saved = Vec::new();
             for (key, value) in vars {
                 saved.push((*key, std::env::var_os(key)));

@@ -626,9 +626,13 @@ pub fn resolve_flowd_binary(
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
     if let Some(bin) = flowd_bin {
-        if is_usable_flowd_binary(bin) {
-            return Some(bin.to_path_buf());
-        }
+        // `concurrent-ci-runs-killed-together`: an explicit `FLOWD_BIN` is the
+        // whole answer. It used to fall through to the repo-root release
+        // build when unusable, which defeated the one guard the forge-ci
+        // tests had against spawning a real flowd: they blanked `FLOWD_BIN`
+        // and `PATH`, the fallback found `target/release/flowd` anyway, and
+        // that daemon's startup reconcile removed every live CI container.
+        return is_usable_flowd_binary(bin).then(|| bin.to_path_buf());
     }
     if let Some(root) = repo_root {
         let candidate = root.join("target").join("release").join("flowd");
@@ -1718,6 +1722,22 @@ mod tests {
 
         let resolved = resolve_flowd_binary(None, Some(&repo_root), Some(&path_var));
         assert_eq!(resolved, Some(on_path));
+    }
+
+    #[test]
+    fn an_explicit_flowd_bin_that_is_unusable_disables_every_fallback() {
+        let dir = ScratchDir::new("flowd-bin-explicit-missing");
+        let repo_root = dir.join("repo");
+        std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
+        let release = touch_executable(&repo_root.join("target/release/flowd"));
+        let missing = dir.join("nowhere").join("flowd");
+        let path_var = std::env::join_paths([release.parent().unwrap()]).unwrap();
+        assert_eq!(
+            resolve_flowd_binary(Some(&missing), Some(&repo_root), Some(&path_var)),
+            None,
+            "a set FLOWD_BIN that does not exist must not fall through to {}",
+            release.display()
+        );
     }
 
     #[test]
