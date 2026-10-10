@@ -435,21 +435,63 @@ async fn git_backend(config: &Config, call: Call) {
         reject(responder, 502, b"backend failed to start").await;
         return;
     };
-    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         reject(responder, 502, b"backend pipes unavailable").await;
         return;
     };
 
-    // Request body into the backend, as it arrives.
-    let feeder = tokio::spawn(async move {
+    // Request body into the backend, as it arrives. The feeder answers whether the whole body came: the
+    // stream ended cleanly and carried every byte that CONTENT_LENGTH promised.
+    let expected: Option<u64> = length.parse().ok();
+    let mut feeder = tokio::spawn(async move {
+        let mut got = rest.len() as u64;
         if stdin.write_all(&rest).await.is_err() {
-            return;
+            return true;
         }
-        let _ = tokio::io::copy(&mut recv, &mut stdin).await;
-        let _ = stdin.shutdown().await;
+        let whole = loop {
+            match recv.read_chunk(64 * 1024, true).await {
+                Ok(Some(chunk)) => {
+                    got += chunk.bytes.len() as u64;
+                    // The backend stopped reading. Its own answer decides the outcome.
+                    if stdin.write_all(&chunk.bytes).await.is_err() {
+                        break true;
+                    }
+                }
+                Ok(None) => break expected.is_none_or(|len| got >= len),
+                Err(_) => break false,
+            }
+        };
+        if whole {
+            let _ = stdin.shutdown().await;
+        }
+        whole
     });
 
-    // The backend's CGI header block, then its body, back to the API.
+    // A broken request stops the backend at once. Git then never waits on a body that will not come. Git
+    // applies refs only after the whole pack has arrived, so nothing was being applied.
+    let relay = relay_response(responder, stdout);
+    tokio::pin!(relay);
+    let fed = tokio::select! {
+        _ = &mut relay => None,
+        fed = &mut feeder => Some(matches!(fed, Ok(true))),
+    };
+    match fed {
+        Some(false) => {
+            let _ = child.kill().await;
+            return;
+        }
+        Some(true) => relay.await,
+        None => {
+            let _ = feeder.await;
+        }
+    }
+    let _ = child.wait().await;
+}
+
+/// The backend's CGI header block, then its body, back to the API. When the API stops listening, the rest
+/// of the backend's output is read and dropped. Git then runs to its own end and is never cut off in the
+/// middle of a ref update.
+async fn relay_response(responder: melt_quic::Responder, mut stdout: tokio::process::ChildStdout) {
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     let boundary = loop {
@@ -472,23 +514,20 @@ async fn git_backend(config: &Config, call: Call) {
         reject(responder, 502, b"backend header malformed").await;
         return;
     };
-    let Ok(mut out) = responder.start(status).await else {
-        return;
-    };
     let mut block = headers;
     block.push_str("\n\n");
-    if out.write_all(block.as_bytes()).await.is_err()
-        || out
-            .write_all(&buf[boundary.0 + boundary.1..])
-            .await
-            .is_err()
-    {
-        return;
+    let sent = match responder.start(status).await {
+        Ok(mut out) => {
+            out.write_all(block.as_bytes()).await.is_ok()
+                && out.write_all(&buf[boundary.0 + boundary.1..]).await.is_ok()
+                && tokio::io::copy(&mut stdout, &mut out).await.is_ok()
+                && out.finish().await.is_ok()
+        }
+        Err(_) => false,
+    };
+    if !sent {
+        let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
     }
-    let _ = tokio::io::copy(&mut stdout, &mut out).await;
-    let _ = out.finish().await;
-    let _ = feeder.await;
-    let _ = child.wait().await;
 }
 
 /// A path names one repository and one smart-HTTP endpoint inside it, and nothing else: no dot segments, no
