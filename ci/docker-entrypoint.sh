@@ -13,13 +13,26 @@ ci_gid=$(id -g)
 # (FORGE_CI_KEEP_ROOT=1, which this image sets: its protected-install tests
 # create system users), in which case every root-owned file written into
 # the workspace or a cache mount is given back to the caller on exit.
-if [ "$ci_uid" = "0" ] && [ -n "${FORGE_CI_UID:-}" ]; then
+# `ci-entrypoint-root-passwd-entry`: the passwd file must name whoever the
+# command actually runs as. When root is kept that is uid 0, and the first
+# version of this file named only the caller, so every ssh-keygen in the
+# suite failed with "No user exists for uid 0". Both identities are written:
+# root's (when this process is root) and the caller's (so chown targets and
+# a dropped command both resolve).
+: > "$ci_passwd"
+: > "$ci_group"
+if [ "$ci_uid" = "0" ]; then
+    printf 'root:x:0:0:root:/root:/bin/sh\n' >> "$ci_passwd"
+    printf 'root:x:0:\n' >> "$ci_group"
+fi
+if [ -n "${FORGE_CI_UID:-}" ] && [ "${FORGE_CI_UID}" != "$ci_uid" ]; then
     ci_uid=$FORGE_CI_UID
     ci_gid=${FORGE_CI_GID:-$FORGE_CI_UID}
 fi
-
-printf 'forgectl-ci:x:%s:%s:forgectl CI:/tmp:/bin/sh\n' "$ci_uid" "$ci_gid" > "$ci_passwd"
-printf 'forgectl-ci:x:%s:\n' "$ci_gid" > "$ci_group"
+if [ "$ci_uid" != "0" ]; then
+    printf 'forgectl-ci:x:%s:%s:forgectl CI:/tmp:/bin/sh\n' "$ci_uid" "$ci_gid" >> "$ci_passwd"
+    printf 'forgectl-ci:x:%s:\n' "$ci_gid" >> "$ci_group"
+fi
 
 export NSS_WRAPPER_PASSWD="$ci_passwd"
 export NSS_WRAPPER_GROUP="$ci_group"
