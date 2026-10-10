@@ -554,10 +554,18 @@ fn handle_connection(
                 }),
             }
         }
+        // `flowd-stale-executor-refused`: which build is answering. The same
+        // stamps as the `--version` banner, so a client can refuse a daemon
+        // older than itself by name instead of running on it unawares.
+        Ok(env) if env.kind == wire::SERVER_INFO_KIND => encode(&wire::ServerInfoResponse {
+            build_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_commit: forge_core::GIT_COMMIT.to_string(),
+        }),
         Ok(env) => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!(
-                "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list)",
+                "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list, \
+                 server_info)",
                 env.kind
             ),
         }),
@@ -816,12 +824,23 @@ fn resolve_run_step(
                 !request.secrets.is_empty(),
             ),
         );
-        let (mounts, warnings) = forge_core::cache::prepare_mounts(
+        // `flowd-stale-executor-refused`: a cache key this build cannot
+        // read refuses the step here, before a container exists, naming
+        // the mount and the expression — never a silently shared partition.
+        let (mounts, warnings) = match forge_core::cache::prepare_mounts(
             &partition,
             &request.step_id,
             &request.cache,
             workdir,
-        );
+        ) {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                return RunStepResponse::Error {
+                    error_kind: "config".to_string(),
+                    message: format!("step '{}': {message}", request.step_id),
+                };
+            }
+        };
         sandbox.docker_args.extend(mounts);
         (!warnings.is_empty()).then(|| warnings.join("; "))
     } else {

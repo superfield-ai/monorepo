@@ -144,6 +144,15 @@ pub fn ci_exec_workflow(request: &CiExecWorkflow<'_>) -> Result<CiExecResult, St
     // sent — checked here, zero-cost, before a slot or a worktree exists,
     // same as `ci_exec`.
     bound::refuse_if_unreachable(request.flowd_socket, "forgectl ci-exec")?;
+    // `flowd-stale-executor-refused`: the daemon that will run this is asked
+    // for its build commit here, before a worktree or a log exists, and a
+    // daemon older than this client is a refusal naming both and the
+    // restart command — never a silent run on code trunk has moved past.
+    crate::daemon_version::refuse_if_daemon_stale(
+        request.flowd_socket,
+        request.repo,
+        "forgectl ci-exec",
+    )?;
     let image = image_spec.to_string();
 
     let repo = request

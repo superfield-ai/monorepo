@@ -56,6 +56,9 @@ message ServerInfo {
   // Supported workflow format_version values (workflow-version-envelope-wiring).
   // Absent from an older peer: reads as the legacy grammar only.
   repeated uint32 workflow_format_versions = 6;
+  // The executor's build commit (flowd-stale-executor-refused): the same
+  // stamp its --version banner prints. Empty from a peer that predates it.
+  string build_commit = 7;
 }
 
 message OperationResult {

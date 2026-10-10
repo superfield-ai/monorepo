@@ -107,16 +107,17 @@ today and which still rely on you.
 
 What refuses today: a plugin edit without a manifest bump (`cargo test`),
 a dirty or stale promotion (the banner, if you read it), a tag for a
-commit with no green run (`release-tag`). What does not refuse today, and
-is therefore only a rule on paper: starting the next feature while a tag
-is due, while the release binaries differ from trunk, or while the running
-flowd predates the promoted one. `release-hygiene-gate` in the plan moves
-those three into the claim commands (`claim`, `select-next --claim`,
-`select-batch --claim`), which refuse by name with the command to run and
-take `--allow-stale-release` as the one recorded override. Until it
-merges, `show-plan`'s `RELEASE DUE` section, `scripts/check-release.sh`
-and `/proc/$(pgrep -x flowd)/exe` (which reads `(deleted)` for a stale
-daemon) are the three questions to ask before claiming.
+commit with no green run (`release-tag`), and a CI run against a flowd
+older than the client (`sync-all`/`run-ci`, since
+`flowd-stale-executor-refused`). What does not refuse today, and is
+therefore only a rule on paper: starting the next feature while a tag is
+due or while the release binaries differ from trunk.
+`release-hygiene-gate` in the plan moves those into the claim commands
+(`claim`, `select-next --claim`, `select-batch --claim`), which refuse by
+name with the command to run and take `--allow-stale-release` as the one
+recorded override. Until it merges, `show-plan`'s `RELEASE DUE` section
+and `scripts/check-release.sh` are the two questions to ask before
+claiming.
 
 The first release under this cycle was `v0.2.0` on 2026-10-10.
 
@@ -174,10 +175,14 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
   before `ci-stable-workspace-path` merged could not resolve that
   feature's cache key, sanitized it to one literal partition shared by
   every checkout, and the next feature's run failed to compile against a
-  stale library build (`flowd-stale-executor-refused` in the plan). So
-  restart after every promotion, once no CI run is in flight.
-  `ls -l /proc/$(pgrep -x flowd)/exe` reads `(deleted)` while the daemon
-  is behind the file.
+  stale library build. Since `flowd-stale-executor-refused`, `sync-all`,
+  `run-ci` and `ci-exec` ask the daemon which build it is before a slot,
+  worktree or log exists, and refuse by name — both shas and the restart
+  command — when the daemon's commit is an ancestor of the client's; a
+  cache key the daemon cannot read is refused the same way instead of
+  becoming a shared partition. So restart after every promotion, once no
+  CI run is in flight. `ls -l /proc/$(pgrep -x flowd)/exe` reads
+  `(deleted)` while the daemon is behind the file.
 
 ### Is the dogfood build the trunk?
 

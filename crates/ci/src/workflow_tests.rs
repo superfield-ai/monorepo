@@ -559,3 +559,29 @@ fn sweep_dead_scratch_dirs_e09f4cd6() {
         }
     }
 }
+
+// --- `flowd-stale-executor-refused` ---
+
+/// A daemon that predates the `server_info` request is older than this
+/// client by definition. The workflow refuses it by name before a slot, a
+/// worktree or a log exists: nothing under `work_root` or `log_root` is
+/// created, and the message names the restart command.
+#[test]
+fn a_daemon_that_predates_the_build_check_is_refused_before_any_worktree_or_log() {
+    let repo = Repo::new("stale-daemon-refused");
+    let head = repo.head();
+    let steps = vec![ci_step("build", "true", &[])];
+    let roots = roots(&repo);
+    let socket = crate::daemon_version::test_support::fake_daemon(None);
+
+    let err = ci_exec_workflow(&request_at(&repo, &head, &steps, &roots, 1, &socket)).unwrap_err();
+    assert!(err.contains("reports no build commit"), "{err}");
+    assert!(err.contains("systemctl --user restart flowd"), "{err}");
+    for (name, root) in [("work_root", &roots.work), ("log_root", &roots.log)] {
+        let entries = std::fs::read_dir(root)
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(entries, 0, "{name} was written before the refusal: {}", root.display());
+    }
+    let _ = std::fs::remove_dir_all(repo.scratch_root());
+}

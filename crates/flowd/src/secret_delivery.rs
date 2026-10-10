@@ -263,4 +263,5 @@ pub fn cache_mount_args(
         })
         .collect();
     forge_core::cache::prepare_mounts(&root, step_id, &mounts, workdir)
+        .expect("registered mounts carry the empty key, which always resolves")
 }

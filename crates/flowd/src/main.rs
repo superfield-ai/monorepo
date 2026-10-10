@@ -773,7 +773,8 @@ fn main() -> ExitCode {
         .with_execution_backend(engine)
         .with_gate_backend(gate_engine)
         .with_install_profile(install_profile)
-        .with_control_plane_budgets(config.control_plane.clone());
+        .with_control_plane_budgets(config.control_plane.clone())
+        .with_build_commit(forge_core::GIT_COMMIT);
         let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance)
             .with_control_plane_budgets(config.control_plane.clone());
 

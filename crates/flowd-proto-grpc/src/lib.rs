@@ -298,6 +298,7 @@ impl FlowdService {
                 profile: forge_flowd_protocol::InstallProfile::default(),
                 workflow_format_versions: forge_flowd_protocol::ExecutorCapabilities::current()
                     .workflow_format_versions,
+                build_commit: String::new(),
             },
             session_store,
             execution: None,
@@ -449,6 +450,14 @@ impl FlowdService {
     /// (`flowd-v2-execution-attempts-provenance`). Without one, the
     /// execution methods refuse outright: the service never invents an
     /// executor.
+    /// `flowd-stale-executor-refused`: the build commit this daemon reports
+    /// in `GetServerInfo`, the same stamp its `--version` banner prints, so a
+    /// client can tell an executor older than itself and refuse by name.
+    pub fn with_build_commit(mut self, commit: &str) -> Self {
+        self.server_info.build_commit = commit.to_string();
+        self
+    }
+
     pub fn with_execution_backend(
         mut self,
         execution: Arc<dyn forge_flowd_protocol::ExecutionBackend>,
