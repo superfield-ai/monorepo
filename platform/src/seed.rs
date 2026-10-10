@@ -15,7 +15,8 @@
 //!   version before it runs (`Registry::open`).
 //!
 //! melt-data's own framework tables (the property graph and the data-move journal) come first. Then
-//! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`),
+//! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`), payments
+//! (`payments.rs`), the anti-Sybil decision and the advance (`credit.rs`),
 //! melt-queue's task table, which carries usage events to the ledger, and melt-data's audit log, which
 //! the queue's sweep writes to.
 
@@ -25,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -121,6 +122,7 @@ pub fn seed() -> &'static Seed {
             .chain(IDENTITY_DDL)
             .chain(crate::billing::BILLING_DDL)
             .chain(crate::payments::PAYMENTS_DDL)
+            .chain(crate::credit::CREDIT_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
             // melt-data's audit log, which melt-queue's sweep writes before it resets a claim. It lives

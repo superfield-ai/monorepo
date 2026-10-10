@@ -259,7 +259,10 @@ fn browser_submit(
         None => None,
     };
     Ok(match tenant {
-        Some(tenant) => answer(200, format!("{address}\n{tenant}")),
+        Some(tenant) => {
+            reg.record_browser_proof(&address)?;
+            answer(200, format!("{address}\n{tenant}"))
+        }
         None => answer(403, "no_role"),
     })
 }

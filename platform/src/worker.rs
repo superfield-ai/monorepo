@@ -81,6 +81,9 @@ async fn handle(config: Arc<Config>, call: Call) {
         "usage.enqueue" | "ledger.totals" => billing_op(&config, call).await,
         "billing.admit" | "billing.page" | "billing.checkout" | "payments.settle"
         | "mockpay.show" | "mockpay.confirm" => payments_op(&config, call).await,
+        "credit.device_challenge" | "credit.decide" | "credit.accept" | "credit.ledger" => {
+            credit_op(&config, call).await
+        }
         "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
         | "agent.get" | "recovery.challenge" | "recovery.submit" | "browser.challenge"
         | "browser.submit" => claims_op(&config, call).await,
@@ -187,6 +190,22 @@ async fn payments_op(config: &Config, mut call: Call) {
             ledger.as_ref().map(|l| &l.pool),
             payments.as_deref(),
         )
+    })
+    .await
+    .unwrap_or((500, String::new()));
+    let _ = call.respond(status, reply.as_bytes()).await;
+}
+
+async fn credit_op(config: &Config, mut call: Call) {
+    let Ok(body) = call.read_body(8192).await else {
+        return;
+    };
+    let op = call.head.op.clone();
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let (ledger, challenges) = (config.billing.clone(), config.challenges.clone());
+    let (status, reply) = tokio::task::spawn_blocking(move || {
+        let pool = ledger.as_ref().map(|l| &l.pool);
+        crate::credit::handle(&op, &body, pool, challenges.as_deref())
     })
     .await
     .unwrap_or((500, String::new()));
