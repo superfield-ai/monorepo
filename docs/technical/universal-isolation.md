@@ -729,3 +729,14 @@ file under `/workspace` and the cache mounts back to the caller on exit
 bind mount comes back to the host owned by root, which is what let 39 GB of
 stale target partitions sit beyond `forgectl ci prune`'s reach on
 2026-10-10.
+
+## Reclaiming per-checkout cache partitions (`ci-cache-partitions-reclaimed`)
+
+A per-checkout partition (an in-workdir mount, or a key carrying
+`${{ checkout }}`) writes `.forge-checkout` naming the host checkout it
+serves, rewritten on every use. `forgectl ci capacity` lists these partitions
+with their size, checkout and whether the checkout still exists;
+`forgectl ci prune` removes every partition whose checkout is gone, and with
+`--idle-secs N` any not used for that long, reporting bytes per partition.
+A directory without the marker (a shared registry cache, a partition from
+before the marker existed) is never listed and never removed.

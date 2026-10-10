@@ -1394,6 +1394,12 @@ pub enum CiCommands {
         /// Say what would go, and remove nothing.
         #[arg(long)]
         dry_run: bool,
+        /// `ci-cache-partitions-reclaimed`: also reclaim per-checkout cache
+        /// partitions not used for at least this many seconds, even when
+        /// their checkout still exists. Without it only partitions whose
+        /// checkout is gone are reclaimed.
+        #[arg(long, value_name = "SECS")]
+        idle_secs: Option<u64>,
     },
     /// Show host capacity, reservations and which limit is in force.
     Capacity {

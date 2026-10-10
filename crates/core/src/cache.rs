@@ -234,6 +234,123 @@ pub struct PreparedMounts {
     pub partitions: Vec<String>,
 }
 
+/// `ci-cache-partitions-reclaimed`: the file inside a per-checkout partition
+/// naming the host checkout it serves (one canonical path, newline). Its
+/// mtime is the partition's last use.
+pub const CHECKOUT_MARKER: &str = ".forge-checkout";
+
+/// One per-checkout cache partition found under a cache root.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CheckoutPartition {
+    /// The partition directory (holds the `p<i>` mount directories).
+    pub path: PathBuf,
+    /// Relative to the cache root it was listed under.
+    pub relative: String,
+    /// The checkout the marker names.
+    pub checkout: PathBuf,
+    /// Whether that checkout still exists on this host.
+    pub checkout_exists: bool,
+    /// Allocated bytes under the partition.
+    pub bytes: u64,
+    /// Seconds since the marker was last written (the last use).
+    pub idle_secs: u64,
+}
+
+/// Every partition under `cache_root` that carries a checkout marker, in
+/// path order. Directories without a marker (shared caches, pre-marker
+/// partitions) are never listed, so nothing downstream can remove them.
+pub fn checkout_partitions(cache_root: &Path, now_secs: u64) -> Vec<CheckoutPartition> {
+    let mut out = Vec::new();
+    let mut stack = vec![cache_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let marker = dir.join(CHECKOUT_MARKER);
+        if let Ok(text) = std::fs::read_to_string(&marker) {
+            let checkout = PathBuf::from(text.trim());
+            let idle_secs = std::fs::metadata(&marker)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| now_secs.saturating_sub(d.as_secs()))
+                .unwrap_or(0);
+            out.push(CheckoutPartition {
+                relative: dir
+                    .strip_prefix(cache_root)
+                    .unwrap_or(&dir)
+                    .display()
+                    .to_string(),
+                checkout_exists: checkout.exists(),
+                bytes: dir_bytes(&dir),
+                idle_secs,
+                checkout,
+                path: dir,
+            });
+            continue; // a partition's p<i> dirs are not partitions
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && !p.is_symlink() {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// The partitions `forgectl ci prune` may take: the checkout is gone, or the
+/// partition has not been used for at least `idle_at_least` seconds.
+pub fn reclaimable_partitions(
+    parts: &[CheckoutPartition],
+    idle_at_least: Option<u64>,
+) -> Vec<&CheckoutPartition> {
+    parts
+        .iter()
+        .filter(|p| !p.checkout_exists || idle_at_least.is_some_and(|idle| p.idle_secs >= idle))
+        .collect()
+}
+
+/// Remove one partition directory; `Ok(bytes)` is what it held.
+pub fn remove_partition(part: &CheckoutPartition) -> Result<u64, String> {
+    std::fs::remove_dir_all(&part.path).map_err(|e| {
+        format!(
+            "could not remove cache partition {} ({e}); files written by a confined run as root \
+             need `ci-container-drops-root`'s image or a container to remove",
+            part.path.display()
+        )
+    })?;
+    Ok(part.bytes)
+}
+
+/// Allocated bytes below `dir`, not following symlinks.
+pub fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    total += meta.blocks() * 512;
+                }
+                #[cfg(not(unix))]
+                {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    total
+}
+
 /// The token a key carries when it already partitions itself per checkout.
 const CHECKOUT_TOKEN: &str = "${{ checkout }}";
 
@@ -306,7 +423,8 @@ pub fn prepare_mounts_in(
     let mut prepared = PreparedMounts::default();
     for (mount, resolved_key) in resolved {
         let mut base = host_dir(cache_root, step_id, &mount.name, &resolved_key);
-        if mount_is_in_workdir(mount, container_workdir) && !mount.key.contains(CHECKOUT_TOKEN) {
+        let per_checkout = mount.key.contains(CHECKOUT_TOKEN);
+        if mount_is_in_workdir(mount, container_workdir) && !per_checkout {
             base = base.join(checkout_token(workdir));
         }
         prepared.partitions.push(format!(
@@ -314,6 +432,20 @@ pub fn prepare_mounts_in(
             mount.name,
             base.strip_prefix(cache_root).unwrap_or(&base).display()
         ));
+        if per_checkout || mount_is_in_workdir(mount, container_workdir) {
+            // `ci-cache-partitions-reclaimed`: a per-checkout partition says
+            // which checkout it is for, so `forgectl ci prune` can give its
+            // space back once that checkout is gone. Rewritten on every use,
+            // so its mtime is the partition's last use.
+            if std::fs::create_dir_all(&base).is_ok() {
+                let canonical =
+                    std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+                let _ = std::fs::write(
+                    base.join(CHECKOUT_MARKER),
+                    format!("{}\n", canonical.display()),
+                );
+            }
+        }
         for (index, container_path) in mount.paths.iter().enumerate() {
             let host_path = base.join(format!("p{index}"));
             if let Err(e) = std::fs::create_dir_all(&host_path) {
@@ -707,6 +839,64 @@ mod tests {
         // Disabled rule (unconfined caller): nothing is partitioned by checkout.
         let plain = prepare_mounts_in(&cache_root, "ci", &mounts[..1], &a, "").unwrap();
         assert!(!part(&plain, "target").contains("checkout-"), "{plain:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `ci-cache-partitions-reclaimed`: a per-checkout partition names its
+    /// checkout; once that checkout is gone prune may take it, a shared
+    /// partition is never listed, and a live checkout's partition is kept.
+    #[test]
+    fn partitions_name_their_checkout_and_only_a_dead_checkouts_partition_is_reclaimable() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-reclaim-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let a = root.join("checkout-a");
+        let b = root.join("checkout-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let cache_root = root.join("cache");
+        let mounts = vec![
+            mount("target", "", &["/workspace/target"]),
+            mount("registry", "", &["/usr/local/cargo/registry"]),
+            mount("keyed", "per-${{ checkout }}", &["/workspace/keyed"]),
+        ];
+        prepare_mounts_in(&cache_root, "ci", &mounts, &a, "/workspace").unwrap();
+        prepare_mounts_in(&cache_root, "ci", &mounts, &b, "/workspace").unwrap();
+        let parts = checkout_partitions(&cache_root, 1_000);
+        // Two checkouts, two per-checkout mounts each; the registry is shared
+        // and carries no marker.
+        assert_eq!(parts.len(), 4, "{parts:?}");
+        assert!(parts.iter().all(|p| p.checkout_exists), "{parts:?}");
+        assert!(
+            parts.iter().all(|p| !p.relative.contains("registry")),
+            "{parts:?}"
+        );
+        assert!(reclaimable_partitions(&parts, None).is_empty());
+
+        std::fs::remove_dir_all(&b).unwrap();
+        let parts = checkout_partitions(&cache_root, 1_000);
+        let gone: Vec<_> = reclaimable_partitions(&parts, None);
+        assert_eq!(gone.len(), 2, "{parts:?}");
+        assert!(
+            gone.iter()
+                .all(|p| p.checkout == std::fs::canonicalize(&root).unwrap().join("checkout-b")),
+            "{gone:?}"
+        );
+        for p in &gone {
+            remove_partition(p).unwrap();
+            assert!(!p.path.exists());
+        }
+        let parts = checkout_partitions(&cache_root, 1_000);
+        assert_eq!(parts.len(), 2, "a's partitions survive: {parts:?}");
+        // Idle reclamation: everything is at most ~0 s idle against now=1000
+        // only if the clock says so; with a huge `now` both count as idle.
+        assert_eq!(
+            reclaimable_partitions(&checkout_partitions(&cache_root, u64::MAX / 2), Some(1)).len(),
+            2
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

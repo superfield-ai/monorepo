@@ -516,7 +516,10 @@ fn caps_queries_and_reality_recording_are_ungated() {
             },
         },
         Commands::Ci {
-            command: CiCommands::Prune { dry_run: true },
+            command: CiCommands::Prune {
+                dry_run: true,
+                idle_secs: None,
+            },
         },
         // Recording an agent's own checklist progress, not reshaping the
         // plan — see src/fragments/capabilities.rs's comment on the family.
