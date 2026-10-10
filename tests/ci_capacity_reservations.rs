@@ -226,3 +226,78 @@ fn ci_prune_releases_exactly_the_reservations_whose_logs_are_gone() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `ci-cache-partitions-reclaimed`: prune takes exactly the partition whose
+/// checkout is gone, names its size, and leaves a live checkout's partition
+/// and a markerless directory alone; capacity lists them first.
+#[test]
+fn ci_prune_reclaims_the_partition_of_a_checkout_that_no_longer_exists() {
+    let root = scratch("partition-reclaim");
+    let (store, _log_root, _disk_dir, _runs) = seed(&root);
+    let cache_root = root
+        .join("state")
+        .join("forgectl")
+        .join("proj")
+        .join("cache");
+    let live = root.join("wt-live");
+    let dead = root.join("wt-dead");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(&dead).unwrap();
+    let mounts = vec![forge_core::CacheMount {
+        name: "target".to_string(),
+        key: String::new(),
+        paths: vec!["/workspace/target".to_string()],
+    }];
+    for wt in [&live, &dead] {
+        let prepared =
+            forge_core::cache::prepare_mounts_in(&cache_root, "ci", &mounts, wt, "/workspace")
+                .unwrap();
+        let p0 = cache_root
+            .join(prepared.partitions[0].split_once('=').unwrap().1)
+            .join("p0");
+        std::fs::write(p0.join("artifact"), vec![0u8; 8192]).unwrap();
+    }
+    // A markerless directory beside them: shared, never touched.
+    std::fs::create_dir_all(cache_root.join("ci").join("registry").join("_").join("p0")).unwrap();
+    std::fs::remove_dir_all(&dead).unwrap();
+
+    let cap = forgectl(&root, &store, &["ci", "capacity"]);
+    let text = stdout(&cap);
+    assert!(text.contains("cache partitions: 2 per-checkout"), "{text}");
+    assert!(
+        text.contains("(gone)") && text.contains("(present)"),
+        "{text}"
+    );
+
+    let preview = forgectl(&root, &store, &["ci", "prune", "--dry-run"]);
+    let text = stdout(&preview);
+    assert!(text.contains("would reclaim cache partition"), "{text}");
+    assert!(text.contains("wt-dead is gone"), "{text}");
+    assert!(!text.contains("wt-live"), "{text}");
+    assert_eq!(
+        forge_core::cache::checkout_partitions(&cache_root, 0).len(),
+        2,
+        "a dry run removed something"
+    );
+
+    let done = forgectl(&root, &store, &["ci", "prune"]);
+    let text = stdout(&done);
+    assert!(text.contains("reclaimed 1 cache partition(s)"), "{text}");
+    let left = forge_core::cache::checkout_partitions(&cache_root, 0);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].checkout_exists);
+    assert!(cache_root
+        .join("ci")
+        .join("registry")
+        .join("_")
+        .join("p0")
+        .exists());
+
+    let again = forgectl(&root, &store, &["ci", "prune"]);
+    assert!(
+        stdout(&again).contains("no cache partition to reclaim"),
+        "{}",
+        stdout(&again)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

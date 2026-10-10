@@ -3,7 +3,13 @@
 // never-released`, `ci-capacity-remeasures-finished-reservations`). Split
 // from `ci_support.rs` to keep that file under the navigation ceiling.
 
-fn run_ci_prune(db: &Database, root: &std::path::Path, dry_run: bool, now: u64) -> CommandOutcome {
+fn run_ci_prune(
+    db: &Database,
+    root: &std::path::Path,
+    dry_run: bool,
+    idle_secs: Option<u64>,
+    now: u64,
+) -> CommandOutcome {
     // `ci-disk-reservations-never-released`: the disk a finished run
     // kept reserved for its log goes back when the log does, and this
     // is the command the refusal names — so it has to do it, dry run
@@ -46,12 +52,60 @@ fn run_ci_prune(db: &Database, root: &std::path::Path, dry_run: bool, now: u64) 
             );
         }
     };
+    // `ci-cache-partitions-reclaimed`: a per-checkout cache partition whose
+    // checkout is gone (or, with --idle-secs, one unused that long) goes
+    // back; a partition with no checkout marker is never touched.
+    let reclaim = |dry_run: bool| {
+        let cache_root = forge_ci::log::node_root(db.config()).join("cache");
+        let parts = forge_core::cache::checkout_partitions(&cache_root, now);
+        let due = forge_core::cache::reclaimable_partitions(&parts, idle_secs);
+        let verb = if dry_run { "would reclaim" } else { "reclaimed" };
+        if due.is_empty() {
+            println!(
+                "  no cache partition to reclaim: {} per-checkout partition(s), every checkout \
+                 still present",
+                parts.len()
+            );
+            return;
+        }
+        let mut freed = 0u64;
+        let mut count = 0usize;
+        for part in due {
+            let why = if part.checkout_exists {
+                format!("idle {}s", part.idle_secs)
+            } else {
+                format!("checkout {} is gone", part.checkout.display())
+            };
+            if dry_run {
+                println!(
+                    "  {verb} cache partition {} ({} bytes, {why})",
+                    part.relative, part.bytes
+                );
+                freed += part.bytes;
+                count += 1;
+                continue;
+            }
+            match forge_core::cache::remove_partition(part) {
+                Ok(bytes) => {
+                    println!(
+                        "  {verb} cache partition {} ({bytes} bytes, {why})",
+                        part.relative
+                    );
+                    freed += bytes;
+                    count += 1;
+                }
+                Err(e) => println!("  {e}"),
+            }
+        }
+        println!("  {verb} {count} cache partition(s), {freed} bytes");
+    };
     match forge_ci::log::prune(root, db, now, dry_run) {
         Ok(report) => {
             for line in report.lines() {
                 println!("{}", line);
             }
             release(dry_run);
+            reclaim(dry_run);
             CommandOutcome::ok()
         }
         // The report travels with the failure: this command deletes
@@ -82,9 +136,13 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
         disk_bytes: usable.disk_bytes.saturating_sub(reserved.disk_bytes),
     };
     let reservations = forge_ci::capacity::persisted_reservations(&disk_dir, now);
+    // `ci-cache-partitions-reclaimed`: the per-checkout cache partitions,
+    // with their size and whether the checkout still exists.
+    let partitions = forge_core::cache::checkout_partitions(&node_root.join("cache"), now);
     if json {
         return print_json(&serde_json::json!({
             "reservations": reservations,
+            "cache_partitions": partitions,
             "release_command": forge_ci::capacity::RELEASE_COMMAND,
             "raw": { "cores_millicores": raw.cores_millicores, "memory_bytes": raw.memory_bytes, "disk_bytes": raw.disk_bytes },
             "usable": { "cores_millicores": usable.cores_millicores, "memory_bytes": usable.memory_bytes, "disk_bytes": usable.disk_bytes },
@@ -119,6 +177,23 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
         } else {
             println!("  {}  {}B  {}s old", r.run_id, r.disk_bytes, r.age_secs);
         }
+    }
+    let held: u64 = partitions.iter().map(|p| p.bytes).sum();
+    println!(
+        "cache partitions: {} per-checkout holding {}B; reclaimed by `forgectl ci prune` once a \
+         checkout is gone (or --idle-secs)",
+        partitions.len(),
+        held
+    );
+    for p in &partitions {
+        println!(
+            "  {}  {}B  checkout {} ({})  idle {}s",
+            p.relative,
+            p.bytes,
+            p.checkout.display(),
+            if p.checkout_exists { "present" } else { "gone" },
+            p.idle_secs
+        );
     }
     CommandOutcome::ok()
 }
