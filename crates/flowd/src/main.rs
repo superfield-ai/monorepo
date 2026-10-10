@@ -324,6 +324,37 @@ fn main() -> ExitCode {
     );
     match forge_flowd::reconcile::reconcile_orphans_keeping(&config.run_root, &live_attempts) {
         Ok(report) => {
+            // `concurrent-ci-runs-killed-together`: every container this
+            // sweep removed was someone's run. Say so in the run ledger, by
+            // run id, so an exit 137 there reads as interrupted by this
+            // flowd's start rather than as an unexplained failure.
+            let stopped_by = format!(
+                "flowd startup reconcile ({}): orphan of a previous instance",
+                forge_core::GIT_COMMIT
+            );
+            for run_id in report.removed_runs.iter().filter(|r| !r.is_empty()) {
+                let line = forge_flowd::ledger::RunLedgerLine {
+                    ts: forge_flowd::config::unix_now().to_string(),
+                    run_id: run_id.clone(),
+                    uid: unsafe { libc::getuid() },
+                    project: String::new(),
+                    sha: String::new(),
+                    workflow_hash: String::new(),
+                    step_id: String::new(),
+                    exit_code: Some(137),
+                    duration_ms: 0,
+                    stopped_by: Some(stopped_by.clone()),
+                    secrets: Vec::new(),
+                    network: false,
+                    profile: install_profile,
+                    execution_profile: String::new(),
+                    workflow_source: None,
+                    group: None,
+                };
+                if let Err(e) = forge_flowd::ledger::append(&config.log_root, &line) {
+                    eprintln!("flowd: could not record the reconciled run {run_id}: {e}");
+                }
+            }
             if !report.removed_containers.is_empty() || !report.removed_run_entries.is_empty() {
                 eprintln!(
                     "flowd: reconciled {} orphaned container(s) and {} leftover run \

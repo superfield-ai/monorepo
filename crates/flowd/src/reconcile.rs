@@ -39,6 +39,10 @@ pub struct ReconcileReport {
     /// Container ids removed because they carried `flowd.run` and this
     /// instance's `flowd.instance`.
     pub removed_containers: Vec<String>,
+    /// `concurrent-ci-runs-killed-together`: the `flowd.run` label of each
+    /// removed container, in the same order, so the caller can record who
+    /// stopped that run and why rather than leaving an exit 137 unexplained.
+    pub removed_runs: Vec<String>,
     /// Container ids that matched but were left alone because they are the
     /// container this very process runs inside (the self-guard).
     pub skipped_self_containers: Vec<String>,
@@ -194,6 +198,24 @@ pub fn reconcile_orphans_as(
     reconcile_orphans_in_instance(run_root, own, keep, &instance_label())
 }
 
+/// The `flowd.run=<id>` label value of a container, when docker can say.
+fn container_run_label(id: &str) -> Option<String> {
+    let out = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            &format!("{{{{index .Config.Labels \"{RUN_LABEL_KEY}\"}}}}"),
+            id,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
 /// [`reconcile_orphans_as`] scoped to the containers carrying `instance` (a
 /// full `flowd.instance=<id>` label) instead of this process's own label.
 ///
@@ -231,8 +253,11 @@ pub fn reconcile_orphans_in_instance(
                 }
             }
         }
+        // Read the run label before the container is gone.
+        let run = container_run_label(&id).unwrap_or_default();
         if crate::spawn::remove_container(&id).is_ok() {
             report.removed_containers.push(id);
+            report.removed_runs.push(run);
         }
     }
 

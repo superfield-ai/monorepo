@@ -1106,6 +1106,7 @@ pub(crate) fn run_ledger_line(
         workflow_source: (!request.workflow_source.is_empty())
             .then(|| request.workflow_source.clone()),
         group: (!request.group.is_empty()).then(|| request.group.clone()),
+        stopped_by: None,
     }
 }
 

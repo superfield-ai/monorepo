@@ -1109,6 +1109,7 @@ mod tests {
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: Some("/worktree/.forgectl.yaml".to_string()),
             group: None,
+            stopped_by: None,
         }
     }
 
@@ -1218,6 +1219,7 @@ mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: None,
+                stopped_by: None,
             },
         )
         .unwrap();
@@ -1316,6 +1318,7 @@ mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: None,
+                stopped_by: None,
             },
         )
         .unwrap();
@@ -1459,6 +1462,7 @@ mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: None,
+                stopped_by: None,
             },
         )
         .unwrap();
@@ -1600,6 +1604,7 @@ mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: None,
+                stopped_by: None,
             },
         )
         .unwrap();

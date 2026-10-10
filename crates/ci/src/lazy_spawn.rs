@@ -250,10 +250,6 @@ pub fn socket_is_the_configured_daemons(
     socket_path: &Path,
     config_path: &Path,
 ) -> Result<(), String> {
-    #[derive(serde::Deserialize)]
-    struct SocketOnly {
-        socket: Option<PathBuf>,
-    }
     let text = std::fs::read_to_string(config_path).map_err(|e| {
         format!(
             "not spawning flowd for {}: its config {} cannot be read ({e})",
@@ -261,14 +257,21 @@ pub fn socket_is_the_configured_daemons(
             config_path.display()
         )
     })?;
-    let parsed: SocketOnly = serde_yaml::from_str(&text).map_err(|e| {
-        format!(
-            "not spawning flowd for {}: its config {} does not parse ({e})",
-            socket_path.display(),
-            config_path.display()
-        )
-    })?;
-    let Some(configured) = parsed.socket else {
+    // flowd's config.yaml says `socket: <path>`; the serve harness this
+    // crate's tests spawn says `socket=<path>`. One line is all that is read,
+    // in either spelling, with no claim to understand the rest of the file.
+    let configured = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| {
+            l.strip_prefix("socket:")
+                .or_else(|| l.strip_prefix("socket="))
+                .map(|v| v.trim().trim_matches(['"', '\'']))
+        })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let Some(configured) = configured else {
         return Err(format!(
             "not spawning flowd for {}: its config {} names no socket",
             socket_path.display(),
