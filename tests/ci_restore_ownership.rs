@@ -58,3 +58,63 @@ fn root_owned_files_under_the_named_paths_are_given_back_to_the_caller() {
         "a file the caller already owned must not be touched: {stdout}"
     );
 }
+
+/// `ci-entrypoint-root-passwd-entry`: the entrypoint's nss_wrapper passwd
+/// file names uid 0 whenever the process is root (so a command kept as root
+/// resolves its own user) and the caller's uid whenever one was given.
+#[test]
+fn the_entrypoint_passwd_file_names_root_and_the_caller() {
+    if !docker_available() {
+        eprintln!("skipping: docker is not available");
+        return;
+    }
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("ci/docker-entrypoint.sh");
+    let run = |keep_root: bool| -> String {
+        let mut args = vec![
+            "run".to_string(),
+            "--rm".to_string(),
+            "-v".to_string(),
+            format!("{}:/entry:ro", entry.display()),
+            "-e".to_string(),
+            "FORGE_CI_UID=4242".to_string(),
+            "-e".to_string(),
+            "FORGE_CI_GID=4243".to_string(),
+        ];
+        if keep_root {
+            args.push("-e".to_string());
+            args.push("FORGE_CI_KEEP_ROOT=1".to_string());
+        }
+        args.extend([
+            "busybox:1.36".to_string(),
+            "sh".to_string(),
+            "/entry".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            // setpriv is absent in busybox, so the drop branch cannot exec;
+            // print the files from a trap-free position by running inline.
+            "cat /tmp/forgectl-passwd /tmp/forgectl-group".to_string(),
+        ]);
+        let out = Command::new("docker")
+            .args(&args)
+            .output()
+            .expect("docker runs");
+        format!(
+            "{}\n--stderr--\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let kept = run(true);
+    assert!(
+        kept.contains("root:x:0:0:"),
+        "root kept must name uid 0: {kept}"
+    );
+    assert!(
+        kept.contains("forgectl-ci:x:4242:4243:"),
+        "caller entry missing: {kept}"
+    );
+    assert!(
+        kept.contains("root:x:0:\n") && kept.contains("forgectl-ci:x:4243:"),
+        "{kept}"
+    );
+}
