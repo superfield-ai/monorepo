@@ -37,15 +37,16 @@ pub enum BlueprintError {
     Io(#[from] std::io::Error),
     /// YAML parse error.
     #[error("yaml parse error: {0}")]
-    Parse(#[from] serde_yaml::Error),
+    Parse(#[from] serde_saphyr::Error),
 }
 
 /// The loaded Blueprint rule graph.
 ///
 /// Holds the full YAML value and a call counter for test assertions.
 pub struct BlueprintRules {
-    /// Full parsed YAML — either a mapping or null (empty).
-    rules: serde_yaml::Value,
+    /// Full parsed YAML — either a mapping or null (empty). serde-saphyr has
+    /// no value tree of its own, so the YAML lands in a `serde_json::Value`.
+    rules: serde_json::Value,
     /// Number of times [`query`] has been called.
     query_count: Arc<AtomicUsize>,
 }
@@ -58,7 +59,13 @@ impl BlueprintRules {
     /// [`BlueprintRules::empty`].
     pub fn load(path: &Path) -> Result<Self, BlueprintError> {
         let text = std::fs::read_to_string(path)?;
-        let rules: serde_yaml::Value = serde_yaml::from_str(&text)?;
+        // Match serde_yaml's YAML 1.2 reading: only `true`/`false` are booleans,
+        // and a typeless overflow such as `377e74541982` becomes `.inf`, not an error.
+        let options = serde_saphyr::options! {
+            strict_booleans: true,
+            reject_non_finite_typeless_float: false,
+        };
+        let rules: serde_json::Value = serde_saphyr::from_str_with_options(&text, options)?;
         Ok(Self {
             rules,
             query_count: Arc::new(AtomicUsize::new(0)),
@@ -68,7 +75,7 @@ impl BlueprintRules {
     /// Create an empty rule graph (for tests where the YAML file is absent).
     pub fn empty() -> Self {
         Self {
-            rules: serde_yaml::Value::Null,
+            rules: serde_json::Value::Null,
             query_count: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -82,17 +89,17 @@ impl BlueprintRules {
         self.query_count.fetch_add(1, Ordering::SeqCst);
 
         match &self.rules {
-            serde_yaml::Value::Null => "(no blueprint rules loaded)".to_string(),
-            serde_yaml::Value::Mapping(map) => {
+            serde_json::Value::Null => "(no blueprint rules loaded)".to_string(),
+            serde_json::Value::Object(map) => {
                 if keywords.is_empty() {
                     // Return all rules.
-                    serde_yaml::to_string(&self.rules).unwrap_or_default()
+                    serde_saphyr::to_string(&self.rules).unwrap_or_default()
                 } else {
                     // Filter to rules whose key or serialised value contains a keyword.
-                    let mut matched = serde_yaml::Mapping::new();
+                    let mut matched = serde_json::Map::new();
                     for (k, v) in map {
-                        let key_str = k.as_str().unwrap_or_default();
-                        let val_str = serde_yaml::to_string(v).unwrap_or_default();
+                        let key_str = k.as_str();
+                        let val_str = serde_saphyr::to_string(v).unwrap_or_default();
                         if keywords
                             .iter()
                             .any(|kw| key_str.contains(kw) || val_str.to_lowercase().contains(kw))
@@ -101,14 +108,14 @@ impl BlueprintRules {
                         }
                     }
                     if matched.is_empty() {
-                        serde_yaml::to_string(&self.rules).unwrap_or_default()
+                        serde_saphyr::to_string(&self.rules).unwrap_or_default()
                     } else {
-                        serde_yaml::to_string(&serde_yaml::Value::Mapping(matched))
+                        serde_saphyr::to_string(&serde_json::Value::Object(matched))
                             .unwrap_or_default()
                     }
                 }
             }
-            other => serde_yaml::to_string(other).unwrap_or_default(),
+            other => serde_saphyr::to_string(other).unwrap_or_default(),
         }
     }
 
