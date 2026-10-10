@@ -27,6 +27,13 @@ pub struct RunLedgerLine {
     pub step_id: String,
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
+    /// `concurrent-ci-runs-killed-together`: when flowd itself stopped this
+    /// run's container, who and why (`flowd startup reconcile (<build>):
+    /// orphan of a previous instance`). Absent for a run that ended on its
+    /// own. A reader seeing exit 137 with this set knows the run was
+    /// interrupted, not failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<String>,
     /// Names of every secret this run had granted — always empty in this
     /// feature (`flowd-secrets` is what populates `SecretGrant`s at all);
     /// the field exists now so the ledger's *shape* is final and
@@ -282,6 +289,7 @@ mod tests {
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: None,
             group: None,
+            stopped_by: None,
         };
         append(&dir, &line).unwrap();
         let text = std::fs::read_to_string(dir.join("runs.jsonl")).unwrap();
@@ -317,6 +325,7 @@ mod tests {
             execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
             workflow_source: None,
             group: None,
+            stopped_by: None,
         };
         append(&dir, &line("run-1")).unwrap();
         append(&dir, &line("run-2")).unwrap();
@@ -348,6 +357,7 @@ mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: None,
+                stopped_by: None,
             },
         )
         .unwrap();
@@ -379,6 +389,7 @@ mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: None,
+                stopped_by: None,
             },
         )
         .unwrap();
@@ -410,6 +421,7 @@ mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: None,
+                stopped_by: None,
             },
         )
         .unwrap();

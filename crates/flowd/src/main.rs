@@ -270,40 +270,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // §8: "flowd crashes mid-run. On next start, before accepting: docker ps
-    // --filter label=flowd.run → docker rm -f each; rm -rf run_root/*." Done
-    // here, after the self-check and the docker check, and strictly before
-    // `server::bind`/`serve` — no connection is ever accepted before this
-    // returns.
-    // `runtime-name-reconcile`: containers and workspaces of attempts that
-    // are still live in the durable store are left for the engine's
-    // by-name reconciliation (`engine.reconcile()` below), never swept.
-    let live_attempts = forge_flowd::runtime_identity::live_attempt_ids_at(
-        &durable_dir,
-        config.installation.as_deref().unwrap_or("installation-42"),
-    );
-    match forge_flowd::reconcile::reconcile_orphans_keeping(&config.run_root, &live_attempts) {
-        Ok(report) => {
-            if !report.removed_containers.is_empty() || !report.removed_run_entries.is_empty() {
-                eprintln!(
-                    "flowd: reconciled {} orphaned container(s) and {} leftover run \
-                     director{}y from a previous run",
-                    report.removed_containers.len(),
-                    report.removed_run_entries.len(),
-                    if report.removed_run_entries.len() == 1 {
-                        ""
-                    } else {
-                        "ies"
-                    }
-                );
-            }
-        }
-        Err(e) => {
-            eprintln!("flowd: refusing to start: could not reconcile orphaned state: {e}");
-            return ExitCode::FAILURE;
-        }
-    }
-
     if let Some(line) = config.legacy_authority_diagnostic(forge_flowd::config::unix_now()) {
         eprintln!("{line}");
     }
@@ -337,6 +303,77 @@ fn main() -> ExitCode {
             }
         }
     };
+
+    // `concurrent-ci-runs-killed-together`: the sweep below runs only once
+    // this process holds the socket (the `bind` above, which a second flowd
+    // loses and exits on). It used to run first, so a flowd started against
+    // a run_root another flowd was already serving — forge-ci's lazy spawn
+    // reached from a test, on 2026-10-10 — reconciled that daemon's live
+    // CI containers as orphans and `docker rm -f`'d every one of them.
+    // §8: "flowd crashes mid-run. On next start, before accepting: docker ps
+    // --filter label=flowd.run → docker rm -f each; rm -rf run_root/*." Done
+    // here, after the self-check and the docker check, and strictly before
+    // `server::bind`/`serve` — no connection is ever accepted before this
+    // returns.
+    // `runtime-name-reconcile`: containers and workspaces of attempts that
+    // are still live in the durable store are left for the engine's
+    // by-name reconciliation (`engine.reconcile()` below), never swept.
+    let live_attempts = forge_flowd::runtime_identity::live_attempt_ids_at(
+        &durable_dir,
+        config.installation.as_deref().unwrap_or("installation-42"),
+    );
+    match forge_flowd::reconcile::reconcile_orphans_keeping(&config.run_root, &live_attempts) {
+        Ok(report) => {
+            // `concurrent-ci-runs-killed-together`: every container this
+            // sweep removed was someone's run. Say so in the run ledger, by
+            // run id, so an exit 137 there reads as interrupted by this
+            // flowd's start rather than as an unexplained failure.
+            let stopped_by = format!(
+                "flowd startup reconcile ({}): orphan of a previous instance",
+                forge_core::GIT_COMMIT
+            );
+            for run_id in report.removed_runs.iter().filter(|r| !r.is_empty()) {
+                let line = forge_flowd::ledger::RunLedgerLine {
+                    ts: forge_flowd::config::unix_now().to_string(),
+                    run_id: run_id.clone(),
+                    uid: unsafe { libc::getuid() },
+                    project: String::new(),
+                    sha: String::new(),
+                    workflow_hash: String::new(),
+                    step_id: String::new(),
+                    exit_code: Some(137),
+                    duration_ms: 0,
+                    stopped_by: Some(stopped_by.clone()),
+                    secrets: Vec::new(),
+                    network: false,
+                    profile: install_profile,
+                    execution_profile: String::new(),
+                    workflow_source: None,
+                    group: None,
+                };
+                if let Err(e) = forge_flowd::ledger::append(&config.log_root, &line) {
+                    eprintln!("flowd: could not record the reconciled run {run_id}: {e}");
+                }
+            }
+            if !report.removed_containers.is_empty() || !report.removed_run_entries.is_empty() {
+                eprintln!(
+                    "flowd: reconciled {} orphaned container(s) and {} leftover run \
+                     director{}y from a previous run",
+                    report.removed_containers.len(),
+                    report.removed_run_entries.len(),
+                    if report.removed_run_entries.len() == 1 {
+                        ""
+                    } else {
+                        "ies"
+                    }
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("flowd: refusing to start: could not reconcile orphaned state: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     // `egress_enforcement` (default `shared_proxy`) picks how a grant with
     // no `proxy:` is confined; see `forge_flowd::egress_enforcement`.

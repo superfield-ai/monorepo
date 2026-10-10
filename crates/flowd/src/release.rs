@@ -450,6 +450,7 @@ pub(crate) mod tests {
                 execution_profile: crate::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
                 workflow_source: None,
                 group: Some(group.to_string()),
+                stopped_by: None,
             },
         )
         .unwrap();

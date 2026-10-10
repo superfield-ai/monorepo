@@ -308,6 +308,14 @@ cargo fmt --all -- --check
   anything else runs the full command. The three host gates above are
   unchanged by this.
 - Tests must cover the behaviour, not just compile alongside it.
+- Until `concurrent-ci-runs-killed-together` merged on 2026-10-10, running
+  the host gates while a confined CI run was live on this node killed that
+  run (exit 137): a forge-ci test reached `lazy_spawn`, the repo-root
+  `target/release/flowd` fallback defeated the test's guard, and the second
+  flowd's startup reconcile removed the real daemon's containers. Three
+  things now hold it shut: an explicit `FLOWD_BIN` that is unusable resolves
+  to no binary, `lazy_spawn` refuses a socket its config does not name, and
+  flowd reconciles only after it holds the socket.
 - The dev/test profile is `debug = "line-tables-only"` (root `Cargo.toml`,
   `dev-profile-trims-debug-info`). Measured on 2026-10-10 before the change:
   one integration test executable was 207 MB, 158 MB of it DWARF, across

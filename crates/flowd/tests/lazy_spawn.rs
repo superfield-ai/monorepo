@@ -378,11 +378,20 @@ fn every_spawn_failure_reason_is_reported_and_the_refusal_wording_is_unchanged()
         &socket_path,
         &spawn_inputs(Some(serve_harness_binary()), other_config, 1),
     );
-    assert_eq!(
-        outcome,
-        SpawnOutcome::PollTimedOut {
-            waited: Duration::from_secs(1)
+    // `concurrent-ci-runs-killed-together`: a config naming another socket is
+    // refused by name before anything is spawned — the daemon it would start
+    // reconciles that config's run_root, and a run_root someone else serves
+    // must never be swept by a stranger. Nothing came up at either path.
+    match &outcome {
+        SpawnOutcome::PolicyRefused(why) => {
+            assert!(why.contains("elsewhere.sock"), "{why}");
+            assert!(why.contains(&socket_path.display().to_string()), "{why}");
         }
+        other => panic!("expected a by-name refusal, got {other:?}"),
+    }
+    assert!(
+        !elsewhere.exists(),
+        "a harness was spawned for the other socket"
     );
 
     // Through all of it the refusal a caller sees is the one fixed wording.
