@@ -393,3 +393,118 @@ fn a_state_file_others_can_write_is_refused_and_one_runtime_holds_a_root() {
     let rt = host.open();
     assert!(matches!(rt.status("svc"), Err(Error::Service(_))));
 }
+
+/// Any thread of the host process may fork while a runtime is open: another runtime launching a container, or a
+/// `Command::spawn`. The child holds a copy of every descriptor until it calls `execve`. The root lock must not
+/// live in that copy, or a dropped runtime would keep its root locked until some unrelated child execs. Here the
+/// child is held between fork and exec on purpose, so the test needs no timing.
+#[test]
+fn a_child_forked_while_the_runtime_ran_does_not_keep_its_root_locked() {
+    use std::os::unix::process::CommandExt;
+
+    let host = Host::new("forked");
+    let rt = host.open();
+    let pipe = || {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        fds
+    };
+    let [forked_r, forked_w] = pipe();
+    let [release_r, release_w] = pipe();
+    let spawner = std::thread::spawn(move || {
+        let mut cmd = Command::new("/bin/true");
+        // SAFETY: the hook makes only async-signal-safe calls: one write and one read on inherited pipes.
+        unsafe {
+            cmd.pre_exec(move || {
+                let mut b = 1u8;
+                libc::write(forked_w, (&b as *const u8).cast(), 1);
+                libc::read(release_r, (&mut b as *mut u8).cast(), 1);
+                Ok(())
+            });
+        }
+        cmd.status().unwrap()
+    });
+    // The child now exists and holds a copy of every descriptor this process had when it forked.
+    let mut b = 0u8;
+    // SAFETY: a one-byte read into a local.
+    assert_eq!(
+        unsafe { libc::read(forked_r, (&mut b as *mut u8).cast(), 1) },
+        1
+    );
+    drop(rt);
+    let reopened = Runtime::open(RuntimeConfig {
+        root: host.root.clone(),
+        cgroup_root: host.cgroup.clone(),
+    });
+    // Let the child exec before any assertion can fail.
+    // SAFETY: a one-byte write from a local, then closing descriptors this test owns.
+    unsafe {
+        libc::write(release_w, (&b as *const u8).cast(), 1);
+    }
+    assert!(spawner.join().unwrap().success());
+    for fd in [forked_r, forked_w, release_r, release_w] {
+        // SAFETY: each descriptor was opened above and is closed once.
+        unsafe { libc::close(fd) };
+    }
+    let reopened = reopened.unwrap_or_else(|e| panic!("{e}"));
+    // The lock still refuses a second runtime while the first one lives.
+    match Runtime::open(RuntimeConfig {
+        root: host.root.clone(),
+        cgroup_root: host.cgroup.clone(),
+    }) {
+        Err(Error::Host(m)) => assert!(m.contains("another runtime holds"), "{m}"),
+        Err(e) => panic!("expected the lock to refuse, got {e}"),
+        Ok(_) => panic!("two runtimes opened one root"),
+    }
+    drop(reopened);
+    drop(host.open());
+}
+
+/// A container starts with only its stdio. A descriptor the host process left open without close-on-exec, and the
+/// runtime's root lock, never reach it.
+#[test]
+fn a_container_inherits_no_descriptor_but_its_stdio() {
+    let host = Host::new("fds");
+    let a = host.add("a");
+    let marker = host.layout.path().join("leaked-marker");
+    fs::write(&marker, b"x").unwrap();
+    let path = std::ffi::CString::new(marker.to_str().unwrap()).unwrap();
+    // Deliberately without O_CLOEXEC, as a careless host library might open a file.
+    // SAFETY: a valid C string and plain flags.
+    let leaked = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+    assert!(leaked >= 0);
+    let rt = host.open();
+    rt.deploy(&spec("svc", &a)).unwrap();
+    let pid = recorded_pid(&host, "svc");
+    let targets: Vec<(String, PathBuf)> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read_link(e.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    rt.stop("svc").unwrap();
+    // SAFETY: the descriptor was opened above and is closed once.
+    unsafe { libc::close(leaked) };
+    let lock = host.root.join("lock");
+    for (fd, target) in &targets {
+        assert!(
+            *target != marker && *target != lock,
+            "the container's fd {fd} is {}",
+            target.display()
+        );
+    }
+    // Only stdio and the sockets the hello-service opened itself.
+    for (fd, target) in &targets {
+        let n: i32 = fd.parse().unwrap();
+        assert!(
+            n <= 2 || target.to_string_lossy().starts_with("socket:"),
+            "the container's fd {fd} is {}",
+            target.display()
+        );
+    }
+}

@@ -135,6 +135,7 @@ const STEPS: &[&str] = &[
     "execve the entrypoint",
     "mount /dev/pts",
     "install the seccomp filter",
+    "close inherited descriptors",
 ];
 const S_WAIT: u32 = 0;
 const S_CGROUPNS: u32 = 1;
@@ -162,6 +163,7 @@ const S_WORKDIR: u32 = 22;
 const S_EXEC: u32 = 23;
 const S_PTS: u32 = 24;
 const S_SECCOMP: u32 = 25;
+const S_CLOSEFDS: u32 = 26;
 
 struct Device {
     path: CString,
@@ -586,6 +588,13 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
             }
         };
     }
+    // First, drop every descriptor the parent had open except the three this child uses. Each one is a copy, and a
+    // copy of an open file keeps what is attached to it alive: a pipe's other end, or a file another component locks.
+    // Most are close-on-exec, but this child runs for a while before execve, and a descriptor some library opened
+    // without that flag would otherwise reach the container.
+    if close_all_but(&[sync, err, p.log_fd]) < 0 {
+        fail(err, S_CLOSEFDS);
+    }
     libc::umask(0);
     let mut byte = 0u8;
     if libc::read(sync, (&mut byte as *mut u8).cast(), 1) != 1 {
@@ -816,6 +825,31 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
         }
     }
     fail_with(err, S_EXEC, last)
+}
+
+/// Close every descriptor from 3 up except those in `keep`, with `close_range(2)`. No allocation: `keep` is sorted
+/// in a fixed array. Returns a negative value when a call fails.
+unsafe fn close_all_but(keep: &[RawFd; 3]) -> libc::c_int {
+    let mut k = *keep;
+    // Three elements: a fixed sorting network.
+    for (a, b) in [(0, 1), (1, 2), (0, 1)] {
+        if k[a] > k[b] {
+            k.swap(a, b);
+        }
+    }
+    let mut lo: libc::c_uint = 3;
+    for fd in k {
+        if fd < 0 || (fd as libc::c_uint) < lo {
+            continue;
+        }
+        if (fd as libc::c_uint) > lo
+            && libc::syscall(libc::SYS_close_range, lo, fd as libc::c_uint - 1, 0) < 0
+        {
+            return -1;
+        }
+        lo = fd as libc::c_uint + 1;
+    }
+    libc::syscall(libc::SYS_close_range, lo, libc::c_uint::MAX, 0) as libc::c_int
 }
 
 #[repr(C)]

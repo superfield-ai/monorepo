@@ -3,7 +3,8 @@
 //! `services/<name>.json` (`state.rs`), so a runtime that restarts adopts the containers the last one started.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -104,11 +105,69 @@ pub struct Runtime {
     /// Services whose state file this runtime refused to read.
     unreadable: HashMap<String, String>,
     /// Held for the runtime's life. A second runtime on the same root cannot adopt the same containers.
-    _lock: File,
+    _lock: RootLock,
     detached: bool,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The lock files (device, inode) this process holds, one per open runtime. A POSIX lock never conflicts with
+/// another lock of the same process, so this set refuses a second runtime in this process.
+static HELD_ROOTS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+
+/// The exclusive lock on `<root>/lock`. It is a POSIX record lock, which belongs to this process and is never
+/// inherited, so a child that any thread forks cannot keep the root locked after the runtime is dropped. See
+/// `docs/design/runtime.md`, section One runtime per root.
+struct RootLock {
+    file: Option<File>,
+    key: (u64, u64),
+}
+
+impl RootLock {
+    fn take(root: &Path) -> Result<RootLock> {
+        let path = root.join("lock");
+        let refuse = |why: String| {
+            Error::Host(format!(
+                "another runtime holds {} ({why}); one runtime per root",
+                root.display()
+            ))
+        };
+        let mut held = HELD_ROOTS.lock().unwrap_or_else(|p| p.into_inner());
+        // Check before opening: closing a second descriptor of a held lock file would release its POSIX lock.
+        if let Ok(m) = fs::metadata(&path) {
+            if held.contains(&(m.dev(), m.ino())) {
+                return Err(refuse("a runtime in this process".into()));
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        let m = file.metadata()?;
+        let key = (m.dev(), m.ino());
+        if held.contains(&key) {
+            return Err(refuse("a runtime in this process".into()));
+        }
+        sys::lock_exclusive(&file).map_err(|e| refuse(e.to_string()))?;
+        held.insert(key);
+        Ok(RootLock {
+            file: Some(file),
+            key,
+        })
+    }
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        let mut held = HELD_ROOTS.lock().unwrap_or_else(|p| p.into_inner());
+        // Close first, under the registry lock, so no new runtime in this process opens the file in between.
+        drop(self.file.take());
+        held.remove(&self.key);
+    }
+}
 
 impl Runtime {
     /// Check the host and open the runtime. Fails with [`Error::Host`] naming what is missing: root, cgroup v2, a
@@ -140,13 +199,7 @@ impl Runtime {
         cgroup::prepare_root(&config.cgroup_root)?;
         fs::create_dir_all(root.join("containers"))?;
         state::prepare(&root.join("services"))?;
-        let lock = File::create(root.join("lock"))?;
-        sys::flock_exclusive(&lock).map_err(|e| {
-            Error::Host(format!(
-                "another runtime holds {} ({e}); one runtime per root",
-                root.display()
-            ))
-        })?;
+        let lock = RootLock::take(&root)?;
         let store = ImageStore::open(root.join("images"))?;
         let mut rt = Runtime {
             root,

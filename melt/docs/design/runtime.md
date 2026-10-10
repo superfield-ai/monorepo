@@ -33,6 +33,8 @@ The host process that links `melt-runtime` runs as root. One call, `Runtime::dep
 
 The child does no heap allocation between `clone` and `execve`. The test harness and the host process are multi-threaded, and a raw `clone` skips glibc's fork handlers, so an allocation there could deadlock on a lock another thread held. Every path, argument, and environment string is prepared before `clone`. For the same reason the child switches user with the raw `setgroups`, `setresgid`, and `setresuid` system calls. glibc's wrappers signal every thread they believe exists, and after a raw `clone` they still believe the parent's threads exist, so they wait forever. The first privileged test run hung exactly there. The child reports a failure as a fixed eight-byte record (step, errno) on a close-on-exec pipe. End of file on that pipe means `execve` succeeded.
 
+The child's first step closes every inherited descriptor from 3 up, except its sync pipe, its error pipe, and the log file, with `close_range(2)`. The runtime opens every descriptor close-on-exec, but a host library may not. The child also runs for a while before `execve`, and it must not hold copies of the parent's files that long. The test `a_container_inherits_no_descriptor_but_its_stdio` leaves a descriptor open without close-on-exec, deploys a container, and checks that PID 1 holds only stdio and its own sockets. `close_range` needs Linux 5.9. The launcher already needs 5.4 for `waitid(P_PIDFD)`.
+
 The default capability set is Docker's default set, kept so that ordinary images run: `CHOWN`, `DAC_OVERRIDE`, `FSETID`, `FOWNER`, `MKNOD`, `NET_RAW`, `SETGID`, `SETUID`, `SETFCAP`, `SETPCAP`, `NET_BIND_SERVICE`, `SYS_CHROOT`, `KILL`, `AUDIT_WRITE`.
 
 ## Seccomp
@@ -140,7 +142,9 @@ A state file is refused, and the service reported with the reason, when it is no
 
 ### One runtime per root
 
-`Runtime::open` takes an exclusive `flock` on `<root>/lock` for the runtime's life. A second runtime on the same root is refused, so two processes never adopt the same containers. The kernel releases the lock when the process dies, so a killed runtime never blocks its successor.
+`Runtime::open` takes an exclusive POSIX record lock (`fcntl(F_SETLK)`) on `<root>/lock` for the runtime's life. A second runtime on the same root is refused, so two processes never adopt the same containers. The kernel releases the lock when the process dies, so a killed runtime never blocks its successor.
+
+The lock is a POSIX lock, not a `flock`, because a `flock` belongs to the open file. Every fork copies the open file, and the copy keeps the lock until the child calls `execve`. The host and the test harness are multi-threaded. Another runtime may be launching a container, or a library may be spawning a process. So a dropped runtime kept its root locked until some unrelated child exec'd, and under load that took long enough to refuse the next runtime. A POSIX lock belongs to the process and is never inherited. It has two costs. A process never conflicts with its own POSIX locks, so the runtime keeps a set of the lock files this process holds and refuses a second runtime in the same process from that set. Closing any descriptor of the file releases the lock, so the runtime opens the lock file once and checks the set before it opens the file. The test `a_child_forked_while_the_runtime_ran_does_not_keep_its_root_locked` holds a forked child between fork and exec, drops the runtime, and opens the root again.
 
 ### What an adopted container cannot report
 

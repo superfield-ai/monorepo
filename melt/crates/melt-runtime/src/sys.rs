@@ -283,8 +283,15 @@ pub(crate) fn boot_id() -> io::Result<String> {
         .to_string())
 }
 
-/// Take an exclusive, non-blocking `flock` on `f`. It is released when the file closes or the process dies.
-pub(crate) fn flock_exclusive(f: &std::fs::File) -> io::Result<()> {
-    // SAFETY: a valid descriptor and flags.
-    check(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
+/// Take an exclusive, non-blocking POSIX record lock on all of `f`. Unlike `flock`, the lock belongs to this process,
+/// not to the open file, so a child forked by any thread never holds it, even before it execs. The kernel releases
+/// it when this process dies, or when this process closes any descriptor of the file, so the caller must keep the
+/// file open exactly once.
+pub(crate) fn lock_exclusive(f: &std::fs::File) -> io::Result<()> {
+    // SAFETY: an all-zero flock is a valid value; the fields set below select a write lock over the whole file.
+    let mut l: libc::flock = unsafe { std::mem::zeroed() };
+    l.l_type = libc::F_WRLCK as libc::c_short;
+    l.l_whence = libc::SEEK_SET as libc::c_short;
+    // SAFETY: a valid descriptor, a command, and a pointer to `l`.
+    check(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &l) })
 }
