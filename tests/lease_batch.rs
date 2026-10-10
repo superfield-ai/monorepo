@@ -10,7 +10,7 @@
 //! layer is that `Commands::LeaseBatch` reaches that operation, renders its
 //! outcome, and honours the same refusal every other selector does.
 
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 #[test]

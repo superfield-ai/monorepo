@@ -3,7 +3,7 @@
 //! every legacy item is pending, refused when one is complete, and never a
 //! concern for a feature with a checklist group of its own.
 
-mod support;
+use crate::support;
 use forge_core::LEGACY_CHECKLIST_GROUP_ID;
 use support::lib_helpers::*;
 

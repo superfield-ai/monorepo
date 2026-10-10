@@ -4,7 +4,7 @@
 //! through `execute_command`'s `MergeFeature` arm against a real,
 //! in-process flowd, the same way `tests/merge_feature.rs` does.
 
-mod support;
+use crate::support;
 use std::path::Path;
 use support::lib_helpers::*;
 

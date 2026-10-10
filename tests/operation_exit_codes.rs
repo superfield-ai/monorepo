@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 /// The operation was correctly refused and nothing was done.
 const REFUSED: i32 = 6;

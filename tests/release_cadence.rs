@@ -3,7 +3,7 @@
 //! command that cuts it. These cover the detection and the wording; the
 //! command itself (`forgectl release-tag`) is `release_tag_sender.rs`'s.
 
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 fn merged(id: &str, sha: &str) -> Feature {

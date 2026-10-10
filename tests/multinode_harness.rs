@@ -15,8 +15,7 @@
 use std::path::PathBuf;
 use std::process::Output;
 
-#[path = "support/multinode.rs"]
-mod multinode;
+use crate::multinode;
 use multinode::{build, Node};
 
 fn scratch(name: &str) -> PathBuf {

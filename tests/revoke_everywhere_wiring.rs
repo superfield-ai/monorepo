@@ -10,7 +10,7 @@ use std::sync::Arc;
 use forge_core::revocation_net::Listener;
 use forge_flowd::revocation::{handle_request, Authority, Effects};
 
-mod support;
+use crate::support;
 
 const KEY: &[u8] = b"cli-wiring-test-key-0123456789";
 

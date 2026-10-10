@@ -301,10 +301,11 @@ cargo fmt --all -- --check
   build directory let cargo reuse another checkout's artifacts for this one.
 - A branch that changes only `docs/**` runs the `docs` CI profile instead
   (`ci.profiles` in `.forgectl.yaml`, `ci-docs-only-profile`): the formatter
-  check and the tests that read `docs/`, listed there by name. The result
-  records `profile=docs`, and `show-feature`/`check-merge-ready` say so. Add a
-  test to that list when you write one that reads `docs/`; a diff touching
-  anything else runs the full command. The three host gates above are
+  check and the tests that read `docs/`: for forgectl the `docs` test
+  executable, elsewhere listed by file. The result records `profile=docs`,
+  and `show-feature`/`check-merge-ready` say so. Put a forgectl test in
+  `tests/docs_tests.rs` when it reads `docs/`; a diff touching anything else
+  runs the full command. The three host gates above are
   unchanged by this.
 - Tests must cover the behaviour, not just compile alongside it.
 - Until `concurrent-ci-runs-killed-together` merged on 2026-10-10, running
@@ -325,8 +326,16 @@ cargo fmt --all -- --check
   Backtraces keep `file:line`. `tests/debug_info_budget.rs` reads its own ELF headers and
   refuses a build that grows `.debug_info` past 16 MB, so putting
   `debug = 2` back fails the suite rather than quietly costing 100 GB.
-  Each `tests/*.rs` file is still its own executable linking the whole
-  library; folding them is `forgectl-tests-fewer-binaries` in the plan.
+- forgectl's `tests/*.rs` are modules of three test executables, not one
+  executable each (`forgectl-tests-fewer-binaries`, `autotests = false` in
+  the root `Cargo.toml`): `binary` for tests that only drive the real
+  binary, `library` for the few that call into the crate, `docs` for the
+  ones the docs CI profile runs. Run one file with
+  `cargo test -p forgectl --test <target> <file>::`. A new file must be
+  declared in one of `tests/{binary,library,docs}_tests.rs`;
+  `tests/source_layout.rs` refuses one that is not, since an undeclared
+  file would silently never run. Measured 2026-10-10: 71 executables of
+  40-200 MB became three of 86-107 MB, with the same 474 tests.
 - **The three commands above are always run directly on the host, by you** —
   that is unaffected by anything below and is why `env -u FORGECTL_AGENT`
   still matters for them: `FORGECTL_AGENT=me cargo test --workspace` hands

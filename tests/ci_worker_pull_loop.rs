@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use forge_ci::capacity;
 
-#[path = "support/multinode.rs"]
-mod multinode;
+use crate::multinode;
 use multinode::{build, Node};
 
 const TEST_IMAGE: &str = "alpine:3";
