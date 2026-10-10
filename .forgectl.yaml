@@ -5,7 +5,7 @@ plan_path: ''
 arbiter: ''
 peers: []
 ci:
-  command: 'cargo fetch --locked && cargo test --workspace --jobs 2 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh'
+  command: 'cargo fetch --locked && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh'
   # `ci-docs-only-profile`: a change touching only docs/** runs this instead
   # of `command`: the formatter check plus every test that reads docs/, named
   # here explicitly (grep -rl 'docs/' tests crates/*/tests), and the report
@@ -18,9 +18,16 @@ ci:
   workflow: []
   required_checks: []
   capabilities: ['network', 'nested_containers']
+  # A cold build of this workspace at the sandbox default of 2 cpus / 4g
+  # took over the 30-minute run ceiling twice on 2026-10-10 while another
+  # project's CI shared the host; linking sat at the memory ceiling. Four
+  # cpus and 8g (the host has 16 and 62g) with `--jobs 4` above bring a cold
+  # run back under the ceiling with room to spare.
   docker_args:
     - -e
     - CARGO_TARGET_DIR=/workspace/target
+    - --cpus=4
+    - --memory=8g
   cache:
     - name: cargo-registry
       paths:
