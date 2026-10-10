@@ -14,7 +14,13 @@ ci:
     - name: cargo-git
       paths:
         - /usr/local/cargo/git
+    # One build directory per live checkout. Every checkout is mounted at
+    # /workspace, so a shared target lets cargo's mtime freshness take another
+    # checkout's artifact for this one's (run 20261010T021849Z compiled a
+    # branch's tests against main's melt-runtime). A new worktree's first run
+    # is a cold build.
     - name: target
+      key: 'per-${{ checkout }}'
       paths:
         - /workspace/target
     - name: ci-images
@@ -24,9 +30,16 @@ ci:
   required_checks: []
   image: 'dockerfile:ci/Dockerfile:.'
   env: []
+  # Per-checkout targets make every new worktree's first run a cold build.
+  # Four cpus and 8g (the host has 16 and 62g) keep that under the run ceiling.
+  # Cargo sees every host cpu, so CARGO_BUILD_JOBS caps its jobs at the four it has.
   docker_args:
     - -e
     - CARGO_TARGET_DIR=/workspace/target
+    - -e
+    - CARGO_BUILD_JOBS=4
+    - --cpus=4
+    - --memory=8g
     - -e
     - CI_IMAGE_CACHE=/var/cache/ci-images
   require_test_evidence: true
