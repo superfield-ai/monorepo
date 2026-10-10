@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, doc checks, formatting, clippy, cargo check, melt check (default)
+#   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -55,6 +55,11 @@ bash scripts/check-ccsd-design-findings.sh
 bash tests/ccsd-design-findings-selftest.sh
 bash scripts/check-melt-doc-authority.sh
 bash tests/melt-doc-authority-selftest.sh
+
+step "installer checksum"
+# install.sh against a fake release on 127.0.0.1: a good binary installs, a
+# tampered one is refused, and a defeat run without the check installs it.
+bash tests/install-selftest.sh
 
 step "rustfmt"
 cargo fmt --all --check

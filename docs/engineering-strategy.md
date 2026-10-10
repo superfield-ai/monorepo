@@ -216,7 +216,7 @@ Rules that keep the loop honest:
 
 Decided by the owner on 9 October 2026: CI runs Docker in Docker. The forgectl CI command is `bash scripts/ci-gates.sh ci`, set by `ci-switch-to-ci-mode`. It landed in two steps, because forgectl reads the CI definition from trunk ("Config on trunk first" in section 5). `ci-runs-integration-tests` put the `nested_containers` capability, the `ci-images` cache, the Docker-in-Docker image, and the `ci` mode on trunk. `ci-switch-to-ci-mode` then switched the command from `fast` to `ci`.
 
-`scripts/ci-gates.sh fast` runs lints, doc checks, formatting, clippy, and `cargo check`. It runs no test. CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only, so they cover no test at all. Integration tests then ran only on the developer's host.
+`scripts/ci-gates.sh fast` runs lints, doc checks, formatting, clippy, and `cargo check`. It also runs the self-tests of its own check scripts, and `tests/install-selftest.sh` for `install.sh`. It runs no cargo test. CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only, so they cover no test at all. Integration tests then ran only on the developer's host.
 
 The `ci` command runs everything `fast` runs, then:
 
