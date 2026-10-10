@@ -384,7 +384,11 @@ pub(super) fn execute(
             print_tree_report(&tree_report(db), porcelain, json)
         }
 
-        Commands::SelectNext { allow_dirty, claim } => {
+        Commands::SelectNext {
+            allow_dirty,
+            claim,
+            allow_stale_release,
+        } => {
             if refuse_on_dirty_trunk(db, allow_dirty, "select-next") {
                 return CommandOutcome::refused();
             }
@@ -408,7 +412,11 @@ pub(super) fn execute(
             }
             match selected {
                 Some(id) if claim => {
+                    let Some(note) = release_gate(db, allow_stale_release) else {
+                        return CommandOutcome::refused();
+                    };
                     let displaced = claim_feature(db, &id, caller, now);
+                    record_claim_override(db, &id, note);
                     print_claim_taken(&id, caller, displaced);
                     CommandOutcome::changed()
                 }
@@ -417,6 +425,7 @@ pub(super) fn execute(
         }
 
         Commands::SelectBatch {
+            allow_stale_release,
             max_speculative,
             allow_dirty,
             claim,
@@ -501,8 +510,13 @@ pub(super) fn execute(
             // parallelism speculative selection exists for.
             match batch.first() {
                 Some(id) if claim => {
-                    let displaced = claim_feature(db, id, caller, now);
-                    print_claim_taken(id, caller, displaced);
+                    let id = id.clone();
+                    let Some(note) = release_gate(db, allow_stale_release) else {
+                        return CommandOutcome::refused();
+                    };
+                    let displaced = claim_feature(db, &id, caller, now);
+                    record_claim_override(db, &id, note);
+                    print_claim_taken(&id, caller, displaced);
                     CommandOutcome::changed()
                 }
                 _ => CommandOutcome::ok(),
@@ -538,7 +552,11 @@ pub(super) fn execute(
             }
         }
 
-        Commands::Claim { id, peers } => {
+        Commands::Claim {
+            id,
+            peers,
+            allow_stale_release,
+        } => {
             let caller = caller_of(agent);
             // Read the record before judging it. An archived feature loads as
             // a stub whose status is hardcoded `merged`
@@ -621,7 +639,11 @@ pub(super) fn execute(
                     return CommandOutcome::refused();
                 }
             }
+            let Some(note) = release_gate(db, allow_stale_release) else {
+                return CommandOutcome::refused();
+            };
             let displaced = claim_feature(db, &id, caller, now);
+            record_claim_override(db, &id, note);
             print_claim_taken(&id, caller, displaced);
             CommandOutcome::changed()
         }
@@ -1010,5 +1032,22 @@ fn print_lease_batch_report(result: &forge_core::LeaseBatchResult) {
     }
     if let Some(s) = result.retry_after_secs {
         println!("Retry after {}.", human_duration(s));
+    }
+}
+
+/// `release-hygiene-gate`: refuse (or record the override) before a claim.
+/// `Some(note)` when the claim may proceed, carrying the override to record.
+fn release_gate(db: &mut Database, allow: bool) -> Option<Option<String>> {
+    let trunk = db.effective_default_branch().to_string();
+    let root = forge_core::config::project_root();
+    let socket = db.config().flowd_socket.value.clone();
+    let refusals = crate::release_gate_refusals(db, &trunk, root.as_deref(), &socket, now_secs());
+    let (ok, note) = crate::release_gate_allows(&refusals, allow);
+    ok.then_some(note)
+}
+
+fn record_claim_override(db: &mut Database, id: &str, note: Option<String>) {
+    if let Some(f) = db.features.get_mut(id) {
+        f.claim_override = note;
     }
 }

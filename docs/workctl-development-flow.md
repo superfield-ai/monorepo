@@ -125,8 +125,10 @@ git tag -a v<version> -m "forgectl, workctl, flowd <version>"
 git push origin v<version>
 ```
 
-Nothing refuses the next claim while a step is missing yet; that is
-`release-hygiene-gate` in the plan.
+The next claim refuses while a step is missing (`release-hygiene-gate`):
+`claim`, `select-next --claim` and `select-batch --claim` name the due tag,
+the stale binary or the stale daemon and the command that fixes it;
+`--allow-stale-release` claims anyway and is recorded on the claim.
 
 ## How the file is kept honest
 

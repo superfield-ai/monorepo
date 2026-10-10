@@ -112,6 +112,7 @@ pub(super) fn execute(
                 priority_rank: 0,
                 barriers: Vec::new(),
                 claimed_by: None,
+                claim_override: None,
                 claimed_at: None,
                 ci_checks_green: false,
                 ci_interrupted: false,
@@ -637,6 +638,9 @@ pub(super) fn execute(
                     match claim_line(&claim_state(f, now)) {
                         Some(line) => println!("  Claim: {}", line),
                         None => println!("  Claim: none"),
+                    }
+                    if let Some(note) = &f.claim_override {
+                        println!("  Claim override (--allow-stale-release): {}", note);
                     }
                     CommandOutcome::ok()
                 }

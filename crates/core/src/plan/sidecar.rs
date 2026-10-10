@@ -162,6 +162,8 @@ pub struct DerivedFeature {
     #[serde(default)]
     pub claimed_by: Option<String>,
     #[serde(default)]
+    pub claim_override: Option<String>,
+    #[serde(default)]
     pub claimed_at: Option<u64>,
 }
 
@@ -189,6 +191,7 @@ impl Default for DerivedFeature {
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
         }
     }
@@ -214,6 +217,7 @@ impl DerivedFeature {
             review_head_sha: feature.review_head_sha.clone(),
             claimed_by: feature.claimed_by.clone(),
             claimed_at: feature.claimed_at,
+            claim_override: feature.claim_override.clone(),
         }
     }
 
@@ -239,6 +243,7 @@ impl DerivedFeature {
         feature.review_head_sha = self.review_head_sha;
         feature.claimed_by = self.claimed_by;
         feature.claimed_at = self.claimed_at;
+        feature.claim_override = self.claim_override;
     }
 }
 

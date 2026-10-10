@@ -319,6 +319,7 @@
         Feature {
             id: id.to_string(),
             claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
             claimed_at: Some(claimed_at),
             dependencies: Vec::new(),
             ..work_feature()

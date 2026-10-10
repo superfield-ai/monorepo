@@ -84,6 +84,8 @@ fn cmd_select_next_claim_advances_proposed_to_in_progress() {
                 allow_dirty: false,
 
                 claim: true,
+
+                allow_stale_release: false,
             },
             Some("agent-1"),
             1_000,
@@ -122,6 +124,8 @@ fn cmd_select_next_claim_does_not_regress_a_coded_feature() {
                 allow_dirty: false,
 
                 claim: true,
+
+                allow_stale_release: false,
             },
             Some("agent-1"),
             1_000,
@@ -219,6 +223,7 @@ fn cmd_claim_takes_the_feature_named_rather_than_the_one_next_in_line() {
         Commands::Claim {
             id: "b".to_string(),
             peers: Vec::new(),
+            allow_stale_release: false,
         },
         Some("agent-1"),
         1_000,
@@ -256,6 +261,7 @@ fn cmd_claim_refuses_a_feature_another_session_still_holds() {
         Commands::Claim {
             id: "a".to_string(),
             peers: Vec::new(),
+            allow_stale_release: false,
         },
         Some("agent-2"),
         1_000 + 600,
@@ -292,6 +298,7 @@ fn cmd_claim_refreshes_the_callers_own_lease() {
         Commands::Claim {
             id: "a".to_string(),
             peers: Vec::new(),
+            allow_stale_release: false,
         },
         Some("agent-1"),
         1_000 + 3_600,
@@ -318,6 +325,7 @@ fn cmd_claim_refuses_finished_work() {
         Commands::Claim {
             id: "a".to_string(),
             peers: Vec::new(),
+            allow_stale_release: false,
         },
         Some("agent-1"),
         1_000,
@@ -498,6 +506,8 @@ fn cmd_select_next_without_claim_never_mutates() {
                 allow_dirty: false,
 
                 claim: false,
+
+                allow_stale_release: false,
             },
             Some("agent-1"),
             1_000,
@@ -560,6 +570,8 @@ fn cmd_select_batch_claim_claims_only_the_primary() {
                 claim: true,
 
                 explain: false,
+
+                allow_stale_release: false,
             },
             Some("agent-1"),
             1_000,
@@ -713,6 +725,7 @@ fn two_anonymous_callers_on_one_node_do_not_inherit_each_others_claim() {
         Commands::Claim {
             id: "a".into(),
             peers: Vec::new(),
+            allow_stale_release: false,
         },
         Some(w2.as_str()),
         1_100,
@@ -743,6 +756,7 @@ fn two_anonymous_callers_on_one_node_do_not_inherit_each_others_claim() {
         Commands::Claim {
             id: "a".into(),
             peers: Vec::new(),
+            allow_stale_release: false,
         },
         Some(w1.as_str()),
         1_100,

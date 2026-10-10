@@ -796,6 +796,7 @@
             mergeable: false,
             branch_behind: false,
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
             ci_interrupted: false,

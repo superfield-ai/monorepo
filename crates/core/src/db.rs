@@ -1179,6 +1179,7 @@ impl Database {
             priority_rank: 0,
             barriers: Vec::new(),
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
             ci_interrupted: false,

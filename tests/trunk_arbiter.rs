@@ -311,6 +311,7 @@ fn arbiter_unreachable_lands_the_merge_locally_and_other_work_proceeds() {
             Commands::Claim {
                 id: "r".to_string(),
                 peers: Vec::new(),
+                allow_stale_release: false,
             },
             Some("tester"),
             1000,
