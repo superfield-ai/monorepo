@@ -1,11 +1,13 @@
-//! Platform development server. The API edge runs on melt-http. It spawns a Git worker as a
-//! separate process and reaches it over melt-quic with mutual TLS. The worker holds no token.
+//! Platform development server. The API edge runs on melt-http. It serves TLS from a configured certificate,
+//! or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
+//! over melt-quic with mutual TLS. The worker holds no token.
 
 mod billing;
 mod claims;
 mod discovery;
 mod edge;
 mod keys;
+mod listen;
 mod moves;
 mod pairing;
 mod payments;
@@ -223,12 +225,9 @@ async fn run_api() -> BoxResult<()> {
     if token.len() < 32 {
         return Err("PLATFORM_TOKEN must be at least 32 characters".into());
     }
-    let bind: SocketAddr = std::env::var("PLATFORM_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8080".into())
-        .parse()?;
-    if !bind.ip().is_loopback() {
-        return Err("this development server only binds to loopback".into());
-    }
+    // The listener and its TLS settings are checked whole before anything binds. A network address
+    // without a certificate is refused here.
+    let listen = listen::from_env()?;
     git_backend_path().await?;
     data_root().await?;
     pairing::ttl_from_env()?;
@@ -236,15 +235,20 @@ async fn run_api() -> BoxResult<()> {
     let cli_release = release::Release::from_env()?.map(Arc::new);
     // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
     // take it between a choice and a bind.
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let listener = tokio::net::TcpListener::bind(listen.bind).await?;
     let bound = listener.local_addr()?;
+    let scheme = listen.scheme();
     // Pairing URLs are built on this origin. Behind a proxy, set it to the public one.
     let origin =
-        std::env::var("PLATFORM_PUBLIC_ORIGIN").unwrap_or_else(|_| format!("http://{bound}"));
+        std::env::var("PLATFORM_PUBLIC_ORIGIN").unwrap_or_else(|_| format!("{scheme}://{bound}"));
     if !(origin.starts_with("http://") || origin.starts_with("https://")) || origin.ends_with('/') {
         return Err(
             "PLATFORM_PUBLIC_ORIGIN must be an http(s) origin with no trailing slash".into(),
         );
+    }
+    // A server that serves TLS itself never hands out a plain origin.
+    if listen.tls.is_some() && !origin.starts_with("https://") {
+        return Err("PLATFORM_PUBLIC_ORIGIN must be https when the edge serves TLS".into());
     }
 
     let pki = pki::generate()?;
@@ -311,9 +315,13 @@ async fn run_api() -> BoxResult<()> {
         release: cli_release,
         verifier: verifier.clone(),
     });
-    let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
-    // The ready line. It carries the bound address, so a caller that asked for port 0 learns the port.
-    println!("platform development server listening on http://{bound}");
+    let mut server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
+    if let Some(tls) = listen.tls {
+        server = server.tls(tls);
+    }
+    // The ready line. It carries the scheme and the bound address, so a caller that asked for port 0
+    // learns the port.
+    println!("platform development server listening on {scheme}://{bound}");
     // Holding `stdin` open keeps the worker alive. Dropping it when this process exits stops the worker.
     let _keep = stdin;
     server
