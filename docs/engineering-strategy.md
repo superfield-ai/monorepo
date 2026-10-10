@@ -242,6 +242,24 @@ The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests acr
 
 A CI pass now requires executed tests. `.forgectl.yaml` sets `ci.require_test_evidence: true`. It was set by `ci-require-test-evidence` after the first trunk run under `ci` recorded 992 collected and 992 executed. `check-merge-ready` refuses a feature whose CI result has no test report (`ci-report-missing`). It also refuses one whose report collected tests but executed none (`tests-did-not-execute`). A green exit code alone no longer passes the gate. Evidence stays advisory, because flowd runs under the developer's uid.
 
+Decided by the owner on 10 October 2026: each feature gets one CI run. Features merge serially. A branch that changes only documents runs a lighter docs profile. Before this decision, every branch ran the full `ci` command. That took about an hour under load, even for a branch that changed only Markdown. forgectl also runs CI again after every catch-up merge. A document branch cost as much as a code branch.
+
+The docs profile is the `ci.profiles` entry named `docs` in `.forgectl.yaml`. It was set by `ci-docs-only-profile`, on the model of ctl's profile of the same name. forgectl reads the profile list from trunk. A branch cannot lighten its own gate. The profile applies when every path the branch changes against trunk matches one of its `when_only` globs:
+
+- `**/*.md`, which is any Markdown file anywhere.
+- `docs/**`, `melt/docs/**`, `platform/docs/**`, `ccsd/docs/**`, `crates/sharp/docs/**`, `studio/docs/**`, and `wham/docs/**`.
+
+`crates/fastenv/docs/**` is left out on purpose. fastenv's tests embed a JSON file from it. Its Markdown is still covered by `**/*.md`. A branch that changes any other path runs the full `ci` command. An empty diff runs the full command too. forgectl records the profile that ran on the CI result.
+
+The docs profile runs `bash scripts/ci-gates.sh docs`:
+
+- Every file check that `fast` runs, each with its selftest. These are product dependency boundaries, licensing, coverage truth, prettier on Markdown, doc conformance, the CCSD design findings, Melt doc authority, and the seccomp profile.
+- `melt check`.
+- The tests whose code embeds a document with `include_str!`. `cargo test -p melt-cli` covers Melt's conformance ledger and its pull request template. Platform's vendor guard covers `platform/docs/billing.md`. The step fails when the set of Rust files that embed a document changes. A new reader must be added to the docs mode first.
+- A test report. `ci/write-test-report.py --checks N` adds the N checks the mode ran to the cargo test counts. Each check counts as collected and as executed. The first local run, on 10 October 2026, counted 18 checks and 70 tests. It reported 88 collected and 88 executed.
+
+The docs profile skips rustfmt, clippy, `cargo check`, and the integration tests. No Rust source changed on such a branch. Those steps would give the same answer as on trunk. `require_test_evidence` still holds. A docs run that writes no report is refused with `ci-report-missing`, the same as a full run.
+
 ### Roles
 
 Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: CI, the forgectl review verdict, and `merge-feature` decide what lands. The coordinator merges any feature that passes them, locally with `--no-push`. The coordinator does not hand-write feature code. It picks a feature, has `workctl work` develop it, reads the agent's reply, then checks merge readiness and merges. The owner's role is limited to three things:
