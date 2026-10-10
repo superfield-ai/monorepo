@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chord_server_rs::pin::verify_contract_pin;
 use chord_server_rs::server::{serve, BuildOpts};
 use serde_json::Value;
 
@@ -47,6 +48,11 @@ async fn main() {
         .unwrap_or_else(|_| root.join("examples").join("markdown-editor"));
 
     let chord_dir = root.join("chord");
+    // Serve only the pinned runtimeVersion 1 contract. A drifted chord/
+    // directory stops the boot with the reason.
+    if let Err(err) = verify_contract_pin(&chord_dir) {
+        panic!("chord/ does not match its runtimeVersion 1 pin: {err}");
+    }
     let schema_json = read_json(&chord_dir.join("schema.json"));
     let capabilities_json = read_json(&chord_dir.join("capabilities.json"));
 

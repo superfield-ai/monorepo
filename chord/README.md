@@ -17,10 +17,26 @@ machine-checkable. Implementation lives elsewhere (see below).
 | `capabilities.json` | The **normative** capability registry: every capability token mapped to its `effect`, `requiredAuthority`, and `privileged` flag, versioned by `registryVersion`. Promoted to normative in this refactor (decision D1). |
 | `frames.md` | The transport / frame protocol: JSON text frames over WebSocket — framework frames (authoritative session core) and studio frames (additive tooling extension), plus server-stamped identity and token gating. |
 | `conformance/VECTOR-FORMAT.md` | The frozen `(spec → expected-observation)` golden-vector format: the semantic field skeleton every vector uses, the never-literal rule (no DOM/pixels), and the accept/reject + diagnostic-kind + accessibility + capability-intent + propagation assertion classes. |
+| `conformance/vectors/verdict/` | The four frozen verdict vectors: `accept`, `missing-version`, `wrong-version`, and `unknown-component`. |
+| `runtime-v1.pin.json` | The pin for `runtimeVersion` 1. It names every normative file here with its SHA-256 digest. It also records `runtimeVersion` and `registryVersion`. |
 
 The prose specification (`docs/protocol.md`) remains the human-readable normative
 document; the artifacts here are its machine-checkable projections and MUST stay
 reconciled with it.
+
+## The pin
+
+`runtime-v1.pin.json` freezes `runtimeVersion` 1 inside the monorepo.
+Every file in this directory is normative except the two `README.md` files and `REFACTOR-PLAN.md`.
+The pin must name each normative file.
+A change to a pinned file is a contract change.
+Make it on purpose, and update the digest in the same commit.
+
+`chord-server-rs` checks the pin in CI with `tests/contract_pin.rs`.
+That check fails on an edited file, a missing file, or a file the pin does not name.
+It also fails when `schema.json` allows any `runtimeVersion` other than `"1"`.
+It also fails when `capabilities.json` declares a different `registryVersion`.
+The server refuses to boot on a contract that does not match the pin.
 
 ## Who consumes it
 

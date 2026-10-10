@@ -11,10 +11,12 @@
 # image's own inner dockerd (ci/docker-entrypoint.sh).
 #
 # `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
-# anomaly/. Those tests never skip: Postgres comes from melt-runtime's testpg on
+# anomaly/, plus studio/chord-server-rs. chord-server-rs grades the pinned Chord
+# contract and its four frozen verdict vectors. It needs no database and has no
+# skipped test. Those tests never skip: Postgres comes from melt-runtime's testpg on
 # Docker, CCSD and sf are built by cargo inside the run, and Chromium comes from
 # CDP_CHROME_BIN. A missing Docker, Postgres, or Chromium is a test failure.
-# The older Forge crates (crates/*, wham, studio) are left out of `ci` on
+# The older Forge crates (crates/*, wham) are left out of `ci` on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
@@ -89,6 +91,8 @@ root = meta["workspace_root"]
 for p in meta["packages"]:
     rel = os.path.relpath(p["manifest_path"], root)
     if rel.split(os.sep)[0] in ("platform", "melt", "ccsd", "anomaly"):
+        print(p["name"])
+    elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
         print(p["name"])
 ')
   if [ "${#packages[@]}" -eq 0 ]; then
