@@ -1,6 +1,7 @@
 //! Platform development server. The API edge runs on melt-http. It spawns a Git worker as a
 //! separate process and reaches it over melt-quic with mutual TLS. The worker holds no token.
 
+mod backup;
 mod billing;
 mod claims;
 mod discovery;
@@ -60,6 +61,10 @@ async fn main() -> BoxResult<()> {
         Some("prices") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             billing::run_prices(&args).map_err(Into::into)
+        }
+        Some(cmd @ ("backup" | "restore")) => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
         }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();

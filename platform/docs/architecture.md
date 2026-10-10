@@ -49,6 +49,29 @@ This is Platform policy, decided for the `platform-tenant-git-ingress` feature. 
 7. **A refusal reveals nothing.** A request for a repository outside the caller's tenant answers `404 not found`, byte for byte the same answer as a repository that does not exist. A create under another tenant's ID answers `404` too, before any lookup.
 8. **The development space.** A token minted with the bootstrap token (`POST /v1/tokens`) has no tenant. It reaches only repositories that have no tenant, whose owner is any safe name that is not shaped like a UUID. UUID-shaped owners are reserved for tenants. An agent session never reaches the development space, and a development token never reaches a tenant. Repositories created through the bootstrap path before tenants existed stay in the development space. `tests/git_roundtrip.sh` runs entirely there. Without a database there are no tenants, so only the development space exists.
 
+## Repository backup and restore
+
+Decided for the `platform-git-backup-restore` feature. The code is `src/backup.rs`.
+
+**The choice is `git bundle`, one per repository.** A bundle is Git's own transfer format. It holds refs and the objects they reach, not the files of the store. A filesystem snapshot would copy the worker's on-disk layout. The on-disk Git store is a development bridge. The strategy names versioned code in the store as a hard part ("Buy versus build", step 3). Repositories will move there later. A bundle depends on the old layout only to find each repository at `repos/<owner>/<name>.git`. The backup runs the same `git` binary the worker already runs. The strategy still lists the `git` binary under "Not yet settled".
+
+**Consistency.** Pushes may run during a backup. Git resolves each ref once. It then packs exactly the objects those values reach. A push writes its objects before it moves a ref. So every ref in a bundle has its complete history. Each ref is read at its own moment. Two refs moved by one push may land on different sides of the backup point. A clone gives the same guarantee. Each repository has its own backup point. There is no single point across repositories.
+
+**What a backup holds.** A backup directory holds `repos/<owner>/<name>.bundle` for each repository with refs. It also holds `manifest.json`, written last. The manifest names every repository, its `HEAD`, its refs, and the SHA-256 of its bundle. Its refs come from the bundle itself. A repository with no refs gets a manifest entry and no bundle. A backup with no manifest is incomplete. Restore refuses it.
+
+**Failure is never success.** The backup command exits non-zero on any failure. It then writes no manifest. It refuses an output directory that already holds files. It refuses anything under `repos/` that is not a repository. No repository is skipped in silence. Restore checks every repository in a staging directory first. It checks the bundle's SHA-256 against the manifest. It fetches the bundle, which checks every object and each ref's history. It compares the restored refs with the manifest. It runs `git fsck --full`. One failure fails the whole restore. Nothing is then placed. Restore never overwrites a repository that exists.
+
+**Scope.** The backup covers repositories only. With `PLATFORM_DB_*` set, the registry, tenants, and billing live in Postgres. Back up the database with Postgres tooling. A repository is served only when its registry row and its directory both exist. The data directory also holds `signing.key` and the audit key. This command does not copy them.
+
+**Operator steps.**
+
+1. Back up while the server runs. Set `PLATFORM_DATA_DIR` to the live data directory. Run `superfield-platform backup <dir>`. `<dir>` must be absent or empty.
+2. Treat the backup as good only when the command exits zero. It prints `backup complete: <n> repositories in <dir>`. Any other outcome is a failed backup.
+3. Copy `<dir>` off the host. Keep `manifest.json` with the bundles.
+4. To restore, set `PLATFORM_DATA_DIR` to a fresh data directory. No server may run on it yet. Run `superfield-platform restore <dir>`.
+5. Treat the restore as good only when the command exits zero. It prints `restore complete: <n> repositories into <data dir>/repos`. Any other outcome placed nothing.
+6. With a database, restore it from its own backup. Then start the server on the restored data directory.
+
 ## Integration contracts
 
 | Capability | Platform sends | System returns |
