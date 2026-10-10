@@ -5,6 +5,16 @@ exclude = ["crates/flowd-proto-http"]
 # (forgectl, workctl, flowd), not just the root package. See AGENTS.md.
 default-members = [".", "workctl", "crates/flowd"]
 
+# `dev-profile-trims-debug-info`: with the default `debug = 2` every test
+# executable here was ~207 MB, 158 MB of it DWARF, across 1064 executables
+# (66 GB of target/debug), and linking two of them at once sat at the 4 GB
+# CI container ceiling. Line tables keep file:line in backtraces; the type
+# and variable information nobody reads in CI is dropped. `profile.test`
+# inherits this. `tests/debug_info_budget.rs` refuses a build that grows it
+# back.
+[profile.dev]
+debug = "line-tables-only"
+
 [package]
 name = "forgectl"
 version = "0.2.0"
