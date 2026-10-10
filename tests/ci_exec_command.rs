@@ -1042,6 +1042,107 @@ fn two_concurrent_runs_from_different_checkouts_keep_separate_partitions_and_ver
     let _ = std::fs::remove_dir_all(&cache_root);
 }
 
+/// `ci-target-cache-serves-stale-builds-across-worktrees`: with no key at
+/// all, a mount under the container working tree is still served per
+/// checkout — two simultaneous runs from different checkouts each see only
+/// their own `/workspace/target` marker — while a mount outside the working
+/// tree is shared, and both runs see each other's marker there. The run's
+/// evidence names the partitions. Defeat: serve every mount from one
+/// partition and the first assertion fails with the other checkout's marker.
+#[test]
+fn an_unkeyed_target_under_the_workdir_is_per_checkout_while_an_outside_cache_is_shared() {
+    if skip_without_docker() {
+        return;
+    }
+    let cache_root = scratch("default-partition-cache-root");
+    let nodes = [Node::new("default-a"), Node::new("default-b")];
+    let step = |tag: &str| {
+        format!(
+            "name: ci\nsteps:\n  - id: gates\n    cache:\n      - name: target\n        paths: [/workspace/target]\n      - name: shared\n        paths: [/cache]\n    run: >-\n      touch /workspace/target/mine-{tag} && touch /cache/mine-{tag} && sleep 3 &&\n      test -e /workspace/target/mine-{tag} &&\n      if ls /workspace/target | grep -v mine-{tag} | grep -q .; then exit 7; fi &&\n      ls /cache | grep -v mine-{tag} | grep -q . || exit 8\n"
+        )
+    };
+    let definitions = [step("a"), step("b")];
+    let mut handles = Vec::new();
+    for (node, definition) in nodes.iter().zip(definitions.iter()) {
+        let head = node.head();
+        let definition = definition.clone();
+        let cache_root = cache_root.clone();
+        let root = node.root.clone();
+        let xdg = node.xdg_config_home.clone();
+        handles.push(std::thread::spawn(move || {
+            let view = Node {
+                root,
+                xdg_config_home: xdg,
+            };
+            let out = view.ci_exec(
+                &definition,
+                &[
+                    "--sha",
+                    &head,
+                    "--step",
+                    "-",
+                    "--image",
+                    TEST_IMAGE,
+                    "--cache-root",
+                    cache_root.to_str().unwrap(),
+                    "--json",
+                ],
+            );
+            std::mem::forget(view);
+            (stdout(&out), stderr(&out))
+        }));
+    }
+    let outcomes: Vec<(String, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    for (stdout, stderr) in &outcomes {
+        let report: serde_json::Value = serde_json::from_str(stdout).unwrap_or_else(|e| {
+            panic!("report is not json ({e}): stdout={stdout} stderr={stderr}")
+        });
+        assert_eq!(
+            report["conclusion"], "success",
+            "exit 7 = saw the other checkout's target, exit 8 = did not see the shared marker: \
+             stdout={stdout} stderr={stderr}"
+        );
+        // AC4: the evidence names the partitions this run was served from.
+        let partitions = report["cost"]["cache_partitions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no cache_partitions in evidence: {report}"));
+        assert!(
+            partitions
+                .iter()
+                .any(|p| p.as_str().unwrap_or("").starts_with("target=")
+                    && p.as_str().unwrap_or("").contains("checkout-")),
+            "{partitions:?}"
+        );
+        assert!(
+            partitions
+                .iter()
+                .any(|p| p.as_str().unwrap_or("").starts_with("shared=")
+                    && !p.as_str().unwrap_or("").contains("checkout-")),
+            "{partitions:?}"
+        );
+    }
+    // On disk: two target partitions with one marker each, one shared
+    // directory with both markers.
+    let mut target_markers = Vec::new();
+    let mut shared_markers = Vec::new();
+    for entry in walkdir(&cache_root) {
+        let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.starts_with("mine-") {
+            continue;
+        }
+        if entry.to_string_lossy().contains("/target/") {
+            target_markers.push(entry.clone());
+        } else {
+            shared_markers.push(entry.clone());
+        }
+    }
+    assert_eq!(target_markers.len(), 2, "{target_markers:?}");
+    assert_ne!(target_markers[0].parent(), target_markers[1].parent());
+    assert_eq!(shared_markers.len(), 2, "{shared_markers:?}");
+    assert_eq!(shared_markers[0].parent(), shared_markers[1].parent());
+    let _ = std::fs::remove_dir_all(&cache_root);
+}
+
 fn walkdir(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {

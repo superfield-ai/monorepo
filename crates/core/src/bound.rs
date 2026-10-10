@@ -146,6 +146,8 @@ pub struct RanStep {
     /// §4's literal shape, same justification as the deviation documented
     /// above).
     pub failed_command: Option<String>,
+    /// The cache partitions flowd served this step from, `<name>=<dir>`.
+    pub cache_partitions: Vec<String>,
 }
 
 /// A policy refusal — `docs/technical/daemon.md` §4's `refused` response.
@@ -295,6 +297,11 @@ pub mod wire {
             container_bytes: Option<u64>,
             #[serde(default)]
             failed_command: Option<String>,
+            /// `ci-target-cache-serves-stale-builds-across-worktrees`: one
+            /// `<name>=<partition>` per cache mount, the host directory
+            /// (relative to the cache root) the step was served from.
+            #[serde(default)]
+            cache_partitions: Vec<String>,
         },
         /// §4, unchanged.
         Error { error_kind: String, message: String },
@@ -798,6 +805,7 @@ pub fn run_step(
             duration_ms,
             container_bytes,
             failed_command,
+            cache_partitions,
         } => Ok(RanStep {
             exit_code,
             stdout,
@@ -805,6 +813,7 @@ pub fn run_step(
             duration_ms,
             container_bytes,
             failed_command,
+            cache_partitions,
         }),
         wire::RunStepResponse::WouldRun { .. } => Err(BoundError::Protocol(
             "flowd answered would_run to a request that did not set dry_run".to_string(),
@@ -1194,6 +1203,7 @@ mod tests {
                 duration_ms: 42,
                 container_bytes: Some(1024),
                 failed_command: None,
+                cache_partitions: Vec::new(),
             }
         });
         let sandbox = SandboxConfig {
@@ -1378,6 +1388,7 @@ mod tests {
             duration_ms: 1,
             container_bytes: None,
             failed_command: None,
+            cache_partitions: Vec::new(),
         });
         let sandbox = SandboxConfig {
             image: "ci:1".to_string(),

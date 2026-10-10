@@ -223,6 +223,40 @@ fn sanitize(segment: &str) -> String {
     }
 }
 
+/// What [`prepare_mounts_in`] decided: the `-v` arguments, the warnings, and
+/// one `<name>=<partition>` line per mount naming the host directory (relative
+/// to `cache_root`) the mount was served from — recorded in the run's
+/// evidence so a verdict can be traced to the build directory it used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreparedMounts {
+    pub docker_args: Vec<String>,
+    pub warnings: Vec<String>,
+    pub partitions: Vec<String>,
+}
+
+/// The token a key carries when it already partitions itself per checkout.
+const CHECKOUT_TOKEN: &str = "${{ checkout }}";
+
+/// Does this mount live inside the container's working tree? A path under
+/// `container_workdir` (`/workspace/target`, say) is the checkout's own
+/// build state, which cargo judges fresh by comparing against the checkout's
+/// source mtimes. Every checkout is mounted at the same container path, so a
+/// shared partition lets one checkout's artifact pass as another's
+/// (`ci-target-cache-serves-stale-builds-across-worktrees`: a run linked
+/// trunk's crate and failed to compile against its own source; the same
+/// mechanism can produce a false green). Such a mount is therefore
+/// partitioned per checkout by default. A mount outside the working tree
+/// (`/usr/local/cargo/registry`) is content-addressed by its owner and stays
+/// shared.
+pub fn mount_is_in_workdir(mount: &CacheMount, container_workdir: &str) -> bool {
+    let root = container_workdir.trim_end_matches('/');
+    !root.is_empty()
+        && mount
+            .paths
+            .iter()
+            .any(|p| p == root || p.starts_with(&format!("{root}/")))
+}
+
 /// `mounts`, resolved against `workdir` and turned into `-v host:container`
 /// `docker run` flags — plus a warning for any mount this could not prepare.
 ///
@@ -245,6 +279,22 @@ pub fn prepare_mounts(
     mounts: &[CacheMount],
     workdir: &Path,
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    let prepared = prepare_mounts_in(cache_root, step_id, mounts, workdir, "")?;
+    Ok((prepared.docker_args, prepared.warnings))
+}
+
+/// [`prepare_mounts`], with the container path the working tree is mounted
+/// at: a mount under it is served from a per-checkout partition unless its
+/// key already carries `${{ checkout }}` (which partitions it the same way,
+/// once). Pass `""` to disable the rule (an unconfined caller has no
+/// container path).
+pub fn prepare_mounts_in(
+    cache_root: &Path,
+    step_id: &str,
+    mounts: &[CacheMount],
+    workdir: &Path,
+    container_workdir: &str,
+) -> Result<PreparedMounts, String> {
     // Every key is read before any directory is made: a refusal leaves no
     // half-prepared partition set behind.
     let mut resolved = Vec::with_capacity(mounts.len());
@@ -253,24 +303,33 @@ pub fn prepare_mounts(
             .map_err(|why| format!("cache '{}': {why}", mount.name))?;
         resolved.push((mount, resolved_key));
     }
-    let mut docker_args = Vec::new();
-    let mut warnings = Vec::new();
+    let mut prepared = PreparedMounts::default();
     for (mount, resolved_key) in resolved {
-        let base = host_dir(cache_root, step_id, &mount.name, &resolved_key);
+        let mut base = host_dir(cache_root, step_id, &mount.name, &resolved_key);
+        if mount_is_in_workdir(mount, container_workdir) && !mount.key.contains(CHECKOUT_TOKEN) {
+            base = base.join(checkout_token(workdir));
+        }
+        prepared.partitions.push(format!(
+            "{}={}",
+            mount.name,
+            base.strip_prefix(cache_root).unwrap_or(&base).display()
+        ));
         for (index, container_path) in mount.paths.iter().enumerate() {
             let host_path = base.join(format!("p{index}"));
             if let Err(e) = std::fs::create_dir_all(&host_path) {
-                warnings.push(format!(
+                prepared.warnings.push(format!(
                     "cache '{}' path '{}' could not be prepared ({}): running without it",
                     mount.name, container_path, e
                 ));
                 continue;
             }
-            docker_args.push("-v".to_string());
-            docker_args.push(format!("{}:{}", host_path.display(), container_path));
+            prepared.docker_args.push("-v".to_string());
+            prepared
+                .docker_args
+                .push(format!("{}:{}", host_path.display(), container_path));
         }
     }
-    Ok((docker_args, warnings))
+    Ok(prepared)
 }
 
 #[allow(dead_code)]
@@ -589,5 +648,65 @@ mod tests {
             "a refused mount set must not leave partitions behind: {}",
             root.display()
         );
+    }
+
+    /// `ci-target-cache-serves-stale-builds-across-worktrees`: a mount under
+    /// the container working tree is partitioned per checkout by default; a
+    /// mount outside it is shared; a key that already carries the checkout
+    /// token is not partitioned twice.
+    #[test]
+    fn a_mount_inside_the_workdir_is_per_checkout_by_default_and_one_outside_is_shared() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-workdir-rule-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let a = root.join("checkout-a");
+        let b = root.join("checkout-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let cache_root = root.join("cache");
+        let mounts = vec![
+            mount("target", "", &["/workspace/target"]),
+            mount("registry", "", &["/usr/local/cargo/registry"]),
+            mount("keyed", "per-${{ checkout }}", &["/workspace/keyed"]),
+        ];
+        let from_a = prepare_mounts_in(&cache_root, "ci", &mounts, &a, "/workspace").unwrap();
+        let from_b = prepare_mounts_in(&cache_root, "ci", &mounts, &b, "/workspace").unwrap();
+        let part = |p: &PreparedMounts, name: &str| {
+            p.partitions
+                .iter()
+                .find(|l| l.starts_with(&format!("{name}=")))
+                .cloned()
+                .unwrap()
+        };
+        assert_ne!(
+            part(&from_a, "target"),
+            part(&from_b, "target"),
+            "{from_a:?}"
+        );
+        assert!(part(&from_a, "target").contains("checkout-"), "{from_a:?}");
+        assert_eq!(
+            part(&from_a, "registry"),
+            part(&from_b, "registry"),
+            "{from_a:?}"
+        );
+        assert_ne!(part(&from_a, "keyed"), part(&from_b, "keyed"));
+        assert_eq!(
+            part(&from_a, "keyed").matches("checkout-").count(),
+            1,
+            "a keyed mount is partitioned once, not twice: {}",
+            part(&from_a, "keyed")
+        );
+        assert_eq!(from_a.partitions.len(), 3);
+        for line in &from_a.partitions {
+            let rel = line.split_once('=').unwrap().1;
+            assert!(cache_root.join(rel).is_dir(), "{line}");
+        }
+        // Disabled rule (unconfined caller): nothing is partitioned by checkout.
+        let plain = prepare_mounts_in(&cache_root, "ci", &mounts[..1], &a, "").unwrap();
+        assert!(!part(&plain, "target").contains("checkout-"), "{plain:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
