@@ -56,6 +56,10 @@ bash tests/ccsd-design-findings-selftest.sh
 bash scripts/check-melt-doc-authority.sh
 bash tests/melt-doc-authority-selftest.sh
 
+step "ctl pin"
+# The pin parses, and the candidate rule holds on a synthetic tag set. It needs git only, never ctl.
+bash tests/ctl-pin-selftest.sh
+
 step "rustfmt"
 cargo fmt --all --check
 

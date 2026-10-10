@@ -1,0 +1,6 @@
+# The ctl release this repository's loop runs.
+# One line: the tag name, then the full commit SHA the tag points at.
+# scripts/ctl-pin.sh builds it into ~/tmp/ctl-pins/<tag>. It refuses a tag whose commit differs.
+# To move the pin, run `scripts/ctl-pin.sh --candidate`, edit the line below, then run `scripts/ctl-pin.sh`.
+# The rule and the history live in docs/engineering-strategy.md, "Running the loop unattended".
+v0.2.0 b9f52b80c6a61dbf432f04c7987d6bb639ed89ca

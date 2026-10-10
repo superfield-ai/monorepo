@@ -12,10 +12,11 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-Run every command from the repository root.
+Run every command from the repository root. The loop runs the pinned ctl release, never ctl's working build.
 
 ```sh
-export PATH=~/superfield/ctl/target/release:~/.bun/bin:$PATH
+bash scripts/ctl-pin.sh              # builds the tag in ctl.pin, prints the bin folder
+export PATH=~/tmp/ctl-pins/bin:~/.bun/bin:$PATH
 forgectl show-plan                   # what is ready, in pick order
 forgectl show-feature <id>           # criteria, test plan, handoff
 workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox --timeout 3600
@@ -37,6 +38,7 @@ docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1 -v "$PWD:$PWD" -w "$PW
   monorepo-ci bash scripts/ci-gates.sh ci
 ```
 
+- To move the ctl pin, follow "Pinned ctl build" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
