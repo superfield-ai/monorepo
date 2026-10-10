@@ -1,27 +1,29 @@
 //! Git-canonical object encoding and decoding.
 //!
 //! Sharp stores object payloads in their *inflated* canonical form — the bytes
-//! Git would compute its content-addressed hash over. This module owns the
-//! encoding rules so server CAS, client commit-builder, and Git import/export
-//! all share one source of truth.
+//! Git would compute its content-addressed hash over. This module is the one
+//! place Sharp turns its own types into those bytes and back, so server CAS,
+//! client commit-builder, and Git import/export share one source of truth.
 //!
-//! The canonical form Sharp hashes is:
-//!   `<kind> <decimal-size>\0<payload>`
+//! The codec itself is bought, not hand-written. gitoxide's `gix-object`
+//! encodes and decodes trees, commits, and tags. `gix-actor` parses and writes
+//! signature lines. `gix-hash` computes object ids. SHA-1 ids use `sha1dc`,
+//! the collision-detecting SHA-1 that Git itself uses. A payload that triggers
+//! collision detection is refused with [`GitCanonicalError::Hash`]. The
+//! decision and its deciding step are in `crates/sharp/docs/git-interop.md`,
+//! section "The Git codec".
 //!
-//! Where `<payload>` is one of:
-//!   - blob:    file contents verbatim
-//!   - tree:    sorted entry list, each `<mode> <name>\0<id-binary>`
-//!   - commit:  header lines + blank + message
-//!   - tag:     header lines + blank + message
+//! What stays here is Sharp's own model and policy: the [`TreeEntry`],
+//! [`CommitObject`], and [`TagObject`] types, the five tree modes Sharp
+//! accepts, and the refusal of tree names that hold `/` or NUL.
 //!
-//! Tree-entry sort is the famous "directory-sort" quirk: entries are sorted
-//! bytewise *as if every directory entry had a trailing `/`*, so `foo` (a
-//! directory) sorts after `foo.txt` (a file). Tests cover this.
-//!
-//! Ported from `sharp/packages/git-canonical/src/index.ts`.
+//! The canonical form Git hashes is `<kind> <decimal-size>\0<payload>`.
+//! Tree entries sort as if every directory name had a trailing `/`, so `foo`
+//! (a directory) sorts after `foo.txt` (a file). Tests cover this.
 
-use sha1::Sha1;
-use sha2::{Digest as _, Sha256};
+use gix_object::bstr::{BStr, ByteSlice};
+use gix_object::WriteTo as _;
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// Git object kinds.
@@ -47,12 +49,28 @@ impl ObjectKind {
     /// Parse a Git kind keyword.
     #[allow(clippy::should_implement_trait)] // returns Option, not a FromStr impl
     pub fn from_str(s: &str) -> Option<ObjectKind> {
-        match s {
-            "blob" => Some(ObjectKind::Blob),
-            "tree" => Some(ObjectKind::Tree),
-            "commit" => Some(ObjectKind::Commit),
-            "tag" => Some(ObjectKind::Tag),
-            _ => None,
+        gix_object::Kind::from_bytes(s.as_bytes())
+            .ok()
+            .map(ObjectKind::from_gix)
+    }
+
+    /// The gitoxide kind for this kind.
+    pub fn to_gix(self) -> gix_object::Kind {
+        match self {
+            ObjectKind::Blob => gix_object::Kind::Blob,
+            ObjectKind::Tree => gix_object::Kind::Tree,
+            ObjectKind::Commit => gix_object::Kind::Commit,
+            ObjectKind::Tag => gix_object::Kind::Tag,
+        }
+    }
+
+    /// The Sharp kind for a gitoxide kind.
+    pub fn from_gix(kind: gix_object::Kind) -> ObjectKind {
+        match kind {
+            gix_object::Kind::Blob => ObjectKind::Blob,
+            gix_object::Kind::Tree => ObjectKind::Tree,
+            gix_object::Kind::Commit => ObjectKind::Commit,
+            gix_object::Kind::Tag => ObjectKind::Tag,
         }
     }
 }
@@ -68,9 +86,14 @@ pub enum HashAlgo {
 impl HashAlgo {
     /// Length in bytes of an object id under this algorithm.
     pub fn hash_len(self) -> usize {
+        self.to_gix().len_in_bytes()
+    }
+
+    /// The gitoxide hash kind for this algorithm.
+    pub fn to_gix(self) -> gix_hash::Kind {
         match self {
-            HashAlgo::Sha1 => 20,
-            HashAlgo::Sha256 => 32,
+            HashAlgo::Sha1 => gix_hash::Kind::Sha1,
+            HashAlgo::Sha256 => gix_hash::Kind::Sha256,
         }
     }
 }
@@ -88,11 +111,38 @@ pub enum GitCanonicalError {
     ObjectIdLengthMismatch { field: &'static str },
     #[error("decode error: {0}")]
     Decode(String),
+    #[error("encode error: {0}")]
+    Encode(String),
+    #[error("hash refused: {0}")]
+    Hash(String),
     #[error("invalid hex: {0}")]
     Hex(String),
 }
 
 type Result<T> = std::result::Result<T, GitCanonicalError>;
+
+fn decode_err(what: &str, e: impl std::fmt::Display) -> GitCanonicalError {
+    GitCanonicalError::Decode(format!("{what}: {e}"))
+}
+
+fn encode_err(what: &str, e: impl std::fmt::Display) -> GitCanonicalError {
+    GitCanonicalError::Encode(format!("{what}: {e}"))
+}
+
+fn utf8(what: &str, bytes: &[u8]) -> Result<String> {
+    bytes
+        .to_str()
+        .map(str::to_string)
+        .map_err(|e| decode_err(what, format!("non-UTF-8: {e}")))
+}
+
+/// Raw bytes of an object id, checked against the algorithm's length.
+fn checked_oid(id: &[u8], algo: HashAlgo, field: &'static str) -> Result<gix_hash::ObjectId> {
+    if id.len() != algo.hash_len() {
+        return Err(GitCanonicalError::ObjectIdLengthMismatch { field });
+    }
+    gix_hash::ObjectId::try_from(id).map_err(|e| encode_err(field, e))
+}
 
 // ---------------------------------------------------------------------------
 // Hash
@@ -100,24 +150,13 @@ type Result<T> = std::result::Result<T, GitCanonicalError>;
 
 /// Compute the Git object ID for canonical-form bytes.
 ///
-/// Git hashes `"<kind> <decimal-size>\0<payload>"`.
-pub fn hash_object(kind: ObjectKind, payload: &[u8], algo: HashAlgo) -> Vec<u8> {
-    let header = format!("{} {}\0", kind.as_str(), payload.len());
-    match algo {
-        HashAlgo::Sha1 => {
-            use sha1::Digest as _;
-            let mut h = Sha1::new();
-            h.update(header.as_bytes());
-            h.update(payload);
-            h.finalize().to_vec()
-        }
-        HashAlgo::Sha256 => {
-            let mut h = Sha256::new();
-            h.update(header.as_bytes());
-            h.update(payload);
-            h.finalize().to_vec()
-        }
-    }
+/// Git hashes `"<kind> <decimal-size>\0<payload>"`. `gix-object` builds that
+/// header. SHA-1 runs through `sha1dc`, which refuses a payload that carries a
+/// known collision attack. That refusal is the only error.
+pub fn hash_object(kind: ObjectKind, payload: &[u8], algo: HashAlgo) -> Result<Vec<u8>> {
+    gix_object::compute_hash(algo.to_gix(), kind.to_gix(), payload)
+        .map(|id| id.as_slice().to_vec())
+        .map_err(|e| GitCanonicalError::Hash(e.to_string()))
 }
 
 /// Lowercase hex of an object id.
@@ -130,7 +169,13 @@ pub fn id_from_hex(s: &str) -> Result<Vec<u8>> {
     hex::decode(s).map_err(|e| GitCanonicalError::Hex(e.to_string()))
 }
 
-/// Constant-shape byte equality for two object ids.
+/// Byte equality for two object ids.
+///
+/// This is a plain compare. It makes no constant-time claim, on purpose.
+/// Object ids are public content addresses. Anyone holding the content can
+/// compute the id. A timing difference therefore leaks nothing secret. A
+/// constant-time compare belongs where a secret is compared, such as a token
+/// or a MAC. Sharp compares those elsewhere, never with this function.
 pub fn id_equal(a: &[u8], b: &[u8]) -> bool {
     a == b
 }
@@ -179,11 +224,17 @@ impl TreeMode {
         }
     }
 
-    /// Whether this entry sorts as a directory (trailing `/` appended).
-    ///
-    /// Matches the TS source: only mode `40000` is treated as dir-like.
-    fn is_dir_like(self) -> bool {
-        matches!(self, TreeMode::Directory)
+    /// The gitoxide entry mode for this mode.
+    fn to_gix(self) -> gix_object::tree::EntryMode {
+        use gix_object::tree::EntryKind;
+        match self {
+            TreeMode::Regular => EntryKind::Blob,
+            TreeMode::Executable => EntryKind::BlobExecutable,
+            TreeMode::Symlink => EntryKind::Link,
+            TreeMode::Gitlink => EntryKind::Commit,
+            TreeMode::Directory => EntryKind::Tree,
+        }
+        .into()
     }
 }
 
@@ -195,29 +246,15 @@ pub struct TreeEntry {
     pub id: Vec<u8>,
 }
 
-/// The name used for sorting: directory-like entries sort as if their name had
-/// a trailing `/`. This is what causes `foo` (dir) to sort after `foo.txt`.
-fn entry_sort_name(entry: &TreeEntry) -> Vec<u8> {
-    let mut bytes = entry.name.as_bytes().to_vec();
-    if entry.mode.is_dir_like() {
-        bytes.push(b'/');
-    }
-    bytes
-}
-
-/// Compare two entries per Git's tree-sort rule (bytewise, with the dir quirk).
-fn compare_tree_entries(a: &TreeEntry, b: &TreeEntry) -> std::cmp::Ordering {
-    entry_sort_name(a).cmp(&entry_sort_name(b))
-}
-
 /// Encode a tree payload (sorted entry list, `<mode> <name>\0<id-binary>`).
+///
+/// Sharp checks its own rules first: each id has the algorithm's length, and
+/// no name holds `/` or NUL. `gix-object` then sorts the entries in Git's
+/// order and writes them.
 pub fn encode_tree(entries: &[TreeEntry], algo: HashAlgo) -> Result<Vec<u8>> {
-    let mut sorted: Vec<&TreeEntry> = entries.iter().collect();
-    sorted.sort_by(|a, b| compare_tree_entries(a, b));
     let hash_len = algo.hash_len();
-
-    // Validate first (TS validates inside the sizing loop, before writing).
-    for e in &sorted {
+    let mut tree = gix_object::Tree::empty();
+    for e in entries {
         if e.id.len() != hash_len {
             return Err(GitCanonicalError::IdLengthMismatch {
                 got: e.id.len(),
@@ -227,50 +264,40 @@ pub fn encode_tree(entries: &[TreeEntry], algo: HashAlgo) -> Result<Vec<u8>> {
         if e.name.contains('\0') || e.name.contains('/') {
             return Err(GitCanonicalError::InvalidTreeName(e.name.clone()));
         }
+        tree.entries.push(gix_object::tree::Entry {
+            mode: e.mode.to_gix(),
+            filename: e.name.as_str().into(),
+            oid: gix_hash::ObjectId::try_from(e.id.as_slice())
+                .map_err(|e| encode_err("tree", e))?,
+        });
     }
-
-    let mut out = Vec::new();
-    for e in &sorted {
-        out.extend_from_slice(e.mode.as_str().as_bytes());
-        out.push(b' ');
-        out.extend_from_slice(e.name.as_bytes());
-        out.push(0);
-        out.extend_from_slice(&e.id);
-    }
+    tree.entries.sort();
+    let mut out = Vec::with_capacity(tree.size() as usize);
+    tree.write_to(&mut out).map_err(|e| encode_err("tree", e))?;
     Ok(out)
 }
 
 /// Decode a tree payload into its entries.
+///
+/// `gix-object` parses the payload. Sharp then refuses any mode outside its
+/// five, and any name that is not UTF-8.
 pub fn decode_tree(payload: &[u8], algo: HashAlgo) -> Result<Vec<TreeEntry>> {
-    let hash_len = algo.hash_len();
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off < payload.len() {
-        let nul = payload[off..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|p| off + p)
-            .ok_or_else(|| {
-                GitCanonicalError::Decode("decodeTree: missing null terminator".into())
-            })?;
-        let header = std::str::from_utf8(&payload[off..nul])
-            .map_err(|e| GitCanonicalError::Decode(format!("decodeTree: non-UTF-8 header: {e}")))?;
-        let space = header.find(' ').ok_or_else(|| {
-            GitCanonicalError::Decode("decodeTree: missing space in header".into())
-        })?;
-        let mode_str = &header[..space];
-        let mode = TreeMode::from_str(mode_str).ok_or_else(|| {
-            GitCanonicalError::Decode(format!("decodeTree: invalid mode {mode_str}"))
-        })?;
-        let name = header[space + 1..].to_string();
-        if nul + 1 + hash_len > payload.len() {
-            return Err(GitCanonicalError::Decode("decodeTree: truncated id".into()));
-        }
-        let id = payload[nul + 1..nul + 1 + hash_len].to_vec();
-        out.push(TreeEntry { mode, name, id });
-        off = nul + 1 + hash_len;
-    }
-    Ok(out)
+    let tree = gix_object::TreeRef::from_bytes(payload, algo.to_gix())
+        .map_err(|e| decode_err("decodeTree", e))?;
+    let mut mode_buf = Default::default();
+    tree.entries
+        .iter()
+        .map(|e| {
+            let mode_str = e.mode.as_bytes(&mut mode_buf).to_string();
+            let mode = TreeMode::from_str(&mode_str)
+                .ok_or_else(|| decode_err("decodeTree", format!("invalid mode {mode_str}")))?;
+            Ok(TreeEntry {
+                mode,
+                name: utf8("decodeTree: name", e.filename)?,
+                id: e.oid.as_bytes().to_vec(),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +316,9 @@ pub struct CommitPerson {
 }
 
 /// A header preserved verbatim (gpgsig, mergetag, encoding, …).
+///
+/// `value` holds the header's lines joined by `\n`, without the final line
+/// terminator. Continuation spaces are removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtraHeader {
     pub name: String,
@@ -302,156 +332,117 @@ pub struct CommitObject {
     pub parents: Vec<Vec<u8>>,
     pub author: CommitPerson,
     pub committer: CommitPerson,
-    /// Optional headers preserved verbatim (gpgsig, mergetag, encoding, …).
+    /// Optional headers preserved verbatim (gpgsig, mergetag, encoding, …),
+    /// in the order they appear after `committer`.
     pub extra_headers: Vec<ExtraHeader>,
     pub message: String,
 }
 
-fn encode_person(p: &CommitPerson) -> String {
-    format!("{} {} {}", p.name_and_email, p.timestamp, p.timezone)
+/// Write a person as a Git signature line, `Name <email> <unix-ts> <tz>`.
+///
+/// `gix-actor` parses the assembled line and writes it back. That refuses a
+/// person with no `<email>`, or with `<`, `>`, or a newline inside a token.
+fn encode_person(p: &CommitPerson, field: &str) -> Result<Vec<u8>> {
+    let raw = format!("{} {} {}", p.name_and_email, p.timestamp, p.timezone);
+    let sig =
+        gix_actor::SignatureRef::from_bytes(raw.as_bytes()).map_err(|e| encode_err(field, e))?;
+    let mut out = Vec::with_capacity(sig.size());
+    sig.write_to(&mut out).map_err(|e| encode_err(field, e))?;
+    Ok(out)
 }
 
-/// Parse `"Name <email> <unix-ts> <tz>"`: the last two whitespace-separated
-/// tokens are timestamp and timezone; everything else is the name+email.
-fn parse_person(s: &str) -> CommitPerson {
-    let last_sp = s.rfind(' ');
-    match last_sp {
-        None => CommitPerson {
-            name_and_email: s.to_string(),
-            timestamp: 0,
-            timezone: String::new(),
-        },
-        Some(last_sp) => {
-            let tz = s[last_sp + 1..].to_string();
-            let ts_and_rest = &s[..last_sp];
-            match ts_and_rest.rfind(' ') {
-                None => CommitPerson {
-                    name_and_email: String::new(),
-                    timestamp: ts_and_rest.parse().unwrap_or(0),
-                    timezone: tz,
-                },
-                Some(ts_sp) => {
-                    let ts = ts_and_rest[ts_sp + 1..].parse().unwrap_or(0);
-                    let name_and_email = ts_and_rest[..ts_sp].to_string();
-                    CommitPerson {
-                        name_and_email,
-                        timestamp: ts,
-                        timezone: tz,
-                    }
-                }
-            }
-        }
-    }
+/// Read a person from a parsed `gix-actor` signature.
+fn decode_person(sig: gix_actor::SignatureRef<'_>, what: &str) -> Result<CommitPerson> {
+    let name = utf8(what, sig.name)?;
+    let email = utf8(what, sig.email)?;
+    let timezone = sig
+        .time
+        .trim()
+        .rsplit_once(' ')
+        .map(|(_, tz)| tz.to_string())
+        .unwrap_or_default();
+    Ok(CommitPerson {
+        name_and_email: format!("{name} <{email}>"),
+        timestamp: sig.seconds(),
+        timezone,
+    })
 }
 
-/// Fold a multi-line header value per Git's rules: continuation lines are
-/// prefixed with a single space.
-fn fold_header_value(value: &str) -> String {
-    value.replace('\n', "\n ")
+/// A header value as `gix-object` writes it: every line ends with `\n`.
+fn header_value_for_write(value: &str) -> Cow<'_, BStr> {
+    Cow::Owned(format!("{value}\n").into())
 }
 
-fn unfold_header_value(value: &str) -> String {
-    value.replace("\n ", "\n")
+/// A header value as Sharp holds it: the final line terminator removed.
+///
+/// `gix-object` keeps the final `\n` on a multi-line value and drops it on a
+/// single-line value. Removing at most one `\n` from either gives one model.
+fn header_value_from_read(value: &BStr) -> &[u8] {
+    value.strip_suffix(b"\n").unwrap_or(value)
 }
 
 /// Encode a commit object into its canonical payload.
+///
+/// `gix-object` writes the headers in Git's order: `tree`, `parent`, `author`,
+/// `committer`, the extra headers in the order given, a blank line, then the
+/// message.
 pub fn encode_commit(c: &CommitObject, algo: HashAlgo) -> Result<Vec<u8>> {
-    let hash_len = algo.hash_len();
-    if c.tree.len() != hash_len {
-        return Err(GitCanonicalError::ObjectIdLengthMismatch { field: "tree" });
-    }
-    for p in &c.parents {
-        if p.len() != hash_len {
-            return Err(GitCanonicalError::ObjectIdLengthMismatch { field: "parent" });
-        }
-    }
-    let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("tree {}", id_hex(&c.tree)));
-    for p in &c.parents {
-        lines.push(format!("parent {}", id_hex(p)));
-    }
-    lines.push(format!("author {}", encode_person(&c.author)));
-    lines.push(format!("committer {}", encode_person(&c.committer)));
-    for h in &c.extra_headers {
-        lines.push(format!("{} {}", h.name, fold_header_value(&h.value)));
-    }
-    lines.push(String::new()); // blank line separating headers from message
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text.push_str(&c.message);
-    Ok(text.into_bytes())
+    let tree_hex = checked_oid(&c.tree, algo, "tree")?.to_string();
+    let parents_hex = c
+        .parents
+        .iter()
+        .map(|p| checked_oid(p, algo, "parent").map(|id| id.to_string()))
+        .collect::<Result<Vec<_>>>()?;
+    let author = encode_person(&c.author, "author")?;
+    let committer = encode_person(&c.committer, "committer")?;
+    let commit = gix_object::CommitRef {
+        tree: tree_hex.as_str().into(),
+        parents: parents_hex.iter().map(|p| p.as_str().into()).collect(),
+        author: author.as_bstr(),
+        committer: committer.as_bstr(),
+        encoding: None,
+        message: c.message.as_str().into(),
+        extra_headers: c
+            .extra_headers
+            .iter()
+            .map(|h| (h.name.as_str().into(), header_value_for_write(&h.value)))
+            .collect(),
+    };
+    let mut out = Vec::new();
+    commit
+        .write_to(&mut out)
+        .map_err(|e| encode_err("commit", e))?;
+    Ok(out)
 }
 
 /// Decode a commit payload into a [`CommitObject`].
-pub fn decode_commit(payload: &[u8]) -> Result<CommitObject> {
-    let text = std::str::from_utf8(payload)
-        .map_err(|e| GitCanonicalError::Decode(format!("decodeCommit: non-UTF-8: {e}")))?;
-    let idx = text.find("\n\n").ok_or_else(|| {
-        GitCanonicalError::Decode("decodeCommit: missing blank-line separator".into())
-    })?;
-    let header_block = &text[..idx];
-    let message = text[idx + 2..].to_string();
-
-    let mut headers: Vec<ExtraHeader> = Vec::new();
-    let mut cur: Option<ExtraHeader> = None;
-    for line in header_block.split('\n') {
-        if let Some(rest) = line.strip_prefix(' ') {
-            // continuation
-            let c = cur.as_mut().ok_or_else(|| {
-                GitCanonicalError::Decode(
-                    "decodeCommit: continuation line without preceding header".into(),
-                )
-            })?;
-            c.value.push('\n');
-            c.value.push_str(rest);
-        } else {
-            if let Some(c) = cur.take() {
-                headers.push(c);
-            }
-            let sp = line.find(' ').ok_or_else(|| {
-                GitCanonicalError::Decode(format!("decodeCommit: malformed header: {line:?}"))
-            })?;
-            cur = Some(ExtraHeader {
-                name: line[..sp].to_string(),
-                value: line[sp + 1..].to_string(),
-            });
-        }
+///
+/// An `encoding` header comes first among the extra headers, where Git
+/// writes it.
+pub fn decode_commit(payload: &[u8], algo: HashAlgo) -> Result<CommitObject> {
+    const WHAT: &str = "decodeCommit";
+    let c = gix_object::CommitRef::from_bytes(payload, algo.to_gix())
+        .map_err(|e| decode_err(WHAT, e))?;
+    let mut extra_headers = Vec::new();
+    if let Some(encoding) = c.encoding {
+        extra_headers.push(ExtraHeader {
+            name: "encoding".to_string(),
+            value: utf8(WHAT, encoding)?,
+        });
     }
-    if let Some(c) = cur.take() {
-        headers.push(c);
+    for (name, value) in &c.extra_headers {
+        extra_headers.push(ExtraHeader {
+            name: utf8(WHAT, name)?,
+            value: utf8(WHAT, header_value_from_read(value.as_ref()))?,
+        });
     }
-
-    let mut tree: Option<Vec<u8>> = None;
-    let mut parents: Vec<Vec<u8>> = Vec::new();
-    let mut author: Option<CommitPerson> = None;
-    let mut committer: Option<CommitPerson> = None;
-    let mut extra_headers: Vec<ExtraHeader> = Vec::new();
-    for h in headers {
-        match h.name.as_str() {
-            "tree" => tree = Some(id_from_hex(&h.value)?),
-            "parent" => parents.push(id_from_hex(&h.value)?),
-            "author" => author = Some(parse_person(&h.value)),
-            "committer" => committer = Some(parse_person(&h.value)),
-            _ => extra_headers.push(ExtraHeader {
-                name: h.name,
-                value: unfold_header_value(&h.value),
-            }),
-        }
-    }
-    let tree =
-        tree.ok_or_else(|| GitCanonicalError::Decode("decodeCommit: missing tree header".into()))?;
-    let author = author
-        .ok_or_else(|| GitCanonicalError::Decode("decodeCommit: missing author header".into()))?;
-    let committer = committer.ok_or_else(|| {
-        GitCanonicalError::Decode("decodeCommit: missing committer header".into())
-    })?;
     Ok(CommitObject {
-        tree,
-        parents,
-        author,
-        committer,
+        tree: c.tree().as_slice().to_vec(),
+        parents: c.parents().map(|p| p.as_slice().to_vec()).collect(),
+        author: decode_person(c.author().map_err(|e| decode_err(WHAT, e))?, WHAT)?,
+        committer: decode_person(c.committer().map_err(|e| decode_err(WHAT, e))?, WHAT)?,
         extra_headers,
-        message,
+        message: utf8(WHAT, c.message)?,
     })
 }
 
@@ -460,6 +451,9 @@ pub fn decode_commit(payload: &[u8]) -> Result<CommitObject> {
 // ---------------------------------------------------------------------------
 
 /// A decoded/decodable annotated tag object.
+///
+/// `message` holds everything after the blank line, including any signature
+/// block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagObject {
     pub object: Vec<u8>,
@@ -471,69 +465,49 @@ pub struct TagObject {
 
 /// Encode an annotated tag into its canonical payload.
 pub fn encode_tag(t: &TagObject, algo: HashAlgo) -> Result<Vec<u8>> {
-    if t.object.len() != algo.hash_len() {
-        return Err(GitCanonicalError::ObjectIdLengthMismatch { field: "object" });
-    }
-    let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("object {}", id_hex(&t.object)));
-    lines.push(format!("type {}", t.kind.as_str()));
-    lines.push(format!("tag {}", t.tag));
-    if let Some(tagger) = &t.tagger {
-        lines.push(format!("tagger {}", encode_person(tagger)));
-    }
-    lines.push(String::new());
-    let mut text = lines.join("\n");
-    text.push('\n');
-    text.push_str(&t.message);
-    Ok(text.into_bytes())
+    let target_hex = checked_oid(&t.object, algo, "object")?.to_string();
+    let tagger = t
+        .tagger
+        .as_ref()
+        .map(|p| encode_person(p, "tagger"))
+        .transpose()?;
+    let tag = gix_object::TagRef {
+        target: target_hex.as_str().into(),
+        target_kind: t.kind.to_gix(),
+        name: t.tag.as_str().into(),
+        tagger: tagger.as_ref().map(|b| b.as_bstr()),
+        message: t.message.as_str().into(),
+        signature: None,
+    };
+    let mut out = Vec::new();
+    tag.write_to(&mut out).map_err(|e| encode_err("tag", e))?;
+    Ok(out)
 }
 
 /// Decode an annotated tag payload into a [`TagObject`].
-pub fn decode_tag(payload: &[u8]) -> Result<TagObject> {
-    let text = std::str::from_utf8(payload)
-        .map_err(|e| GitCanonicalError::Decode(format!("decodeTag: non-UTF-8: {e}")))?;
-    let idx = text.find("\n\n").ok_or_else(|| {
-        GitCanonicalError::Decode("decodeTag: missing blank-line separator".into())
-    })?;
-    let header_block = &text[..idx];
-    let message = text[idx + 2..].to_string();
-
-    let mut object: Option<Vec<u8>> = None;
-    let mut kind: Option<ObjectKind> = None;
-    let mut tag: Option<String> = None;
-    let mut tagger: Option<CommitPerson> = None;
-    for line in header_block.split('\n') {
-        let sp = line
-            .find(' ')
-            .ok_or_else(|| GitCanonicalError::Decode("decodeTag: malformed header".into()))?;
-        let k = &line[..sp];
-        let v = &line[sp + 1..];
-        match k {
-            "object" => object = Some(id_from_hex(v)?),
-            "type" => kind = ObjectKind::from_str(v),
-            "tag" => tag = Some(v.to_string()),
-            "tagger" => tagger = Some(parse_person(v)),
-            _ => {}
-        }
-    }
-    let object = object
-        .ok_or_else(|| GitCanonicalError::Decode("decodeTag: missing required header".into()))?;
-    let kind =
-        kind.ok_or_else(|| GitCanonicalError::Decode("decodeTag: missing required header".into()))?;
-    let tag =
-        tag.ok_or_else(|| GitCanonicalError::Decode("decodeTag: missing required header".into()))?;
+pub fn decode_tag(payload: &[u8], algo: HashAlgo) -> Result<TagObject> {
+    const WHAT: &str = "decodeTag";
+    let t =
+        gix_object::TagRef::from_bytes(payload, algo.to_gix()).map_err(|e| decode_err(WHAT, e))?;
+    // gix-object splits a trailing signature block from the message, and
+    // drops the newline between them. Sharp keeps them as one message.
+    let message = match t.signature {
+        Some(sig) => format!("{}\n{}", utf8(WHAT, t.message)?, utf8(WHAT, sig)?),
+        None => utf8(WHAT, t.message)?,
+    };
+    let tagger = t
+        .tagger()
+        .map_err(|e| decode_err(WHAT, e))?
+        .map(|sig| decode_person(sig, WHAT))
+        .transpose()?;
     Ok(TagObject {
-        object,
-        kind,
-        tag,
+        object: t.target().as_slice().to_vec(),
+        kind: ObjectKind::from_gix(t.target_kind),
+        tag: utf8(WHAT, t.name)?,
         tagger,
         message,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Tests — ported from canonical.test.ts. These are pure and must pass.
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -551,25 +525,25 @@ mod tests {
 
     #[test]
     fn empty_tree_sha1() {
-        let id = hash_object(ObjectKind::Tree, &[], HashAlgo::Sha1);
+        let id = hash_object(ObjectKind::Tree, &[], HashAlgo::Sha1).unwrap();
         assert_eq!(id_hex(&id), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
     }
 
     #[test]
     fn empty_blob_sha1() {
-        let id = hash_object(ObjectKind::Blob, &[], HashAlgo::Sha1);
+        let id = hash_object(ObjectKind::Blob, &[], HashAlgo::Sha1).unwrap();
         assert_eq!(id_hex(&id), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
     }
 
     #[test]
     fn what_is_up_doc_blob_sha1() {
-        let id = hash_object(ObjectKind::Blob, b"what is up, doc?", HashAlgo::Sha1);
+        let id = hash_object(ObjectKind::Blob, b"what is up, doc?", HashAlgo::Sha1).unwrap();
         assert_eq!(id_hex(&id), "bd9dbf5aae1a3862dd1526723246b20206e5fc37");
     }
 
     #[test]
     fn empty_tree_sha256() {
-        let id = hash_object(ObjectKind::Tree, &[], HashAlgo::Sha256);
+        let id = hash_object(ObjectKind::Tree, &[], HashAlgo::Sha256).unwrap();
         assert_eq!(
             id_hex(&id),
             "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
@@ -582,14 +556,14 @@ mod tests {
         TreeEntry {
             mode: TreeMode::Regular,
             name: name.to_string(),
-            id: hash_object(ObjectKind::Blob, &[], HashAlgo::Sha1),
+            id: hash_object(ObjectKind::Blob, &[], HashAlgo::Sha1).unwrap(),
         }
     }
     fn dir_entry(name: &str) -> TreeEntry {
         TreeEntry {
             mode: TreeMode::Directory,
             name: name.to_string(),
-            id: hash_object(ObjectKind::Tree, &[], HashAlgo::Sha1),
+            id: hash_object(ObjectKind::Tree, &[], HashAlgo::Sha1).unwrap(),
         }
     }
 
@@ -616,7 +590,7 @@ mod tests {
     fn tree_hashes_to_stock_git_sha1() {
         let entries = vec![blob_entry("hello.txt")];
         let tree_bytes = encode_tree(&entries, HashAlgo::Sha1).unwrap();
-        let id = hash_object(ObjectKind::Tree, &tree_bytes, HashAlgo::Sha1);
+        let id = hash_object(ObjectKind::Tree, &tree_bytes, HashAlgo::Sha1).unwrap();
         assert_eq!(id_hex(&id), "fcb545d5746547a597811b7441ed8eba307be1ff");
     }
 
@@ -672,7 +646,7 @@ mod tests {
             message: "initial commit\n".to_string(),
         };
         let bytes = encode_commit(&c, HashAlgo::Sha1).unwrap();
-        let decoded = decode_commit(&bytes).unwrap();
+        let decoded = decode_commit(&bytes, HashAlgo::Sha1).unwrap();
         assert_eq!(decoded.tree, empty_tree_id());
         assert_eq!(decoded.parents.len(), 0);
         assert_eq!(decoded.message, "initial commit\n");
@@ -697,7 +671,7 @@ mod tests {
             message: "merge\n".to_string(),
         };
         let bytes = encode_commit(&c, HashAlgo::Sha1).unwrap();
-        let decoded = decode_commit(&bytes).unwrap();
+        let decoded = decode_commit(&bytes, HashAlgo::Sha1).unwrap();
         assert_eq!(decoded.parents.len(), 2);
         assert_eq!(id_hex(&decoded.parents[0]), "aa".repeat(20));
         assert_eq!(id_hex(&decoded.parents[1]), "bb".repeat(20));
@@ -718,7 +692,7 @@ mod tests {
             message: "signed commit\n".to_string(),
         };
         let bytes = encode_commit(&c, HashAlgo::Sha1).unwrap();
-        let decoded = decode_commit(&bytes).unwrap();
+        let decoded = decode_commit(&bytes, HashAlgo::Sha1).unwrap();
         let sig_header = decoded
             .extra_headers
             .iter()
@@ -741,7 +715,7 @@ mod tests {
             message: "message\n".to_string(),
         };
         let bytes = encode_commit(&c, HashAlgo::Sha1).unwrap();
-        let decoded = decode_commit(&bytes).unwrap();
+        let decoded = decode_commit(&bytes, HashAlgo::Sha1).unwrap();
         assert!(decoded.extra_headers.contains(&ExtraHeader {
             name: "encoding".to_string(),
             value: "iso-8859-1".to_string(),
@@ -761,7 +735,7 @@ mod tests {
             message: "release notes\n".to_string(),
         };
         let bytes = encode_tag(&t, HashAlgo::Sha1).unwrap();
-        let decoded = decode_tag(&bytes).unwrap();
+        let decoded = decode_tag(&bytes, HashAlgo::Sha1).unwrap();
         assert_eq!(decoded.tag, "v1.0.0");
         assert_eq!(decoded.kind, ObjectKind::Commit);
         assert_eq!(id_hex(&decoded.object), "11".repeat(20));

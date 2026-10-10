@@ -64,20 +64,6 @@ Migrations are applied in a transaction; a failed migration rolls back and the s
 
 ---
 
-### `SHARP_ALLOW_RAW_SHA1`
-
-Set to `1` to accept SHA-1 object hashes without running SHA-1DC (collision-detection variant) on intake. **Required until SHA-1DC is fully wired; development only.**
-
-```
-SHARP_ALLOW_RAW_SHA1=1
-```
-
-In production, Sharp runs SHA-1DC on every ingested object and rejects anything that triggers collision-detection. That safeguard is not yet wired end-to-end in v1; setting this flag bypasses the check so development and testing are not blocked. Do not leave it set in production once SHA-1DC is available.
-
-See also the Git interop doc for how this flag relates to `sharp git import`.
-
----
-
 ### `SHARP_HOOK_TIMEOUT_MS`
 
 Wall-clock timeout in milliseconds for each hook execution. Default: `60000` (60 seconds).
@@ -110,7 +96,6 @@ The server is a single Bun script with no build step required for development:
 
 ```bash
 SHARP_DSN=postgres://user:pass@localhost:5432/sharp \
-SHARP_ALLOW_RAW_SHA1=1 \
 bun apps/server/src/index.ts
 ```
 

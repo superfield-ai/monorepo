@@ -442,7 +442,7 @@ mod tests {
     impl MemCas {
         /// Store under the git-canonical id for `kind` and return it.
         fn store(&self, kind: ObjectKind, data: &[u8]) -> String {
-            let id = id_hex(&hash_object(kind, data, ALGO));
+            let id = id_hex(&hash_object(kind, data, ALGO).unwrap());
             self.objects.borrow_mut().insert(id.clone(), data.to_vec());
             id
         }
