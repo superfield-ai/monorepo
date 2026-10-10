@@ -11,7 +11,7 @@
 //! See `docs/architecture.md` §RLS policies are scoped per schema.
 
 use crate::config::DbConfig;
-use sqlx::{pool::PoolConnection, postgres::PgPoolOptions, PgPool, Postgres, Transaction};
+use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};
 use thiserror::Error;
 
 /// Errors that can occur when acquiring a workspace-context connection.
@@ -69,19 +69,29 @@ pub async fn acquire_workspace(
     Ok(tx)
 }
 
-/// Acquire a [`PoolConnection<Postgres>`] with both the workspace identity and
-/// the legacy principal identity set as session-local variables.
+/// Begin a transaction with the workspace identity and the legacy principal
+/// identity set for that transaction.
 ///
-/// This is the preferred helper for issue #429-compliant callers.  It sets:
+/// It takes a connection from the pool, opens a transaction, and runs:
 ///
 /// ```sql
 /// SELECT set_config('app.workspace_id', '<workspace_id>', true);
 /// SELECT set_config('app.current_principal_id', '<workspace_id>', true);
 /// ```
 ///
-/// RLS policies authored by issue #430 will reference `app.workspace_id`.  The
-/// legacy `app.current_principal_id` is kept for backwards compatibility until
-/// all policies have migrated.
+/// The third argument, `true`, makes each setting transaction-local. It is the
+/// same as `SET LOCAL`. The settings hold for every query the caller runs on
+/// the returned transaction. RLS policies read `app.workspace_id`. The legacy
+/// `app.current_principal_id` stays until all policies have moved off it.
+///
+/// The settings end with the transaction. Call `commit` to keep writes.
+/// Dropping the transaction rolls it back. Either way the connection goes back
+/// to the pool with no workspace context. The next borrower never inherits it.
+///
+/// A transaction-local setting must sit inside an explicit transaction.
+/// Outside one, Postgres drops it as soon as the `set_config` statement ends.
+/// An earlier version of this function made that mistake. Its callers saw no
+/// rows at all.
 ///
 /// # Arguments
 ///
@@ -91,22 +101,22 @@ pub async fn acquire_workspace(
 /// # Errors
 ///
 /// Returns [`PoolError::Sqlx`] if the pool is exhausted, the connection is
-/// broken, or either `set_config` call fails.
+/// broken, the transaction cannot begin, or either `set_config` call fails.
 pub async fn acquire_with_workspace_id(
     pool: &PgPool,
     workspace_id: uuid::Uuid,
-) -> Result<PoolConnection<Postgres>, PoolError> {
+) -> Result<Transaction<'static, Postgres>, PoolError> {
     let ws_str = workspace_id.to_string();
-    let mut conn = pool.acquire().await?;
+    let mut tx = pool.begin().await?;
     sqlx::query("SELECT set_config('app.workspace_id', $1, true)")
         .bind(&ws_str)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("SELECT set_config('app.current_principal_id', $1, true)")
         .bind(&ws_str)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
-    Ok(conn)
+    Ok(tx)
 }
 
 #[cfg(test)]
