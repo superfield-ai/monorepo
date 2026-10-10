@@ -2901,6 +2901,7 @@ dependencies = [
  "melt-core",
  "p256",
  "sha2 0.11.0",
+ "subtle",
  "tempfile",
  "zeroize",
 ]
@@ -5461,6 +5462,7 @@ dependencies = [
  "rcgen",
  "serde_json",
  "sha2 0.11.0",
+ "subtle",
  "tokio",
  "tungstenite",
  "ureq",

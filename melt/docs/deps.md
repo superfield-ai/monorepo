@@ -27,6 +27,7 @@ The buy-versus-build procedure in `docs/engineering-strategy.md` section 3 decid
 |---|---|---|
 | `sha2`, `hmac`, `pbkdf2` | `melt-pg` | SCRAM-SHA-256 auth. Crypto exceptions listed above. |
 | `aes-gcm`, `hkdf`, `sha2`, `zeroize`, `getrandom`, `base64` | `melt-cred` | Field encryption envelope, per-key derivation, key wiping, OS randomness, envelope encoding. Crypto crates are named exceptions above. `zeroize`, `getrandom`, and `base64` are small, mature, and ubiquitous, so they are bought. |
+| `subtle` | `melt-cred` | Constant-time compares of the Shamir verifier and of share data. Step 4 decides it: crypto primitives are imported. A hand-written compare loop can be compiled into an early exit. |
 | `p256` (ecdsa) | `melt-auth` | ES256 signing and verification. A named crypto exception. The token format around it is written in melt because the blueprint forbids a general JWT library. |
 | `base64`, `getrandom`, `uuid`, `serde_json` | `melt-auth` | Token encoding, key generation, token ids, claims. Bought. |
 | `uuid` (v4) | `melt-data` | Entity ids generated client-side so the id can be authenticated context for field encryption. Buy: ubiquitous. |
