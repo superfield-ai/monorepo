@@ -309,12 +309,15 @@ CREATE INDEX IF NOT EXISTS validation_runs_criterion_idx
 CREATE SCHEMA IF NOT EXISTS auth;
 
 -- 2. sessions ----------------------------------------------------------------
--- Stores issued session tokens.  Validated on each request; the row carries
+-- Stores issued sessions.  Validated on each request; the row carries
 -- the workspace + user + role context applied to the connection via
 -- SET LOCAL app.current_principal_id so that per-schema RLS policies fire.
+--
+-- The table never holds a bearer token. token_hash is the SHA-256 of the
+-- token's 16 bytes, computed by sf_auth::session::hash_token.
 
 CREATE TABLE IF NOT EXISTS auth.sessions (
-    token        UUID        PRIMARY KEY,
+    token_hash   BYTEA       PRIMARY KEY CHECK (octet_length(token_hash) = 32),
     workspace_id UUID        NOT NULL,
     user_id      UUID        NOT NULL,
     -- Seven PRD §3 roles. The two legacy names ('admin', 'member') remain
@@ -329,6 +332,33 @@ CREATE TABLE IF NOT EXISTS auth.sessions (
     expires_at   TIMESTAMPTZ NOT NULL,
     revoked      BOOLEAN     NOT NULL DEFAULT FALSE
 );
+
+-- Older databases keyed sessions on the plaintext token. The seed drops that
+-- column and adds token_hash in its place. A column is dropped only when it is
+-- empty, so the seed aborts while any plaintext session row remains. Row
+-- security is turned off for the emptiness check. A role that cannot bypass it
+-- then gets an error, never a falsely empty table.
+DO $sessions_token_hash$
+DECLARE
+    prior_row_security TEXT := current_setting('row_security');
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'auth' AND table_name = 'sessions' AND column_name = 'token'
+    ) THEN
+        PERFORM set_config('row_security', 'off', true);
+        IF EXISTS (SELECT 1 FROM auth.sessions) THEN
+            RAISE EXCEPTION 'auth.sessions holds plaintext session tokens. '
+                'Delete those rows, then run the seed again. '
+                'Every session must be issued again afterwards.';
+        END IF;
+        PERFORM set_config('row_security', prior_row_security, true);
+        ALTER TABLE auth.sessions DROP COLUMN token;
+        ALTER TABLE auth.sessions
+            ADD COLUMN token_hash BYTEA PRIMARY KEY CHECK (octet_length(token_hash) = 32);
+    END IF;
+END
+$sessions_token_hash$;
 
 -- Index: look up sessions by (workspace_id, user_id) for auditing and
 -- forced-logout of all sessions for a given user.

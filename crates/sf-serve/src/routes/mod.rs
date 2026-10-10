@@ -2,7 +2,7 @@
 //!
 //! | Module          | Prefix             | Auth     | Description                           |
 //! |-----------------|--------------------|----------|---------------------------------------|
-//! | [`auth`]        | `/api/auth/*`      | None     | Session issue and revoke              |
+//! | [`auth`]        | `/api/auth/*`      | None     | Session revoke; issuance refused      |
 //! | [`api`]         | `/api/*`           | Required | App API (workspace-scoped)            |
 //! | [`studio`]      | `/studio/*`        | Required | Control-panel API                     |
 //! | [`orchestrator`]| `/orchestrator/*`, `/analytics/*` | Required | Orchestrator control + loop/slot analytics + SSE streams (#674) |
