@@ -92,6 +92,7 @@
             mergeable: true,
             branch_behind: true,
             claimed_by: Some("session-7".to_string()),
+            claim_override: None,
             claimed_at: Some(1_755_820_800),
             ci_checks_green: true,
             ci_interrupted: false,

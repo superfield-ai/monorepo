@@ -1025,6 +1025,9 @@ pub enum Commands {
         /// advance it to `in-progress` if it hasn't started yet.
         #[arg(long)]
         claim: bool,
+        /// `release-hygiene-gate`: see `claim --allow-stale-release`.
+        #[arg(long)]
+        allow_stale_release: bool,
     },
     /// Pick primary + speculative features
     SelectBatch {
@@ -1037,6 +1040,9 @@ pub enum Commands {
         /// them next).
         #[arg(long)]
         claim: bool,
+        /// `release-hygiene-gate`: see `claim --allow-stale-release`.
+        #[arg(long)]
+        allow_stale_release: bool,
         /// List every ready feature the wave left out and the full reason —
         /// not parallel-safe, same group as the primary, a touchpoint
         /// conflict (naming the paths), or claimed by someone else. Answers
@@ -1105,6 +1111,11 @@ pub enum Commands {
         /// Repeatable.
         #[arg(long = "peer")]
         peers: Vec<String>,
+        /// `release-hygiene-gate`: claim even though a release tag is due, a
+        /// promoted binary differs from trunk, or the running flowd is older
+        /// than this client. Recorded on the claim and shown by show-feature.
+        #[arg(long)]
+        allow_stale_release: bool,
     },
     /// Give up a claim, without merging the feature or waiting out its lease.
     ///
@@ -1885,4 +1896,5 @@ include!("fragments/workflow_lint.rs");
 include!("fragments/workflow_convert.rs");
 include!("fragments/view_support.rs");
 include!("fragments/release_support.rs");
+include!("fragments/release_gate.rs");
 include!("fragments/runtime.rs");

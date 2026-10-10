@@ -88,6 +88,7 @@
         let now = now_secs();
         db.add_feature(Feature {
             claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
             claimed_at: Some(now),
             ..ready_to_work_feature()
         });
@@ -135,6 +136,7 @@
         let exec_id = db.flow_start("test-flow").unwrap();
         db.add_feature(Feature {
             claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
             claimed_at: Some(now),
             ..ready_to_work_feature()
         });
@@ -222,6 +224,7 @@
         let exec_id = db.flow_start("test-flow").unwrap();
         db.add_feature(Feature {
             claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
             claimed_at: Some(now),
             ..ready_to_work_feature()
         });
@@ -333,6 +336,7 @@
             "cem-stop-taken",
             Feature {
                 claimed_by: Some("someone-else".to_string()),
+                claim_override: None,
                 claimed_at: Some(now),
                 ..ready_to_work_feature()
             },
@@ -358,6 +362,7 @@
             Feature {
                 status: FeatureStatus::Merged,
                 claimed_by: Some(TEST_CALLER.to_string()),
+                claim_override: None,
                 claimed_at: Some(now),
                 ..ready_to_work_feature()
             },
@@ -373,6 +378,7 @@
             "cem-renew-unclaimed",
             Feature {
                 claimed_by: None,
+                claim_override: None,
                 claimed_at: None,
                 ..ready_to_work_feature()
             },
@@ -415,6 +421,7 @@
         let now = now_secs();
         db.add_feature(Feature {
             claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
             claimed_at: Some(now),
             ..ready_to_work_feature()
         });
@@ -464,6 +471,7 @@
         let old = now.saturating_sub(3_000); // well inside the 4h lease
         db.add_feature(Feature {
             claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
             claimed_at: Some(old),
             ..ready_to_work_feature()
         });
@@ -498,6 +506,7 @@
         let now = now_secs();
         db.add_feature(Feature {
             claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
             claimed_at: Some(now),
             ..ready_to_work_feature()
         });

@@ -125,6 +125,11 @@ pub struct Feature {
     /// purely about keeping older JSON exports importable.
     #[serde(default)]
     pub claimed_by: Option<String>,
+    /// `release-hygiene-gate`: set when the claim was taken with
+    /// `--allow-stale-release`, naming what the gate would have refused.
+    /// Cleared with the claim. Shown by `show-feature`.
+    #[serde(default)]
+    pub claim_override: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<u64>,
 
@@ -303,6 +308,7 @@ impl Feature {
             adhoc: false,
             bumped_now: false,
             claimed_by: None,
+            claim_override: None,
             claimed_at: None,
             ci_checks_green: false,
             ci_interrupted: false,

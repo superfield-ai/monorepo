@@ -105,19 +105,18 @@ today and which still rely on you.
    `<group>/v*` tags; the trunk tag goes with `git push origin v<version>`
    until `backup` learns to send it.
 
-What refuses today: a plugin edit without a manifest bump (`cargo test`),
-a dirty or stale promotion (the banner, if you read it), a tag for a
-commit with no green run (`release-tag`), and a CI run against a flowd
+What refuses: a plugin edit without a manifest bump (`cargo test`), a tag
+for a commit with no green run (`release-tag`), a CI run against a flowd
 older than the client (`sync-all`/`run-ci`, since
-`flowd-stale-executor-refused`). What does not refuse today, and is
-therefore only a rule on paper: starting the next feature while a tag is
-due or while the release binaries differ from trunk.
-`release-hygiene-gate` in the plan moves those into the claim commands
-(`claim`, `select-next --claim`, `select-batch --claim`), which refuse by
-name with the command to run and take `--allow-stale-release` as the one
-recorded override. Until it merges, `show-plan`'s `RELEASE DUE` section
-and `scripts/check-release.sh` are the two questions to ask before
-claiming.
+`flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
+start of the next feature. `claim`, `select-next --claim` and
+`select-batch --claim` refuse by name, with the command to run, while a
+complete group has no tag on trunk, while a promoted binary under
+`target/release` reports a commit other than trunk's (or `-dirty`), or
+while the running flowd is older than the client. `--allow-stale-release`
+is the one override; it is recorded on the claim and `show-feature` prints
+it, so an emergency claim is possible and visible. A repository with no
+`target/release` and no plan groups is unaffected.
 
 The first release under this cycle was `v0.2.0` on 2026-10-10.
 

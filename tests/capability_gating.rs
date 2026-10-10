@@ -493,6 +493,8 @@ fn caps_queries_and_reality_recording_are_ungated() {
             allow_dirty: false,
 
             claim: false,
+
+            allow_stale_release: false,
         },
         Commands::CheckClean,
         Commands::SyncAll { id: "a".into() },
