@@ -155,7 +155,7 @@ What the procedure predicted, checked against what happened:
 - External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
 - Whether JSON Schema validation is the brain's data shape (step 2) or a spec format (step 5).
 - Where HTTP lives for a Superfield library below Melt, such as `anomaly`, which cannot link Melt.
-- Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses.
+- Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses. The first Dave's rented model is decided (Stage 3, item 4). Platform reaches it through its own thin client, with no vendor SDK. Inference for anything else is still open.
 - A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
 - One hard part built twice: `melt-cred` and CCSD both hold keys, and `melt-runtime` and fastenv both launch containers.
 - Docker in Docker in CI (owner decision, 9 October 2026) against step 6.

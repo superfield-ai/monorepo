@@ -3,6 +3,7 @@
 
 mod billing;
 mod claims;
+mod dave;
 mod discovery;
 mod edge;
 mod keys;
@@ -214,6 +215,8 @@ async fn run_worker() -> BoxResult<()> {
         challenges,
         billing: ledger,
         payments,
+        // A partial or invalid Dave setting stops the worker, so the API refuses to start.
+        dave: dave::Dave::from_env()?.map(Arc::new),
     };
     worker::run(config, &bundle).await
 }
@@ -260,6 +263,12 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_NAME",
         "PLATFORM_PAIRING_TTL_SECS",
         "PLATFORM_QUEUE_SWEEP_SECS",
+        // Dave's model provider. The worker calls it, so the worker reads the key file.
+        "PLATFORM_DAVE_PROVIDER",
+        "PLATFORM_DAVE_BASE_URL",
+        "PLATFORM_DAVE_MODEL",
+        "PLATFORM_DAVE_API_KEY_FILE",
+        "PLATFORM_DAVE_TIMEOUT_SECS",
     ] {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);

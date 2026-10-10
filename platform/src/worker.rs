@@ -34,6 +34,8 @@ pub struct Config {
     pub billing: Option<Arc<crate::billing::Ledger>>,
     /// Admission, checkout, and settlement through the payment provider. Present exactly when `registry` is.
     pub payments: Option<Arc<crate::payments::Payments>>,
+    /// Dave's model provider, from `PLATFORM_DAVE_*`. `None` when Dave is not configured.
+    pub dave: Option<Arc<crate::dave::Dave>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -84,6 +86,7 @@ async fn handle(config: Arc<Config>, call: Call) {
         "claim.challenge" | "claim.submit" | "session.challenge" | "session.submit"
         | "agent.get" | "recovery.challenge" | "recovery.submit" | "browser.challenge"
         | "browser.submit" => claims_op(&config, call).await,
+        "dave.open" | "dave.get" | "dave.message" => crate::dave::worker_op(&config, call).await,
         _ => {
             let _ = call.respond(404, b"unknown operation").await;
         }
@@ -270,37 +273,38 @@ async fn repo_create(config: &Config, mut call: Call) {
         let _ = call.respond(400, b"").await;
         return;
     };
+    let (status, owner) = create_as(config, principal, owner, name).await;
+    let _ = call.respond(status, owner.as_bytes()).await;
+}
+
+/// Create a repository for `principal`, under the same rules as `repo.create`. Returns the status and, on
+/// 201, the owner. Dave files his repository requests through this, under the customer's own principal.
+pub(crate) async fn create_as(
+    config: &Config,
+    principal: &str,
+    owner: &str,
+    name: &str,
+) -> (u16, String) {
     if !valid_component(name) || !(owner.is_empty() || valid_component(owner)) {
-        let _ = call.respond(400, b"").await;
-        return;
+        return (400, String::new());
     }
     let space = match space_of(config, principal).await {
         Ok(Some(space)) => space,
-        Ok(None) => {
-            let _ = call.respond(404, b"").await;
-            return;
-        }
-        Err(()) => {
-            let _ = call.respond(500, b"").await;
-            return;
-        }
+        Ok(None) => return (404, String::new()),
+        Err(()) => return (500, String::new()),
     };
     let owner = match (&space, owner.is_empty()) {
         (Space::Tenant(t), true) => t.clone(),
-        (Space::Development, true) => {
-            let _ = call.respond(400, b"").await;
-            return;
-        }
+        (Space::Development, true) => return (400, String::new()),
         (_, false) => owner.to_string(),
     };
     // Another tenant's ID, or any owner outside this space: refused before any lookup, so the answer says
     // nothing about what exists there.
     if !space.owns(&owner) {
-        let _ = call.respond(404, b"").await;
-        return;
+        return (404, String::new());
     }
     let status = create(config, &owner, name, space.tenant()).await;
-    let _ = call.respond(status, owner.as_bytes()).await;
+    (status, owner)
 }
 
 async fn create(config: &Config, owner: &str, name: &str, tenant: Option<&str>) -> u16 {

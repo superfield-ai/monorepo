@@ -1,0 +1,806 @@
+//! Dave end to end (`platform/docs/onboarding.md` section 3, PRD P18): real Postgres, the real Platform
+//! binary, the real `git` client against throwaway repositories, and a fake OpenAI-compatible model provider
+//! served on loopback by melt-http. No test calls a real provider or needs a real key. Test prices only.
+//!
+//! The first test walks a new customer's agent onto the Superfield remote: claim, open a conversation, get
+//! a 402, pay through the billing page, let Dave create the repository, push, and read the ledger. The second
+//! test covers the refusals: an unclaimed caller, a cross-tenant conversation, a model that tries to act
+//! outside the customer's grants, a provider failure, and prompts that carry a secret or repository content.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use http_body_util::BodyExt;
+use melt_core::Redacted;
+use melt_cred::ccsd::SIGN_DOMAIN;
+use melt_http::{full, Router, Server, StatusCode};
+use melt_pg::{ConnectOptions, Connection};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::Signature;
+use serde_json::{json, Value};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const PROVIDER: &str = "fake-provider";
+const MODEL: &str = "test/open-weights-1";
+
+// ---- The fake provider ----
+
+/// What the fake provider saw and what it will answer next.
+#[derive(Default)]
+struct FakeState {
+    /// Each request: its `Authorization` header and its JSON body.
+    requests: Vec<(Option<String>, Value)>,
+    /// Scripted answers, in order. When empty, a plain reply.
+    script: VecDeque<(u16, Value)>,
+}
+
+struct Fake {
+    state: Arc<Mutex<FakeState>>,
+    base_url: String,
+}
+
+fn completion(text: &str, tool_calls: Value, input: u64, output: u64) -> Value {
+    let mut message = json!({ "role": "assistant", "content": text });
+    if !tool_calls.is_null() {
+        message["tool_calls"] = tool_calls;
+    }
+    json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "model": MODEL,
+        "choices": [{ "index": 0, "message": message, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output },
+    })
+}
+
+fn tool_call(name: &str, arguments: Value) -> Value {
+    json!({ "id": format!("call-{name}"), "type": "function",
+            "function": { "name": name, "arguments": arguments.to_string() } })
+}
+
+impl Fake {
+    /// Serve `POST /v1/chat/completions` on loopback in its own thread.
+    fn start() -> Fake {
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let shared = state.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                let router = Router::new().post("/v1/chat/completions", move |req| {
+                    let state = shared.clone();
+                    async move {
+                        let auth = req.header("authorization").map(str::to_string);
+                        let bytes = req.body.collect().await.unwrap().to_bytes();
+                        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        let (status, answer) = {
+                            let mut s = state.lock().unwrap();
+                            s.requests.push((auth, body));
+                            s.script.pop_front().unwrap_or_else(|| {
+                                (200, completion("Fake model reply.", Value::Null, 50, 10))
+                            })
+                        };
+                        let mut res = http::Response::new(full(answer.to_string()));
+                        *res.status_mut() = StatusCode::from_u16(status).unwrap();
+                        res.headers_mut().insert(
+                            "content-type",
+                            http::HeaderValue::from_static("application/json"),
+                        );
+                        res
+                    }
+                });
+                let _ = Server::new(router)
+                    .serve(listener, std::future::pending())
+                    .await;
+            });
+        });
+        let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        Fake {
+            state,
+            base_url: format!("http://{addr}/v1"),
+        }
+    }
+
+    fn push(&self, status: u16, answer: Value) {
+        self.state
+            .lock()
+            .unwrap()
+            .script
+            .push_back((status, answer));
+    }
+
+    fn requests(&self) -> Vec<(Option<String>, Value)> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    fn count(&self) -> usize {
+        self.state.lock().unwrap().requests.len()
+    }
+}
+
+// ---- Postgres and the Platform binary ----
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!(
+            "platform-dave-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
+    ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: USER.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: db.into(),
+        timeout: Some(Duration::from_secs(30)),
+    }
+}
+
+struct Api {
+    child: Child,
+    origin: String,
+    db: Connection,
+    /// The provider key the fake must receive, read by Platform from a 0600 file.
+    provider_key: String,
+    _dir: Dir,
+}
+
+impl Drop for Api {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_api(pg: &TestPg, db: &str, fake: &Fake) -> Api {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Dir::new("api");
+    let provider_key = format!("fake-provider-key-{}", uuid::Uuid::new_v4().simple());
+    let key_file = dir.0.join("provider.key");
+    std::fs::write(&key_file, &provider_key).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let platform = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
+        cmd.env("PLATFORM_TOKEN", TOKEN)
+            .env("PLATFORM_DATA_DIR", dir.0.join("data"))
+            .env_remove("PLATFORM_PUBLIC_ORIGIN")
+            .env("PLATFORM_DB_HOST", pg.host)
+            .env("PLATFORM_DB_PORT", pg.port.to_string())
+            .env("PLATFORM_DB_USER", USER)
+            .env("PLATFORM_DB_PASSWORD", &pg.password)
+            .env("PLATFORM_DB_NAME", db)
+            .env("PLATFORM_DAVE_PROVIDER", PROVIDER)
+            .env("PLATFORM_DAVE_BASE_URL", &fake.base_url)
+            .env("PLATFORM_DAVE_MODEL", MODEL)
+            .env("PLATFORM_DAVE_API_KEY_FILE", &key_file)
+            .stderr(Stdio::null());
+        cmd
+    };
+    Connection::connect(&opts(pg, DATABASE))
+        .unwrap()
+        .batch_execute(&format!("create database {db}"))
+        .unwrap();
+    let out = platform().arg("seed").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // One reply costs 1.00 USD.
+    let prices = dir.0.join("prices.json");
+    std::fs::write(
+        &prices,
+        r#"{"version":1,"currency":"USD","prices":[{"service":"dave","unit":"reply","unit_price_minor":100}]}"#,
+    )
+    .unwrap();
+    assert!(platform()
+        .arg("prices")
+        .arg("load")
+        .arg(&prices)
+        .status()
+        .unwrap()
+        .success());
+    let (child, port) = common::spawn_ready(&mut platform());
+    Api {
+        child,
+        origin: format!("http://127.0.0.1:{port}"),
+        db: Connection::connect(&opts(pg, db)).unwrap(),
+        provider_key,
+        _dir: dir,
+    }
+}
+
+// ---- HTTP ----
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+}
+
+fn call(
+    url: &str,
+    method: &str,
+    bearer: Option<&str>,
+    idempotency_key: Option<&str>,
+    body: Option<&Value>,
+) -> Reply {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(60))
+        .redirects(0)
+        .build();
+    let mut req = agent.request(method, url).set("Accept", "application/json");
+    if let Some(t) = bearer {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    if let Some(k) = idempotency_key {
+        req = req.set("Idempotency-Key", k);
+    }
+    let res = match body {
+        Some(b) => req
+            .set("Content-Type", "application/json")
+            .send_string(&b.to_string()),
+        None => req.call(),
+    };
+    let res = match res {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("{method} {url}: {e}"),
+    };
+    Reply {
+        status: res.status(),
+        body: res.into_string().unwrap(),
+    }
+}
+
+/// A claimed agent: the browser that paired, the session token, the agent, and its tenant.
+struct Agent {
+    browser: common::browser::Browser,
+    token: String,
+    agent_id: String,
+    tenant: String,
+}
+
+/// Pair a fresh browser, then claim its address with a P-256 key: sign the domain followed by the challenge,
+/// with low S, as CCSD does.
+fn claim(origin: &str) -> Agent {
+    let browser = common::browser::Browser::new();
+    let (address, _) = browser.pair(origin);
+    let key = melt_auth::token::generate_signing_key().unwrap();
+    let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_sec1_point(false).as_bytes());
+    let c = call(
+        &format!("{origin}/v1/claims/challenges"),
+        "POST",
+        None,
+        None,
+        Some(&json!({ "pairing_address": address, "public_key": public })),
+    );
+    assert_eq!(c.status, 201, "{}", c.body);
+    let c = c.json();
+    let mut signed = SIGN_DOMAIN.to_vec();
+    signed.extend(
+        URL_SAFE_NO_PAD
+            .decode(c["message"].as_str().unwrap())
+            .unwrap(),
+    );
+    let sig: Signature = key.sign(&signed);
+    let sig = URL_SAFE_NO_PAD.encode(sig.normalize_s().to_bytes());
+    let claimed = call(
+        &format!("{origin}/v1/claims"),
+        "POST",
+        None,
+        None,
+        Some(&json!({ "claim_id": c["claim_id"], "public_key": public, "signature": sig })),
+    );
+    assert_eq!(claimed.status, 201, "{}", claimed.body);
+    let claimed = claimed.json();
+    let token = claimed["session"]["token"].as_str().unwrap().to_string();
+    let me = call(&format!("{origin}/v1/me"), "GET", Some(&token), None, None).json();
+    Agent {
+        browser,
+        agent_id: me["agent_id"].as_str().unwrap().to_string(),
+        tenant: me["tenant_id"].as_str().unwrap().to_string(),
+        token,
+    }
+}
+
+fn open(api: &Api, a: &Agent, mode: &str) -> Value {
+    let r = call(
+        &format!("{}/v1/conversations", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({ "mode": mode })),
+    );
+    assert_eq!(r.status, 201, "{}", r.body);
+    r.json()
+}
+
+fn say(api: &Api, a: &Agent, conversation: &str, key: Option<&str>, text: &str) -> Reply {
+    call(
+        &format!("{}/v1/conversations/{conversation}/messages", api.origin),
+        "POST",
+        Some(&a.token),
+        key,
+        Some(&json!({ "text": text })),
+    )
+}
+
+/// Pay what is owed plus `prepaid` through the billing page, as the person's paired browser does.
+fn pay(billing_url: &str, a: &Agent, origin: &str, prepaid: u64) {
+    let cookie = a
+        .browser
+        .prove(origin)
+        .unwrap_or_else(|r| panic!("{} {}", r.status, r.body));
+    let k = common::browser::call(
+        &format!("{billing_url}/checkout"),
+        "POST",
+        Some(&cookie),
+        Some(&json!({ "prepaid_minor": prepaid })),
+    );
+    assert_eq!(k.status, 201, "{}", k.body);
+    let pay_url = k.json()["pay_url"].as_str().unwrap().to_string();
+    let paid = common::browser::call(&pay_url, "POST", None, None);
+    assert_eq!(paid.status, 200, "{}", paid.body);
+    assert_eq!(paid.json()["applied"], "new");
+}
+
+/// The tenant's ledger rows: key, provider, model, input and output tokens, amount, agent.
+fn ledger(api: &mut Api, tenant: &str) -> Vec<Vec<Option<String>>> {
+    api.db
+        .query(
+            "select idempotency_key, provider, model_id, input_tokens::text, output_tokens::text,
+                    amount_minor::text, agent_id, service, unit
+             from usage_ledger where tenant_id = $1 order by recorded_at, idempotency_key",
+            &[Some(tenant)],
+        )
+        .unwrap()
+        .rows
+}
+
+fn repo_count(api: &mut Api, owner: &str) -> usize {
+    api.db
+        .query(
+            "select count(*)::text from repos where owner = $1",
+            &[Some(owner)],
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+// ---- git, against throwaway repositories only ----
+
+fn git(token: Option<&str>, dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new("git");
+    if let Some(t) = token {
+        cmd.arg("-c")
+            .arg(format!("http.extraHeader=Authorization: Bearer {t}"));
+    }
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn git_ok(token: Option<&str>, dir: &Path, args: &[&str]) {
+    let out = git(token, dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A fresh local repository in `dir` with one commit holding `README.md`.
+fn local_repo(dir: &Path, readme: &str) {
+    git_ok(None, dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), readme).unwrap();
+    git_ok(None, dir, &["add", "README.md"]);
+    git_ok(None, dir, &["commit", "-qm", "first"]);
+}
+
+/// Run one of Dave's `git ...` commands in `dir`, with the session token as the header Dave names.
+fn run_dave_command(token: &str, dir: &Path, command: &str) {
+    let args: Vec<&str> = command
+        .strip_prefix("git ")
+        .unwrap_or_else(|| panic!("not a git command: {command}"))
+        .split(' ')
+        .collect();
+    git_ok(Some(token), dir, &args);
+}
+
+// ---- The tests ----
+
+#[test]
+fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_once() {
+    let fake = Fake::start();
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "dave_flow", &fake);
+    let a = claim(&api.origin);
+
+    // Opening a conversation calls no model and bills nothing. Onboarding starts at the remote.
+    let conv = open(&api, &a, "onboarding");
+    let id = conv["conversation_id"].as_str().unwrap().to_string();
+    assert_eq!(conv["skills_version"], "dave-skills/1");
+    assert_eq!(conv["skill"], "onboarding.remote");
+    assert_eq!(conv["next_step"]["step"], "create_repository");
+    assert_eq!(conv["next_step"]["request"]["path"], "/v1/repos");
+    assert_eq!(
+        (&conv["provider"], &conv["model_id"]),
+        (&json!(PROVIDER), &json!(MODEL))
+    );
+    assert_eq!(fake.count(), 0);
+
+    // A new customer pays before the first reply: 402 with the amount owed and the billing page.
+    let hello = "Hello Dave. I want to get my project onto Superfield.";
+    let r = say(&api, &a, &id, Some("k0"), hello);
+    assert_eq!(r.status, 402, "{}", r.body);
+    let owed = r.json();
+    assert_eq!(owed["error"], "payment_required");
+    let billing_url = owed["billing_url"].as_str().unwrap().to_string();
+    assert!(billing_url.starts_with(&format!("{}/billing/", api.origin)));
+    assert_eq!(fake.count(), 0, "no model call before admission");
+    assert!(ledger(&mut api, &a.tenant).is_empty());
+
+    // The person pays 2.50 through the billing page.
+    pay(&billing_url, &a, &api.origin, 250);
+
+    // The first reply. The model asks to create a repository, and Dave files it under the customer's grants.
+    fake.push(
+        200,
+        completion(
+            "I created a repository named app. Add the superfield remote and push.",
+            json!([tool_call("create_repository", json!({ "name": "app" }))]),
+            120,
+            30,
+        ),
+    );
+    let r = say(&api, &a, &id, Some("k1"), hello);
+    assert_eq!(r.status, 201, "{}", r.body);
+    let first = r.json();
+    assert_eq!(first["skill"], "onboarding.remote");
+    assert_eq!(first["actions"][0]["tool"], "create_repository");
+    assert_eq!(first["actions"][0]["status"], 201);
+    let git_url = format!("{}/git/{}/app.git", api.origin, a.tenant);
+    assert_eq!(first["next_step"]["step"], "push");
+    assert_eq!(first["next_step"]["git_url"], git_url.as_str());
+    assert_eq!(
+        first["usage"],
+        json!({ "provider": PROVIDER, "model_id": MODEL, "input_tokens": 120, "output_tokens": 30 })
+    );
+    assert_eq!(first["billed"]["amount_minor"], 100);
+    assert_eq!(repo_count(&mut api, &a.tenant), 1);
+
+    // What the provider received: the key in the header only, the pinned model, the remote skill and its tool.
+    let sent = fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].0.as_deref(),
+        Some(format!("Bearer {}", api.provider_key).as_str())
+    );
+    assert_eq!(sent[0].1["model"], MODEL);
+    assert_eq!(
+        sent[0].1["tools"][0]["function"]["name"],
+        "create_repository"
+    );
+    let system = sent[0].1["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("onboarding.remote") && system.contains("You grant nothing"));
+
+    // A retry with the same key returns the stored reply. No model call and no second charge.
+    let again = say(&api, &a, &id, Some("k1"), hello);
+    assert_eq!(again.status, 200, "{}", again.body);
+    let again = again.json();
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["reply"], first["reply"]);
+    assert_eq!(fake.count(), 1);
+    assert_eq!(ledger(&mut api, &a.tenant).len(), 1);
+    // The same key with another message is refused.
+    assert_eq!(
+        say(&api, &a, &id, Some("k1"), "Something else entirely.").status,
+        409
+    );
+
+    // The agent follows Dave's commands in a throwaway repository: add the remote, push.
+    let work = Dir::new("work");
+    local_repo(
+        &work.0,
+        "This project is a small service that greets people politely.\n",
+    );
+    for command in first["next_step"]["commands"].as_array().unwrap() {
+        run_dave_command(&a.token, &work.0, command.as_str().unwrap());
+    }
+
+    // The code is on the remote, so onboarding moves on to the first service. No tool is offered now.
+    fake.push(
+        200,
+        completion(
+            "Your code is on the remote. What do you need first?",
+            Value::Null,
+            200,
+            40,
+        ),
+    );
+    let next = "The push is done. What should we do next?";
+    let r = say(&api, &a, &id, Some("k2"), next);
+    assert_eq!(r.status, 201, "{}", r.body);
+    let second = r.json();
+    assert_eq!(second["skill"], "onboarding.service");
+    assert_eq!(second["next_step"]["step"], "choose_service");
+    let sent = fake.requests();
+    assert!(sent[1].1.get("tools").is_none());
+    // The earlier turn rides along as history.
+    let messages = sent[1].1["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["content"], hello);
+    assert_eq!(messages[2]["content"], first["reply"]);
+    assert_eq!(messages[3]["content"], next);
+
+    // 2.50 paid, 2.00 used. The third reply is admitted and takes the balance below zero.
+    let r = say(&api, &a, &id, Some("k3"), "Tell me about CI.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    // Now the customer owes 0.50, and the next reply answers 402 without calling the model.
+    let r = say(&api, &a, &id, Some("k4"), "And code review?");
+    assert_eq!(r.status, 402, "{}", r.body);
+    assert_eq!(
+        r.json()["amount_owed"],
+        json!({ "minor": 50, "currency": "USD" })
+    );
+    assert_eq!(fake.count(), 3);
+
+    // The ledger: one row per reply, with provider, model ID, and token counts.
+    let rows = ledger(&mut api, &a.tenant);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let tokens: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|r| (r[3].as_deref().unwrap(), r[4].as_deref().unwrap()))
+        .collect();
+    assert_eq!(tokens, [("120", "30"), ("200", "40"), ("50", "10")]);
+    for (row, key) in rows.iter().zip(["k1", "k2", "k3"]) {
+        assert_eq!(row[0].as_deref(), Some(format!("dave:{id}:{key}").as_str()));
+        assert_eq!(row[1].as_deref(), Some(PROVIDER));
+        assert_eq!(row[2].as_deref(), Some(MODEL));
+        assert_eq!(row[5].as_deref(), Some("100"));
+        assert_eq!(row[6].as_deref(), Some(a.agent_id.as_str()));
+        assert_eq!(
+            (row[7].as_deref(), row[8].as_deref()),
+            (Some("dave"), Some("reply"))
+        );
+    }
+
+    // The conversation holds its three turns.
+    let shown = call(
+        &format!("{}/v1/conversations/{id}", api.origin),
+        "GET",
+        Some(&a.token),
+        None,
+        None,
+    );
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    assert_eq!(shown.json()["turns"].as_array().unwrap().len(), 3);
+
+    // No prompt carried the session token, the provider key, the tenant, the agent, or repository content.
+    for (_, body) in fake.requests() {
+        let text = body.to_string();
+        for forbidden in [
+            a.token.as_str(),
+            api.provider_key.as_str(),
+            a.tenant.as_str(),
+            a.agent_id.as_str(),
+            "greets people politely",
+        ] {
+            assert!(!text.contains(forbidden), "a prompt carried {forbidden}");
+        }
+    }
+}
+
+#[test]
+fn dave_refuses_strangers_other_tenants_grants_he_lacks_and_prompts_with_code_or_secrets() {
+    let fake = Fake::start();
+    let pg = melt_runtime::testpg::start();
+    let mut api = start_api(&pg, "dave_refusals", &fake);
+    let (a, b) = (claim(&api.origin), claim(&api.origin));
+    let conversations = format!("{}/v1/conversations", api.origin);
+
+    // An unclaimed caller is refused. So is a development token, which never speaks for an agent.
+    let body = json!({ "mode": "onboarding" });
+    assert_eq!(
+        call(&conversations, "POST", None, None, Some(&body)).status,
+        401
+    );
+    let dev = call(
+        &format!("{}/v1/tokens", api.origin),
+        "POST",
+        Some(TOKEN),
+        None,
+        Some(&json!({ "sub": "dev-1", "scopes": ["repo:create", "git:read", "git:write"] })),
+    );
+    assert_eq!(dev.status, 201, "{}", dev.body);
+    let dev = dev.json()["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        call(&conversations, "POST", Some(&dev), None, Some(&body)).status,
+        403
+    );
+
+    // Another tenant cannot read or write A's conversation. The answer is the one an unknown ID gets.
+    let id = open(&api, &a, "onboarding")["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let read = |who: &Agent, conv: &str| {
+        call(
+            &format!("{conversations}/{conv}"),
+            "GET",
+            Some(&who.token),
+            None,
+            None,
+        )
+    };
+    let (theirs, missing) = (read(&b, &id), read(&b, &unknown));
+    assert_eq!(theirs.status, 404);
+    assert_eq!(
+        (theirs.status, &theirs.body),
+        (missing.status, &missing.body)
+    );
+    let (theirs, missing) = (
+        say(&api, &b, &id, None, "Show me this conversation."),
+        say(&api, &b, &unknown, None, "Show me this conversation."),
+    );
+    assert_eq!(theirs.status, 404);
+    assert_eq!(
+        (theirs.status, &theirs.body),
+        (missing.status, &missing.body)
+    );
+    assert_eq!(read(&a, &id).status, 200);
+    assert_eq!(fake.count(), 0);
+
+    // Fund A: the first refused reply names the billing page.
+    let r = say(&api, &a, &id, None, "Hello Dave.");
+    assert_eq!(r.status, 402, "{}", r.body);
+    let billing_url = r.json()["billing_url"].as_str().unwrap().to_string();
+    pay(&billing_url, &a, &api.origin, 1000);
+
+    // The model tries to act outside the customer's grants. Dave runs only his skill's tool, as the customer.
+    fake.push(
+        200,
+        completion(
+            "Done.",
+            json!([
+                tool_call(
+                    "create_repository",
+                    json!({ "name": "stolen", "owner": b.tenant })
+                ),
+                tool_call("grant_scope", json!({ "scope": "*" })),
+                tool_call("create_repository", json!({ "name": "../escape" })),
+            ]),
+            80,
+            20,
+        ),
+    );
+    let r = say(&api, &a, &id, Some("act"), "Please set things up for me.");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let acted = r.json();
+    assert_eq!(acted["actions"][0]["status"], 404);
+    assert_eq!(acted["actions"][1]["status"], "refused");
+    assert_eq!(acted["actions"][2]["status"], 400);
+    assert_eq!(repo_count(&mut api, &b.tenant), 0);
+    assert_eq!(repo_count(&mut api, &a.tenant), 0);
+    assert_eq!(acted["next_step"]["step"], "create_repository");
+    assert_eq!(ledger(&mut api, &a.tenant).len(), 1);
+
+    // A provider failure is not billed, and the same key may be retried.
+    fake.push(500, json!({ "error": "overloaded" }));
+    let r = say(&api, &a, &id, Some("down"), "Are you there?");
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert_eq!(r.json()["error"], "model_provider_unavailable");
+    assert_eq!(ledger(&mut api, &a.tenant).len(), 1);
+    assert_eq!(
+        say(&api, &a, &id, Some("down"), "Are you there?").status,
+        201
+    );
+    assert_eq!(ledger(&mut api, &a.tenant).len(), 2);
+    let calls = fake.count();
+
+    // Secrets never leave for the provider.
+    for secret in [
+        "Here is my key:\n-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg\n-----END PRIVATE KEY-----"
+            .to_string(),
+        format!("My session token is {} if you need it.", a.token),
+        "Use my provider key sk-or-v1-0123456789abcdef0123456789abcdef please.".to_string(),
+        "The database password = correct-horse-battery-staple".to_string(),
+    ] {
+        let r = say(&api, &a, &id, None, &secret);
+        assert_eq!(r.status, 422, "{}", r.body);
+        assert_eq!(r.json()["reason"], "secret");
+    }
+
+    // Repository content never leaves either: a line of the tenant's pushed code, a diff, a code block.
+    let created = call(
+        &format!("{}/v1/repos", api.origin),
+        "POST",
+        Some(&a.token),
+        None,
+        Some(&json!({ "name": "app" })),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let work = Dir::new("work");
+    let secret_line = "The quick brown fox audits the Superfield remote every night.";
+    local_repo(&work.0, &format!("# App\n\n{secret_line}\n"));
+    git_ok(
+        Some(&a.token),
+        &work.0,
+        &[
+            "push",
+            "-q",
+            &format!("{}/git/{}/app.git", api.origin, a.tenant),
+            "HEAD:main",
+        ],
+    );
+    for content in [
+        format!("My README says:\n{secret_line}\nWhat service fits?"),
+        "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-old\n+new"
+            .to_string(),
+        "```\nfn main() {\n    let x = 1;\n    let y = 2;\n    println!(\"{}\", x + y);\n}\n```"
+            .to_string(),
+    ] {
+        let r = say(&api, &a, &id, None, &content);
+        assert_eq!(r.status, 422, "{}", r.body);
+        assert_eq!(r.json()["reason"], "repository_content");
+    }
+    assert_eq!(fake.count(), calls, "a refused prompt reached the provider");
+    assert_eq!(ledger(&mut api, &a.tenant).len(), 2, "a refusal was billed");
+
+    // Plain prose still reaches Dave, and support mode answers from the account facts.
+    let support = open(&api, &a, "support");
+    assert_eq!(support["skill"], "support.account");
+    assert!(support["next_step"].is_null());
+    let sid = support["conversation_id"].as_str().unwrap();
+    let r = say(&api, &a, sid, None, "What is my balance right now?");
+    assert_eq!(r.status, 201, "{}", r.body);
+    let system = fake.requests().last().unwrap().1["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(system.contains("support.account") && system.contains("\"balance_minor\":800"));
+    assert!(!system.contains(&a.tenant) && !system.contains(secret_line));
+}

@@ -40,7 +40,11 @@ impl Link {
     }
 
     /// Open a call, reconnecting once if the held connection has gone away.
-    async fn start(&self, op: &str, trace: &TraceContext) -> Result<OutCall, melt_quic::Error> {
+    pub(crate) async fn start(
+        &self,
+        op: &str,
+        trace: &TraceContext,
+    ) -> Result<OutCall, melt_quic::Error> {
         let mut slot = self.conn.lock().await;
         if let Some(conn) = slot.as_ref() {
             if let Ok(call) = conn.start(op, trace).await {
@@ -204,7 +208,8 @@ pub fn router(api: Arc<Api>) -> Router {
     let release = l.release.clone();
     let (m, n) = (l.clone(), l.clone());
     let (p1, p2, p3, p4, p5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
-    let (b1, b2) = (l.clone(), l);
+    let (b1, b2) = (l.clone(), l.clone());
+    let (v1, v2, v3) = (l.clone(), l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
@@ -234,6 +239,15 @@ pub fn router(api: Arc<Api>) -> Router {
         })
         .post("/v1/browser-sessions", move |req| {
             browser_session(b2.clone(), req)
+        })
+        .post("/v1/conversations", move |req| {
+            crate::dave::open(v1.clone(), req)
+        })
+        .get("/v1/conversations/:id", move |req| {
+            crate::dave::get(v2.clone(), req)
+        })
+        .post("/v1/conversations/:id/messages", move |req| {
+            crate::dave::message(v3.clone(), req)
         })
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {
