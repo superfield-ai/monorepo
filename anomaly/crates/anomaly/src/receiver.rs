@@ -2,9 +2,9 @@
 //! HTTP, as protobuf or JSON, and hands them to a [`Sink`] such as the episodes [`Store`](crate::store::Store).
 //! Any tool that speaks OTLP can report into a Melt app with no collector in between.
 //!
-//! The wire types are the OpenTelemetry project's generated protobuf messages (`opentelemetry-proto`), decoded by
-//! `prost` and `serde_json`. The HTTP server is `tiny_http`. Nothing of either is rewritten here. [`Receiver::handle`]
-//! is transport-agnostic, so another HTTP server can route a request to it.
+//! The wire types are the OTLP messages that prost-build generates from the pinned .proto files ([`crate::proto`]).
+//! `prost` and `serde_json` decode them. The HTTP server is `tiny_http`. Nothing of either is rewritten here.
+//! [`Receiver::handle`] is transport-agnostic, so another HTTP server can route a request to it.
 //!
 //! Every request needs `Authorization: Bearer <token>` with a configured token. Anything else is refused with 401
 //! before the body is looked at. Each token belongs to one tenant, and every row the request carries is stamped
@@ -17,18 +17,17 @@
 
 use crate::exporter::Sink;
 use crate::model::{LogRow, Row, SpanRow, MAX_TENANT};
-use opentelemetry_proto::tonic::collector::logs::v1::{
+use crate::proto::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
-use opentelemetry_proto::tonic::collector::trace::v1::{
+use crate::proto::collector::trace::v1::{
     ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
-use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
-use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
-use opentelemetry_proto::tonic::trace::v1::Span;
+use crate::proto::common::v1::{any_value, AnyValue, InstrumentationScope, KeyValue};
+use crate::proto::logs::v1::{LogRecord, SeverityNumber};
+use crate::proto::trace::v1::Span;
 use prost::Message;
 use serde_json::{json, Map, Value};
-use std::fmt::Write as _;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
@@ -539,9 +538,7 @@ fn resource_json(attributes: Option<&[KeyValue]>) -> Value {
 }
 
 /// `otel.scope.name` and `otel.scope.version`, the way the collector flattens an instrumentation scope.
-fn scope_attributes(
-    scope: Option<&opentelemetry_proto::tonic::common::v1::InstrumentationScope>,
-) -> Map<String, Value> {
+fn scope_attributes(scope: Option<&InstrumentationScope>) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(scope) = scope {
         if !scope.name.is_empty() {
@@ -557,17 +554,8 @@ fn scope_attributes(
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
-}
-
 fn optional_id(bytes: &[u8]) -> Option<String> {
-    (!bytes.is_empty()).then(|| hex(bytes))
+    (!bytes.is_empty()).then(|| hex::encode(bytes))
 }
 
 fn small(n: i32) -> i16 {
@@ -629,8 +617,8 @@ fn span_row(span: &Span, resource: &Value, scope: &Map<String, Value>) -> SpanRo
             .iter()
             .map(|l| {
                 json!({
-                    "trace_id": hex(&l.trace_id),
-                    "span_id": hex(&l.span_id),
+                    "trace_id": hex::encode(&l.trace_id),
+                    "span_id": hex::encode(&l.span_id),
                     "attributes": attributes_json(&l.attributes),
                 })
             })
@@ -650,8 +638,8 @@ fn span_row(span: &Span, resource: &Value, scope: &Map<String, Value>) -> SpanRo
         .collect();
     let status = span.status.as_ref();
     SpanRow {
-        trace_id: hex(&span.trace_id),
-        span_id: hex(&span.span_id),
+        trace_id: hex::encode(&span.trace_id),
+        span_id: hex::encode(&span.span_id),
         parent_span_id: optional_id(&span.parent_span_id),
         name: span.name.clone(),
         kind: small(span.kind),
@@ -724,7 +712,8 @@ mod tests {
     use super::*;
     use crate::exporter::Delivery;
     use crate::model::TENANT_KEY;
-    use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValueList};
+    use crate::proto::common::v1::{AnyValue, ArrayValue, KeyValueList};
+    use crate::proto::trace::v1::{span, Status};
 
     struct Discard;
     impl Sink for Discard {
@@ -812,16 +801,16 @@ mod tests {
             kind: 2,
             start_time_unix_nano: 10,
             end_time_unix_nano: 20,
-            status: Some(opentelemetry_proto::tonic::trace::v1::Status {
+            status: Some(Status {
                 code: 2,
                 message: "boom".into(),
             }),
-            links: vec![opentelemetry_proto::tonic::trace::v1::span::Link {
+            links: vec![span::Link {
                 trace_id: vec![0xcd; 16],
                 span_id: vec![0x02; 8],
                 ..Default::default()
             }],
-            events: vec![opentelemetry_proto::tonic::trace::v1::span::Event {
+            events: vec![span::Event {
                 time_unix_nano: 15,
                 name: "retry".into(),
                 attributes: vec![kv("n", any_value::Value::IntValue(1))],
