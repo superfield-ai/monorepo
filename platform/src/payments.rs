@@ -193,7 +193,9 @@ impl MockProvider {
     }
 
     fn sign_notice(&self, payload: &str) -> String {
+        // Sign in the low-S form. The verifier refuses the other encoding, as token verification does.
         let sig: Signature = self.key.sign(payload.as_bytes());
+        let sig = sig.normalize_s();
         format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(payload),
@@ -235,6 +237,10 @@ fn verify_notice(key: &VerifyingKey, provider: &str, notice: &str) -> Result<Set
         .ok()
         .and_then(|s| Signature::from_slice(&s).ok())
         .ok_or(PaymentError::Forged)?;
+    // A signature has two valid encodings, `s` and `n - s`. Accept only the low one, so a notice has one string.
+    if sig.normalize_s() != sig {
+        return Err(PaymentError::Forged);
+    }
     key.verify(&payload, &sig)
         .map_err(|_| PaymentError::Forged)?;
     let doc: Value = serde_json::from_slice(&payload).map_err(|_| PaymentError::Forged)?;
@@ -1006,6 +1012,26 @@ mod tests {
         assert!(c
             .batch_execute("update balance_credits set amount_minor = 1")
             .is_err());
+    }
+
+    #[test]
+    fn a_high_s_notice_is_refused_so_a_notice_has_one_string() {
+        let p = MockProvider::new(melt_auth::token::generate_signing_key().unwrap());
+        let s = p.open_session("pay-1", 500, "USD").unwrap();
+        let notice = p.confirm(&s.session_id).unwrap();
+        let (payload, sig) = notice.split_once('.').unwrap();
+        let sig = Signature::from_slice(&URL_SAFE_NO_PAD.decode(sig).unwrap()).unwrap();
+        assert_eq!(sig.normalize_s(), sig, "the mock signs the low-S form");
+        // The same signature with `s` replaced by `n - s` verifies mathematically, and must still be refused.
+        let (r, s) = sig.split_scalars();
+        let high = Signature::from_scalars(r.to_bytes(), (-*s).to_bytes()).unwrap();
+        assert_ne!(high, sig);
+        let twin = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(high.to_bytes()));
+        assert!(matches!(
+            p.verify_settlement(&twin),
+            Err(PaymentError::Forged)
+        ));
+        assert!(p.verify_settlement(&notice).is_ok());
     }
 
     #[test]
