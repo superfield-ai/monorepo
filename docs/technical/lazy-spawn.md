@@ -313,3 +313,17 @@ build, auto-spawn via §2, real confined run — with zero system account and
 zero systemd, matching the plan stated above. `scripts/install-flowd.sh`'s
 scratch `--prefix` mode and a real installed account remain fully supported
 or a genuine deployment; nothing about that path changed.
+
+## What counts as activity (`flowd-idle-exit-during-running-step`)
+
+The idle window used to measure time since the last *accepted connection*.
+A daemon serving one long step and nothing else therefore exited at the
+window's end with the step still running; the client read a closed socket
+("failed to fill whole buffer") and a lost outcome was recorded as a
+failure. On 2026-10-10 that cut off every monorepo CI run longer than 30
+minutes. Activity is now any of: a connection still being served (a running
+step holds its connection for its whole life), or a container carrying this
+instance's `flowd.run` label. When the window lapses with either present the
+timer restarts; the exit line says what was checked: "idle for Ns with no
+requests, no open connections and no running containers of this instance,
+exiting". `idle_timeout_secs: 0` still disables the timer outright.

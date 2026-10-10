@@ -252,6 +252,13 @@ pub fn serve_with_idle_hook(
         .set_nonblocking(true)
         .expect("flowd: could not set the listening socket non-blocking");
     let mut last_activity = Instant::now();
+    // `flowd-idle-exit-during-running-step`: connections still being served.
+    // A step runs for the whole life of its connection's thread, so a
+    // non-zero count is a running step or an open client, and the idle
+    // check below treats either as activity. The timer alone counted
+    // *arrivals*: a daemon with one 31-minute step and no second request
+    // exited at 1800 s and the client read a closed socket.
+    let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // Hand one accepted connection to its own thread.
     let dispatch = |stream: UnixStream| -> bool {
         // `handle_connection` does its own blocking reads/writes on this
@@ -272,7 +279,17 @@ pub fn serve_with_idle_hook(
         // only way a `&ServerRoots` parameter (as `main.rs` passes a
         // stack-owning local) can hand data to a `'static` thread.
         let roots = roots.clone();
+        let in_flight = std::sync::Arc::clone(&in_flight);
+        in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
+            // Decremented however the handler ends, panic included.
+            struct Done(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _done = Done(in_flight);
             if let Err(e) = handle_connection(stream, &grants, &roots, &gate_ctx) {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
                     eprintln!("flowd: connection error: {e}");
@@ -289,6 +306,25 @@ pub fn serve_with_idle_hook(
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if idle_timeout > Duration::ZERO && last_activity.elapsed() >= idle_timeout {
+                    // Activity is more than arrivals: a connection still
+                    // being served (a running step, an open client) or a
+                    // container this instance owns keeps the daemon up.
+                    let open = in_flight.load(std::sync::atomic::Ordering::SeqCst);
+                    let owned = if open == 0 {
+                        crate::spawn::containers_with_labels(&[
+                            crate::reconcile::RUN_LABEL_KEY,
+                            &crate::reconcile::instance_label(),
+                        ])
+                        .map(|ids| ids.len())
+                        .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if open > 0 || owned > 0 {
+                        last_activity = Instant::now();
+                        std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                        continue;
+                    }
                     at_idle_stage(IdleStage::Decided);
                     // Phase 1: take the path away from new clients.
                     let parked = parked_path(socket_path);
@@ -312,7 +348,8 @@ pub fn serve_with_idle_hook(
                         continue;
                     }
                     eprintln!(
-                        "flowd: idle for {}s with no requests, exiting",
+                        "flowd: idle for {}s with no requests, no open connections and no \
+                         running containers of this instance, exiting",
                         idle_timeout.as_secs()
                     );
                     drop(listener);

@@ -60,6 +60,49 @@ fn wait_for_socket(socket_path: &Path, timeout: Duration) -> bool {
     }
 }
 
+/// `flowd-idle-exit-during-running-step`: a connection still being served is
+/// activity. The idle window here is 1 s; a client that connects and holds
+/// its connection open for 3 s (what a running step looks like from the
+/// accept loop: one connection, no new arrivals) must find the daemon still
+/// up at the end, and the daemon exits only after the connection is gone,
+/// saying what it checked.
+#[test]
+fn a_held_connection_keeps_the_daemon_up_past_its_idle_window() {
+    let socket_path = scratch_socket_path("idle-held-connection");
+    let mut child = std::process::Command::new(serve_harness_binary())
+        .arg(&socket_path)
+        .arg("1") // idle_timeout_secs
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn flowd_serve_harness");
+    assert!(
+        wait_for_socket(&socket_path, Duration::from_secs(5)),
+        "harness never bound its socket"
+    );
+
+    let held = std::os::unix::net::UnixStream::connect(&socket_path).expect("connect");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "the daemon idle-exited while a connection was open"
+    );
+    assert!(
+        socket_path.exists(),
+        "the socket was parked while a connection was open"
+    );
+
+    drop(held);
+    let status = wait_for_exit(&mut child, Duration::from_secs(6))
+        .expect("the daemon should idle-exit once the connection is gone");
+    assert!(status.success(), "{status:?}");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(
+        stderr.contains("no open connections and no running containers of this instance"),
+        "the exit line must name what was checked: {stderr}"
+    );
+}
+
 fn wait_for_exit(
     child: &mut std::process::Child,
     timeout: Duration,
