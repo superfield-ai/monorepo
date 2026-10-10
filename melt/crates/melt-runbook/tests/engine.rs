@@ -57,7 +57,7 @@ impl Lab {
             node_env: env,
             node_name: format!("{}-node", env.name()),
             digest: digest.to_string(),
-            store: FileStore::new(&self.dir.join("records"), self.kms.clone()).unwrap(),
+            store: Box::new(FileStore::new(&self.dir.join("records"), self.kms.clone()).unwrap()),
             roots: roots(&[("app", &self.dir.join("repo"))]),
             sink: Box::new(FileSink(self.dir.join("events.jsonl"))),
             clock: Arc::new(move || clock.load(Ordering::SeqCst)),
@@ -1166,11 +1166,13 @@ fn a_record_sealed_with_another_key_is_refused() {
     let flow = flow_of_trues();
     run_env(&lab, &flow, Env::Ci, DIGEST);
     let mut e = lab.engine(&flow, Env::Stage, DIGEST);
-    e.store = FileStore::new(
-        &lab.dir.join("records"),
-        Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap()),
-    )
-    .unwrap();
+    e.store = Box::new(
+        FileStore::new(
+            &lab.dir.join("records"),
+            Arc::new(Kms::new(vec![(1, [5u8; 32])]).unwrap()),
+        )
+        .unwrap(),
+    );
     assert!(
         matches!(e.run_step("stage:baseline"), Outcome::Refused(m) if m.contains("tampered")),
         "an attacker who writes records with their own key gets nowhere"

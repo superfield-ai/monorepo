@@ -3007,7 +3007,12 @@ name = "melt-runbook"
 version = "0.1.0"
 dependencies = [
  "glob",
+ "melt-core",
  "melt-cred",
+ "melt-data",
+ "melt-pg",
+ "melt-runtime",
+ "melt-telemetry",
  "melt-worker",
  "serde",
  "serde-saphyr",
