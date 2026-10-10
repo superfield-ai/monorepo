@@ -102,15 +102,31 @@ scripts/check-release.sh
 
 If that merge completed a plan group, `merge-feature` prints a `release:`
 line naming the group and the tag command; `show-plan` keeps listing it
-under `RELEASE DUE` until the tag exists on trunk. Cut it then
-(`AGENTS.md`, "Cutting a release tag"):
+under `RELEASE DUE` until the tag exists on trunk. That merge is a release,
+and a release is five steps in this order (`AGENTS.md`, "The release
+cycle"): bump every crate manifest's `version` and commit it on trunk,
+promote, restart flowd, tag, push.
 
 ```sh
+# 1. bump: edit every `version = "..."` under crates/, workctl/ and the root
+#    Cargo.toml together, then refresh the lockfile and commit
+cargo metadata --format-version 1 --offline >/dev/null
+git commit -am "Bump every workspace crate to <version>"
+# 2. promote and 3. restart the executor
+cargo release-all && scripts/check-release.sh
+systemctl --user restart flowd
+# 4. tag: the group on its last branch head, trunk on the bump commit
 ./target/release/forgectl release-tag <group> <YYYY.MM.DD> --sha <commit>
 # or, on a node whose flowd withholds the push credential:
 git tag -a <group>/v<YYYY.MM.DD> <commit> -m "<group>: <YYYY.MM.DD>"
+git tag -a v<version> -m "forgectl, workctl, flowd <version>"
+# 5. push
 ./target/release/forgectl backup
+git push origin v<version>
 ```
+
+Nothing refuses the next claim while a step is missing yet; that is
+`release-hygiene-gate` in the plan.
 
 ## How the file is kept honest
 

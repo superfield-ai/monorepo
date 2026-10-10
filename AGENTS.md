@@ -75,6 +75,51 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   says so outright: building it is the operator's job. The merge is the moment
   it matters, and nothing downstream of the merge will remind you.
 
+### The release cycle: bump, tag, promote, restart, push
+
+A merge that completes a plan group is a release. Every release does these
+five things, in this order, and the rule is durable only where a tool
+refuses when a step is missing — the record below says which steps refuse
+today and which still rely on you.
+
+1. **Bump the workspace version.** Every crate manifest in this workspace
+   carries the same `version`; move them together, by minor for a group
+   that added behaviour and by patch for one that only fixed it
+   (`grep -rl '^version = "' --include=Cargo.toml . | grep -v target`,
+   then `cargo metadata --offline` to refresh `Cargo.lock`). Commit the
+   bump on trunk as its own commit. The plugin manifests are separate:
+   bump them only when `plugins/forgectl/` changed (the hazard below), and
+   `cargo test --workspace` refuses a plugin change without a bump.
+2. **Promote.** `cargo release-all` from the clean tree at that commit,
+   then `scripts/check-release.sh`. The banner must read the new version
+   and the trunk sha, with no suffix.
+3. **Restart flowd** (`systemctl --user restart flowd`) unless a CI run is
+   in flight. The promoted file on disk is not the executor until the
+   daemon is restarted; see "Promoting workctl and flowd".
+4. **Tag.** The group tag `<group>/vYYYY.MM.DD` on the group's last branch
+   head (next section), and the trunk tag `v<version>` on the bump commit:
+   ```sh
+   git tag -a v<version> -m "forgectl, workctl, flowd <version>"
+   ```
+5. **Push.** `./target/release/forgectl backup` pushes trunk and the
+   `<group>/v*` tags; the trunk tag goes with `git push origin v<version>`
+   until `backup` learns to send it.
+
+What refuses today: a plugin edit without a manifest bump (`cargo test`),
+a dirty or stale promotion (the banner, if you read it), a tag for a
+commit with no green run (`release-tag`). What does not refuse today, and
+is therefore only a rule on paper: starting the next feature while a tag
+is due, while the release binaries differ from trunk, or while the running
+flowd predates the promoted one. `release-hygiene-gate` in the plan moves
+those three into the claim commands (`claim`, `select-next --claim`,
+`select-batch --claim`), which refuse by name with the command to run and
+take `--allow-stale-release` as the one recorded override. Until it
+merges, `show-plan`'s `RELEASE DUE` section, `scripts/check-release.sh`
+and `/proc/$(pgrep -x flowd)/exe` (which reads `(deleted)` for a stale
+daemon) are the three questions to ask before claiming.
+
+The first release under this cycle was `v0.2.0` on 2026-10-10.
+
 ### Cutting a release tag
 
 - The cadence is one tag per plan group, cut when the merge that completes
@@ -123,15 +168,23 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
   they share (`crates/core`, `crates/flow`, `crates/ci`, `crates/agent`).
   `scripts/check-release.sh` is the question to ask: it exits 1 and prints
   `STALE <name>` for each of the three that differs from trunk.
-- Do not restart a running flowd daemon just to promote it. `release-all`
-  replaces the file on disk only. Restart it when the operator chooses to.
+- `release-all` replaces the file on disk only. The running daemon keeps
+  executing the old build until `systemctl --user restart flowd`, and
+  nothing in the loop says so: on 2026-10-09 a flowd started seven hours
+  before `ci-stable-workspace-path` merged could not resolve that
+  feature's cache key, sanitized it to one literal partition shared by
+  every checkout, and the next feature's run failed to compile against a
+  stale library build (`flowd-stale-executor-refused` in the plan). So
+  restart after every promotion, once no CI run is in flight.
+  `ls -l /proc/$(pgrep -x flowd)/exe` reads `(deleted)` while the daemon
+  is behind the file.
 
 ### Is the dogfood build the trunk?
 
 Two lines, and no guessing:
 
 ```sh
-./target/release/forgectl --version    # stdout: forgectl 0.1.0 (<sha>) · ...
+./target/release/forgectl --version    # stdout: forgectl 0.2.0 (<sha>) · ...
 git rev-parse --short HEAD
 ```
 
