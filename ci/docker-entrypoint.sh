@@ -6,6 +6,18 @@ ci_group=/tmp/forgectl-group
 ci_uid=$(id -u)
 ci_gid=$(id -g)
 
+# `ci-container-drops-root`: a `nested_containers` run starts as root so the
+# inner dockerd can, and forge_sandbox tells this entrypoint who the caller
+# is (FORGE_CI_UID/FORGE_CI_GID). The command itself runs as that caller once
+# the daemon is up — unless the image says its own suite needs root
+# (FORGE_CI_KEEP_ROOT=1, which this image sets: its protected-install tests
+# create system users), in which case every root-owned file written into
+# the workspace or a cache mount is given back to the caller on exit.
+if [ "$ci_uid" = "0" ] && [ -n "${FORGE_CI_UID:-}" ]; then
+    ci_uid=$FORGE_CI_UID
+    ci_gid=${FORGE_CI_GID:-$FORGE_CI_UID}
+fi
+
 printf 'forgectl-ci:x:%s:%s:forgectl CI:/tmp:/bin/sh\n' "$ci_uid" "$ci_gid" > "$ci_passwd"
 printf 'forgectl-ci:x:%s:\n' "$ci_gid" > "$ci_group"
 
@@ -97,6 +109,22 @@ if [ "${FORGE_NESTED_CONTAINERS:-}" = "1" ]; then
     fi
 
     export DOCKER_HOST=unix:///run/forge-dind/docker.sock
+fi
+
+if [ "$(id -u)" = "0" ] && [ -n "${FORGE_CI_UID:-}" ]; then
+    if [ "${FORGE_CI_KEEP_ROOT:-}" = "1" ]; then
+        restore_ownership() {
+            # shellcheck disable=SC2086
+            /usr/local/bin/ci-restore-ownership "$FORGE_CI_UID" "${FORGE_CI_GID:-$FORGE_CI_UID}" \
+                /workspace $(printf '%s' "${FORGE_CI_CACHE_PATHS:-}" | tr ':' ' ')
+        }
+        trap restore_ownership EXIT
+        "$@"
+        exit $?
+    fi
+    # The inner docker socket is root-owned; the caller must reach it.
+    [ -S /run/forge-dind/docker.sock ] && chmod 0666 /run/forge-dind/docker.sock
+    exec setpriv --reuid="$FORGE_CI_UID" --regid="${FORGE_CI_GID:-$FORGE_CI_UID}" --clear-groups "$@"
 fi
 
 exec "$@"

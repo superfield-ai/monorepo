@@ -711,3 +711,21 @@ feature exists instead of relying on — is removed as part of this feature:
 it never actually primed a cargo cache (no `cargo fetch` has run there since
 `3c4ba44`), and keeping it around read as a second, competing answer to the
 same question this document now answers once.
+
+## Root inside a CI container
+
+Root inside a CI container is for the nested container engine only, never
+for the user's command (`ci-container-drops-root`). A `nested_containers`
+run cannot take `--user`, because the inner daemon needs root to start, so
+`forge_sandbox` passes the caller's identity in as `FORGE_CI_UID` and
+`FORGE_CI_GID`, and flowd names the cache mount paths as
+`FORGE_CI_CACHE_PATHS`. The image's entrypoint then either drops to that
+identity before the command starts (`setpriv`, the default in
+`ci/docker-entrypoint.sh`) or, when the image declares that its own suite
+needs root (`FORGE_CI_KEEP_ROOT=1` — this repository does, for the
+protected-install tests that create system users), gives every root-owned
+file under `/workspace` and the cache mounts back to the caller on exit
+(`ci/restore-ownership.sh`). Either way nothing a confined run writes into a
+bind mount comes back to the host owned by root, which is what let 39 GB of
+stale target partitions sit beyond `forgectl ci prune`'s reach on
+2026-10-10.

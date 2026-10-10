@@ -227,8 +227,8 @@ pub fn sandbox_summary(config: &SandboxConfig) -> String {
     );
     if config.nested_containers {
         summary.push_str(
-            ", nested containers: GRANTED (privileged, no-new-privileges off, runs as image \
-             default user)",
+            ", nested containers: GRANTED (privileged, no-new-privileges off, entrypoint told \
+             the caller's uid:gid via FORGE_CI_UID/FORGE_CI_GID)",
         );
     }
     summary
@@ -582,8 +582,21 @@ fn docker_argv_with_lifecycle_in(
     // defaults to (ordinarily root) instead — one more of the three
     // hardening defaults (`--cap-drop=ALL`, `no-new-privileges`, non-root
     // `--user`) this opt-in, and only this opt-in, relaxes.
-    if !config.nested_containers && !flag_supplied(&config.docker_args, &["--user", "-u"]) {
+    if !flag_supplied(&config.docker_args, &["--user", "-u"]) {
         match owner_of(&owner_str) {
+            Ok((uid, gid)) if config.nested_containers => {
+                // `ci-container-drops-root`: the nested engine needs root to
+                // start, but the user's command does not, and a container
+                // left at root writes root-owned files into every bind
+                // mount — the caches `forgectl ci prune` then cannot remove.
+                // The image's entrypoint is told who the caller is so it can
+                // drop to that identity once its daemon is up (or, when its
+                // own suite needs root, restore ownership of what it wrote).
+                argv.push("-e".into());
+                argv.push(format!("FORGE_CI_UID={uid}"));
+                argv.push("-e".into());
+                argv.push(format!("FORGE_CI_GID={gid}"));
+            }
             Ok((uid, gid)) => {
                 argv.push("--user".into());
                 argv.push(format!("{}:{}", uid, gid));
@@ -1319,6 +1332,20 @@ mod tests {
             argv.contains(&"FORGE_NESTED_CONTAINERS=1".to_string()),
             "{:?}",
             argv
+        );
+        // `ci-container-drops-root`: no `--user`, but the entrypoint is told
+        // who the caller is so the command need not stay root.
+        let uid = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("FORGE_CI_UID="))
+            .unwrap_or_else(|| panic!("FORGE_CI_UID missing: {argv:?}"));
+        let gid = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("FORGE_CI_GID="))
+            .unwrap_or_else(|| panic!("FORGE_CI_GID missing: {argv:?}"));
+        assert!(
+            uid.parse::<u32>().is_ok() && gid.parse::<u32>().is_ok(),
+            "{argv:?}"
         );
         // Every other default this opt-in does not name is untouched.
         assert!(argv.contains(&"--network=none".to_string()), "{:?}", argv);
