@@ -85,6 +85,10 @@ pub struct ServerInfo {
     /// Absent from an older peer: reads as the legacy grammar only.
     #[prost(uint32, repeated, tag = "6")]
     pub workflow_format_versions: ::prost::alloc::vec::Vec<u32>,
+    /// The executor's build commit (flowd-stale-executor-refused): the same
+    /// stamp its --version banner prints. Empty from a peer that predates it.
+    #[prost(string, tag = "7")]
+    pub build_commit: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OperationResult {

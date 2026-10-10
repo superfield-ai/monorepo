@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use forge_core::{CacheMount, GateVerdict, SandboxConfig};
 
 pub mod capacity;
+pub mod daemon_version;
 pub mod exec;
 pub mod job_driver;
 pub mod job_evidence_producer;

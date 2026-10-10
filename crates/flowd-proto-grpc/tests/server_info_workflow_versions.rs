@@ -40,6 +40,7 @@ fn info(versions: Vec<u32>) -> ServerInfo {
         profiles: vec![],
         profile: Default::default(),
         workflow_format_versions: versions,
+        build_commit: String::new(),
     }
 }
 

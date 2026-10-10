@@ -393,6 +393,12 @@ pub struct ServerInfo {
     /// peer) reads as empty: the legacy, unversioned grammar only.
     #[serde(default)]
     pub workflow_format_versions: Vec<u32>,
+    /// The executor's build commit, as its `--version` banner prints it
+    /// (`flowd-stale-executor-refused`). A client compares it with its own
+    /// and refuses an executor older than itself. Absent on the wire (a peer
+    /// that predates this field) reads as empty, which is "older".
+    #[serde(default)]
+    pub build_commit: String,
 }
 
 /// Operation state returned by GetOperation/WatchOperation.
@@ -1599,6 +1605,7 @@ mod tests {
         let resp = Response::ServerInfo(ServerInfo {
             protocol_version: 2,
             build_version: "0.1.0".to_string(),
+            build_commit: String::new(),
             installation: "installation-42".to_string(),
             profiles: vec!["ci-unprivileged".to_string()],
             profile: InstallProfile::Protected,

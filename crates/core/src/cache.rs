@@ -91,46 +91,54 @@ pub fn validate_mounts(mounts: &[CacheMount]) -> Result<(), String> {
 /// *something*, because nothing downstream of it is allowed to refuse a step
 /// over a caching problem (criterion 5), and "the file does not exist yet"
 /// is the ordinary reason a key differs from the last run, not an error.
-pub fn resolve_key(template: &str, workdir: &Path) -> String {
+pub fn resolve_key(template: &str, workdir: &Path) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = template;
     while let Some(start) = rest.find("${{") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 3..];
         let Some(end) = after.find("}}") else {
-            // An unterminated token: keep the rest of the template literal
-            // rather than silently eating it — a key that fails to close its
-            // own token should look broken, not vanish.
-            out.push_str(&rest[start..]);
-            return out;
+            // `flowd-stale-executor-refused`: an unterminated token used to
+            // be kept as literal text, which produced a partition named
+            // after the broken key and shared by everyone using it. A key
+            // this module cannot read is refused by name instead.
+            return Err(format!(
+                "cache key '{template}' has an unterminated '${{{{' token; close it with '}}}}'"
+            ));
         };
         let expr = after[..end].trim();
-        out.push_str(&resolve_expr(expr, workdir));
+        out.push_str(&resolve_expr(expr, workdir, template)?);
         rest = &after[end + 2..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
-fn resolve_expr(expr: &str, workdir: &Path) -> String {
+fn resolve_expr(expr: &str, workdir: &Path, template: &str) -> Result<String, String> {
     // `ci-stable-workspace-path`: the second recognised expression names
     // the checkout itself. Every confined working directory is mounted at
     // the same container path, so cargo's mtime-based freshness would read
     // another checkout's artifact as this checkout's; a key carrying the
     // host path gives each simultaneously live checkout its own partition.
     if expr == "checkout" {
-        return checkout_token(workdir);
+        return Ok(checkout_token(workdir));
     }
     let Some(inner) = expr
         .strip_prefix("hashFiles(")
         .and_then(|s| s.strip_suffix(')'))
     else {
-        // Not the one recognised function. Left as literal text rather than
-        // dropped: it still changes the resolved key when the step author
-        // edits it (a key is a string to compare, not something this module
-        // claims to understand), and it is a visible clue in a printed key
-        // rather than a silently missing chunk.
-        return format!("${{{{ {} }}}}", expr);
+        // `flowd-stale-executor-refused`: not one of the two recognised
+        // expressions. This used to pass through as literal text, so a
+        // daemon older than the key's author sanitized `${{ checkout }}`
+        // into the single partition `per-____checkout___` and every
+        // checkout shared one build directory — the exact failure the key
+        // existed to prevent, with no diagnostic. A key this build cannot
+        // read is a refusal, by name, before any container starts.
+        return Err(format!(
+            "cache key '{template}' uses '${{{{ {expr} }}}}', which this build of the executor \
+             does not recognise (known: 'checkout', 'hashFiles(...)'); if the key is right, the \
+             running executor predates it — rebuild and restart it (systemctl --user restart flowd)"
+        ));
     };
     let mut input = Vec::new();
     for raw in inner.split(',') {
@@ -145,7 +153,7 @@ fn resolve_expr(expr: &str, workdir: &Path) -> String {
         }
         input.push(0);
     }
-    crate::config::fnv1a_hex(&input)
+    Ok(crate::config::fnv1a_hex(&input))
 }
 
 /// The `${{ checkout }}` token: a short digest of the checkout's canonical
@@ -236,11 +244,18 @@ pub fn prepare_mounts(
     step_id: &str,
     mounts: &[CacheMount],
     workdir: &Path,
-) -> (Vec<String>, Vec<String>) {
+) -> Result<(Vec<String>, Vec<String>), String> {
+    // Every key is read before any directory is made: a refusal leaves no
+    // half-prepared partition set behind.
+    let mut resolved = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        let resolved_key = resolve_key(&mount.key, workdir)
+            .map_err(|why| format!("cache '{}': {why}", mount.name))?;
+        resolved.push((mount, resolved_key));
+    }
     let mut docker_args = Vec::new();
     let mut warnings = Vec::new();
-    for mount in mounts {
-        let resolved_key = resolve_key(&mount.key, workdir);
+    for (mount, resolved_key) in resolved {
         let base = host_dir(cache_root, step_id, &mount.name, &resolved_key);
         for (index, container_path) in mount.paths.iter().enumerate() {
             let host_path = base.join(format!("p{index}"));
@@ -255,7 +270,7 @@ pub fn prepare_mounts(
             docker_args.push(format!("{}:{}", host_path.display(), container_path));
         }
     }
-    (docker_args, warnings)
+    Ok((docker_args, warnings))
 }
 
 #[allow(dead_code)]
@@ -314,8 +329,11 @@ mod tests {
 
     #[test]
     fn a_literal_key_with_no_hashfiles_token_resolves_unchanged() {
-        assert_eq!(resolve_key("cargo-v1", Path::new("/nowhere")), "cargo-v1");
-        assert_eq!(resolve_key("", Path::new("/nowhere")), "");
+        assert_eq!(
+            resolve_key("cargo-v1", Path::new("/nowhere")).unwrap(),
+            "cargo-v1"
+        );
+        assert_eq!(resolve_key("", Path::new("/nowhere")).unwrap(), "");
     }
 
     /// `ci-stable-workspace-path`: different checkouts resolve to different
@@ -328,13 +346,13 @@ mod tests {
         let b = root.join("wt-b");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        let key_a = resolve_key("target-${{ checkout }}", &a);
-        let key_b = resolve_key("target-${{ checkout }}", &b);
+        let key_a = resolve_key("target-${{ checkout }}", &a).unwrap();
+        let key_b = resolve_key("target-${{ checkout }}", &b).unwrap();
         assert_ne!(key_a, key_b, "two checkouts must not share a partition");
         assert!(key_a.starts_with("target-checkout-"), "{key_a}");
         let spelled = root.join("wt-b").join(".").join("..").join("wt-a");
         assert_eq!(
-            resolve_key("target-${{ checkout }}", &spelled),
+            resolve_key("target-${{ checkout }}", &spelled).unwrap(),
             key_a,
             "same checkout, same key"
         );
@@ -365,7 +383,7 @@ mod tests {
         let lock = dir.join("Cargo.lock");
         std::fs::write(&lock, "version 1").unwrap();
 
-        let key_a = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir);
+        let key_a = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir).unwrap();
         assert!(key_a.starts_with("cargo-"));
         assert_ne!(
             key_a, "cargo-",
@@ -374,11 +392,11 @@ mod tests {
 
         // Same content, same key: this is what makes an unchanged
         // Cargo.lock reuse the same cache directory run after run.
-        let key_again = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir);
+        let key_again = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir).unwrap();
         assert_eq!(key_a, key_again);
 
         std::fs::write(&lock, "version 2").unwrap();
-        let key_b = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir);
+        let key_b = resolve_key("cargo-${{ hashFiles('Cargo.lock') }}", &dir).unwrap();
         assert_ne!(
             key_a, key_b,
             "changing the hashed file's content must change the resolved key"
@@ -400,7 +418,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let key = resolve_key("cargo-${{ hashFiles('nope.lock') }}", &dir);
+        let key = resolve_key("cargo-${{ hashFiles('nope.lock') }}", &dir).unwrap();
         assert!(key.starts_with("cargo-"), "{}", key);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -454,7 +472,7 @@ mod tests {
             &["/root/.cargo/registry", "/target"],
         )];
 
-        let (args, warnings) = prepare_mounts(&root, "fetch", &mounts, &workdir);
+        let (args, warnings) = prepare_mounts(&root, "fetch", &mounts, &workdir).unwrap();
         assert!(warnings.is_empty(), "{:?}", warnings);
         assert_eq!(args.len(), 4, "two -v flags, two values: {:?}", args);
         assert_eq!(args[0], "-v");
@@ -488,7 +506,7 @@ mod tests {
         std::fs::write(&root, b"not a directory").unwrap();
         let mounts = vec![mount("registry", "v1", &["/cache"])];
 
-        let (args, warnings) = prepare_mounts(&root, "fetch", &mounts, Path::new("/"));
+        let (args, warnings) = prepare_mounts(&root, "fetch", &mounts, Path::new("/")).unwrap();
         assert!(args.is_empty(), "{:?}", args);
         assert_eq!(warnings.len(), 1, "{:?}", warnings);
         assert!(warnings[0].contains("registry"), "{}", warnings[0]);
@@ -520,6 +538,7 @@ mod tests {
             &[mount("data", "v1", &["/cache"])],
             &workdir,
         )
+        .unwrap()
         .0;
         let v2 = prepare_mounts(
             &root,
@@ -527,9 +546,48 @@ mod tests {
             &[mount("data", "v2", &["/cache"])],
             &workdir,
         )
+        .unwrap()
         .0;
         assert_ne!(v1[1], v2[1]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `flowd-stale-executor-refused`: a key this build cannot read is a
+    /// refusal naming the expression, never literal text that becomes a
+    /// shared partition.
+    #[test]
+    fn an_unknown_expression_is_refused_by_name_rather_than_kept_as_text() {
+        let err = resolve_key("per-${{ checkoutt }}", Path::new("/nowhere")).unwrap_err();
+        assert!(err.contains("checkoutt"), "{err}");
+        assert!(err.contains("does not recognise"), "{err}");
+        assert!(err.contains("restart flowd"), "{err}");
+        let err = resolve_key("per-${{ checkout ", Path::new("/nowhere")).unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
+        // The two recognised expressions still resolve.
+        assert!(resolve_key("a-${{ checkout }}", Path::new("/nowhere")).is_ok());
+        assert!(resolve_key("b-${{ hashFiles('x') }}", Path::new("/nowhere")).is_ok());
+    }
+
+    #[test]
+    fn prepare_mounts_refuses_the_step_when_a_key_cannot_be_read_and_names_the_mount() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-refuse-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mounts = vec![
+            mount("registry", "", &["/root/.cargo/registry"]),
+            mount("target", "per-${{ nope }}", &["/workspace/target"]),
+        ];
+        let err = prepare_mounts(&root, "ci", &mounts, Path::new("/")).unwrap_err();
+        assert!(err.starts_with("cache 'target': "), "{err}");
+        assert!(err.contains("nope"), "{err}");
+        assert!(
+            !root.exists(),
+            "a refused mount set must not leave partitions behind: {}",
+            root.display()
+        );
     }
 }

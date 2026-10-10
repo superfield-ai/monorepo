@@ -1176,11 +1176,18 @@ fn apply_cache_mounts(
     match (sandbox, cache_root) {
         (Some(mut cfg), Some(root)) => {
             let effective_workdir = workdir.unwrap_or_else(|| Path::new("."));
-            let (mounts, warnings) =
-                cache::prepare_mounts(root, &step.id, &step.cache, effective_workdir);
-            cfg.docker_args.extend(mounts);
-            let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
-            (Some(cfg), warning)
+            // `flowd-stale-executor-refused`: a key this build cannot read
+            // is a refusal, carried in the warning slot for this host-exec
+            // fallback (which never confines, so the mounts never apply)
+            // — the confined path refuses in flowd before the container.
+            match cache::prepare_mounts(root, &step.id, &step.cache, effective_workdir) {
+                Ok((mounts, warnings)) => {
+                    cfg.docker_args.extend(mounts);
+                    let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
+                    (Some(cfg), warning)
+                }
+                Err(why) => (Some(cfg), Some(format!("step '{}': {why}", step.id))),
+            }
         }
         (sandbox, _) => (
             sandbox,

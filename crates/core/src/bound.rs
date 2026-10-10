@@ -326,6 +326,27 @@ pub mod wire {
         pub kind: String,
     }
 
+    /// `flowd-stale-executor-refused`: the request kind that asks the daemon
+    /// which build it is. No arguments beyond the envelope.
+    pub const SERVER_INFO_KIND: &str = "server_info";
+
+    /// `{"protocol": 1, "kind": "server_info"}`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ServerInfoRequest {
+        pub protocol: u32,
+        /// Always [`SERVER_INFO_KIND`].
+        pub kind: String,
+    }
+
+    /// The daemon's answer: the same stamps its `--version` banner prints.
+    /// A daemon that predates this kind answers with a `RunStepResponse::Error`
+    /// naming an unknown kind instead, which the client reads as "older".
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ServerInfoResponse {
+        pub build_version: String,
+        pub build_commit: String,
+    }
+
     /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
     /// One request per gate-family command (`set-ci`, `set-review`,
     /// `merge-feature`, `set-default-branch`, `import`); `args` carries
@@ -822,6 +843,46 @@ pub struct WouldRun {
     /// Secret *names* flowd would grant — never values.
     pub secrets: Vec<String>,
     pub network: bool,
+}
+
+/// `flowd-stale-executor-refused`: ask the daemon on `socket_path` which
+/// build it is. `Ok(None)` means the daemon answered but does not know the
+/// request kind — it predates the field, which is the answer "older than any
+/// client that asks". `Err` is unreachable or a protocol failure.
+pub fn server_info(
+    socket_path: &Path,
+    caller_command: &str,
+) -> Result<Option<wire::ServerInfoResponse>, BoundError> {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
+    })?;
+    let payload = serde_json::to_vec(&wire::ServerInfoRequest {
+        protocol: wire::PROTOCOL_VERSION,
+        kind: wire::SERVER_INFO_KIND.to_string(),
+    })
+    .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
+    wire::write_frame(&mut stream, &payload)
+        .map_err(|e| BoundError::Protocol(request_write_error(socket_path, &e)))?;
+    let response_bytes = wire::read_frame(&mut stream)
+        .map_err(|e| BoundError::Protocol(response_read_error(socket_path, &e)))?;
+    if let Ok(info) = serde_json::from_slice::<wire::ServerInfoResponse>(&response_bytes) {
+        return Ok(Some(info));
+    }
+    match serde_json::from_slice::<wire::RunStepResponse>(&response_bytes) {
+        Ok(wire::RunStepResponse::Error { message, .. })
+            if message.contains("unknown request kind") =>
+        {
+            Ok(None)
+        }
+        Ok(other) => Err(BoundError::Protocol(format!(
+            "unexpected answer to server_info: {other:?}"
+        ))),
+        Err(e) => Err(BoundError::Protocol(format!(
+            "failed to decode server_info response: {e}"
+        ))),
+    }
 }
 
 /// Speak `docs/technical/daemon.md` §4's `run_step` protocol with
