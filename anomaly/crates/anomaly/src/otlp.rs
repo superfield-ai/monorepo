@@ -479,6 +479,75 @@ mod tests {
         assert!(records[1].get("spanId").is_none());
     }
 
+    /// The export fixtures. They cover every attribute value type, each event shape, a resource that is not an
+    /// object, and every optional field both present and absent.
+    fn golden_rows() -> (Vec<SpanRow>, Vec<LogRow>) {
+        let mut a = span(1);
+        a.parent_span_id = Some("00f067aa0ba902b7".into());
+        a.status_message = Some("boom".into());
+        a.attributes = json!({
+            "http.method": "GET",
+            "retries": 2,
+            "ratio": 0.25,
+            "negative": -7,
+            "huge": u64::MAX,
+            "ok": true,
+            "nothing": null,
+            "tags": ["a", 1, false],
+            "nested": { "k": { "n": 2 }, "empty": {} }
+        });
+        a.events = json!([
+            { "name": "retry", "time_unix_nano": 1500, "attributes": { "n": 1 } },
+            { "name": "camel", "timeUnixNano": 1600 },
+            { "note": "loose", "count": 3 },
+            "text",
+            7
+        ]);
+        let mut b = span(2);
+        b.resource = json!({ "service.name": "other" });
+        b.events = json!({ "not": "an array" });
+        let mut c = span(3);
+        c.kind = 0;
+        c.status_code = 0;
+        c.attributes = json!({});
+        c.resource = json!("loose");
+        let mut d = span(4);
+        d.attributes = json!(["loose", 1]);
+        d.resource = json!(null);
+        d.status_code = 2;
+        d.status_message = Some(String::new());
+        let mut l = log(4);
+        l.attributes = json!({ "k": true, "list": [1.5, "x"] });
+        let mut bare = log(5);
+        bare.trace_id = None;
+        bare.span_id = None;
+        bare.severity_text = String::new();
+        bare.body = String::new();
+        bare.attributes = json!("loose");
+        bare.resource = json!({ "service.name": "other", "melt.tier": "app" });
+        let mut no_span = log(6);
+        no_span.span_id = None;
+        no_span.attributes = json!(null);
+        no_span.resource = json!(null);
+        (vec![a, b, c, d, span(5)], vec![l, bare, no_span])
+    }
+
+    /// The exported OTLP JSON for the fixtures, pinned in `tests/golden/otlp-export.json`. The file was written from
+    /// the hand-built encoder before the export moved onto the generated OTLP types, so the two must agree.
+    #[test]
+    fn export_matches_the_golden_file() {
+        let (spans, logs) = golden_rows();
+        let actual = json!({ "traces": encode_spans(&spans), "logs": encode_logs(&logs) });
+        let golden: Value =
+            serde_json::from_str(include_str!("../tests/golden/otlp-export.json")).unwrap();
+        assert_eq!(
+            actual,
+            golden,
+            "export drifted from the golden file. Actual:\n{}",
+            serde_json::to_string_pretty(&actual).unwrap()
+        );
+    }
+
     #[test]
     fn partial_success_counts_are_read_in_both_encodings() {
         assert_eq!(
