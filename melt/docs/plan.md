@@ -25,7 +25,7 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 | Secrets | HashiCorp Vault, Bitwarden | export formats for import only | ccsd design docs | `melt-cred` |
 | Telemetry | Datadog, Grafana, OTel Collector | OTLP, W3C Trace Context, semantic conventions | anomaly | `melt-telemetry` |
 | Synthetic monitoring | Checkly, Pingdom | HTTP, Chrome DevTools Protocol | anomaly probes, wham `cdp-runner` | `melt-probe` |
-| Database client | sqlx, tokio-postgres, Diesel, SeaORM | Postgres wire protocol | none | `melt-pg` |
+| Database client | sqlx, Diesel, SeaORM | Postgres wire protocol, through a bought client (`docs/decisions.md`, 2026-10-10) | none | `melt-pg` |
 | Task queue | Redis, RabbitMQ, SQS | none, one Postgres table | blueprint task-queue and worker rules | `melt-queue`, `melt-worker` |
 | Data layer | ORMs, hosted KMS SDKs | JSON Schema, AES-GCM envelope | blueprint data rules | `melt-data`, `melt-cred` |
 | Authentication | Auth0, Clerk, jsonwebtoken | WebAuthn, JWT with pinned ES256 | blueprint auth rules | `melt-auth` |
@@ -34,7 +34,7 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 | HTTP server and client | axum, actix, reqwest | HTTP/1.1, HTTP/2 | none, melt buys `hyper` and `hyper-util`'s client and writes the layers above | `melt-http` |
 | Web pages and server-driven UI | none, wham is the starting point | HTTP, HTML, WebAssembly, a melt UI wire format | wham as the exemplar wasm renderer | `melt-ui`, `examples/wham-demo` |
 
-The table grows. Any vendor a melt app would reach for gets a row and a rewrite.
+The table grows. Any vendor product or hosted service a melt app would reach for gets a row. The buy-versus-build procedure in `docs/engineering-strategy.md` section 3 decides whether melt builds the replacement or buys a library under a layer it writes.
 
 The HTTP row drops products, not the protocol library. Melt writes no HTTP (owner ruling of 30 September 2026, `docs/decisions.md`, 2026-10-01). Melt buys `hyper` for the server and `hyper-util`'s small pooled client, and writes only the layer above them: request ids, trace context propagation, bearer tokens, and timeouts. reqwest is dropped because it is a large client framework with its own redirect, cookie, proxy, and root store policy, which Melt would have to switch off or work around. The client choice is in `docs/decisions.md`, 2026-10-09.
 

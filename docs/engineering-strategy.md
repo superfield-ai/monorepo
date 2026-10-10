@@ -93,11 +93,72 @@ Decided by the owner on 9 October 2026. An `AGENTS.md` file is not memory. It ho
 
 Melt's documents say the opposite of what Platform's previous strategy said. Melt: never send pull requests to `ccsd`, `anomaly`, `fastenv`, or `ctl`; rewrite the needed slice inside Melt. Previous Platform strategy: every gap goes upstream as a PR. Both are right about different things, so the rule of record is:
 
-1. **Melt links listed Superfield libraries and buys well-known ones.** Decided by the owner on 9 October 2026, recorded in `melt/docs/decisions.md`. This withdraws the earlier rule that Melt links no sibling crate. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`, and the dependency lint fails CI on any other link. Today Melt links `wham` and `anomaly`. `anomaly` itself links no sibling crate. Where no library fits, Melt implements the slice and speaks the sibling's protocol (CCSD socket frames, OCI, OTLP, W3C trace context). Melt buys mature, well-known libraries and utilities and never rewrites them: TLS, crypto, `serde_json`, HTTP, QUIC, and utilities such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`. Blueprint rule ARCH-D-002 is the test. Own the products, not the protocol plumbing.
+1. **Melt links listed Superfield libraries and buys well-known ones.** Decided by the owner on 9 October 2026, recorded in `melt/docs/decisions.md`. This withdraws the earlier rule that Melt links no sibling crate. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`, and the dependency lint fails CI on any other link. Today Melt links `wham` and `anomaly`. `anomaly` itself links no sibling crate. Where no library fits, Melt implements the slice and speaks the sibling's protocol (CCSD socket frames, OCI, OTLP, W3C trace context). Melt buys mature, well-known libraries and utilities and never rewrites them: TLS, crypto, `serde_json`, HTTP, QUIC, and utilities such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`. The test is the procedure in "Buy versus build" below. Own the products, not the protocol plumbing.
 2. **Product findings go to the owner.** When Platform, as customer, finds that a tool cannot do what its README claims, the finding is filed as a feature under that product's plan group, or in the `ctl` or `blueprint` plan, with a reproducible case. A finding that changes Melt and Platform together is one feature and one merge. Platform never copies a stub from a sibling to make a milestone green. Melt never absorbs a sibling's product.
 3. **The development harness is not a runtime dependency.** `forgectl`, `workctl`, and `flowd` drive the monorepo's work from outside it. They are not linked into any product binary. Their gaps are `ctl` findings. A change that needs both a `ctl` change and a monorepo change is two features, with the monorepo one pinned to the `ctl` tag that unblocks it.
 
 Melt's `docs/plan.md`, `README.md`, and `docs/dev-loop.md` need one sentence added to reflect item 2. That is the first change the loop carries.
+
+### Buy versus build
+
+Decided by the owner on 10 October 2026. This procedure decides every buy-versus-build question in every product. An agent applies it without asking. It asks the owner only when two steps give different answers, or when the case is in "Not yet settled" below.
+
+**Where it comes from.**
+
+- **Collapse the stores.** The vision says "the only way to collapse the distance is to collapse the stores": one schema, one clock, one trust model. Every boundary between systems is a place where an agent reads a stale fact with the same confidence as a fresh one.
+- **No assumed priors.** Inherited tools are "fragmented systems, each with its own store, clock, and trust model." Superfield declines to inherit them. It distills the thin slice that carries work into primitives native to the store.
+- **Self-sufficiency.** The PRD's core loop completes without a runtime dependency on any external forge, CI service, registry, or GitOps tool.
+- **The moat is the hard parts.** Isolation that holds under a shared schema, access control that travels with the data, and a baseline trustworthy enough to gate deployment.
+- **Code is cheap.** Melt's README: agents make software cheap to write, so a vendor dependency now costs more than it saves.
+- **Self-improvement.** The loop can improve code Superfield owns. It can only upgrade code it imports.
+- **Agentic first.** Owner ruling, 10 October 2026: tooling whose main value is convenience for a human typing code is not agentic-first. Macros, code generators, and DSLs hide what runs. An agent cannot easily read, reproduce, or verify what they expand to. The owner refuses `sqlx` for this reason: it is mostly macros.
+- **Rate and source of change.** Owner observation, 10 October 2026: foundational libraries such as cryptography change rarely and are very stable. The application layer changes often, and it changes on the vendor's strategy.
+
+**The deciding property.** A dependency does harm when it brings its own store, schema, clock, identity, or trust model, because that reopens the distance the brain exists to close. It also does harm when it changes on someone else's strategy, because then the loop cannot own its behavior. A dependency is safe when it is inert computation inside our process that changes only when a public spec changes. Codecs, formats, protocol state machines, cryptographic primitives, math, and async runtimes are examples. They hold no state that an agent would have to ask about.
+
+**The procedure.** Ask these in order. The first step that answers decides.
+
+1. **Does it hold state, run as its own system, or define its own schema, clock, identity, or trust model?** Then importing it makes a second source of truth. Build a primitive native to the brain. The only exceptions are the substrates the brain stands on: PostgreSQL (the server) and the Linux kernel.
+2. **Does it enforce or carry the brain's trust model or schema?** That means authentication, authorization, credentials, audit, tenancy, data shape, and the shared clock (trace ids and timestamps). Build that layer. Import only the primitives under it. This is how access control travels with the data.
+3. **Is it one of the hard parts?** Those are isolation, credential custody, a trustworthy validation baseline, and versioned code and knowledge in the store. Build it in-house. The moat is there, and the loop must be able to improve it.
+4. **How fast does it change, and who decides the change?** A foundation that is stable and bound to a public spec is imported: cryptography, codecs, wire protocols, file formats. Software that changes on a vendor's product strategy is not depended on: vendor SDKs, hosted services, and application frameworks. Replace what it does with a built layer over a stable import.
+5. **Otherwise it is inert computation.** Import the mature, small, widely used implementation. Never hand-write it. Correctness is the whole risk, and reviewed, fuzzed code beats fresh code. When it is wrong in one place, wrap it or patch it.
+6. **Among imports, refuse frameworks that bring their own model of the layers in steps 1 and 2.** Examples are ORMs, web frameworks whose middleware carries auth, orchestrators, container managers, and test-container libraries. They are inherited priors in library form. Buy the smaller primitive beneath them. Also refuse tooling that is not agentic-first: a library whose value is mainly human convenience through macros, code generation, or a DSL, where an agent cannot easily read or reproduce what it expands to. `sqlx` is the example. Plain functions and types that an agent can read are preferred over a macro layer with the same effect.
+7. **Place what you build.** A capability that stands alone as a product, or that two Superfield products need, becomes a Superfield library. A capability that only makes sense inside a Melt app becomes a Melt crate. Company-specific policy stays in Platform.
+8. **Record it.** Every build that a library could have covered gets an entry in that product's decisions log, naming the step that decided it.
+
+**Worked examples.** These reproduce the owner's choices.
+
+| Choice                                                                                                                                             | Placement                            | Deciding step                                                                                                                                                                                                                         |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ccsd, fastenv, anomaly, sharp, nexum, ctl and flowd, chord and wham, blueprint                                                                     | Superfield libraries                 | 3 and 7: each is a hard part used beyond one app                                                                                                                                                                                      |
+| `melt-queue` as one Postgres table                                                                                                                 | built in Melt                        | 1: Redis, RabbitMQ, and SQS bring their own store                                                                                                                                                                                     |
+| `melt-telemetry` writing straight to Postgres                                                                                                      | built in Melt                        | 1 and 2: Datadog and collectors bring their own store and clock                                                                                                                                                                       |
+| `melt-cred` as the KMS                                                                                                                             | built in Melt                        | 1 and 2: Vault brings its own store and trust model                                                                                                                                                                                   |
+| `melt-auth` and its pinned JWT layer                                                                                                               | built in Melt                        | 2: one shared authentication layer; `p256` is imported under it (5)                                                                                                                                                                   |
+| `melt-http` router and middleware                                                                                                                  | built in Melt                        | 2: auth, tracing, and rate limits live there; `axum` is refused (6); `hyper` is imported (5)                                                                                                                                          |
+| `melt-runtime` and its OCI launcher                                                                                                                | built in Melt                        | 1: Docker and Kubernetes are control planes with their own state; OCI formats are imported (5)                                                                                                                                        |
+| `melt-data`, `melt-etl`'s journal, `melt-runbook`                                                                                                  | built in Melt                        | 1 and 2: the brain's own schema and history                                                                                                                                                                                           |
+| The Postgres wire client                                                                                                                           | imported, with Melt's layer above it | 4 and 5: a stable, spec-bound protocol; roles, the seed's version check, the encryption context, and audit identity stay in Melt's layer (2); `sqlx` is refused as macro-driven, not agentic-first, and ORMs bring a schema model (6) |
+| rustls and the crypto crates, `serde_json`, YAML, CBOR, `uuid`, `bip39`, `hyper`, `quinn`, `tokio`, `oci-spec`, `tar`, `seccompiler`, `async-imap` | imported                             | 4 and 5: stable, spec-bound computation                                                                                                                                                                                               |
+
+What the procedure predicted, checked against what happened:
+
+- Kubernetes manifests fail step 1. They were removed.
+- The hand-written IMAP client and Platform's hand-written JSON fail step 5. The IMAP client was replaced. The JSON fix is in the plan.
+- `testpg` driving the Docker CLI fails step 1. Moving it onto `melt-runtime` is in the plan.
+- `testcontainers`, which the blueprint names, is refused by step 6.
+- `melt-pg` hand-writes the Postgres wire client, which steps 4 and 5 import. The owner withdrew its exception on 10 October 2026 (`melt/docs/decisions.md`). Moving it onto a bought client is in the plan.
+
+**Not yet settled.** The owner has not ruled on these. File a question for the owner. Do not act on a guess.
+
+- External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
+- Whether JSON Schema validation is the brain's data shape (step 2) or a spec format (step 5).
+- Where HTTP lives for a Superfield library below Melt, such as `anomaly`, which cannot link Melt.
+- Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses.
+- A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
+- One hard part built twice: `melt-cred` and CCSD both hold keys, and `melt-runtime` and fastenv both launch containers.
+- Docker in Docker in CI (owner decision, 9 October 2026) against step 6.
 
 ## Database migration policy
 
@@ -326,7 +387,7 @@ A feature that cannot answer question 5 with "protected" is not a release featur
 - Depend on an unmerged branch or an untagged `ctl` revision as a release path.
 - Open pull requests or issues on GitHub. The forge is `forgectl`; GitHub is a mirror.
 - Copy a sibling's stub into Platform or Melt to close a milestone.
-- Rewrite TLS, cryptography, JSON, HTTP, QUIC, model inference, or another mature ubiquitous library. Buy small, own the layers above.
+- Rewrite TLS, cryptography, JSON, HTTP, QUIC, model inference, or another mature ubiquitous library. Buy small, own the layers above. "Buy versus build" in section 3 gives the reasons and the procedure.
 - Frame JavaScript UI frameworks as the alternative to Wham. Wham is the starting point.
 - Extend a review remediation branch indefinitely instead of merging and filing the remainder.
 
