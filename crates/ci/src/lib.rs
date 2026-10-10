@@ -78,6 +78,7 @@ fn unique_report_path(base_dir: &Path) -> PathBuf {
     ))
 }
 
+#[derive(Debug)]
 pub struct CiResult {
     pub green: bool,
     pub stdout: String,
@@ -89,6 +90,38 @@ pub struct CiResult {
     pub tests_collected: u32,
     pub tests_executed: u32,
     pub cost: exec::RunCost,
+    /// The exit status of the command that decided the outcome; `None` when
+    /// it ended without one (killed by a signal, or never spawned).
+    pub exit_code: Option<i32>,
+    /// `killed-ci-run-recorded-as-failure`: the run ended by a signal (no
+    /// exit status, or a 128+N status such as docker's 137 for SIGKILL), or
+    /// its executor connection was lost, and it wrote no test report. A lost
+    /// outcome, not a failed one: never green, never a verdict to reuse.
+    pub interrupted: bool,
+}
+
+/// Was this outcome lost rather than decided? True when the command ended
+/// by a signal or without a status, or flowd dropped the exchange, and no
+/// report says tests ran. A command that exited 1 with or without a report
+/// is a failure; a killed command with a report is a failure too, since the
+/// report is its own evidence.
+pub fn outcome_was_interrupted(
+    success: bool,
+    exit_code: Option<i32>,
+    stderr: &str,
+    tests_collected: u32,
+) -> bool {
+    if success || tests_collected > 0 {
+        return false;
+    }
+    let by_signal = match exit_code {
+        None => true,
+        Some(code) => code >= 128,
+    };
+    let executor_lost = stderr.contains("flowd protocol error")
+        || stderr.contains("did not send a response")
+        || stderr.contains("failed to fill whole buffer");
+    by_signal || executor_lost
 }
 
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
@@ -122,6 +155,8 @@ pub fn run_ci_script_in_with_grants(
             tests_collected: 0,
             tests_executed: 0,
             cost: exec::RunCost::default(),
+            exit_code: None,
+            interrupted: false,
         };
     }
     // The same directory `run_confined` mounts (or falls back to the
@@ -149,6 +184,12 @@ pub fn run_ci_script_in_with_grants(
     let evidence = read_ci_report(&report_path).unwrap_or_default();
     let _ = std::fs::remove_file(&report_path);
 
+    let interrupted = outcome_was_interrupted(
+        output.success,
+        output.exit_code,
+        &output.stderr,
+        evidence.collected,
+    );
     CiResult {
         green: output.success,
         stdout: output.stdout,
@@ -156,6 +197,8 @@ pub fn run_ci_script_in_with_grants(
         tests_collected: evidence.collected,
         tests_executed: evidence.executed,
         cost: output.cost,
+        exit_code: output.exit_code,
+        interrupted,
     }
 }
 
@@ -274,6 +317,54 @@ fn sweep_dead_scratch_dirs_72c11e19() {
 
 #[cfg(test)]
 mod tests {
+
+    /// `killed-ci-run-recorded-as-failure`: a command the kernel killed, with
+    /// no report, is a lost outcome — not green, not a failure.
+    #[test]
+    fn a_command_killed_by_a_signal_with_no_report_is_interrupted_not_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-ci-interrupted-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let killed = run_ci_script_in("kill -KILL $$", Some(dir.to_str().unwrap()), None);
+        assert!(!killed.green, "{:?}", killed.stderr);
+        assert!(
+            killed.interrupted,
+            "exit {:?}, stderr {:?}: a signal-killed run with no report must be interrupted",
+            killed.exit_code, killed.stderr
+        );
+        let failed = run_ci_script_in("exit 1", Some(dir.to_str().unwrap()), None);
+        assert!(
+            !failed.green && !failed.interrupted,
+            "exit 1 is a verdict: {failed:?}"
+        );
+        let passed = run_ci_script_in("true", Some(dir.to_str().unwrap()), None);
+        assert!(passed.green && !passed.interrupted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_interruption_rule_reads_signals_and_a_lost_executor_but_never_a_report() {
+        // docker's 137 (SIGKILL) and 143 (SIGTERM), or no status at all.
+        assert!(outcome_was_interrupted(false, Some(137), "", 0));
+        assert!(outcome_was_interrupted(false, Some(143), "", 0));
+        assert!(outcome_was_interrupted(false, None, "", 0));
+        // A lost executor connection, whatever the status.
+        assert!(outcome_was_interrupted(
+            false,
+            Some(1),
+            "flowd protocol error: flowd did not send a response on the established connection",
+            0
+        ));
+        // A report means tests ran: that is a verdict, even after a kill.
+        assert!(!outcome_was_interrupted(false, Some(137), "", 12));
+        // An ordinary failure, and success, are never interrupted.
+        assert!(!outcome_was_interrupted(false, Some(1), "", 0));
+        assert!(!outcome_was_interrupted(true, Some(0), "", 0));
+    }
     use super::*;
 
     #[test]

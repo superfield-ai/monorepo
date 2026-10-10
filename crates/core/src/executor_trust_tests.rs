@@ -149,6 +149,7 @@ fn feature(id: &str) -> crate::types::Feature {
         claimed_by: None,
         claimed_at: None,
         ci_checks_green: false,
+        ci_interrupted: false,
         ci_tests_collected: 0,
         ci_tests_executed: 0,
         ci_head_sha: None,

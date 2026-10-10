@@ -41,6 +41,7 @@
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
@@ -1686,3 +1687,26 @@
         assert!(!group_complete(&features, &groups, "any"));
         assert!(!group_complete(&features, &groups, "zero"));
     }
+
+/// `killed-ci-run-recorded-as-failure`: a lost outcome is named, not read as
+/// a red suite — and a real failure still is.
+#[test]
+fn an_interrupted_ci_run_is_named_as_such_and_not_as_checks_not_green() {
+    let mut f = make_feature("killed");
+    f.ci_checks_green = false;
+    f.ci_interrupted = true;
+    let mut features = HashMap::new();
+    features.insert("killed".to_string(), f);
+    let reasons = check_merge_ready(&features, "killed", false, &[], &[]);
+    assert!(reasons.contains(&"ci-interrupted"), "{reasons:?}");
+    assert!(!reasons.contains(&"checks-not-green"), "{reasons:?}");
+
+    let mut g = make_feature("failed");
+    g.ci_checks_green = false;
+    g.ci_interrupted = false;
+    let mut features = HashMap::new();
+    features.insert("failed".to_string(), g);
+    let reasons = check_merge_ready(&features, "failed", false, &[], &[]);
+    assert!(reasons.contains(&"checks-not-green"), "{reasons:?}");
+    assert!(!reasons.contains(&"ci-interrupted"), "{reasons:?}");
+}

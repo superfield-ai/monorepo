@@ -61,6 +61,8 @@ pub(crate) fn ci_step_record(
         step: "ci".to_string(),
         conclusion: if ci.green {
             forge_core::StepConclusion::Success
+        } else if ci.interrupted {
+            forge_core::StepConclusion::Interrupted
         } else {
             forge_core::StepConclusion::Failure
         },
@@ -525,6 +527,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         tests_collected: 0,
         tests_executed: 0,
         cost: Default::default(),
+        exit_code: None,
+        interrupted: false,
     };
     for command in &commands_to_run {
         let sandbox = with_override(sandbox.clone(), run_dir);
@@ -607,6 +611,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                     },
                     conclusion: if ci.green {
                         "success".to_string()
+                    } else if ci.interrupted {
+                        "interrupted".to_string()
                     } else {
                         "failure".to_string()
                     },
@@ -691,6 +697,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.ci_checks_green = ci.green;
+    // `killed-ci-run-recorded-as-failure`: a run that ended by a signal or a
+    // lost executor with no report is interrupted, not failed — a lost
+    // outcome is Unknown. `check_merge_ready` names it `ci-interrupted`.
+    f.ci_interrupted = ci.interrupted;
     // Whatever the `ci_command` reported via `FORGECTL_CI_REPORT`
     // (`forge_ci::run_ci_script_in`, `ci-zero-tests-blocks-merge`) — `0` when
     // it wrote nothing, which is every `ci_command` today and stays read as
@@ -913,6 +923,7 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     include!("tests/sync.rs");
+    include!("tests/sync_sweep.rs");
     // See that file's own header comment for why this is a separate file
     // `include!`d into the same module rather than a `mod` of its own.
     include!("tests/ci_command_worktree.rs");

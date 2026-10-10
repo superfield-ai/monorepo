@@ -114,6 +114,7 @@ pub(super) fn execute(
                 claimed_by: None,
                 claimed_at: None,
                 ci_checks_green: false,
+                ci_interrupted: false,
                 ci_tests_collected: 0,
                 ci_tests_executed: 0,
                 ci_head_sha: None,
@@ -615,8 +616,13 @@ pub(super) fn execute(
                         None => println!("  Branch: {} (not linked)", f.branch_name),
                     }
                     println!(
-                        "  CI: green={} collected={} executed={} (sha={}) profile={}",
+                        "  CI: green={}{} collected={} executed={} (sha={}) profile={}",
                         f.ci_checks_green,
+                        if f.ci_interrupted {
+                            " interrupted=true"
+                        } else {
+                            ""
+                        },
                         f.ci_tests_collected,
                         f.ci_tests_executed,
                         f.ci_head_sha.as_deref().unwrap_or("none"),
