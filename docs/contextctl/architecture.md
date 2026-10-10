@@ -920,6 +920,27 @@ surface, authentication and the executor adapter (`ctx-flowd-service`), and
 contextctl's acceptance under the publication transaction
 (`ctx-operation-publication`). The execution-attempt API is unchanged.
 
+Shipped by `ctx-policy-applicability` (2026-10-09): the authority and
+applicability rules of §3.1 and §10 as pure functions in
+[`contextctl::schema::authority`](../../crates/contextctl/src/schema/authority.rs).
+A policy envelope's `rules` compile to a versioned, bounded, typed predicate
+(equality, membership, time comparison, presence, bounded composition) over
+named authoritative attributes built from the authenticated principal, the
+record's applicability and the two clocks; scripts, unknown attributes and
+oversized predicates are refused at compile time. Evaluation is three-valued:
+a missing input is unknown, unknown never satisfies a required allow or an
+applicability check, and mandatory rules that disagree are a conflict unless
+the policy names a resolution. Submit, curate, accept, publish, administer and
+declassify are decided separately. A human-controlled transition is an
+approval binding: an authenticated, independent human principal present for
+the request, bound to the exact candidate digest and policy revision, and
+permitted `accept` by the policy; imported approval metadata is provenance
+only. Disclosure envelopes are the intersection of the supplied inputs'
+audiences; an output's citations cannot widen them, and only a declassification
+grant the policy permits can. Not shipped here: wiring these decisions into
+the publication transaction and the service surface (`ctx-operation-publication`,
+`ctx-flowd-service`) and the purge barrier (`ctx-purge-withdrawal`).
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
