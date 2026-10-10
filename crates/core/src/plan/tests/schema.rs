@@ -94,6 +94,7 @@
             claimed_by: Some("session-7".to_string()),
             claimed_at: Some(1_755_820_800),
             ci_checks_green: true,
+            ci_interrupted: false,
             ci_tests_collected: 149,
             ci_tests_executed: 149,
             ci_head_sha: Some("cafebabe".to_string()),

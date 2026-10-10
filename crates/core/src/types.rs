@@ -129,6 +129,12 @@ pub struct Feature {
     pub claimed_at: Option<u64>,
 
     pub ci_checks_green: bool,
+    /// `killed-ci-run-recorded-as-failure`: the last CI run ended by a
+    /// signal or a lost executor connection with no report. Not green, and
+    /// not a failure either: `check_merge_ready` names it `ci-interrupted`
+    /// and the next `sync-all` runs CI again as it always does.
+    #[serde(default)]
+    pub ci_interrupted: bool,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
     #[serde(default)]
@@ -299,6 +305,7 @@ impl Feature {
             claimed_by: None,
             claimed_at: None,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,

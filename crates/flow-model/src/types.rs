@@ -317,6 +317,13 @@ pub enum StepConclusion {
     Skipped,
     #[serde(rename = "timed_out")]
     TimedOut,
+    /// `killed-ci-run-recorded-as-failure`: the step's process ended by a
+    /// signal, or the connection to its executor was lost, before it could
+    /// report. A lost outcome is Unknown, never success and never a verdict:
+    /// this is not a failure of the thing under test and must not be reused
+    /// as one.
+    #[serde(rename = "interrupted")]
+    Interrupted,
     #[serde(rename = "halted")]
     Halted { reason: HaltReason },
 }

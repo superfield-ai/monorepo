@@ -43,6 +43,8 @@ mod producer {
             tests_collected: 3,
             tests_executed: 3,
             cost: Default::default(),
+            exit_code: None,
+            interrupted: false,
         }
     }
 

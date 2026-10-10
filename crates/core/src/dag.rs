@@ -324,7 +324,12 @@ pub fn check_merge_ready(
         reasons.push("branch-behind");
     }
     if required_checks.is_empty() {
-        if !f.ci_checks_green {
+        if f.ci_interrupted && !f.ci_checks_green {
+            // `killed-ci-run-recorded-as-failure`: the run was lost, not
+            // failed. Named as such so nobody reads a killed container as a
+            // red suite; `sync-all` runs CI again as it always does.
+            reasons.push("ci-interrupted");
+        } else if !f.ci_checks_green {
             reasons.push("checks-not-green");
         }
         // Only meaningful once CI has actually run against some commit: a

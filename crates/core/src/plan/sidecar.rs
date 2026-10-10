@@ -135,6 +135,8 @@ pub struct DerivedFeature {
     #[serde(default)]
     pub ci_checks_green: bool,
     #[serde(default)]
+    pub ci_interrupted: bool,
+    #[serde(default)]
     pub ci_tests_collected: u32,
     #[serde(default)]
     pub ci_tests_executed: u32,
@@ -178,6 +180,7 @@ impl Default for DerivedFeature {
             mergeable: false,
             branch_behind: false,
             ci_checks_green: false,
+            ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
             ci_head_sha: None,
@@ -201,6 +204,7 @@ impl DerivedFeature {
             mergeable: feature.mergeable,
             branch_behind: feature.branch_behind,
             ci_checks_green: feature.ci_checks_green,
+            ci_interrupted: feature.ci_interrupted,
             ci_tests_collected: feature.ci_tests_collected,
             ci_tests_executed: feature.ci_tests_executed,
             ci_head_sha: feature.ci_head_sha.clone(),
@@ -225,6 +229,7 @@ impl DerivedFeature {
         feature.mergeable = self.mergeable;
         feature.branch_behind = self.branch_behind;
         feature.ci_checks_green = self.ci_checks_green;
+        feature.ci_interrupted = self.ci_interrupted;
         feature.ci_tests_collected = self.ci_tests_collected;
         feature.ci_tests_executed = self.ci_tests_executed;
         feature.ci_head_sha = self.ci_head_sha;
