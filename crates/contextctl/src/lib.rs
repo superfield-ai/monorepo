@@ -25,6 +25,7 @@ pub mod capture;
 pub mod changes;
 pub mod channel;
 pub mod compaction;
+pub mod continuation;
 mod digest;
 pub mod freshness;
 mod manifest;

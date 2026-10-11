@@ -1259,3 +1259,26 @@ what the installation can promise:
   client cannot be told a maintained projection or a purge barrier exists before
   the feature that provides it has shipped.
 
+
+**Shipped by `ctx-continuation`** (`crates/contextctl/src/continuation.rs`,
+`tests/continuation.rs`). `resume` composes, at a captured boundary R, the
+accepted checkpoint through P, every eligible event in (P, R], the required
+policies and the required artifacts. Internally each accepted position through R
+is incorporated, tail-delivered or excluded by name (`Accounting::is_exact`). The
+public receipt carries the capture frontier and the coverage frontier as separate
+numbers, lists source gaps as gaps, and says only `Complete` or `Redacted`, with no
+count of what was withheld. Required evidence the caller may not read makes the
+continuation unavailable, as do a revoked, missing or changed policy, an invalid
+checkpoint, a boundary inside P or beyond capture, and a tail over its limit.
+`context_only` reports workspace availability as an external prerequisite.
+`workspace_present` compares commit and dirty state with the runner's probe.
+`portable_artifacts` verifies each source, patch or snapshot and result artifact
+by digest, from the namespace or an immutable address; a mutable path, a missing
+or mismatched artifact, a dirty workspace with no recorded dirty work, evidence
+bound to another workspace and evidence from a non-authoritative producer are all
+refused. `acknowledge_portable` commits only after that verification. `advertise`
+names the facilities each profile lacks. `plan_pending_effects` repeats nothing
+unless the owning system says it did not happen. `destructive_compaction_allowed`
+needs durable capture through the prefix and a checkpoint covering it.
+Honest limits: snapshot creation and restore stay the runner's (`WorkspaceProbe`
+is observe-only), and there is no service RPC for resume yet.
