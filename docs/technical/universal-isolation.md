@@ -823,3 +823,42 @@ rlib 431 MB, rmeta 293 MB, proc-macro shared objects 128 MB, dep-info 2 MB
 
 The same store at the same point, compressed: about 0.2 GB instead of 0.85 GB
 for this repository, however many worktrees build against it.
+
+## A bound on what CI keeps (`ci-build-footprint-budget`)
+
+Two keys in `.forgectl.yaml` under `ci:` set it, and both default to 20 GiB:
+`cache_budget_bytes` (everything persistent under the project's cache root:
+the compile store, per-checkout partitions from earlier versions, the registry
+and git caches) and `min_free_disk_bytes` (the free space CI will not dip
+below on the state directory's disk). Before a run takes its mounts,
+`forge_core::cache_budget::enforce` evicts until the total fits and the disk
+has its floor, or refuses the run with the numbers. Order: orphaned run
+directories, then per-checkout partitions, then compile-store entries, each
+least recently used first. A compile-store entry's last use is its
+`meta.json` mtime, which the wrapper refreshes on every hit. The registry and
+git caches are counted but not evicted (cargo ages them out). Nothing used
+within 15 minutes is evicted and a live run's build directory is neither
+counted nor touched; if what remains is all in use, the run is refused
+("cache budget exceeded ... raise ci.cache_budget_bytes or wait") rather than
+overshooting. Evictions go to the terminal and into the run's log as a
+`cache_budget` event. `forgectl ci capacity` prints the budget, the bytes by
+category and the next five evictions in order.
+
+What it is measured against (this repository):
+
+| point | persistent bytes | note |
+|---|---|---|
+| 2026-10-10, before: 11 per-checkout target partitions | 132 GB (8.5-30 GB each) | filled a shared 1.8 TB disk; host target a further 104 GB |
+| first CI run with the compile store, per-checkout target | 285 MB store + 8.5 GB partition | |
+| after `ci-ephemeral-target-partitions` and `ci-library-cache-size` | 1.1 GB store (792 entries, including every superseded configuration's) + 0.3 GB registry | the target directory is per-run and gone; 248 MB of the store was added by a run that changed the profile and so missed everything |
+| growth per run | about 0 for unchanged content; 248 MB (compressed) for a full miss of the dependency graph | measured |
+
+The bound is tested by arithmetic, not by waiting: ten consecutive simulated
+runs that each add fresh entries stay under a small budget after every run,
+the first run's entries are the ones evicted and the last run's remain
+(`ten_consecutive_runs_that_each_add_entries_never_leave_the_cache_over_budget`),
+and identical checkouts add nothing to the store while a CI-profile build
+writes no incremental state (`identical_checkouts_share_one_store_...`,
+`tests/ci_footprint_config.rs`). The real ten-run figure is read from
+`forgectl ci capacity` after ten consecutive feature runs; the loop's log of
+merges is where to take it.

@@ -284,7 +284,7 @@ fn read_memtotal_bytes() -> Option<u64> {
     None
 }
 
-fn free_bytes(path: &Path) -> Option<u64> {
+pub fn free_bytes(path: &Path) -> Option<u64> {
     // Use `statvfs` via `nix` if available else via `df`. Avoid extra deps: try `statvfs` syscall via std?
     // Fallback: call `df -B1` and parse
     let output = std::process::Command::new("df")

@@ -1246,6 +1246,9 @@
             kinds,
             vec![
                 "run_start",
+                // `ci-build-footprint-budget`: the cache budget's decision for
+                // this run, recorded before anything is spawned.
+                "cache_budget",
                 "stdout",
                 "stdout",
                 "stderr",

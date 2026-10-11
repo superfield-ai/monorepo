@@ -458,6 +458,16 @@ pub struct CiSection {
     pub memory_headroom: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_headroom: Option<f64>,
+    /// `ci-build-footprint-budget`: the most the persistent CI caches of this
+    /// project may hold (compile store, registry, git, legacy partitions).
+    /// `None` means [`crate::cache_budget::DEFAULT_BUDGET_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_budget_bytes: Option<u64>,
+    /// The free space CI refuses to dip below on the state directory's disk,
+    /// after evicting what it may. `None` means
+    /// [`crate::cache_budget::DEFAULT_MIN_FREE_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_disk_bytes: Option<u64>,
     /// Pessimistic defaults for a step with no cost history — used both for
     /// local admission (`ci capacity`) and for the fleet's `peer-status`
     /// snapshot, so a second node's placement decision matches what the
@@ -1054,6 +1064,8 @@ pub struct Config {
     pub ci_cpu_headroom: Resolved<f64>,
     pub ci_memory_headroom: Resolved<f64>,
     pub ci_disk_headroom: Resolved<f64>,
+    pub ci_cache_budget_bytes: Resolved<u64>,
+    pub ci_min_free_disk_bytes: Resolved<u64>,
     pub ci_pessimistic_cpu_millicores: Resolved<u64>,
     pub ci_pessimistic_memory_bytes: Resolved<u64>,
     pub ci_pessimistic_disk_bytes: Resolved<u64>,
@@ -1134,6 +1146,10 @@ impl Default for Config {
             ci_cpu_headroom: Resolved::default_of(0.25),
             ci_memory_headroom: Resolved::default_of(0.25),
             ci_disk_headroom: Resolved::default_of(0.10),
+            ci_cache_budget_bytes: Resolved::default_of(crate::cache_budget::DEFAULT_BUDGET_BYTES),
+            ci_min_free_disk_bytes: Resolved::default_of(
+                crate::cache_budget::DEFAULT_MIN_FREE_BYTES,
+            ),
             ci_pessimistic_cpu_millicores: Resolved::default_of(1000),
             ci_pessimistic_memory_bytes: Resolved::default_of(2 * 1024 * 1024 * 1024),
             ci_pessimistic_disk_bytes: Resolved::default_of(1024 * 1024 * 1024),
@@ -1669,6 +1685,18 @@ fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Pat
     }
     if let Some(v) = project.ci.disk_headroom {
         config.ci_disk_headroom = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.cache_budget_bytes {
+        config.ci_cache_budget_bytes = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.min_free_disk_bytes {
+        config.ci_min_free_disk_bytes = Resolved {
             value: v,
             layer: Layer::Project,
         };

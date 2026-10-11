@@ -363,3 +363,49 @@ fn ci_prune_removes_a_run_directory_whose_run_is_gone_and_keeps_a_live_one() {
     assert!(live_dir.exists(), "a live run's directory was removed");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `ci-build-footprint-budget`: capacity shows the budget, where the bytes
+/// are, and what eviction would take next, oldest use first.
+#[test]
+fn ci_capacity_shows_the_cache_budget_its_breakdown_and_the_eviction_order() {
+    let root = scratch("budget-view");
+    let (store, _log_root, _disk_dir, _runs) = seed(&root);
+    let cache_root = root
+        .join("state")
+        .join("forgectl")
+        .join("proj")
+        .join("cache");
+    let entries = cache_root.join("ci/rustc-store/_/p0/entries");
+    let now = std::time::SystemTime::now();
+    for (key, idle_secs) in [("aa11", 90_000u64), ("bb22", 40_000), ("cc33", 20_000)] {
+        let dir = entries.join(&key[..2]).join(key);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libz.rlib.zst"), vec![9u8; 8192]).unwrap();
+        let meta = dir.join("meta.json");
+        std::fs::write(&meta, "{}").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&meta)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(idle_secs))
+            .unwrap();
+    }
+    let out = forgectl(&root, &store, &["ci", "capacity"]);
+    let text = stdout(&out);
+    assert!(text.contains("cache budget:"), "{text}");
+    assert!(text.contains("in 3 entries"), "{text}");
+    let order: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("would evict next: compile-store entry"))
+        .collect();
+    assert_eq!(order.len(), 3, "{text}");
+    assert!(
+        order[0].contains("aa11") && order[1].contains("bb22") && order[2].contains("cc33"),
+        "oldest use first: {order:?}"
+    );
+    let json = forgectl(&root, &store, &["ci", "capacity", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&json)).expect("json");
+    assert_eq!(v["cache_budget"]["breakdown"]["store_entry_count"], 3);
+    assert!(v["cache_budget"]["budget_bytes"].as_u64().unwrap() > 0);
+    let _ = std::fs::remove_dir_all(&root);
+}

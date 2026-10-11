@@ -240,6 +240,9 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
                 })
                 .map(|m| m.len())
                 .sum();
+            // The entry's last use, for eviction: `meta.json`'s mtime.
+            let _ = std::fs::File::open(entry.join(store::META))
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
             event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));
             let _ = std::io::stderr().write_all(meta.stderr.replace(OUT_MARK, &out_str).as_bytes());
             let _ = std::io::stdout().write_all(meta.stdout.replace(OUT_MARK, &out_str).as_bytes());

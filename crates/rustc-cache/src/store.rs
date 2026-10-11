@@ -185,11 +185,9 @@ pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> 
         perm.set_readonly(false);
         std::fs::set_permissions(&to, perm)?;
     }
-    // Best effort: a read-only hardlinked inode cannot be opened for write,
-    // so use the dedicated API where it is allowed.
-    let _ = std::fs::File::options()
-        .write(true)
-        .open(&to)
-        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    // Opened read-only on purpose: the owner may set the times through a
+    // read-only descriptor, and a hardlinked store file cannot be opened for
+    // write at all.
+    let _ = std::fs::File::open(&to).and_then(|f| f.set_modified(std::time::SystemTime::now()));
     Ok(())
 }
