@@ -432,6 +432,8 @@ stateDiagram-v2
     validating --> blocked: approval or unresolved conflict
     blocked --> queued: authorized resume
     running --> failed: exhausted or terminal error
+    running --> blocked: outcome of an external effect unknown
+    blocked --> failed: owning system confirms the effect was applied
     running --> cancel_requested: publication fenced
     waiting --> cancel_requested: publication fenced
     candidate_ready --> cancel_requested: publication fenced
@@ -1081,6 +1083,38 @@ unchanged. Not shipped here: incremental refresh bookkeeping and budget
 enforcement by tokenizer (`ctx-maintained-projections`, `ctx-bounded-compaction`),
 and wiring patch acceptance into the publication transaction
 (`ctx-operation-publication`).
+
+Shipped by `ctx-operation-publication` (2026-10-11): the two-log discipline of
+§7.2, in [`forge_flowd::context_publication`](../../crates/flowd/src/context_publication.rs)
+and the operation guard added to
+[`flowd_authority::context_ops`](../../crates/flowd-authority/src/context_ops/runtime.rs).
+A knowledge commit records an outbox intent named `<namespace>/<trigger
+commit>/<rule>`; the dispatcher admits the operation under that name as its
+idempotency key and only then retires the intent in a second commit, so a crash
+between them re-admits to the same operation and neither loses nor doubles the
+work, and a busy runtime leaves the intent owed. Acceptance takes the runtime's
+**operation/authorization guard**, rechecks the lease fence, the absence of a
+cancellation fence, the retained candidate and the principal's current
+permission, then the dependency certificate against a fresh snapshot, and only
+then takes the namespace write lock inside the store commit, which carries a
+publication receipt keyed by the operation. The runtime records completion last.
+A retry replays the receipt rather than publishing again; `recover` completes an
+operation whose receipt is in the journal but unknown to the runtime; a stale
+dependency or a moved target supersedes the candidate without publishing. Lease
+replacement, cancellation and anything the host wraps in `serialize` (a session
+revocation) take the same guard, so none interleaves with a publication, and
+the lock order is always the guard and then the namespace lock. A cancellation
+either finds a receipt, completes the operation from it and reports what was
+already committed, or records its fence durably before it answers, after which
+nothing publishes. A step whose outcome is lost (`interrupted`) is parked as
+`blocked` with the owning system named and is never retried automatically; that
+system reconciles it as not applied (the step may run again) or applied (the
+operation fails rather than repeat the effect). Also fixed: a refused
+cancellation of an operation that had already ended no longer leaves a
+cancellation fence in the in-memory record. Not shipped here: contextctl's
+semantic validation of a candidate before it is offered to `publish`, the gRPC
+surface for dispatch, cancellation and reconciliation, and a dispatcher thread
+(callers run `dispatch_outbox` and `recover`).
 
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that

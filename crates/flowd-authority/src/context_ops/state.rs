@@ -266,6 +266,14 @@ pub fn transition(
         (S::Running { .. }, Event::Failed { error }) => S::Failed {
             error: error.clone(),
         },
+        // The outcome of an external effect is unknown: parked, never retried
+        // until the owning system reconciles it.
+        (S::Running { .. }, Event::Blocked { reason }) => S::Blocked {
+            reason: reason.public.clone(),
+        },
+        (S::Blocked { .. }, Event::Failed { error }) => S::Failed {
+            error: error.clone(),
+        },
         (S::Waiting { .. }, Event::Eligible) => S::Queued,
         (S::CandidateReady { candidate_digest }, Event::ValidationStarted) => S::Validating {
             candidate_digest: candidate_digest.clone(),
