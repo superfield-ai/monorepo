@@ -1,0 +1,272 @@
+//! The wrapper itself: hit, miss or passthrough, and never a wrong answer.
+
+use crate::args::{self, Parsed, Verdict};
+use crate::depinfo;
+use crate::key;
+use crate::store::{self, Meta, Store, OUT_MARK};
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const STORE_ENV: &str = "FORGE_RUSTC_CACHE_DIR";
+
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+/// Run rustc exactly as asked, inheriting stdio.
+fn passthrough(rustc: &OsStr, args: &[OsString]) -> i32 {
+    match Command::new(rustc).args(args).status() {
+        Ok(s) => exit_code(s),
+        Err(e) => {
+            eprintln!(
+                "forge-rustc-cache: cannot run {}: {e}",
+                rustc.to_string_lossy()
+            );
+            127
+        }
+    }
+}
+
+/// Where this run's events go: `FORGE_RUSTC_CACHE_EVENTS` (a per-run file, so
+/// a run reports its own hits and misses) or `events.log` in the store.
+pub fn events_path(store: &Path) -> PathBuf {
+    std::env::var_os("FORGE_RUSTC_CACHE_EVENTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| store.join("events.log"))
+}
+
+fn event(store: &Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_path(store))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn rustc_version(rustc: &OsStr) -> Option<String> {
+    let out = Command::new(rustc).arg("-vV").output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The invocation reduced to what lists its inputs: only `dep-info` is
+/// emitted, into a scratch directory, with diagnostics formatting dropped.
+fn dep_info_args(p: &Parsed, scratch: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < p.raw.len() {
+        let a = p.raw[i].as_str();
+        let pair = matches!(
+            a,
+            "--emit" | "--out-dir" | "--error-format" | "--json" | "--color"
+        );
+        let inline = a.starts_with("--emit=")
+            || a.starts_with("--out-dir=")
+            || a.starts_with("--error-format=")
+            || a.starts_with("--json=")
+            || a.starts_with("--color=");
+        if pair {
+            i += 2;
+            continue;
+        }
+        if inline {
+            i += 1;
+            continue;
+        }
+        out.push(p.raw[i].clone());
+        i += 1;
+    }
+    out.push("--emit=dep-info".to_string());
+    out.push("--out-dir".to_string());
+    out.push(scratch.display().to_string());
+    out
+}
+
+fn scratch_dir(store: &Path) -> std::io::Result<PathBuf> {
+    let d = store.join("tmp").join(format!(
+        "dep-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&d)?;
+    Ok(d)
+}
+
+/// Read dep-info and compute the key; `Err` is a passthrough reason.
+fn key_for(rustc: &OsStr, p: &Parsed, store: &Path, version: &str) -> Result<String, &'static str> {
+    let scratch = scratch_dir(store).map_err(|_| "store-unwritable")?;
+    let status = Command::new(rustc)
+        .args(dep_info_args(p, &scratch))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let d = scratch.join(format!("{}{}.d", p.crate_name, p.extra_filename));
+    let text = std::fs::read_to_string(&d);
+    let _ = std::fs::remove_dir_all(&scratch);
+    if !status.map(|s| s.success()).unwrap_or(false) {
+        return Err("dep-info-failed");
+    }
+    let info = depinfo::parse(&text.map_err(|_| "dep-info-missing")?);
+    if info.inputs.is_empty() {
+        return Err("no-inputs-listed");
+    }
+    let cwd = std::env::current_dir().map_err(|_| "no-cwd")?;
+    key::compute(p, version, &cwd, &info.inputs, &info.env)
+}
+
+/// Run rustc for real, streaming its output through while keeping a copy.
+fn run_and_capture(rustc: &OsStr, args: &[OsString]) -> (i32, String, String) {
+    let child = Command::new(rustc)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "forge-rustc-cache: cannot run {}: {e}",
+                rustc.to_string_lossy()
+            );
+            return (127, String::new(), String::new());
+        }
+    };
+    fn tee(
+        mut from: impl Read + Send + 'static,
+        to_stderr: bool,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                kept.extend_from_slice(&buf[..n]);
+                if to_stderr {
+                    let _ = std::io::stderr().write_all(&buf[..n]);
+                } else {
+                    let _ = std::io::stdout().write_all(&buf[..n]);
+                }
+            }
+            kept
+        })
+    }
+    let out = tee(child.stdout.take().expect("piped"), false);
+    let err = tee(child.stderr.take().expect("piped"), true);
+    let status = child.wait();
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    (
+        status.map(exit_code).unwrap_or(1),
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
+}
+
+/// The wrapper: returns the process exit code.
+pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
+    let Some(store_dir) = std::env::var_os(STORE_ENV).map(PathBuf::from) else {
+        return passthrough(rustc, args);
+    };
+    if std::fs::create_dir_all(&store_dir).is_err() {
+        return passthrough(rustc, args);
+    }
+    let parsed = match args::parse(args) {
+        Verdict::Cacheable(p) => p,
+        Verdict::Passthrough(reason) => {
+            event(&store_dir, &format!("pass\t{reason}\t-"));
+            return passthrough(rustc, args);
+        }
+    };
+    let Some(version) = rustc_version(rustc) else {
+        return passthrough(rustc, args);
+    };
+    let store = Store::new(&store_dir);
+    let key = match key_for(rustc, &parsed, &store_dir, &version) {
+        Ok(k) => k,
+        Err(reason) => {
+            event(
+                &store_dir,
+                &format!("pass\t{reason}\t{}", parsed.crate_name),
+            );
+            return passthrough(rustc, args);
+        }
+    };
+    let out_dir = parsed.out_dir.clone();
+    let out_str = out_dir.to_string_lossy().into_owned();
+
+    if let Some((meta, entry)) = store.lookup(&key) {
+        let _ = std::fs::create_dir_all(&out_dir);
+        let restored = meta
+            .outputs
+            .iter()
+            .try_for_each(|name| store::restore(&entry, name, &out_dir));
+        if restored.is_ok() {
+            let bytes: u64 = meta
+                .outputs
+                .iter()
+                .filter_map(|o| std::fs::metadata(entry.join(o)).ok())
+                .map(|m| m.len())
+                .sum();
+            event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));
+            let _ = std::io::stderr().write_all(meta.stderr.replace(OUT_MARK, &out_str).as_bytes());
+            let _ = std::io::stdout().write_all(meta.stdout.replace(OUT_MARK, &out_str).as_bytes());
+            return 0;
+        }
+        event(
+            &store_dir,
+            &format!("pass\trestore-failed\t{}", parsed.crate_name),
+        );
+    }
+
+    // A previous hit may have hardlinked the store's file into out_dir; rustc
+    // writes its outputs in place, which would write through the link into the
+    // store (or fail on its read-only mode). Unlink first so it creates fresh
+    // files.
+    for name in parsed.output_names() {
+        let _ = std::fs::remove_file(out_dir.join(name));
+    }
+    let (code, stdout, stderr) = run_and_capture(rustc, args);
+    if code != 0 {
+        return code;
+    }
+    let outputs = parsed.output_names();
+    if outputs.is_empty() || !outputs.iter().all(|o| out_dir.join(o).is_file()) {
+        event(
+            &store_dir,
+            &format!("pass\toutputs-unexpected\t{}", parsed.crate_name),
+        );
+        return code;
+    }
+    let meta = Meta {
+        crate_name: parsed.crate_name.clone(),
+        outputs,
+        stderr: stderr.replace(&out_str, OUT_MARK),
+        stdout: stdout.replace(&out_str, OUT_MARK),
+        rustc_version: version,
+    };
+    match store.insert(&key, &out_dir, &meta) {
+        Ok(bytes) => event(&store_dir, &format!("miss\t{}\t{bytes}", parsed.crate_name)),
+        Err(e) => event(
+            &store_dir,
+            &format!("pass\tstore-failed:{e}\t{}", parsed.crate_name),
+        ),
+    }
+    code
+}
