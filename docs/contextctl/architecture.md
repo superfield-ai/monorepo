@@ -1024,6 +1024,36 @@ retention consumer that honours artifact pins (`ctx-retention-export`),
 acceptance under the publication transaction (`ctx-operation-publication`),
 checkpoint restore (`ctx-continuation`), and a typed client wrapper.
 
+Shipped by `ctx-snapshot-freshness` (2026-10-11): the truthful-freshness rules
+of §5 as [`contextctl::freshness`](../../crates/contextctl/src/freshness.rs),
+over a new atomic `NamespaceStore::snapshot` (heads, retained digests and purge
+markers at one commit position). A read pins a snapshot, states `current_at=R`
+and is refused rather than served from a position behind an acknowledged commit
+`S`; a read across namespaces returns a version vector with each namespace's own
+freshness and says when two vectors are concurrent. A **dependency certificate**
+names the exact revisions and their digests, live heads, each selector's exact
+membership digest (evaluated directly under a bound), policy, template, schema
+and applicability heads, external observation leases, the capture frontier, the
+transformer's evidence, and the certificates of the ancestors it was built from.
+`validate` decides it from the snapshot alone, so no invalidation dispatcher is
+involved: a paused one cannot make a superseded projection read as current, and
+an invalid ancestor is found through the descendant's certificate even before it
+is regenerated. The answer is `current`, `stale` (a known change, a purge or an
+altered revision), `unknown` (an observation lease that has lapsed, however
+unchanged the last digest) or `unavailable` (a selector past its bound, evidence
+not retained, a certificate that depends on nothing). A cached verdict is reused
+only at the position it was proven at. An asynchronous candidate is revalidated
+at delivery against a fresh snapshot; its generation snapshot is reported
+separately, a stale required section makes the whole document non-current and a
+stale optional one is labeled, coverage of a frozen capture prefix is a separate
+value from freshness, and a running refresh never upgrades stale content.
+Historical reads return retained revisions under current access and retention,
+and streamed reads re-check admission at each chunk, so revocation takes effect
+within one chunk and delivered bytes are not recalled. Not shipped here:
+wiring these checks into the service surface and publication transaction
+(`ctx-operation-publication`), derived dependency indexes that accelerate the
+same decision, and a reusable proof across positions.
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.

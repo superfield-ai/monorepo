@@ -23,6 +23,7 @@
 mod assemble;
 pub mod capture;
 mod digest;
+pub mod freshness;
 mod manifest;
 mod policy;
 mod request;

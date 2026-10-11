@@ -425,6 +425,41 @@ pub struct ReplayWindow {
     pub head_commit_seq: u64,
 }
 
+/// An atomic, immutable copy of what a namespace committed through
+/// `current_at`: every head, the digest of every retained object and every
+/// purge marker, taken under one lock so the three agree
+/// (`ctx-snapshot-freshness`). A reader that works from one of these sees one
+/// consistent position and nothing committed after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreSnapshot {
+    pub namespace: String,
+    pub current_at: u64,
+    heads: BTreeMap<String, String>,
+    retained: BTreeMap<String, String>,
+    purged: BTreeSet<String>,
+}
+
+impl StoreSnapshot {
+    pub fn head(&self, key: &str) -> Option<&str> {
+        self.heads.get(key).map(String::as_str)
+    }
+
+    pub fn heads(&self) -> &BTreeMap<String, String> {
+        &self.heads
+    }
+
+    /// The digest the store committed for the object at `relative`
+    /// (`<kind>/<id>/revisions/<revision>.jsonl`), if it is retained.
+    pub fn retained_digest(&self, relative: &str) -> Option<&str> {
+        self.retained.get(relative).map(String::as_str)
+    }
+
+    /// Whether a purge marker names `relative` or `digest`.
+    pub fn is_purged(&self, relative: &str) -> bool {
+        self.purged.contains(relative)
+    }
+}
+
 /// A pinned read position; drop it with [`NamespaceStore::release_pin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadPin {
@@ -546,6 +581,18 @@ impl NamespaceStore {
 
     pub fn head_commit_seq(&self) -> u64 {
         self.state.lock().unwrap().last_commit_seq
+    }
+
+    /// Heads, retained digests and purge markers at one commit position.
+    pub fn snapshot(&self) -> StoreSnapshot {
+        let state = self.state.lock().unwrap();
+        StoreSnapshot {
+            namespace: self.namespace.as_str().to_string(),
+            current_at: state.last_commit_seq,
+            heads: state.heads.clone(),
+            retained: state.retained_objects.clone(),
+            purged: state.purge_markers.clone(),
+        }
     }
 
     /// A committed object's bytes, digest-verified; a staged or unknown path
