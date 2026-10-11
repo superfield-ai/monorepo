@@ -47,6 +47,7 @@ pub use graphs::{
 pub use ids::{
     validate_identifier, ChannelId, DeliveryId, Identifier, NamespaceId, OperationId, OutcomeId,
     PolicyId, ProjectionId, ProposalId, RecordId, RevisionId, Scoped, SourceId, TemplateId,
+    ProducerId, StreamId,
 };
 pub use runtime::{NamespaceRef, OperationRef, PinnedSnapshot};
 
