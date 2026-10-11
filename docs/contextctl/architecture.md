@@ -1054,6 +1054,34 @@ wiring these checks into the service surface and publication transaction
 (`ctx-operation-publication`), derived dependency indexes that accelerate the
 same decision, and a reusable proof across positions.
 
+Shipped by `ctx-template-patches` (2026-10-11): the structured template of §9.2
+as [`contextctl::template`](../../crates/contextctl/src/template.rs). A
+template is versioned data with sections that have stable ids, a kind
+(`literal`, `reference`, `curated`, `generated`), requiredness, the principals
+allowed to edit them, an input selector, applicability, typed validation rules
+(no scripts), a byte budget, and whole-document invariants; Markdown is one
+rendering. Literals and references are written only by trusted assembly, and no
+patch can touch them, so a heading cannot be read as a permission. An executor
+returns typed add, replace and remove operations; each replace and remove names
+the digest of the content it is based on, and the projection base is either an
+exact revision or, by explicit choice, any revision in which the touched
+sections are unchanged. `apply` returns the new projection or rejects the
+candidate as a whole with every reason found: unknown, fixed, unauthorized,
+inapplicable, conflicting, duplicated or over-budget operations, a required
+section removed, a failed rule or invariant. It never keeps the valid part of a
+bad candidate, never marks the inputs of a rejected one incorporated, and leaves
+untouched sections byte for byte. An ephemeral projection is never retained; a
+pinned one is stored as a revision of the namespace under an expected head;
+refresh of a maintained projection is disabled and says it waits for
+`ctx-maintained-projections`. Moving to another template revision is an explicit
+migration whose steps rename, drop (curated or generated loss must be
+acknowledged) or supply sections, which refuses a change of section kind (who may
+write it) and anything unaccounted for, and which carries curated content over
+unchanged. Not shipped here: incremental refresh bookkeeping and budget
+enforcement by tokenizer (`ctx-maintained-projections`, `ctx-bounded-compaction`),
+and wiring patch acceptance into the publication transaction
+(`ctx-operation-publication`).
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
