@@ -9,6 +9,7 @@ pub mod attempt_state;
 pub mod bootstrap;
 pub mod capability;
 pub mod config;
+pub mod context_executor;
 pub mod control_plane;
 pub mod egress_enforcement;
 pub mod egress_policy;

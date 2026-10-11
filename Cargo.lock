@@ -546,9 +546,11 @@ dependencies = [
 name = "forge-flowd"
 version = "0.2.1"
 dependencies = [
+ "flowd-authority",
  "flowd-watchdog",
  "forge-ci",
  "forge-core",
+ "forge-flow-model",
  "forge-flowd-client",
  "forge-flowd-proto-grpc",
  "forge-flowd-protocol",

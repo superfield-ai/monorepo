@@ -969,6 +969,42 @@ the flowd capture service and vendor adapters (`ctx-flowd-service`), channel
 publication of captured events, and compaction over capture positions
 (`ctx-compaction-*`); the stream is a library with no network surface.
 
+Shipped by `ctx-executor-budgets` (2026-10-11): bounded execution of one leased
+step behind an executor-adapter trait, as
+[`flowd_authority::context_ops::executor`](../../crates/flowd-authority/src/context_ops/executor.rs)
+(transport-neutral) and a confined-command adapter in
+[`forge_flowd::context_executor`](../../crates/flowd/src/context_executor.rs).
+The runner builds the **input envelope** itself: operation, step, the lease's
+fencing token, the pinned snapshot and the digest of every input, so an
+executor cannot choose what it is told it was given; an input the plan step does
+not name is refused. Budgets are enforced from outside the executor: input
+bytes before it starts (an oversize input spends nothing), wall time by a
+deadline the runner holds (an executor that ignores cancellation is abandoned
+and its late answer discarded), and output bytes, tokens, model calls and cost
+through a meter the executor must charge, with any refused call remembered so
+an executor that ignores the refusal still fails. A step that fails, exceeds a
+budget, times out or is cancelled is reported with no output digest, so it can
+never become an accepted candidate. A cancellation fence stops the running
+step and reports nothing. A success is retained, with its envelope and usage,
+in a digest-addressed candidate store; a report refused for a superseded or
+fenced lease discards what was retained for it.
+
+What an executor may hold is a set of grants (credentials, tools, egress) that
+the server intersects with a per-capability policy; asking for more is refused
+before anything runs. Credential values never print, and are redacted from
+error text. Each retained candidate records whether its inputs were **enforced**
+(the executor could read only the envelope) or merely **asserted** by an
+external agent, in which case ambient knowledge is recorded as unknown and the
+record says it is not evidence of independence. The confined-command adapter
+mounts only the granted inputs, read-only, on a read-only root with no network,
+forwards only granted credentials, caps cpu, memory and processes, kills the
+container on cancellation or when output passes its budget, and discards output
+that echoes a granted credential. Not shipped here: egress grants (the adapter
+refuses them; the egress proxy is not part of it), the model-call adapter that
+would call `charge_model_call`, the gRPC surface and executor authentication
+(`ctx-flowd-service`), and acceptance of a candidate under the publication
+transaction (`ctx-operation-publication`).
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
