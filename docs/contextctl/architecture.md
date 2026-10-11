@@ -1188,6 +1188,39 @@ Not shipped here: the service RPCs for these operations, asynchronous reads
 beyond the bounded operation-id sink, delivery adoption and outcome records, and
 semantic providers.
 
+Shipped by `ctx-bounded-compaction` (2026-10-11): the bounded hierarchical
+reducer of §8.2 as [`contextctl::compaction`](../../crates/contextctl/src/compaction.rs),
+reading events through a new `CaptureStream::read_events`. A compaction freezes a
+stream prefix `P` with a policy and a selector snapshot; later capture cannot
+change it, and a delayed event, which takes a later capture position, falls after
+it. Extraction is deterministic and first: goals, constraints, pending and
+completed effects, identifiers, sources, policy exceptions, failures, negations,
+uncertainty, claims and their resolutions are lifted out by line in capture order
+and carried verbatim, never reworded; contradictions between claims and effects
+with no completion are carried until evidence resolves them. What is left is
+reduced through immutable chunks and groups of at most `max_fan_in` summaries up
+to one root. The engine computes what a summary covers (the exact union of its
+children) and refuses a reducer's output that cites an anchor its inputs do not
+hold, resolves a contradiction or reports an effect verified without evidence in
+the frozen prefix. A summary that drops a negation its inputs carried is flagged;
+nothing is described as semantically lossless. Calls, input and output tokens,
+cost and elapsed time are metered against fixed limits, and required facts that do
+not fit are an explicit overflow or, if configured, split into named linked parts;
+nothing is silently truncated. The coverage manifest partitions every position
+through `P` into incorporated or explicitly excluded (selector exclusions and
+unreadable payloads by name), with source-sequence gaps and unresolved effects,
+and is verified before a checkpoint is returned. Unchanged chunks are reused by
+content and transformer version; every Nth reuse is re-derived from source within
+a separate rebuild budget that drift is checked against, and a detected drift
+replaces the cached summary. Checkpoints advance by compare-and-swap on the head
+and never regress (`(prefix, generation)` must increase); a later append leaves a
+completed prefix valid and reports the newer events as coverage, while a
+correction or retraction of an event inside it, or a changed policy or selector,
+invalidates it. Intake is finite with a visible overload response, and a client
+may discard its original only after durable capture through the prefix and an
+accepted checkpoint. Not shipped here: a model-backed reducer behind the executor
+adapter and the flowd operation that drives compaction (`ctx-continuation`).
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
