@@ -247,6 +247,7 @@ fn ci_prune_reclaims_the_partition_of_a_checkout_that_no_longer_exists() {
         name: "target".to_string(),
         key: String::new(),
         paths: vec!["/workspace/target".to_string()],
+        ephemeral: false,
     }];
     for wt in [&live, &dead] {
         let prepared =
@@ -299,5 +300,66 @@ fn ci_prune_reclaims_the_partition_of_a_checkout_that_no_longer_exists() {
         "{}",
         stdout(&again)
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `ci-ephemeral-target-partitions`: per-run build directories are listed with
+/// their owner, an orphan (owner gone) is named in capacity and removed by
+/// prune, and a live run's directory is never touched.
+#[test]
+fn ci_prune_removes_a_run_directory_whose_run_is_gone_and_keeps_a_live_one() {
+    let root = scratch("run-dirs");
+    let (store, _log_root, _disk_dir, _runs) = seed(&root);
+    let cache_root = root
+        .join("state")
+        .join("forgectl")
+        .join("proj")
+        .join("cache");
+    let work = root.join("wt");
+    std::fs::create_dir_all(&work).unwrap();
+    let mounts = vec![forge_core::CacheMount {
+        name: "target".to_string(),
+        key: String::new(),
+        paths: vec!["/workspace/target".to_string()],
+        ephemeral: true,
+    }];
+    // A live run: this test process owns it.
+    let live =
+        forge_core::cache::prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace")
+            .unwrap();
+    let live_dir = live.ephemeral_dirs[0].clone();
+    // A run that died: same shape, an owner that cannot exist.
+    let dead =
+        forge_core::cache::prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace")
+            .unwrap();
+    let dead_dir = dead.ephemeral_dirs[0].clone();
+    std::fs::write(
+        dead_dir.join(forge_core::cache::RUN_MARKER),
+        "4194300\n1\n1\n",
+    )
+    .unwrap();
+    std::fs::write(dead_dir.join("p0").join("artifact"), vec![0u8; 16384]).unwrap();
+
+    let cap = forgectl(&root, &store, &["ci", "capacity"]);
+    let text = stdout(&cap);
+    assert!(
+        text.contains("run build directories: 1 live, 1 orphaned"),
+        "{text}"
+    );
+    assert!(text.contains("owner pid 4194300"), "{text}");
+
+    let preview = forgectl(&root, &store, &["ci", "prune", "--dry-run"]);
+    let text = stdout(&preview);
+    assert!(
+        text.contains("would remove orphaned run directory"),
+        "{text}"
+    );
+    assert!(dead_dir.exists(), "a dry run removed something");
+
+    let done = forgectl(&root, &store, &["ci", "prune"]);
+    let text = stdout(&done);
+    assert!(text.contains("removed orphaned run directory"), "{text}");
+    assert!(!dead_dir.exists(), "the orphan survived");
+    assert!(live_dir.exists(), "a live run's directory was removed");
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -232,6 +232,118 @@ pub struct PreparedMounts {
     pub docker_args: Vec<String>,
     pub warnings: Vec<String>,
     pub partitions: Vec<String>,
+    /// `ci-ephemeral-target-partitions`: the per-run directories created for
+    /// `ephemeral` mounts. The caller removes them when the run ends
+    /// ([`EphemeralDirs`] does it on drop); a run that dies first leaves them
+    /// for [`orphaned_run_dirs`].
+    pub ephemeral_dirs: Vec<PathBuf>,
+}
+
+/// The file inside a per-run directory naming the process that owns it:
+/// `<pid>\n<start ticks>\n<unix secs>\n`. Start ticks (field 22 of
+/// `/proc/<pid>/stat`) tell a live owner from an unrelated process that was
+/// later given the same pid.
+pub const RUN_MARKER: &str = ".forge-run";
+
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name is parenthesised and may contain spaces; fields
+    // resume after the last ')'.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn write_run_marker(dir: &Path) -> std::io::Result<()> {
+    let pid = std::process::id();
+    let ticks = process_start_ticks(pid).unwrap_or(0);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::fs::write(dir.join(RUN_MARKER), format!("{pid}\n{ticks}\n{secs}\n"))
+}
+
+/// One per-run directory found under a cache root.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RunDir {
+    pub path: PathBuf,
+    pub relative: String,
+    pub owner_pid: u32,
+    /// The owning process is still running (same pid, same start time).
+    pub owner_alive: bool,
+    pub bytes: u64,
+    pub age_secs: u64,
+}
+
+/// Every per-run directory under `cache_root`, in path order.
+pub fn run_dirs(cache_root: &Path, now_secs: u64) -> Vec<RunDir> {
+    let mut out = Vec::new();
+    let mut stack = vec![cache_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(text) = std::fs::read_to_string(dir.join(RUN_MARKER)) {
+            let mut lines = text.lines();
+            let pid: u32 = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
+            let ticks: u64 = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
+            let started: u64 = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
+            let owner_alive =
+                pid != 0 && process_start_ticks(pid).is_some_and(|now| ticks == 0 || now == ticks);
+            out.push(RunDir {
+                relative: dir
+                    .strip_prefix(cache_root)
+                    .unwrap_or(&dir)
+                    .display()
+                    .to_string(),
+                owner_pid: pid,
+                owner_alive,
+                bytes: dir_bytes(&dir),
+                age_secs: now_secs.saturating_sub(started),
+                path: dir,
+            });
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && !p.is_symlink() {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// The per-run directories whose owner is gone: a run that was killed, a
+/// flowd that restarted. Safe to remove.
+pub fn orphaned_run_dirs(dirs: &[RunDir]) -> Vec<&RunDir> {
+    dirs.iter().filter(|d| !d.owner_alive).collect()
+}
+
+/// Remove one per-run directory; `Ok(bytes)` is what it held.
+pub fn remove_run_dir(dir: &RunDir) -> Result<u64, String> {
+    std::fs::remove_dir_all(&dir.path).map_err(|e| {
+        format!(
+            "could not remove run directory {} ({e}); files a confined run wrote as root need a \
+             container to remove",
+            dir.path.display()
+        )
+    })?;
+    Ok(dir.bytes)
+}
+
+/// Removes per-run directories when dropped: however the run ends — return,
+/// error, panic — its ephemeral mounts go with it. A failure to remove is
+/// left for the orphan sweep rather than propagated.
+#[derive(Debug, Default)]
+pub struct EphemeralDirs(pub Vec<PathBuf>);
+
+impl Drop for EphemeralDirs {
+    fn drop(&mut self) {
+        for d in &self.0 {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 }
 
 /// `ci-cache-partitions-reclaimed`: the file inside a per-checkout partition
@@ -424,7 +536,26 @@ pub fn prepare_mounts_in(
     for (mount, resolved_key) in resolved {
         let mut base = host_dir(cache_root, step_id, &mount.name, &resolved_key);
         let per_checkout = mount.key.contains(CHECKOUT_TOKEN);
-        if mount_is_in_workdir(mount, container_workdir) && !per_checkout {
+        // An ephemeral mount lives for this run only: a unique directory,
+        // marked with its owner, removed by the caller when the run ends.
+        // Without a container there is nothing to mount it into, so the flag
+        // is ignored and the mount is the persistent one it would have been.
+        let ephemeral = mount.ephemeral && !container_workdir.is_empty();
+        if ephemeral {
+            static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            base = host_dir(cache_root, step_id, &mount.name, "run").join(format!(
+                "run-{}-{}-{}",
+                std::process::id(),
+                RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            if std::fs::create_dir_all(&base).is_ok() && write_run_marker(&base).is_ok() {
+                prepared.ephemeral_dirs.push(base.clone());
+            }
+        } else if mount_is_in_workdir(mount, container_workdir) && !per_checkout {
             base = base.join(checkout_token(workdir));
         }
         prepared.partitions.push(format!(
@@ -432,7 +563,7 @@ pub fn prepare_mounts_in(
             mount.name,
             base.strip_prefix(cache_root).unwrap_or(&base).display()
         ));
-        if per_checkout || mount_is_in_workdir(mount, container_workdir) {
+        if !ephemeral && (per_checkout || mount_is_in_workdir(mount, container_workdir)) {
             // `ci-cache-partitions-reclaimed`: a per-checkout partition says
             // which checkout it is for, so `forgectl ci prune` can give its
             // space back once that checkout is gone. Rewritten on every use,
@@ -515,6 +646,7 @@ mod tests {
             name: name.to_string(),
             key: key.to_string(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
+            ephemeral: false,
         }
     }
 
@@ -897,6 +1029,108 @@ mod tests {
             reclaimable_partitions(&checkout_partitions(&cache_root, u64::MAX / 2), Some(1)).len(),
             2
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn eph(name: &str, paths: &[&str]) -> CacheMount {
+        CacheMount {
+            ephemeral: true,
+            ..mount(name, "", paths)
+        }
+    }
+
+    /// `ci-ephemeral-target-partitions`: an ephemeral mount gets a directory
+    /// of its own per run, marked with its owner, and the guard removes it;
+    /// persistent mounts are unaffected; and without a container the flag is
+    /// ignored.
+    #[test]
+    fn an_ephemeral_mount_is_a_per_run_directory_that_the_guard_removes() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-ephemeral-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("wt");
+        std::fs::create_dir_all(&work).unwrap();
+        let cache_root = root.join("cache");
+        let mounts = vec![
+            eph("target", &["/workspace/target"]),
+            mount("registry", "", &["/usr/local/cargo/registry"]),
+        ];
+        let a = prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace").unwrap();
+        let b = prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace").unwrap();
+        assert_eq!(a.ephemeral_dirs.len(), 1);
+        assert_ne!(
+            a.ephemeral_dirs, b.ephemeral_dirs,
+            "two runs must not share a directory"
+        );
+        assert!(a.ephemeral_dirs[0].join("p0").is_dir());
+        assert!(a.ephemeral_dirs[0].join(RUN_MARKER).is_file());
+        // The persistent mount is the same directory for both runs.
+        let reg = |p: &PreparedMounts| {
+            p.partitions
+                .iter()
+                .find(|l| l.starts_with("registry="))
+                .cloned()
+        };
+        assert_eq!(reg(&a), reg(&b));
+        // Both runs' directories are listed, owned by this live process.
+        let dirs = run_dirs(&cache_root, u64::MAX / 4);
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert!(dirs
+            .iter()
+            .all(|d| d.owner_alive && d.owner_pid == std::process::id()));
+        assert!(orphaned_run_dirs(&dirs).is_empty());
+        // The guard removes exactly its own run's directory.
+        let guard = EphemeralDirs(a.ephemeral_dirs.clone());
+        drop(guard);
+        assert!(!a.ephemeral_dirs[0].exists());
+        assert!(b.ephemeral_dirs[0].exists());
+        // Without a container the flag is ignored: a persistent partition.
+        let plain = prepare_mounts_in(&cache_root, "ci", &mounts[..1], &work, "").unwrap();
+        assert!(plain.ephemeral_dirs.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_run_directory_whose_owner_is_gone_is_an_orphan_and_one_with_a_reused_pid_is_too() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-orphan-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dead = root.join("dead");
+        let reused = root.join("reused");
+        let live = root.join("live");
+        for d in [&dead, &reused, &live] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // A pid that cannot exist.
+        std::fs::write(dead.join(RUN_MARKER), "4194300\n123\n1\n").unwrap();
+        // This process's pid but a start time it never had: pid reuse.
+        let ticks = process_start_ticks(std::process::id()).unwrap_or(1);
+        std::fs::write(
+            reused.join(RUN_MARKER),
+            format!("{}\n{}\n1\n", std::process::id(), ticks + 99),
+        )
+        .unwrap();
+        write_run_marker(&live).unwrap();
+        let dirs = run_dirs(&root, 100);
+        let orphans: Vec<_> = orphaned_run_dirs(&dirs)
+            .iter()
+            .map(|d| d.relative.clone())
+            .collect();
+        assert_eq!(
+            orphans,
+            vec!["dead".to_string(), "reused".to_string()],
+            "{dirs:?}"
+        );
+        for o in orphaned_run_dirs(&dirs) {
+            remove_run_dir(o).unwrap();
+        }
+        assert!(!dead.exists() && !reused.exists() && live.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

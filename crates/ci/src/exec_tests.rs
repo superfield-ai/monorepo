@@ -659,6 +659,7 @@ use forge_core::FlowExpect;
             name: "registry".to_string(),
             key: "v1".to_string(),
             paths: vec!["/root/.cargo/registry".to_string()],
+            ephemeral: false,
         }];
         let flow = ci_command_flow("cargo fetch --locked", &[], &cache);
         assert_eq!(flow.steps[0].cache, cache);
@@ -1285,6 +1286,7 @@ use forge_core::FlowExpect;
             name: "registry".to_string(),
             key: "v1".to_string(),
             paths: vec!["/cache".to_string()],
+            ephemeral: false,
         }];
 
         // Run 1: granted network, fetches a real file from the same host
@@ -1373,6 +1375,7 @@ use forge_core::FlowExpect;
                 name: "data".to_string(),
                 key: key.to_string(),
                 paths: vec!["/cache".to_string()],
+                ephemeral: false,
             }]
         };
 
@@ -1432,6 +1435,7 @@ use forge_core::FlowExpect;
             name: "registry".to_string(),
             key: "v1".to_string(),
             paths: vec!["/cache".to_string()],
+            ephemeral: false,
         }];
         let output = RunExecutor.run_full_env_with_grants(
             &step,

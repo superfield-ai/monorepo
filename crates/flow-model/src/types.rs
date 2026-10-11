@@ -45,6 +45,13 @@ pub struct CacheMount {
     #[serde(default)]
     pub key: String,
     pub paths: Vec<String>,
+    /// `ci-ephemeral-target-partitions`: the host directory backing this mount
+    /// exists for one run and is removed when it ends, instead of persisting
+    /// under a key. For build output that a content-addressed store
+    /// (`forge-rustc-cache`) makes cheap to regenerate and expensive to keep.
+    /// Ignored where there is no container to mount it into.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// The deliberately small observable subset of GitHub Actions' `on:` events.

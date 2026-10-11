@@ -260,6 +260,7 @@ pub fn cache_mount_args(
             name: m.name.clone(),
             key: String::new(),
             paths: vec![m.path.clone()],
+            ephemeral: false,
         })
         .collect();
     let prepared = forge_core::cache::prepare_mounts_in(

@@ -44,14 +44,26 @@ pub fn events_path(store: &Path) -> PathBuf {
         .unwrap_or_else(|| store.join("events.log"))
 }
 
-fn event(store: &Path, line: &str) {
+/// Append one event line. The whole line, newline included, goes out in a
+/// single `write` on an `O_APPEND` file: `writeln!` on an unbuffered file is
+/// two writes (the text, then the newline), and units that finish together
+/// interleaved them into one corrupt line that a reader counted as neither a
+/// hit nor a miss (seen in CI on 2026-10-11).
+pub fn record_event(path: &Path, line: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(events_path(store))
+        .open(path)
     {
-        let _ = writeln!(f, "{line}");
+        let mut text = String::with_capacity(line.len() + 1);
+        text.push_str(line);
+        text.push('\n');
+        let _ = f.write_all(text.as_bytes());
     }
+}
+
+fn event(store: &Path, line: &str) {
+    record_event(&events_path(store), line);
 }
 
 fn rustc_version(rustc: &OsStr) -> Option<String> {
@@ -269,4 +281,44 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         ),
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many processes' worth of concurrent writers: every line arrives whole.
+    #[test]
+    fn concurrent_events_never_interleave_within_a_line() {
+        let dir = std::env::temp_dir().join(format!("forge-rc-events-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("events.log");
+        let threads: Vec<_> = (0..16)
+            .map(|t| {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    for n in 0..400 {
+                        record_event(&log, &format!("hit\tcrate{t}\t{}", n * 1000 + t));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 16 * 400);
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            assert!(
+                f.len() == 3
+                    && f[0] == "hit"
+                    && f[1].starts_with("crate")
+                    && f[2].parse::<u64>().is_ok(),
+                "corrupt line: {line:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

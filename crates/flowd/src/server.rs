@@ -848,6 +848,9 @@ fn resolve_run_step(
 
     let workdir = Path::new(&request.workdir);
     let mut cache_partitions: Vec<String> = Vec::new();
+    // `ci-ephemeral-target-partitions`: per-run cache directories go when this
+    // function returns, by any path, including the early refusals below.
+    let mut ephemeral_dirs = forge_core::cache::EphemeralDirs::default();
     let cache_warning = if request.cache.is_empty() {
         None
     } else if let Some(cache_root) = request.cache_root.as_deref().map(Path::new) {
@@ -886,6 +889,7 @@ fn resolve_run_step(
         };
         sandbox.docker_args.extend(prepared.docker_args);
         cache_partitions = prepared.partitions;
+        ephemeral_dirs.0.extend(prepared.ephemeral_dirs);
         // `ci-container-drops-root`: the image's entrypoint restores the
         // caller's ownership of these paths when its command had to run as
         // root (see ci/docker-entrypoint.sh).
