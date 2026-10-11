@@ -11,7 +11,6 @@ path = "src/lib.rs"
 forge-flowd-protocol = { path = "../flowd-protocol" }
 forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
 tonic = { version = "0.12", features = ["tls"] }
-prost = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
@@ -22,8 +21,6 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-pemfile = "1"
 rustls-pki-types = "1"
-webpki-roots = "0.26"
-uuid = { version = "1", features = ["serde", "v4"] }
 async-trait = "0.1"
 bytes = "1"
 async-stream = "0.3"

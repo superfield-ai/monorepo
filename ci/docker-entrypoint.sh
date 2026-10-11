@@ -38,6 +38,18 @@ export NSS_WRAPPER_PASSWD="$ci_passwd"
 export NSS_WRAPPER_GROUP="$ci_group"
 export LD_PRELOAD=/usr/local/lib/libnss_wrapper.so
 
+# `rust-efficient-build-defaults`: layer the measured Rust build settings
+# (no incremental state, line tables for the workspace, none for
+# dependencies, compressed leftover debug sections) through cargo's own
+# user-level config, which the tool owns, never through the project's
+# Cargo.toml. A project that already has a cargo config of its own is left
+# alone, and FORGE_RUST_DEFAULTS=0 turns the whole thing off.
+if [ "${FORGE_RUST_DEFAULTS:-1}" != "0" ] && [ -n "${CARGO_HOME:-}" ] \
+    && [ ! -e "$CARGO_HOME/config.toml" ] && [ ! -e "$CARGO_HOME/config" ] \
+    && [ -f /usr/local/share/forge/rust-defaults.config.toml ]; then
+    cp /usr/local/share/forge/rust-defaults.config.toml "$CARGO_HOME/config.toml" 2>/dev/null || true
+fi
+
 # Unset CARGO_NET_OFFLINE to allow network access for cargo commands
 unset CARGO_NET_OFFLINE
 

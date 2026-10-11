@@ -25,7 +25,7 @@ what a build costs, how we keep it small, and what to do about it.
 
 `scripts/rust-footprint.sh --table <scratch-dir>` builds and tests four small
 fixture programs (`fixtures/rust-footprint/`) under plain cargo defaults and
-under the superfield defaults (`fixtures/rust-footprint/defaults.config.toml`),
+under the superfield defaults (`ci/rust-defaults.config.toml`),
 each in its own empty cargo home and target directory. Measured 2026-10-11 on
 rustc 1.98.1, x86_64 Linux, ext4, 16 cores. Sizes are allocated bytes in MB.
 
@@ -72,3 +72,60 @@ The service and workspace fixtures are in the table but not yet guarded: the
 service's number is dominated by the async runtime's dependency tree and is
 set once the shared library store (`ci-rustc-content-cache`) has been
 measured against it.
+
+## The defaults, one row at a time (rust-efficient-build-defaults)
+
+`ci/rust-defaults.config.toml` is the whole set. Each entry below was applied
+alone to the CLI fixture (`fixtures/rust-footprint/ablation/`, run with
+`scripts/rust-footprint.sh cli <file> <scratch>`), against plain cargo at
+187.5 MB total and 3.3 s cold. Measured 2026-10-11 on rustc 1.98.1.
+
+| setting, applied alone | cold s | target MB | exe MB | total MB | verdict |
+|---|---|---|---|---|---|
+| `[profile.dev.package."*"] debug = false` | 3.6 | 88.7 | 7.6 | 127.1 | kept: largest single win |
+| `[profile.dev] strip = "debuginfo"` | 3.8 | 95.7 | 3.2 | 134.1 | optional lean mode, see below |
+| compress debug sections (zstd, linker flag) | 3.7 | 109.3 | 6.2 | 147.8 | kept |
+| `[profile.dev] debug = "line-tables-only"` | 3.8 | 129.4 | 9.3 | 167.9 | kept: backtraces still name file and line |
+| `[build] incremental = false` | 3.7 | 146.8 | 16.2 | 185.3 | kept: removes state a first build never reuses |
+| `[profile.dev] codegen-units = 16` | 3.4 | 160.5 | 16.8 | 199.0 | rejected: bigger, not faster |
+| `[profile.dev] panic = "abort"` | 5.6 | 207.2 | 16.1 | 245.7 | rejected: bigger and slower, and breaks tests that expect a panic |
+
+Decisions that follow from the table:
+
+- **lld.** The 1.98 toolchain on x86_64 Linux already links with lld, so the
+  set does not name a linker. Naming one would be a guess.
+- **codegen-units and panic = "abort".** Measured to hurt, so they are not
+  in the set.
+- **strip.** It trades away line numbers in backtraces for the smallest
+  program. It is not in the default set because a developer who sees a panic
+  wants the line. A customer who never debugs a dev build can add
+  `[profile.dev] strip = "debuginfo"` to their own config.
+- **cache.auto-clean-frequency = "1 day".** Lets cargo age out downloaded
+  crates nobody has used. It has no effect on a single build, so it has no
+  row.
+
+### Where the set is applied, and how to turn it off
+
+- The CI image ships the file. Its entrypoint copies it to
+  `$CARGO_HOME/config.toml` when that file does not exist and
+  `FORGE_RUST_DEFAULTS` is not `0`. A project's own `Cargo.toml` is never
+  touched, and a `config.toml` the project already has wins.
+- The agent sandbox sets `CARGO_INCREMENTAL=0` and the same environment
+  switch (`rust_build_defaults` in `crates/sandbox/src/lib.rs`). The one
+  named setting that turns it off is `FORGE_RUST_DEFAULTS=0`.
+- `tests/ci_restore_ownership.rs` proves the three entrypoint cases:
+  installed by default, absent when off, existing config left alone.
+
+### Dependency hygiene
+
+`forge-rust-hygiene [--manifest-path Cargo.toml] [--json]` (crate `crates/rust-hygiene`) reads
+`cargo metadata` and reports three things, ranked by the bytes each costs in a
+cold build: crates present at more than one version, default features turned
+on but not used, and declared dependencies the source never names. Run on this
+repository it found three unused dependencies in `forge-flowd-client`,
+`forge-flowd-proto-grpc` and `forge-git`. They were removed:
+
+| | before | after |
+|---|---|---|
+| packages in the graph | 227 | 215 |
+| cold library build, GB | 1.024 | 0.988 |
