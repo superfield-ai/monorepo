@@ -784,3 +784,24 @@ environment dependency of the compile; every confined CI run uses
 `/workspace/target`, so there it hits. The persistent footprint is the store
 (about 0.8 GB for this repository) however many worktrees exist; the target
 directory, 3.0 to 3.4 GB here, is not worth keeping (`ci-ephemeral-target-partitions`).
+
+## Ephemeral build directories (`ci-ephemeral-target-partitions`)
+
+A cache mount may be `ephemeral: true`. Its host directory is created for one
+run (`<cache>/<project>/<trust>/<step>/<mount>/run/run-<pid>-<n>-<time>`),
+marked with `.forge-run` naming the owning process and its start time, and
+removed when the run ends by any path (a drop guard in the daemon's run
+function, so early refusals and errors clean up too). A run that dies first
+leaves its directory for `forgectl ci prune`, which removes every run
+directory whose owner pid is gone or has been reused by another process;
+`ci capacity` lists live and orphaned ones with their bytes; and flowd's own
+startup sweeps its configured cache root. Without a container the flag is
+ignored.
+
+ctl's `target` mount is ephemeral and CI runs with `CARGO_INCREMENTAL=0`: the
+compile output worth keeping lives in the content store, and the rest of a
+target directory (test executables, build-script output, 3 to 4 GB here) is
+cheaper to regenerate than to keep per checkout. Persistent footprint is now
+the store, the registry and git caches, however many worktrees exist.
+Per-checkout partitions written by earlier versions stay reclaimable by
+`ci prune`.

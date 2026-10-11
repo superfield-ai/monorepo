@@ -34,6 +34,12 @@ ci:
     - CARGO_TARGET_DIR=/workspace/target
     - --cpus=4
     - --memory=8g
+    # Incremental state is rebuilt state: with a per-run target it can never pay
+    # off, and it was half of every partition. It also lets workspace crates
+    # (otherwise compiled incrementally, which the content store passes
+    # through) be restored from the store.
+    - -e
+    - CARGO_INCREMENTAL=0
   cache:
     - name: cargo-registry
       paths:
@@ -52,8 +58,14 @@ ci:
     # mtime freshness take another checkout's artifact for this one's. The
     # first run of a new worktree is a cold build; that is the price of a
     # verdict that is about this checkout.
+    #
+    # `ci-ephemeral-target-partitions`: with the compile output in the shared
+    # content store above, the target directory holds only what is cheaper to
+    # regenerate than to keep (test executables, build-script output), so it
+    # is a per-run directory removed when the run ends. 8.5 GB per checkout,
+    # kept for every worktree, filled the disk on 2026-10-10.
     - name: target
-      key: 'per-${{ checkout }}'
+      ephemeral: true
       paths:
         - /workspace/target
 sandbox:

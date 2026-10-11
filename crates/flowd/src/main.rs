@@ -375,6 +375,30 @@ fn main() -> ExitCode {
         }
     }
 
+    // `ci-ephemeral-target-partitions`: per-run build directories under flowd's
+    // own cache root whose owning run is gone (a killed run, this daemon's
+    // previous incarnation) are removed now. Cache roots chosen by clients
+    // are swept by `forgectl ci prune`, which knows them.
+    {
+        let now = forge_flowd::config::unix_now();
+        let runs = forge_core::cache::run_dirs(&config.cache_root, now);
+        let orphans = forge_core::cache::orphaned_run_dirs(&runs);
+        let mut freed = 0u64;
+        for dir in &orphans {
+            if let Ok(bytes) = forge_core::cache::remove_run_dir(dir) {
+                freed += bytes;
+            }
+        }
+        if !orphans.is_empty() {
+            eprintln!(
+                "flowd: removed {} orphaned run build director{} ({} bytes) from a previous run",
+                orphans.len(),
+                if orphans.len() == 1 { "y" } else { "ies" },
+                freed
+            );
+        }
+    }
+
     // `egress_enforcement` (default `shared_proxy`) picks how a grant with
     // no `proxy:` is confined; see `forge_flowd::egress_enforcement`.
     let policy_mode = config.egress_enforcement.is_policy_proxy();

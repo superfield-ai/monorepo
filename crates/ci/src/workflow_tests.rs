@@ -156,6 +156,7 @@ fn ci_workflow_step_carries_name_run_capabilities_and_cache() {
         name: "registry".to_string(),
         key: String::new(),
         paths: vec!["/root/.cargo/registry".to_string()],
+        ephemeral: false,
     }];
     let flow_step = ci_workflow_step(&step);
     assert_eq!(flow_step.id, "build");
@@ -304,6 +305,7 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
         name: "signal".to_string(),
         key: String::new(),
         paths: vec!["/signal".to_string()],
+        ephemeral: false,
     }];
     let steps = vec![ci_step("first", "true", &[]), second];
 

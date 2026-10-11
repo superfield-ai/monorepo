@@ -57,6 +57,29 @@ fn run_ci_prune(
     // back; a partition with no checkout marker is never touched.
     let reclaim = |dry_run: bool| {
         let cache_root = forge_ci::log::node_root(db.config()).join("cache");
+        // `ci-ephemeral-target-partitions`: per-run build directories whose
+        // run is gone (killed, or its flowd restarted) go too.
+        let runs = forge_core::cache::run_dirs(&cache_root, now);
+        let orphans = forge_core::cache::orphaned_run_dirs(&runs);
+        let verb = if dry_run { "would remove" } else { "removed" };
+        let mut run_bytes = 0u64;
+        for dir in &orphans {
+            if dry_run {
+                println!("  {verb} orphaned run directory {} ({} bytes, owner pid {} gone)", dir.relative, dir.bytes, dir.owner_pid);
+                run_bytes += dir.bytes;
+            } else {
+                match forge_core::cache::remove_run_dir(dir) {
+                    Ok(bytes) => {
+                        println!("  {verb} orphaned run directory {} ({bytes} bytes, owner pid {} gone)", dir.relative, dir.owner_pid);
+                        run_bytes += bytes;
+                    }
+                    Err(e) => println!("  {e}"),
+                }
+            }
+        }
+        if !orphans.is_empty() {
+            println!("  {verb} {} orphaned run directory(ies), {run_bytes} bytes", orphans.len());
+        }
         let parts = forge_core::cache::checkout_partitions(&cache_root, now);
         let due = forge_core::cache::reclaimable_partitions(&parts, idle_secs);
         let verb = if dry_run { "would reclaim" } else { "reclaimed" };
@@ -139,6 +162,7 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
     // `ci-cache-partitions-reclaimed`: the per-checkout cache partitions,
     // with their size and whether the checkout still exists.
     let partitions = forge_core::cache::checkout_partitions(&node_root.join("cache"), now);
+    let run_dirs = forge_core::cache::run_dirs(&node_root.join("cache"), now);
     // `ci-rustc-content-cache`: the content-addressed compile store(s) under
     // the cache root, one per project and trust partition.
     let stores = rustc_stores(&node_root.join("cache"));
@@ -146,6 +170,7 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
         return print_json(&serde_json::json!({
             "reservations": reservations,
             "cache_partitions": partitions,
+            "run_dirs": run_dirs,
             "rustc_stores": stores.iter().map(|(path, report)| serde_json::json!({
                 "path": path.display().to_string(),
                 "report": report,
@@ -201,6 +226,16 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
             if p.checkout_exists { "present" } else { "gone" },
             p.idle_secs
         );
+    }
+    let orphaned: Vec<_> = forge_core::cache::orphaned_run_dirs(&run_dirs);
+    println!(
+        "run build directories: {} live, {} orphaned holding {}B; orphans are removed by `forgectl ci prune`",
+        run_dirs.len() - orphaned.len(),
+        orphaned.len(),
+        orphaned.iter().map(|d| d.bytes).sum::<u64>()
+    );
+    for d in &orphaned {
+        println!("  orphaned  {}  {}B  owner pid {}  {}s old", d.relative, d.bytes, d.owner_pid, d.age_secs);
     }
     for (path, report) in &stores {
         println!("compile store {}:", path.display());

@@ -112,6 +112,8 @@ pub struct CacheMountYaml {
     pub key: String,
     #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 impl From<CacheMountYaml> for forge_core::CacheMount {
@@ -120,6 +122,7 @@ impl From<CacheMountYaml> for forge_core::CacheMount {
             name: raw.name,
             key: raw.key,
             paths: raw.paths,
+            ephemeral: raw.ephemeral,
         }
     }
 }
@@ -864,6 +867,7 @@ fn substitute_step(step: &mut FlowStep, vars: &BTreeMap<String, String>) {
             name: replace(&c.name),
             key: replace(&c.key),
             paths: c.paths.iter().map(|p| replace(p)).collect(),
+            ephemeral: false,
         })
         .collect();
 }
