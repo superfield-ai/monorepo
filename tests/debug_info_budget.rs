@@ -29,7 +29,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// Section name → size, from a little-endian ELF64 image.
+/// Section name → uncompressed size, from a little-endian ELF64 image.
 fn elf64_sections(image: &[u8]) -> HashMap<String, u64> {
     assert_eq!(&image[..4], b"\x7fELF", "not an ELF image");
     assert_eq!(image[4], 2, "not ELF64");
@@ -53,7 +53,15 @@ fn elf64_sections(image: &[u8]) -> HashMap<String, u64> {
             .map(|p| name_off + p)
             .unwrap_or(names.len());
         let name = String::from_utf8_lossy(&names[name_off..end]).into_owned();
-        let size = u64_at(h, 32);
+        let mut size = u64_at(h, 32);
+        // The superfield defaults ask the linker to compress debug sections
+        // (SHF_COMPRESSED): `sh_size` is then the compressed size, and the
+        // uncompressed one is `ch_size` in the section's compression header.
+        // The budget is about what the compiler emitted, so read that.
+        const SHF_COMPRESSED: u64 = 0x800;
+        if u64_at(h, 8) & SHF_COMPRESSED != 0 {
+            size = u64_at(image, u64_at(h, 24) as usize + 8);
+        }
         *out.entry(name).or_insert(0) += size;
     }
     out
