@@ -380,12 +380,15 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // caches fit `ci.cache_budget_bytes` and the disk has
     // `ci.min_free_disk_bytes` free, or refuse this run by name. A live run's
     // directory is neither counted nor touched.
+    // `ci-cache-auto-reclaim`: partitions of checkouts that are gone go first,
+    // whatever the budget says, then the budget and the free-disk floor are
+    // enforced; every removal is in the outcome that is logged and printed.
     let budget_outcome = {
         let free = || {
             forge_ci::capacity::free_bytes(&node_root)
                 .or_else(|| forge_ci::capacity::free_bytes(&cfg.state_dir.value))
         };
-        match forge_core::cache_budget::enforce(
+        match forge_core::cache_budget::make_room(
             &cache_root,
             cfg.ci_cache_budget_bytes.value,
             cfg.ci_min_free_disk_bytes.value,

@@ -909,3 +909,28 @@ Revisit when a customer project vendors a large C library (OpenSSL, SQLite,
 a game engine) so that C compilation passes a quarter of its cold wall time.
 The measurement command is the one in the table's header.
 
+## Dead checkouts are reclaimed without being asked (`ci-cache-auto-reclaim`)
+
+`forgectl ci prune` reclaimed the cache partitions of removed checkouts only
+when an operator ran it, and nothing did, so every merged feature left its
+partition behind until a disk filled. Two moments now do it:
+
+- **`merge-feature`** removes the feature's worktree and then reclaims the
+  partition that worktree served, at once, plus any other partition whose
+  checkout is gone. It prints one line with the count and bytes.
+- **Every CI run** (`run-ci`, `sync-all`) reclaims the same partitions before
+  it enforces the budget and the free-disk floor, so a run that is then
+  refused for a full disk says, in the outcome it prints and logs, what had
+  already been freed. The refusal names `ci.min_free_disk_bytes` (default 20 GiB).
+
+The rules that keep this safe:
+
+- A partition is a candidate only when its marker names a checkout that no
+  longer exists. A partition whose checkout exists is never touched.
+- A partition used within the last 15 minutes is left, because a run for a
+  checkout deleted underneath it may still be live. The one exception is the
+  checkout `merge-feature` has just removed itself.
+- A partition written before the checkout marker existed has no known
+  checkout. It is never removed automatically. `forgectl ci capacity` lists it
+  under "unknown cache partitions" with its size, so an operator can delete it.
+

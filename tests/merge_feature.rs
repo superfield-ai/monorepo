@@ -347,3 +347,86 @@ fn merge_feature_refuses_when_the_branch_moved_since_the_gate_ran() {
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+/// `ci-cache-auto-reclaim`: merging a feature removes its worktree, and the
+/// per-checkout cache partition that worktree served goes with it, at once and
+/// reported, while a live checkout's partition and a pre-marker partition of
+/// unknown origin are left alone.
+#[test]
+fn merge_feature_reclaims_the_cache_partition_of_the_worktree_it_removes() {
+    let _guard = lock_cwd();
+    let (repo, mut db) = repo_with_ready_feature("forgectl-lib-merge-reclaim-test", "a");
+    let state = repo
+        .parent()
+        .unwrap()
+        .join("forgectl-lib-merge-reclaim-state");
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(&state).unwrap();
+    let mut cfg = db.config().clone();
+    cfg.state_dir.value = state.clone();
+    db.set_config(cfg);
+    // The project name, which names the node root, is set with the socket.
+    let (socket, _log_root) = start_scratch_flowd_granting(&["merge-feature"], None);
+    set_flowd_socket(&mut db, &socket, "merge-reclaim-test");
+    let cache_root = forge_ci::log::node_root(db.config()).join("cache");
+
+    let worktree = repo.parent().unwrap().join("forgectl-lib-merge-reclaim-wt");
+    let _ = std::fs::remove_dir_all(&worktree);
+    sh(
+        &repo,
+        &format!("git worktree add -q {} feature/a", worktree.display()),
+    );
+    let live = repo
+        .parent()
+        .unwrap()
+        .join("forgectl-lib-merge-reclaim-live");
+    std::fs::create_dir_all(&live).unwrap();
+    let mounts = vec![forge_core::CacheMount {
+        name: "target".to_string(),
+        key: String::new(),
+        paths: vec!["/workspace/target".to_string()],
+        ephemeral: false,
+    }];
+    let partition_of = |wt: &Path| -> PathBuf {
+        let prepared =
+            forge_core::cache::prepare_mounts_in(&cache_root, "ci", &mounts, wt, "/workspace")
+                .unwrap();
+        let dir = cache_root.join(prepared.partitions[0].split_once('=').unwrap().1);
+        std::fs::write(dir.join("p0").join("artifact"), vec![0u8; 8192]).unwrap();
+        dir
+    };
+    let mine = partition_of(&worktree);
+    let others = partition_of(&live);
+    let unmarked = cache_root.join("ci/target/_/checkout-0000000000000000");
+    std::fs::create_dir_all(unmarked.join("p0")).unwrap();
+    assert!(mine.exists() && others.exists());
+
+    let dirty = in_dir(&repo, || {
+        execute_command(
+            &mut db,
+            Commands::MergeFeature {
+                id: "a".to_string(),
+                no_push: true,
+            },
+            None,
+            1_000,
+        )
+        .is_dirty()
+    });
+    assert!(dirty);
+    assert_eq!(db.features["a"].status, FeatureStatus::Merged);
+    assert!(
+        !worktree.exists(),
+        "the merge removes the feature's worktree"
+    );
+    assert!(
+        !mine.exists(),
+        "the removed worktree's partition must be reclaimed by the merge"
+    );
+    assert!(others.exists(), "a live checkout's partition is untouched");
+    assert!(unmarked.exists(), "a pre-marker partition is never removed");
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&state);
+    let _ = std::fs::remove_dir_all(&live);
+}
