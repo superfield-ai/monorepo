@@ -15,6 +15,13 @@ default-members = [".", "workctl", "crates/flowd"]
 [profile.dev]
 debug = "line-tables-only"
 
+# `ci-library-cache-size`: nobody debugs into a dependency, and the line
+# tables of ~190 dependency crates were 13% of the compile store (measured:
+# 811 MB -> 703 MB) and 10% of a cold build (44 s -> 40 s). Workspace crates
+# keep file:line in backtraces.
+[profile.dev.package."*"]
+debug = false
+
 [package]
 name = "forgectl"
 version = "0.2.1"

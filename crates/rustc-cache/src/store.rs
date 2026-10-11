@@ -11,6 +11,31 @@ use std::path::{Path, PathBuf};
 
 pub const META: &str = "meta.json";
 
+/// `ci-library-cache-size`: libraries and metadata compress to about a
+/// quarter of their size (measured: rlib 22%, rmeta 33% at level 3, 22 ms to
+/// restore the largest) so a compressed entry stores `<name>.zst`; small
+/// files stay raw. `FORGE_RUSTC_CACHE_COMPRESS=0` stores raw, which also lets
+/// a restore hardlink on one mount.
+pub const COMPRESSED_SUFFIX: &str = ".zst";
+pub const COMPRESS_MIN_BYTES: u64 = 16 * 1024;
+pub const COMPRESS_LEVEL: i32 = 3;
+
+fn compress_enabled() -> bool {
+    std::env::var("FORGE_RUSTC_CACHE_COMPRESS")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// The file in `entry` holding output `name`: compressed or raw.
+fn stored_name(entry: &Path, name: &str) -> Option<PathBuf> {
+    let z = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));
+    if z.is_file() {
+        return Some(z);
+    }
+    let raw = entry.join(name);
+    raw.is_file().then_some(raw)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Meta {
     pub crate_name: String,
@@ -50,7 +75,7 @@ impl Store {
         let dir = self.entry_dir(key);
         let text = std::fs::read_to_string(dir.join(META)).ok()?;
         let meta: Meta = serde_json::from_str(&text).ok()?;
-        if meta.outputs.iter().all(|o| dir.join(o).is_file()) {
+        if meta.outputs.iter().all(|o| stored_name(&dir, o).is_some()) {
             Some((meta, dir))
         } else {
             None
@@ -76,8 +101,21 @@ impl Store {
         let mut bytes = 0;
         let result = (|| {
             for name in &meta.outputs {
-                let to = tmp.join(name);
-                std::fs::copy(out_dir.join(name), &to)?;
+                let from = out_dir.join(name);
+                let len = std::fs::metadata(&from)?.len();
+                let to = if compress_enabled() && len >= COMPRESS_MIN_BYTES {
+                    let to = tmp.join(format!("{name}{COMPRESSED_SUFFIX}"));
+                    let mut src = std::fs::File::open(&from)?;
+                    let dst = std::fs::File::create(&to)?;
+                    let mut enc = zstd::stream::Encoder::new(dst, COMPRESS_LEVEL)?;
+                    std::io::copy(&mut src, &mut enc)?;
+                    enc.finish()?;
+                    to
+                } else {
+                    let to = tmp.join(name);
+                    std::fs::copy(&from, &to)?;
+                    to
+                };
                 bytes += std::fs::metadata(&to)?.len();
                 set_readonly(&to)?;
             }
@@ -127,9 +165,19 @@ fn make_writable_tree(dir: &Path) -> std::io::Result<()> {
 /// next build still runs, sees an output newer than its inputs; on a
 /// hardlink that is also the store file's last-use time.
 pub fn restore(entry: &Path, name: &str, out_dir: &Path) -> std::io::Result<()> {
-    let from = entry.join(name);
     let to = out_dir.join(name);
     let _ = std::fs::remove_file(&to);
+    let compressed = entry.join(format!("{name}{COMPRESSED_SUFFIX}"));
+    if compressed.is_file() {
+        // A compressed entry is decompressed into a fresh file: there is
+        // nothing to hardlink, and nothing a later in-place write could reach.
+        let mut dec = zstd::stream::Decoder::new(std::fs::File::open(&compressed)?)?;
+        let mut out = std::fs::File::create(&to)?;
+        std::io::copy(&mut dec, &mut out)?;
+        out.set_modified(std::time::SystemTime::now())?;
+        return Ok(());
+    }
+    let from = entry.join(name);
     if std::fs::hard_link(&from, &to).is_err() {
         std::fs::copy(&from, &to)?;
         let mut perm = std::fs::metadata(&to)?.permissions();
