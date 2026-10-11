@@ -379,7 +379,11 @@ pub struct DeliveryEnvelope {
     pub variant: DeliveryVariant,
     /// The namespace commit the read linearized at (architecture §5).
     pub snapshot_position: u64,
+    /// The digest of the rendered output.
     pub content_digest: Digest,
+    /// The digest of the manifest of evidence, coverage and omissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<Digest>,
     pub disclosure: Disclosure,
 }
 

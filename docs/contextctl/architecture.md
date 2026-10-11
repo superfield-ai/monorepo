@@ -1146,6 +1146,48 @@ restore under a purge overlay, and export rules (`ctx-retention-export`);
 projections are found through the certificate they carry, so a published
 projection that records none cannot be proven to derive from a source.
 
+Shipped by `ctx-channel-deliveries` (2026-10-11): the channel surface of §6 as
+[`contextctl::channel`](../../crates/contextctl/src/channel.rs),
+[`retrieval`](../../crates/contextctl/src/retrieval.rs) and
+[`changes`](../../crates/contextctl/src/changes.rs), with a JSON/JSONL command
+line (`contextctl channel ...`: `define`, `read`, `replay`, `deliveries`,
+`evidence`, `watch`, `capabilities`) over a namespace store. A channel is a
+versioned definition (`channels/<id>`, published with an expected head, its
+selector text parsed and refused at definition time). A read pins a snapshot at
+`R >= S`, selects content, renders it with the baseline assembler and retains the
+rendered bytes and a manifest as artifacts under a receipt of kind `deliveries`.
+Four identifiers stay apart (channel, channel revision, projection revision,
+delivery) and every read is a new delivery, even concurrently and from the same
+recipe. The receipt binds audience, purpose, applicability, tokenizer, snapshot,
+manifest digest and rendered digest; the variant's parameters are private, and
+the receipt carries only a salted reference to them. Replay returns the retained
+bytes only after the caller's current policy allows it and only while they are
+not withdrawn; a caller outside the audience cannot tell a delivery exists. A
+manifest carries a dependency certificate, so a retained delivery can later be
+judged stale or unavailable without being replayed.
+
+Retrieval is bounded and ordered: applicability is resolved before any optional
+selection (an undecidable one is an error for mandatory content and an omission
+for optional), mandatory content is reserved first and overflows rather than being
+displaced, then exact-id, relationship, metadata and text selection fill the rest
+with the reason each item was chosen, the revisions it cites and whether the
+reader can see that evidence. What the caller may not see leaves no omission, no
+count and no trace. Search coverage, capture coverage and semantic confidence
+are separate; an answer is exhaustive only when the scan reached every candidate
+and no evidence is missing, and the baseline reports no confidence. A provider
+selector is refused until the provider passes scope, revision, coverage and purge
+conformance, and is never answered with the baseline in its place. Typed errors
+(missing, forbidden, conflict, applicability unresolved, stale, unknown freshness,
+unavailable evidence, overflow, overload, unsupported capability, cursor expired,
+cursor invalid) each have a stable code. Lists page through cursors bound to the
+principal and scope and indexed into what the principal can see, with no totals.
+Change notifications are at-least-once with opaque cursors bound to a principal
+and scope, event identities stable across reconnects and journal rotation, an
+explicit resnapshot when history is gone, and a notice that never claims adoption.
+Not shipped here: the service RPCs for these operations, asynchronous reads
+beyond the bounded operation-id sink, delivery adoption and outcome records, and
+semantic providers.
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.

@@ -138,6 +138,7 @@ fn envelopes_round_trip_and_canonical_digests_are_golden() {
         },
         snapshot_position: 7,
         content_digest: Digest::of(b"rendered"),
+        manifest_digest: None,
         disclosure: Disclosure::default(),
     };
     let outcome = OutcomeReference {

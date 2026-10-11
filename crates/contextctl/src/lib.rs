@@ -22,12 +22,15 @@
 
 mod assemble;
 pub mod capture;
+pub mod changes;
+pub mod channel;
 mod digest;
 pub mod freshness;
 mod manifest;
 mod policy;
 pub mod purge;
 mod request;
+pub mod retrieval;
 pub mod schema;
 mod source;
 pub mod store;

@@ -120,6 +120,11 @@ pub enum StoreError {
         pin: String,
         commit_seq: u64,
     },
+    /// A change feed asked for history the journal no longer holds.
+    HistoryExpired {
+        requested_after: u64,
+        oldest_retained: u64,
+    },
 }
 
 impl std::fmt::Display for StoreError {
@@ -156,6 +161,10 @@ impl std::fmt::Display for StoreError {
             StoreError::StagedObjectChanged { path } => write!(f, "staged object {path} changed after staging"),
             StoreError::TooLarge { path, len, limit } => write!(f, "object {path} is {len} bytes, over the {limit}-byte limit"),
             StoreError::PinnedPosition { pin, commit_seq } => write!(f, "read pin {pin} holds commit {commit_seq}"),
+            StoreError::HistoryExpired { requested_after, oldest_retained } => write!(
+                f,
+                "history after commit {requested_after} is no longer held (oldest retained is {oldest_retained}): resnapshot"
+            ),
         }
     }
 }
@@ -180,6 +189,7 @@ pub const REVISIONED_KINDS: &[&str] = &[
     "projections",
     "channels",
     "policies",
+    "deliveries",
 ];
 
 /// A validated semantic object path: never user-supplied traversal.
@@ -507,6 +517,20 @@ pub fn purge_marker(salt: &[u8], domain: &str, value: &str) -> String {
     format!("{domain}:{}", crate::sha256_hex(&input))
 }
 
+/// What one commit changed, for a change feed. It names objects and heads;
+/// the feed decides what a given reader may be told of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub commit_seq: u64,
+    pub principal: String,
+    /// Relative paths of the objects the commit published.
+    pub objects: Vec<String>,
+    /// `(head key, new revision)` for each head the commit moved.
+    pub heads: Vec<(String, String)>,
+    /// How many purge markers the commit carried (a barrier is not named).
+    pub purge_markers: usize,
+}
+
 /// What a physical erasure removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EraseReport {
@@ -666,6 +690,66 @@ impl NamespaceStore {
 
     pub fn head_commit_seq(&self) -> u64 {
         self.state.lock().unwrap().last_commit_seq
+    }
+
+    /// What each commit after `after` changed, oldest first, up to the head.
+    /// `HistoryExpired` when the journal no longer holds commit `after + 1`:
+    /// the caller must take a fresh snapshot. Positions are the logical commit
+    /// sequence, which rotation and pruning never renumber.
+    pub fn changes_since(&self, after: u64) -> StoreResult<Vec<CommitSummary>> {
+        let _serial = self.commit_guard.lock().unwrap();
+        let (head, oldest) = {
+            let state = self.state.lock().unwrap();
+            (state.last_commit_seq, state.oldest_retained_seq)
+        };
+        if after >= head {
+            return Ok(Vec::new());
+        }
+        if after + 1 < oldest {
+            return Err(StoreError::HistoryExpired {
+                requested_after: after,
+                oldest_retained: oldest,
+            });
+        }
+        let mut out = Vec::new();
+        for (_index, path) in journal::list_segments(&self.root.join("events/commits"))? {
+            let bytes = std::fs::read(&path)?;
+            // Only complete lines: the store is the sole writer and holds the
+            // commit guard, so a partial tail is a crash remnant already
+            // handled at open.
+            for raw in bytes.split(|b| *b == b'\n') {
+                if raw.is_empty() {
+                    continue;
+                }
+                let Ok(line) = serde_json::from_slice::<serde_json::Value>(raw) else {
+                    continue;
+                };
+                let Some(record) = line.get("record") else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_value::<journal::CommitRecord>(record.clone())
+                else {
+                    continue;
+                };
+                if record.commit_seq > after {
+                    out.push(CommitSummary {
+                        commit_seq: record.commit_seq,
+                        principal: record.principal,
+                        objects: record.objects.into_iter().map(|o| o.path).collect(),
+                        heads: record.heads.into_iter().map(|h| (h.key, h.to)).collect(),
+                        purge_markers: record.purge_markers.len(),
+                    });
+                }
+            }
+        }
+        out.sort_by_key(|c| c.commit_seq);
+        if out.first().is_some_and(|c| c.commit_seq != after + 1) {
+            return Err(StoreError::HistoryExpired {
+                requested_after: after,
+                oldest_retained: out[0].commit_seq,
+            });
+        }
+        Ok(out)
     }
 
     /// Heads, retained digests and purge markers at one commit position.
