@@ -62,6 +62,43 @@ fn release_tag(db: &mut Database, group: &str, version: &str, sha: Option<&str>)
     CommandOutcome::ok()
 }
 
+/// `ci-cache-auto-reclaim`: the merge removes the feature's worktree, and with
+/// it the only checkout its CI cache partition serves. Reclaim that partition
+/// now, and any other whose checkout is gone, instead of leaving them for an
+/// operator to find on a full disk.
+/// The path of the worktree `branch` is checked out in, if any.
+fn worktree_of(branch: &str) -> Option<String> {
+    forge_git::git_worktree_list()
+        .into_iter()
+        .find(|(_, b)| b == branch)
+        .map(|(p, _)| p)
+}
+
+fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
+    let cache_root = forge_ci::log::node_root(db.config()).join("cache");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (gone, failed) = forge_core::cache_budget::reclaim_dead(
+        &cache_root,
+        now,
+        forge_core::cache_budget::IN_USE_GUARD_SECS,
+        released_worktree.map(std::path::Path::new),
+    );
+    if !gone.is_empty() {
+        let bytes: u64 = gone.iter().map(|e| e.bytes).sum();
+        println!(
+            "cache: reclaimed {} per-checkout partition(s) of removed checkouts, {} bytes",
+            gone.len(),
+            bytes
+        );
+    }
+    for why in failed {
+        eprintln!("cache: {why}");
+    }
+}
+
 /// Merge `branch` into the local `trunk` in this checkout, record the merge
 /// commit, mark `id` merged and delete the branch. The shared landing of
 /// `--no-push` and of a merge whose push is pending. Prints the
@@ -105,8 +142,10 @@ fn land_locally(
     // already part of the branch's history in the shared object
     // database regardless of which worktree, if any, still reflects
     // it. See `git_branch_delete_freeing_worktree`'s own doc.
+    let worktree = worktree_of(branch);
     let _ = forge_git::git_branch_delete_freeing_worktree(branch);
     println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+    reclaim_cache_after_merge(db, worktree.as_deref());
     for line in crate::release_reminders_after_merge(db, id, trunk) {
         println!("{line}");
     }
@@ -349,8 +388,10 @@ pub(super) fn execute(
             // See the `--no-push` arm above: a linked worktree, not a
             // stubborn branch, is almost always why this delete would
             // otherwise fail.
+            let worktree = worktree_of(&branch);
             let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
+            reclaim_cache_after_merge(db, worktree.as_deref());
             println!("{}", output);
             // `release-tag-cadence`: the moment a group completes is the
             // moment its tag is due, and nothing downstream says so.

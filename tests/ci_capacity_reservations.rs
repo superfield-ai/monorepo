@@ -409,3 +409,35 @@ fn ci_capacity_shows_the_cache_budget_its_breakdown_and_the_eviction_order() {
     assert!(v["cache_budget"]["budget_bytes"].as_u64().unwrap() > 0);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `ci-cache-auto-reclaim`: a partition written before the checkout marker
+/// existed has no known checkout. `ci capacity` lists it as unknown, and
+/// neither `ci prune` nor a run removes it.
+#[test]
+fn ci_capacity_lists_pre_marker_partitions_as_unknown_and_prune_keeps_them() {
+    let root = scratch("unknown-partitions");
+    let (store, _log_root, _disk_dir, _runs) = seed(&root);
+    let cache_root = root
+        .join("state")
+        .join("forgectl")
+        .join("proj")
+        .join("cache");
+    let old = cache_root.join("ci/target/_/checkout-00000000deadbeef");
+    std::fs::create_dir_all(old.join("p0")).unwrap();
+    std::fs::write(old.join("p0/artifact"), vec![0u8; 8192]).unwrap();
+    // Shared mounts are not per-checkout partitions.
+    std::fs::create_dir_all(cache_root.join("ci/cargo-registry/_/p0")).unwrap();
+
+    let cap = stdout(&forgectl(&root, &store, &["ci", "capacity"]));
+    assert!(cap.contains("unknown cache partitions: 1"), "{cap}");
+    assert!(cap.contains("checkout-00000000deadbeef"), "{cap}");
+    assert!(!cap.contains("unknown  ci/cargo-registry"), "{cap}");
+
+    let done = forgectl(&root, &store, &["ci", "prune", "--idle-secs", "0"]);
+    assert_eq!(code(&done), 0);
+    assert!(
+        old.join("p0/artifact").exists(),
+        "prune removed an unmarked partition"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

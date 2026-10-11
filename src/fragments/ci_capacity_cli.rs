@@ -246,6 +246,21 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
             p.idle_secs
         );
     }
+    // `ci-cache-auto-reclaim`: partitions written before the checkout marker
+    // existed have no known checkout. They are never removed automatically.
+    let cache_root_for_unknown = forge_ci::log::node_root(db.config()).join("cache");
+    let unknown = forge_core::cache::unmarked_partitions(&cache_root_for_unknown);
+    if !unknown.is_empty() {
+        println!(
+            "unknown cache partitions: {} written before the checkout marker, holding {}B; never \
+             removed automatically (delete by hand if no checkout needs them)",
+            unknown.len(),
+            unknown.iter().map(|u| u.bytes).sum::<u64>()
+        );
+        for u in &unknown {
+            println!("  unknown  {}  {}B", u.relative, u.bytes);
+        }
+    }
     let orphaned: Vec<_> = forge_core::cache::orphaned_run_dirs(&run_dirs);
     println!(
         "run build directories: {} live, {} orphaned holding {}B; orphans are removed by `forgectl ci prune`",

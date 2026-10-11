@@ -411,6 +411,72 @@ pub fn checkout_partitions(cache_root: &Path, now_secs: u64) -> Vec<CheckoutPart
     out
 }
 
+/// Whether two checkout paths name the same place, one of which may be gone:
+/// a removed worktree cannot be canonicalised, so its parent is.
+pub fn same_checkout(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            match (
+                p.parent().and_then(|d| std::fs::canonicalize(d).ok()),
+                p.file_name(),
+            ) {
+                (Some(dir), Some(name)) => dir.join(name),
+                _ => p.to_path_buf(),
+            }
+        })
+    };
+    norm(a) == norm(b)
+}
+
+/// A per-checkout partition written before the checkout marker existed:
+/// a `per-*` or `checkout-*` key directory with `p<i>` mount directories and no marker. Its
+/// checkout is unknown, so nothing may remove it automatically; it is only
+/// listed so an operator can.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnmarkedPartition {
+    pub path: PathBuf,
+    pub relative: String,
+    pub bytes: u64,
+}
+
+pub fn unmarked_partitions(cache_root: &Path) -> Vec<UnmarkedPartition> {
+    let mut out = Vec::new();
+    let mut stack = vec![(cache_root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if dir.join(CHECKOUT_MARKER).is_file() {
+            continue; // a marked partition, listed by `checkout_partitions`
+        }
+        let per_checkout_key = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("per-") || n.starts_with("checkout-"));
+        if per_checkout_key && dir.join("p0").is_dir() {
+            out.push(UnmarkedPartition {
+                relative: dir
+                    .strip_prefix(cache_root)
+                    .unwrap_or(&dir)
+                    .display()
+                    .to_string(),
+                bytes: dir_bytes(&dir),
+                path: dir,
+            });
+            continue;
+        }
+        if depth < 8 {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && !p.is_symlink() {
+                        stack.push((p, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
 /// The partitions `forgectl ci prune` may take: the checkout is gone, or the
 /// partition has not been used for at least `idle_at_least` seconds.
 pub fn reclaimable_partitions(
