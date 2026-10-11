@@ -39,6 +39,9 @@ serde-saphyr = "1"
 # machine's cargo cache (0.2.186); Linux-only, matching this repo's targets.
 libc = "0.2"
 forge-flowd-protocol = { path = "../flowd-protocol" }
+# `context_executor` (`ctx-executor-budgets`): the confined-command adapter for the
+# authority crate's transport-neutral `StepExecutor` boundary.
+flowd-authority = { path = "../flowd-authority" }
 # `execution-watchdog`: the client half of the independent watchdog process
 # (`crates/flowd-watchdog`); flowd never starts a runtime without its ack.
 flowd-watchdog = { path = "../flowd-watchdog" }
@@ -54,6 +57,8 @@ tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"
+# `tests/context_executor_confined.rs` names step conclusions from the pure flow model.
+forge-flow-model = { path = "../flow-model" }
 # `tests/protected_install_container.rs` drives the installed daemon over
 # its real TLS endpoint with the production client (`clean-vm-install-test`).
 # No cycle: the client depends on this crate only as a dev-dependency.

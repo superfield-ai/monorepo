@@ -10,9 +10,14 @@
 //!   with fencing tokens, separate capacity pools, usage rollups, explicit
 //!   cancellation fences and crash recovery.
 //!
+//! - [`executor`]: bounded execution of one leased step behind an adapter
+//!   trait — budgets, scoped grants, server-assigned input envelopes and
+//!   retained candidates (`ctx-executor-budgets`).
+//!
 //! The execution-attempt API, its reservations and its status are untouched;
 //! this facility is beside them, never a replacement.
 
+pub mod executor;
 pub mod plan;
 pub mod runtime;
 pub mod state;
