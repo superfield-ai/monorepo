@@ -24,6 +24,7 @@ mod assemble;
 pub mod capture;
 pub mod changes;
 pub mod channel;
+pub mod coding;
 pub mod compaction;
 pub mod continuation;
 mod digest;

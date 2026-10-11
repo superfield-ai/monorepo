@@ -92,7 +92,7 @@ pub struct WorkspaceRef {
     pub dirty_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryRequirements {
     pub workspace: Option<WorkspaceRef>,
     pub artifacts: Vec<ArtifactRequirement>,
