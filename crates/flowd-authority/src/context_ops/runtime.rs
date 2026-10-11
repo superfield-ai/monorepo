@@ -63,6 +63,125 @@ impl PoolReservations {
     }
 }
 
+/// Why a publication did not start.
+#[derive(Debug)]
+pub enum PublicationRefusal {
+    Runtime(RuntimeError),
+    /// A durable cancellation fence exists: nothing may publish after it.
+    Cancelled {
+        cancellation_fence: u64,
+    },
+    /// The operation holds no retained candidate to publish.
+    NotCandidate {
+        state: &'static str,
+    },
+    /// A different candidate than the one retained.
+    CandidateMismatch {
+        held: String,
+        offered: String,
+    },
+    /// The principal is no longer permitted to publish.
+    Unauthorized,
+}
+
+impl std::fmt::Display for PublicationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PublicationRefusal::Runtime(e) => write!(f, "{e}"),
+            PublicationRefusal::Cancelled { cancellation_fence } => write!(
+                f,
+                "cancellation fence {cancellation_fence} is durable: nothing may publish after it"
+            ),
+            PublicationRefusal::NotCandidate { state } => {
+                write!(
+                    f,
+                    "the operation is {state}, not holding a candidate to publish"
+                )
+            }
+            PublicationRefusal::CandidateMismatch { held, offered } => {
+                write!(
+                    f,
+                    "candidate {offered} is not the retained candidate {held}"
+                )
+            }
+            PublicationRefusal::Unauthorized => {
+                write!(f, "the principal is no longer permitted to publish")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PublicationRefusal {}
+
+/// What a cancellation request found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelReply {
+    /// The fence is durable. Nothing publishes after it. `was` is the state
+    /// the cancellation interrupted, so cleanup knows what remains.
+    Fenced { fence: u64, was: String },
+    /// A publication committed first; cancellation cannot reverse it.
+    AlreadyCompleted { receipt: Option<String> },
+    /// The operation had already ended.
+    AlreadyTerminal { state: String },
+}
+
+/// What the owning system found out about an unknown external effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectResolution {
+    NotApplied,
+    Applied,
+}
+
+/// The operation/authorization guard, held while a candidate is published. The
+/// guard is released when this is dropped; finish through its methods first.
+pub struct PublicationGuard<'a> {
+    runtime: &'a ContextOperationRuntime,
+    id: OperationId,
+    _gate: std::sync::MutexGuard<'a, ()>,
+}
+
+impl PublicationGuard<'_> {
+    /// Record the publication receipt and complete the operation.
+    pub fn complete(&self, receipt: &str, now: u64) -> RuntimeResult<OperationState> {
+        self.runtime.with_state(self.id, now, |record| {
+            record.state = transition(
+                &record.state,
+                &Event::Accepted {
+                    publication_receipt: Some(receipt.to_string()),
+                },
+            )?;
+            Ok(record.state.clone())
+        })
+    }
+
+    /// The preconditions changed: nothing was published.
+    pub fn supersede(&self, reason: &str, now: u64) -> RuntimeResult<OperationState> {
+        self.runtime.with_state(self.id, now, |record| {
+            record.state = transition(
+                &record.state,
+                &Event::Superseded {
+                    reason: reason.to_string(),
+                },
+            )?;
+            Ok(record.state.clone())
+        })
+    }
+
+    /// Park the operation for an approval or unresolved conflict.
+    pub fn block(&self, reason: ParkReason, now: u64) -> RuntimeResult<OperationState> {
+        self.runtime.with_state(self.id, now, |record| {
+            record.state = transition(
+                &record.state,
+                &Event::Blocked {
+                    reason: reason.clone(),
+                },
+            )?;
+            record.park = Some(reason);
+            Ok(record.state.clone())
+        })
+    }
+}
+
 /// Everything an admission names.
 #[derive(Debug, Clone)]
 pub struct AdmissionRequest {
@@ -201,6 +320,12 @@ struct Inner {
 pub struct ContextOperationRuntime {
     root: PathBuf,
     inner: Mutex<Inner>,
+    /// The operation/authorization guard (architecture §7.2). Publication holds
+    /// it across the namespace commit; lease replacement, cancellation and
+    /// anything the host serializes with revocation take it first, so none can
+    /// interleave with a publication. Lock order is this guard, then the
+    /// namespace write lock. Namespace code never takes this guard.
+    gate: Mutex<()>,
 }
 
 pub const CONTEXT_OPERATIONS_DIR: &str = "context-operations";
@@ -274,6 +399,7 @@ impl ContextOperationRuntime {
         Ok(ContextOperationRuntime {
             root,
             inner: Mutex::new(inner),
+            gate: Mutex::new(()),
         })
     }
 
@@ -494,6 +620,7 @@ impl ContextOperationRuntime {
         ttl_secs: u64,
         now: u64,
     ) -> RuntimeResult<Lease> {
+        let _gate = self.gate.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
         let (namespace, domain, pool) = {
             let r = inner
@@ -715,6 +842,22 @@ impl ContextOperationRuntime {
                         candidate_digest: output_digest.clone().unwrap_or_default(),
                     },
                 }
+            } else if matches!(conclusion, StepConclusion::Interrupted) {
+                // A lost outcome is unknown, never a failure to retry blindly:
+                // the step may have changed something outside this system.
+                let owner = record
+                    .plan
+                    .step(&step_id)
+                    .map(|s| s.executor_capability.clone())
+                    .unwrap_or_default();
+                let reason = ParkReason {
+                    owner,
+                    public: format!("outcome of step {step_id} is unknown; the owning system must reconcile it"),
+                    private: None,
+                };
+                record.last_error = Some(format!("step {step_id} outcome unknown"));
+                record.park = Some(reason.clone());
+                Event::Blocked { reason }
             } else if record.attempt < record.plan.retry.max_attempts {
                 let backoff = record.plan.retry.backoff_secs;
                 record.last_error = Some(format!("step {step_id} concluded {conclusion:?}"));
@@ -854,14 +997,31 @@ impl ContextOperationRuntime {
     /// no later publication under an older fence can land. A queued
     /// operation is cancelled outright.
     pub fn request_cancel(&self, id: OperationId, now: u64) -> RuntimeResult<OperationState> {
+        let _gate = self.gate.lock().unwrap();
+        self.fence_cancel(id, now)
+    }
+
+    fn fence_cancel(&self, id: OperationId, now: u64) -> RuntimeResult<OperationState> {
         self.with_state(id, now, |record| {
-            record.last_fence += 1;
-            let fence = record.last_fence;
+            // Decide the transition before changing anything: a refused
+            // cancellation (an operation that already ended) must leave the
+            // in-memory record exactly as it was on disk.
+            let fence = record.last_fence + 1;
+            let next = transition(&record.state, &Event::CancelFenced { fence })?;
+            record.last_fence = fence;
             record.cancellation_fence = Some(fence);
-            record.state = transition(&record.state, &Event::CancelFenced { fence })?;
+            record.state = next;
             record.lease = None;
             Ok(record.state.clone())
         })
+    }
+
+    /// Run `f` while no publication, lease replacement or cancellation is in
+    /// progress, and none starts until it returns. The host wraps a session
+    /// revocation in this so a revocation and a publication are serialized.
+    pub fn serialize<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _gate = self.gate.lock().unwrap();
+        f()
     }
 
     /// Cleanup disposition recorded: the cancellation is complete.
@@ -897,6 +1057,241 @@ impl ContextOperationRuntime {
                     publication_receipt: receipt.to_string(),
                 },
             )?;
+            Ok(record.state.clone())
+        })
+    }
+
+    /// Begin publishing the retained candidate `candidate_digest` that the
+    /// executor submitted under `fence`. Takes the operation/authorization
+    /// guard and, while holding it, rechecks that no cancellation fence exists,
+    /// that `fence` is still the current lease fence, that the candidate is the
+    /// retained one, and that `authorize` still permits the principal. The
+    /// caller then takes the namespace write lock (inside its store commit) and
+    /// finishes through the returned guard, which keeps the guard held until it
+    /// is dropped.
+    pub fn begin_publication<'a>(
+        &'a self,
+        id: OperationId,
+        fence: u64,
+        candidate_digest: &str,
+        authorize: &dyn Fn(&OperationRecord) -> bool,
+        now: u64,
+    ) -> Result<PublicationGuard<'a>, PublicationRefusal> {
+        let gate = self.gate.lock().unwrap();
+        let record =
+            self.get(id)
+                .ok_or(PublicationRefusal::Runtime(RuntimeError::UnknownOperation(
+                    id,
+                )))?;
+        if let Some(cancellation_fence) = record.cancellation_fence {
+            return Err(PublicationRefusal::Cancelled { cancellation_fence });
+        }
+        if record.last_fence != fence {
+            return Err(PublicationRefusal::Runtime(RuntimeError::FenceSuperseded {
+                presented: fence,
+                current: record.last_fence,
+            }));
+        }
+        let held = match &record.state {
+            OperationState::CandidateReady {
+                candidate_digest: d,
+            }
+            | OperationState::Validating {
+                candidate_digest: d,
+            } => d.clone(),
+            other => {
+                return Err(PublicationRefusal::NotCandidate {
+                    state: other.name(),
+                })
+            }
+        };
+        if held != candidate_digest {
+            return Err(PublicationRefusal::CandidateMismatch {
+                held,
+                offered: candidate_digest.to_string(),
+            });
+        }
+        if !authorize(&record) {
+            return Err(PublicationRefusal::Unauthorized);
+        }
+        if matches!(record.state, OperationState::CandidateReady { .. }) {
+            self.with_state(id, now, |r| {
+                r.state = transition(&r.state, &Event::ValidationStarted)?;
+                Ok(())
+            })
+            .map_err(PublicationRefusal::Runtime)?;
+        }
+        Ok(PublicationGuard {
+            runtime: self,
+            id,
+            _gate: gate,
+        })
+    }
+
+    /// Cancel an operation. Under the guard it first asks `lookup_receipt`
+    /// whether a publication receipt already exists in the knowledge store; if
+    /// so the operation is completed from it and the reply says what was
+    /// already committed, because cancellation cannot reverse it. Otherwise the
+    /// cancellation fence is made durable before the reply, so no publication
+    /// can land after it.
+    pub fn cancel_operation(
+        &self,
+        id: OperationId,
+        lookup_receipt: &dyn Fn() -> Option<String>,
+        now: u64,
+    ) -> RuntimeResult<CancelReply> {
+        let _gate = self.gate.lock().unwrap();
+        let record = self.get(id).ok_or(RuntimeError::UnknownOperation(id))?;
+        match &record.state {
+            OperationState::Completed {
+                publication_receipt,
+            } => {
+                return Ok(CancelReply::AlreadyCompleted {
+                    receipt: publication_receipt.clone(),
+                })
+            }
+            s if s.is_terminal() => {
+                return Ok(CancelReply::AlreadyTerminal {
+                    state: s.name().to_string(),
+                })
+            }
+            _ => {}
+        }
+        if let Some(receipt) = lookup_receipt() {
+            self.recover_locked(id, &receipt, now)?;
+            return Ok(CancelReply::AlreadyCompleted {
+                receipt: Some(receipt),
+            });
+        }
+        let was = record.state.name().to_string();
+        self.fence_cancel(id, now)?;
+        let fence = self
+            .get(id)
+            .and_then(|r| r.cancellation_fence)
+            .unwrap_or_default();
+        Ok(CancelReply::Fenced { fence, was })
+    }
+
+    /// Complete an operation from a publication receipt found in the knowledge
+    /// store: the recovery path for a crash between the commit and the
+    /// runtime's own record of it. Idempotent.
+    pub fn recover_publication(
+        &self,
+        id: OperationId,
+        receipt: &str,
+        now: u64,
+    ) -> RuntimeResult<OperationState> {
+        let _gate = self.gate.lock().unwrap();
+        self.recover_locked(id, receipt, now)
+    }
+
+    fn recover_locked(
+        &self,
+        id: OperationId,
+        receipt: &str,
+        now: u64,
+    ) -> RuntimeResult<OperationState> {
+        self.with_state(id, now, |record| {
+            if matches!(record.state, OperationState::Completed { .. }) {
+                return Ok(record.state.clone());
+            }
+            let validating = if matches!(record.state, OperationState::CandidateReady { .. }) {
+                transition(&record.state, &Event::ValidationStarted)?
+            } else {
+                record.state.clone()
+            };
+            record.state = match &validating {
+                OperationState::CancelRequested { .. } => transition(
+                    &validating,
+                    &Event::CancelFoundPublication {
+                        publication_receipt: receipt.to_string(),
+                    },
+                )?,
+                _ => transition(
+                    &validating,
+                    &Event::Accepted {
+                        publication_receipt: Some(receipt.to_string()),
+                    },
+                )?,
+            };
+            Ok(record.state.clone())
+        })
+    }
+
+    /// The leased executor lost the outcome of a step with an external effect.
+    /// The operation is blocked with the owning system named, and no automatic
+    /// retry happens until that system reconciles it ([`reconcile_effect`]).
+    pub fn report_unknown_effect(
+        &self,
+        id: OperationId,
+        fence: u64,
+        owner: &str,
+        public: &str,
+        private: Option<&str>,
+        now: u64,
+    ) -> RuntimeResult<OperationState> {
+        self.with_fenced(id, fence, now, |record| {
+            let reason = ParkReason {
+                owner: owner.to_string(),
+                public: public.to_string(),
+                private: private.map(String::from),
+            };
+            record.state = transition(
+                &record.state,
+                &Event::Blocked {
+                    reason: reason.clone(),
+                },
+            )?;
+            record.park = Some(reason);
+            record.lease = None;
+            record.last_error = Some(format!("outcome unknown: {public}"));
+            Ok(record.state.clone())
+        })
+    }
+
+    /// The owning system says what happened to an unknown effect. `NotApplied`
+    /// makes the step eligible to run again; `Applied` ends the operation as
+    /// failed, because running the step again would repeat the effect.
+    pub fn reconcile_effect(
+        &self,
+        id: OperationId,
+        resolution: EffectResolution,
+        now: u64,
+    ) -> RuntimeResult<OperationState> {
+        let _gate = self.gate.lock().unwrap();
+        self.with_state(id, now, |record| {
+            if record.park.is_none() {
+                return Err(RuntimeError::InvalidTransition(
+                    super::state::InvalidTransition {
+                        from: record.state.name(),
+                        event: "ReconcileEffect without a parked effect".into(),
+                    },
+                ));
+            }
+            match resolution {
+                EffectResolution::NotApplied => {
+                    record.state = transition(&record.state, &Event::Resumed)?;
+                    for s in &mut record.steps {
+                        if s.status == StepStatus::InProgress {
+                            s.status = StepStatus::Queued;
+                            s.finished_at = None;
+                        }
+                    }
+                }
+                EffectResolution::Applied => {
+                    let error = "an external effect was applied before the step lost its outcome; \
+                                 it will not be run again"
+                        .to_string();
+                    record.state = transition(
+                        &record.state,
+                        &Event::Failed {
+                            error: error.clone(),
+                        },
+                    )?;
+                    record.last_error = Some(error);
+                }
+            }
+            record.park = None;
             Ok(record.state.clone())
         })
     }

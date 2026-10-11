@@ -27,8 +27,9 @@ pub use plan::{
     PlanRejection, PlanStep, RetryPolicy, StepBudget, StepDefinition, SUPPORTED_STEP_KINDS,
 };
 pub use runtime::{
-    Admission, AdmissionRequest, ContextOperationRuntime, DomainUsage, NamespaceLimits,
-    PoolReservations, RuntimeError, RuntimeResult, CONTEXT_OPERATIONS_DIR,
+    Admission, AdmissionRequest, CancelReply, ContextOperationRuntime, DomainUsage,
+    EffectResolution, NamespaceLimits, PoolReservations, PublicationGuard, PublicationRefusal,
+    RuntimeError, RuntimeResult, CONTEXT_OPERATIONS_DIR,
 };
 pub use state::{
     transition, Event, InputSnapshotRef, InvalidTransition, Lease, OperationRecord, OperationState,
