@@ -862,3 +862,50 @@ writes no incremental state (`identical_checkouts_share_one_store_...`,
 `tests/ci_footprint_config.rs`). The real ten-run figure is read from
 `forgectl ci capacity` after ten consecutive feature runs; the loop's log of
 merges is where to take it.
+
+## Compiling C through the `cc` crate (`ci-cc-content-cache`)
+
+Build scripts of `ring`, `aws-lc-sys` and `zstd-sys` compile C through the `cc`
+crate, which the rustc content cache never sees. The question was whether a
+content cache for the C compiler earns its place. It does not, at this size.
+
+Measured 2026-10-11 on rustc 1.98.1, gcc, 16 cores, `cargo build --workspace
+--all-targets --timings`, `CARGO_INCREMENTAL=0`, each row in its own empty
+target directory:
+
+| scenario | wall s | what runs cold |
+|---|---|---|
+| plain cold build (two runs) | 37.2, 38.0 | everything |
+| rustc cache cold, C cold | 40.2 | everything, plus the wrapper's cost |
+| rustc cache warm, C cold | 30.7 | the C build scripts and the test executables |
+| rustc cache cold, C warm | 35.4, 36.3 | rustc |
+| rustc cache warm, C warm | 29.0 | the test executables |
+
+Build-script time in a cold build (sum of run durations, overlapping other work):
+`aws-lc-sys` 15 s, `zstd-sys` 6 to 10 s, `ring` 3 to 4 s, 27 s in all. Their
+output is 70 MB of a 1 GB target. Because the scripts run beside rustc, the
+saving on the clock is far smaller than their sum:
+
+- A cold target with a warm C cache is 3.5 s faster than a plain cold build
+  (9 percent).
+- A build whose rustc units are all cache hits gains 1.7 s from also caching C
+  (5.5 percent). What remains is linking and the test executables.
+
+Both are under the 10 percent the ticket set, so nothing was built into the
+wrapper. A working prototype existed for the measurement: a `cc` mode keyed by
+compiler version, arguments and the preprocessed source, with 442 of 446
+translation units hitting on the warm run. Two things it taught that matter if
+the question returns:
+
+- `CC="forge-rustc-cache cc gcc"` does not work. The `cc` crate probes its
+  compiler with the program name alone, the probe reaches the wrapper as a
+  rustc invocation, and compiler-family detection fails. The compiler must be
+  an executable of its own, such as a symlink named `forge-cc`.
+- A hit is not free. The `aws-lc-sys` script still took 9 s on the warm run
+  against 12 s with no C cache: each unit costs three compiler spawns (version,
+  target, preprocess) and the archive step (`ar`, 21 calls) is untouched.
+
+Revisit when a customer project vendors a large C library (OpenSSL, SQLite,
+a game engine) so that C compilation passes a quarter of its cold wall time.
+The measurement command is the one in the table's header.
+
