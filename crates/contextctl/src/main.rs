@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use contextctl::{assemble, AssembleRequest};
+mod cli_channel;
 
 #[derive(Parser)]
 #[command(
@@ -32,6 +33,12 @@ enum Command {
     },
     /// Print the selection policy version.
     PolicyVersion,
+    /// Channels, deliveries, evidence and change notifications over a
+    /// namespace store. JSON on stdout (JSONL for streams); a failure is one
+    /// JSON object on stderr and a non-zero exit. The authenticated service is
+    /// authoritative; this opens the store directly, as the developer profile
+    /// does, and refuses while a service holds the namespace.
+    Channel(Box<cli_channel::ChannelCommand>),
 }
 
 fn load_request(path: &PathBuf) -> Result<AssembleRequest, String> {
@@ -65,6 +72,7 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{}", contextctl::POLICY_VERSION);
             Ok(())
         }
+        Command::Channel(cmd) => cli_channel::run(*cmd),
     }
 }
 
@@ -72,7 +80,12 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("contextctl: {message}");
+            // The channel commands report one JSON object; leave it as it is.
+            if message.starts_with('{') {
+                eprintln!("{message}");
+            } else {
+                eprintln!("contextctl: {message}");
+            }
             ExitCode::FAILURE
         }
     }
