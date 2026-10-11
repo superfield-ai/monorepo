@@ -33,7 +33,16 @@ fn workspace(root: &Path) {
         &root.join("core/Cargo.toml"),
         "[package]\nname = \"fcore\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
-    write(&root.join("core/src/lib.rs"), "pub fn n() -> u32 { 41 }\n");
+    // Enough generated functions that the library clears the compression
+    // threshold (small outputs are stored raw).
+    let mut core = String::from("pub fn n() -> u32 { 41 }\n");
+    for i in 0..400 {
+        core.push_str(&format!(
+            "pub fn filler_{i}(x: u32) -> u32 {{ x.wrapping_mul({i}).wrapping_add({}) }}\n",
+            i * 7 + 1
+        ));
+    }
+    write(&root.join("core/src/lib.rs"), &core);
     write(&root.join("util/Cargo.toml"), "[package]\nname = \"futil\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfcore = { path = \"../core\" }\n");
     write(
         &root.join("util/src/lib.rs"),
@@ -259,7 +268,10 @@ fn rebuilding_after_a_restore_never_writes_through_into_the_store() {
     let dir = scratch("integrity");
     let (ws, store) = (dir.join("ws"), dir.join("store"));
     workspace(&ws);
-    build(&ws, &dir.join("t1"), Some(&store), &[]);
+    // Uncompressed entries are the ones a restore hardlinks, so the one case
+    // where a write could reach the store.
+    let raw = [("FORGE_RUSTC_CACHE_COMPRESS", "0")];
+    build(&ws, &dir.join("t1"), Some(&store), &raw);
     let stored = std::fs::read_dir(store.join("entries"))
         .unwrap()
         .flatten()
@@ -272,9 +284,9 @@ fn rebuilding_after_a_restore_never_writes_through_into_the_store() {
     assert_eq!(stored.len(), 3);
     // Restore into a fresh target (hardlinked on this filesystem), then change
     // a source so rustc rewrites that crate's outputs in place.
-    build(&ws, &dir.join("t2"), Some(&store), &[]);
+    build(&ws, &dir.join("t2"), Some(&store), &raw);
     write(&ws.join("core/src/lib.rs"), "pub fn n() -> u32 { 5 }\n");
-    build(&ws, &dir.join("t2"), Some(&store), &[]);
+    build(&ws, &dir.join("t2"), Some(&store), &raw);
     assert_eq!(run_app(&dir.join("t2")), "13");
     for (path, bytes) in stored {
         assert_eq!(
@@ -303,7 +315,7 @@ fn an_incomplete_entry_is_ignored_and_then_repaired() {
         .find(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("libfutil-") && n.ends_with(".rlib"))
+                .is_some_and(|n| n.starts_with("libfutil-") && n.contains(".rlib"))
         })
         .expect("util entry");
     std::fs::remove_file(&util_rlib).unwrap();
@@ -349,5 +361,74 @@ fn without_a_store_the_wrapper_is_a_transparent_passthrough() {
     assert!(r.out.status.success());
     assert_eq!(run_app(&dir.join("t1")), "49");
     assert!(!dir.join("store").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn stored_bytes(store: &Path) -> u64 {
+    fn walk(dir: &Path) -> u64 {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| {
+                        let p = e.path();
+                        if p.is_dir() {
+                            walk(&p)
+                        } else {
+                            e.metadata().map(|m| m.len()).unwrap_or(0)
+                        }
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+    walk(&store.join("entries"))
+}
+
+#[test]
+fn compressed_entries_are_smaller_and_restore_byte_identical_builds() {
+    let dir = scratch("compress");
+    let (ws, store_z, store_raw) = (dir.join("ws"), dir.join("store-z"), dir.join("store-raw"));
+    workspace(&ws);
+    // The same cold build into a compressing and a raw store.
+    build(&ws, &dir.join("t1"), Some(&store_z), &[]);
+    build(
+        &ws,
+        &dir.join("t2"),
+        Some(&store_raw),
+        &[("FORGE_RUSTC_CACHE_COMPRESS", "0")],
+    );
+    let (z, raw) = (stored_bytes(&store_z), stored_bytes(&store_raw));
+    assert!(
+        z * 10 < raw * 8,
+        "compression saved too little: {z} vs {raw}"
+    );
+    let before = std::fs::read(find_rlib(&dir.join("t1"), "fcore")).unwrap();
+    std::fs::remove_dir_all(dir.join("t1")).unwrap();
+    let warm = build(&ws, &dir.join("t3"), Some(&store_z), &[]);
+    assert_eq!(
+        warm.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        warm.misses
+    );
+    assert_eq!(
+        std::fs::read(find_rlib(&dir.join("t3"), "fcore")).unwrap(),
+        before
+    );
+    assert_eq!(run_app(&dir.join("t3")), "49");
+    // Entries written raw by an earlier version are still read.
+    std::fs::remove_dir_all(dir.join("t3")).unwrap();
+    let raw_hit = build(
+        &ws,
+        &dir.join("t4"),
+        Some(&store_raw),
+        &[("FORGE_RUSTC_CACHE_COMPRESS", "0")],
+    );
+    assert_eq!(
+        raw_hit.hits,
+        vec!["fcore", "fleaf", "futil"],
+        "misses {:?}",
+        raw_hit.misses
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

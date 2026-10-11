@@ -233,7 +233,11 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
             let bytes: u64 = meta
                 .outputs
                 .iter()
-                .filter_map(|o| std::fs::metadata(entry.join(o)).ok())
+                .filter_map(|o| {
+                    std::fs::metadata(entry.join(format!("{o}{}", store::COMPRESSED_SUFFIX)))
+                        .or_else(|_| std::fs::metadata(entry.join(o)))
+                        .ok()
+                })
                 .map(|m| m.len())
                 .sum();
             event(&store_dir, &format!("hit\t{}\t{bytes}", parsed.crate_name));

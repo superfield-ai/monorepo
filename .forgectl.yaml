@@ -10,7 +10,7 @@ ci:
   # restores a library whose inputs are unchanged from the shared store at
   # /var/cache/forge-rustc instead of compiling it. The run's own hit and miss
   # counts are printed at the end into the run log.
-  command: 'cargo fetch --locked && cargo build --locked --target-dir /tmp/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/tmp/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/tmp/forge-rustc-events.log && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh && /tmp/forge-rustc-wrapper/debug/forge-rustc-cache stats'
+  command: 'cargo fetch --locked && cargo build --locked --target-dir /tmp/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/tmp/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/tmp/forge-rustc-events.log && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh && /tmp/forge-rustc-wrapper/debug/forge-rustc-cache stats && rm -rf /usr/local/cargo/registry/src'
   # `ci-docs-only-profile`: a change touching only docs/** runs this instead
   # of `command`: the formatter check plus every test that reads docs/ — for
   # forgectl the `docs` test executable (tests/docs_tests.rs,
@@ -40,6 +40,10 @@ ci:
     # through) be restored from the store.
     - -e
     - CARGO_INCREMENTAL=0
+    # `ci-library-cache-size`: let cargo age out downloaded crates nobody has
+    # used for a while, so the registry cache cannot grow without bound.
+    - -e
+    - CARGO_CACHE_AUTO_CLEAN_FREQUENCY=1 day
   cache:
     - name: cargo-registry
       paths:

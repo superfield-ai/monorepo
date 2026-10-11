@@ -805,3 +805,21 @@ cheaper to regenerate than to keep per checkout. Persistent footprint is now
 the store, the registry and git caches, however many worktrees exist.
 Per-checkout partitions written by earlier versions stay reclaimable by
 `ci prune`.
+
+## Keeping the library caches small (`ci-library-cache-size`)
+
+Measured on this repository, 2026-10-11 (`cargo test --workspace --no-run`,
+incremental off). What the compile store held after a cold build, by kind:
+rlib 431 MB, rmeta 293 MB, proc-macro shared objects 128 MB, dep-info 2 MB
+(855 MB, 392 entries). Each decision below is a measured row:
+
+| change | measured | decision |
+|---|---|---|
+| dependencies built without debug info (`[profile.dev.package."*"] debug = false`) | store 811 MB -> 703 MB (-13%); cold build 44.3 s -> 39.6 s | kept; the `debug_info_budget` test now allows 6 MB and fails if dependencies get line tables back |
+| zstd level 3 on stored files of 16 KiB or more | rlib 248 MB -> 56 MB (22%), rmeta 92 MB -> 31 MB (33%); restoring the largest rlib (21 MB) costs 22 ms | kept; entries are `<name>.zst`, raw entries from earlier versions still read, `FORGE_RUSTC_CACHE_COMPRESS=0` stores raw |
+| store the rlib only and rebuild the rmeta from its metadata member | the rlib's `lib.rmeta` member is an ELF object wrapping the metadata (2141096 vs 2140536 bytes for clap_builder, different leading bytes), so it is not the same file | rejected: compression already takes the rmeta to 33% without parsing ELF |
+| delete the extracted `registry/src` after each run | warm rebuild 41.7 s with it, 42.3 s without (+1.4%); 944 MB of extracted sources on the host, 208 MB re-extracted for this workspace | kept (CI removes it as its last step); cargo re-extracts from the downloaded crate files |
+| cargo's own cache clean-up (`CARGO_CACHE_AUTO_CLEAN_FREQUENCY=1 day`) | registry cache otherwise grows with every dependency ever used | kept in CI's environment and in the candidate defaults file |
+
+The same store at the same point, compressed: about 0.2 GB instead of 0.85 GB
+for this repository, however many worktrees build against it.

@@ -12,9 +12,12 @@
 use std::collections::HashMap;
 
 /// Upper bound on `.debug_info` for one test executable under the trimmed
-/// profile. Measured at 2026-10-10: ~2.5 MB with `line-tables-only`,
-/// ~60 MB with `debug = 2`.
-const DEBUG_INFO_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+/// profile. Measured on 2026-10-11 for the `library` executable: 4.6 MB with
+/// `line-tables-only` for workspace crates and no debug info for dependencies
+/// (`[profile.dev.package."*"] debug = false`, a 72 MB file); 7 MB when
+/// dependencies keep line tables too; 60 MB with `debug = 2` (161 MB file).
+/// The 6 MB budget fails both of the larger settings.
+const DEBUG_INFO_BUDGET_BYTES: u64 = 6 * 1024 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
