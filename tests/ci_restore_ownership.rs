@@ -118,3 +118,72 @@ fn the_entrypoint_passwd_file_names_root_and_the_caller() {
         "{kept}"
     );
 }
+
+/// `rust-efficient-build-defaults`: the image's entrypoint layers the measured
+/// Rust settings through cargo's user-level config, never a project's
+/// Cargo.toml: installed by default, absent when `FORGE_RUST_DEFAULTS=0`, and
+/// a config the project (or an earlier step) already has is left alone.
+#[test]
+fn the_entrypoint_installs_the_rust_defaults_unless_off_or_a_config_exists() {
+    if !docker_available() {
+        eprintln!("skipping: docker is not available");
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let entry = root.join("ci/docker-entrypoint.sh");
+    let defaults = root.join("ci/rust-defaults.config.toml");
+    let run = |env: &[&str], pre: &str| -> String {
+        let mut args = vec![
+            "run".to_string(),
+            "--rm".to_string(),
+            "-v".to_string(),
+            format!("{}:/entry:ro", entry.display()),
+            "-v".to_string(),
+            format!(
+                "{}:/usr/local/share/forge/rust-defaults.config.toml:ro",
+                defaults.display()
+            ),
+            "-e".to_string(),
+            "CARGO_HOME=/tmp/ch".to_string(),
+        ];
+        for e in env {
+            args.push("-e".to_string());
+            args.push((*e).to_string());
+        }
+        args.extend([
+            "busybox:1.36".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "mkdir -p /tmp/ch; {pre}; sh /entry sh -c 'cat /tmp/ch/config.toml 2>/dev/null || echo NONE'"
+            ),
+        ]);
+        let out = Command::new("docker")
+            .args(&args)
+            .output()
+            .expect("docker runs");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let installed = run(&[], "true");
+    assert!(
+        installed.contains("incremental = false"),
+        "default install missing: {installed}"
+    );
+    assert!(
+        installed.contains("compress-debug-sections=zstd"),
+        "{installed}"
+    );
+    let off = run(&["FORGE_RUST_DEFAULTS=0"], "true");
+    assert!(
+        off.trim() == "NONE",
+        "FORGE_RUST_DEFAULTS=0 must install nothing: {off}"
+    );
+    let mine = run(
+        &[],
+        "echo '# a project config of its own' > /tmp/ch/config.toml",
+    );
+    assert!(
+        mine.contains("a project config of its own") && !mine.contains("incremental = false"),
+        "an existing config must be left alone: {mine}"
+    );
+}

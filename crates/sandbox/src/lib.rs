@@ -234,6 +234,35 @@ pub fn sandbox_summary(config: &SandboxConfig) -> String {
     summary
 }
 
+/// The Rust build environment a sandboxed build gets by default
+/// (`rust-efficient-build-defaults`): pure, so it can be tested without
+/// touching the process environment. Nothing is returned when the defaults are
+/// off, and a name the operator already supplied (as `-e NAME=...` in
+/// `docker_args` or forwarded through `env`) is left alone.
+pub fn rust_build_defaults(
+    off: bool,
+    docker_args: &[String],
+    env: &[String],
+) -> Vec<(&'static str, &'static str)> {
+    const DEFAULTS: &[(&str, &str)] = &[
+        ("CARGO_INCREMENTAL", "0"),
+        ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "1 day"),
+    ];
+    if off {
+        return Vec::new();
+    }
+    DEFAULTS
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            !docker_args
+                .iter()
+                .any(|a| a == name || a.starts_with(&format!("{name}=")))
+                && !env.iter().any(|e| e == name)
+        })
+        .collect()
+}
+
 // --- Ownership, for the `--user` default ---
 
 /// Owner (uid, gid) of a path.
@@ -619,6 +648,17 @@ fn docker_argv_with_lifecycle_in(
     {
         argv.push("-e".into());
         argv.push("HOME=/tmp".into());
+    }
+    // `rust-efficient-build-defaults`: a build the tool runs for a customer
+    // keeps no incremental state and lets cargo age out old downloads, unless
+    // the operator turned the defaults off (FORGE_RUST_DEFAULTS=0) or already
+    // set the variable. Measured in docs/technical/rust-footprint.md.
+    let defaults_off = std::env::var("FORGE_RUST_DEFAULTS")
+        .map(|v| v == "0")
+        .unwrap_or(false);
+    for (name, value) in rust_build_defaults(defaults_off, &config.docker_args, &config.env) {
+        argv.push("-e".into());
+        argv.push(format!("{name}={value}"));
     }
     // The one signal this crate gives an image about the grant: a literal
     // value (not a forwarded name, so it needs no entry in `config.env`),
@@ -1778,5 +1818,59 @@ mod tests {
             "a plain directory needs none either"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rust_build_defaults_apply_unless_off_or_already_set() {
+        let on = rust_build_defaults(false, &[], &[]);
+        assert_eq!(
+            on,
+            vec![
+                ("CARGO_INCREMENTAL", "0"),
+                ("CARGO_CACHE_AUTO_CLEAN_FREQUENCY", "1 day")
+            ]
+        );
+        assert!(
+            rust_build_defaults(true, &[], &[]).is_empty(),
+            "FORGE_RUST_DEFAULTS=0 turns them off"
+        );
+        // An operator's own value wins, in either spelling, and a forwarded name too.
+        let args = vec!["-e".to_string(), "CARGO_INCREMENTAL=1".to_string()];
+        let set = rust_build_defaults(
+            false,
+            &args,
+            &["CARGO_CACHE_AUTO_CLEAN_FREQUENCY".to_string()],
+        );
+        assert!(set.is_empty(), "{set:?}");
+    }
+
+    #[test]
+    fn a_sandboxed_build_gets_the_rust_defaults_in_its_argv() {
+        if std::env::var("FORGE_RUST_DEFAULTS")
+            .map(|v| v == "0")
+            .unwrap_or(false)
+        {
+            return; // the process itself runs with the defaults off
+        }
+        let argv = docker_argv(&config("agent:1"), Path::new("/tmp"), &[]).unwrap();
+        assert!(
+            argv.contains(&"CARGO_INCREMENTAL=0".to_string()),
+            "{:?}",
+            argv
+        );
+        assert!(
+            argv.contains(&"CARGO_CACHE_AUTO_CLEAN_FREQUENCY=1 day".to_string()),
+            "{:?}",
+            argv
+        );
+        // An operator's own setting replaces the default, not adds to it.
+        let mut cfg = config("agent:1");
+        cfg.docker_args = vec!["-e".to_string(), "CARGO_INCREMENTAL=1".to_string()];
+        let argv = docker_argv(&cfg, Path::new("/tmp"), &[]).unwrap();
+        assert!(
+            !argv.contains(&"CARGO_INCREMENTAL=0".to_string()),
+            "{:?}",
+            argv
+        );
     }
 }

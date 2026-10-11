@@ -18,6 +18,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 COPY ci/restore-ownership.sh /usr/local/bin/ci-restore-ownership
+# `rust-efficient-build-defaults`: the measured Rust build settings. The
+# entrypoint installs them as $CARGO_HOME/config.toml for a project that has
+# none of its own, unless FORGE_RUST_DEFAULTS=0.
+COPY ci/rust-defaults.config.toml /usr/local/share/forge/rust-defaults.config.toml
 RUN chmod 0755 /usr/local/bin/ci-entrypoint /usr/local/bin/ci-restore-ownership
 # `ci-container-drops-root`: this image's own suite has tests that must run
 # as root inside the container (crates/flowd/tests/protected_install_*.rs

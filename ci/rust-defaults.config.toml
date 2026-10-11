@@ -1,7 +1,10 @@
-# The superfield build defaults under measurement (rust-efficient-build-defaults).
-# Passed to cargo as `--config fixtures/rust-footprint/defaults.config.toml`.
-# Every entry is kept only while its row in docs/technical/rust-footprint.md
-# earns it; this file is the candidate set, the table is the verdict.
+# The superfield build defaults (rust-efficient-build-defaults), measured in
+# docs/technical/rust-footprint.md: every entry is here because its row there
+# earned it, and a setting that did not (codegen-units, panic = "abort",
+# strip) is not. `ci/Dockerfile` ships this file; the entrypoint installs it as
+# $CARGO_HOME/config.toml unless that file already exists or
+# FORGE_RUST_DEFAULTS=0, so a customer's own Cargo.toml is never rewritten.
+# `scripts/rust-footprint.sh` passes it as `--config` for the "superfield" mode.
 
 [build]
 # Incremental state is rebuilt state: it never pays off in a first build, which

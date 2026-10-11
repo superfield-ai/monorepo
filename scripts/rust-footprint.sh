@@ -1,9 +1,9 @@
 #!/bin/sh
 # rust-footprint.sh: what building and testing a small Rust program costs a
 # machine, in bytes by category and in seconds, under plain cargo defaults or
-# the superfield defaults (fixtures/rust-footprint/defaults.config.toml).
+# the superfield defaults (ci/rust-defaults.config.toml).
 #
-#   scripts/rust-footprint.sh <fixture> <plain|superfield> <scratch-dir>
+#   scripts/rust-footprint.sh <fixture> <plain|superfield|config.toml> <scratch-dir>
 #   scripts/rust-footprint.sh --table <scratch-dir>        # every fixture, both modes
 #
 # Everything the build writes goes under <scratch-dir>: its own CARGO_HOME
@@ -15,7 +15,7 @@ set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 fixtures="$root/fixtures/rust-footprint"
-defaults="$fixtures/defaults.config.toml"
+defaults="$root/ci/rust-defaults.config.toml"
 
 bytes() { du -s --block-size=1 "$1" 2>/dev/null | cut -f1 | grep . || echo 0; }
 now() { date +%s.%N; }
@@ -24,7 +24,7 @@ secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
 measure() {
     fixture=$1 mode=$2 scratch=$3
     [ -d "$fixtures/$fixture" ] || { echo "no fixture $fixture" >&2; exit 2; }
-    work="$scratch/$fixture-$mode"
+    work="$scratch/$fixture-$(basename "$mode" .toml)"
     rm -rf "$work"
     mkdir -p "$work"
     cp -R "$fixtures/$fixture" "$work/src"
@@ -33,7 +33,12 @@ measure() {
     export CARGO_TERM_COLOR=never
     unset CARGO_INCREMENTAL RUSTFLAGS CARGO_BUILD_RUSTFLAGS
     cfg=""
-    if [ "$mode" = superfield ]; then cfg="--config $defaults"; fi
+    case $mode in
+        plain) ;;
+        superfield) cfg="--config $defaults" ;;
+        # A single cargo config file under measurement (an ablation).
+        *.toml) cfg="--config $(cd "$(dirname "$mode")" && pwd)/$(basename "$mode")" ;;
+    esac
     cd "$work/src"
     # shellcheck disable=SC2086
     cargo fetch --locked $cfg >/dev/null 2>&1 || {
@@ -92,6 +97,6 @@ fi
 fixture=${1:?fixture}
 mode=${2:?plain|superfield}
 scratch=${3:?scratch dir}
-case $mode in plain | superfield) ;; *) echo "mode must be plain or superfield" >&2; exit 2 ;; esac
+case $mode in plain | superfield | *.toml) ;; *) echo "mode must be plain, superfield or a .toml config file" >&2; exit 2 ;; esac
 mkdir -p "$scratch"
 measure "$fixture" "$mode" "$scratch"
