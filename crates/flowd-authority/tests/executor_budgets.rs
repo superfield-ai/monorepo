@@ -334,7 +334,10 @@ fn a_two_step_plan_runs_to_a_retained_candidate_with_a_server_built_envelope() {
     assert_eq!(first.envelope.trust, InputTrust::EnforcedInput);
     assert_eq!(first.digest, sha256_hex(b"first"));
     assert_eq!(b.store.read(&first.digest).unwrap(), b"first");
-    assert_eq!(b.store.record(&first.digest, lease.fence).unwrap(), first);
+    assert_eq!(
+        b.store.record(&first.digest, id, lease.fence).unwrap(),
+        first
+    );
 
     let exec = Arc::new(Fake::new(Behaviour::Output(b"final".to_vec())));
     let (state, _, retained, _, _) = reported(
@@ -852,7 +855,7 @@ fn an_external_agent_is_recorded_as_an_assertion_with_unknown_ambient_knowledge(
         .label()
         .contains("ambient knowledge unknown"));
     // The record on disk says the same, so acceptance can read it later.
-    let on_disk = b.store.record(&kept.digest, lease.fence).unwrap();
+    let on_disk = b.store.record(&kept.digest, id, lease.fence).unwrap();
     assert_eq!(on_disk.envelope.trust, InputTrust::ExternalAssertion);
     assert!(InputTrust::EnforcedInput.ambient_knowledge_known());
 }

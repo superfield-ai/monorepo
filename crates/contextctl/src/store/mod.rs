@@ -437,6 +437,7 @@ pub struct StoreSnapshot {
     heads: BTreeMap<String, String>,
     retained: BTreeMap<String, String>,
     purged: BTreeSet<String>,
+    salt: Vec<u8>,
 }
 
 impl StoreSnapshot {
@@ -454,9 +455,22 @@ impl StoreSnapshot {
         self.retained.get(relative).map(String::as_str)
     }
 
-    /// Whether a purge marker names `relative` or `digest`.
+    /// The relative paths of every retained object that has not been purged.
+    pub fn retained_paths(&self) -> impl Iterator<Item = &str> {
+        self.retained.keys().map(String::as_str)
+    }
+
+    /// Whether the object at `relative` has been purged: a barrier committed a
+    /// marker for it. Markers are salted hashes, never names.
     pub fn is_purged(&self, relative: &str) -> bool {
-        self.purged.contains(relative)
+        self.purged
+            .contains(&purge_marker(&self.salt, "p", relative))
+    }
+
+    /// Whether content with this digest has been withdrawn, by a purge of the
+    /// object or artifact that held it.
+    pub fn is_digest_withdrawn(&self, digest: &str) -> bool {
+        self.purged.contains(&purge_marker(&self.salt, "d", digest))
     }
 }
 
@@ -483,6 +497,23 @@ impl Default for Limits {
     }
 }
 
+/// The marker a purge barrier commits for `value` in `domain` (`p` for an
+/// object path, `d` for a content digest): a hash with the namespace's own
+/// secret salt, so the journal and the state it feeds never carry a restricted
+/// name or digest, and a marker cannot be guessed from a candidate name.
+pub fn purge_marker(salt: &[u8], domain: &str, value: &str) -> String {
+    let mut input = salt.to_vec();
+    input.extend_from_slice(value.as_bytes());
+    format!("{domain}:{}", crate::sha256_hex(&input))
+}
+
+/// What a physical erasure removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EraseReport {
+    pub objects: usize,
+    pub artifacts: usize,
+}
+
 /// One namespace's store: the exclusive writer.
 pub struct NamespaceStore {
     namespace: NamespaceId,
@@ -496,6 +527,8 @@ pub struct NamespaceStore {
     next_transaction: Mutex<u64>,
     /// The journal segment commits append to.
     active_segment: Mutex<u64>,
+    /// Secret salt for purge markers, kept beside the store (`purge.salt`).
+    purge_salt: Vec<u8>,
 }
 
 pub const LOCK_FILE: &str = "store.lock";
@@ -540,7 +573,8 @@ impl NamespaceStore {
                 .as_bytes(),
             )?;
         }
-        let (state, active_segment) = recover(&root)?;
+        let purge_salt = load_or_create_salt(&root)?;
+        let (state, active_segment) = recover(&root, &purge_salt)?;
         // Staging is private to a transaction; nothing in it survived.
         for entry in std::fs::read_dir(root.join("staging"))?.flatten() {
             let _ = std::fs::remove_dir_all(entry.path());
@@ -555,6 +589,7 @@ impl NamespaceStore {
             limits,
             next_transaction: Mutex::new(1),
             active_segment: Mutex::new(active_segment),
+            purge_salt,
         };
         store.write_derived_heads();
         Ok(store)
@@ -570,13 +605,63 @@ impl NamespaceStore {
 
     // --- reads ---------------------------------------------------------
 
-    /// The committed head revision of `key`, or `None`.
+    /// The committed head revision of `key`, or `None`. A head whose object has
+    /// been purged is not there: its name is not discoverable through the store.
     pub fn head(&self, key: &str) -> Option<String> {
-        self.state.lock().unwrap().heads.get(key).cloned()
+        let state = self.state.lock().unwrap();
+        let rev = state.heads.get(key)?;
+        (!self.head_purged(&state, key, rev)).then(|| rev.clone())
     }
 
+    /// Every visible head. Purged heads are absent.
     pub fn heads(&self) -> BTreeMap<String, String> {
-        self.state.lock().unwrap().heads.clone()
+        let state = self.state.lock().unwrap();
+        self.visible_heads(&state)
+    }
+
+    fn head_purged(&self, state: &State, key: &str, revision: &str) -> bool {
+        match key.split_once('/') {
+            Some((kind, id)) => {
+                let relative = format!("{kind}/{id}/revisions/{revision}.jsonl");
+                state
+                    .purge_markers
+                    .contains(&purge_marker(&self.purge_salt, "p", &relative))
+            }
+            None => false,
+        }
+    }
+
+    fn visible_heads(&self, state: &State) -> BTreeMap<String, String> {
+        state
+            .heads
+            .iter()
+            .filter(|(k, v)| !self.head_purged(state, k, v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Whether a purge barrier has been committed for the object at `relative`.
+    pub fn is_purged(&self, relative: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .purge_markers
+            .contains(&purge_marker(&self.purge_salt, "p", relative))
+    }
+
+    /// The markers a purge barrier would commit for an object path or a digest.
+    pub fn path_marker(&self, relative: &str) -> String {
+        purge_marker(&self.purge_salt, "p", relative)
+    }
+
+    pub fn digest_marker(&self, digest: &str) -> String {
+        purge_marker(&self.purge_salt, "d", digest)
+    }
+
+    /// A salted hash of `value` in `domain`, for callers (the purge ledger)
+    /// that must recognise a name later without keeping it.
+    pub fn salted_ref(&self, domain: &str, value: &str) -> String {
+        purge_marker(&self.purge_salt, domain, value)
     }
 
     pub fn head_commit_seq(&self) -> u64 {
@@ -586,12 +671,23 @@ impl NamespaceStore {
     /// Heads, retained digests and purge markers at one commit position.
     pub fn snapshot(&self) -> StoreSnapshot {
         let state = self.state.lock().unwrap();
+        let purged_path = |relative: &str| {
+            state
+                .purge_markers
+                .contains(&purge_marker(&self.purge_salt, "p", relative))
+        };
         StoreSnapshot {
             namespace: self.namespace.as_str().to_string(),
             current_at: state.last_commit_seq,
-            heads: state.heads.clone(),
-            retained: state.retained_objects.clone(),
+            heads: self.visible_heads(&state),
+            retained: state
+                .retained_objects
+                .iter()
+                .filter(|(path, _)| !purged_path(path))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             purged: state.purge_markers.clone(),
+            salt: self.purge_salt.clone(),
         }
     }
 
@@ -600,6 +696,13 @@ impl NamespaceStore {
     pub fn read_object(&self, path: &ObjectPath) -> StoreResult<Option<Vec<u8>>> {
         let digest = {
             let state = self.state.lock().unwrap();
+            // A purged object is as good as absent to every reader.
+            if state
+                .purge_markers
+                .contains(&purge_marker(&self.purge_salt, "p", &path.relative()))
+            {
+                return Ok(None);
+            }
             state.retained_objects.get(&path.relative()).cloned()
         };
         let Some(digest) = digest else {
@@ -619,12 +722,15 @@ impl NamespaceStore {
     /// unknown digests are `None`. A narrative or a mutable path never stands
     /// in for the retained bytes.
     pub fn read_artifact(&self, digest: &Digest) -> StoreResult<Option<Vec<u8>>> {
-        let known = self
-            .state
-            .lock()
-            .unwrap()
-            .retained_artifacts
-            .contains_key(digest.as_str());
+        let known = {
+            let state = self.state.lock().unwrap();
+            state.retained_artifacts.contains_key(digest.as_str())
+                && !state.purge_markers.contains(&purge_marker(
+                    &self.purge_salt,
+                    "d",
+                    digest.as_str(),
+                ))
+        };
         if !known {
             return Ok(None);
         }
@@ -954,7 +1060,7 @@ impl NamespaceStore {
     fn write_derived_heads(&self) {
         let state = self.state.lock().unwrap();
         let mut out = String::new();
-        for (k, v) in &state.heads {
+        for (k, v) in &self.visible_heads(&state) {
             out.push_str(&serde_json::json!({"key": k, "revision": v}).to_string());
             out.push('\n');
         }
@@ -1023,6 +1129,68 @@ impl NamespaceStore {
             result: record.result,
             replayed: false,
         })
+    }
+
+    /// Remove the bytes of everything a purge barrier has withdrawn: object
+    /// files and artifact files whose markers are committed. It refuses to touch
+    /// anything without a marker, is safe to run again after a crash, and
+    /// returns what it removed this time.
+    pub fn erase_withdrawn(&self) -> StoreResult<EraseReport> {
+        let _serial = self.commit_guard.lock().unwrap();
+        let (objects, artifacts) = self.withdrawn_files();
+        let mut report = EraseReport::default();
+        for relative in objects {
+            let path = self.root.join(&relative);
+            if std::fs::remove_file(&path).is_ok() {
+                report.objects += 1;
+                // Empty revision and id directories carry names too.
+                for dir in path.ancestors().skip(1).take(2) {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+        }
+        for digest in artifacts {
+            if std::fs::remove_file(self.root.join("artifacts").join(&digest)).is_ok() {
+                report.artifacts += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Withdrawn objects and artifacts whose bytes are still on disk.
+    pub fn pending_erasures(&self) -> EraseReport {
+        let (objects, artifacts) = self.withdrawn_files();
+        EraseReport {
+            objects: objects.len(),
+            artifacts: artifacts.len(),
+        }
+    }
+
+    fn withdrawn_files(&self) -> (Vec<String>, Vec<String>) {
+        let state = self.state.lock().unwrap();
+        let objects = state
+            .retained_objects
+            .keys()
+            .filter(|relative| {
+                state
+                    .purge_markers
+                    .contains(&purge_marker(&self.purge_salt, "p", relative))
+                    && self.root.join(relative).exists()
+            })
+            .cloned()
+            .collect();
+        let artifacts = state
+            .retained_artifacts
+            .keys()
+            .filter(|digest| {
+                state
+                    .purge_markers
+                    .contains(&purge_marker(&self.purge_salt, "d", digest))
+                    && self.root.join("artifacts").join(digest).exists()
+            })
+            .cloned()
+            .collect();
+        (objects, artifacts)
     }
 
     /// Pin the current head position for a reader: segments holding it stay.
@@ -1106,7 +1274,7 @@ impl NamespaceStore {
 
 /// Rebuild committed state from the latest snapshot and the journal after
 /// it; trim an incomplete trailing line; refuse anything else that is wrong.
-fn recover(root: &Path) -> StoreResult<(State, u64)> {
+fn recover(root: &Path, salt: &[u8]) -> StoreResult<(State, u64)> {
     let snapshot = snapshot::load_latest(&root.join("snapshots"))?;
     let mut state = snapshot.map(State::from_snapshot).unwrap_or_default();
     let dir = root.join("events/commits");
@@ -1122,6 +1290,7 @@ fn recover(root: &Path) -> StoreResult<(State, u64)> {
     let mut chain_prev: Option<String> = None;
     let mut expected_seq: u64 = 1;
     let mut first_seq_on_disk: Option<u64> = None;
+    let mut missing: Vec<(String, String, u64)> = Vec::new();
     for (index, path) in &segments {
         let bytes = std::fs::read(path)?;
         if chain_prev.is_none() && expected_seq == 1 && first_seq_on_disk.is_none() {
@@ -1173,13 +1342,24 @@ fn recover(root: &Path) -> StoreResult<(State, u64)> {
                 let on_disk = std::fs::read(root.join(&o.path)).ok();
                 let ok = on_disk.is_some_and(|b| crate::sha256_hex(&b) == o.digest);
                 if !ok {
-                    return Err(StoreError::MissingObject {
-                        path: o.path.clone(),
-                        commit_seq: record.commit_seq,
-                    });
+                    // Not an error yet: a purge barrier committed later may
+                    // have withdrawn it and physical cleanup removed the bytes.
+                    // That is decided once every barrier has been folded in.
+                    missing.push((o.path.clone(), o.digest.clone(), record.commit_seq));
                 }
             }
             state.apply(record, digest);
+        }
+    }
+    for (path, digest, commit_seq) in missing {
+        let withdrawn = state
+            .purge_markers
+            .contains(&purge_marker(salt, "p", &path))
+            || state
+                .purge_markers
+                .contains(&purge_marker(salt, "d", &digest));
+        if !withdrawn {
+            return Err(StoreError::MissingObject { path, commit_seq });
         }
     }
     if let Some(expected) = &state.last_digest {
@@ -1231,4 +1411,19 @@ pub(crate) fn write_file_synced(path: &Path, bytes: &[u8]) -> StoreResult<()> {
 pub(crate) fn sync_dir(dir: &Path) -> StoreResult<()> {
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// The namespace's purge salt: random, created once, never exported.
+fn load_or_create_salt(root: &Path) -> StoreResult<Vec<u8>> {
+    let path = root.join("purge.salt");
+    if let Ok(existing) = std::fs::read(&path) {
+        if existing.len() == 32 {
+            return Ok(existing);
+        }
+    }
+    use std::io::Read;
+    let mut salt = vec![0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    write_file_synced(&path, &salt)?;
+    Ok(salt)
 }

@@ -379,11 +379,31 @@ impl<'a> Publisher<'a> {
         if self.faults.before_commit {
             return Err(PublishError::InjectedCrash("before the knowledge commit"));
         }
+        // 1b. A candidate built from content a purge has since withdrawn never
+        //     publishes, whatever else is true of it.
+        let snapshot = pin(self.store, None)
+            .map_err(|e| PublishError::Runtime(RuntimeError::Serialization(e.to_string())))?;
+        if let Some(record) =
+            self.candidates
+                .record(&request.candidate_digest, request.operation, request.fence)
+        {
+            if record
+                .envelope
+                .inputs
+                .iter()
+                .any(|i| snapshot.store().is_digest_withdrawn(&i.digest))
+            {
+                self.candidates.discard(&record);
+                let reason = "a source the candidate was built from has been withdrawn".to_string();
+                guard
+                    .supersede(&reason, now)
+                    .map_err(PublishError::Runtime)?;
+                return Ok(Published::Superseded { reason });
+            }
+        }
         // 2. Current dependencies, from authoritative state, not from any
         //    dispatcher having caught up.
         if let Some(certificate) = &request.certificate {
-            let snapshot = pin(self.store, None)
-                .map_err(|e| PublishError::Runtime(RuntimeError::Serialization(e.to_string())))?;
             let freshness = validate(&snapshot, certificate, now);
             if !matches!(freshness, Freshness::Current) {
                 let reason = format!("dependencies are {}", freshness.name());

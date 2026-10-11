@@ -1116,6 +1116,36 @@ semantic validation of a candidate before it is offered to `publish`, the gRPC
 surface for dispatch, cancellation and reconciliation, and a dispatcher thread
 (callers run `dispatch_outbox` and `recover`).
 
+Shipped by `ctx-purge-withdrawal` (2026-10-11): the purge of §12.2 as
+[`contextctl::purge`](../../crates/contextctl/src/purge.rs) over the namespace
+store, and its orchestration with the operation runtime in
+[`forge_flowd::context_purge`](../../crates/flowd/src/context_purge.rs). A purge
+**plans** what it withdraws (the source's revisions, then every pinned
+projection whose dependency certificate reaches the source or another withdrawn
+projection, with all their revisions and content digests) and commits one
+**visibility barrier**. From that commit the store treats the objects as absent
+for current reads, historical replays, selector membership, head listings and the
+derived head index, and the freshness checks report anything depending on them as
+purged or changed, with no dispatcher involved. The barrier runs under the
+runtime's operation guard, so a publication either committed before it or sees
+it. Only then does the purge fence every operation that reads `source:<id>` or
+holds a retained candidate built from withdrawn content (through the runtime's
+`cancel_operation`, so one that already published completes from its receipt),
+discard staged candidates built from withdrawn content, and acknowledge. A step
+is not started on withdrawn inputs and a candidate built from them never
+publishes. Physical cleanup then removes the bytes, and the directories that
+carried the name, for objects and artifacts that have a marker, and nothing else.
+Its progress is a durable ledger of counts, visible until it is done, that a
+crash resumes from the ledger and the store alone; a half-finished cleanup readmits
+nothing because markers, not files, decide visibility. Recovery tolerates the
+missing bytes of a withdrawn object. Markers are hashes under a per-namespace
+secret salt, so the barrier record, the ledger and a head listing carry no source
+id, path or digest. Not shipped here: rewriting earlier hash-chained journal
+commits, which still hold the paths and digests of what they published, backup
+restore under a purge overlay, and export rules (`ctx-retention-export`);
+projections are found through the certificate they carry, so a published
+projection that records none cannot be proven to derive from a source.
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
