@@ -107,6 +107,15 @@ pub struct Positions {
     pub commit_seq: u64,
 }
 
+/// One accepted event as a reader sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEvent {
+    pub id: EventId,
+    pub positions: Positions,
+    pub payload_digest: String,
+    pub payload: Option<Vec<u8>>,
+}
+
 /// What capturing one event concluded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -324,6 +333,28 @@ impl<'s> CaptureStream<'s> {
                 prev = Some(n);
             }
         }
+        out
+    }
+
+    /// The accepted events with capture position in `from..=to`, in capture
+    /// order, each with its retained payload. An event whose payload cannot be
+    /// read (withdrawn, say) is returned with `payload: None`, never skipped,
+    /// so a reader accounts for it.
+    pub fn read_events(&self, from: u64, to: u64) -> Vec<StoredEvent> {
+        let mut out: Vec<StoredEvent> = self
+            .index
+            .iter()
+            .filter(|(_, e)| e.positions.capture_pos >= from && e.positions.capture_pos <= to)
+            .map(|(id, e)| StoredEvent {
+                id: id.clone(),
+                positions: e.positions,
+                payload_digest: e.digest.clone(),
+                payload: crate::schema::Digest::new(e.digest.clone())
+                    .ok()
+                    .and_then(|d| self.store.read_artifact(&d).ok().flatten()),
+            })
+            .collect();
+        out.sort_by_key(|e| e.positions.capture_pos);
         out
     }
 
