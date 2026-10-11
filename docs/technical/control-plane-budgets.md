@@ -30,6 +30,18 @@ than the body budget, or a recheck interval over 1000 ms — naming the key.
 | `max_credential_overlap_secs` | 60 | `DurableStore::rotate_credential`: a longer requested overlap is **refused**, not clamped as before | `INVALID_ARGUMENT control_plane.max_credential_overlap_secs exceeded: 61 seconds ...` |
 | `watch_authz_recheck_millis` | 1000 (max 1000) | the `WatchOperation` stream task's `tokio::time::interval`; each tick calls `SessionStore::check_session_alive`, and a revoked or expired session ends the stream with the authority's `PERMISSION_DENIED` | stream error |
 | `max_concurrent_control` | 50 | `FlowdService::control_permit` (`control_semaphore`) | `RESOURCE_EXHAUSTED control_plane.max_concurrent_control exceeded ...` |
+| `context_max_namespaces` | 16 | `ContextHost::store`, before a new namespace's store is created (`ctx-flowd-service`, `docs/technical/context-service.md`) | `RESOURCE_EXHAUSTED control_plane.context_max_namespaces exceeded: ...` |
+| `context_max_records_per_namespace` | 10000 | `ContextHost::publish_source`, only when the record id is new (a new revision of an existing record is not a new record) | `RESOURCE_EXHAUSTED control_plane.context_max_records_per_namespace exceeded ...` |
+| `context_max_record_bytes` | 1 MiB (never above `max_request_body_bytes`) | `ContextHost::publish_source` and the namespace store's own object limit | `RESOURCE_EXHAUSTED control_plane.context_max_record_bytes exceeded ...` |
+| `context_max_artifact_bytes` | 8 MiB | `StageArtifact` while chunks arrive (a stream past it is cut off, not buffered) and the store's artifact limit | `RESOURCE_EXHAUSTED control_plane.context_max_artifact_bytes exceeded ...` |
+| `context_max_artifacts_per_namespace` | 1024 | `ContextHost::stage_artifact`, before the commit; re-staging bytes already held is not a new artifact | `RESOURCE_EXHAUSTED control_plane.context_max_artifacts_per_namespace exceeded ...` |
+| `context_max_events_per_capture` | 100 | `ContextHost::capture`, before any event is accepted; also caps the adapter's declared admission | `RESOURCE_EXHAUSTED control_plane.context_max_events_per_capture exceeded ...` |
+| `context_max_selector_bytes` | 256 | every source, stream, producer, revision, key, namespace and evidence selector a request names | `RESOURCE_EXHAUSTED control_plane.context_max_selector_bytes exceeded ...` |
+| `context_max_history_commits` | 100000 | before any mutation: the namespace's commit position plus what the request would add | `RESOURCE_EXHAUSTED control_plane.context_max_history_commits exceeded ...` |
+| `context_max_evidence_read_bytes` | 1 MiB (never above `max_request_body_bytes`) | `ContextHost::read_evidence`, from the stored size before the read; refused, never truncated | `RESOURCE_EXHAUSTED control_plane.context_max_evidence_read_bytes exceeded ...` |
+| `context_capture_concurrency` | 4 | capture and publication requests in flight (`ContextHost` capture reservation) | `RESOURCE_EXHAUSTED control_plane.context_capture_concurrency exceeded: ...` |
+| `context_read_concurrency` | 16 | evidence and artifact reads in flight (read reservation) | `RESOURCE_EXHAUSTED control_plane.context_read_concurrency exceeded: ...` |
+| `context_maintenance_concurrency` | 1 | status and other maintenance requests in flight (maintenance reservation) | `RESOURCE_EXHAUSTED control_plane.context_maintenance_concurrency exceeded: ...` |
 
 Every refusal string starts with `control_plane.<key>` (`LimitExceeded`'s
 `Display`), so a client can find the limit without parsing prose; the

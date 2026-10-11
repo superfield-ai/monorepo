@@ -107,6 +107,13 @@ pub fn default_repos_root() -> PathBuf {
     PathBuf::from("/var/lib/flowd/repos")
 }
 
+/// `ctx-flowd-service`: where the context service keeps each namespace's
+/// store (`<root>/namespaces/<ns>`) and the context-operation runtime
+/// (`<root>/operations`). Beside `repos`, configurable for the same reason.
+pub fn default_context_root() -> PathBuf {
+    PathBuf::from("/var/lib/flowd/context")
+}
+
 /// `docs/technical/lazy-spawn.md` §2: "a configurable idle window ...
 /// default matching sccache's 1800." `0` means the idle-exit check is
 /// skipped entirely (`server::serve`) — useful for an operator who wants a
@@ -147,6 +154,11 @@ pub struct FlowdConfig {
     pub run_root: PathBuf,
     #[serde(default = "default_log_root")]
     pub log_root: PathBuf,
+    /// `context_root:` — the context service's namespace stores and
+    /// operation runtime (`ctx-flowd-service`). Its limits are the
+    /// `context_*` keys of `control_plane:`.
+    #[serde(default = "default_context_root")]
+    pub context_root: PathBuf,
     /// `flowd-lazy-spawn`'s idle self-exit window, in seconds
     /// (`docs/technical/lazy-spawn.md` §2). `0` disables idle-exit.
     #[serde(default = "default_idle_timeout_secs")]
@@ -1050,5 +1062,34 @@ gate:
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_context_keys_live_in_the_control_plane_block_and_the_root_has_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "{}\n").unwrap();
+        let config = load_flowd_config(&path).unwrap();
+        assert_eq!(config.context_root, PathBuf::from("/var/lib/flowd/context"));
+        assert_eq!(config.control_plane.context_max_namespaces, 16);
+        std::fs::write(
+            &path,
+            "context_root: /srv/ctx\ncontrol_plane:\n  context_max_namespaces: 3\n  context_capture_concurrency: 2\n",
+        )
+        .unwrap();
+        let config = load_flowd_config(&path).unwrap();
+        assert_eq!(config.context_root, PathBuf::from("/srv/ctx"));
+        assert_eq!(config.control_plane.context_max_namespaces, 3);
+        assert_eq!(config.control_plane.context_capture_concurrency, 2);
+        // A limit that cannot be enforced as written is refused by key.
+        std::fs::write(&path, "control_plane:\n  context_read_concurrency: 0\n").unwrap();
+        let err = load_flowd_config(&path).unwrap_err();
+        assert!(
+            err.contains("control_plane.context_read_concurrency"),
+            "{err}"
+        );
+        // A typo does not silently leave a limit at its default.
+        std::fs::write(&path, "control_plane:\n  context_max_namespace: 3\n").unwrap();
+        assert!(load_flowd_config(&path).is_err());
     }
 }

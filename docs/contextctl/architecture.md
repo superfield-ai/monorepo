@@ -1005,6 +1005,25 @@ would call `charge_model_call`, the gRPC surface and executor authentication
 (`ctx-flowd-service`), and acceptance of a candidate under the publication
 transaction (`ctx-operation-publication`).
 
+Shipped by `ctx-flowd-service` (2026-10-11): the context domain service hosted
+in flowd, described in [`docs/technical/context-service.md`](../technical/context-service.md).
+A `ContextService` joins `Flowd` on the same authenticated TLS carrier and
+session store, with a capability handshake, source publication, capture,
+exact evidence reads, bounded artifact staging and exact digest reads, and a
+redacted status. Principals and scopes are resolved on the server from the
+bearer credential; a session must hold the action and be scoped to the
+namespace, and neither content nor machine access grants publication. Every
+namespace, record, artifact, event, selector, history and evidence limit is a
+`context_*` key of the existing `control_plane:` block, refused by name at
+admission before anything is acknowledged, with separate in-flight reservations
+for capture, reads and maintenance. The deployment states what its install
+profile does and does not guarantee, and a latency target is advertised met only
+after it has been measured. The engine crates depend on neither flowd nor
+workctl, and the assembler commands are unchanged. Not shipped here: the
+retention consumer that honours artifact pins (`ctx-retention-export`),
+acceptance under the publication transaction (`ctx-operation-publication`),
+checkpoint restore (`ctx-continuation`), and a typed client wrapper.
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.

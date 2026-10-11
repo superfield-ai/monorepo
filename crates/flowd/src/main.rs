@@ -836,6 +836,30 @@ fn main() -> ExitCode {
         .with_install_profile(install_profile)
         .with_control_plane_budgets(config.control_plane.clone())
         .with_build_commit(forge_core::GIT_COMMIT);
+        // `ctx-flowd-service`: the context domain service, on the same
+        // authenticated carrier and the same session store. A root that cannot
+        // be opened leaves the context service off and says so; it never
+        // stops the execution service.
+        let context_svc = match forge_flowd::context_host::ContextHost::open(
+            &config.context_root,
+            config.control_plane.clone(),
+            install_profile,
+        ) {
+            Ok(host) => Some(
+                forge_flowd::context_service::ContextGrpc::new(
+                    std::sync::Arc::new(host),
+                    session_store_instance.clone(),
+                )
+                .create_server(),
+            ),
+            Err(e) => {
+                eprintln!(
+                    "flowd: context service disabled: {}: {e}",
+                    config.context_root.display()
+                );
+                None
+            }
+        };
         let admin_svc = forge_flowd_proto_grpc::FlowdAdminService::new(session_store_instance)
             .with_control_plane_budgets(config.control_plane.clone());
 
@@ -851,6 +875,7 @@ fn main() -> ExitCode {
                     .expect("tls config")
                     .add_service(flowd_svc.create_server())
                     .add_service(admin_svc.create_server())
+                    .add_optional_service(context_svc)
                     .serve(addr)
                     .await;
             });

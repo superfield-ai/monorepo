@@ -423,6 +423,22 @@ control_plane:
   max_credential_overlap_secs: 60       # RotateCredential overlap ceiling, refused (not clamped) above
   watch_authz_recheck_millis: 1000      # a watch re-checks its session at least this often (max 1000)
   max_concurrent_control: 50            # control RPC permits, a separate counter from the 10 build slots
+  # The context service (`ctx-flowd-service`, docs/technical/context-service.md). The
+  # same block, so one enforced limit has one owner. Every refusal names its key.
+  context_max_namespaces: 16
+  context_max_records_per_namespace: 10000
+  context_max_record_bytes: 1048576          # <= max_request_body_bytes
+  context_max_artifact_bytes: 8388608
+  context_max_artifacts_per_namespace: 1024
+  context_max_events_per_capture: 100
+  context_max_selector_bytes: 256
+  context_max_history_commits: 100000
+  context_max_evidence_read_bytes: 1048576   # <= max_request_body_bytes
+  context_capture_concurrency: 4             # separate reservations: capture, reads, maintenance
+  context_read_concurrency: 16
+  context_maintenance_concurrency: 1
+# Where the context service keeps namespace stores and its operation runtime.
+context_root: /var/lib/flowd/context
 ```
 
 **Upgrade note — `network_grants` is a fail-closed migration, not a bug.**

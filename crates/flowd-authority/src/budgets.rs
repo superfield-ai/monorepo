@@ -69,6 +69,38 @@ pub struct ControlPlaneBudgets {
     /// `docs/technical/control-plane-budgets.md` for where that separation
     /// is guaranteed).
     pub max_concurrent_control: u32,
+
+    // --- the context service (`ctx-flowd-service`) ---------------------
+    // Every `context_*` key is enforced by `forge_flowd::context_host` at
+    // admission, before anything is made durable or acknowledged. They live in
+    // this block, not a second one, so one enforced limit has one config owner;
+    // a context request's *message* size is still `max_request_body_bytes`.
+    /// Namespaces the host will hold open at once.
+    pub context_max_namespaces: u32,
+    /// Published records (object heads) one namespace may hold.
+    pub context_max_records_per_namespace: u32,
+    /// Largest single published record.
+    pub context_max_record_bytes: u64,
+    /// Largest single staged artifact (the sum of its chunks).
+    pub context_max_artifact_bytes: u64,
+    /// Artifacts one namespace may hold.
+    pub context_max_artifacts_per_namespace: u32,
+    /// Events one capture request may offer.
+    pub context_max_events_per_capture: u32,
+    /// Longest selector (source id, stream id, digest) a request may carry.
+    pub context_max_selector_bytes: u32,
+    /// Commits a namespace's history may reach; past it mutations are refused
+    /// until retention (`ctx-retention-export`) runs.
+    pub context_max_history_commits: u64,
+    /// Largest exact evidence read; larger is refused, never truncated.
+    pub context_max_evidence_read_bytes: u64,
+    /// Capture requests in flight at once. A reservation of its own: reads and
+    /// maintenance can neither starve it nor be starved by it.
+    pub context_capture_concurrency: u32,
+    /// Read requests in flight at once.
+    pub context_read_concurrency: u32,
+    /// Maintenance requests (status sweeps, pins) in flight at once.
+    pub context_maintenance_concurrency: u32,
 }
 
 impl Default for ControlPlaneBudgets {
@@ -86,6 +118,18 @@ impl Default for ControlPlaneBudgets {
             max_credential_overlap_secs: 60,
             watch_authz_recheck_millis: 1_000,
             max_concurrent_control: 50,
+            context_max_namespaces: 16,
+            context_max_records_per_namespace: 10_000,
+            context_max_record_bytes: MIB,
+            context_max_artifact_bytes: 8 * MIB,
+            context_max_artifacts_per_namespace: 1_024,
+            context_max_events_per_capture: 100,
+            context_max_selector_bytes: 256,
+            context_max_history_commits: 100_000,
+            context_max_evidence_read_bytes: MIB,
+            context_capture_concurrency: 4,
+            context_read_concurrency: 16,
+            context_maintenance_concurrency: 1,
         }
     }
 }
@@ -110,7 +154,7 @@ impl ControlPlaneBudgets {
     /// Refuse a block that cannot be enforced as written. Every message
     /// names the offending key.
     pub fn validate(&self) -> Result<(), String> {
-        let nonzero: [(&str, u64); 11] = [
+        let nonzero: [(&str, u64); 23] = [
             ("control_rpc_deadline_secs", self.control_rpc_deadline_secs),
             ("connect_timeout_secs", self.connect_timeout_secs),
             (
@@ -133,6 +177,51 @@ impl ControlPlaneBudgets {
             (
                 "max_concurrent_control",
                 u64::from(self.max_concurrent_control),
+            ),
+            (
+                "context_max_namespaces",
+                u64::from(self.context_max_namespaces),
+            ),
+            (
+                "context_max_records_per_namespace",
+                u64::from(self.context_max_records_per_namespace),
+            ),
+            ("context_max_record_bytes", self.context_max_record_bytes),
+            (
+                "context_max_artifact_bytes",
+                self.context_max_artifact_bytes,
+            ),
+            (
+                "context_max_artifacts_per_namespace",
+                u64::from(self.context_max_artifacts_per_namespace),
+            ),
+            (
+                "context_max_events_per_capture",
+                u64::from(self.context_max_events_per_capture),
+            ),
+            (
+                "context_max_selector_bytes",
+                u64::from(self.context_max_selector_bytes),
+            ),
+            (
+                "context_max_history_commits",
+                self.context_max_history_commits,
+            ),
+            (
+                "context_max_evidence_read_bytes",
+                self.context_max_evidence_read_bytes,
+            ),
+            (
+                "context_capture_concurrency",
+                u64::from(self.context_capture_concurrency),
+            ),
+            (
+                "context_read_concurrency",
+                u64::from(self.context_read_concurrency),
+            ),
+            (
+                "context_maintenance_concurrency",
+                u64::from(self.context_maintenance_concurrency),
             ),
         ];
         for (key, value) in nonzero {
@@ -169,6 +258,24 @@ impl ControlPlaneBudgets {
                 "{} ({}) cannot exceed {} ({})",
                 key_name("max_output_event_bytes"),
                 self.max_output_event_bytes,
+                key_name("max_request_body_bytes"),
+                self.max_request_body_bytes
+            ));
+        }
+        if self.context_max_record_bytes > self.max_request_body_bytes {
+            return Err(format!(
+                "{} ({}) cannot exceed {} ({}): a record travels in one request",
+                key_name("context_max_record_bytes"),
+                self.context_max_record_bytes,
+                key_name("max_request_body_bytes"),
+                self.max_request_body_bytes
+            ));
+        }
+        if self.context_max_evidence_read_bytes > self.max_request_body_bytes {
+            return Err(format!(
+                "{} ({}) cannot exceed {} ({}): an evidence read answers in one response",
+                key_name("context_max_evidence_read_bytes"),
+                self.context_max_evidence_read_bytes,
                 key_name("max_request_body_bytes"),
                 self.max_request_body_bytes
             ));
@@ -303,5 +410,60 @@ mod tests {
         let err =
             serde_json::from_str::<ControlPlaneBudgets>(r#"{"max_watchers": 3}"#).unwrap_err();
         assert!(err.to_string().contains("max_watchers"));
+    }
+
+    #[test]
+    fn context_defaults_validate_and_each_zero_is_refused_by_key() {
+        let b = ControlPlaneBudgets::default();
+        assert_eq!(b.context_max_namespaces, 16);
+        assert_eq!(b.context_max_record_bytes, 1024 * 1024);
+        assert_eq!(b.context_max_artifact_bytes, 8 * 1024 * 1024);
+        assert_eq!(b.context_capture_concurrency, 4);
+        assert_eq!(b.context_maintenance_concurrency, 1);
+        b.validate().unwrap();
+        for key in [
+            "context_max_namespaces",
+            "context_max_records_per_namespace",
+            "context_max_record_bytes",
+            "context_max_artifact_bytes",
+            "context_max_artifacts_per_namespace",
+            "context_max_events_per_capture",
+            "context_max_selector_bytes",
+            "context_max_history_commits",
+            "context_max_evidence_read_bytes",
+            "context_capture_concurrency",
+            "context_read_concurrency",
+            "context_maintenance_concurrency",
+        ] {
+            let mut json = serde_json::to_value(ControlPlaneBudgets::default()).unwrap();
+            json[key] = serde_json::json!(0);
+            let zeroed: ControlPlaneBudgets = serde_json::from_value(json).unwrap();
+            let err = zeroed.validate().unwrap_err();
+            assert!(
+                err.contains(&format!("control_plane.{key}")),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_or_evidence_read_must_fit_one_message() {
+        let b = ControlPlaneBudgets {
+            context_max_record_bytes: 2 * 1024 * 1024,
+            ..ControlPlaneBudgets::default()
+        };
+        let err = b.validate().unwrap_err();
+        assert!(
+            err.contains("control_plane.context_max_record_bytes"),
+            "{err}"
+        );
+        let b = ControlPlaneBudgets {
+            context_max_evidence_read_bytes: 2 * 1024 * 1024,
+            ..ControlPlaneBudgets::default()
+        };
+        assert!(b
+            .validate()
+            .unwrap_err()
+            .contains("control_plane.context_max_evidence_read_bytes"));
     }
 }
