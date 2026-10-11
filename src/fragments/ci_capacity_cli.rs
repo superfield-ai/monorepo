@@ -139,10 +139,17 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
     // `ci-cache-partitions-reclaimed`: the per-checkout cache partitions,
     // with their size and whether the checkout still exists.
     let partitions = forge_core::cache::checkout_partitions(&node_root.join("cache"), now);
+    // `ci-rustc-content-cache`: the content-addressed compile store(s) under
+    // the cache root, one per project and trust partition.
+    let stores = rustc_stores(&node_root.join("cache"));
     if json {
         return print_json(&serde_json::json!({
             "reservations": reservations,
             "cache_partitions": partitions,
+            "rustc_stores": stores.iter().map(|(path, report)| serde_json::json!({
+                "path": path.display().to_string(),
+                "report": report,
+            })).collect::<Vec<_>>(),
             "release_command": forge_ci::capacity::RELEASE_COMMAND,
             "raw": { "cores_millicores": raw.cores_millicores, "memory_bytes": raw.memory_bytes, "disk_bytes": raw.disk_bytes },
             "usable": { "cores_millicores": usable.cores_millicores, "memory_bytes": usable.memory_bytes, "disk_bytes": usable.disk_bytes },
@@ -195,5 +202,48 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
             p.idle_secs
         );
     }
+    for (path, report) in &stores {
+        println!("compile store {}:", path.display());
+        for line in report.lines().filter(|l| !l.starts_with("rustc_cache_hits")
+            && !l.starts_with("rustc_cache_misses")
+            && !l.starts_with("rustc_cache_hit_bytes")
+            && !l.starts_with("rustc_cache_stored_bytes")
+            && !l.starts_with("rustc_cache_passthrough"))
+        {
+            println!("  {line}");
+        }
+    }
     CommandOutcome::ok()
+}
+
+/// Every `rustc-store` mount directory under the cache root with its report:
+/// `<root>/<project>/<trust>/<step>/rustc-store/<key>/p0`.
+fn rustc_stores(cache_root: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut found = Vec::new();
+    let mut stack = vec![(cache_root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if dir.file_name().is_some_and(|n| n == "rustc-store") {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for key in rd.flatten() {
+                    let p0 = key.path().join("p0");
+                    if p0.is_dir() {
+                        found.push((p0.clone(), forge_rustc_cache::stats::report(&p0)));
+                    }
+                }
+            }
+            continue;
+        }
+        if depth < 6 {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() && !p.is_symlink() {
+                        stack.push((p, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
 }

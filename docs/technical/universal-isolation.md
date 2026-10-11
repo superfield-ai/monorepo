@@ -740,3 +740,47 @@ with their size, checkout and whether the checkout still exists;
 `--idle-secs N` any not used for that long, reporting bytes per partition.
 A directory without the marker (a shared registry cache, a partition from
 before the marker existed) is never listed and never removed.
+
+## The content-addressed compile cache (`ci-rustc-content-cache`)
+
+`forge-rustc-cache` (`crates/rustc-cache`) is a `RUSTC_WRAPPER`. For a library
+compile it asks rustc itself for the input files and environment variables
+the compilation reads (`--emit=dep-info`), then keys the output by: the
+compiler version, the working directory, the arguments (with the output
+directory dropped and every `--extern` replaced by that artifact's content
+hash, so a change anywhere upstream changes the key), the content hash of
+every listed input file, native library search directories by content, and
+the `env-dep` variables. No key contains a modification time. A hit restores
+the rlib, rmeta and dep-info (and a proc-macro's shared object) and replays
+the stored diagnostics; a miss runs rustc and stores the result by renaming
+a fully written directory into place, read-only. Executables, test harnesses,
+build scripts, incremental builds and anything it cannot enumerate the
+inputs of pass straight through, with the reason counted. Any internal
+failure is a passthrough, never a wrong answer.
+
+The store is a CI cache mount (`rustc-store`, `/var/cache/forge-rustc`) shared
+across checkouts and runs; it is the only compile output worth keeping, since
+the rest of a target directory (incremental state, test executables) is
+cheaper to regenerate than to store. `forge-rustc-cache stats` prints entries,
+bytes, hits, misses and passthrough reasons for a run (`FORGE_RUSTC_CACHE_EVENTS`
+names a per-run event file); `ci capacity` lists the store beside the other
+caches. Restoring across the two bind mounts inside a CI container copies
+(hardlinks cannot cross mounts); on one mount it hardlinks and the wrapper
+unlinks before any recompile so rustc never writes through into the store.
+Keys include the working directory and input paths, so two checkouts share
+entries only when built at the same path, which every confined CI run does
+(`/workspace`).
+
+Measured on this repository (2026-10-11, host, 16 cores, `cargo test
+--workspace --no-run`, incremental off): without the wrapper a cold build
+takes 56.6 s. With it and an empty store the same build takes 33 s and stores
+804 MB (203 libraries; 33 executables, 81 test harnesses and 8 queries pass
+through). Deleting the target directory and rebuilding into the same path
+restores all 204 libraries, 0 misses, in 26.8 s, a 2.1x speed-up on the first
+build of a "new" checkout. Rebuilding into a *different* target path misses
+the crates whose build scripts export their output directory (28 of 204: the
+serde family, axum, tonic and the workspace crates), because that path is an
+environment dependency of the compile; every confined CI run uses
+`/workspace/target`, so there it hits. The persistent footprint is the store
+(about 0.8 GB for this repository) however many worktrees exist; the target
+directory, 3.0 to 3.4 GB here, is not worth keeping (`ci-ephemeral-target-partitions`).

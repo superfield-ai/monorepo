@@ -5,7 +5,12 @@ plan_path: ''
 arbiter: ''
 peers: []
 ci:
-  command: 'cargo fetch --locked && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh'
+  # `ci-rustc-content-cache`: the wrapper is built from this checkout first (no
+  # image change, always the code under test), then every later cargo call
+  # restores a library whose inputs are unchanged from the shared store at
+  # /var/cache/forge-rustc instead of compiling it. The run's own hit and miss
+  # counts are printed at the end into the run log.
+  command: 'cargo fetch --locked && cargo build --locked --target-dir /tmp/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/tmp/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/tmp/forge-rustc-events.log && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh && /tmp/forge-rustc-wrapper/debug/forge-rustc-cache stats'
   # `ci-docs-only-profile`: a change touching only docs/** runs this instead
   # of `command`: the formatter check plus every test that reads docs/ — for
   # forgectl the `docs` test executable (tests/docs_tests.rs,
@@ -36,6 +41,12 @@ ci:
     - name: cargo-git
       paths:
         - /usr/local/cargo/git
+    # `ci-rustc-content-cache`: the content-addressed compile store. Shared by
+    # every checkout and run because its keys are content, not paths or
+    # mtimes; outside /workspace so it is never split per checkout.
+    - name: rustc-store
+      paths:
+        - /var/cache/forge-rustc
     # `ci-stable-workspace-path`: one build directory per live checkout. Every
     # checkout is mounted at /workspace, so a shared target would let cargo's
     # mtime freshness take another checkout's artifact for this one's. The
