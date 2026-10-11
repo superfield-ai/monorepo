@@ -119,3 +119,6 @@ mod wave_width_explain;
 mod workflow_convert_command;
 #[path = "worktree_status.rs"]
 mod worktree_status;
+
+#[path = "rust_footprint_budget.rs"]
+mod rust_footprint_budget;
