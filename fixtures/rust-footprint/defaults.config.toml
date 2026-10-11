@@ -1,0 +1,28 @@
+# The superfield build defaults under measurement (rust-efficient-build-defaults).
+# Passed to cargo as `--config fixtures/rust-footprint/defaults.config.toml`.
+# Every entry is kept only while its row in docs/technical/rust-footprint.md
+# earns it; this file is the candidate set, the table is the verdict.
+
+[build]
+# Incremental state is rebuilt state: it never pays off in a first build, which
+# is every CI build and every customer's first build.
+incremental = false
+
+[profile.dev]
+# File and line in backtraces, none of the type and variable DWARF.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Nobody debugs into a dependency.
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[target.x86_64-unknown-linux-gnu]
+# Shrink what debug info remains.
+rustflags = ["-C", "link-arg=-Wl,--compress-debug-sections=zstd"]
+
+[cache]
+# Let cargo age out downloaded crates nobody has used for a while.
+auto-clean-frequency = "1 day"
