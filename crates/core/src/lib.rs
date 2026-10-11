@@ -2,6 +2,7 @@ pub mod access;
 pub mod barrier;
 pub mod bound;
 pub mod cache;
+pub mod cache_budget;
 pub mod capability_names;
 pub mod ci_profile;
 pub mod ci_queue;

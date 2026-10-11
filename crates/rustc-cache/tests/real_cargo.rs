@@ -67,6 +67,8 @@ struct Run {
     out: Output,
     hits: Vec<String>,
     misses: Vec<String>,
+    /// Passthrough reasons, one per uncached invocation.
+    passes: Vec<String>,
 }
 
 fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) -> Run {
@@ -101,6 +103,7 @@ fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) 
     );
     let mut hits = Vec::new();
     let mut misses = Vec::new();
+    let mut passes = Vec::new();
     if let Some(s) = store {
         let log = std::fs::read_to_string(s.join("events.log")).unwrap_or_default();
         for line in log.lines() {
@@ -108,13 +111,19 @@ fn build(ws: &Path, target: &Path, store: Option<&Path>, envs: &[(&str, &str)]) 
             match f.first().copied() {
                 Some("hit") => hits.push(f[1].to_string()),
                 Some("miss") => misses.push(f[1].to_string()),
+                Some("pass") => passes.push(f[1].to_string()),
                 _ => {}
             }
         }
         hits.sort();
         misses.sort();
     }
-    Run { out, hits, misses }
+    Run {
+        out,
+        hits,
+        misses,
+        passes,
+    }
 }
 
 fn run_app(target: &Path) -> String {
@@ -431,4 +440,73 @@ fn compressed_entries_are_smaller_and_restore_byte_identical_builds() {
         raw_hit.misses
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ci-build-footprint-budget`, the regression guard: a CI-profile build
+/// (incremental off) writes no incremental state, and a second checkout of
+/// identical content adds nothing to the persistent store — the footprint
+/// does not grow with the number of worktrees. Test executables and the
+/// target directory are not persistent here, so they are not counted.
+#[test]
+fn identical_checkouts_share_one_store_and_a_ci_build_writes_no_incremental_state() {
+    let dir = scratch("footprint-guard");
+    let (ws, store) = (dir.join("ws"), dir.join("store"));
+    workspace(&ws);
+    let first = build(&ws, &dir.join("t1"), Some(&store), &[]);
+    assert!(
+        !first.passes.iter().any(|r| r == "incremental"),
+        "an incremental compile reached the wrapper: {:?}",
+        first.passes
+    );
+    assert!(
+        !has_files(&dir.join("t1/debug/incremental")),
+        "incremental state was written"
+    );
+    let after_first = stored_bytes(&store);
+    assert!(after_first > 0);
+    std::fs::remove_dir_all(dir.join("t1")).unwrap();
+    // Many identical "checkouts": the same content at the same path.
+    for n in 2..6 {
+        let target = dir.join(format!("t{n}"));
+        let run = build(&ws, &target, Some(&store), &[]);
+        assert_eq!(
+            run.hits,
+            vec!["fcore", "fleaf", "futil"],
+            "misses {:?}",
+            run.misses
+        );
+        assert!(!has_files(&target.join("debug/incremental")));
+        std::fs::remove_dir_all(&target).unwrap();
+    }
+    assert_eq!(
+        stored_bytes(&store),
+        after_first,
+        "four more identical checkouts grew the persistent store"
+    );
+    // The control: incremental on is visible to the wrapper and refused by it.
+    let inc = build(
+        &ws,
+        &dir.join("tinc"),
+        Some(&store),
+        &[("CARGO_INCREMENTAL", "1")],
+    );
+    assert!(
+        inc.passes.iter().any(|r| r == "incremental"),
+        "{:?}",
+        inc.passes
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cargo creates an empty `incremental` directory even when incremental
+/// compilation is off; what matters is that nothing is written into it.
+fn has_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let p = e.path();
+                p.is_file() || has_files(&p)
+            })
+        })
+        .unwrap_or(false)
 }

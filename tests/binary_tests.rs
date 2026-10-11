@@ -122,3 +122,6 @@ mod worktree_status;
 
 #[path = "rust_footprint_budget.rs"]
 mod rust_footprint_budget;
+
+#[path = "ci_footprint_config.rs"]
+mod ci_footprint_config;

@@ -166,11 +166,30 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
     // `ci-rustc-content-cache`: the content-addressed compile store(s) under
     // the cache root, one per project and trust partition.
     let stores = rustc_stores(&node_root.join("cache"));
+    // `ci-build-footprint-budget`: the budget, where the bytes are, and what
+    // eviction would take next.
+    let budget = cfg.ci_cache_budget_bytes.value;
+    let floor = cfg.ci_min_free_disk_bytes.value;
+    let guard = forge_core::cache_budget::IN_USE_GUARD_SECS;
+    let breakdown = forge_core::cache_budget::breakdown(&node_root.join("cache"), now, guard);
+    let next_evictions: Vec<_> = forge_core::cache_budget::candidates(&node_root.join("cache"), now, guard)
+        .into_iter()
+        .filter(|c| !c.protected)
+        .take(5)
+        .collect();
+    let disk_free = forge_ci::capacity::free_bytes(&node_root);
     if json {
         return print_json(&serde_json::json!({
             "reservations": reservations,
             "cache_partitions": partitions,
             "run_dirs": run_dirs,
+            "cache_budget": serde_json::json!({
+                "budget_bytes": budget,
+                "min_free_disk_bytes": floor,
+                "free_disk_bytes": disk_free,
+                "breakdown": breakdown,
+                "next_evictions": next_evictions,
+            }),
             "rustc_stores": stores.iter().map(|(path, report)| serde_json::json!({
                 "path": path.display().to_string(),
                 "report": report,
@@ -236,6 +255,37 @@ fn run_ci_capacity(db: &Database, json: bool, now: u64) -> CommandOutcome {
     );
     for d in &orphaned {
         println!("  orphaned  {}  {}B  owner pid {}  {}s old", d.relative, d.bytes, d.owner_pid, d.age_secs);
+    }
+    println!(
+        "cache budget: {} of {} bytes used (floor: {} bytes free required, {} free now)",
+        breakdown.total_persistent,
+        budget,
+        floor,
+        disk_free.map(|f| f.to_string()).unwrap_or_else(|| "unknown".to_string())
+    );
+    println!(
+        "  compile store {}B in {} entries; per-checkout partitions {}B; registry {}B; git {}B; \
+         orphaned run dirs {}B; other {}B; live run dirs {}B (not counted)",
+        breakdown.store_entries,
+        breakdown.store_entry_count,
+        breakdown.checkout_partitions,
+        breakdown.registry,
+        breakdown.git,
+        breakdown.orphaned_run_dirs,
+        breakdown.other,
+        breakdown.live_run_dirs
+    );
+    if next_evictions.is_empty() {
+        println!("  nothing is evictable right now");
+    }
+    for c in &next_evictions {
+        println!(
+            "  would evict next: {} {} ({}B, unused {}s)",
+            c.kind.label(),
+            c.path.display(),
+            c.bytes,
+            c.idle_secs
+        );
     }
     for (path, report) in &stores {
         println!("compile store {}:", path.display());

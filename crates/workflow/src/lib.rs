@@ -375,6 +375,38 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     // invocations the same way this node's CI logs and slot files already
     // do.
     let cache_root = node_root.join("cache");
+    // `ci-build-footprint-budget`: what CI keeps is bounded by a number the
+    // operator sets. Evict the least recently used entries until the persistent
+    // caches fit `ci.cache_budget_bytes` and the disk has
+    // `ci.min_free_disk_bytes` free, or refuse this run by name. A live run's
+    // directory is neither counted nor touched.
+    let budget_outcome = {
+        let free = || {
+            forge_ci::capacity::free_bytes(&node_root)
+                .or_else(|| forge_ci::capacity::free_bytes(&cfg.state_dir.value))
+        };
+        match forge_core::cache_budget::enforce(
+            &cache_root,
+            cfg.ci_cache_budget_bytes.value,
+            cfg.ci_min_free_disk_bytes.value,
+            &free,
+            now_secs(),
+            forge_core::cache_budget::IN_USE_GUARD_SECS,
+        ) {
+            Ok(outcome) => outcome,
+            Err((why, outcome)) => {
+                for line in outcome.lines() {
+                    eprintln!("{line}");
+                }
+                return Err(why);
+            }
+        }
+    };
+    if !budget_outcome.evicted.is_empty() {
+        for line in budget_outcome.lines() {
+            eprintln!("{line}");
+        }
+    }
     let disk_dir = node_root.join("capacity").join("disk");
     let raw = forge_ci::capacity::observe_raw(&cfg.state_dir.value, &node_root);
     let usable =
@@ -438,6 +470,12 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                         "selection": selection,
                         "profile": profile.as_ref().map(|p| p.name.clone()),
                     }),
+                );
+                // The cache budget's decision, in the run's own record.
+                let _ = log.event(
+                    "cache_budget",
+                    started_at,
+                    serde_json::to_value(&budget_outcome).unwrap_or_default(),
                 );
                 (Some(log), String::new())
             }

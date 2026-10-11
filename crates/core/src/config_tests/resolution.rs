@@ -178,6 +178,30 @@
         assert!(!nothing.sandbox_image.is_set());
     }
 
+    /// `ci-build-footprint-budget`: the two keys that bound what CI keeps. Unset
+    /// they are 20 GiB each; set in the project file they win and say where
+    /// they came from.
+    #[test]
+    fn the_cache_budget_and_free_disk_floor_default_and_resolve_from_the_project() {
+        let none = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert_eq!(none.ci_cache_budget_bytes.value, 20 * 1024 * 1024 * 1024);
+        assert_eq!(none.ci_cache_budget_bytes.layer, Layer::Default);
+        assert_eq!(none.ci_min_free_disk_bytes.value, 20 * 1024 * 1024 * 1024);
+        let project = ProjectConfig {
+            ci: CiSection {
+                cache_budget_bytes: Some(5 * 1024 * 1024 * 1024),
+                min_free_disk_bytes: Some(1024 * 1024 * 1024),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let set = resolve(&Overrides::default(), &Env::default(), Some(&project), None, None).unwrap();
+        assert_eq!(set.ci_cache_budget_bytes.value, 5 * 1024 * 1024 * 1024);
+        assert_eq!(set.ci_cache_budget_bytes.layer, Layer::Project);
+        assert_eq!(set.ci_min_free_disk_bytes.value, 1024 * 1024 * 1024);
+        assert_eq!(set.ci_min_free_disk_bytes.layer, Layer::Project);
+    }
+
     /// Test-plan item 4, at the layer that decides it: with no `ci.image` set,
     /// `run-ci`/`ci-exec` fall back to the agent's `sandbox.image`
     /// (`docs/technical/universal-isolation.md`: "defaults to the agent

@@ -68,6 +68,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         "ci",
         &[
             "cache",
+            "cache_budget_bytes",
             "capabilities",
             "command",
             "cpu_headroom",
@@ -78,6 +79,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "image",
             "max_concurrent",
             "memory_headroom",
+            "min_free_disk_bytes",
             "pessimistic_cpu_millicores",
             "pessimistic_disk_bytes",
             "pessimistic_memory_bytes",
