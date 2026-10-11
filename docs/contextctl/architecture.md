@@ -1282,3 +1282,38 @@ unless the owning system says it did not happen. `destructive_compaction_allowed
 needs durable capture through the prefix and a checkpoint covering it.
 Honest limits: snapshot creation and restore stay the runner's (`WorkspaceProbe`
 is observe-only), and there is no service RPC for resume yet.
+
+**Shipped by `ctx-independent-coding-adapter`**
+(`crates/contextctl/src/coding/`, `src/bin/contextctl-coding.rs`,
+`tests/coding_adapter.rs`). `contextctl-coding` is a runnable harness adapter
+that knows nothing about workctl. It reads one versioned configuration
+(`coding/1`, any other version is refused) and drives capture, checkpoint,
+continuation and delivered revision receipts through the library contract, in
+separate processes, printing JSON. It resolves repository, branch, commit,
+uncommitted work and dependency versions (`Cargo.lock`, `package.json`,
+`requirements.txt`). Discovery returns file, symbol, caller, test and
+configuration hits, each with its path, line and the digest of the file it came
+from, plus index coverage: files scanned, files skipped with a reason, and
+whether a limit capped the search. An empty result is reported as an unknown
+touchpoint, not as an answer. The original bytes behind a hit are returned only
+while the file still has the hit's digest. Command results are captured as
+evidence only from an authoritative producer, with an environment image, and
+only about the workspace state they ran against; resume binds retained
+evidence to that state. A failed approach is a record whose applicability holds
+the dependency versions and repository it was learned under, plus its branch.
+`advice` judges each against the workspace now and returns `applicable`,
+`revalidate_first` with the reasons (dependency changed, branch differs),
+`unresolved` or `superseded`; a delivery through the advice channel omits what
+does not apply and names the exact record revisions it did deliver.
+`revalidate_failed_approach` either records the new scope or retires the advice.
+Honest limits:
+- The adapter opens the store directly, as the developer profile does. The
+  service transport for these operations is not wired.
+- `snapshot` retains the committed source as a `git archive` tar and the dirty
+  work as a record. `restore` rebuilds a workspace from a clone source plus
+  that record. Restoring from the retained archive alone is the runner's.
+- Discovery is line-based text search. It has no language parsing, so a symbol
+  defined by a macro or under another name is a miss that coverage cannot see.
+- The checkpoint reducer joins text. There is no model-backed reducer, and
+  the continuation versus code-quality evaluation against a native baseline
+  belongs to `ctx-continuation-qualification`.

@@ -19,3 +19,9 @@ serde_json = "1"
 sha2 = "0.10"
 # `store`: the namespace write lock is an exclusive `flock` (architecture §4).
 libc = "0.2"
+
+# An independent harness adapter: it drives the coding profile through the
+# library's public contract and knows nothing about workctl.
+[[bin]]
+name = "contextctl-coding"
+path = "src/bin/contextctl-coding.rs"
