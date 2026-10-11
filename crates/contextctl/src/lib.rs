@@ -21,6 +21,7 @@
 //! is unchanged by it.
 
 mod assemble;
+pub mod capture;
 mod digest;
 mod manifest;
 mod policy;

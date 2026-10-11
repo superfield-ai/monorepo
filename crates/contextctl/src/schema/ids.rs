@@ -96,6 +96,16 @@ identifier!(
     "The unit of publication order, custody, export and recovery."
 );
 identifier!(
+    StreamId,
+    "stream",
+    "One capture stream: the accepted-store order of events for a task (§8.1)."
+);
+identifier!(
+    ProducerId,
+    "producer",
+    "One event producer; with a session incarnation and sequence it names an event."
+);
+identifier!(
     RecordId,
     "record",
     "A stable record identity; content lives in its revisions."
