@@ -10,6 +10,8 @@ pub mod bootstrap;
 pub mod capability;
 pub mod config;
 pub mod context_executor;
+pub mod context_host;
+pub mod context_service;
 pub mod control_plane;
 pub mod egress_enforcement;
 pub mod egress_policy;

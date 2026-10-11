@@ -544,6 +544,301 @@ pub struct RevokeSessionResponse {
     #[prost(message, optional, tag = "4")]
     pub error: ::core::option::Option<ProtocolError>,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextGuarantee {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub statement: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ContextLimits {
+    #[prost(uint32, tag = "1")]
+    pub max_namespaces: u32,
+    #[prost(uint32, tag = "2")]
+    pub max_records_per_namespace: u32,
+    #[prost(uint64, tag = "3")]
+    pub max_record_bytes: u64,
+    #[prost(uint64, tag = "4")]
+    pub max_artifact_bytes: u64,
+    #[prost(uint32, tag = "5")]
+    pub max_artifacts_per_namespace: u32,
+    #[prost(uint32, tag = "6")]
+    pub max_events_per_capture: u32,
+    #[prost(uint32, tag = "7")]
+    pub max_selector_bytes: u32,
+    #[prost(uint64, tag = "8")]
+    pub max_history_commits: u64,
+    #[prost(uint64, tag = "9")]
+    pub max_evidence_read_bytes: u64,
+    #[prost(uint32, tag = "10")]
+    pub capture_concurrency: u32,
+    #[prost(uint32, tag = "11")]
+    pub read_concurrency: u32,
+    #[prost(uint32, tag = "12")]
+    pub maintenance_concurrency: u32,
+}
+/// A declared service target and what has been measured against it. A target
+/// is advertised as met only with enough samples and a measured value inside it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ServiceTarget {
+    #[prost(string, tag = "1")]
+    pub operation: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub target_p95_millis: u64,
+    #[prost(uint64, tag = "3")]
+    pub measured_p95_millis: u64,
+    #[prost(uint64, tag = "4")]
+    pub samples: u64,
+    #[prost(bool, tag = "5")]
+    pub met: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextHandshakeRequest {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(string, repeated, tag = "2")]
+    pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextHandshakeResponse {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(string, tag = "2")]
+    pub targets_version: ::prost::alloc::string::String,
+    /// Requested capabilities this server supports, and those it does not.
+    #[prost(string, repeated, tag = "3")]
+    pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "4")]
+    pub unsupported: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, tag = "5")]
+    pub install_profile: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "6")]
+    pub guarantees: ::prost::alloc::vec::Vec<ContextGuarantee>,
+    #[prost(string, repeated, tag = "7")]
+    pub not_guaranteed: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "8")]
+    pub limits: ::core::option::Option<ContextLimits>,
+    #[prost(message, repeated, tag = "9")]
+    pub targets: ::prost::alloc::vec::Vec<ServiceTarget>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PublishSourceRequest {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub source_id: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub content: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub idempotency_key: ::prost::alloc::string::String,
+    /// Optimistic concurrency: the revision the caller last saw, or none.
+    #[prost(string, tag = "5")]
+    pub expected_revision: ::prost::alloc::string::String,
+    #[prost(bool, tag = "6")]
+    pub expect_absent: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PublishSourceResponse {
+    #[prost(string, tag = "1")]
+    pub revision: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub digest: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub commit_seq: u64,
+    #[prost(bool, tag = "4")]
+    pub replayed: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CaptureEvent {
+    #[prost(string, tag = "1")]
+    pub producer: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub incarnation: u64,
+    #[prost(uint64, tag = "3")]
+    pub sequence: u64,
+    #[prost(uint64, tag = "4")]
+    pub source_time: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CaptureAdapter {
+    /// durable | bounded_loss | best_effort
+    #[prost(string, tag = "1")]
+    pub class: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub payload_limit_bytes: u64,
+    /// refuse | truncate_marked
+    #[prost(string, tag = "3")]
+    pub truncation: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "4")]
+    pub max_admission: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CaptureRequest {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub stream: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub adapter: ::core::option::Option<CaptureAdapter>,
+    #[prost(message, repeated, tag = "4")]
+    pub events: ::prost::alloc::vec::Vec<CaptureEvent>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CaptureOutcome {
+    /// accepted | duplicate | conflict | payload_too_large | backpressured
+    #[prost(string, tag = "1")]
+    pub kind: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub producer: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub incarnation: u64,
+    #[prost(uint64, tag = "4")]
+    pub sequence: u64,
+    #[prost(uint64, tag = "5")]
+    pub capture_pos: u64,
+    #[prost(uint64, tag = "6")]
+    pub commit_seq: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CaptureResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub outcomes: ::prost::alloc::vec::Vec<CaptureOutcome>,
+    #[prost(uint64, tag = "2")]
+    pub accepted: u64,
+    /// "producer/incarnation: after..before" for each known source gap.
+    #[prost(string, repeated, tag = "3")]
+    pub gaps: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint32, tag = "4")]
+    pub recovered: u32,
+    #[prost(uint32, tag = "5")]
+    pub lost: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadEvidenceRequest {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+    /// "digest:<sha256 hex>" (an artifact) or "source:<id>" (its current revision).
+    #[prost(string, tag = "2")]
+    pub selector: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadEvidenceResponse {
+    #[prost(string, tag = "1")]
+    pub digest: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub content: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub revision: ::prost::alloc::string::String,
+}
+/// The first message names the namespace, the declared digest and size; later
+/// messages carry only data.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StageArtifactChunk {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub digest: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StageArtifactResponse {
+    #[prost(string, tag = "1")]
+    pub digest: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub bytes: u64,
+    #[prost(uint64, tag = "3")]
+    pub commit_seq: u64,
+    #[prost(bool, tag = "4")]
+    pub already_present: bool,
+    #[prost(bool, tag = "5")]
+    pub pinned: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadArtifactRequest {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub digest: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadArtifactChunk {
+    #[prost(bytes = "vec", tag = "1")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(uint64, tag = "3")]
+    pub total: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextStatusRequest {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextOperationStats {
+    #[prost(string, tag = "1")]
+    pub operation: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub count: u64,
+    #[prost(uint64, tag = "3")]
+    pub errors: u64,
+    #[prost(uint64, tag = "4")]
+    pub p50_millis: u64,
+    #[prost(uint64, tag = "5")]
+    pub p95_millis: u64,
+    #[prost(uint64, tag = "6")]
+    pub bytes_in: u64,
+    #[prost(uint64, tag = "7")]
+    pub bytes_out: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextPool {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "2")]
+    pub limit: u32,
+    #[prost(uint32, tag = "3")]
+    pub in_flight: u32,
+    #[prost(uint64, tag = "4")]
+    pub refused: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextVisibleOperation {
+    #[prost(string, tag = "1")]
+    pub operation_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub state: ::prost::alloc::string::String,
+    /// The public reason only; private labels never leave the record.
+    #[prost(string, tag = "3")]
+    pub reason: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextStatusResponse {
+    #[prost(string, tag = "1")]
+    pub namespace: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub head_commit_seq: u64,
+    #[prost(uint32, tag = "3")]
+    pub records: u32,
+    #[prost(uint32, tag = "4")]
+    pub artifacts: u32,
+    #[prost(uint32, tag = "5")]
+    pub pinned_artifacts: u32,
+    #[prost(message, repeated, tag = "6")]
+    pub stats: ::prost::alloc::vec::Vec<ContextOperationStats>,
+    #[prost(message, repeated, tag = "7")]
+    pub pools: ::prost::alloc::vec::Vec<ContextPool>,
+    #[prost(string, repeated, tag = "8")]
+    pub recent_log: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag = "9")]
+    pub operations: ::prost::alloc::vec::Vec<ContextVisibleOperation>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum EventKind {

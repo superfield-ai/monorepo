@@ -28,7 +28,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(pos) = content.find("/// Generated client implementations.") {
                 let (messages, services) = content.split_at(pos);
                 std::fs::write(&generated_file, messages)?;
-                std::fs::write(out_dir.join("services.rs"), services)?;
+                // One file per direction, so no generated file passes the
+                // repository's navigation ceiling as the services grow;
+                // `services.rs` just includes them in the order tonic emits.
+                match services.find("/// Generated server implementations.") {
+                    Some(at) => {
+                        let (clients, servers) = services.split_at(at);
+                        std::fs::write(out_dir.join("services_client.rs"), clients)?;
+                        std::fs::write(out_dir.join("services_server.rs"), servers)?;
+                        std::fs::write(
+                            out_dir.join("services.rs"),
+                            "include!(\"services_client.rs\");\ninclude!(\"services_server.rs\");\n",
+                        )?;
+                    }
+                    None => std::fs::write(out_dir.join("services.rs"), services)?,
+                }
             }
         }
     }

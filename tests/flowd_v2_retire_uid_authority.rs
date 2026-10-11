@@ -463,6 +463,7 @@ fn test_configuration_and_deployment_isolation() {
         cache_root: PathBuf::from("/var/cache/flowd"),
         run_root: PathBuf::from("/var/run/flowd"),
         log_root: PathBuf::from("/var/log/flowd"),
+        context_root: PathBuf::from("/var/lib/flowd/context"),
         idle_timeout_secs: 0,
         revocation_listen: None,
         revocation_key_file: None,

@@ -440,3 +440,211 @@ service Flowd {
   rpc RotateCredential(RotateCredentialRequest) returns (RotateCredentialResponse);
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
 }
+// ---------------------------------------------------------------------------
+// Context service (ctx-flowd-service, docs/contextctl/architecture.md §§2, 6, 7.1)
+//
+// Same authenticated carrier as `Flowd`: the bearer credential in transport
+// metadata resolves a session on the server, which holds the actions
+// (`context.read`, `context.capture`, `context.publish`, `context.stage`,
+// `context.status`) and the namespace the session is scoped to. Nothing in a
+// request body grants authority. Failures are gRPC statuses: the message names
+// the limit or the missing action, never a body or a credential.
+// ---------------------------------------------------------------------------
+
+message ContextGuarantee {
+  string name = 1;
+  string statement = 2;
+}
+
+message ContextLimits {
+  uint32 max_namespaces = 1;
+  uint32 max_records_per_namespace = 2;
+  uint64 max_record_bytes = 3;
+  uint64 max_artifact_bytes = 4;
+  uint32 max_artifacts_per_namespace = 5;
+  uint32 max_events_per_capture = 6;
+  uint32 max_selector_bytes = 7;
+  uint64 max_history_commits = 8;
+  uint64 max_evidence_read_bytes = 9;
+  uint32 capture_concurrency = 10;
+  uint32 read_concurrency = 11;
+  uint32 maintenance_concurrency = 12;
+}
+
+// A declared service target and what has been measured against it. A target
+// is advertised as met only with enough samples and a measured value inside it.
+message ServiceTarget {
+  string operation = 1;
+  uint64 target_p95_millis = 2;
+  uint64 measured_p95_millis = 3;
+  uint64 samples = 4;
+  bool met = 5;
+}
+
+message ContextHandshakeRequest {
+  uint32 protocol_version = 1;
+  repeated string capabilities = 2;
+}
+
+message ContextHandshakeResponse {
+  uint32 protocol_version = 1;
+  string targets_version = 2;
+  // Requested capabilities this server supports, and those it does not.
+  repeated string capabilities = 3;
+  repeated string unsupported = 4;
+  string install_profile = 5;
+  repeated ContextGuarantee guarantees = 6;
+  repeated string not_guaranteed = 7;
+  ContextLimits limits = 8;
+  repeated ServiceTarget targets = 9;
+}
+
+message PublishSourceRequest {
+  string namespace = 1;
+  string source_id = 2;
+  bytes content = 3;
+  string idempotency_key = 4;
+  // Optimistic concurrency: the revision the caller last saw, or none.
+  string expected_revision = 5;
+  bool expect_absent = 6;
+}
+
+message PublishSourceResponse {
+  string revision = 1;
+  string digest = 2;
+  uint64 commit_seq = 3;
+  bool replayed = 4;
+}
+
+message CaptureEvent {
+  string producer = 1;
+  uint64 incarnation = 2;
+  uint64 sequence = 3;
+  uint64 source_time = 4;
+  bytes payload = 5;
+}
+
+message CaptureAdapter {
+  // durable | bounded_loss | best_effort
+  string class = 1;
+  uint64 payload_limit_bytes = 2;
+  // refuse | truncate_marked
+  string truncation = 3;
+  uint32 max_admission = 4;
+}
+
+message CaptureRequest {
+  string namespace = 1;
+  string stream = 2;
+  CaptureAdapter adapter = 3;
+  repeated CaptureEvent events = 4;
+}
+
+message CaptureOutcome {
+  // accepted | duplicate | conflict | payload_too_large | backpressured
+  string kind = 1;
+  string producer = 2;
+  uint64 incarnation = 3;
+  uint64 sequence = 4;
+  uint64 capture_pos = 5;
+  uint64 commit_seq = 6;
+}
+
+message CaptureResponse {
+  repeated CaptureOutcome outcomes = 1;
+  uint64 accepted = 2;
+  // "producer/incarnation: after..before" for each known source gap.
+  repeated string gaps = 3;
+  uint32 recovered = 4;
+  uint32 lost = 5;
+}
+
+message ReadEvidenceRequest {
+  string namespace = 1;
+  // "digest:<sha256 hex>" (an artifact) or "source:<id>" (its current revision).
+  string selector = 2;
+}
+
+message ReadEvidenceResponse {
+  string digest = 1;
+  bytes content = 2;
+  string revision = 3;
+}
+
+// The first message names the namespace, the declared digest and size; later
+// messages carry only data.
+message StageArtifactChunk {
+  string namespace = 1;
+  string digest = 2;
+  uint64 size = 3;
+  bytes data = 4;
+}
+
+message StageArtifactResponse {
+  string digest = 1;
+  uint64 bytes = 2;
+  uint64 commit_seq = 3;
+  bool already_present = 4;
+  bool pinned = 5;
+}
+
+message ReadArtifactRequest {
+  string namespace = 1;
+  string digest = 2;
+}
+
+message ReadArtifactChunk {
+  bytes data = 1;
+  uint64 offset = 2;
+  uint64 total = 3;
+}
+
+message ContextStatusRequest {
+  string namespace = 1;
+}
+
+message ContextOperationStats {
+  string operation = 1;
+  uint64 count = 2;
+  uint64 errors = 3;
+  uint64 p50_millis = 4;
+  uint64 p95_millis = 5;
+  uint64 bytes_in = 6;
+  uint64 bytes_out = 7;
+}
+
+message ContextPool {
+  string name = 1;
+  uint32 limit = 2;
+  uint32 in_flight = 3;
+  uint64 refused = 4;
+}
+
+message ContextVisibleOperation {
+  string operation_id = 1;
+  string state = 2;
+  // The public reason only; private labels never leave the record.
+  string reason = 3;
+}
+
+message ContextStatusResponse {
+  string namespace = 1;
+  uint64 head_commit_seq = 2;
+  uint32 records = 3;
+  uint32 artifacts = 4;
+  uint32 pinned_artifacts = 5;
+  repeated ContextOperationStats stats = 6;
+  repeated ContextPool pools = 7;
+  repeated string recent_log = 8;
+  repeated ContextVisibleOperation operations = 9;
+}
+
+service ContextService {
+  rpc Handshake(ContextHandshakeRequest) returns (ContextHandshakeResponse);
+  rpc PublishSource(PublishSourceRequest) returns (PublishSourceResponse);
+  rpc Capture(CaptureRequest) returns (CaptureResponse);
+  rpc ReadEvidence(ReadEvidenceRequest) returns (ReadEvidenceResponse);
+  rpc StageArtifact(stream StageArtifactChunk) returns (StageArtifactResponse);
+  rpc ReadArtifact(ReadArtifactRequest) returns (stream ReadArtifactChunk);
+  rpc Status(ContextStatusRequest) returns (ContextStatusResponse);
+}

@@ -546,6 +546,7 @@ dependencies = [
 name = "forge-flowd"
 version = "0.2.1"
 dependencies = [
+ "contextctl",
  "flowd-authority",
  "flowd-watchdog",
  "forge-ci",
