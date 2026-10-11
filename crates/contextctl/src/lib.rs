@@ -26,6 +26,7 @@ mod digest;
 pub mod freshness;
 mod manifest;
 mod policy;
+pub mod purge;
 mod request;
 pub mod schema;
 mod source;

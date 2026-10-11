@@ -258,6 +258,20 @@ pub struct Projection {
 pub struct ProjectionState {
     pub projection: Projection,
     pub incorporated: BTreeSet<String>,
+    /// What the projection was built from. A purge of any source it depends on
+    /// withdraws it (`ctx-purge-withdrawal`); freshness validates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<crate::freshness::DependencyCertificate>,
+}
+
+impl ProjectionState {
+    pub fn with_certificate(
+        mut self,
+        certificate: crate::freshness::DependencyCertificate,
+    ) -> Self {
+        self.certificate = Some(certificate);
+        self
+    }
 }
 
 pub fn content_digest(content: &str) -> String {
@@ -323,6 +337,7 @@ pub fn assemble(
     Ok(ProjectionState {
         projection,
         incorporated: BTreeSet::new(),
+        certificate: None,
     })
 }
 
@@ -685,6 +700,7 @@ pub fn apply(
     Ok(ProjectionState {
         projection: accepted,
         incorporated,
+        certificate: state.certificate.clone(),
     })
 }
 
@@ -1002,5 +1018,6 @@ pub fn migrate(
     Ok(ProjectionState {
         projection: migrated,
         incorporated: state.incorporated.clone(),
+        certificate: state.certificate.clone(),
     })
 }

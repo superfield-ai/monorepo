@@ -355,7 +355,7 @@ fn a_purged_or_missing_exact_revision_is_not_current_and_the_two_are_told_apart(
             CommitRequest {
                 principal: "test".into(),
                 request_digest: "purge".into(),
-                purge_markers: vec!["sources/doc/revisions/r1.jsonl".into()],
+                purge_markers: vec![store.path_marker("sources/doc/revisions/r1.jsonl")],
                 ..CommitRequest::default()
             },
         )
@@ -716,7 +716,7 @@ fn historical_reads_return_retained_content_under_current_access_and_retention()
             CommitRequest {
                 principal: "test".into(),
                 request_digest: "purge-r1".into(),
-                purge_markers: vec![old.relative()],
+                purge_markers: vec![store.path_marker(&old.relative())],
                 ..CommitRequest::default()
             },
         )

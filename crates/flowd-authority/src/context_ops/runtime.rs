@@ -1172,6 +1172,34 @@ impl ContextOperationRuntime {
         Ok(CancelReply::Fenced { fence, was })
     }
 
+    /// Cancel every non-terminal operation of `namespace` for which `matches`
+    /// holds, each through [`cancel_operation`]: one whose publication already
+    /// committed is completed from its receipt rather than undone, the rest get
+    /// a durable fence. A purge uses this to fence source-backed operations
+    /// before it acknowledges.
+    pub fn fence_matching(
+        &self,
+        namespace: &str,
+        matches: &dyn Fn(&OperationRecord) -> bool,
+        lookup_receipt: &dyn Fn(OperationId) -> Option<String>,
+        now: u64,
+    ) -> RuntimeResult<Vec<(OperationId, CancelReply)>> {
+        let ids: Vec<OperationId> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .operations
+                .values()
+                .filter(|r| r.namespace == namespace && !r.state.is_terminal() && matches(r))
+                .map(|r| r.operation_id)
+                .collect()
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push((id, self.cancel_operation(id, &|| lookup_receipt(id), now)?));
+        }
+        Ok(out)
+    }
+
     /// Complete an operation from a publication receipt found in the knowledge
     /// store: the recovery path for a crash between the commit and the
     /// runtime's own record of it. Idempotent.

@@ -430,21 +430,35 @@ impl CandidateStore {
         self.dir.join(format!("{digest}.bin"))
     }
 
-    fn meta_path(&self, digest: &str, fence: u64) -> PathBuf {
-        self.dir.join(format!("{digest}.fence-{fence}.json"))
+    /// Keyed by the operation as well as the fence: two operations whose
+    /// outputs happen to be identical under the same fence number are two
+    /// candidates, and neither may overwrite the other's record.
+    fn meta_path(&self, digest: &str, operation: OperationId, fence: u64) -> PathBuf {
+        self.dir
+            .join(format!("{digest}.fence-{fence}.op-{operation}.json"))
     }
 
     fn retain(&self, output: &[u8], candidate: &RetainedCandidate) -> std::io::Result<()> {
         let bytes = self.bytes_path(&candidate.digest);
         write_atomic(&bytes, output)?;
         write_atomic(
-            &self.meta_path(&candidate.digest, candidate.envelope.fence),
+            &self.meta_path(
+                &candidate.digest,
+                candidate.envelope.operation_id,
+                candidate.envelope.fence,
+            ),
             &serde_json::to_vec_pretty(candidate).map_err(std::io::Error::other)?,
         )
     }
 
-    fn discard(&self, candidate: &RetainedCandidate) {
-        let _ = std::fs::remove_file(self.meta_path(&candidate.digest, candidate.envelope.fence));
+    /// Remove a retained candidate. Its bytes go with it unless another
+    /// submission still names them.
+    pub fn discard(&self, candidate: &RetainedCandidate) {
+        let _ = std::fs::remove_file(self.meta_path(
+            &candidate.digest,
+            candidate.envelope.operation_id,
+            candidate.envelope.fence,
+        ));
         // The bytes are content-addressed; drop them only if no other
         // submission still names them.
         let still_named = std::fs::read_dir(&self.dir)
@@ -467,9 +481,33 @@ impl CandidateStore {
         (sha256_hex(&bytes) == digest).then_some(bytes)
     }
 
-    /// The retained record for a digest submitted under `fence`.
-    pub fn record(&self, digest: &str, fence: u64) -> Option<RetainedCandidate> {
-        let text = std::fs::read(self.meta_path(digest, fence)).ok()?;
+    /// Every retained candidate record.
+    pub fn list(&self) -> Vec<RetainedCandidate> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.contains(".fence-") && name.ends_with(".json") {
+                    if let Ok(text) = std::fs::read(e.path()) {
+                        if let Ok(c) = serde_json::from_slice::<RetainedCandidate>(&text) {
+                            out.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| (&a.digest, a.envelope.fence).cmp(&(&b.digest, b.envelope.fence)));
+        out
+    }
+
+    /// The retained record for a digest `operation` submitted under `fence`.
+    pub fn record(
+        &self,
+        digest: &str,
+        operation: OperationId,
+        fence: u64,
+    ) -> Option<RetainedCandidate> {
+        let text = std::fs::read(self.meta_path(digest, operation, fence)).ok()?;
         serde_json::from_slice(&text).ok()
     }
 }
@@ -500,6 +538,8 @@ pub enum RunError {
     NotRunning(String),
     /// An input the plan step does not name.
     UngrantedInput(String),
+    /// An input was withdrawn by a purge; the step was not started.
+    InputWithdrawn,
 }
 
 impl std::fmt::Display for RunError {
@@ -518,6 +558,9 @@ impl std::fmt::Display for RunError {
             ),
             RunError::NotRunning(why) => write!(f, "operation is not running a step: {why}"),
             RunError::UngrantedInput(n) => write!(f, "input {n:?} is not one the plan step grants"),
+            RunError::InputWithdrawn => {
+                write!(f, "an input has been withdrawn; the step was not started")
+            }
         }
     }
 }
@@ -559,6 +602,9 @@ pub struct StepRunner<'a> {
     pub runtime: &'a ContextOperationRuntime,
     pub store: &'a CandidateStore,
     pub policy: &'a GrantPolicy,
+    /// Whether an input's digest has been withdrawn by a purge: a step is not
+    /// started on withdrawn content.
+    pub withdrawn: Option<&'a dyn Fn(&str) -> bool>,
     /// How long, after cancelling, a runner waits for a cooperative executor
     /// before abandoning it.
     pub grace: Duration,
@@ -574,6 +620,7 @@ impl<'a> StepRunner<'a> {
             runtime,
             store,
             policy,
+            withdrawn: None,
             grace: Duration::from_millis(500),
         }
     }
@@ -625,6 +672,11 @@ impl<'a> StepRunner<'a> {
             .map_err(RunError::Grant)?;
         if let Some(extra) = inputs.iter().find(|i| !plan_step.inputs.contains(&i.name)) {
             return Err(RunError::UngrantedInput(extra.name.clone()));
+        }
+        if let Some(withdrawn) = self.withdrawn {
+            if inputs.iter().any(|i| withdrawn(&sha256_hex(&i.bytes))) {
+                return Err(RunError::InputWithdrawn);
+            }
         }
         let envelope = InputEnvelope::build(
             id,
