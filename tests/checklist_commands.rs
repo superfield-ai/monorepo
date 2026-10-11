@@ -3,7 +3,7 @@
 //! and `show-checklist` — dispatched the same way `cli_dispatch.rs` dispatches
 //! everything else, straight through `execute_command`.
 
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 fn add_group(db: &mut Database, feature: &str, group: &str, ordering: ChecklistOrdering) {

@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 use forge_core::config::{

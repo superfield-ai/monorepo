@@ -5,7 +5,7 @@
 //! (real `forgectl` subprocess) proof of the same mechanism, including the
 //! `FORGECTL_CAPS=all` defeat test the feature's own test plan names first.
 
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 fn push_config(remote: &str) -> forge_flowd::config::PushConfig {

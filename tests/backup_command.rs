@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 /// A throwaway directory: a git repo to stand in, and room for a plan store
 /// beside it. Nothing here ever touches this project's own repo or its plan.

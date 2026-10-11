@@ -90,3 +90,50 @@ fn oversized_entrypoints_delegate_to_named_domains() {
     }
     assert!(root.join("workctl/src/flow_engine.rs").is_file());
 }
+
+/// `forgectl-tests-fewer-binaries`: `autotests = false` means a test file
+/// that is not declared as a module of one of the three test executables
+/// never runs. This refuses that silently-dropped file, and a file declared
+/// twice.
+#[test]
+fn every_integration_test_file_is_a_module_of_exactly_one_test_executable() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(
+        manifest.contains("autotests = false"),
+        "Cargo.toml must keep autotests = false, or every tests/*.rs becomes its own 200 MB \
+         executable again"
+    );
+    let mains = ["binary_tests.rs", "library_tests.rs", "docs_tests.rs"];
+    let mut declared: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for main in mains {
+        let text = std::fs::read_to_string(root.join("tests").join(main)).unwrap();
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("#[path = \"") {
+                if let Some(file) = rest.strip_suffix("\"]") {
+                    *declared.entry(file.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut missing = Vec::new();
+    let mut doubled = Vec::new();
+    for entry in std::fs::read_dir(root.join("tests")).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".rs") || mains.contains(&name.as_str()) {
+            continue;
+        }
+        match declared.get(&name).copied().unwrap_or(0) {
+            0 => missing.push(name),
+            1 => {}
+            _ => doubled.push(name),
+        }
+    }
+    missing.sort();
+    doubled.sort();
+    assert!(
+        missing.is_empty() && doubled.is_empty(),
+        "tests/*.rs not declared in exactly one of {mains:?}: missing {missing:?}, doubled \
+         {doubled:?}; add `#[path = \"<file>\"] mod <stem>;` to the right executable"
+    );
+}

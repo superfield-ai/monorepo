@@ -19,6 +19,23 @@ debug = "line-tables-only"
 name = "forgectl"
 version = "0.2.1"
 edition = "2021"
+# `forgectl-tests-fewer-binaries`: tests/*.rs are modules of three test
+# executables (binary, library, docs), not one executable each — 71 files
+# were 71 copies of the library. `tests/source_layout.rs` refuses a file
+# that is not registered in one of the three.
+autotests = false
+
+[[test]]
+name = "binary"
+path = "tests/binary_tests.rs"
+
+[[test]]
+name = "library"
+path = "tests/library_tests.rs"
+
+[[test]]
+name = "docs"
+path = "tests/docs_tests.rs"
 
 [lib]
 name = "forgectl"

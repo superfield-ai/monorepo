@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 use support::lib_helpers::{seed_passing_run, start_scratch_flowd_granting, xdg_config_home_for};
 
 const EXIT_CAPABILITY: i32 = 3;

@@ -6,7 +6,7 @@
 //! it is sent: nothing in this file creates a tag, pushes anywhere, or touches
 //! a real flowd.
 
-mod support;
+use crate::support;
 use forge_core::bound::wire;
 use support::lib_helpers::*;
 

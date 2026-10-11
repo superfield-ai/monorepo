@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 /// Exit code for a save that was refused: somebody else got there first, or
 /// the checkout was restored underneath the command. Re-running is the fix.

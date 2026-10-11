@@ -13,8 +13,7 @@
 //! git config point at `CARGO_BIN_EXE_forgectl` without this file ever having
 //! to set it up by hand).
 
-#[path = "support/multinode.rs"]
-mod multinode;
+use crate::multinode;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-mod support;
+use crate::support;
 
 /// Exit code for a capability refusal, from `forge_core::exit::EXIT_CAPABILITY`.
 /// Repeated as a literal on purpose: 3 is the part callers depend on.

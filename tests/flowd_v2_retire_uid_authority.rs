@@ -1,5 +1,3 @@
-mod support;
-
 use forge_core::bound::wire::{self, GateRequest, GateResponse, RunStepRequest, RunStepResponse};
 use forge_core::config::DEFAULT_FLOWD_INSTALLATION;
 use forge_flowd::config::{validate_flowd_config, FlowdConfig, LegacyListenerMode, PushConfig};

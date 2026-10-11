@@ -6,7 +6,7 @@
 //! Every test runs against a real in-process flowd, a throwaway repo, and a
 //! throwaway bare remote. Nothing here touches the operator's flowd.
 
-mod support;
+use crate::support;
 use support::lib_helpers::*;
 
 fn push_config(remote: &str, key: &str) -> forge_flowd::config::PushConfig {

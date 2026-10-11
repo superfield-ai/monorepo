@@ -1,5 +1,3 @@
-mod support;
-
 use forge_core::config::{DEFAULT_FLOWD_ENDPOINT, DEFAULT_FLOWD_INSTALLATION};
 use forge_flowd::config::{validate_flowd_config, FlowdConfig, LegacyListenerMode};
 use forge_flowd::proto_grpc::{

@@ -27,7 +27,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-mod support;
+use crate::support;
 
 /// The script under test, resolved from this file: `cargo test` promises
 /// nothing about the directory it runs us from.

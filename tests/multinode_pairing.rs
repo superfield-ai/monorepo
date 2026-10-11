@@ -19,8 +19,7 @@
 //! feature does not itself build — the same substitution `claim_ack`'s
 //! tests already make for the same reason.
 
-#[path = "support/multinode.rs"]
-mod multinode;
+use crate::multinode;
 
 use std::io::{BufRead, BufReader};
 use std::sync::mpsc;
