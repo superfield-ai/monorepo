@@ -29,14 +29,27 @@
 
 use crate::digest::sha256_hex;
 use crate::schema::{ProducerId, StreamId};
-use crate::store::{CommitRequest, NamespaceStore, StoreError};
+use crate::store::{CommitRequest, IdempotencyKey, NamespaceStore, StoreError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Events per segment file before a new one is started.
 pub const SEGMENT_EVENTS: u64 = 1_000;
+
+fn idempotency_key(epoch: u64, stream: &StreamId, capture_pos: u64) -> IdempotencyKey {
+    IdempotencyKey {
+        epoch,
+        key: format!("capture/{stream}/{capture_pos}"),
+    }
+}
+
+/// The digest the capture records for a payload (hex SHA-256), for callers
+/// that need to compare a delivery's `source_digest` with what they offered.
+pub fn source_digest(payload: &[u8]) -> String {
+    sha256_hex(payload)
+}
 
 /// Producer identity, session incarnation and producer sequence: the event's
 /// name, and evidence of source ordering.
@@ -145,6 +158,8 @@ pub struct Coverage {
 
 #[derive(Debug)]
 pub enum CaptureError {
+    /// An earlier capture failed part-way; reopen the stream.
+    NeedsReopen,
     Store(StoreError),
     Io(std::io::Error),
     Corrupt(String),
@@ -153,6 +168,10 @@ pub enum CaptureError {
 impl std::fmt::Display for CaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            CaptureError::NeedsReopen => write!(
+                f,
+                "a previous capture failed part-way: reopen the stream so the event is recovered or listed as lost"
+            ),
             CaptureError::Store(e) => write!(f, "store: {e}"),
             CaptureError::Io(e) => write!(f, "io: {e}"),
             CaptureError::Corrupt(why) => write!(f, "corrupt capture segment: {why}"),
@@ -183,6 +202,9 @@ enum Line {
         bytes: u64,
         truncated: bool,
         full_digest: Option<String>,
+        /// The store epoch the commit's idempotency key was issued under, so
+        /// recovery can ask the store whether this commit happened.
+        epoch: u64,
     },
     Committed {
         capture_pos: u64,
@@ -194,6 +216,18 @@ enum Line {
 struct Entry {
     positions: Positions,
     digest: String,
+    /// The digest of the full payload when the stored one was truncated.
+    full_digest: Option<String>,
+}
+
+/// An accepted line with no acknowledgement yet, found on replay.
+struct Pending {
+    event: EventId,
+    digest: String,
+    truncated: bool,
+    source_time: u64,
+    full_digest: Option<String>,
+    epoch: u64,
 }
 
 /// A stream opened against a namespace store.
@@ -205,8 +239,12 @@ pub struct CaptureStream<'s> {
     index: BTreeMap<EventId, Entry>,
     next_pos: u64,
     last_commit_seq: u64,
-    last_seq: BTreeMap<(ProducerId, u64), u64>,
-    gaps: Vec<SequenceGap>,
+    /// Every producer sequence seen per incarnation; gaps are derived from it,
+    /// so a late event that fills a hole closes it.
+    seen: BTreeMap<(ProducerId, u64), BTreeSet<u64>>,
+    /// Set once a store or I/O error leaves an event half-accepted: the stream
+    /// must be reopened (which recovers or reports it) before it is used again.
+    needs_reopen: bool,
     truncated: Vec<EventId>,
     recovered: Vec<EventId>,
     lost: Vec<EventId>,
@@ -234,8 +272,8 @@ impl<'s> CaptureStream<'s> {
             index: BTreeMap::new(),
             next_pos: 1,
             last_commit_seq: 0,
-            last_seq: BTreeMap::new(),
-            gaps: Vec::new(),
+            seen: BTreeMap::new(),
+            needs_reopen: false,
             truncated: Vec::new(),
             recovered: Vec::new(),
             lost: Vec::new(),
@@ -250,11 +288,43 @@ impl<'s> CaptureStream<'s> {
             adapter: self.adapter.clone(),
             accepted: self.next_pos - 1,
             last_commit_seq: self.last_commit_seq,
-            gaps: self.gaps.clone(),
+            gaps: self.gaps(),
             truncated: self.truncated.clone(),
             recovered: self.recovered.clone(),
             lost: self.lost.clone(),
         }
+    }
+
+    /// The idempotency epoch capture commits are keyed under: the store's
+    /// current one, issuing the first if none exists yet.
+    fn epoch(&self) -> u64 {
+        match self.store.current_epoch() {
+            0 => self.store.issue_epoch(),
+            e => e,
+        }
+    }
+
+    /// Holes in what each producer incarnation delivered, between its lowest
+    /// and highest sequence seen. A late event that fills one removes it.
+    pub fn gaps(&self) -> Vec<SequenceGap> {
+        let mut out = Vec::new();
+        for ((producer, incarnation), seqs) in &self.seen {
+            let mut prev: Option<u64> = None;
+            for &n in seqs {
+                if let Some(p) = prev {
+                    if n > p + 1 {
+                        out.push(SequenceGap {
+                            producer: producer.clone(),
+                            incarnation: *incarnation,
+                            after: p,
+                            before: n,
+                        });
+                    }
+                }
+                prev = Some(n);
+            }
+        }
+        out
     }
 
     /// The positions an identity holds, if it was accepted.
@@ -273,8 +343,10 @@ impl<'s> CaptureStream<'s> {
     }
 
     fn segment_for(&self, capture_pos: u64) -> PathBuf {
-        self.dir
-            .join(format!("{:06}.jsonl", (capture_pos - 1) / SEGMENT_EVENTS + 1))
+        self.dir.join(format!(
+            "{:06}.jsonl",
+            (capture_pos - 1) / SEGMENT_EVENTS + 1
+        ))
     }
 
     fn append(&self, path: &Path, line: &Line) -> Result<(), CaptureError> {
@@ -291,8 +363,7 @@ impl<'s> CaptureStream<'s> {
     }
 
     fn replay(&mut self) -> Result<(), CaptureError> {
-        #[allow(clippy::type_complexity)]
-        let mut pending: BTreeMap<u64, (EventId, String, bool, u64)> = BTreeMap::new();
+        let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
         for file in self.segment_files()? {
             let text = std::fs::read_to_string(&file)?;
             for (n, raw) in text.lines().enumerate() {
@@ -309,35 +380,39 @@ impl<'s> CaptureStream<'s> {
                         digest,
                         truncated,
                         source_time,
+                        full_digest,
+                        epoch,
                         ..
                     } => {
-                        self.note_sequence(&event);
-                        if truncated {
-                            self.truncated.push(event.clone());
-                        }
-                        pending.insert(capture_pos, (event, digest, truncated, source_time));
+                        pending.insert(
+                            capture_pos,
+                            Pending {
+                                event,
+                                digest,
+                                truncated,
+                                source_time,
+                                full_digest,
+                                epoch,
+                            },
+                        );
                         self.next_pos = self.next_pos.max(capture_pos + 1);
                     }
                     Line::Committed {
                         capture_pos,
                         commit_seq,
                     } => {
-                        let Some((event, digest, _, _)) = pending.remove(&capture_pos) else {
+                        let Some(p) = pending.remove(&capture_pos) else {
                             return Err(CaptureError::Corrupt(format!(
                                 "{}:{}: committed capture position {capture_pos} was never accepted",
                                 file.display(),
                                 n + 1
                             )));
                         };
-                        self.last_commit_seq = self.last_commit_seq.max(commit_seq);
-                        self.index.insert(
-                            event,
-                            Entry {
-                                positions: Positions {
-                                    capture_pos,
-                                    commit_seq,
-                                },
-                                digest,
+                        self.admit(
+                            p,
+                            Positions {
+                                capture_pos,
+                                commit_seq,
                             },
                         );
                     }
@@ -345,19 +420,25 @@ impl<'s> CaptureStream<'s> {
             }
         }
         // Accepted, never acknowledged: the process died between the two
-        // lines. The payload is in the store's artifacts if the commit went
-        // through or was staged; commit it now, or say it is lost.
-        for (capture_pos, (event, digest, truncated, source_time)) in pending {
-            let present = crate::schema::Digest::new(digest.clone())
+        // lines. Ask the store whether the commit happened (its idempotency
+        // result for this position); if it did, acknowledge it now. If it did
+        // not, the payload was never durable: the loss is listed, not hidden.
+        for (capture_pos, p) in pending {
+            let key = idempotency_key(p.epoch, &self.stream, capture_pos);
+            let commit_seq = if let Some(saved) = self.store.idempotency_result(&key) {
+                saved.commit_seq
+            } else if crate::schema::Digest::new(p.digest.clone())
                 .ok()
                 .and_then(|d| self.store.read_artifact(&d).ok().flatten())
-                .is_some();
-            if !present {
-                self.lost.push(event);
+                .is_some()
+            {
+                // The key's epoch is gone but the payload is durable: commit
+                // the capture record again under the current epoch.
+                self.commit_event(&p, capture_pos, self.epoch(), true)?
+            } else {
+                self.lost.push(p.event);
                 continue;
-            }
-            let commit_seq =
-                self.commit_event(&event, capture_pos, &digest, truncated, source_time, true)?;
+            };
             self.append(
                 &self.segment_for(capture_pos),
                 &Line::Committed {
@@ -365,14 +446,12 @@ impl<'s> CaptureStream<'s> {
                     commit_seq,
                 },
             )?;
-            self.index.insert(
-                event.clone(),
-                Entry {
-                    positions: Positions {
-                        capture_pos,
-                        commit_seq,
-                    },
-                    digest,
+            let event = p.event.clone();
+            self.admit(
+                p,
+                Positions {
+                    capture_pos,
+                    commit_seq,
                 },
             );
             self.recovered.push(event);
@@ -380,37 +459,35 @@ impl<'s> CaptureStream<'s> {
         Ok(())
     }
 
-    fn note_sequence(&mut self, id: &EventId) {
-        let key = (id.producer.clone(), id.incarnation);
-        match self.last_seq.get(&key).copied() {
-            Some(last) if id.sequence > last + 1 => {
-                self.gaps.push(SequenceGap {
-                    producer: id.producer.clone(),
-                    incarnation: id.incarnation,
-                    after: last,
-                    before: id.sequence,
-                });
-                self.last_seq.insert(key, id.sequence);
-            }
-            Some(last) if id.sequence > last => {
-                self.last_seq.insert(key, id.sequence);
-            }
-            // A late event (sequence at or below the last seen) is accepted at
-            // a later capture position; it closes no gap and opens none.
-            Some(_) => {}
-            None => {
-                self.last_seq.insert(key, id.sequence);
-            }
+    /// Record an acknowledged event in the in-memory view.
+    fn admit(&mut self, p: Pending, positions: Positions) {
+        self.note_sequence(&p.event);
+        if p.truncated {
+            self.truncated.push(p.event.clone());
         }
+        self.last_commit_seq = self.last_commit_seq.max(positions.commit_seq);
+        self.index.insert(
+            p.event,
+            Entry {
+                positions,
+                digest: p.digest,
+                full_digest: p.full_digest,
+            },
+        );
+    }
+
+    fn note_sequence(&mut self, id: &EventId) {
+        self.seen
+            .entry((id.producer.clone(), id.incarnation))
+            .or_default()
+            .insert(id.sequence);
     }
 
     fn commit_event(
         &self,
-        event: &EventId,
+        p: &Pending,
         capture_pos: u64,
-        digest: &str,
-        truncated: bool,
-        source_time: u64,
+        epoch: u64,
         recovered: bool,
     ) -> Result<u64, CaptureError> {
         let tx = self.store.begin()?;
@@ -418,17 +495,18 @@ impl<'s> CaptureStream<'s> {
             tx,
             CommitRequest {
                 principal: format!("capture:{}", self.stream),
+                idempotency: Some(idempotency_key(epoch, &self.stream, capture_pos)),
                 request_digest: sha256_hex(
-                    format!("{}:{capture_pos}:{digest}", self.stream).as_bytes(),
+                    format!("{}:{capture_pos}:{}", self.stream, p.digest).as_bytes(),
                 ),
                 events: vec![serde_json::json!({
                     "kind": "capture",
                     "stream": self.stream.to_string(),
-                    "event": event,
+                    "event": p.event,
                     "capture_pos": capture_pos,
-                    "payload_digest": digest,
-                    "truncated": truncated,
-                    "source_time": source_time,
+                    "payload_digest": p.digest,
+                    "truncated": p.truncated,
+                    "source_time": p.source_time,
                     "recovered": recovered,
                 })],
                 result: serde_json::json!({ "capture_pos": capture_pos }),
@@ -438,16 +516,36 @@ impl<'s> CaptureStream<'s> {
         Ok(ack.commit_seq)
     }
 
-    /// Capture one event.
+    /// Capture one event. An `Err` means the event may be half-accepted: the
+    /// stream refuses further use until it is reopened, and reopening
+    /// acknowledges it (listed as recovered) or lists it as lost.
     pub fn capture(&mut self, input: EventInput) -> Result<Outcome, CaptureError> {
+        if self.needs_reopen {
+            return Err(CaptureError::NeedsReopen);
+        }
+        let result = self.capture_inner(input);
+        if result.is_err() {
+            self.needs_reopen = true;
+        }
+        result
+    }
+
+    fn capture_inner(&mut self, input: EventInput) -> Result<Outcome, CaptureError> {
         let offered_digest = sha256_hex(&input.payload);
         if let Some(existing) = self.index.get(&input.id) {
-            return Ok(if existing.digest == offered_digest {
+            // A truncated event is identified by the digest of the full bytes
+            // it was offered with, so the same offer is still a duplicate.
+            let same = existing.digest == offered_digest
+                || existing.full_digest.as_deref() == Some(offered_digest.as_str());
+            return Ok(if same {
                 Outcome::Duplicate(existing.positions)
             } else {
                 Outcome::Conflict {
                     id: input.id,
-                    stored_digest: existing.digest.clone(),
+                    stored_digest: existing
+                        .full_digest
+                        .clone()
+                        .unwrap_or_else(|| existing.digest.clone()),
                     offered_digest,
                 }
             });
@@ -474,16 +572,18 @@ impl<'s> CaptureStream<'s> {
         let stored_digest = sha256_hex(&bytes);
         let capture_pos = self.next_pos;
         self.next_pos += 1;
-        self.note_sequence(&input.id);
-        if truncated {
-            self.truncated.push(input.id.clone());
-        }
-        // 1. Payload into the store's artifacts and the accept line, so a
-        //    death from here on leaves something `open` can recover.
-        let mut tx = self.store.begin()?;
-        self.store.stage_artifact(&mut tx, &bytes)?;
-        // The artifact becomes durable with this commit, which also assigns
-        // the namespace commit position.
+        let epoch = self.epoch();
+        let pending = Pending {
+            event: input.id.clone(),
+            digest: stored_digest.clone(),
+            truncated,
+            source_time: input.source_time,
+            full_digest: full_digest.clone(),
+            epoch,
+        };
+        // 1. The accept line first, so a death from here on leaves something
+        //    `open` can recover or report; then the payload and the record in
+        //    one store commit, which assigns the namespace commit position.
         let segment = self.segment_for(capture_pos);
         self.append(
             &segment,
@@ -495,21 +595,25 @@ impl<'s> CaptureStream<'s> {
                 bytes: bytes.len() as u64,
                 truncated,
                 full_digest,
+                epoch,
             },
         )?;
+        let mut tx = self.store.begin()?;
+        self.store.stage_artifact(&mut tx, &bytes)?;
         let ack = self.store.commit(
             tx,
             CommitRequest {
                 principal: format!("capture:{}", self.stream),
+                idempotency: Some(idempotency_key(epoch, &self.stream, capture_pos)),
                 request_digest: sha256_hex(
                     format!("{}:{capture_pos}:{stored_digest}", self.stream).as_bytes(),
                 ),
                 events: vec![serde_json::json!({
                     "kind": "capture",
                     "stream": self.stream.to_string(),
-                    "event": input.id,
+                    "event": pending.event,
                     "capture_pos": capture_pos,
-                    "payload_digest": stored_digest,
+                    "payload_digest": pending.digest,
                     "truncated": truncated,
                     "source_time": input.source_time,
                     "recovered": false,
@@ -530,14 +634,7 @@ impl<'s> CaptureStream<'s> {
             capture_pos,
             commit_seq: ack.commit_seq,
         };
-        self.last_commit_seq = ack.commit_seq;
-        self.index.insert(
-            input.id,
-            Entry {
-                positions,
-                digest: stored_digest,
-            },
-        );
+        self.admit(pending, positions);
         Ok(Outcome::Accepted(positions))
     }
 
@@ -591,7 +688,8 @@ impl<'s> CaptureStream<'s> {
                 "capture_pos": entry.positions.capture_pos,
                 "commit_seq": entry.positions.commit_seq,
                 "payload_digest": entry.digest,
-                "truncated": self.truncated.contains(id),
+                "truncated": entry.full_digest.is_some(),
+                "source_digest": entry.full_digest.clone().unwrap_or_else(|| entry.digest.clone()),
                 "payload_hex": payload.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             });
             body.push_str(&line.to_string());
@@ -600,6 +698,11 @@ impl<'s> CaptureStream<'s> {
                 event: id.clone(),
                 capture_pos: entry.positions.capture_pos,
                 payload_digest: entry.digest.clone(),
+                source_digest: entry
+                    .full_digest
+                    .clone()
+                    .unwrap_or_else(|| entry.digest.clone()),
+                truncated: entry.full_digest.is_some(),
             });
         }
         std::fs::write(path, body.as_bytes())?;
@@ -619,7 +722,13 @@ impl<'s> CaptureStream<'s> {
 pub struct DeliveredEvent {
     pub event: EventId,
     pub capture_pos: u64,
+    /// The digest of the bytes stored (and delivered).
     pub payload_digest: String,
+    /// The digest of the bytes the producer offered: equal to the stored one
+    /// unless the payload was truncated, when it is the evidence of what the
+    /// delivery does not contain.
+    pub source_digest: String,
+    pub truncated: bool,
 }
 
 /// One event a delivery had to leave out, and why.

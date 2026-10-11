@@ -941,6 +941,34 @@ grant the policy permits can. Not shipped here: wiring these decisions into
 the publication transaction and the service surface (`ctx-operation-publication`,
 `ctx-flowd-service`) and the purge barrier (`ctx-purge-withdrawal`).
 
+Shipped by `ctx-capture-streams` (2026-10-11): the capture stream of §8.1 as
+[`contextctl::capture`](../../crates/contextctl/src/capture.rs). An event is
+named by producer, session incarnation and producer sequence. On acceptance it
+takes two separately assigned positions: a dense **capture position** within its
+stream and the **namespace commit position** of the store commit that made it
+durable. Offering an identity again with the same bytes returns the original
+positions and stores nothing; different bytes are a conflict that changes
+nothing. A delayed event takes the next capture position whatever its source
+time says. A stream records, per producer incarnation, every sequence seen, so
+a known gap is a derived fact and a late event that fills it closes it.
+
+Each stream declares its adapter: `durable`, `bounded_loss` or `best_effort`,
+a payload limit with what happens beyond it (refuse, or store truncated and
+mark it, keeping the digest of the full bytes), and how many events one
+admission accepts (the rest are answered back-pressured and kept nowhere).
+On disk a segment holds an `accept` line written before the store commit and a
+`committed` line written after it; an event is acknowledged only after the
+second. The commit carries an idempotency key naming the stream and capture
+position, so on reopening, an accepted-but-unacknowledged event is either found
+in the store and acknowledged (listed as recovered, with no second commit) or
+not found and listed as lost. A failed capture leaves the stream unusable until
+it is reopened. Explicit-file delivery (`deliver_to_file`) writes a position
+range as deterministic JSONL and returns a manifest with the stored and source
+digest of every event and every omission with its reason. Not shipped here:
+the flowd capture service and vendor adapters (`ctx-flowd-service`), channel
+publication of captured events, and compaction over capture positions
+(`ctx-compaction-*`); the stream is a library with no network surface.
+
 This architecture selects mechanisms and ownership. It does not close review
 findings by documentation alone, adopt an external memory provider, or claim that
 the three outcome profiles have passed their evaluation gates.
