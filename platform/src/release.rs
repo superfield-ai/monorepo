@@ -38,10 +38,6 @@ pub const ARTIFACT_PREFIX: &str = "/v1/cli/releases/";
 
 type Result<T> = std::result::Result<T, String>;
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// `X.Y.Z`, three whole numbers.
 pub fn is_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
@@ -279,7 +275,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let artifact = serde_json::json!({
         "target": triple,
         "file": file,
-        "sha256": hex(&Sha256::digest(&bytes)),
+        "sha256": hex::encode(Sha256::digest(&bytes)),
         "size": bytes.len(),
     });
     let created_at = std::time::SystemTime::now()
@@ -372,7 +368,7 @@ impl Release {
             let path = dir.join(file);
             let bytes =
                 fs::read(&path).map_err(|e| format!("CLI release: cannot read {file}: {e}"))?;
-            if hex(&Sha256::digest(&bytes)) != digest {
+            if hex::encode(Sha256::digest(&bytes)) != digest {
                 return Err(format!(
                     "CLI release: {file} does not match its manifest digest"
                 ));
