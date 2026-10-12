@@ -6,6 +6,27 @@ arbiter: ''
 peers: []
 ci:
   command: 'bash scripts/ci-gates.sh ci'
+  # `ci-docs-only-profile`: when every path a branch changes is covered by
+  # these globs, forgectl runs this command instead of `command`. A branch
+  # that changes any other path runs `command`. forgectl reads this list from
+  # trunk, so a branch cannot lighten its own gate. The docs mode runs the
+  # document checks, melt check, and the tests whose code embeds a document.
+  # Its report counts those checks and tests (docs/engineering-strategy.md,
+  # "What CI evidence covers"). crates/fastenv/docs is left out on purpose:
+  # fastenv's tests embed a JSON file from it. Its Markdown is still covered
+  # by **/*.md.
+  profiles:
+    - name: docs
+      when_only:
+        - '**/*.md'
+        - 'docs/**'
+        - 'melt/docs/**'
+        - 'platform/docs/**'
+        - 'ccsd/docs/**'
+        - 'crates/sharp/docs/**'
+        - 'studio/docs/**'
+        - 'wham/docs/**'
+      command: 'bash scripts/ci-gates.sh docs'
   # Both bounds were unset, so ctl's 20 GiB defaults applied: one CI run refused
   # to start on a disk with 12 GiB free. Set to what this machine can carry.
   cache_budget_bytes: 68719476736
