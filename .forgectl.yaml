@@ -8,7 +8,7 @@ ci:
   command: 'bash scripts/ci-gates.sh ci'
   # Both bounds were unset, so ctl's 20 GiB defaults applied: one CI run refused
   # to start on a disk with 12 GiB free. Set to what this machine can carry.
-  cache_budget_bytes: 12884901888
+  cache_budget_bytes: 68719476736
   min_free_disk_bytes: 4294967296
   capabilities: ['network', 'nested_containers']
   cache:
