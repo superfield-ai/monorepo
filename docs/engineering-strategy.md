@@ -145,7 +145,7 @@ Decided by the owner on 10 October 2026. This procedure decides every buy-versus
 What the procedure predicted, checked against what happened:
 
 - Kubernetes manifests fail step 1. They were removed.
-- The hand-written IMAP client and Platform's hand-written JSON fail step 5. The IMAP client was replaced. The JSON fix is in the plan.
+- The hand-written IMAP client and Platform's hand-written JSON fail step 5. Both were replaced. Platform reads and writes JSON only through `serde_json`.
 - `testpg` driving the Docker CLI fails step 1. Moving it onto `melt-runtime` is in the plan.
 - `testcontainers`, which the blueprint names, is refused by step 6.
 - `melt-pg` hand-writes the Postgres wire client, which steps 4 and 5 import. The owner withdrew its exception on 10 October 2026 (`melt/docs/decisions.md`). Moving it onto a bought client is in the plan.
