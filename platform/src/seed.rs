@@ -17,7 +17,7 @@
 //! melt-data's own framework tables (the property graph and the data-move journal) come first. Then
 //! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`),
 //! melt-queue's task table, which carries usage events to the ledger, and melt-data's audit log, which
-//! the queue's sweep writes to.
+//! the queue's sweep and the Git audit write to. Last, a trigger makes the audit log append-only.
 
 use std::sync::OnceLock;
 
@@ -25,7 +25,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -110,6 +110,29 @@ const IDENTITY_DDL: &[&str] = &[
     end $$",
 ];
 
+/// The audit log keeps every row it is given (docs/architecture.md, "Git audit records"). The application
+/// role owns the table, because it runs this seed, so grants alone cannot stop it. These triggers refuse every
+/// update, delete, and truncate, whoever sends it.
+const AUDIT_APPEND_ONLY_DDL: &[&str] = &[
+    "create or replace function audit_log_append_only() returns trigger language plpgsql as $$
+    begin
+        raise exception 'audit_log is append-only: % is refused', tg_op using errcode = 'insufficient_privilege';
+    end $$",
+    "do $$
+    begin
+        if not exists (select 1 from pg_trigger where tgname = 'audit_log_no_change'
+                and tgrelid = 'audit_log'::regclass) then
+            create trigger audit_log_no_change before update or delete on audit_log
+                for each row execute function audit_log_append_only();
+        end if;
+        if not exists (select 1 from pg_trigger where tgname = 'audit_log_no_truncate'
+                and tgrelid = 'audit_log'::regclass) then
+            create trigger audit_log_no_truncate before truncate on audit_log
+                for each statement execute function audit_log_append_only();
+        end if;
+    end $$",
+];
+
 /// Platform's whole seed, built once.
 pub fn seed() -> &'static Seed {
     static SEED: OnceLock<Seed> = OnceLock::new();
@@ -123,9 +146,11 @@ pub fn seed() -> &'static Seed {
             .chain(crate::payments::PAYMENTS_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
-            // melt-data's audit log, which melt-queue's sweep writes before it resets a claim. It lives
+            // melt-data's audit log, which melt-queue's sweep writes before it resets a claim, and which
+            // records every Git push and fetch (`git_audit`). It lives
             // in the app database for now; a separate audit database and insert-only role are later work.
             .chain(melt_data::audit::AUDIT_DDL)
+            .chain(AUDIT_APPEND_ONLY_DDL)
             .map(|sql| Stmt::Sql(sql))
             .collect();
         Seed {

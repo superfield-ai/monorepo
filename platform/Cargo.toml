@@ -18,6 +18,8 @@ path = "src/bin/sf/main.rs"
 base64 = "0.23.1"
 bytes = "1"
 getrandom = "0.4.3"
+# Git's pkt-line framing, for reading push commands and push results to audit them.
+gix-packetline = "0.21.4"
 hex = "0.4"
 http = "1"
 http-body-util = { version = "0.1", features = ["channel"] }
@@ -39,6 +41,8 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
+# The pkt-line encoder, so unit tests build Git requests and reports.
+gix-packetline = { version = "0.21.4", features = ["blocking-io"] }
 melt-runtime = { path = "../melt/crates/melt-runtime" }
 # A websocket client for the Chrome DevTools Protocol, so a test drives a real browser.
 tungstenite = "0.29.0"
