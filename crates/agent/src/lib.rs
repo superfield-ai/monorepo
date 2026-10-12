@@ -345,7 +345,7 @@ fn stop_named_sandbox(program: &str, argv: &[String]) -> Result<(), String> {
         return Err("docker wrapper has --name without a value".to_string());
     };
     let removed = Command::new("docker")
-        .args(["container", "rm", "--force", name])
+        .args(forge_sandbox::container_rm_args(name))
         .output()
         .map_err(|e| format!("cannot stop sandbox container {name}: {e}"))?;
     if removed.status.success() {

@@ -163,7 +163,10 @@ impl Runtime for DockerRuntime {
 
     fn remove(&self, entry: &Entry) {
         Self::each(entry, |id| {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            // `-v`: the container's anonymous volumes go with it. Spelled
+            // out here rather than taken from `forge_sandbox` because this
+            // crate deliberately depends on nothing (see Cargo.toml).
+            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
         });
     }
 }

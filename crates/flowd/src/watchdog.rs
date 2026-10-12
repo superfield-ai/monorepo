@@ -332,7 +332,7 @@ pub fn execute_termination(record: &WatchdogRecord) {
                         .args(["stop", "-t", "2", id])
                         .output();
                     let _ = Command::new("docker").args(["kill", id]).output();
-                    let _ = Command::new("docker").args(["rm", "-f", id]).output();
+                    let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
                 }
             }
         }

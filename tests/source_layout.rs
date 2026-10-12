@@ -13,6 +13,45 @@ fn rust_sources(root: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// `ci-volumes-disposed-and-deduped`: a container removed without `-v`
+/// keeps its anonymous volumes, by docker's design, and one such call site
+/// leaked 12,800 volumes before anyone looked. Production sources spell
+/// removal through `forge_sandbox::container_rm_args` or carry `-v`
+/// literally; a test's cleanup of a container it made itself is exempt.
+#[test]
+fn no_production_source_removes_a_container_without_its_volumes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = Vec::new();
+    for dir in ["src", "crates", "workctl"] {
+        rust_sources(&root.join(dir), &mut sources);
+    }
+    let mut offenders = Vec::new();
+    for path in sources {
+        let rel = path.strip_prefix(root).unwrap().display().to_string();
+        if rel.contains("/tests/") || rel.ends_with("_tests.rs") || rel.ends_with("/tests.rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        // An inline `#[cfg(test)] mod tests` is a test too — including the one
+        // in `forge_sandbox::volumes` that reproduces the leak on purpose.
+        let production = text
+            .lines()
+            .take_while(|line| !line.contains("#[cfg(test)]"));
+        for (number, line) in production.enumerate() {
+            let bare_rm = (line.contains(r#""rm", "-f","#) || line.contains(r#""rm", "--force","#))
+                && !line.contains(r#""-v""#);
+            if bare_rm {
+                offenders.push(format!("{rel}:{}: {}", number + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "docker container removal without -v (use forge_sandbox::container_rm_args):\n{}",
+        offenders.join("\n")
+    );
+}
+
 #[test]
 fn every_workspace_source_file_stays_below_the_navigation_ceiling() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

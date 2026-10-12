@@ -380,6 +380,19 @@ field serves three callers, but only one of them gets Docker-specific help:
   storage under `/var/lib/forge-dind`, a readiness wait, `DOCKER_HOST`
   pointed at it before the CI command runs. This is committed image content,
   not `forge_sandbox` code — `forge_sandbox` itself never starts anything.
+  That image declares `VOLUME /var/lib/forge-dind`, and docker's answer to a
+  declared volume nobody mounts over is a fresh anonymous volume per
+  container. Two rules hold that in check
+  (`ci-volumes-disposed-and-deduped`, `forge_sandbox::volumes`): every
+  `VOLUME` an image declares that no `cache:` entry or operator flag covers
+  gets an ephemeral per-run mount under the state root, so no anonymous
+  volume is created — a step's own `cache:` entry at the path wins, which is
+  how a project keeps inner images across runs — and every container removal
+  is `docker rm -f -v`, so a volume created anyway goes with its container.
+  Reconcile also sweeps volumes that are dangling *and* labeled
+  `com.docker.volume.anonymous` by docker; a named volume is never a
+  candidate. Measured on 2026-10-12: `rm -f` alone leaves the volume behind,
+  and 12,800 of them had accumulated on one node.
   It is reached the same way "`ci.command` capability grants" above already
   describes: `.forgectl.yaml`'s `ci.capabilities` would request
   `nested_containers` alongside `network`, a node-local

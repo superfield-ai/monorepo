@@ -851,7 +851,24 @@ fn resolve_run_step(
     // `ci-ephemeral-target-partitions`: per-run cache directories go when this
     // function returns, by any path, including the early refusals below.
     let mut ephemeral_dirs = forge_core::cache::EphemeralDirs::default();
-    let cache_warning = if request.cache.is_empty() {
+    // `ci-volumes-disposed-and-deduped`: every `VOLUME` the image declares
+    // that no `cache:` entry or operator flag already covers gets an
+    // ephemeral mount of its own, so docker never creates an anonymous
+    // volume for it. A step's explicit `cache:` entry at the path wins.
+    let declared_volumes = forge_sandbox::declared_volumes(&sandbox.image);
+    let cache_paths_as_mounts: Vec<String> = request
+        .cache
+        .iter()
+        .flat_map(|m| m.paths.iter().map(|p| format!("cache:{p}")))
+        .collect();
+    let uncovered_volumes = forge_sandbox::uncovered_volume_paths(
+        &declared_volumes,
+        &sandbox.docker_args,
+        &cache_paths_as_mounts,
+    );
+    let mut cache_mounts = request.cache.clone();
+    cache_mounts.extend(forge_core::cache::volume_cover_mounts(&uncovered_volumes));
+    let cache_warning = if cache_mounts.is_empty() {
         None
     } else if let Some(cache_root) = request.cache_root.as_deref().map(Path::new) {
         // `secret-identity-delivery`: caches are partitioned by project and
@@ -875,7 +892,7 @@ fn resolve_run_step(
         let prepared = match forge_core::cache::prepare_mounts_in(
             &partition,
             &request.step_id,
-            &request.cache,
+            &cache_mounts,
             workdir,
             forge_sandbox::STABLE_WORKDIR,
         ) {
@@ -893,8 +910,7 @@ fn resolve_run_step(
         // `ci-container-drops-root`: the image's entrypoint restores the
         // caller's ownership of these paths when its command had to run as
         // root (see ci/docker-entrypoint.sh).
-        let cache_paths: Vec<&str> = request
-            .cache
+        let cache_paths: Vec<&str> = cache_mounts
             .iter()
             .flat_map(|m| m.paths.iter().map(String::as_str))
             .collect();
@@ -906,6 +922,12 @@ fn resolve_run_step(
         }
         (!prepared.warnings.is_empty()).then(|| prepared.warnings.join("; "))
     } else {
+        // No state root to serve the cover from: a tmpfs still keeps docker
+        // from creating an anonymous volume, and it costs nothing to dispose.
+        for path in &uncovered_volumes {
+            sandbox.docker_args.push("--tmpfs".into());
+            sandbox.docker_args.push(path.clone());
+        }
         Some(format!(
             "step '{}' declares cache: but no cache_root was configured for this run — \
              running without a persistent cache",

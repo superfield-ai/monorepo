@@ -32,12 +32,13 @@ fn scratch_socket_path(name: &str) -> PathBuf {
         std::env::temp_dir()
     }
     .join(format!(
-        "flowd-lazy-spawn-itest-{}-{}-{name}",
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fls-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("flowd.sock")

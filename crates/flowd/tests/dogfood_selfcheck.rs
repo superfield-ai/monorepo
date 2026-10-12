@@ -54,12 +54,13 @@ fn build_scratch_install(name: &str) -> ScratchInstall {
         std::env::temp_dir()
     }
     .join(format!(
-        "flowd-dogfood-selfcheck-itest-{}-{}-{name}",
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fds-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
 

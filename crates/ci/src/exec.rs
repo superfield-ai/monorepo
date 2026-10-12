@@ -501,7 +501,11 @@ fn container_ids(label_filter: &str, status: Option<&str>) -> Vec<String> {
 }
 
 fn remove_container(container_id: &str) -> Result<(), String> {
-    let removed = forge_git::run_in("docker", &["rm", "-f", container_id], None);
+    // `rm -f -v`: the container's anonymous volumes go with it
+    // (`forge_sandbox::volumes`), not into a pile under the docker root.
+    let args = forge_sandbox::container_rm_args(container_id);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let removed = forge_git::run_in("docker", &args, None);
     if removed.exit_ok {
         Ok(())
     } else {
@@ -520,6 +524,45 @@ fn sweep_stopped_cost_containers() {
     for container_id in container_ids(&format!("label={}", COST_CONTAINER_LABEL), Some("exited")) {
         let _ = remove_container(&container_id);
     }
+    // And the volumes an older build's `rm -f` left behind: dangling and
+    // docker-labeled anonymous, never a named one. On its own thread so a
+    // backlog never delays the run this call precedes.
+    std::thread::spawn(|| {
+        let sweep = forge_sandbox::sweep_dangling_anonymous_volumes();
+        if sweep.removed > 0 {
+            eprintln!(
+                "forgectl: removed {} dangling anonymous docker volume(s) ({} bytes)",
+                sweep.removed, sweep.bytes
+            );
+        }
+    });
+}
+
+/// Mount a per-run directory over each of `uncovered` (paths `cfg.image`
+/// declares as `VOLUME`s that nothing mounts yet). The directories go when
+/// the returned guard drops.
+fn cover_declared_volumes(
+    cfg: &mut SandboxConfig,
+    uncovered: &[String],
+    workdir: &Path,
+) -> cache::EphemeralDirs {
+    let mut dirs = cache::EphemeralDirs::default();
+    if uncovered.is_empty() {
+        return dirs;
+    }
+    let mounts = cache::volume_cover_mounts(uncovered);
+    let root = std::env::temp_dir().join("forge-ci-volumes");
+    match cache::prepare_mounts_in(&root, "ci", &mounts, workdir, forge_sandbox::STABLE_WORKDIR) {
+        Ok(prepared) => {
+            cfg.docker_args.extend(prepared.docker_args);
+            dirs.0.extend(prepared.ephemeral_dirs);
+        }
+        Err(why) => eprintln!(
+            "warning: could not cover declared volume(s) {}: {why}",
+            uncovered.join(", ")
+        ),
+    }
+    dirs
 }
 
 fn read_container_cost(path: &Path) -> ContainerCost {
@@ -633,20 +676,36 @@ fn run_confined(
         report_in_container,
     ];
     let translated_env = forge_sandbox::translate_env(extra_env, &workdir, &mount.container_dir);
-    let cfg = if translated_env.is_empty() {
-        std::borrow::Cow::Borrowed(cfg)
-    } else {
-        let mut with_env = cfg.clone();
-        for (key, value) in &translated_env {
-            with_env.docker_args.push("-e".to_string());
-            with_env.docker_args.push(format!("{}={}", key, value));
-        }
-        std::borrow::Cow::Owned(with_env)
-    };
+    let mut cfg = cfg.clone();
+    for (key, value) in &translated_env {
+        cfg.docker_args.push("-e".to_string());
+        cfg.docker_args.push(format!("{}={}", key, value));
+    }
     sweep_stopped_cost_containers();
     let git_mounts = forge_sandbox::git_common_dir_mounts(&workdir);
+    // `ci-volumes-disposed-and-deduped`: a `VOLUME` the image declares gets
+    // a per-run host directory mounted over it, so docker makes no anonymous
+    // volume. Resolved here (a `dockerfile:` spec becomes its tag) so the
+    // image can be inspected; the builder's own resolve is then a no-op.
+    // This caller has no cache root, so the directory lives under the
+    // system temp dir and is removed when the run ends — the same
+    // disposal the state-root path gets, one disk over.
+    let _cover_dirs = match forge_sandbox::resolve_image(&cfg.image, &cfg.docker_args) {
+        Ok(image) => {
+            cfg.image = image;
+            let declared = forge_sandbox::declared_volumes(&cfg.image);
+            let mut mounted = vec![mount.volume.clone()];
+            mounted.extend(git_mounts.iter().cloned());
+            let uncovered =
+                forge_sandbox::uncovered_volume_paths(&declared, &cfg.docker_args, &mounted);
+            cover_declared_volumes(&mut cfg, &uncovered, &workdir)
+        }
+        // Let `confine_retained_in` below refuse with the same message.
+        Err(_) => cache::EphemeralDirs::default(),
+    };
+    let cfg = &cfg;
     match forge_sandbox::confine_retained_in(
-        &cfg,
+        cfg,
         &workdir,
         &mount,
         &git_mounts,

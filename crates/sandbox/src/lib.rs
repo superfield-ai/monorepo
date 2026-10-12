@@ -1253,6 +1253,11 @@ mod login_tests;
 
 pub mod egress;
 pub mod identity;
+pub mod volumes;
+pub use volumes::{
+    container_rm_args, declared_volumes, sweep_dangling_anonymous_volumes, uncovered_volume_paths,
+    VolumeSweep, ANONYMOUS_VOLUME_LABEL,
+};
 
 #[cfg(test)]
 mod identity_tests;

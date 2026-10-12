@@ -432,8 +432,10 @@ pub fn network_subnet(name: &str) -> Result<String, String> {
 }
 
 pub fn remove_container(container_id: &str) -> Result<(), String> {
+    // `rm -f -v` (`forge_sandbox::volumes`): a `VOLUME` the image declared
+    // is removed with the container instead of dangling under the docker root.
     let output = Command::new("docker")
-        .args(["rm", "-f", container_id])
+        .args(forge_sandbox::container_rm_args(container_id))
         .output()
         .map_err(|e| format!("cannot run docker rm: {}", e))?;
     if output.status.success() {

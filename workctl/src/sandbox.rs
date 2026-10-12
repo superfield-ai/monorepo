@@ -534,7 +534,7 @@ fn reconcile_agent_container_with(name: &str, docker: &str) -> Result<(), String
         return Err(format!("agent container {name} is still owned by live process {pid}; refusing a second writer"));
     }
     let removed = std::process::Command::new(docker)
-        .args(["container", "rm", "--force", name])
+        .args(forge_sandbox::container_rm_args(name))
         .output()
         .map_err(|e| format!("cannot remove abandoned agent container {name}: {e}"))?;
     if !removed.status.success() {
