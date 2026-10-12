@@ -1,8 +1,8 @@
 //! The `ccsd` client against a real `ccsd` daemon.
 //!
-//! Melt links no CCSD crate, so the test builds the `ccsd` binary with cargo and runs it as a separate
-//! process on a socket in a temporary directory. A test process has one UID, so the refused-peer case
-//! starts a daemon that allows a different UID.
+//! melt-cred links only `ccsd-protocol`, never the daemon. The test builds the `ccsd` binary with cargo.
+//! It runs the binary as a separate process on a socket in a temporary directory. A test process has
+//! one UID, so the refused-peer case starts a daemon that allows a different UID.
 
 use melt_cred::ccsd::{CcsdClient, CcsdError, Refusal, KEY_ID_LEN, SIGN_DOMAIN};
 use p256::ecdsa::signature::Verifier as _;
