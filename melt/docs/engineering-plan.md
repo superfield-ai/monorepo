@@ -55,7 +55,7 @@ The **Home** column names the sibling product whose concern the crate covers. Th
 | Crate | Home | Blueprint domains | What it provides |
 |---|---|---|---|
 | `melt-core` | melt | ARCH | service trait, config loaded from env with fail-fast on missing keys, lifecycle, typed errors, redacting `Debug` wrapper for PII types, `ActorType`, `Capability`, `AuditEntry`, `AnalyticsEvent`, `TokenPayload` with all four credential kinds |
-| `melt-pg` | melt | DATA | Postgres wire protocol client, three pools for three roles, parameterized queries only, LISTEN/NOTIFY, COPY for bulk, TLS through `rustls` |
+| `melt-pg` | melt | DATA | thin blocking layer over the bought `postgres-protocol` codec, three pools for three roles, parameterized queries only, LISTEN/NOTIFY, COPY for bulk, TLS through `rustls` |
 | `melt-data` | melt | DATA, PRUNE | property graph (`entities`, `relations`, `entity_types`), JSON Schema validation, field encryption envelope with key versions, audit-first reads, append-only business journal with compensation and replay, session pseudonyms, analytics pipeline to the second store, differential privacy budgets, retention engine, three-layer migrator (init job, idempotent DDL, versioned expand-then-contract runner), `feature_flags` with flip job and request-time cache |
 | `melt-cred` | ccsd | DATA, AUTH, WORKER | KMS: envelope encryption, per-type keys, rotation, DEK cache of 5 minutes or less in memory only, leases, revocation, audit log, Shamir M-of-N for privileged keys, import from Vault and Bitwarden export formats |
 | `melt-auth` | melt, ccsd | AUTH, WORKER | WebAuthn passkeys (registration, assertion, time-bound challenges), ES256 JWT with pinned algorithm, HttpOnly cookies, durable `jti` revocation checked on every request, refresh rotation, agent tokens with scopes and 24 hour cap, delegated single-use task-scoped tokens, twin credentials, dual attribution, recovery via passphrase plus second factor, rate limits and progressive delay, `RequireScope` and `Public` route markers |
@@ -116,7 +116,7 @@ Each milestone ends with its design docs written, its conformance entries filled
 
 ### M1: Postgres and data [melt]
 
-- `melt-pg`: wire protocol, startup and auth (SCRAM-SHA-256 through the `sha2` and `hmac` exceptions), simple and extended query, LISTEN/NOTIFY, COPY, TLS.
+- `melt-pg`: a thin blocking layer over the bought `postgres-protocol` codec (`docs/design/pg.md`). Startup, SCRAM-SHA-256 auth through the codec, simple and extended query, LISTEN/NOTIFY, COPY, TLS.
 - `melt-runtime` ephemeral Postgres so `melt-test` can run real database tests from day one.
 - `melt-data` graph tables, registry, JSON Schema validation, the three-layer migrator, roles `app_rw`, `analytics_w`, `audit_w`, audit-first reads.
 - Exit: DATA-C-001 through DATA-C-005, DATA-C-008, DATA-C-009, DATA-C-013, DATA-C-022 pass in `examples/enterprise-app`.

@@ -57,10 +57,10 @@ pub(crate) fn docker(args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// A fresh password from the operating system's randomness, through `getrandom`.
 pub(crate) fn random_password() -> std::io::Result<String> {
-    use std::io::Read;
     let mut raw = [0u8; 12];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    getrandom::fill(&mut raw).map_err(std::io::Error::other)?;
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
