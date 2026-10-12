@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn a_runbook_database_needs_every_setting_and_tls_off_this_machine() {
         let rig = Rig::new("dbsettings");
-        let db = db_keys("127.0.0.1", 5432, "pw");
+        let db = db_keys("127.0.0.1", 6543, "pw");
         let s = Settings::read(&with_db(rig.get("ci"), &db)).unwrap();
         assert!(
             matches!(&s.state, State::Postgres(d) if d.host == "127.0.0.1" && d.ca.is_none()),
@@ -683,7 +683,7 @@ mod tests {
         assert!(Settings::read(&with_db(rig.get("ci"), &bad_port))
             .unwrap_err()
             .contains("MELT_RUNBOOK_DB_PORT"));
-        let remote = db_keys("db.internal", 5432, "pw");
+        let remote = db_keys("db.internal", 6543, "pw");
         let e = Settings::read(&with_db(rig.get("ci"), &remote)).unwrap_err();
         assert!(e.contains("MELT_RUNBOOK_DB_CA"), "{e}");
         let mut with_ca = remote.clone();
