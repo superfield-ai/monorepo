@@ -93,7 +93,7 @@ Decided by the owner on 9 October 2026. An `AGENTS.md` file is not memory. It ho
 
 Melt's documents say the opposite of what Platform's previous strategy said. Melt: never send pull requests to `ccsd`, `anomaly`, `fastenv`, or `ctl`; rewrite the needed slice inside Melt. Previous Platform strategy: every gap goes upstream as a PR. Both are right about different things, so the rule of record is:
 
-1. **Melt links listed Superfield libraries and buys well-known ones.** Decided by the owner on 9 October 2026, recorded in `melt/docs/decisions.md`. This withdraws the earlier rule that Melt links no sibling crate. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`, and the dependency lint fails CI on any other link. Today Melt links `wham` and `anomaly`. `anomaly` itself links no sibling crate. Where no library fits, Melt implements the slice and speaks the sibling's protocol (CCSD socket frames, OCI, OTLP, W3C trace context). Melt buys mature, well-known libraries and utilities and never rewrites them: TLS, crypto, `serde_json`, HTTP, QUIC, and utilities such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`. The test is the procedure in "Buy versus build" below. Own the products, not the protocol plumbing.
+1. **Melt links listed Superfield libraries and buys well-known ones.** Decided by the owner on 9 October 2026, recorded in `melt/docs/decisions.md`. This withdraws the earlier rule that Melt links no sibling crate. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`, and the dependency lint fails CI on any other link. Today Melt links `wham`, `anomaly`, and `ccsd-protocol`. `anomaly` itself links no sibling crate. Where no library fits, Melt implements the slice and speaks the sibling's protocol (OCI, OTLP, W3C trace context). Melt buys mature, well-known libraries and utilities and never rewrites them: TLS, crypto, `serde_json`, HTTP, QUIC, and utilities such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`. The test is the procedure in "Buy versus build" below. Own the products, not the protocol plumbing.
 2. **Product findings go to the owner.** When Platform, as customer, finds that a tool cannot do what its README claims, the finding is filed as a feature under that product's plan group, or in the `ctl` or `blueprint` plan, with a reproducible case. A finding that changes Melt and Platform together is one feature and one merge. Platform never copies a stub from a sibling to make a milestone green. Melt never absorbs a sibling's product.
 3. **The development harness is not a runtime dependency.** `forgectl`, `workctl`, and `flowd` drive the monorepo's work from outside it. They are not linked into any product binary. Their gaps are `ctl` findings. A change that needs both a `ctl` change and a monorepo change is two features, with the monorepo one pinned to the `ctl` tag that unblocks it.
 
@@ -145,7 +145,7 @@ Decided by the owner on 10 October 2026. This procedure decides every buy-versus
 What the procedure predicted, checked against what happened:
 
 - Kubernetes manifests fail step 1. They were removed.
-- The hand-written IMAP client and Platform's hand-written JSON fail step 5. The IMAP client was replaced. The JSON fix is in the plan.
+- The hand-written IMAP client and Platform's hand-written JSON fail step 5. Both were replaced. Platform reads and writes JSON only through `serde_json`.
 - `testpg` driving the Docker CLI fails step 1. Moving it onto `melt-runtime` is in the plan.
 - `testcontainers`, which the blueprint names, is refused by step 6.
 - `melt-pg` hand-writes the Postgres wire client, which steps 4 and 5 import. The owner withdrew its exception on 10 October 2026 (`melt/docs/decisions.md`). Moving it onto a bought client is in the plan.
@@ -242,6 +242,24 @@ The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests acr
 
 A CI pass now requires executed tests. `.forgectl.yaml` sets `ci.require_test_evidence: true`. It was set by `ci-require-test-evidence` after the first trunk run under `ci` recorded 992 collected and 992 executed. `check-merge-ready` refuses a feature whose CI result has no test report (`ci-report-missing`). It also refuses one whose report collected tests but executed none (`tests-did-not-execute`). A green exit code alone no longer passes the gate. Evidence stays advisory, because flowd runs under the developer's uid.
 
+Decided by the owner on 10 October 2026: each feature gets one CI run. Features merge serially. A branch that changes only documents runs a lighter docs profile. Before this decision, every branch ran the full `ci` command. That took about an hour under load, even for a branch that changed only Markdown. forgectl also runs CI again after every catch-up merge. A document branch cost as much as a code branch.
+
+The docs profile is the `ci.profiles` entry named `docs` in `.forgectl.yaml`. It was set by `ci-docs-only-profile`, on the model of ctl's profile of the same name. forgectl reads the profile list from trunk. A branch cannot lighten its own gate. The profile applies when every path the branch changes against trunk matches one of its `when_only` globs:
+
+- `**/*.md`, which is any Markdown file anywhere.
+- `docs/**`, `melt/docs/**`, `platform/docs/**`, `ccsd/docs/**`, `crates/sharp/docs/**`, `studio/docs/**`, and `wham/docs/**`.
+
+`crates/fastenv/docs/**` is left out on purpose. fastenv's tests embed a JSON file from it. Its Markdown is still covered by `**/*.md`. A branch that changes any other path runs the full `ci` command. An empty diff runs the full command too. forgectl records the profile that ran on the CI result.
+
+The docs profile runs `bash scripts/ci-gates.sh docs`:
+
+- Every file check that `fast` runs, each with its selftest. These are product dependency boundaries, licensing, coverage truth, prettier on Markdown, doc conformance, the CCSD design findings, Melt doc authority, and the seccomp profile.
+- `melt check`.
+- The tests whose code embeds a document with `include_str!`. `cargo test -p melt-cli` covers Melt's conformance ledger and its pull request template. Platform's vendor guard covers `platform/docs/billing.md`. The step fails when the set of Rust files that embed a document changes. A new reader must be added to the docs mode first.
+- A test report. `ci/write-test-report.py --checks N` adds the N checks the mode ran to the cargo test counts. Each check counts as collected and as executed. The first local run, on 10 October 2026, counted 18 checks and 70 tests. It reported 88 collected and 88 executed.
+
+The docs profile skips rustfmt, clippy, `cargo check`, and the integration tests. No Rust source changed on such a branch. Those steps would give the same answer as on trunk. `require_test_evidence` still holds. A docs run that writes no report is refused with `ci-report-missing`, the same as a full run.
+
 ### Roles
 
 Decided 2 October 2026. The owner does not review work. The gate is `forgectl`: CI, the forgectl review verdict, and `merge-feature` decide what lands. The coordinator merges any feature that passes them, locally with `--no-push`. The coordinator does not hand-write feature code. It picks a feature, has `workctl work` develop it, reads the agent's reply, then checks merge readiness and merges. The owner's role is limited to three things:
@@ -295,6 +313,7 @@ Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all b
 - **Flow.** `develop-feature` is a registered workctl flow that implements one feature to its acceptance criteria, runs `scripts/ci-gates.sh fast`, and commits. Its definition is `ci/workctl-flows/develop-feature.yaml`. Register it with `workctl flow register develop-feature --file ci/workctl-flows/develop-feature.yaml`.
 - **One feature.** `workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox` claims the feature and creates its worktree. It drives the agent through `develop-feature` and commits on the feature branch. `--sync` then runs the CI gates in the CI image through flowd and records the result on the feature. The coordinator reads the agent's reply, runs `forgectl check-merge-ready <id>`, then `forgectl merge-feature <id> --no-push`.
 - **Unattended run.** `workctl run --vendor claude --flow develop-feature --merge --no-sandbox` run under a supervisor. The `gate` capability it needs comes from flowd's policy, not from `FORGECTL_CAPS` ("Capabilities" in section 4). Use `--limit N` for a bounded trial.
+- **Disk bounds.** `.forgectl.yaml` sets `ci.cache_budget_bytes` to 64 GiB and `ci.min_free_disk_bytes` to 4 GiB, decided by the owner on 12 October 2026. The budget must cover one 7 GiB build directory per parallel checkout, so 12 GiB refused a fourth parallel run. They were unset, so ctl's 20 GiB defaults refused CI on a disk with 12 GiB free. One CI run writes about 17 GiB (a 7 GiB target plus the nested Docker data), so keep at least that free before a run. Scratch and worktrees live under `~/tmp`, never under `/tmp` or another root directory.
 - **Known gaps.** No sandbox image holds the `claude` CLI, so the agent runs unconfined. CI containers keep only stdout in forgectl's CI log. Trunk is pushed by hand because flowd's push key is unusable. Features that need an owner decision, such as `fastenv-open-decisions`, park as needs-operator.
 
 ### Stage 1: Platform becomes a Melt application

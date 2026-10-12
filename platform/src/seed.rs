@@ -17,7 +17,7 @@
 //! melt-data's own framework tables (the property graph and the data-move journal) come first. Then
 //! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`),
 //! melt-queue's task table, which carries usage events to the ledger, and melt-data's audit log, which
-//! the queue's sweep writes to.
+//! the queue's sweep and the Git audit write to. Last, triggers make the audit log append-only, and its ownership moves to a role the application cannot assume.
 
 use std::sync::OnceLock;
 
@@ -25,7 +25,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 12;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -110,6 +110,62 @@ const IDENTITY_DDL: &[&str] = &[
     end $$",
 ];
 
+/// The two roles that split the audit log's authority (docs/architecture.md, "Git audit records"). Neither can log
+/// in. `platform_audit_owner` owns `audit_log`. `platform_app` is the role the application's login is a member of,
+/// and it holds INSERT and SELECT on the log only. The seed's runner is the admin, never the application. It is made
+/// a member of the owner role for the length of this seed, so it can create and alter the table, and it is removed
+/// again by `AUDIT_OWNERSHIP_DDL`.
+const AUDIT_ROLES_DDL: &[&str] = &[
+    "do $$
+    begin
+        if not exists (select 1 from pg_roles where rolname = 'platform_audit_owner') then
+            create role platform_audit_owner nologin;
+        end if;
+        if not exists (select 1 from pg_roles where rolname = 'platform_app') then
+            create role platform_app nologin;
+        end if;
+    end $$",
+    "grant platform_audit_owner to current_user",
+];
+
+/// The audit log keeps every row it is given (docs/architecture.md, "Git audit records"). Triggers refuse every
+/// update, delete, and truncate, whoever sends them. They are a second layer. The first is ownership: after this
+/// seed, the table belongs to a role the application cannot assume, so the application cannot drop a trigger.
+const AUDIT_APPEND_ONLY_DDL: &[&str] = &[
+    "create or replace function audit_log_append_only() returns trigger language plpgsql as $$
+    begin
+        raise exception 'audit_log is append-only: % is refused', tg_op using errcode = 'insufficient_privilege';
+    end $$",
+    "do $$
+    begin
+        if not exists (select 1 from pg_trigger where tgname = 'audit_log_no_change'
+                and tgrelid = 'audit_log'::regclass) then
+            create trigger audit_log_no_change before update or delete on audit_log
+                for each row execute function audit_log_append_only();
+        end if;
+        if not exists (select 1 from pg_trigger where tgname = 'audit_log_no_truncate'
+                and tgrelid = 'audit_log'::regclass) then
+            create trigger audit_log_no_truncate before truncate on audit_log
+                for each statement execute function audit_log_append_only();
+        end if;
+    end $$",
+];
+
+/// Hand the audit log to its owner role and give the application INSERT and SELECT. Last in the seed.
+const AUDIT_OWNERSHIP_DDL: &[&str] = &[
+    // Postgres lets a role take ownership of a table only if it can create in the schema. Only for this step.
+    "grant create on schema public to platform_audit_owner",
+    "alter table audit_log owner to platform_audit_owner",
+    "alter sequence audit_log_id_seq owner to platform_audit_owner",
+    "revoke create on schema public from platform_audit_owner",
+    "revoke all on audit_log from public",
+    "revoke all on audit_log from platform_app",
+    "grant select, insert on audit_log to platform_app",
+    "revoke all on sequence audit_log_id_seq from public",
+    "grant usage on sequence audit_log_id_seq to platform_app",
+    "revoke platform_audit_owner from current_user",
+];
+
 /// Platform's whole seed, built once.
 pub fn seed() -> &'static Seed {
     static SEED: OnceLock<Seed> = OnceLock::new();
@@ -123,9 +179,13 @@ pub fn seed() -> &'static Seed {
             .chain(crate::payments::PAYMENTS_DDL)
             // melt-queue's task table: usage events wait here until the ledger records them.
             .chain(melt_queue::QUEUE_DDL)
-            // melt-data's audit log, which melt-queue's sweep writes before it resets a claim. It lives
-            // in the app database for now; a separate audit database and insert-only role are later work.
+            // melt-data's audit log, which melt-queue's sweep writes before it resets a claim, and which
+            // records every Git push and fetch (`git_audit`). It lives in the app database for now. Its owner is
+            // a role the application cannot assume, and the application holds INSERT and SELECT only.
+            .chain(AUDIT_ROLES_DDL)
             .chain(melt_data::audit::AUDIT_DDL)
+            .chain(AUDIT_APPEND_ONLY_DDL)
+            .chain(AUDIT_OWNERSHIP_DDL)
             .map(|sql| Stmt::Sql(sql))
             .collect();
         Seed {

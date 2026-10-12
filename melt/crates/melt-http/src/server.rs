@@ -1,15 +1,24 @@
 //! The accept loop. Health endpoints answer before any middleware, so probes need no credentials.
+//!
+//! A connection is pending from accept until its first request head arrives. A pending
+//! connection has two deadlines: the TLS handshake, then the first request head. At most
+//! `max_pending_handshakes` connections are pending at once. When the cap is full, a new
+//! connection evicts the oldest pending one, so a flood of stalled clients cannot make a real
+//! client wait. The defaults are in `docs/design/http.md`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::middleware::{new_ctx, observe};
@@ -35,6 +44,19 @@ impl std::error::Error for ServerError {}
 
 type Ready = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// The default bound on the TLS handshake.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The default bound on reading a request head, counted from the end of the handshake.
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// The default cap on connections that have not yet sent their first request head.
+pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    handshake: Duration,
+    header_read: Duration,
+}
+
 pub struct Server {
     router: Router,
     layers: Vec<Middleware>,
@@ -42,6 +64,8 @@ pub struct Server {
     ready: Ready,
     tls: Option<TlsConfig>,
     drain: Duration,
+    limits: Limits,
+    max_pending: usize,
 }
 
 impl Server {
@@ -53,6 +77,11 @@ impl Server {
             ready: Arc::new(|| true),
             tls: None,
             drain: Duration::from_secs(10),
+            limits: Limits {
+                handshake: DEFAULT_HANDSHAKE_TIMEOUT,
+                header_read: DEFAULT_HEADER_READ_TIMEOUT,
+            },
+            max_pending: DEFAULT_MAX_PENDING_HANDSHAKES,
         }
     }
 
@@ -84,6 +113,27 @@ impl Server {
         self
     }
 
+    /// How long a client gets to finish the TLS handshake. A client that misses it is dropped.
+    pub fn handshake_timeout(mut self, d: Duration) -> Server {
+        self.limits.handshake = d;
+        self
+    }
+
+    /// How long a client gets to send a whole request head. The first head is timed from the
+    /// end of the handshake, or from accept without TLS, on HTTP/1.1 and HTTP/2. Each later
+    /// HTTP/1.1 head is timed by hyper from when the server starts to read it.
+    pub fn header_read_timeout(mut self, d: Duration) -> Server {
+        self.limits.header_read = d;
+        self
+    }
+
+    /// The most connections that may wait for a handshake or a first request head at once. When
+    /// the cap is full, a new connection evicts the oldest pending one. Zero counts as one.
+    pub fn max_pending_handshakes(mut self, n: usize) -> Server {
+        self.max_pending = n.max(1);
+        self
+    }
+
     fn build(&self) -> Handler {
         let mut handler = self.router.clone_handler();
         for m in self.layers.iter().rev() {
@@ -105,6 +155,8 @@ impl Server {
             .tls
             .as_ref()
             .map(|t| tokio_rustls::TlsAcceptor::from(t.config.clone()));
+        let limits = self.limits;
+        let pending = Arc::new(Pending::new(self.max_pending));
         let mut conns = JoinSet::new();
         tokio::pin!(shutdown);
         loop {
@@ -116,15 +168,24 @@ impl Server {
                         // A failed accept (for example, out of descriptors) must not end the server.
                         Err(_) => { tokio::time::sleep(Duration::from_millis(50)).await; continue; }
                     };
+                    // Admit here, in accept order, so the oldest pending connection is evicted first.
+                    let (slot, mut evicted) = pending.admit();
                     let (handler, ready, acceptor) = (handler.clone(), ready.clone(), acceptor.clone());
                     conns.spawn(async move {
+                        let conn = Conn { peer, handler, ready, limits, slot };
                         match acceptor {
                             Some(a) => {
-                                if let Ok(tls) = a.accept(stream).await {
-                                    serve_conn(TokioIo::new(tls), peer, handler, ready).await;
-                                }
+                                // The slot is still held, so the receiver resolves only on eviction.
+                                let tls = tokio::select! {
+                                    r = tokio::time::timeout(limits.handshake, a.accept(stream)) => match r {
+                                        Ok(Ok(tls)) => tls,
+                                        _ => return,
+                                    },
+                                    _ = &mut evicted => return,
+                                };
+                                serve_conn(TokioIo::new(tls), conn, evicted).await;
                             }
-                            None => serve_conn(TokioIo::new(stream), peer, handler, ready).await,
+                            None => serve_conn(TokioIo::new(stream), conn, evicted).await,
                         }
                     });
                 }
@@ -141,12 +202,102 @@ impl Server {
     }
 }
 
-async fn serve_conn<I>(io: TokioIo<I>, peer: SocketAddr, handler: Handler, ready: Ready)
+/// The connections that have not yet sent a first request head, oldest first.
+struct Pending {
+    max: usize,
+    inner: Mutex<PendingInner>,
+}
+
+struct PendingInner {
+    next: u64,
+    slots: BTreeMap<u64, oneshot::Sender<()>>,
+}
+
+impl Pending {
+    fn new(max: usize) -> Pending {
+        Pending {
+            max,
+            inner: Mutex::new(PendingInner {
+                next: 0,
+                slots: BTreeMap::new(),
+            }),
+        }
+    }
+
+    /// Take a slot, evicting the oldest holders while the cap is full. The receiver gets `Ok`
+    /// when this slot is evicted. It gets `Err` when the slot is released after the first head.
+    fn admit(self: &Arc<Self>) -> (Arc<Slot>, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while g.slots.len() >= self.max {
+            match g.slots.pop_first() {
+                Some((_, oldest)) => {
+                    let _ = oldest.send(());
+                }
+                None => break,
+            }
+        }
+        let id = g.next;
+        g.next += 1;
+        g.slots.insert(id, tx);
+        let slot = Slot {
+            pending: self.clone(),
+            id,
+        };
+        (Arc::new(slot), rx)
+    }
+
+    fn release(&self, id: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.slots.remove(&id);
+    }
+}
+
+/// One pending connection's place in the cap. Dropping it frees the place.
+struct Slot {
+    pending: Arc<Pending>,
+    id: u64,
+}
+
+impl Slot {
+    fn release(&self) {
+        self.pending.release(self.id);
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct Conn {
+    peer: SocketAddr,
+    handler: Handler,
+    ready: Ready,
+    limits: Limits,
+    slot: Arc<Slot>,
+}
+
+async fn serve_conn<I>(io: TokioIo<I>, conn: Conn, mut evicted: oneshot::Receiver<()>)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let Conn {
+        peer,
+        handler,
+        ready,
+        limits,
+        slot,
+    } = conn;
+    let started = Arc::new(AtomicBool::new(false));
+    let first = started.clone();
     let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
         let (handler, ready) = (handler.clone(), ready.clone());
+        // The first request head has arrived: the connection is no longer pending.
+        if !first.swap(true, Ordering::SeqCst) {
+            slot.release();
+        }
         async move {
             let (head, body) = req.into_parts();
             if head.method == http::Method::GET {
@@ -161,9 +312,31 @@ where
             Ok(fut.await)
         }
     });
-    let _ = Builder::new(TokioExecutor::new())
-        .serve_connection(io, svc)
-        .await;
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read);
+    let conn = builder.serve_connection(io, svc);
+    tokio::pin!(conn);
+    // hyper times each HTTP/1.1 head, but not the protocol sniff before it or an HTTP/2
+    // connection that never sends a request. This deadline covers the first head on both.
+    let deadline = tokio::time::sleep(limits.header_read);
+    tokio::pin!(deadline);
+    tokio::select! {
+        _ = &mut conn => return,
+        _ = &mut deadline => {
+            if !started.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        r = &mut evicted => {
+            if r.is_ok() && !started.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+    let _ = conn.await;
 }
 
 fn health(ok: bool) -> Response {
