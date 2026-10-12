@@ -12,9 +12,9 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 
 1. Melt may depend on Superfield libraries and utilities, which share one Cargo workspace with it (owner decision, 9 October 2026, in `docs/decisions.md`). Each allowed link is listed in `scripts/product-deps.toml`, and `scripts/check-product-deps.py` fails on any other. Where no library fits, Melt speaks the sibling's protocol (OCI, OTLP, W3C Trace Context) and rewrites the slice it needs inside melt. When Platform, as customer, finds that a sibling cannot do what its README claims, the finding is filed as a feature under that product's group in the monorepo plan, or in the ctl or blueprint plan. There are no pull requests. A change to melt and a sibling together is one feature and one merge. Melt never copies a stub from a sibling and never absorbs a sibling's product. See `docs/engineering-strategy.md`, section 3.
 2. Keep protocols, drop vendors. A protocol is small, stable, and written down. A vendor is a moving product. OTLP stays. Datadog goes. The OCI image format stays. The Docker daemon goes.
-3. Every dependency in `Cargo.lock` has a one-line reason in `docs/deps.md`. No reason means it gets rewritten or removed.
+3. Every dependency in `Cargo.lock` has a one-line reason in `docs/deps.md`. The reason names the step of the buy-versus-build procedure in `docs/engineering-strategy.md` section 3 that decides it. A crate with no reason goes through the procedure. It keeps a line or is removed (`docs/decisions.md`, 2026-10-10).
 4. Compatibility means speaking the protocol, not linking the product. `melt-runtime` runs OCI images. `melt-cred` imports Vault and Bitwarden export formats. Neither links the vendor.
-5. Each subsystem must be small enough for one agent to rewrite from its design doc in one day. A subsystem that fails this test gets split.
+5. Each subsystem melt builds must be small enough for one agent to rewrite from its design doc in one day. A subsystem that fails this test gets split. This is a design-size rule for what melt builds. It is never a reason to refuse a library. The buy-versus-build procedure decides that (`docs/decisions.md`, 2026-10-10).
 6. Named exceptions only. melt never rewrites the Linux kernel, Chromium, TLS, or cryptographic primitives. Each exception is listed in `docs/deps.md` with its reason.
 
 ## What melt replaces
@@ -24,7 +24,7 @@ melt is a reference implementation, not a framework. A melt app owns its whole s
 | Container runtime | Docker, Kubernetes | OCI image spec, OCI runtime spec | fastenv | `melt-runtime` |
 | Secrets | HashiCorp Vault, Bitwarden | export formats for import only | ccsd design docs | `melt-cred` |
 | Telemetry | Datadog, Grafana, OTel Collector | OTLP, W3C Trace Context, semantic conventions | anomaly | `melt-telemetry` |
-| Synthetic monitoring | Checkly, Pingdom | HTTP, Chrome DevTools Protocol | anomaly probes, wham `cdp-runner` | `melt-probe` |
+| Synthetic monitoring | Checkly, Pingdom | HTTP, Chrome DevTools Protocol | wham `cdp-runner` | `anomaly::probe`, in the `anomaly` Superfield library that melt links |
 | Database client | sqlx, Diesel, SeaORM | Postgres wire protocol, through a bought client (`docs/decisions.md`, 2026-10-10) | none | `melt-pg` |
 | Task queue | Redis, RabbitMQ, SQS | none, one Postgres table | blueprint task-queue and worker rules | `melt-queue`, `melt-worker` |
 | Data layer | ORMs, hosted KMS SDKs | JSON Schema, AES-GCM envelope | blueprint data rules | `melt-data`, `melt-cred` |
@@ -40,7 +40,7 @@ The HTTP row drops products, not the protocol library. Melt writes no HTTP (owne
 
 ## Milestones
 
-Superseded as a schedule. The current milestone list, crate list, and blueprint conformance approach are in [engineering-plan.md](engineering-plan.md), which maps Blueprint rules to this plan's work. Three choices differ from the milestone text below: PostgreSQL is a named exception, `melt-queue` is a single-table Postgres queue, and `melt-telemetry` stores into Postgres rather than its own on-disk store. Each began on 29 September 2026 and is an owner decision of 9 October 2026 in [decisions.md](decisions.md). Postgres is the telemetry store. The sections below are kept for the reasoning behind each crate.
+Superseded as a schedule. The current milestone list, crate list, and blueprint conformance approach are in [engineering-plan.md](engineering-plan.md), which maps Blueprint rules to this plan's work. Three choices differ from the milestone text below: PostgreSQL is a named exception, `melt-queue` is a single-table Postgres queue, and `melt-telemetry` stores into Postgres rather than its own on-disk store. Each began on 29 September 2026 and is an owner decision of 9 October 2026 in [decisions.md](decisions.md). Postgres is the telemetry store. The probes that M3 and M7 call `melt-probe` live in `anomaly::probe`, and no `melt-probe` crate exists. The sections below are kept for the reasoning behind each crate.
 
 Each milestone ends with a design doc that one agent can rewrite the crate from. The design doc is the product. The code proves the doc is enough.
 
@@ -69,7 +69,7 @@ anomaly is its own product in the monorepo, at `anomaly/`. Melt may depend on it
 
 - Write `docs/design/telemetry.md` on the OpenTelemetry data model.
 - `melt-telemetry`: an OTLP receiver over HTTP, an on-disk trace and metric store, a query for one trace across infra, app, and client tiers. Also the thin client layer every melt crate uses to emit.
-- `melt-probe`: separate executables that run outside the app in their own container. Kinds: API call, HTTP check, Chromium journey over the DevTools Protocol. Each probe starts a W3C trace and links to the app's spans. Each gets credentials from `melt-cred`.
+- `anomaly::probe`, in the `anomaly` library (the `melt-probe` crate no longer exists): separate executables that run outside the app in their own container. Kinds: API call, HTTP check, Chromium journey over the DevTools Protocol. Each probe starts a W3C trace and links to the app's spans. Each gets credentials from `melt-cred`.
 - Exit: a probe run is the root of a trace that also contains service and worker spans.
 
 ### M4: queue and workers
@@ -82,7 +82,7 @@ anomaly is its own product in the monorepo, at `anomaly/`. Melt may depend on it
 ### M5: HTTP
 
 - `melt-http`: HTTP/1.1 server and client. Enough for JSON APIs and probes. Both are thin layers on bought `hyper` and `hyper-util` (see the note under the table).
-- Exit: `melt-telemetry` ingest and `melt-probe` HTTP checks run on it. axum and reqwest are gone from the lockfile.
+- Exit: `melt-telemetry` ingest and `anomaly::probe` HTTP checks run on it. axum and reqwest are gone from the lockfile.
 
 ### M6: agent graphs
 
@@ -109,7 +109,7 @@ Work:
 
 - Write `docs/design/ui.md`: the UI model, the wire format, and the renderer contract.
 - `melt-ui`: model, wire format, HTML renderer, page serving.
-- `examples/wham-demo`: an adapter from the melt UI model to wham's form model, so wham renders what the server sends. A toggle between the HTML renderer and the wham renderer for the same page. A `melt-probe` Chromium journey drives both.
+- `examples/wham-demo`: an adapter from the melt UI model to wham's form model, so wham renders what the server sends. A toggle between the HTML renderer and the wham renderer for the same page. An `anomaly::probe` Chromium journey drives both.
 - Exit: one server-built page renders in HTML and in wham from the same wire message. The probe trace reaches from browser to worker.
 
 ## Order
@@ -129,7 +129,7 @@ M1, M2, and M4 can run in parallel after M0. M6 and M7 can run in parallel after
 
 - Cryptography and TLS are never rewritten. This is not a judgment call. melt uses reviewed crates and names them in `docs/deps.md`.
 - A rewrite can silently drop a guarantee the pattern source had. Each design doc lists what it dropped and why.
-- `melt-http` is the largest rewrite. It comes late so nothing else waits on it.
+- `melt-http` is not a rewrite. Melt buys `hyper` and writes only the layer above it.
 - wham has no server-driven mode. The adapter from the melt UI model to wham's form model may hit shapes wham cannot express. The HTML renderer keeps M7 useful if that happens.
 - wham brings serde, serde_json, regex, unicode-segmentation, thiserror, and once_cell into the lockfile. Those are wham's decisions, listed in `docs/deps.md` as coming through wham.
 - Chromium is a hard dependency for browser probes. It is the biggest single binary in the system and stays a named exception.

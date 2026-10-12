@@ -15,6 +15,16 @@ use serde_json::json;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// A per-process counter plus the clock, so a name never repeats even when a killed run left its directories
+/// behind and a later run gets the same PID.
+fn unique() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos:x}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
 /// A directory removed on drop.
 pub struct TempDir(pub PathBuf);
 
@@ -23,7 +33,7 @@ impl TempDir {
         let p = std::env::temp_dir().join(format!(
             "melt-runtime-{tag}-{}-{}",
             std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
+            unique()
         ));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
@@ -312,7 +322,7 @@ impl Tmpfs {
         let p = std::env::temp_dir().join(format!(
             "melt-runtime-{tag}-{}-{}",
             std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
+            unique()
         ));
         fs::create_dir_all(&p).unwrap();
         let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
@@ -354,7 +364,7 @@ impl TestCgroup {
         TestCgroup(PathBuf::from(format!(
             "/sys/fs/cgroup/melt-test-{tag}-{}-{}",
             std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
+            unique()
         )))
     }
 }

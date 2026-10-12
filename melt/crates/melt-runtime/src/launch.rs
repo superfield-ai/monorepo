@@ -9,7 +9,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,6 +17,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::cgroup::Cgroup;
+use serde::{Deserialize, Serialize};
+
 use crate::error::{Error, Result};
 use crate::seccomp::{self, Programs};
 use crate::store::{ImageStore, ResolvedImage};
@@ -25,7 +27,8 @@ use crate::unpack::ensure_layer;
 use crate::users;
 
 /// Which network namespace the container gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Network {
     /// A new network namespace with only `lo`, brought up. The launcher reaches it through `setns`.
     #[default]
@@ -50,6 +53,9 @@ pub struct Limits {
 pub enum Exit {
     Code(i32),
     Signal(i32),
+    /// PID 1 ended while it was not this process's child: it was adopted after a runtime restart, and whoever
+    /// reaped it holds the status.
+    Unobserved,
 }
 
 impl Exit {
@@ -129,6 +135,7 @@ const STEPS: &[&str] = &[
     "execve the entrypoint",
     "mount /dev/pts",
     "install the seccomp filter",
+    "close inherited descriptors",
 ];
 const S_WAIT: u32 = 0;
 const S_CGROUPNS: u32 = 1;
@@ -156,6 +163,7 @@ const S_WORKDIR: u32 = 22;
 const S_EXEC: u32 = 23;
 const S_PTS: u32 = 24;
 const S_SECCOMP: u32 = 25;
+const S_CLOSEFDS: u32 = 26;
 
 struct Device {
     path: CString,
@@ -205,6 +213,10 @@ static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
 pub struct Container {
     id: String,
     pid: i32,
+    /// Names PID 1 for its whole life. Signals and exit checks go through it, never through the bare number.
+    pidfd: OwnedFd,
+    start_time: u64,
+    adopted: bool,
     cgroup: Cgroup,
     dir: PathBuf,
     network: Network,
@@ -248,15 +260,31 @@ pub(crate) fn launch(
         let plan = plan(store, &dir, &lowers, &spec, log.as_raw_fd())?;
         let cgroup = Cgroup::create(cgroup_root, &spec.id, &spec.limits)?;
         match spawn(&plan, &cgroup, spec.network) {
-            Ok(pid) => Ok(Container {
-                id: spec.id.clone(),
-                pid,
-                cgroup,
-                dir: dir.clone(),
-                network: spec.network,
-                exit: Mutex::new(None),
-                cleaned: Mutex::new(false),
-            }),
+            Ok(pid) => {
+                // PID 1 is our unreaped child, so the number cannot be reused before these two calls.
+                let identity = sys::pidfd_open(pid).and_then(|fd| Ok((fd, sys::start_time(pid)?)));
+                let (pidfd, start_time) = match identity {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = sys::kill(pid, libc::SIGKILL);
+                        let _ = sys::waitpid(pid, true);
+                        let _ = cgroup.remove();
+                        return Err(e.into());
+                    }
+                };
+                Ok(Container {
+                    id: spec.id.clone(),
+                    pid,
+                    pidfd,
+                    start_time,
+                    adopted: false,
+                    cgroup,
+                    dir: dir.clone(),
+                    network: spec.network,
+                    exit: Mutex::new(None),
+                    cleaned: Mutex::new(false),
+                })
+            }
             Err(e) => {
                 let _ = cgroup.remove();
                 Err(e)
@@ -560,6 +588,13 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
             }
         };
     }
+    // First, drop every descriptor the parent had open except the three this child uses. Each one is a copy, and a
+    // copy of an open file keeps what is attached to it alive: a pipe's other end, or a file another component locks.
+    // Most are close-on-exec, but this child runs for a while before execve, and a descriptor some library opened
+    // without that flag would otherwise reach the container.
+    if close_all_but(&[sync, err, p.log_fd]) < 0 {
+        fail(err, S_CLOSEFDS);
+    }
     libc::umask(0);
     let mut byte = 0u8;
     if libc::read(sync, (&mut byte as *mut u8).cast(), 1) != 1 {
@@ -792,6 +827,31 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
     fail_with(err, S_EXEC, last)
 }
 
+/// Close every descriptor from 3 up except those in `keep`, with `close_range(2)`. No allocation: `keep` is sorted
+/// in a fixed array. Returns a negative value when a call fails.
+unsafe fn close_all_but(keep: &[RawFd; 3]) -> libc::c_int {
+    let mut k = *keep;
+    // Three elements: a fixed sorting network.
+    for (a, b) in [(0, 1), (1, 2), (0, 1)] {
+        if k[a] > k[b] {
+            k.swap(a, b);
+        }
+    }
+    let mut lo: libc::c_uint = 3;
+    for fd in k {
+        if fd < 0 || (fd as libc::c_uint) < lo {
+            continue;
+        }
+        if (fd as libc::c_uint) > lo
+            && libc::syscall(libc::SYS_close_range, lo, fd as libc::c_uint - 1, 0) < 0
+        {
+            return -1;
+        }
+        lo = fd as libc::c_uint + 1;
+    }
+    libc::syscall(libc::SYS_close_range, lo, libc::c_uint::MAX, 0) as libc::c_int
+}
+
 #[repr(C)]
 struct CapHeader {
     version: u32,
@@ -840,15 +900,44 @@ impl Container {
         s
     }
 
-    /// The exit, if PID 1 has ended. Reaps it.
+    /// The exit, if PID 1 has ended. Reaps it when it is this process's child. An adopted PID 1 that some other
+    /// process reaped reports [`Exit::Unobserved`].
     pub fn try_wait(&self) -> Result<Option<Exit>> {
         let mut exit = self.exit.lock().unwrap();
         if exit.is_none() {
-            if let Some(w) = sys::waitpid(self.pid, false)? {
-                *exit = Some(w.into());
+            match sys::waitid_pidfd(&self.pidfd) {
+                Ok(Some(w)) => *exit = Some(w.into()),
+                Ok(None) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                    if sys::pidfd_exited(&self.pidfd)? {
+                        *exit = Some(Exit::Unobserved);
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(*exit)
+    }
+
+    /// Whether this container was adopted after a runtime restart rather than launched by this process.
+    pub fn adopted(&self) -> bool {
+        self.adopted
+    }
+
+    /// What `services/<name>.json` keeps so a later runtime can find and verify this container.
+    pub(crate) fn record(&self) -> Result<ContainerRecord> {
+        Ok(ContainerRecord {
+            id: self.id.clone(),
+            pid: self.pid,
+            start_time: self.start_time,
+            boot_id: sys::boot_id()?,
+            network: self.network,
+        })
+    }
+
+    /// Leave the container running and forget it, for a runtime that exits so a later one can adopt it.
+    pub(crate) fn detach(self) {
+        *self.cleaned.lock().unwrap_or_else(|p| p.into_inner()) = true;
     }
 
     /// Run `f` inside the container's network namespace, on a short-lived thread.
@@ -863,6 +952,13 @@ impl Container {
             )));
         }
         let ns = File::open(format!("/proc/{}/ns/net", self.pid))?;
+        // The pidfd says whether the number still belongs to PID 1, so the namespace just opened is its own.
+        if sys::pidfd_exited(&self.pidfd)? {
+            return Err(Error::Unhealthy(format!(
+                "container {} has exited",
+                self.id
+            )));
+        }
         std::thread::scope(|s| {
             s.spawn(|| -> Result<T> {
                 sys::setns_net(&ns)?;
@@ -918,7 +1014,7 @@ impl Container {
         if let Some(e) = self.try_wait()? {
             return Ok(e);
         }
-        let _ = sys::kill(self.pid, libc::SIGTERM);
+        let _ = sys::pidfd_send_signal(&self.pidfd, libc::SIGTERM);
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if let Some(e) = self.try_wait()? {
@@ -927,13 +1023,21 @@ impl Container {
             sleep(Duration::from_millis(20));
         }
         if !self.cgroup.kill() {
-            let _ = sys::kill(self.pid, libc::SIGKILL);
+            let _ = sys::pidfd_send_signal(&self.pidfd, libc::SIGKILL);
         }
-        let mut exit = self.exit.lock().unwrap();
-        if exit.is_none() {
-            *exit = sys::waitpid(self.pid, true)?.map(Exit::from);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(e) = self.try_wait()? {
+                return Ok(e);
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Host(format!(
+                    "container {} did not exit after SIGKILL",
+                    self.id
+                )));
+            }
+            sleep(Duration::from_millis(10));
         }
-        Ok(exit.unwrap_or(Exit::Signal(libc::SIGKILL)))
     }
 
     fn cleanup(&self) -> Result<()> {
@@ -952,6 +1056,100 @@ impl Container {
         *cleaned = true;
         Ok(())
     }
+}
+
+/// The persisted identity of a running container. It names no path: the cgroup and the container directory are
+/// derived from `id` under the runtime's own roots, so a forged record cannot point anywhere else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContainerRecord {
+    pub id: String,
+    pub pid: i32,
+    pub start_time: u64,
+    pub boot_id: String,
+    pub network: Network,
+}
+
+/// What a later runtime found for a recorded container.
+pub(crate) enum Adoption {
+    Adopted(Container),
+    /// PID 1 ended while no runtime was watching, or the host rebooted.
+    Dead(String),
+    /// The record names a process that is not the container: a reused or foreign PID.
+    Refused(String),
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn in_cgroup(cgroup: &Path, pid: i32) -> bool {
+    fs::read_to_string(cgroup.join("cgroup.procs"))
+        .map(|procs| procs.lines().any(|l| l.trim() == pid.to_string()))
+        .unwrap_or(false)
+}
+
+fn populated(cgroup: &Path) -> bool {
+    fs::read_to_string(cgroup.join("cgroup.procs"))
+        .map(|procs| procs.lines().any(|l| !l.trim().is_empty()))
+        .unwrap_or(false)
+}
+
+/// Verify a recorded container against the kernel and adopt it. The record's PID is accepted only when the
+/// process is in the container's cgroup and has the recorded start time in this boot, checked again after a pidfd
+/// pins the process, so a reused number is never adopted.
+pub(crate) fn adopt(record: &ContainerRecord, cgroup_root: &Path, containers: &Path) -> Adoption {
+    if !valid_id(&record.id) || record.pid <= 1 {
+        return Adoption::Refused(format!(
+            "the record names container {:?} with PID {}, which no runtime would write",
+            record.id, record.pid
+        ));
+    }
+    let cgroup = cgroup_root.join(&record.id);
+    let dir = containers.join(&record.id);
+    match sys::boot_id() {
+        Ok(b) if b == record.boot_id => {}
+        Ok(_) => return Adoption::Dead("the host rebooted since the container started".into()),
+        Err(e) => return Adoption::Refused(format!("cannot read the boot id ({e})")),
+    }
+    let same =
+        |pid: i32| in_cgroup(&cgroup, pid) && sys::start_time(pid).ok() == Some(record.start_time);
+    if !same(record.pid) {
+        return if !populated(&cgroup) {
+            Adoption::Dead("PID 1 ended while the runtime was down".into())
+        } else {
+            Adoption::Refused(format!(
+                "PID {} is not the container's PID 1: it is not in {} with start time {}, so the number was reused or the record is foreign",
+                record.pid,
+                cgroup.display(),
+                record.start_time
+            ))
+        };
+    }
+    let pidfd = match sys::pidfd_open(record.pid) {
+        Ok(fd) => fd,
+        Err(_) => return Adoption::Dead("PID 1 ended while the runtime was down".into()),
+    };
+    // The pidfd now pins whichever process holds the number. Check it is still the same one.
+    if !same(record.pid) || sys::pidfd_exited(&pidfd).unwrap_or(true) {
+        return Adoption::Dead("PID 1 ended while the runtime was being restarted".into());
+    }
+    Adoption::Adopted(Container {
+        id: record.id.clone(),
+        pid: record.pid,
+        pidfd,
+        start_time: record.start_time,
+        adopted: true,
+        cgroup: Cgroup::existing(cgroup),
+        dir,
+        network: record.network,
+        exit: Mutex::new(None),
+        cleaned: Mutex::new(false),
+    })
 }
 
 impl Drop for Container {

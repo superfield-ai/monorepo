@@ -1,22 +1,22 @@
 //! Services on one host: deploy a digest behind a health gate, replace it, roll back to the previous digest, stop
-//! it, and collect images no service uses. The digests live in `services/<name>.json`. Running containers are
-//! tracked in memory.
+//! it, and collect images no service uses. Each service's digests, spec, and running container are persisted in
+//! `services/<name>.json` (`state.rs`), so a runtime that restarts adopts the containers the last one started.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
-use crate::cgroup;
+use crate::cgroup::{self, Cgroup};
 use crate::error::{Error, Result};
 use crate::health::{probe_once, Health, HealthCheck};
-use crate::launch::{launch, Container, Exit, LaunchSpec, Limits, Network};
+use crate::launch::{adopt, launch, Adoption, Container, Exit, LaunchSpec, Limits, Network};
 use crate::reference::Digest;
+use crate::state::{self, SpecRecord, State};
 use crate::store::ImageStore;
 use crate::sys;
 
@@ -80,18 +80,16 @@ pub struct ServiceStatus {
     pub pid: Option<i32>,
     pub container_id: Option<String>,
     pub cgroup: Option<PathBuf>,
+    /// The container was started by an earlier runtime process and adopted by this one.
+    pub adopted: bool,
+    /// Why no container runs, when a runtime found it dead or refused its record.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcReport {
     pub blobs_removed: usize,
     pub layers_removed: usize,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct State {
-    current: Option<String>,
-    previous: Option<String>,
 }
 
 struct Running {
@@ -104,9 +102,72 @@ pub struct Runtime {
     cgroup_root: PathBuf,
     store: ImageStore,
     services: Mutex<HashMap<String, Running>>,
+    /// Services whose state file this runtime refused to read.
+    unreadable: HashMap<String, String>,
+    /// Held for the runtime's life. A second runtime on the same root cannot adopt the same containers.
+    _lock: RootLock,
+    detached: bool,
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The lock files (device, inode) this process holds, one per open runtime. A POSIX lock never conflicts with
+/// another lock of the same process, so this set refuses a second runtime in this process.
+static HELD_ROOTS: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
+
+/// The exclusive lock on `<root>/lock`. It is a POSIX record lock, which belongs to this process and is never
+/// inherited, so a child that any thread forks cannot keep the root locked after the runtime is dropped. See
+/// `docs/design/runtime.md`, section One runtime per root.
+struct RootLock {
+    file: Option<File>,
+    key: (u64, u64),
+}
+
+impl RootLock {
+    fn take(root: &Path) -> Result<RootLock> {
+        let path = root.join("lock");
+        let refuse = |why: String| {
+            Error::Host(format!(
+                "another runtime holds {} ({why}); one runtime per root",
+                root.display()
+            ))
+        };
+        let mut held = HELD_ROOTS.lock().unwrap_or_else(|p| p.into_inner());
+        // Check before opening: closing a second descriptor of a held lock file would release its POSIX lock.
+        if let Ok(m) = fs::metadata(&path) {
+            if held.contains(&(m.dev(), m.ino())) {
+                return Err(refuse("a runtime in this process".into()));
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        let m = file.metadata()?;
+        let key = (m.dev(), m.ino());
+        if held.contains(&key) {
+            return Err(refuse("a runtime in this process".into()));
+        }
+        sys::lock_exclusive(&file).map_err(|e| refuse(e.to_string()))?;
+        held.insert(key);
+        Ok(RootLock {
+            file: Some(file),
+            key,
+        })
+    }
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        let mut held = HELD_ROOTS.lock().unwrap_or_else(|p| p.into_inner());
+        // Close first, under the registry lock, so no new runtime in this process opens the file in between.
+        drop(self.file.take());
+        held.remove(&self.key);
+    }
+}
 
 impl Runtime {
     /// Check the host and open the runtime. Fails with [`Error::Host`] naming what is missing: root, cgroup v2, a
@@ -137,14 +198,90 @@ impl Runtime {
         }
         cgroup::prepare_root(&config.cgroup_root)?;
         fs::create_dir_all(root.join("containers"))?;
-        fs::create_dir_all(root.join("services"))?;
+        state::prepare(&root.join("services"))?;
+        let lock = RootLock::take(&root)?;
         let store = ImageStore::open(root.join("images"))?;
-        Ok(Runtime {
+        let mut rt = Runtime {
             root,
             cgroup_root: config.cgroup_root,
             store,
             services: Mutex::new(HashMap::new()),
-        })
+            unreadable: HashMap::new(),
+            _lock: lock,
+            detached: false,
+        };
+        rt.recover()?;
+        Ok(rt)
+    }
+
+    /// Adopt every container a state file names, after verifying it is the container that was recorded. A dead
+    /// container is cleaned up and noted. A record whose PID is not the container is refused and noted, and its
+    /// process is not touched.
+    fn recover(&mut self) -> Result<()> {
+        let containers = self.root.join("containers");
+        for name in state::names(&self.services_dir())? {
+            if validate_name(&name).is_err() {
+                continue;
+            }
+            let mut st = match state::read(&self.services_dir(), &name) {
+                Ok(st) => st,
+                Err(e) => {
+                    self.unreadable.insert(name, e.to_string());
+                    continue;
+                }
+            };
+            let Some(record) = st.container.clone() else {
+                continue;
+            };
+            let spec = st.spec.as_ref().map(SpecRecord::to_spec).transpose()?;
+            let note = match (adopt(&record, &self.cgroup_root, &containers), spec) {
+                (Adoption::Adopted(container), Some(spec)) => {
+                    self.services
+                        .get_mut()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(name.clone(), Running { container, spec });
+                    continue;
+                }
+                (Adoption::Adopted(container), None) => {
+                    container.detach();
+                    "the state file names a container but no spec, so it was not adopted"
+                        .to_string()
+                }
+                (Adoption::Dead(why), _) => {
+                    // Nothing runs in its cgroup, so its leftovers can go now.
+                    let _ = Cgroup::existing(self.cgroup_root.join(&record.id)).remove();
+                    let _ = fs::remove_dir_all(containers.join(&record.id));
+                    why
+                }
+                (Adoption::Refused(why), _) => why,
+            };
+            st.container = None;
+            st.note = Some(note);
+            state::write(&self.services_dir(), &name, &st)?;
+        }
+        Ok(())
+    }
+
+    fn services_dir(&self) -> PathBuf {
+        self.root.join("services")
+    }
+
+    /// Kill and remove containers of `name` that no runtime tracks: leftovers of a refused record or of a crash
+    /// during deploy. Only cgroups under this runtime's own cgroup root, named by this runtime, are touched.
+    fn sweep(&self, name: &str, keep: Option<&str>) {
+        let Ok(entries) = fs::read_dir(&self.cgroup_root) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            if Some(id.as_str()) == keep || !belongs(name, &id) || !e.path().is_dir() {
+                continue;
+            }
+            let cg = Cgroup::existing(e.path());
+            cg.kill();
+            let _ = cg.remove();
+            let _ = fs::remove_dir_all(self.root.join("containers").join(&id));
+        }
     }
 
     pub fn store(&self) -> &ImageStore {
@@ -191,7 +328,12 @@ impl Runtime {
     /// container replaces the old one, and the old digest becomes `previous`. An unhealthy one is stopped, and
     /// the old one keeps running untouched.
     pub fn deploy(&self, spec: &ServiceSpec) -> Result<Deployed> {
+        validate_name(&spec.name)?;
         let mut services = self.services.lock().unwrap_or_else(|p| p.into_inner());
+        let keep = services
+            .get(&spec.name)
+            .map(|r| r.container.id().to_string());
+        self.sweep(&spec.name, keep.as_deref());
         let container = self.start(spec)?;
         if let Err(reason) = wait_healthy(&container, &spec.health) {
             let tail = container.log_tail(2048);
@@ -208,6 +350,7 @@ impl Runtime {
             container_id: container.id().to_string(),
             pid: container.pid(),
         };
+        let record = container.record()?;
         let old = services.insert(
             spec.name.clone(),
             Running {
@@ -221,6 +364,9 @@ impl Runtime {
             state.previous = current;
         }
         state.current = Some(spec.image.to_string());
+        state.spec = Some(SpecRecord::from(spec));
+        state.container = Some(record);
+        state.note = None;
         self.write_state(&spec.name, &state)?;
         if let Some(old) = old {
             old.container.stop(old.spec.stop_grace)?;
@@ -231,35 +377,76 @@ impl Runtime {
         })
     }
 
-    /// Deploy the previous digest with the running spec. Rolling back twice returns to where you started.
+    /// Deploy the previous digest with the last spec. Rolling back twice returns to where you started. The digests
+    /// and the spec are persisted, so this works after a runtime restart too.
     pub fn rollback(&self, name: &str) -> Result<Deployed> {
         let state = self.read_state(name)?;
         let previous = state
             .previous
+            .clone()
             .ok_or_else(|| Error::Service(format!("{name} has no previous digest")))?;
-        let spec = {
-            let services = self.services.lock().unwrap_or_else(|p| p.into_inner());
-            services.get(name).map(|r| r.spec.clone()).ok_or_else(|| {
-                Error::Service(format!(
-                    "{name} is not running here, so its spec is unknown; deploy {previous} explicitly"
-                ))
-            })?
-        };
+        let spec = self.last_spec(name, &state)?;
         self.deploy(&ServiceSpec {
             image: Digest::parse(&previous)?,
             ..spec
         })
     }
 
-    /// Stop the service's container and report how it ended. The digests stay recorded.
-    pub fn stop(&self, name: &str) -> Result<Exit> {
-        let running = self
+    /// Deploy the current digest again with the last spec: for a service whose container died, was stopped, or
+    /// whose record was refused. A running container is replaced as by [`Runtime::deploy`].
+    pub fn restart(&self, name: &str) -> Result<Deployed> {
+        let state = self.read_state(name)?;
+        let current = state
+            .current
+            .clone()
+            .ok_or_else(|| Error::Service(format!("{name} has never been deployed")))?;
+        let spec = self.last_spec(name, &state)?;
+        self.deploy(&ServiceSpec {
+            image: Digest::parse(&current)?,
+            ..spec
+        })
+    }
+
+    fn last_spec(&self, name: &str, state: &State) -> Result<ServiceSpec> {
+        if let Some(r) = self
             .services
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+        {
+            return Ok(r.spec.clone());
+        }
+        state
+            .spec
+            .as_ref()
+            .ok_or_else(|| Error::Service(format!("{name} has no recorded spec")))?
+            .to_spec()
+    }
+
+    /// Stop the service's container and report how it ended. The digests and the spec stay recorded, so
+    /// [`Runtime::restart`] and [`Runtime::rollback`] still work.
+    pub fn stop(&self, name: &str) -> Result<Exit> {
+        let mut services = self.services.lock().unwrap_or_else(|p| p.into_inner());
+        let running = services
             .remove(name)
             .ok_or_else(|| Error::Service(format!("{name} is not running")))?;
-        running.container.stop(running.spec.stop_grace)
+        let exit = running.container.stop(running.spec.stop_grace)?;
+        let mut state = self.read_state(name)?;
+        state.container = None;
+        state.note = None;
+        self.write_state(name, &state)?;
+        Ok(exit)
+    }
+
+    /// Leave every container running and exit this runtime without stopping them, so a later runtime adopts
+    /// them: an upgrade of the host process, or a `melt deploy` command that returns. Dropping a runtime stops
+    /// its containers instead.
+    pub fn detach(mut self) {
+        self.detached = true;
+        let services = std::mem::take(self.services.get_mut().unwrap_or_else(|p| p.into_inner()));
+        for (_, r) in services {
+            r.container.detach();
+        }
     }
 
     pub fn status(&self, name: &str) -> Result<ServiceStatus> {
@@ -281,6 +468,8 @@ impl Runtime {
             pid: running.map(|r| r.container.pid()),
             container_id: running.map(|r| r.container.id().to_string()),
             cgroup: running.map(|r| r.container.cgroup().to_path_buf()),
+            adopted: running.is_some_and(|r| r.container.adopted()),
+            note: if running.is_some() { None } else { state.note },
         })
     }
 
@@ -298,12 +487,8 @@ impl Runtime {
     pub fn gc(&self) -> Result<GcReport> {
         let _services = self.services.lock().unwrap_or_else(|p| p.into_inner());
         let mut keep: BTreeSet<Digest> = BTreeSet::new();
-        for e in fs::read_dir(self.root.join("services"))? {
-            let name = e?.file_name().to_string_lossy().into_owned();
-            let Some(name) = name.strip_suffix(".json") else {
-                continue;
-            };
-            let state = self.read_state(name)?;
+        for name in state::names(&self.services_dir())? {
+            let state = self.read_state(&name)?;
             for d in [state.current, state.previous].into_iter().flatten() {
                 let image = self.store.resolve(&Digest::parse(&d)?)?;
                 keep.extend(image.blobs());
@@ -328,34 +513,24 @@ impl Runtime {
         Ok(report)
     }
 
-    fn state_path(&self, name: &str) -> PathBuf {
-        self.root.join("services").join(format!("{name}.json"))
-    }
-
     fn read_state(&self, name: &str) -> Result<State> {
         validate_name(name)?;
-        match fs::read(self.state_path(name)) {
-            Ok(b) => serde_json::from_slice(&b)
-                .map_err(|e| Error::Service(format!("state of {name} is unreadable: {e}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
-            Err(e) => Err(e.into()),
+        if let Some(why) = self.unreadable.get(name) {
+            return Err(Error::Service(why.clone()));
         }
+        state::read(&self.services_dir(), name)
     }
 
     fn write_state(&self, name: &str, state: &State) -> Result<()> {
-        let path = self.state_path(name);
-        let tmp = path.with_extension("json.tmp");
-        fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(state).expect("state serialises"),
-        )?;
-        fs::rename(tmp, path)?;
-        Ok(())
+        state::write(&self.services_dir(), name, state)
     }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         let services = std::mem::take(self.services.get_mut().unwrap_or_else(|p| p.into_inner()));
         for (_, r) in services {
             let _ = r.container.stop(r.spec.stop_grace);
@@ -402,6 +577,22 @@ fn validate_name(name: &str) -> Result<()> {
     }
 }
 
+/// Whether container `id` is one of service `name`'s: `<name>-<12 hex>-<hex>`, as [`Runtime`] names them.
+fn belongs(name: &str, id: &str) -> bool {
+    let Some(rest) = id.strip_prefix(name).and_then(|r| r.strip_prefix('-')) else {
+        return false;
+    };
+    let Some((digest, suffix)) = rest.split_once('-') else {
+        return false;
+    };
+    let hex = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    digest.len() == 12 && hex(digest) && hex(suffix)
+}
+
 fn unique_suffix() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -416,7 +607,19 @@ fn unique_suffix() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_name;
+    use super::{belongs, validate_name};
+
+    #[test]
+    fn container_ids_belong_to_one_service() {
+        assert!(belongs("a", "a-0123456789ab-ff01"));
+        assert!(
+            !belongs("a", "a-b-0123456789ab-ff01"),
+            "a-b is another service"
+        );
+        assert!(!belongs("a", "ab-0123456789ab-ff01"));
+        assert!(!belongs("a", "a-0123456789ab"));
+        assert!(!belongs("a", "a-0123456789ab-ff-01"));
+    }
 
     #[test]
     fn service_names() {
