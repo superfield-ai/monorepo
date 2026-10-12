@@ -17,6 +17,7 @@ mod registry;
 mod seccomp;
 mod seccomp_profile;
 mod service;
+mod state;
 mod store;
 mod sys;
 mod unpack;

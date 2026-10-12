@@ -1,6 +1,6 @@
 # Runtime: the OCI launcher
 
-Status: built in two features, `melt-oci-launcher` and `melt-runtime-hardening`. Pattern source: fastenv (`crates/fastenv`, read, not linked). Crate: `melt-runtime`.
+Status: built in three features, `melt-oci-launcher`, `melt-runtime-hardening`, and `melt-runtime-restart-recovery`. Pattern source: fastenv (`crates/fastenv`, read, not linked). Crate: `melt-runtime`.
 
 This document is the product of plan M1. One agent should be able to rewrite `melt-runtime`'s launcher from it in one day.
 
@@ -32,6 +32,8 @@ The host process that links `melt-runtime` runs as root. One call, `Runtime::dep
 6. Wait for the health probe. A healthy new container replaces the old one. An unhealthy one is stopped, and the old one keeps running.
 
 The child does no heap allocation between `clone` and `execve`. The test harness and the host process are multi-threaded, and a raw `clone` skips glibc's fork handlers, so an allocation there could deadlock on a lock another thread held. Every path, argument, and environment string is prepared before `clone`. For the same reason the child switches user with the raw `setgroups`, `setresgid`, and `setresuid` system calls. glibc's wrappers signal every thread they believe exists, and after a raw `clone` they still believe the parent's threads exist, so they wait forever. The first privileged test run hung exactly there. The child reports a failure as a fixed eight-byte record (step, errno) on a close-on-exec pipe. End of file on that pipe means `execve` succeeded.
+
+The child's first step closes every inherited descriptor from 3 up, except its sync pipe, its error pipe, and the log file, with `close_range(2)`. The runtime opens every descriptor close-on-exec, but a host library may not. The child also runs for a while before `execve`, and it must not hold copies of the parent's files that long. The test `a_container_inherits_no_descriptor_but_its_stdio` leaves a descriptor open without close-on-exec, deploys a container, and checks that PID 1 holds only stdio and its own sockets. `close_range` needs Linux 5.9. The launcher already needs 5.4 for `waitid(P_PIDFD)`.
 
 The default capability set is Docker's default set, kept so that ordinary images run: `CHOWN`, `DAC_OVERRIDE`, `FSETID`, `FOWNER`, `MKNOD`, `NET_RAW`, `SETGID`, `SETUID`, `SETFCAP`, `SETPCAP`, `NET_BIND_SERVICE`, `SYS_CHROOT`, `KILL`, `AUDIT_WRITE`.
 
@@ -93,11 +95,60 @@ The runtime root must sit on a file system that overlayfs accepts as an upper di
 A `ServiceSpec` names the service, the image digest, optional arguments and environment, the limits, the network (`Private` or `Host`), the health check, the stop grace period, and whether the root is read-only (the default).
 
 - `Runtime::deploy(spec)` starts the new digest beside the old container, waits for health, then stops the old one and records the new digest as `current` and the old one as `previous` in `services/<name>.json`.
-- `Runtime::rollback(name)` deploys `previous`. Rolling back twice returns to where you started.
-- `Runtime::stop(name)` sends `SIGTERM` to the container's PID 1, waits for the grace period, then writes `cgroup.kill` (and `SIGKILL` as a fallback). It reaps the child, removes the cgroup and the container directory, and reports whether the exit was clean.
+- `Runtime::rollback(name)` deploys `previous` with the last spec. Rolling back twice returns to where you started.
+- `Runtime::restart(name)` deploys `current` again with the last spec, for a service whose container died, was stopped, or whose record was refused.
+- `Runtime::stop(name)` sends `SIGTERM` to the container's PID 1 through its pidfd, waits for the grace period, then writes `cgroup.kill` (and sends `SIGKILL` as a fallback). It reaps PID 1 when it is this process's child, removes the cgroup and the container directory, clears the container from the state file, and reports how PID 1 ended. An adopted PID 1 is not this process's child, so its exit is `Exit::Unobserved`.
+- `Runtime::detach()` ends the runtime and leaves its containers running, for an upgrade of the host process or a `melt deploy` command that returns. Dropping a runtime stops its containers instead.
 - `Runtime::gc()` deletes blobs and unpacked layers that no service's `current` or `previous` image uses. The previous image always survives, so a rollback never needs the network.
 
 A service on the host network starts its new container while the old one still holds the port, so its replacement fails the health check and the old one keeps serving. A private network has no such conflict. Port publishing and per-container network policy belong to `melt deploy`.
+
+## Restart recovery
+
+A runtime process that restarts, crashes, or is upgraded finds the containers the last one started and manages them again. `Runtime::open` does it before it returns.
+
+### What is persisted, and where
+
+`services/<name>.json` under the runtime root holds, for each service:
+
+- `current` and `previous`, the digests that deploy and rollback use;
+- `spec`, the whole `ServiceSpec` of the last deploy (image, arguments, environment, limits, network, health check, read-only root, stop grace), so a new runtime can health-check, roll back, and restart without being told again;
+- `container`, while one runs: its id, PID 1 as the host sees it, PID 1's start time (field 22 of `/proc/<pid>/stat`, in clock ticks since boot), the boot id from `/proc/sys/kernel/random/boot_id`, and its network;
+- `note`, why no container runs when a runtime found it dead or refused its record.
+
+The record names no path. The cgroup is `<cgroup_root>/<id>` and the container directory is `containers/<id>`, both derived from the id under the runtime's own roots, and an id holds only `[a-z0-9-]`. A forged record therefore cannot point the runtime at another cgroup or directory.
+
+`services/` is 0700, and each file 0600, owned by the runtime's user (root). A file is written to a fresh temporary file in `services/` (`create_new`, mode 0600), synced, and renamed over the old one, and the directory is synced, so a crash leaves the old file or the new one, never half of either. Older state files with only the two digests still read.
+
+### How a recorded container is verified
+
+A PID alone proves nothing: after PID 1 dies, the number can come back as any process. A record is adopted only if all of these hold:
+
+1. The boot id is this boot's. Otherwise the host rebooted, every container is gone, and the record is reported dead.
+2. The PID is listed in the container's own `cgroup.procs`.
+3. The PID's start time equals the recorded one. A reused number has a later start time.
+4. A pidfd opened on the PID passes checks 2 and 3 again, and has not exited. The pidfd then names that one process for its whole life, so every later signal (`pidfd_send_signal`), exit check (pidfd readability and `waitid(P_PIDFD)`), and network namespace lookup goes through it and can never reach a reused number.
+
+When a check fails, the runtime decides between two outcomes:
+
+- Dead: the cgroup holds no process, or the boot changed. The empty cgroup and the container directory are removed, the record is cleared, and the note says "PID 1 ended while the runtime was down". `Runtime::restart` starts the service again.
+- Refused: the cgroup still holds processes, but the PID is not among them or its start time differs. The record named a reused or foreign PID. The record is cleared and the note says so. The named process is never signalled. The container's own cgroup is left alone until `Runtime::restart` or `Runtime::deploy` sweeps it.
+
+A sweep kills and removes only cgroups under the runtime's own cgroup root whose name is `<service>-<12 hex>-<hex>`, the shape the runtime gives its own containers. It never touches a process outside them.
+
+### Forged or stale state files
+
+A state file is refused, and the service reported with the reason, when it is not a regular file (a symlink, for example), belongs to another user, is writable by group or others, holds a field this version does not know, or holds the spec of another service. A refused file stops only its own service. Every other service is still adopted.
+
+### One runtime per root
+
+`Runtime::open` takes an exclusive POSIX record lock (`fcntl(F_SETLK)`) on `<root>/lock` for the runtime's life. A second runtime on the same root is refused, so two processes never adopt the same containers. The kernel releases the lock when the process dies, so a killed runtime never blocks its successor.
+
+The lock is a POSIX lock, not a `flock`, because a `flock` belongs to the open file. Every fork copies the open file, and the copy keeps the lock until the child calls `execve`. The host and the test harness are multi-threaded. Another runtime may be launching a container, or a library may be spawning a process. So a dropped runtime kept its root locked until some unrelated child exec'd, and under load that took long enough to refuse the next runtime. A POSIX lock belongs to the process and is never inherited. It has two costs. A process never conflicts with its own POSIX locks, so the runtime keeps a set of the lock files this process holds and refuses a second runtime in the same process from that set. Closing any descriptor of the file releases the lock, so the runtime opens the lock file once and checks the set before it opens the file. The test `a_child_forked_while_the_runtime_ran_does_not_keep_its_root_locked` holds a forked child between fork and exec, drops the runtime, and opens the root again.
+
+### What an adopted container cannot report
+
+An adopted PID 1 was reparented to the nearest subreaper or to init when the old runtime died, so its exit status goes to that process. The runtime still sees the exit through the pidfd, and reports `Exit::Unobserved`. Health, replacement, rollback, and stop work as for a container the runtime launched.
 
 ## Health
 
@@ -151,7 +202,6 @@ Each has a line in `docs/deps.md`.
 - AppArmor or SELinux labels.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
-- Adopting running containers after the host process restarts. The service state file keeps `current` and `previous`, but running containers are tracked only in memory.
 - veth networking, port publishing, per-container network policy, and secret mounts. These are `melt deploy` (`melt-manifests-deploy`).
 - Moving `testpg` and `testmail` off the docker CLI. Named users now resolve, but both need published ports, which wait on the networking above.
 - Rootless mode.
@@ -170,5 +220,13 @@ The tests that need root live in `crates/melt-runtime/tests/launcher.rs`. Each b
 - the service runs in seccomp filter mode with two filters, `get_mempolicy` (which the kernel allows anyone) fails with `EPERM`, and a thread still starts;
 - `/dev/ptmx` opens and its peer appears as `/dev/pts/0` in the container's own devpts instance;
 - a named user takes its uid, gid, supplementary groups, and home from the image's files, `name:group` picks the group, and an undefined user, or one whose passwd file a higher layer whites out, is refused at "resolve the image user".
+
+The restart tests live in `crates/melt-runtime/tests/restart.rs`. A separate runtime process, the same test binary run again as `helper_runtime_process`, deploys and is killed with `SIGKILL`, so it never stops its containers. A runtime in the test process then:
+
+- adopts the running container with the health and the digests from before the restart, rolls back to the `previous` recorded before the restart (which replaces the adopted container), deploys forward, and stops;
+- stops an adopted container (`Exit::Unobserved`, its cgroup removed) and restarts it from the persisted spec;
+- reports a container killed while no runtime ran as stopped, with the note, removes its cgroup, and restarts it;
+- refuses a record whose start time no longer matches (a reused PID) and one that names a live process outside the container (a foreign PID), leaves both processes untouched, and sweeps the leftover container on restart;
+- refuses a state file others can write and one with an unknown field, and refuses a second runtime on the same root.
 
 The tests that need no root live in `crates/melt-runtime/tests/image.rs`: reference parsing, a tag-only reference refused, layout import, a tampered layout blob refused, and a pull from an in-test registry, with a tampered blob and a token challenge, and over TLS with a test authority made by `openssl`.
