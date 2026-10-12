@@ -33,7 +33,7 @@ A blocker is something the loop cannot finish alone: a missing credential, an ex
 
 ## Limits
 
-- Work only on melt's own directory in the monorepo. Do not edit sibling products (ccsd, fastenv, wham, and the rest) or the separate ctl and blueprint repositories from a melt feature. A gap in a sibling is filed as a feature in that product's plan group, or in the ctl or blueprint plan. A change that needs melt and a sibling together is one feature. Melt links no sibling crate.
+- Work only on melt's own directory in the monorepo. Do not edit sibling products (ccsd, fastenv, wham, and the rest) or the separate ctl and blueprint repositories from a melt feature. A gap in a sibling is filed as a feature in that product's plan group, or in the ctl or blueprint plan. A change that needs melt and a sibling together is one feature. Melt links only the sibling crates that `scripts/product-deps.toml` allows.
 - Do not push, force anything, delete branches, or rewrite history.
 - Never rewrite cryptography, TLS, or the kernel. Use the exception crates.
 - Never put a secret in a file, a log, argv, or a commit.

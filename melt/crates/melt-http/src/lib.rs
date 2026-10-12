@@ -26,7 +26,10 @@ pub use hyper::body::Incoming;
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
 pub use router::Router;
-pub use server::{Server, ServerError};
+pub use server::{
+    Server, ServerError, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_PENDING_HANDSHAKES,
+};
 pub use tls::{TlsConfig, TlsError};
 
 use http_body_util::combinators::BoxBody;
