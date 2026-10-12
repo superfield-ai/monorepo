@@ -477,7 +477,8 @@ async fn git_backend(config: &Config, call: Call) {
             let Ok(mut out) = responder.start(status).await else {
                 return;
             };
-            let block = format!("{headers}\n\n");
+            let mut block = wire::to_body(&GitHeaders { headers });
+            block.push_str("\n\n");
             if out.write_all(block.as_bytes()).await.is_ok() && out.write_all(&body).await.is_ok() {
                 let _ = out.finish().await;
             }
@@ -510,7 +511,7 @@ enum Ran {
     Held {
         responder: melt_quic::Responder,
         status: u16,
-        headers: String,
+        headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
 }
