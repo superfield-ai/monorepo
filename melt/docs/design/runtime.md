@@ -172,7 +172,7 @@ The owner decided on 9 October 2026 that melt may link Superfield libraries list
 | fastenv piece | Fit | What melt did |
 |---|---|---|
 | `container_runtime::CrunBackend` (`crates/fastenv/src/container_runtime.rs`) | No. It runs the `crun` binary. Plan M1 says no crun. | Wrote the launch in `melt-runtime` on `libc`. |
-| `container_runtime::YoukiBackend` (optional `libcontainer`) | No. It is a whole OCI runtime, with optional C `libseccomp` and systemd support by default. It fails plan rule 5, one agent rewriting the subsystem in one day. | Kept as the reference for the order of the child's setup steps. |
+| `container_runtime::YoukiBackend` (optional `libcontainer`) | No. It is a whole OCI runtime that keeps its own container state, with optional C `libseccomp` and systemd support by default. Step 1 of the buy-versus-build procedure refuses it. Step 3 agrees: isolation is a hard part melt builds (`docs/decisions.md`, 2026-10-09, melt-runtime's launcher). | Kept as the reference for the order of the child's setup steps. |
 | `exec::build_oci_config` (private) | No. It writes a runtime-spec `config.json` for crun. Nothing in melt reads one. | Took its namespace set and mount list as the pattern. |
 | `fork::fork_base` overlay mount (`crates/fastenv/src/fork.rs`) | No. It is bound to fastenv's fork registry and is not a library function. | Took the lower, upper, work, and merged arrangement. |
 | `build_base` content store `content/blobs/sha256/<hex>` | No OCI manifests, indexes, configs, or registry code exist in fastenv. | Wrote an OCI image layout store and a distribution client. |
