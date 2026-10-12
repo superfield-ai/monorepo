@@ -69,7 +69,7 @@ anomaly is its own product in the monorepo, at `anomaly/`. Melt may depend on it
 
 - Write `docs/design/telemetry.md` on the OpenTelemetry data model.
 - `melt-telemetry`: an OTLP receiver over HTTP, an on-disk trace and metric store, a query for one trace across infra, app, and client tiers. Also the thin client layer every melt crate uses to emit.
-- `melt-probe`: separate executables that run outside the app in their own container. Kinds: API call, HTTP check, Chromium journey over the DevTools Protocol. Each probe starts a W3C trace and links to the app's spans. Each gets credentials from `melt-cred`.
+- `anomaly::probe`, in the `anomaly` library (the `melt-probe` crate no longer exists): separate executables that run outside the app in their own container. Kinds: API call, HTTP check, Chromium journey over the DevTools Protocol. Each probe starts a W3C trace and links to the app's spans. Each gets credentials from `melt-cred`.
 - Exit: a probe run is the root of a trace that also contains service and worker spans.
 
 ### M4: queue and workers
@@ -82,7 +82,7 @@ anomaly is its own product in the monorepo, at `anomaly/`. Melt may depend on it
 ### M5: HTTP
 
 - `melt-http`: HTTP/1.1 server and client. Enough for JSON APIs and probes. Both are thin layers on bought `hyper` and `hyper-util` (see the note under the table).
-- Exit: `melt-telemetry` ingest and `melt-probe` HTTP checks run on it. axum and reqwest are gone from the lockfile.
+- Exit: `melt-telemetry` ingest and `anomaly::probe` HTTP checks run on it. axum and reqwest are gone from the lockfile.
 
 ### M6: agent graphs
 
@@ -109,7 +109,7 @@ Work:
 
 - Write `docs/design/ui.md`: the UI model, the wire format, and the renderer contract.
 - `melt-ui`: model, wire format, HTML renderer, page serving.
-- `examples/wham-demo`: an adapter from the melt UI model to wham's form model, so wham renders what the server sends. A toggle between the HTML renderer and the wham renderer for the same page. A `melt-probe` Chromium journey drives both.
+- `examples/wham-demo`: an adapter from the melt UI model to wham's form model, so wham renders what the server sends. A toggle between the HTML renderer and the wham renderer for the same page. An `anomaly::probe` Chromium journey drives both.
 - Exit: one server-built page renders in HTML and in wham from the same wire message. The probe trace reaches from browser to worker.
 
 ## Order
