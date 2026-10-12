@@ -8,7 +8,7 @@ Instructions for an autonomous agent working through `docs/engineering-plan.md`.
 2. Pick the next slice. Follow the milestone order in section 5 of the plan. Inside a milestone, take the first exit-criteria rule that is not yet met. A slice is one crate feature that fits in one commit, such as "role pools" or "graph tables migration".
 3. Write the design note first if the crate has none: `docs/design/<crate>.md`, one page, enough for another agent to rewrite the crate.
 4. Write tests before or with the code. Use real dependencies. Postgres tests use the throwaway container helper. No mocks.
-5. Implement. Apply the buy-versus-build test (blueprint ARCH-D-002) before writing any crate that reimplements a general-purpose library. Buy when a mature, widely used crate exists and the rewrite is not trivial (JSON, TLS, crypto, async runtime, HTTP protocol stacks). Build when the dependency is a vendor product or service, or a rewrite is small. Every external crate gets a line in `docs/deps.md` with its reason. Record each buy-versus-build call in `docs/decisions.md`.
+5. Implement. Apply the buy-versus-build procedure in `docs/engineering-strategy.md` section 3 before you add a dependency or write code a library could cover. The first step that answers decides. Every external crate gets a line in `docs/deps.md` that names the deciding step. Record each build a library could have covered in `docs/decisions.md`, with the step that decided it.
 6. Run `scripts/verify.sh`. It runs format check, clippy with `-D warnings`, the ledger check, and every test, and stops with a non-zero exit on the first failure. Commit only after it prints `verify: OK`. Do not hand-assemble this chain and do not pipe it through `grep` or `tail`: that hid a clippy failure twice, and each time a fix-up commit followed. Postgres tests need Docker and fail loudly without it. There is no skip switch. If Docker is unavailable, that is a blocker: write it to `docs/blockers.md` and work on slices that need no database.
 7. Update `docs/blueprint/conformance.yaml` for every rule the slice satisfies. Set `framework`, `scaffold`, `lint`, `app`, `deviation`, or `n/a`. A `deviation` or `n/a` entry needs a note. Run `cargo run -p melt-cli -- check`.
 8. Append one line to section 10 of the plan. Update the README status line.
@@ -17,7 +17,7 @@ Instructions for an autonomous agent working through `docs/engineering-plan.md`.
 
 ## Deciding without asking
 
-- The plan's stated default wins. If the plan is silent, choose the option that keeps the dependency list shortest and satisfies the blueprint domain rule.
+- The plan's stated default wins. If the plan is silent, choose the option the buy-versus-build procedure gives that also satisfies the blueprint domain rule.
 - Record every non-obvious choice in `docs/decisions.md`: date, choice, alternatives, reason. Do this in the same commit.
 - If a blueprint rule conflicts with the plan, use the reading in plan section 8. If that table is silent, add a row.
 - Never wait on a human. Never ask a question.
@@ -33,7 +33,7 @@ A blocker is something the loop cannot finish alone: a missing credential, an ex
 
 ## Limits
 
-- Work only on melt's own directory in the monorepo. Do not edit sibling products (ccsd, fastenv, wham, and the rest) or the separate ctl and blueprint repositories from a melt feature. A gap in a sibling is filed as a feature in that product's plan group, or in the ctl or blueprint plan. A change that needs melt and a sibling together is one feature. Melt links only the sibling crates that `scripts/product-deps.toml` allows.
+- Work only on melt's own directory in the monorepo. Do not edit sibling products (ccsd, fastenv, wham, and the rest) or the separate ctl and blueprint repositories from a melt feature. A gap in a sibling is filed as a feature in that product's plan group, or in the ctl or blueprint plan. A change that needs melt and a sibling together is one feature. Melt links only the Superfield libraries that `scripts/product-deps.toml` allows.
 - Do not push, force anything, delete branches, or rewrite history.
 - Never rewrite cryptography, TLS, or the kernel. Use the exception crates.
 - Never put a secret in a file, a log, argv, or a commit.
