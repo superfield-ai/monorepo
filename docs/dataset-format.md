@@ -6,6 +6,6 @@ Each JSONL record has `schema_version: 1`, `rule_id`, `rule_hash`, `domain`, `na
 
 The manifest records the source-file list and hashes, skipped non-rule YAML, counts by rule type, a corpus SHA-256 over ordered source paths and bytes, and the SHA-256 of `rules.jsonl`. It contains no generation timestamp, so the same source files produce the same output bytes. The exporter rejects missing required fields or duplicate rule IDs and hashes.
 
-`rules/implementations/rs/state-machine-rs.yaml` is explicitly skipped because it is an orchestrator workflow rather than a rule document. `rules/graph.yaml` and `rules/changelog.yaml` remain supporting metadata and are not exported as duplicate rule examples.
+`rules/implementations/rs/state-machine-rs.yaml` is exported through its `rules` list (IMPL-SM-RS records) like any other rule file; its orchestrator keys are not exported. `rules/graph.yaml` and `rules/changelog.yaml` remain supporting metadata and are not exported as duplicate rule examples.
 
 The next dataset stage adds reviewed scenario records and family-based train, validation, and held-out splits. Those labels must not be inferred from a rule record's existence alone.

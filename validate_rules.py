@@ -148,6 +148,29 @@ if in_source_not_graph:
 else:
     ok("All source nodes exist in graph.yaml")
 
+# 7. Rule record format
+print("\n=== 7. Rule Record Format ===")
+REQUIRED_FIELDS = ("number", "hash", "name", "type", "description", "deprecated")
+format_errors = []
+for f, data in file_data.items():
+    rel = os.path.relpath(f, RULES_DIR)
+    if not isinstance(data, dict) or not isinstance(data.get("meta"), dict) or not data["meta"].get("domain"):
+        format_errors.append(f"{rel}: missing meta.domain")
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, list) or not rules:
+        format_errors.append(f"{rel}: missing or empty rules list")
+        continue
+    for rule in rules:
+        missing = [k for k in REQUIRED_FIELDS if k not in rule]
+        if missing:
+            format_errors.append(f"{rel}: {rule.get('number', rule.get('name', '?'))} missing {', '.join(missing)}")
+if format_errors:
+    fail(f"{len(format_errors)} rule record format errors")
+    for e in format_errors[:20]:
+        print(f"    {e}")
+else:
+    ok("Every rule file has meta.domain and every rule record has number, hash, name, type, description, deprecated")
+
 # Summary
 print("\n" + "=" * 60)
 print(f"PASSED: {len(passed)}")

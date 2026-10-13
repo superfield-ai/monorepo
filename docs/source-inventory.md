@@ -7,7 +7,7 @@ Snapshot: 2026-09-30. Counts come from parsing the files in this repository; the
 | Source | Current contents | Intended dataset role |
 | --- | --- | --- |
 | `rules/blueprints/*.yaml` | 14 files, 889 rules | Canonical, stack-independent rule records. |
-| `rules/implementations/rs/*.yaml` | 12 files, 243 rules | Rust implementation records. One file, `state-machine-rs.yaml`, is a separate orchestrator definition and has no `rules` list. |
+| `rules/implementations/rs/*.yaml` | 12 files, 255 rules | Rust implementation records. `state-machine-rs.yaml` is also the orchestrator definition. Its `rules` list holds IMPL-SM-RS-001 to -010 for the state kinds and hard gates. |
 | `rules/implementations/ts/*.yaml` | 9 files, 250 rules | TypeScript implementation records. |
 | `rules/graph.yaml` | Generated index for 1,372 rule nodes and their edges | Derived lookup and provenance aid; do not count as independent examples. |
 | `rules/changelog.yaml` | Rule change history | Version and deprecation context; not an answer label by itself. |
@@ -16,7 +16,7 @@ Snapshot: 2026-09-30. Counts come from parsing the files in this repository; the
 
 The 1,372 rules comprise 129 threats, 121 principles, 140 design patterns, 32 architectures, 343 checklists, 116 antipatterns, and 491 implementation records. Four rules are marked deprecated. Rule links include `depends_on`, `mitigates`, `refines`, `verifies`, `contradicts`, `implements`, `violates`, and `triggers`.
 
-The validator checks YAML parsing, duplicate hashes and numbers, link targets, and agreement between the rule sources and generated graph. After making its path repository-relative, `python validate_rules.py` passes all eight checks. It does not yet verify semantic correctness, source rights, label quality, or training split leakage. `rules/implementations/rs/state-machine-rs.yaml` parses as YAML but is not a rule record; exporters should select documents by schema, not by file extension alone.
+The validator checks YAML parsing, duplicate hashes and numbers, link targets, and agreement between the rule sources and generated graph. After making its path repository-relative, `python validate_rules.py` passes all nine checks, including the rule record format check. It does not yet verify semantic correctness, source rights, label quality, or training split leakage. `rules/implementations/rs/state-machine-rs.yaml` carries both rule records (its `rules` list) and the orchestrator definition (its other top-level keys); exporters read only the `rules` list.
 
 ## Provenance and use policy
 

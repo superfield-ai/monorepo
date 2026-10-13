@@ -12,7 +12,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent
 RULES_ROOT = REPO_ROOT / "rules"
-NON_RULE_YAML = {"rules/implementations/rs/state-machine-rs.yaml"}
+NON_RULE_YAML = set()
 REQUIRED_FIELDS = {"number", "hash", "name", "type", "description", "deprecated"}
 
 

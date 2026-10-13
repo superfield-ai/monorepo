@@ -1,3 +1,112 @@
+# Rule records for the state kinds and hard gates are the `rules` list below; each can be cited by its IMPL-SM-RS number.
+meta:
+  domain: IMPL-SM-RS
+  title: State Machine - Rust Implementation
+  implements: PROCESS
+  version: 1
+
+rules:
+  - number: IMPL-SM-RS-001
+    hash: c3c31018e298
+    name: state-kind-deterministic
+    type: implementation
+    description: >
+      A deterministic state runs the named checks from the checks table and follows its
+      pass or fail edge. It does not call an agent.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-002
+    hash: 44b57d73a689
+    name: state-kind-agent
+    type: implementation
+    description: >
+      An agent state names a role from the roles table, loads the listed context, and
+      gives that role the state prompt. The state lists the expected response and the next
+      state.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-003
+    hash: a35d0ef8e02a
+    name: state-kind-orchestrator
+    type: implementation
+    description: >
+      An orchestrator state is run by the orchestrator itself. It delegates to the
+      sub_machine it names and moves to its next state when the sub-machine succeeds.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-004
+    hash: d88432f216c4
+    name: state-kind-human
+    type: implementation
+    description: >
+      A human state waits for input from a person in the named role. It shows the prompt
+      and moves to its next state when input arrives.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-005
+    hash: 0eeadb05a284
+    name: role-kind-cli
+    type: implementation
+    description: >
+      A role of kind cli is the Superfield CLI process itself, not a model. It reads
+      state, evaluates gates, and dispatches agents.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-006
+    hash: 9f903ad9399c
+    name: state-kind-parallel-dispatch
+    type: implementation
+    description: >
+      A parallel_dispatch state evaluates its listed branches each cycle in priority_order
+      and dispatches those whose trigger condition is met. Sequential and parallel pairs
+      follow its parallelism table.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-007
+    hash: c4982f27d88f
+    name: state-kind-terminal
+    type: implementation
+    description: >
+      A terminal state ends the run of its branch or sub-machine.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-008
+    hash: 5b3515becfdf
+    name: hard-gate-git-hooks
+    type: implementation
+    description: >
+      Git hooks in hard_gates.git_hooks are blocking quality checks. A hook must not gate
+      on next-prompt.md, an implementation plan issue, or any GitHub state.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-009
+    hash: 432168cecc81
+    name: hard-gate-ci-workflows
+    type: implementation
+    description: >
+      Each workflow in hard_gates.ci_workflows is a blocking required check named by
+      check_names. A merge candidate needs every listed check to pass.
+    links: []
+    deprecated: false
+
+  - number: IMPL-SM-RS-010
+    hash: 78c538d247ac
+    name: hard-gate-merge-compatibility
+    type: implementation
+    description: >
+      hard_gates.merge_compatibility blocks a merge unless main is clean and mergeable. A
+      failure sends the machine to the remediation state it names.
+    links: []
+    deprecated: false
+
 version: 1
 name: superfield-rs-global
 description: >

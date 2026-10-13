@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1389
+rule_count: 1399
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -1062,6 +1062,16 @@ nodes:
   a1b2c3d4e508: [IMPL-SCAFFOLD-RS-008, doctor-scaffold-verification, implementation, IMPL-SCAFFOLD-RS, implementations/rs/scaffold-rs]
   a1b2c3d4e509: [IMPL-SCAFFOLD-RS-009, product-owner-interview-trigger, implementation, IMPL-SCAFFOLD-RS, implementations/rs/scaffold-rs]
   a1b2c3d4e510: [IMPL-SCAFFOLD-RS-010, scaffold-gate, implementation, IMPL-SCAFFOLD-RS, implementations/rs/scaffold-rs]
+  c3c31018e298: [IMPL-SM-RS-001, state-kind-deterministic, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  44b57d73a689: [IMPL-SM-RS-002, state-kind-agent, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  a35d0ef8e02a: [IMPL-SM-RS-003, state-kind-orchestrator, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  d88432f216c4: [IMPL-SM-RS-004, state-kind-human, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  0eeadb05a284: [IMPL-SM-RS-005, role-kind-cli, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  9f903ad9399c: [IMPL-SM-RS-006, state-kind-parallel-dispatch, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  c4982f27d88f: [IMPL-SM-RS-007, state-kind-terminal, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  5b3515becfdf: [IMPL-SM-RS-008, hard-gate-git-hooks, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  432168cecc81: [IMPL-SM-RS-009, hard-gate-ci-workflows, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
+  78c538d247ac: [IMPL-SM-RS-010, hard-gate-merge-compatibility, implementation, IMPL-SM-RS, implementations/rs/state-machine-rs]
   7ee624329725: [IMPL-TQ-RS-001, tokio-postgres-async-poll, implementation, IMPL-TQ-RS, implementations/rs/task-queue-rs]
   fc2ce2f78070: [IMPL-TQ-RS-002, bounded-concurrency-semaphore, implementation, IMPL-TQ-RS, implementations/rs/task-queue-rs]
   e3d7f2989fd1: [IMPL-TQ-RS-003, joinset-task-reaping, implementation, IMPL-TQ-RS, implementations/rs/task-queue-rs]
