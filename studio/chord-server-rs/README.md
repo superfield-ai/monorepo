@@ -27,6 +27,16 @@ Two cross-language proofs live here:
   `--endpoint` seam (`vamp/clients/ws-endpoint-client.ts`) — the headline
   cross-language milestone (chord/REFACTOR-PLAN.md Phase 5).
 
+A third check pins the contract itself.
+`src/pin.rs` holds `verify_contract_pin`.
+It checks `chord/` against `chord/runtime-v1.pin.json` by SHA-256 digest.
+`tests/contract_pin.rs` runs it on the checkout and on drifted copies in a temp directory.
+It also checks that `chord-runtime-js` embeds the pinned `schema.json` and `capabilities.json`.
+`tests/conformance_verdict.rs` checks the pin before it grades.
+It also requires exactly the four frozen vectors.
+The `chord-server` binary refuses to boot when the pin check fails.
+`scripts/ci-gates.sh ci` at the monorepo root runs every test in this crate.
+
 Out of scope for this crate (see `chord/REFACTOR-PLAN.md` Phase 5):
 anything below verdict + diagnostic-kind granularity for the a11y/
 capability-intent/propagation classes (c/d/e), and the studio/tooling
@@ -36,6 +46,7 @@ frames (frames.md §12).
 
 ```bash
 cargo test -p chord-server-rs --test conformance_verdict
+cargo test -p chord-server-rs --test contract_pin
 cargo test -p chord-server-rs --test ws_conformance
 cargo test -p chord-server-rs
 ```
@@ -62,6 +73,8 @@ Prints one JSON boot line (`{"url":...,"port":...}`) to stdout, then serves
   `chord/capabilities.json`.
 - `validate_spec(&Value, &BTreeSet<String>, &BTreeSet<String>) -> Observation`
   — the validator entrypoint.
+- `pin::verify_contract_pin(&Path) -> Result<ContractPin, PinError>` — the
+  check that `chord/` is exactly the pinned `runtimeVersion` 1.
 - `session::{Hub, Session, Authority, is_allowed, op_capability}` — the
   authoritative in-session state and authority gate (frames.md §4/§6/§10).
 - `server::{build_app, serve, BuildOpts}` — the axum HTTP + `/ws` boot.
