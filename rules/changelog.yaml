@@ -370,3 +370,12 @@ entries:
     - TEST-T-004
     - WORKER-C-007
     - WORKER-X-007
+- version: 20
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - ENV-X-005
+    - OBS-D-004
+    - PRUNE-A-003

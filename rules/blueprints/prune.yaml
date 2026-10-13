@@ -400,8 +400,11 @@ rules:
     name: code-flags-instead-of-database-flags
     type: antipattern
     description: >
-      Implementing feature flags as constants, environment variables, or
-      compile-time conditionals rather than database rows. Code flags cannot be
+      Implementing product feature flags (flags that change what a user can do)
+      as constants, environment variables, or compile-time conditionals rather
+      than database rows. Process-configuration switches that business logic
+      never reads, such as the telemetry guard in OBS-D-004, are outside this
+      rule. Code flags cannot be
       toggled without a deployment, cannot be scheduled, and cannot be audited.
       They defeat the entire purpose of the flag stage in the pruning pipeline.
     links:
