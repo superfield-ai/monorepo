@@ -1542,7 +1542,8 @@ rules:
     description: >
      All interface surfaces tested in headless Chromium driven over the Chrome
       DevTools Protocol (CDP); no surface requires a GUI, display server, or
-      live browser window. The CDP driver may be Playwright or a native client.
+      live browser window. Example (non-normative): the CDP driver may be Playwright or a
+      native client.
     links:
       - {target: 5efd041cefe4, rel: verifies}
     deprecated: false

@@ -677,7 +677,7 @@ nodes:
   298ede0dfa7f: [TEST-A-002, parallel-ci-suites, architecture, TEST, blueprints/test]
   cd574357727a: [TEST-A-003, fixture-refresh-pipeline, architecture, TEST, blueprints/test]
   e71a98fb1de2: [TEST-C-001, unit-test-runner-configured, checklist, TEST, blueprints/test]
-  cd9ec303e282: [TEST-C-002, playwright-installed, checklist, TEST, blueprints/test]
+  cd9ec303e282: [TEST-C-002, browser-driver-installed, checklist, TEST, blueprints/test]
   a8a20e29fa32: [TEST-C-003, golden-fixture-recorded, checklist, TEST, blueprints/test]
   70cc4097e39b: [TEST-C-004, integration-tests-in-k8s, checklist, TEST, blueprints/test]
   58672304c9d2: [TEST-C-005, component-tests-in-browser, checklist, TEST, blueprints/test]

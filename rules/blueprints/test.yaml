@@ -659,10 +659,11 @@ rules:
 
   - number: TEST-C-002
     hash: cd9ec303e282
-    name: playwright-installed
+    name: browser-driver-installed
     type: checklist
     description: >
-      Playwright installed with OS dependencies; headless Chromium launches.
+      A CDP browser driver and headless Chromium are installed with their OS dependencies;
+      headless Chromium launches. Example (non-normative): Playwright.
     links:
       - {target: f34f055c75c5, rel: verifies}
     deprecated: false
@@ -695,7 +696,8 @@ rules:
     name: component-tests-in-browser
     type: checklist
     description: >
-      Component tests run in headless Chromium via Playwright, not JSDOM.
+      Component tests run in headless Chromium driven over CDP, not in a simulated DOM.
+      Example (non-normative): Playwright.
     links:
       - {target: f34f055c75c5, rel: verifies}
       - {target: 4276faad79f4, rel: verifies}

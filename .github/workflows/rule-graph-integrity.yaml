@@ -6,6 +6,10 @@ on:
     paths:
       - 'rules/**/*.yaml'
       - 'generate_graph.py'
+      - 'validate_rules.py'
+      - 'retired_terms.py'
+      - 'retired_terms.yaml'
+      - 'tests/**'
 
 jobs:
   check:
@@ -51,3 +55,11 @@ jobs:
             echo "::error::graph.yaml is out of date. Run 'python3 generate_graph.py' and commit the result."
             exit 1
           fi
+
+      - name: Validate rule records and retired terms
+        run: python3 validate_rules.py
+
+      - name: Retired terms tests
+        run: |
+          git fetch --unshallow --quiet || true
+          python3 -m unittest discover -s tests

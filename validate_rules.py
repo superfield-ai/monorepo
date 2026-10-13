@@ -171,6 +171,18 @@ if format_errors:
 else:
     ok("Every rule file has meta.domain and every rule record has number, hash, name, type, description, deprecated")
 
+# 8. Retired terms
+print("\n=== 8. Retired Terms ===")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import retired_terms
+term_violations = retired_terms.find_violations(os.path.dirname(RULES_DIR))
+if term_violations:
+    fail(f"{len(term_violations)} retired terms in normative rule text")
+    for rel, number, field, term in term_violations[:20]:
+        print(f"    {rel}: {number} {field} names retired term {term}")
+else:
+    ok("No retired term appears in normative rule text (see retired_terms.yaml)")
+
 # Summary
 print("\n" + "=" * 60)
 print(f"PASSED: {len(passed)}")

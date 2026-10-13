@@ -447,3 +447,12 @@ entries:
     - IMPL-DEPLOY-RS-004
     - IMPL-DEPLOY-RS-008
     - IMPL-DEPLOY-RS-026
+- version: 25
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - TEST-C-002
+    - TEST-C-005
+    - UX-C-017
