@@ -13,6 +13,7 @@ mod moves;
 mod pairing;
 mod payments;
 mod pki;
+mod quota;
 mod registry;
 mod release;
 mod seed;
@@ -224,6 +225,7 @@ async fn run_worker() -> BoxResult<()> {
         challenges,
         billing: ledger,
         payments,
+        sizes: Arc::new(quota::SizeCaps::from_env()?),
         audit,
     };
     worker::run(config, &bundle).await
@@ -246,6 +248,9 @@ async fn run_api() -> BoxResult<()> {
     git_backend_path().await?;
     data_root().await?;
     pairing::ttl_from_env()?;
+    // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
+    quota::SizeCaps::from_env()?;
+    let push_rate = quota::PushRate::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
     // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
@@ -286,7 +291,10 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_NAME",
         "PLATFORM_PAIRING_TTL_SECS",
         "PLATFORM_QUEUE_SWEEP_SECS",
-    ] {
+    ]
+    .into_iter()
+    .chain(quota::WORKER_ENV)
+    {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);
         }
@@ -336,6 +344,7 @@ async fn run_api() -> BoxResult<()> {
         origin,
         release: cli_release,
         verifier: verifier.clone(),
+        push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
         audit: audit.clone(),
     });
     let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
