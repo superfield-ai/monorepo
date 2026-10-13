@@ -29,6 +29,7 @@ needs_weights=(
   embed::tests::embed_returns_governed_dimension
   embed::tests::embed_is_deterministic
   embed::tests::embed_batch_returns_correct_count
+  embed::tests::real_weights_with_flipped_byte_are_refused
   ingest::tests::ingest_fixture_block_and_link_parity
   ingest::tests::reingest_reuses_block_ids
   query::tests::semantic_returns_results_on_seeded_data
