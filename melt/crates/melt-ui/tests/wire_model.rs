@@ -1,8 +1,8 @@
 //! Wire model proof: every node kind round-trips, and the PO-1042-1 cockpit screens use these nodes only.
 
 use melt_ui::{
-    Column, Entry, Field, FieldKind, Filter, Node, Sort, SortDir, StatusTone, Tone, WireError,
-    WireMessage, WIRE_VERSION,
+    validate_primary_action, Column, Entry, Field, FieldKind, Filter, Node, PrimaryActionError,
+    Sort, SortDir, StatusTone, Tone, WireError, WireMessage, WIRE_VERSION,
 };
 
 fn s(x: &str) -> String {
@@ -153,6 +153,7 @@ fn case_detail() -> Node {
                     Node::ActionButton {
                         id: s("resolve"),
                         label: s("Resolve"),
+                        primary: true,
                     },
                 ],
             },
@@ -253,4 +254,57 @@ fn text_field_without_kind_still_reads() {
     let old = "{\"version\":1,\"root\":{\"kind\":\"form\",\"id\":\"f\",\"submit_label\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\"}]}}";
     let msg = WireMessage::from_json(old).unwrap();
     assert!(matches!(&msg.root, Node::Form { fields, .. } if fields[0].kind == FieldKind::Text));
+}
+
+fn button(id: &str, primary: bool) -> Node {
+    Node::ActionButton {
+        id: s(id),
+        label: s(id),
+        primary,
+    }
+}
+
+fn screen(children: Vec<Node>) -> Node {
+    Node::Screen {
+        title: s("t"),
+        children,
+    }
+}
+
+#[test]
+fn primary_flag_round_trips_and_defaults_false() {
+    let root = screen(vec![button("a", true), button("b", false)]);
+    let json = WireMessage::new(root.clone()).to_json();
+    assert_eq!(json.matches("\"primary\":true").count(), 1);
+    assert!(!json.contains("\"primary\":false"));
+    assert_eq!(WireMessage::from_json(&json).unwrap().root, root);
+    let bare = "{\"version\":1,\"root\":{\"kind\":\"action_button\",\"id\":\"x\",\"label\":\"X\"}}";
+    assert_eq!(
+        WireMessage::from_json(bare).unwrap().root,
+        Node::ActionButton {
+            id: s("x"),
+            label: s("X"),
+            primary: false
+        }
+    );
+}
+
+#[test]
+fn exactly_one_primary_action_per_view() {
+    assert_eq!(validate_primary_action(&case_detail()), Ok(()));
+    assert_eq!(
+        validate_primary_action(&screen(vec![button("a", false)])),
+        Err(PrimaryActionError::None)
+    );
+    let two = screen(vec![
+        button("a", true),
+        Node::Section {
+            title: s("s"),
+            children: vec![button("b", true)],
+        },
+    ]);
+    assert_eq!(
+        validate_primary_action(&two),
+        Err(PrimaryActionError::Many(vec![s("a"), s("b")]))
+    );
 }

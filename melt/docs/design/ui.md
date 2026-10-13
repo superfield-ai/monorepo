@@ -25,15 +25,17 @@ Each node names its kind in the `kind` field. Containers hold `children`.
 | `banner` | `tone` (`info`, `warning`, `error`), `text` |
 | `form` | `id`, `fields` (`id`, `label`, `kind`, `required`, `value`), `submit_label` |
 | `file_input` | `id`, `label`, optional `accept` (media types) |
-| `action_button` | `id`, `label` |
+| `action_button` | `id`, `label`, optional `primary` (boolean, default false) |
 | `tabs` | `id`, `tabs` (labels), `selected` (index) |
 | `status` | `tone` (`neutral`, `info`, `success`, `warning`, `error`), `text` |
 
 A field `kind` is an object with a `type`: `{"type":"text"}`, `{"type":"select","options":[...]}` or `{"type":"date"}`. An absent `kind` means `text`, and a text kind is not written. A date value is `YYYY-MM-DD` or empty. A select value is empty or one of its options. A reader refuses an unknown field type, a select with no options or a value outside them, and a tabs node whose `selected` is not a tab.
 
+A view has exactly one primary action. `validate_primary_action` in `melt-ui` refuses a tree with none or with more than one `action_button` whose `primary` is true. The server runs it before it sends a screen. Reading a message does not run it, since a fragment may carry no primary action.
+
 ## Version rule
 
-The wire version stays 1 for changes a version 1 reader of this crate's history can still read. Adding the `tabs` and `status` kinds and the field `kind` is additive. Every earlier message stays valid because `kind` defaults to `text`. A reader that predates these kinds refuses them as unknown, which is the rule above. Nothing has shipped on version 1 yet, so no reader is affected. A change to the meaning of an existing field, or removing one, bumps the version.
+The wire version stays 1 for changes a version 1 reader of this crate's history can still read. Adding the `tabs` and `status` kinds and the field `kind` is additive. Adding `primary` on `action_button` is also additive. Every earlier message stays valid because `kind` defaults to `text` and `primary` defaults to false. A reader that predates these kinds refuses them as unknown, which is the rule above. Nothing has shipped on version 1 yet, so no reader is affected. A change to the meaning of an existing field, or removing one, bumps the version.
 
 ## Renderer contract
 
