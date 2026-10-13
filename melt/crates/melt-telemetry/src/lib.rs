@@ -10,4 +10,5 @@ pub use anomaly::{bridge, model, query, scrub, trace};
 
 pub mod collector;
 pub mod exporter;
+pub mod logline;
 pub mod store;
