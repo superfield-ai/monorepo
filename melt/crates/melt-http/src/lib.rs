@@ -8,8 +8,10 @@
 //! streamed in both directions, so a handler can pass a request body straight through to a
 //! response, as git smart HTTP needs.
 
+mod body;
 mod client;
 mod middleware;
+mod multipart;
 mod router;
 mod server;
 mod tls;
@@ -23,8 +25,12 @@ pub use bytes::Bytes;
 pub use http::{header, Method, StatusCode};
 pub use hyper::body::Incoming;
 
+pub use body::{read_limited, BodyLimitError};
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
 pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
+pub use multipart::{
+    boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
+};
 pub use router::Router;
 pub use server::{
     Server, ServerError, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
@@ -101,6 +107,18 @@ impl Request {
 
     pub fn header(&self, name: &str) -> Option<&str> {
         self.head.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// Read the whole body, refusing more than `cap` bytes. Return the error's
+    /// `into_response()` to answer 413.
+    pub async fn read_body(self, cap: usize) -> Result<Bytes, BodyLimitError> {
+        read_limited(self.body, cap).await
+    }
+
+    /// Open the body as `multipart/form-data`, using the request's `Content-Type` boundary.
+    pub fn multipart(self, limits: MultipartLimits) -> Result<Multipart<Incoming>, MultipartError> {
+        let ct = self.header("content-type").map(str::to_owned);
+        Multipart::from_content_type(self.body, ct.as_deref(), limits)
     }
 }
 
