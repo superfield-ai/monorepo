@@ -1,17 +1,32 @@
 //! One Postgres connection over TCP. Blocking I/O. Text format only.
 //!
+//! The bytes on the wire come from `postgres-protocol`, a bought codec. It encodes every frontend message, parses every
+//! backend message, and runs the SCRAM-SHA-256 exchange with SASLprep. This file only orders those messages: startup,
+//! authentication, one extended query, and reading until the server is ready again.
+//!
 //! Values reach the server as bound parameters. There is no API that formats values into SQL.
 //! `batch_execute` runs multi-statement SQL with no parameters and is for migrations and setup.
 
-use crate::proto::{self, Message, Reader};
-use crate::scram;
 use crate::tls::{Stream, TlsConfig};
+use bytes::BytesMut;
+use fallible_iterator::FallibleIterator;
 use melt_core::Redacted;
+use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256, SCRAM_SHA_256};
+use postgres_protocol::message::backend::{
+    DataRowBody, ErrorResponseBody, Header, Message, NotificationResponseBody, RowDescriptionBody,
+};
+use postgres_protocol::message::frontend;
+use postgres_protocol::IsNull;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
+
+/// Refuse backend messages larger than this. Guards against a hostile or corrupt length.
+const MAX_MESSAGE: usize = 256 * 1024 * 1024;
+/// How much one socket read asks for. A TLS record holds at most 16 KiB.
+const READ_CHUNK: usize = 16 * 1024;
 
 #[derive(Debug)]
 pub enum PgError {
@@ -113,30 +128,26 @@ pub struct Notification {
 
 pub struct Connection {
     stream: Stream,
+    /// Bytes read from the socket that do not yet form a whole backend message.
+    inbox: BytesMut,
     notifications: VecDeque<Notification>,
     broken: bool,
     tx_status: u8,
 }
 
-fn random_nonce() -> io::Result<String> {
-    use std::io::Read;
-    let mut raw = [0u8; 18];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
-    Ok(crate::base64::encode(&raw))
+fn protocol(e: impl fmt::Display) -> PgError {
+    PgError::Protocol(e.to_string())
 }
 
-fn parse_error(body: &[u8]) -> PgError {
-    let mut r = Reader::new(body);
+fn server_error(body: &ErrorResponseBody) -> PgError {
     let (mut code, mut severity, mut message) = (String::new(), String::new(), String::new());
-    while let Some(field) = r.u8() {
-        if field == 0 {
-            break;
-        }
-        let Some(v) = r.cstr() else { break };
-        match field {
-            b'C' => code = v.into(),
-            b'S' => severity = v.into(),
-            b'M' => message = v.into(),
+    let mut fields = body.fields();
+    while let Ok(Some(field)) = fields.next() {
+        let value = String::from_utf8_lossy(field.value_bytes()).into_owned();
+        match field.type_() {
+            b'C' => code = value,
+            b'S' => severity = value,
+            b'M' => message = value,
             _ => {}
         }
     }
@@ -155,6 +166,20 @@ fn no_nul(sql: &str) -> Result<(), PgError> {
     }
 }
 
+/// Encode with one of the codec's frontend functions into a fresh buffer.
+fn encode(write: impl FnOnce(&mut BytesMut) -> io::Result<()>) -> Result<BytesMut, PgError> {
+    let mut buf = BytesMut::new();
+    write(&mut buf).map_err(protocol)?;
+    Ok(buf)
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 impl Connection {
     pub fn connect(o: &ConnectOptions) -> Result<Connection, PgError> {
         Self::connect_with(o, None)
@@ -169,49 +194,17 @@ impl Connection {
     fn connect_with(o: &ConnectOptions, tls: Option<&TlsConfig>) -> Result<Connection, PgError> {
         no_nul(&o.user)?;
         no_nul(&o.database)?;
-        let mut sock = match o.timeout {
-            Some(timeout) => {
-                let deadline = Instant::now().checked_add(timeout);
-                let mut last_error = None;
-                let mut connected = None;
-                for address in (o.host.as_str(), o.port).to_socket_addrs()? {
-                    let remaining = deadline
-                        .map(|end| end.saturating_duration_since(Instant::now()))
-                        .unwrap_or(timeout);
-                    if remaining.is_zero() {
-                        return Err(PgError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "Postgres connect deadline expired",
-                        )));
-                    }
-                    match TcpStream::connect_timeout(&address, remaining) {
-                        Ok(socket) => {
-                            connected = Some(socket);
-                            break;
-                        }
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                connected.ok_or_else(|| {
-                    PgError::Io(last_error.unwrap_or_else(|| {
-                        io::Error::new(io::ErrorKind::AddrNotAvailable, "no Postgres address")
-                    }))
-                })?
-            }
-            None => TcpStream::connect((o.host.as_str(), o.port))?,
-        };
+        let mut sock = dial(o)?;
         sock.set_nodelay(true)?;
         sock.set_read_timeout(o.timeout)?;
         sock.set_write_timeout(o.timeout)?;
         let stream = match tls {
             None => Stream::Plain(sock),
             Some(cfg) => {
-                use std::io::{Read, Write};
-                // SSLRequest: length 8, then the magic code 80877103. The server answers one byte, S or N.
-                let mut request = Vec::with_capacity(8);
-                request.extend_from_slice(&8i32.to_be_bytes());
-                request.extend_from_slice(&80_877_103i32.to_be_bytes());
+                let mut request = BytesMut::new();
+                frontend::ssl_request(&mut request);
                 sock.write_all(&request)?;
+                // The server answers the TLS request with one byte, S or N.
                 let mut answer = [0u8; 1];
                 sock.read_exact(&mut answer)?;
                 match answer[0] {
@@ -233,29 +226,82 @@ impl Connection {
         };
         let mut c = Connection {
             stream,
+            inbox: BytesMut::new(),
             notifications: VecDeque::new(),
             broken: false,
             tx_status: b'I',
         };
-        c.send(&proto::startup(&o.user, &o.database))?;
+        let startup = encode(|buf| {
+            frontend::startup_message(
+                [
+                    ("user", o.user.as_str()),
+                    ("database", o.database.as_str()),
+                    ("client_encoding", "UTF8"),
+                ],
+                buf,
+            )
+        })?;
+        c.send(&startup)?;
         c.authenticate(o.password.expose())?;
         c.until_ready()?;
         Ok(c)
     }
 
     fn send(&mut self, msg: &[u8]) -> Result<(), PgError> {
-        let r = proto::write_all(&mut self.stream, msg).and_then(|()| self.stream.flush());
+        let r = self
+            .stream
+            .write_all(msg)
+            .and_then(|()| self.stream.flush());
         r.map_err(|e| {
             self.broken = true;
             e.into()
         })
     }
 
+    /// The next backend message. Any failure poisons the connection.
     fn read(&mut self) -> Result<Message, PgError> {
-        proto::read_message(&mut self.stream).map_err(|e| {
+        self.next_message(None).inspect_err(|_| {
             self.broken = true;
-            e.into()
         })
+    }
+
+    /// Parse the next whole message from the inbox, reading from the socket until one is there. With a deadline, each
+    /// read waits only for the time left.
+    fn next_message(&mut self, deadline: Option<Instant>) -> Result<Message, PgError> {
+        loop {
+            if let Some(header) = Header::parse(&self.inbox).map_err(protocol)? {
+                if header.len() as usize > MAX_MESSAGE {
+                    return Err(PgError::Protocol("bad message length".into()));
+                }
+            }
+            if let Some(message) = Message::parse(&mut self.inbox).map_err(protocol)? {
+                return Ok(message);
+            }
+            let mut chunk = [0u8; READ_CHUNK];
+            let n = match deadline {
+                None => self.stream.read(&mut chunk),
+                Some(deadline) => self.read_before(&mut chunk, deadline),
+            };
+            match n {
+                Ok(0) => return Err(PgError::Closed),
+                Ok(n) => self.inbox.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn read_before(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "notification wait expired",
+            ));
+        }
+        self.stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+        self.stream.read(buf)
     }
 
     /// True after an I/O or framing failure. A broken connection must be dropped, not reused.
@@ -264,15 +310,19 @@ impl Connection {
     }
 
     pub(crate) fn idle_peer_closed(&self) -> bool {
+        // An ErrorResponse waiting on an idle connection is the server saying goodbye.
+        if self.inbox.first() == Some(&b'E') {
+            return true;
+        }
         self.stream.peer_closed()
     }
 
-    fn ready_status(&mut self, body: &[u8]) -> Result<(), PgError> {
-        if body.len() != 1 || !matches!(body[0], b'I' | b'T' | b'E') {
+    fn ready_status(&mut self, status: u8) -> Result<(), PgError> {
+        if !matches!(status, b'I' | b'T' | b'E') {
             self.broken = true;
             return Err(PgError::Protocol("bad ReadyForQuery status".into()));
         }
-        self.tx_status = body[0];
+        self.tx_status = status;
         Ok(())
     }
 
@@ -286,103 +336,84 @@ impl Connection {
         !self.broken && self.tx_status == b'I'
     }
 
+    /// SCRAM-SHA-256 only. The exchange itself, SASLprep included, is the codec's `ScramSha256`. Success needs the
+    /// server's proof, so a server that skips straight to AuthenticationOk is refused.
     fn authenticate(&mut self, password: &str) -> Result<(), PgError> {
-        let mut scram_client: Option<scram::Client> = None;
-        let mut server_final_verified = false;
+        let mut scram: Option<ScramSha256> = None;
+        let mut server_verified = false;
         loop {
-            let m = self.read()?;
-            match m.tag {
-                b'E' => return Err(parse_error(&m.body)),
-                b'R' => {
-                    let mut r = Reader::new(&m.body);
-                    match r
-                        .i32()
-                        .ok_or_else(|| PgError::Protocol("short auth message".into()))?
-                    {
-                        0 if server_final_verified => return Ok(()),
-                        0 => {
-                            return Err(PgError::Auth("SCRAM server proof was not verified".into()))
-                        }
-                        10 => {
-                            let mut offered = Vec::new();
-                            while let Some(name) = r.cstr() {
-                                if name.is_empty() {
-                                    break;
-                                }
-                                offered.push(name);
-                            }
-                            if !offered.contains(&"SCRAM-SHA-256") {
-                                return Err(PgError::Auth("server offers no SCRAM-SHA-256".into()));
-                            }
-                            let nonce = random_nonce()?;
-                            let client = scram::Client::new(&nonce);
-                            self.send(&proto::sasl_initial(
-                                "SCRAM-SHA-256",
-                                client.first_message().as_bytes(),
-                            ))?;
-                            scram_client = Some(client);
-                        }
-                        11 => {
-                            let c = scram_client.as_mut().ok_or_else(|| {
-                                PgError::Protocol("unexpected SASL continue".into())
-                            })?;
-                            let server_first = std::str::from_utf8(r.remaining())
-                                .map_err(|_| PgError::Protocol("bad SASL data".into()))?;
-                            let fin = c
-                                .final_message(password.as_bytes(), server_first)
-                                .map_err(|e| PgError::Auth(format!("{e:?}")))?;
-                            self.send(&proto::sasl_response(fin.as_bytes()))?;
-                        }
-                        12 => {
-                            let c = scram_client
-                                .as_ref()
-                                .ok_or_else(|| PgError::Protocol("unexpected SASL final".into()))?;
-                            let server_final = std::str::from_utf8(r.remaining())
-                                .map_err(|_| PgError::Protocol("bad SASL data".into()))?;
-                            c.verify_server(server_final)
-                                .map_err(|e| PgError::Auth(format!("{e:?}")))?;
-                            server_final_verified = true;
-                        }
-                        3 | 5 => {
-                            return Err(PgError::Auth(
-                                "server requested a weaker method than SCRAM-SHA-256".into(),
-                            ))
-                        }
-                        other => {
-                            return Err(PgError::Auth(format!("unsupported auth method {other}")))
-                        }
+            match self.read()? {
+                Message::ErrorResponse(body) => return Err(server_error(&body)),
+                Message::AuthenticationOk if server_verified => return Ok(()),
+                Message::AuthenticationOk => {
+                    return Err(PgError::Auth("SCRAM server proof was not verified".into()))
+                }
+                Message::AuthenticationSasl(body) if scram.is_none() => {
+                    let offered = body.mechanisms().collect::<Vec<_>>().map_err(protocol)?;
+                    if !offered.contains(&SCRAM_SHA_256) {
+                        return Err(PgError::Auth("server offers no SCRAM-SHA-256".into()));
                     }
+                    // Melt does not send channel binding, so the gs2 header says the client does not support it.
+                    let client =
+                        ScramSha256::new(password.as_bytes(), ChannelBinding::unsupported());
+                    let msg = encode(|buf| {
+                        frontend::sasl_initial_response(SCRAM_SHA_256, client.message(), buf)
+                    })?;
+                    self.send(&msg)?;
+                    scram = Some(client);
                 }
-                other => {
-                    return Err(PgError::Protocol(format!(
-                        "unexpected message {:?} during auth",
-                        other as char
-                    )))
+                Message::AuthenticationSaslContinue(body) => {
+                    let client = scram
+                        .as_mut()
+                        .ok_or_else(|| PgError::Protocol("unexpected SASL continue".into()))?;
+                    client
+                        .update(body.data())
+                        .map_err(|e| PgError::Auth(e.to_string()))?;
+                    let msg = encode(|buf| frontend::sasl_response(client.message(), buf))?;
+                    self.send(&msg)?;
                 }
+                Message::AuthenticationSaslFinal(body) => {
+                    let client = scram
+                        .as_mut()
+                        .ok_or_else(|| PgError::Protocol("unexpected SASL final".into()))?;
+                    client
+                        .finish(body.data())
+                        .map_err(|e| PgError::Auth(e.to_string()))?;
+                    server_verified = true;
+                }
+                Message::AuthenticationCleartextPassword
+                | Message::AuthenticationMd5Password(_) => {
+                    return Err(PgError::Auth(
+                        "server requested a weaker method than SCRAM-SHA-256".into(),
+                    ))
+                }
+                Message::AuthenticationKerberosV5
+                | Message::AuthenticationScmCredential
+                | Message::AuthenticationGss
+                | Message::AuthenticationGssContinue(_)
+                | Message::AuthenticationSspi => {
+                    return Err(PgError::Auth("unsupported auth method".into()))
+                }
+                _ => return Err(PgError::Protocol("unexpected message during auth".into())),
             }
         }
     }
 
     fn until_ready(&mut self) -> Result<(), PgError> {
         loop {
-            let m = self.read()?;
-            match m.tag {
-                b'Z' => {
-                    self.ready_status(&m.body)?;
-                    return Ok(());
-                }
-                b'E' => return Err(parse_error(&m.body)),
-                b'A' => self.stash_notification(&m.body),
+            match self.read()? {
+                Message::ReadyForQuery(body) => return self.ready_status(body.status()),
+                Message::ErrorResponse(body) => return Err(server_error(&body)),
+                Message::NotificationResponse(body) => self.stash_notification(&body),
                 _ => {}
             }
         }
     }
 
-    fn stash_notification(&mut self, body: &[u8]) {
-        let mut r = Reader::new(body);
-        if let (Some(pid), Some(channel), Some(payload)) = (r.i32(), r.cstr(), r.cstr()) {
+    fn stash_notification(&mut self, body: &NotificationResponseBody) {
+        if let (Ok(channel), Ok(payload)) = (body.channel(), body.message()) {
             self.notifications.push_back(Notification {
-                pid,
+                pid: body.process_id(),
                 channel: channel.into(),
                 payload: payload.into(),
             });
@@ -395,14 +426,15 @@ impl Connection {
         if params.len() > i16::MAX as usize {
             return Err(PgError::Protocol("too many parameters".into()));
         }
-        self.send(&proto::extended(sql, params))?;
+        self.send(&extended(sql, params)?)?;
         self.collect(false)
     }
 
     /// Run SQL with no parameters. It may hold several statements. Returns the last result.
     pub fn batch_execute(&mut self, sql: &str) -> Result<Rows, PgError> {
         no_nul(sql)?;
-        self.send(&proto::query(sql))?;
+        let msg = encode(|buf| frontend::query(sql, buf))?;
+        self.send(&msg)?;
         let result = self.collect(true)?;
         if sql.trim().eq_ignore_ascii_case("commit") && result.tag == "ROLLBACK" {
             return Err(PgError::Protocol(
@@ -417,33 +449,44 @@ impl Connection {
         let mut rows = Rows::default();
         let mut failure: Option<PgError> = None;
         loop {
-            let m = self.read()?;
-            match m.tag {
-                b'Z' => {
-                    self.ready_status(&m.body)?;
+            match self.read()? {
+                Message::ReadyForQuery(body) => {
+                    self.ready_status(body.status())?;
                     return failure.map_or(Ok(rows), Err);
                 }
-                b'E' if failure.is_none() => failure = Some(parse_error(&m.body)),
-                b'A' => self.stash_notification(&m.body),
-                b'T' => {
+                Message::ErrorResponse(body) => {
+                    if failure.is_none() {
+                        failure = Some(server_error(&body));
+                    }
+                }
+                Message::NotificationResponse(body) => self.stash_notification(&body),
+                Message::RowDescription(body) => {
                     if keep_last {
                         rows = Rows::default();
                     }
-                    rows.columns = parse_columns(&m.body).inspect_err(|_| {
+                    rows.columns = column_names(&body).inspect_err(|_| {
                         self.broken = true;
                     })?;
                 }
-                b'D' => rows.rows.push(parse_row(&m.body).inspect_err(|_| {
+                Message::DataRow(body) => rows.rows.push(row_values(&body).inspect_err(|_| {
                     self.broken = true;
                 })?),
-                b'C' => {
+                Message::CommandComplete(body) => {
                     if keep_last && !rows.tag.is_empty() {
                         rows = Rows::default();
                     }
-                    let mut r = Reader::new(&m.body);
-                    rows.tag = r.cstr().unwrap_or("").to_string();
+                    rows.tag = body
+                        .tag()
+                        .map_err(|e| {
+                            self.broken = true;
+                            protocol(e)
+                        })?
+                        .to_string();
                 }
-                b'G' | b'H' | b'W' => {
+                Message::CopyInResponse(_)
+                | Message::CopyOutResponse(_)
+                | Message::CopyData(_)
+                | Message::CopyDone => {
                     self.broken = true;
                     return Err(PgError::Protocol(
                         "COPY is not supported by this client".into(),
@@ -460,6 +503,8 @@ impl Connection {
     }
 
     /// Block up to `wait` for one notification. Returns None on timeout.
+    ///
+    /// A timeout between messages leaves the connection usable. A timeout in the middle of a message breaks it.
     pub fn wait_notification(&mut self, wait: Duration) -> Result<Option<Notification>, PgError> {
         if let Some(n) = self.notifications.pop_front() {
             return Ok(Some(n));
@@ -469,45 +514,18 @@ impl Connection {
             .checked_add(wait)
             .unwrap_or_else(Instant::now);
         let result = loop {
-            let mut tag = [0u8; 1];
-            match read_until(&mut self.stream, &mut tag, deadline) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    break Ok(None)
-                }
-                Err(e) => {
-                    self.broken = true;
-                    break Err(e.into());
-                }
-                Ok(()) => {}
-            }
-            let message = (|| -> io::Result<Message> {
-                let mut length = [0u8; 4];
-                read_until(&mut self.stream, &mut length, deadline)?;
-                let len = i32::from_be_bytes(length);
-                if len < 4 || len as usize - 4 > proto::MAX_MESSAGE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bad message length",
-                    ));
-                }
-                let mut body = vec![0u8; len as usize - 4];
-                read_until(&mut self.stream, &mut body, deadline)?;
-                Ok(Message { tag: tag[0], body })
-            })();
-            match message {
-                Ok(m) if m.tag == b'A' => {
-                    self.stash_notification(&m.body);
-                    break Ok(self.notifications.pop_front());
+            match self.next_message(Some(deadline)) {
+                Ok(Message::NotificationResponse(body)) => {
+                    self.stash_notification(&body);
+                    if let Some(n) = self.notifications.pop_front() {
+                        break Ok(Some(n));
+                    }
                 }
                 Ok(_) => continue,
+                Err(PgError::Io(e)) if is_timeout(&e) && self.inbox.is_empty() => break Ok(None),
                 Err(e) => {
                     self.broken = true;
-                    break Err(e.into());
+                    break Err(e);
                 }
             }
         };
@@ -519,70 +537,114 @@ impl Connection {
     }
 }
 
-fn read_until(stream: &mut Stream, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
-    while !buf.is_empty() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+/// Open the TCP socket. With a timeout, every resolved address shares one deadline.
+fn dial(o: &ConnectOptions) -> Result<TcpStream, PgError> {
+    let Some(timeout) = o.timeout else {
+        return Ok(TcpStream::connect((o.host.as_str(), o.port))?);
+    };
+    let deadline = Instant::now().checked_add(timeout);
+    let mut last_error = None;
+    for address in (o.host.as_str(), o.port).to_socket_addrs()? {
+        let remaining = deadline
+            .map(|end| end.saturating_duration_since(Instant::now()))
+            .unwrap_or(timeout);
         if remaining.is_zero() {
-            return Err(io::Error::new(
+            return Err(PgError::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "notification wait expired",
-            ));
+                "Postgres connect deadline expired",
+            )));
         }
-        stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
-        match stream.read(buf) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed",
-                ))
-            }
-            Ok(n) => buf = &mut buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last_error = Some(error),
         }
     }
-    Ok(())
+    Err(PgError::Io(last_error.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "no Postgres address")
+    })))
+}
+
+/// One statement through the extended protocol: Parse, Bind, Describe portal, Execute, Sync. Parameter types are left
+/// for the server to infer. Every parameter and every result column travels as text.
+fn extended(sql: &str, params: &[Option<&str>]) -> Result<BytesMut, PgError> {
+    let mut buf = BytesMut::new();
+    frontend::parse("", sql, [], &mut buf).map_err(protocol)?;
+    frontend::bind(
+        "",
+        "",
+        [],
+        params.iter().copied(),
+        |value, buf| match value {
+            Some(v) => {
+                buf.extend_from_slice(v.as_bytes());
+                Ok(IsNull::No)
+            }
+            None => Ok(IsNull::Yes),
+        },
+        [],
+        &mut buf,
+    )
+    .map_err(|e| match e {
+        frontend::BindError::Conversion(e) => protocol(e),
+        frontend::BindError::Serialization(e) => protocol(e),
+    })?;
+    frontend::describe(b'P', "", &mut buf).map_err(protocol)?;
+    frontend::execute("", 0, &mut buf).map_err(protocol)?;
+    frontend::sync(&mut buf);
+    Ok(buf)
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let _ = self.stream.write_all(&proto::terminate());
+        let mut buf = BytesMut::new();
+        frontend::terminate(&mut buf);
+        let _ = self.stream.write_all(&buf);
     }
 }
 
-fn parse_columns(body: &[u8]) -> Result<Vec<String>, PgError> {
-    let bad = || PgError::Protocol("bad RowDescription".into());
-    let mut r = Reader::new(body);
-    let n = r.i16().ok_or_else(bad)?;
-    let mut cols = Vec::with_capacity(n.max(0) as usize);
-    for _ in 0..n {
-        cols.push(r.cstr().ok_or_else(bad)?.to_string());
-        r.take(18).ok_or_else(bad)?;
-    }
-    Ok(cols)
+fn column_names(body: &RowDescriptionBody) -> Result<Vec<String>, PgError> {
+    body.fields()
+        .map(|field| Ok(field.name().to_string()))
+        .collect::<Vec<_>>()
+        .map_err(|_| PgError::Protocol("bad RowDescription".into()))
 }
 
-fn parse_row(body: &[u8]) -> Result<Vec<Option<String>>, PgError> {
+fn row_values(body: &DataRowBody) -> Result<Vec<Option<String>>, PgError> {
     let bad = || PgError::Protocol("bad DataRow".into());
-    let mut r = Reader::new(body);
-    let n = r.i16().ok_or_else(bad)?;
-    let mut row = Vec::with_capacity(n.max(0) as usize);
-    for _ in 0..n {
-        let len = r.i32().ok_or_else(bad)?;
-        if len < 0 {
-            row.push(None);
-        } else {
-            let raw = r.take(len as usize).ok_or_else(bad)?;
-            row.push(Some(String::from_utf8(raw.to_vec()).map_err(|_| bad())?));
-        }
-    }
-    Ok(row)
+    let raw = body.buffer();
+    body.ranges()
+        .collect::<Vec<_>>()
+        .map_err(|_| bad())?
+        .into_iter()
+        .map(|range| match range {
+            None => Ok(None),
+            Some(range) => {
+                let bytes = raw.get(range).ok_or_else(bad)?;
+                String::from_utf8(bytes.to_vec())
+                    .map(Some)
+                    .map_err(|_| bad())
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    /// A backend message as the server would send it. The codec has no backend encoder, so the tests frame by hand.
+    fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        out.extend(((body.len() + 4) as i32).to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn parsed(tag: u8, body: &[u8]) -> Message {
+        let mut buf = BytesMut::from(&frame(tag, body)[..]);
+        Message::parse(&mut buf).unwrap().expect("a whole message")
+    }
 
     fn fake_connection() -> (Connection, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -591,6 +653,7 @@ mod tests {
         (
             Connection {
                 stream: Stream::Plain(client),
+                inbox: BytesMut::new(),
                 notifications: VecDeque::new(),
                 broken: false,
                 tx_status: b'I',
@@ -637,11 +700,35 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_split_across_reads_is_delivered() {
+        let (mut client, mut server) = fake_connection();
+        let mut body = 7i32.to_be_bytes().to_vec();
+        body.extend(b"chan\0hello\0");
+        let message = frame(b'A', &body);
+        let (first, rest) = message.split_at(6);
+        server.write_all(first).unwrap();
+        let rest = rest.to_vec();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            server.write_all(&rest).unwrap();
+            server
+        });
+        let n = client
+            .wait_notification(Duration::from_secs(5))
+            .unwrap()
+            .expect("a notification");
+        assert_eq!(
+            (n.pid, n.channel.as_str(), n.payload.as_str()),
+            (7, "chan", "hello")
+        );
+        assert!(!client.is_broken());
+        drop(writer.join());
+    }
+
+    #[test]
     fn authentication_ok_without_scram_proof_is_refused() {
         let (mut client, mut server) = fake_connection();
-        server
-            .write_all(&proto::Builder::new(b'R').i32(0).finish())
-            .unwrap();
+        server.write_all(&frame(b'R', &0i32.to_be_bytes())).unwrap();
         assert!(matches!(
             client.authenticate("password"),
             Err(PgError::Auth(_))
@@ -649,30 +736,71 @@ mod tests {
     }
 
     #[test]
+    fn a_weaker_auth_method_is_refused() {
+        for method in [3i32, 5] {
+            let (mut client, mut server) = fake_connection();
+            let mut body = method.to_be_bytes().to_vec();
+            if method == 5 {
+                body.extend([1, 2, 3, 4]);
+            }
+            server.write_all(&frame(b'R', &body)).unwrap();
+            assert!(
+                matches!(client.authenticate("password"), Err(PgError::Auth(m)) if m.contains("weaker")),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_with_a_bad_scram_nonce_is_refused() {
+        let (mut client, mut server) = fake_connection();
+        let mut offer = 10i32.to_be_bytes().to_vec();
+        offer.extend(b"SCRAM-SHA-256\0\0");
+        server.write_all(&frame(b'R', &offer)).unwrap();
+        let mut answer = 11i32.to_be_bytes().to_vec();
+        answer.extend(b"r=not-our-nonce,s=c2FsdA==,i=4096");
+        server.write_all(&frame(b'R', &answer)).unwrap();
+        assert!(matches!(
+            client.authenticate("password"),
+            Err(PgError::Auth(m)) if m.contains("nonce")
+        ));
+    }
+
+    #[test]
     fn malformed_rows_and_copy_poison_the_connection() {
         for tag in *b"TDG" {
             let (mut client, mut server) = fake_connection();
-            server
-                .write_all(&proto::Builder::new(tag).finish())
-                .unwrap();
+            server.write_all(&frame(tag, &[])).unwrap();
             assert!(client.collect(false).is_err());
             assert!(client.is_broken(), "{tag}");
         }
     }
 
     #[test]
+    fn a_huge_message_length_is_refused_before_it_is_read() {
+        let (mut client, mut server) = fake_connection();
+        let mut huge = vec![b'D'];
+        huge.extend(i32::MAX.to_be_bytes());
+        server.write_all(&huge).unwrap();
+        assert!(matches!(client.collect(false), Err(PgError::Protocol(_))));
+        assert!(client.is_broken());
+    }
+
+    #[test]
     fn batch_execute_returns_only_the_last_statement_result() {
         let (mut client, mut server) = fake_connection();
+        let mut description = 1i16.to_be_bytes().to_vec();
+        description.extend(b"n\0");
+        description.extend([0; 18]);
+        let mut row = 1i16.to_be_bytes().to_vec();
+        row.extend(1i32.to_be_bytes());
+        row.extend(b"1");
         for message in [
-            proto::Builder::new(b'T')
-                .i16(1)
-                .cstr("n")
-                .bytes(&[0; 18])
-                .finish(),
-            proto::Builder::new(b'D').i16(1).i32(1).bytes(b"1").finish(),
-            proto::Builder::new(b'C').cstr("SELECT 1").finish(),
-            proto::Builder::new(b'C').cstr("INSERT 0 1").finish(),
-            proto::Builder::new(b'Z').byte(b'I').finish(),
+            frame(b'T', &description),
+            frame(b'D', &row),
+            frame(b'C', b"SELECT 1\0"),
+            frame(b'C', b"INSERT 0 1\0"),
+            frame(b'Z', b"I"),
         ] {
             server.write_all(&message).unwrap();
         }
@@ -683,8 +811,12 @@ mod tests {
 
     #[test]
     fn error_fields_parse() {
-        let body = b"SERROR\0C42P01\0Mrelation \"x\" does not exist\0\0";
-        match parse_error(body) {
+        let Message::ErrorResponse(body) =
+            parsed(b'E', b"SERROR\0C42P01\0Mrelation \"x\" does not exist\0\0")
+        else {
+            panic!("not an error response");
+        };
+        match server_error(&body) {
             PgError::Server {
                 code,
                 severity,
@@ -704,13 +836,41 @@ mod tests {
         d.extend(2i32.to_be_bytes());
         d.extend(b"hi");
         d.extend((-1i32).to_be_bytes());
-        assert_eq!(parse_row(&d).unwrap(), vec![Some("hi".to_string()), None]);
-        assert!(parse_row(&d[..5]).is_err());
+        let Message::DataRow(row) = parsed(b'D', &d) else {
+            panic!("not a data row");
+        };
+        assert_eq!(
+            row_values(&row).unwrap(),
+            vec![Some("hi".to_string()), None]
+        );
+        let Message::DataRow(short) = parsed(b'D', &d[..5]) else {
+            panic!("not a data row");
+        };
+        assert!(row_values(&short).is_err());
 
         let mut t = vec![0, 1];
         t.extend(b"id\0");
         t.extend([0u8; 18]);
-        assert_eq!(parse_columns(&t).unwrap(), vec!["id".to_string()]);
+        let Message::RowDescription(columns) = parsed(b'T', &t) else {
+            panic!("not a row description");
+        };
+        assert_eq!(column_names(&columns).unwrap(), vec!["id".to_string()]);
+    }
+
+    #[test]
+    fn extended_query_binds_text_values_and_null() {
+        let msg = extended("select $1, $2", &[Some("ab"), None]).unwrap();
+        // Parse, Bind, Describe, Execute, Sync, in that order.
+        let mut tags = Vec::new();
+        let mut rest = &msg[..];
+        while !rest.is_empty() {
+            tags.push(rest[0]);
+            let len = i32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]) as usize;
+            rest = &rest[len + 1..];
+        }
+        assert_eq!(tags, b"PBDES");
+        assert!(msg.windows(2).any(|w| w == b"ab"));
+        assert!(msg.windows(4).any(|w| w == (-1i32).to_be_bytes()));
     }
 
     #[test]
@@ -747,5 +907,6 @@ mod tests {
     fn nul_in_sql_is_an_error_not_a_panic() {
         assert!(no_nul("select\0 1").is_err());
         assert!(no_nul("select 1").is_ok());
+        assert!(extended("select\0 1", &[]).is_err());
     }
 }

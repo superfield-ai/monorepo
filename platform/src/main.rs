@@ -5,6 +5,7 @@ mod billing;
 mod claims;
 mod discovery;
 mod edge;
+mod git_audit;
 mod keys;
 mod moves;
 mod pairing;
@@ -167,7 +168,7 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    let (registry, challenges, ledger, payments) = match registry::options_from_env() {
+    let (registry, challenges, ledger, payments, audit) = match registry::options_from_env() {
         Some(opts) => {
             // A second read of the same settings: ConnectOptions is not Clone.
             let pool = melt_pg::Pool::new(
@@ -183,28 +184,31 @@ async fn run_worker() -> BoxResult<()> {
                 2,
             )));
             // melt-queue's sweep audits each reset through melt-data's audit log, in the same database.
-            let audit = melt_data::audit::AuditLog::new(
+            // Every Git push and fetch is recorded there too (`git_audit`).
+            let audit = Arc::new(melt_data::audit::AuditLog::new(
                 melt_pg::Pool::new(
                     registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
-                    1,
+                    4,
                 ),
                 Arc::new(
                     melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
                         .map_err(|e| format!("audit key: {e:?}"))?,
                 ),
-            );
+            ));
             let sweep_every = sweep_interval()?;
             let drainer = ledger.clone();
-            std::thread::spawn(move || drain_usage(&drainer, &audit, sweep_every));
+            let sweep_audit = audit.clone();
+            std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
             (
                 Some(Arc::new(registry)),
                 Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
                 Some(ledger),
                 // The owner chose a mock payment provider; the real one is still to be chosen.
                 Some(Arc::new(payments::Payments::mock()?)),
+                Some(audit),
             )
         }
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     let config = worker::Config {
         root: data_root().await?,
@@ -214,12 +218,16 @@ async fn run_worker() -> BoxResult<()> {
         challenges,
         billing: ledger,
         payments,
+        audit,
     };
     worker::run(config, &bundle).await
 }
 
 async fn run_api() -> BoxResult<()> {
-    let token = std::env::var("PLATFORM_TOKEN").map_err(|_| "PLATFORM_TOKEN is required")?;
+    // An unreadable password file would turn the registry off without a word, so refuse to start instead.
+    registry::secret_env("PLATFORM_DB_PASSWORD")?;
+    let token = registry::secret_env("PLATFORM_TOKEN")?
+        .ok_or("PLATFORM_TOKEN or PLATFORM_TOKEN_FILE is required")?;
     if token.len() < 32 {
         return Err("PLATFORM_TOKEN must be at least 32 characters".into());
     }
@@ -257,6 +265,7 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_PORT",
         "PLATFORM_DB_USER",
         "PLATFORM_DB_PASSWORD",
+        "PLATFORM_DB_PASSWORD_FILE",
         "PLATFORM_DB_NAME",
         "PLATFORM_PAIRING_TTL_SECS",
         "PLATFORM_QUEUE_SWEEP_SECS",
