@@ -30,12 +30,6 @@ RUN chmod 0755 /usr/local/bin/ci-entrypoint /usr/local/bin/ci-restore-ownership
 # caller on exit. An image without such tests leaves this unset and the
 # entrypoint drops to the caller's uid before the command starts.
 ENV FORGE_CI_KEEP_ROOT=1
-# `ci-tmp-on-state-disk`: scratch space for the CI command and the tests it
-# runs. The container's own /tmp sits on the container runtime's root, which
-# can be the system disk rather than the state disk this project's CI uses,
-# so the tests' free-disk floor refused runs while the state disk had room.
-# /workspace/target is a bind mount from the state disk.
-ENV TMPDIR=/workspace/target
 # `eng-plan-tests` added `cargo fmt --all -- --check` and `cargo clippy` to
 # the real recorded CI gate (`.forgectl.yaml`'s `ci.command`) so either
 # regressing can no longer merge clean — but `rust:1.97`'s toolchain does not

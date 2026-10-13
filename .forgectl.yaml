@@ -10,7 +10,7 @@ ci:
   # restores a library whose inputs are unchanged from the shared store at
   # /var/cache/forge-rustc instead of compiling it. The run's own hit and miss
   # counts are printed at the end into the run log.
-  command: 'cargo fetch --locked && cargo build --locked --target-dir /workspace/target/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/workspace/target/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/workspace/target/forge-rustc-events.log && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh && /workspace/target/forge-rustc-wrapper/debug/forge-rustc-cache stats && rm -rf /usr/local/cargo/registry/src'
+  command: 'cargo fetch --locked && cargo build --locked --target-dir /tmp/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/tmp/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/tmp/forge-rustc-events.log && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh && /tmp/forge-rustc-wrapper/debug/forge-rustc-cache stats && rm -rf /usr/local/cargo/registry/src'
   # `ci-docs-only-profile`: a change touching only docs/** runs this instead
   # of `command`: the formatter check plus every test that reads docs/ — for
   # forgectl the `docs` test executable (tests/docs_tests.rs,
@@ -72,5 +72,13 @@ ci:
       ephemeral: true
       paths:
         - /workspace/target
+    # `ci-tmp-on-state-disk`: the container's own scratch directory sits on the
+    # container runtime's root, which can be the system disk rather than the
+    # state disk, so the tests' free-disk floor refused runs while the state
+    # disk had room. A per-run directory under the state directory keeps it there.
+    - name: scratch
+      ephemeral: true
+      paths:
+        - /tmp
 sandbox:
   image: ''
