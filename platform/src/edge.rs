@@ -1199,8 +1199,12 @@ async fn credit(api: Arc<Api>, req: Request, op: &'static str) -> Response {
     let Some(body) = read_text(req, 4096).await else {
         return error(StatusCode::BAD_REQUEST, "body_too_large");
     };
-    let body = format!("{}\n{sub}\n{body}", api.origin);
-    worker_json(worker_call(&api, op, &body, &trace).await)
+    let ask = wire::Credit {
+        origin: api.origin.clone(),
+        agent: sub,
+        request: body,
+    };
+    worker_json(worker_call(&api, op, &ask, &trace).await)
 }
 
 /// `GET /billing/<id>`: what is owed, and one form that pays it plus any new prepaid balance.

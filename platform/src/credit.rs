@@ -736,11 +736,16 @@ pub fn handle(
         Ok(c) => c,
         Err(_) => return (500, String::new()),
     };
-    let mut parts = body.splitn(3, '\n');
+    let Some(ask) = crate::wire::parse::<crate::wire::Credit>(body.as_bytes()) else {
+        return (
+            400,
+            json!({ "error": "invalid", "message": "the operation body is malformed" }).to_string(),
+        );
+    };
     let (origin, agent, request) = (
-        parts.next().unwrap_or(""),
-        parts.next().unwrap_or(""),
-        parts.next().unwrap_or(""),
+        ask.origin.as_str(),
+        ask.agent.as_str(),
+        ask.request.as_str(),
     );
     let result: Result<(u16, Value)> = match op {
         "credit.device_challenge" => {
