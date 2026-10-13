@@ -10,6 +10,7 @@
 //! - `melt/docs/decisions.md`
 
 pub mod action;
+pub mod assets;
 pub mod authority;
 pub mod pin;
 pub mod service;
@@ -18,6 +19,7 @@ pub mod validator;
 pub mod wire;
 
 pub use action::{execute_action, ActionError, ActionResult};
+pub use assets::Assets;
 pub use authority::{ActionDef, Authority, AuthorityError};
 pub use pin::{
     sha256_hex, verify_contract_pin, verify_embedded_pin, ContractPin, PinError,

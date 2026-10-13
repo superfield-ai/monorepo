@@ -32,3 +32,17 @@ Each node names its kind in the `kind` field. Containers hold `children`.
 A renderer draws the tree and keeps no state the server does not hold. It reports only the `id` of an action, a form with its field values, or a file input with its file. Sort and filter changes go back to the server, which sends a new tree.
 
 Code: `melt/crates/melt-ui/src/wire.rs`. Proof: `melt/crates/melt-ui/tests/wire_model.rs`.
+
+## Serving the host page and wasm
+
+`melt_ui::Assets` mounts two routes on a `melt-http` router. No other server and no scripting language is involved.
+
+| Route | Content type | Cache-Control |
+| --- | --- | --- |
+| `GET /` | `text/html; charset=utf-8` | `no-cache` |
+| `GET /assets/<stem>.<digest>.js` | `text/javascript; charset=utf-8` | `public, max-age=31536000, immutable` |
+| `GET /assets/<stem>_bg.<digest>.wasm` | `application/wasm` | `public, max-age=31536000, immutable` |
+
+The digest is the first 16 hex characters of the file's SHA-256, so a new build gets a new URL. The host page names the current digests and is never cached. Every asset also sends `X-Content-Type-Options: nosniff`.
+
+Proof: `melt/crates/melt-ui/tests/serve_assets.rs`, on real loopback sockets. Defeat run, 13 October 2026: serving the wasm as `text/plain` fails the content-type assertion. The Chromium journey (`anomaly::probe`) is not yet written, so no test loads the wasm in a browser.
