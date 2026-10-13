@@ -10,6 +10,14 @@
 //! 3. **Revoke** — call [`SessionStore::revoke`] to mark the session as revoked
 //!    and remove it from the active set.
 //!
+//! # Token storage
+//!
+//! The database never holds a bearer token. It holds only the SHA-256 hash of
+//! the token's 16 bytes, in `auth.sessions.token_hash`. The token is a random
+//! UUID v4, so a plain hash is enough. A salt or key would add nothing. The
+//! hash comes from the bought `sha2` crate. After the row is found by its hash,
+//! the stored hash is compared again with `subtle`, in constant time.
+//!
 //! # Schema
 //!
 //! Sessions live in the `auth` PostgreSQL schema.  The migration that creates
@@ -19,7 +27,9 @@
 //! See `docs/architecture.md` §Single-Instance Database Schema Layout.
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -107,6 +117,22 @@ pub(crate) fn parse_role(s: &str) -> Result<Role, SessionError> {
     }
 }
 
+/// The SHA-256 hash of a session token, as stored in `auth.sessions.token_hash`.
+///
+/// The hash covers the token's 16 raw bytes. This is the only form of the
+/// token the database ever sees.
+pub fn hash_token(token: &Uuid) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+/// True when `stored` equals the hash of `token`, compared in constant time.
+fn token_matches(stored: &[u8], token: &Uuid) -> bool {
+    stored.ct_eq(&hash_token(token)).into()
+}
+
+/// One `auth.sessions` row: token hash, workspace, user, role, expiry, revoked.
+type SessionRow = (Vec<u8>, Uuid, Uuid, String, DateTime<Utc>, bool);
+
 /// Handle to the `auth.sessions` table.
 ///
 /// Cheap to clone — holds only an `Arc`-wrapped pool reference via [`PgPool`].
@@ -132,6 +158,8 @@ impl SessionStore {
     /// Issue a new session for `(workspace_id, user_id, role)`.
     ///
     /// Inserts a row into `auth.sessions` and returns the new [`Session`].
+    /// The row holds only the token's hash. The plaintext token exists only in
+    /// the returned [`Session`].
     ///
     /// # Errors
     ///
@@ -148,10 +176,10 @@ impl SessionStore {
 
         sqlx::query(
             "INSERT INTO auth.sessions \
-             (token, workspace_id, user_id, role, issued_at, expires_at, revoked) \
+             (token_hash, workspace_id, user_id, role, issued_at, expires_at, revoked) \
              VALUES ($1, $2, $3, $4, $5, $6, FALSE)",
         )
-        .bind(token)
+        .bind(hash_token(&token).as_slice())
         .bind(workspace_id)
         .bind(user_id)
         .bind(role.as_str())
@@ -181,17 +209,21 @@ impl SessionStore {
     /// Returns [`SessionError::NotFound`], [`SessionError::Revoked`],
     /// [`SessionError::Expired`], or [`SessionError::Db`].
     pub async fn validate(&self, token: Uuid) -> Result<AuthContext, SessionError> {
-        let row: Option<(Uuid, Uuid, String, DateTime<Utc>, bool)> = sqlx::query_as(
-            "SELECT workspace_id, user_id, role, expires_at, revoked \
+        let row: Option<SessionRow> = sqlx::query_as(
+            "SELECT token_hash, workspace_id, user_id, role, expires_at, revoked \
              FROM auth.sessions \
-             WHERE token = $1",
+             WHERE token_hash = $1",
         )
-        .bind(token)
+        .bind(hash_token(&token).as_slice())
         .fetch_optional(&self.pool)
         .await?;
 
-        let (workspace_id, user_id, role_str, expires_at, revoked) =
+        let (stored_hash, workspace_id, user_id, role_str, expires_at, revoked) =
             row.ok_or(SessionError::NotFound)?;
+
+        if !token_matches(&stored_hash, &token) {
+            return Err(SessionError::NotFound);
+        }
 
         if revoked {
             return Err(SessionError::Revoked);
@@ -213,8 +245,8 @@ impl SessionStore {
     ///
     /// Returns [`SessionError::Db`] on any Postgres error.
     pub async fn revoke(&self, token: Uuid) -> Result<(), SessionError> {
-        sqlx::query("UPDATE auth.sessions SET revoked = TRUE WHERE token = $1")
-            .bind(token)
+        sqlx::query("UPDATE auth.sessions SET revoked = TRUE WHERE token_hash = $1")
+            .bind(hash_token(&token).as_slice())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -250,6 +282,37 @@ mod tests {
         // principal_id encodes both ws and user.
         assert!(ctx.principal_id().contains(&ws.to_string()));
         assert!(ctx.principal_id().contains(&user.to_string()));
+    }
+
+    /// The stored hash is the SHA-256 of the token bytes, never the token itself.
+    #[test]
+    fn hash_token_is_sha256_of_the_token_bytes() {
+        let token = Uuid::new_v4();
+        let h = hash_token(&token);
+        assert_eq!(h.len(), 32);
+        assert_eq!(h, hash_token(&token), "the hash is deterministic");
+        assert_ne!(&h[..16], token.as_bytes(), "the hash is not the token");
+        assert_ne!(h, hash_token(&Uuid::new_v4()), "tokens hash apart");
+        // A known vector: SHA-256 of sixteen zero bytes.
+        let zero = hash_token(&Uuid::nil());
+        let hex: String = zero.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb"
+        );
+    }
+
+    /// The constant-time check accepts the right hash and refuses any other.
+    #[test]
+    fn token_matches_only_its_own_hash() {
+        let token = Uuid::new_v4();
+        assert!(token_matches(&hash_token(&token), &token));
+        assert!(!token_matches(&hash_token(&Uuid::new_v4()), &token));
+        assert!(
+            !token_matches(token.as_bytes(), &token),
+            "plaintext never matches"
+        );
+        assert!(!token_matches(&[], &token));
     }
 
     /// parse_role accepts all seven canonical roles.
@@ -313,6 +376,75 @@ mod tests {
         assert_eq!(ctx.workspace_id, ws);
         assert_eq!(ctx.user_id, user);
         assert_eq!(ctx.role, Role::Collaborator);
+    }
+
+    /// Integration test: the session table holds no plaintext token.
+    ///
+    /// The row's only token column is `token_hash`. It holds the SHA-256 of the
+    /// token. No column of the row, read as text, contains the token.
+    ///
+    /// Skipped unless `DATABASE_URL` is set.
+    #[tokio::test]
+    #[ignore = "integration: requires DATABASE_URL with auth schema migrated"]
+    async fn session_table_holds_no_plaintext_token() {
+        let cfg = sf_db::DbConfig::from_env().expect("DATABASE_URL must be set");
+        let pool = sf_db::connect(&cfg).await.expect("pool creation failed");
+        let store = SessionStore::new(pool.clone(), None);
+
+        let session = store
+            .issue(Uuid::new_v4(), Uuid::new_v4(), Role::Owner)
+            .await
+            .expect("issue failed");
+        let hash = hash_token(&session.token);
+
+        let columns: Vec<(String,)> = sqlx::query_as(
+            "SELECT column_name::text FROM information_schema.columns \
+             WHERE table_schema = 'auth' AND table_name = 'sessions' ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("columns");
+        let columns: Vec<String> = columns.into_iter().map(|c| c.0).collect();
+        assert!(columns.contains(&"token_hash".to_string()));
+        assert!(
+            !columns.contains(&"token".to_string()),
+            "no plaintext token column: {columns:?}"
+        );
+
+        let (row_text, stored): (String, Vec<u8>) = sqlx::query_as(
+            "SELECT s::text, s.token_hash FROM auth.sessions s WHERE s.token_hash = $1",
+        )
+        .bind(hash.as_slice())
+        .fetch_one(&pool)
+        .await
+        .expect("the row is found by its hash");
+        assert_eq!(stored, hash.to_vec());
+        let plain = session.token.to_string();
+        let plain_hex: String = session
+            .token
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(
+            !row_text.contains(&plain),
+            "row holds the token: {row_text}"
+        );
+        assert!(
+            !row_text.contains(&plain_hex),
+            "row holds the token bytes: {row_text}"
+        );
+
+        // The token still validates, and a hash presented as a token does not.
+        store
+            .validate(session.token)
+            .await
+            .expect("validate failed");
+        let forged = Uuid::from_slice(&hash[..16]).unwrap();
+        assert!(matches!(
+            store.validate(forged).await,
+            Err(SessionError::NotFound)
+        ));
     }
 
     /// Integration test: revoked session is rejected by validate.
