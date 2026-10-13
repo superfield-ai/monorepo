@@ -26,7 +26,7 @@ rules:
     name: tokio-task-loop
     type: implementation
     description: >
-      Worker runs a Tokio task loop: poll task queue view via sqlx (read-only),
+      Worker runs a Tokio task loop: poll task queue view via the Postgres client (read-only),
       claim via API call, execute, submit result via API. Graceful shutdown
       via tokio::signal. No shell involvement in the task lifecycle.
     links:
@@ -41,7 +41,7 @@ rules:
     name: select-only-db-role
     type: implementation
     description: >
-      Worker's sqlx::PgPool connects with a SELECT-only PostgreSQL role
+      Worker's connection pool connects with a SELECT-only PostgreSQL role
       (e.g., agent_coding). INSERT, UPDATE, DELETE produce permission errors
       at the database level. Rust's type system further constrains the worker
       crate to only use query functions, never execute functions.

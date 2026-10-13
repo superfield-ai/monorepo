@@ -274,3 +274,22 @@ entries:
     - IMPL-DATA-RS-002
     - IMPL-DATA-RS-008
     - IMPL-DATA-RS-009
+- version: 13
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 13 rules modified
+    rules:
+    - IMPL-ARCH-RS-010
+    - IMPL-ARCH-RS-018
+    - IMPL-ARCH-RS-021
+    - IMPL-AUTH-RS-009
+    - IMPL-DATA-RS-004
+    - IMPL-DATA-RS-005
+    - IMPL-DATA-RS-007
+    - IMPL-DATA-RS-030
+    - IMPL-DATA-RS-032
+    - IMPL-DATA-RS-036
+    - IMPL-TQ-RS-009
+    - IMPL-WORKER-RS-002
+    - IMPL-WORKER-RS-003

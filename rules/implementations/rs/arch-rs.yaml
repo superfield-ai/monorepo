@@ -126,8 +126,8 @@ rules:
     type: implementation
     description: >
       Tokio is the async runtime. Multi-threaded scheduler for I/O-bound
-      server workloads. No async-std or smol. The entire ecosystem (sqlx,
-      reqwest, hyper) builds on Tokio.
+      server workloads. No async-std or smol. The entire ecosystem (Postgres
+      clients, reqwest, hyper) builds on Tokio.
     links:
       - {target: ebad74d6a752, rel: implements}   # ARCH-A-001 monorepo-collocated-packages
     deprecated: false
@@ -235,8 +235,8 @@ rules:
     type: implementation
     description: >
       Database access layer lives in /crates/db. Connection pools, migrations,
-      query functions, and the property graph model implementation. Uses sqlx
-      for compile-time checked SQL queries.
+      query functions, and the property graph model implementation. Queries follow
+      IMPL-DATA-RS-005 (bound parameters, checked against a real schema).
     links:
       - {target: b5c27e8e1ed7, rel: implements}   # ARCH-D-003 monorepo-explicit-package-boundaries
     deprecated: false
@@ -273,7 +273,7 @@ rules:
     description: >
       Both conditions must be true to add a crate dependency: (1) critical
       functionality not feasible internally, (2) mature, minimal footprint,
-      well-maintained. RustCrypto, sqlx, and Playwright are Buy; small
+      well-maintained. RustCrypto, the Postgres client, and Playwright are Buy; small
       utilities and data transformations are DIY. Rust's ownership model and
       strong type system make DIY safer and more maintainable than in
       garbage-collected languages.

@@ -153,7 +153,7 @@ rules:
     type: implementation
     description: >
       All database queries are explicit SQL string constants. No ORM (diesel,
-      sea-orm), no query builder (sqlx macros in query-builder mode). The
+      sea-orm), no query builder. The
       worker crate depends on tokio-postgres for async queries. SQL is
       readable, auditable, and greppable. Parameterized queries prevent SQL
       injection. Minimal dependencies: tokio, tokio-postgres, reqwest, serde,

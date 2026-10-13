@@ -118,7 +118,7 @@ rules:
     type: implementation
     description: >
       Every token carries a jti claim. Revocation list is a table in
-      superfield_app queried on every authenticated request via sqlx.
+      superfield_app queried on every authenticated request.
     links:
       - {target: 61846075d02a, rel: implements}  # AUTH-D-009 token-revocation-store
     deprecated: false

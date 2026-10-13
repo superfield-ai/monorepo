@@ -55,7 +55,7 @@ rules:
     name: three-connection-pools
     type: implementation
     description: >
-      The application server holds three separate sqlx::PgPool instances:
+      The application server holds three separate Postgres connection pool instances:
       app_rw for the transactional graph, analytics_w for the analytics tier,
       audit_w for the append-only audit log. Pool configuration (max
       connections, idle timeout) is per-pool.
@@ -66,13 +66,16 @@ rules:
 
   - number: IMPL-DATA-RS-005
     hash: 333c6bd7817c
-    name: sqlx-compile-time-queries
+    name: bound-parameter-checked-queries
     type: implementation
     description: >
-      sqlx with compile-time checked queries via the sqlx::query! macro. SQL
-      queries are verified against the database schema at compile time. No ORM.
-      No string concatenation in query construction. Parameterized queries are
-      structurally enforced by the sqlx API.
+      SQL reaches the database through bound parameters only. Queries are
+      checked against a real schema in CI, at compile time or by running them
+      against an ephemeral Postgres. No ORM. No string concatenation in query
+      construction. The client API must make an unparameterized statement
+      impossible to write by accident. Example (non-normative): sqlx::query!
+      satisfies this rule, and so does a thin typed wrapper over a Postgres
+      driver with a CI query-check suite.
     links:
       - {target: 03eb3c217c19, rel: implements}  # DATA-C-005 parameterized-queries-only
     deprecated: false
@@ -91,12 +94,12 @@ rules:
 
   - number: IMPL-DATA-RS-007
     hash: f69637a4b3bf
-    name: sqlx-migrations
+    name: master-seed-binary
     type: implementation
     description: >
       The schema is applied by one idempotent master seed SQL file embedded in the migration
-      binary and run under a transaction-scoped advisory lock (DATA-D-017). sqlx is the driver.
-      A directory of numbered sqlx-cli migrations is not used. The declared schema version is a
+      binary and run under a transaction-scoped advisory lock (DATA-D-017). A directory of
+      numbered migration files is not used. The declared schema version is a
       Rust constant that the seed writes to schema_version. Core graph tables are created by the
       seed. Data moves run as the background migration worker (DATA-D-018). The flexible JSONB
       schema means business evolution rarely requires further DDL.
@@ -398,11 +401,12 @@ rules:
 
   - number: IMPL-DATA-RS-030
     hash: 5ffeab9ba4bb
-    name: sqlx-postgres-client
+    name: postgres-client
     type: implementation
     description: >
-      Use sqlx with the postgres feature. Compile-time checked SQL queries,
-      connection pooling, and async-first design on Tokio. Buy decision.
+      One async Postgres client with connection pooling on Tokio, supplied by
+      the app's framework when it provides one. It must meet the query rules
+      in IMPL-DATA-RS-005. Buy decision.
     links:
       - {target: 03eb3c217c19, rel: implements}  # DATA-C-005 parameterized-queries-only
     deprecated: false
@@ -427,8 +431,9 @@ rules:
     type: implementation
     description: >
       No ORM (Diesel, SeaORM). ORMs add code generation steps, runtime
-      abstraction, and schema-file maintenance. sqlx compile-time checked
-      queries provide type safety without the abstraction layer.
+      abstraction, and schema-file maintenance. Bound-parameter queries
+      checked against a real schema in CI (IMPL-DATA-RS-005) provide type
+      safety without the abstraction layer.
       Do-not-buy decision.
     links:
       - {target: 03eb3c217c19, rel: implements}  # DATA-C-005 parameterized-queries-only
@@ -478,8 +483,8 @@ rules:
     name: antipattern-orm-abstraction
     type: implementation
     description: >
-      Do not use an ORM. sqlx compile-time checked queries provide stronger
-      guarantees than any ORM. The ORM adds a schema file, generation step,
+      Do not use an ORM. Bound-parameter queries checked against a real
+      schema in CI provide stronger guarantees than any ORM. The ORM adds a schema file, generation step,
       and runtime query builder that obscures the actual SQL.
     links:
       - {target: 03eb3c217c19, rel: implements}  # DATA-C-005 parameterized-queries-only
