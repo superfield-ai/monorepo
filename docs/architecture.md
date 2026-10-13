@@ -670,7 +670,7 @@ The daemon serves a single HTTP API over TCP (default bind `0.0.0.0:7000`). All 
 
 An operator issues session tokens on the host with `superfield session issue <ws-id> <uid> <role>`. That command needs the database credential. It is the only verified credential the Forge has today. The HTTP API has no login path. It has no password store and no passkey ceremony. So `POST /api/auth/session` and `POST /api/auth/register` refuse every request with `403 Forbidden`. They once minted a session, or an Owner, for any caller. A real login path belongs to the planned move onto melt-auth.
 
-The database never holds a bearer token. `auth.sessions` stores only `token_hash`, the SHA-256 of the token's 16 bytes. `sf_auth::session::hash_token` computes it with the `sha2` crate. After a row is found by its hash, the stored hash is compared again in constant time with the `subtle` crate. Schema version 2 of the master seed drops the old plaintext `token` column. It aborts while any plaintext session row remains.
+The database never holds a bearer token. `auth.sessions` stores only `token_hash`, the SHA-256 of the token's 16 bytes. `sf_auth::session::hash_token` computes it with the `sha2` crate. After a row is found by its hash, the stored hash is compared again in constant time with the `subtle` crate. Schema version 3 of the master seed drops the old plaintext `token` column. It aborts while any plaintext session row remains.
 
 Session tokens are accepted as:
 

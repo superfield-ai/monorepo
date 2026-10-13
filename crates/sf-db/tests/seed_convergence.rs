@@ -17,6 +17,8 @@ const COMPONENTS: [&str; 5] = ["sf-db", "sf-auth", "nexum", "sharp", "orchestrat
 
 /// What the seed adds beyond the frozen old chain, one entry per schema version after 1. The old
 /// chain matched schema version 1 exactly. Each later seed change lists its schema-dump lines here.
+/// Version 3 replaces the sessions plaintext token with a hash; the convergence test asserts that
+/// change directly, so it is not an addition here.
 const ADDED_AFTER_THE_CHAIN: &[&str] = &[
     // Version 2: nexum.relations carries its workspace.
     "col nexum.relations.workspace_id uuid null=YES default= gen=",
