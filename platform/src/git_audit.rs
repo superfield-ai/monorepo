@@ -486,7 +486,12 @@ fn parse_request(op: Op, lines: &[Vec<u8>], complete: bool) -> Asked {
                 })
             }
             (Op::Push, ["shallow", _]) => {}
-            (Op::Fetch, ["want", sha, ..]) if is_sha(sha) => asked.wants.push(sha.to_string()),
+            (Op::Fetch, ["want", sha, ..]) if is_sha(sha) => {
+                // A v2 client sends one want per ref, so two refs at one commit repeat it.
+                if !asked.wants.iter().any(|w| w == sha) {
+                    asked.wants.push(sha.to_string());
+                }
+            }
             (Op::Fetch, [first, ..]) if *first != "want" => {}
             _ => asked.partial = true,
         }
@@ -686,6 +691,7 @@ mod tests {
         let lines = [
             b"command=fetch\n".to_vec(),
             b"object-format=sha1\n".to_vec(),
+            format!("want {A}\n").into_bytes(),
             format!("want {A}\n").into_bytes(),
             b"done\n".to_vec(),
         ];
