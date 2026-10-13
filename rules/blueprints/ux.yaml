@@ -1655,7 +1655,8 @@ rules:
     description: >
      Accessibility structure invariants are enforced in CI. Critical views
       must match the approved ARIA snapshot and fail on critical axe
-      violations.
+      violations. A view rendered to a canvas has no accessibility tree of
+      its own, so it also meets UX-C-057.
     links:
       - {target: 130d0ff25610, rel: verifies}
       - {target: 5efd041cefe4, rel: verifies}
@@ -2067,6 +2068,23 @@ rules:
       - {target: 1f4c2d9a7b8e, rel: depends_on}
     deprecated: false
 
+
+  - number: UX-C-057
+    hash: 5c8e2a71d4b3
+    name: canvas-renderer-dom-mirror-enforced
+    type: checklist
+    description: >
+     A view rendered to a canvas keeps a hidden DOM mirror that exposes every
+      control, label, and state to assistive technology. The mirror is updated
+      in the same frame as the canvas for every control. CI checks mirror-canvas
+      parity, meaning every control drawn on the canvas has a mirror node with
+      the same name, role, state, and position. CI runs the ARIA snapshot and
+      axe checks of UX-C-026 against the mirror.
+    links:
+      - {target: e25d3654327e, rel: refines}
+      - {target: 130d0ff25610, rel: verifies}
+      - {target: 5efd041cefe4, rel: verifies}
+    deprecated: false
 
   # ── Antipatterns ──────────────────────────────────────────────────────────────
 

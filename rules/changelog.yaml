@@ -318,3 +318,15 @@ entries:
     - IMPL-TEST-RS-016
     - IMPL-TEST-RS-019
     - UX-C-017
+- version: 16
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - IMPL-UX-RS-031
+    - UX-C-057
+  - action: modified
+    summary: 1 rules modified
+    rules:
+    - UX-C-026

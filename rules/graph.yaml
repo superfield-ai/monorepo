@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1384
+rule_count: 1386
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -815,6 +815,7 @@ nodes:
   7c1e5a9f3d8b: [UX-C-054, design-system-binding-artifact-present, checklist, UX, blueprints/ux]
   8d2f6b1a4e9c: [UX-C-055, data-availability-artifact-present, checklist, UX, blueprints/ux]
   9e3a7c2b5f1d: [UX-C-056, edge-case-coverage-artifact-present, checklist, UX, blueprints/ux]
+  5c8e2a71d4b3: [UX-C-057, canvas-renderer-dom-mirror-enforced, checklist, UX, blueprints/ux]
   fe86cd8bdfff: [UX-X-001, screen-first-design, antipattern, UX, blueprints/ux]
   e450c8a60d0d: [UX-X-002, developer-console-as-admin-ui, antipattern, UX, blueprints/ux]
   5af7abcb16da: [UX-X-003, browser-automation-as-agent-integration, antipattern, UX, blueprints/ux]
@@ -1123,6 +1124,7 @@ nodes:
   8a7f2c4e1105: [IMPL-UX-RS-028, rs-soft-signal-promotion-criteria, implementation, IMPL-UX-RS, implementations/rs/ux-rs]
   8a7f2c4e1106: [IMPL-UX-RS-029, rs-soft-signal-report-section, implementation, IMPL-UX-RS, implementations/rs/ux-rs]
   6e6af3d5c695: [IMPL-UX-RS-030, state-matrix-json-contract, implementation, IMPL-UX-RS, implementations/rs/ux-rs]
+  9a4f6c13e8d2: [IMPL-UX-RS-031, rs-canvas-dom-mirror-gate, implementation, IMPL-UX-RS, implementations/rs/ux-rs]
   94375da336e9: [IMPL-WORKER-RS-001, distroless-worker-binary, implementation, IMPL-WORKER-RS, implementations/rs/worker-rs]
   b878cdfcea39: [IMPL-WORKER-RS-002, tokio-task-loop, implementation, IMPL-WORKER-RS, implementations/rs/worker-rs]
   bf1a6505c990: [IMPL-WORKER-RS-003, select-only-db-role, implementation, IMPL-WORKER-RS, implementations/rs/worker-rs]
@@ -3007,6 +3009,9 @@ edges:
 - [8d2f6b1a4e9c, depends_on, 1f4c2d9a7b8e]
 - [9e3a7c2b5f1d, verifies, 4f7e2c9a5b3d]
 - [9e3a7c2b5f1d, depends_on, 1f4c2d9a7b8e]
+- [5c8e2a71d4b3, refines, e25d3654327e]
+- [5c8e2a71d4b3, verifies, 130d0ff25610]
+- [5c8e2a71d4b3, verifies, 5efd041cefe4]
 - [fe86cd8bdfff, contradicts, d7f85752c1b1]
 - [fe86cd8bdfff, contradicts, 173636ad122f]
 - [fe86cd8bdfff, contradicts, 103dbdf604b7]
@@ -3544,6 +3549,8 @@ edges:
 - [6e6af3d5c695, verifies, 68678e6ff182]
 - [6e6af3d5c695, verifies, 1cdc130608fa]
 - [6e6af3d5c695, implements, 173636ad122f]
+- [9a4f6c13e8d2, implements, 5c8e2a71d4b3]
+- [9a4f6c13e8d2, refines, 426a543e01fe]
 - [94375da336e9, implements, 04c8e0e0c08d]
 - [94375da336e9, implements, 6cee5e4dbf44]
 - [b878cdfcea39, implements, fec546a4edeb]

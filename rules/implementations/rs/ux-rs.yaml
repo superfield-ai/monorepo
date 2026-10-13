@@ -411,3 +411,21 @@ rules:
       - {target: 1cdc130608fa, rel: verifies}
       - {target: 173636ad122f, rel: implements}
     deprecated: false
+
+  - number: IMPL-UX-RS-031
+    hash: 9a4f6c13e8d2
+    name: rs-canvas-dom-mirror-gate
+    type: implementation
+    description: >
+      A Rust app whose UI framework renders to a canvas (for example wham)
+      keeps a hidden DOM mirror in sync with every control. The mirror is
+      written by the same code path that draws the control. A headless
+      Playwright gate compares the mirror to the canvas control list for
+      parity, then runs the ARIA snapshot and axe-core checks of
+      IMPL-UX-RS-019 against the mirror. Parity drift or a critical violation
+      is a merge blocker.
+    links:
+      - {target: 5c8e2a71d4b3, rel: implements}
+      - {target: 426a543e01fe, rel: refines}
+    deprecated: false
+
