@@ -463,3 +463,107 @@ fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
         "the refused fetch left no row"
     );
 }
+
+/// One `edge.refused` row: actor, resource, result, and detail.
+fn edge_rows(pg: &TestPg, db: &str) -> Vec<(String, String, String, String, serde_json::Value)> {
+    app_role(pg, db)
+        .query(
+            "select actor_id, resource_type, resource_id, result, detail::text from audit_log
+             where action = 'edge.refused' and at is not null order by id",
+            &[],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| {
+            let text = |i: usize| r[i].clone().unwrap_or_default();
+            (
+                text(0),
+                text(1),
+                text(2),
+                text(3),
+                serde_json::from_str(&text(4)).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
+    let pg = melt_runtime::testpg::start();
+    let db = "git_audit_edge";
+    let api = start_api(&pg, db);
+    let mint = |scopes: &str| {
+        let body = format!(r#"{{"sub":"reader","scopes":{scopes}}}"#);
+        let (status, reply) = http(api.port, "POST", "/v1/tokens", Some(TOKEN), &body);
+        assert_eq!(status, 201, "{reply}");
+        let doc: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        doc["token"].as_str().unwrap().to_string()
+    };
+    let reader = mint(r#"["git:read"]"#);
+
+    // No token: the edge refuses a Git request. The row names the route and no principal.
+    let route = "/git/acme/app.git/info/refs?service=git-upload-pack";
+    let (status, _) = http(api.port, "GET", route, None, "");
+    assert_eq!(status, 401);
+    // A token with the wrong scope: a push needs git:write. The row names the presented principal.
+    let (status, _) = http(
+        api.port,
+        "POST",
+        "/git/acme/app.git/git-receive-pack",
+        Some(&reader),
+        "",
+    );
+    assert_eq!(status, 403);
+    // An API route, with a token that is not valid.
+    let (status, _) = http(api.port, "POST", "/v1/repos", Some("not-a-token"), "{}");
+    assert_eq!(status, 401);
+    // A bad bootstrap token.
+    let (status, _) = http(api.port, "POST", "/v1/tokens", Some("wrong"), "{}");
+    assert_eq!(status, 401);
+
+    let rows = edge_rows(&pg, db);
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    let (actor, kind, id, result, d) = &rows[0];
+    assert_eq!(
+        (actor.as_str(), kind.as_str(), id.as_str(), result.as_str()),
+        ("anonymous", "git_repository", "acme/app", "denied")
+    );
+    assert_eq!(d["reason"], "token_missing");
+    assert_eq!(d["http_status"], 401);
+    assert_eq!(d["route"], "/git/acme/app.git/info/refs");
+    let (actor, kind, id, result, d) = &rows[1];
+    assert_eq!(
+        (actor.as_str(), kind.as_str(), id.as_str(), result.as_str()),
+        ("dev:reader", "git_repository", "acme/app", "denied")
+    );
+    assert_eq!(d["reason"], "missing_scope:git:write");
+    assert_eq!(d["http_status"], 403);
+    assert_eq!(d["operation"], "push");
+    let (actor, kind, id, _, d) = &rows[2];
+    assert_eq!(
+        (actor.as_str(), kind.as_str(), id.as_str()),
+        ("anonymous", "api_route", "/v1/repos")
+    );
+    assert_eq!(d["reason"], "token_invalid_or_expired");
+    assert_eq!(rows[3].4["reason"], "bootstrap_token_required");
+
+    // The audit store refuses the row. The refusal still answers, and soon.
+    let mut c = app_role(&pg, db);
+    c.batch_execute(
+        "create function refuse_audit() returns trigger language plpgsql as $$
+         begin raise exception 'audit store down'; end $$;
+         create trigger refuse_edge before insert on audit_log for each row
+             when (new.action = 'edge.refused') execute function refuse_audit();",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let (status, _) = http(api.port, "GET", route, None, "");
+    assert_eq!(status, 401);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(edge_rows(&pg, db).len(), 4, "the failed write left no row");
+}
