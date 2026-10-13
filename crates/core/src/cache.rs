@@ -675,6 +675,7 @@ pub fn prepare_mounts_in(
                 ));
                 continue;
             }
+            make_scratch_world_writable(&host_path, container_path);
             prepared.docker_args.push("-v".to_string());
             prepared
                 .docker_args
@@ -682,6 +683,21 @@ pub fn prepare_mounts_in(
         }
     }
     Ok(prepared)
+}
+
+/// `ci-scratch-mount-world-writable`: a mount over a system temp directory
+/// replaces its `1777` mode with the host directory's, so a process that has
+/// dropped to another uid could no longer write there. Give the mounted
+/// directory back the sticky world-writable mode a temp directory has.
+pub(crate) fn make_scratch_world_writable(host_path: &Path, container_path: &str) {
+    if !matches!(container_path.trim_end_matches('/'), "/tmp" | "/var/tmp") {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(host_path, std::fs::Permissions::from_mode(0o1777));
+    }
 }
 
 #[allow(dead_code)]
@@ -1217,6 +1233,44 @@ mod tests {
         // Without a container the flag is ignored: a persistent partition.
         let plain = prepare_mounts_in(&cache_root, "ci", &mounts[..1], &work, "").unwrap();
         assert!(plain.ephemeral_dirs.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `ci-scratch-mount-world-writable`: a mount over `/tmp` keeps the sticky
+    /// world-writable mode of a temp directory, so a process that dropped to
+    /// another uid can still write there; other mounts keep their own mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_over_tmp_is_sticky_and_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-scratch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("wt");
+        std::fs::create_dir_all(&work).unwrap();
+        let cache_root = root.join("cache");
+        let mounts = vec![
+            eph("scratch", &["/tmp"]),
+            eph("target", &["/workspace/target"]),
+        ];
+        let p = prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace").unwrap();
+        let mode = |name: &str| {
+            let dir = p
+                .ephemeral_dirs
+                .iter()
+                .find(|d| d.to_string_lossy().contains(&format!("/{name}/")))
+                .unwrap_or_else(|| panic!("no ephemeral dir for {name}: {:?}", p.ephemeral_dirs));
+            std::fs::metadata(dir.join("p0"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("scratch"), 0o1777);
+        assert_ne!(mode("target"), 0o1777);
         let _ = std::fs::remove_dir_all(&root);
     }
 
