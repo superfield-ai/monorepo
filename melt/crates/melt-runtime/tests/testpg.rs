@@ -1,8 +1,18 @@
 use melt_runtime::testpg::{running, sweep_orphans};
 use std::net::TcpStream;
+use std::sync::{Mutex, MutexGuard};
+
+/// The tests share one runtime, and `running()` counts every container in it. They take turns, so one test's
+/// count never includes another's container.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 #[test]
 fn starts_answers_and_cleans_up() {
+    let _alone = alone();
     // Opens the shared runtime, which removes what a dead process left. Nothing of this process runs yet.
     sweep_orphans();
     let before = running();
@@ -21,6 +31,7 @@ fn starts_answers_and_cleans_up() {
 
 #[test]
 fn two_servers_run_at_once_and_stay_apart() {
+    let _alone = alone();
     let a = melt_runtime::testpg::start();
     let b = melt_runtime::testpg::start();
     assert_ne!(a.port, b.port);
@@ -39,6 +50,7 @@ fn two_servers_run_at_once_and_stay_apart() {
 
 #[test]
 fn tls_can_be_turned_on_in_the_container() {
+    let _alone = alone();
     let pg = melt_runtime::testpg::start();
     let ca = pg.enable_tls().unwrap();
     assert!(ca.contains("BEGIN CERTIFICATE"));
@@ -47,6 +59,7 @@ fn tls_can_be_turned_on_in_the_container() {
 
 #[test]
 fn mail_server_runs_on_the_launcher_too() {
+    let _alone = alone();
     let mail = melt_runtime::testmail::start();
     mail.send("launcher", "hello").unwrap();
     assert_ne!(mail.imap_port, mail.smtp_port);
