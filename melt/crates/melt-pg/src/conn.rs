@@ -126,6 +126,21 @@ pub struct Notification {
     pub payload: String,
 }
 
+/// The connection inside [`Connection::transaction`]. It cannot begin, commit or roll back by itself.
+pub struct Transaction<'a> {
+    conn: &'a mut Connection,
+}
+
+impl Transaction<'_> {
+    pub fn query(&mut self, sql: &str, params: &[Option<&str>]) -> Result<Rows, PgError> {
+        self.conn.query(sql, params)
+    }
+
+    pub fn batch_execute(&mut self, sql: &str) -> Result<Rows, PgError> {
+        self.conn.batch_execute(sql)
+    }
+}
+
 pub struct Connection {
     stream: Stream,
     /// Bytes read from the socket that do not yet form a whole backend message.
@@ -442,6 +457,47 @@ impl Connection {
             ));
         }
         Ok(result)
+    }
+
+    /// Run `f` inside one transaction. `Ok` commits. `Err` rolls back and returns the error. A panic rolls back and
+    /// then resumes the panic. A failed COMMIT, including one the server turns into a rollback, is an error.
+    pub fn transaction<T, E: From<PgError>>(
+        &mut self,
+        f: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.batch_execute("BEGIN")?;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f(&mut Transaction { conn: &mut *self })
+        }));
+        match outcome {
+            Ok(Ok(value)) => {
+                let done = self.batch_execute("COMMIT")?;
+                if done.tag != "COMMIT" {
+                    self.rollback_quietly();
+                    return Err(PgError::Protocol(format!(
+                        "the transaction ended with {} instead of COMMIT",
+                        done.tag
+                    ))
+                    .into());
+                }
+                Ok(value)
+            }
+            Ok(Err(e)) => {
+                self.rollback_quietly();
+                Err(e)
+            }
+            Err(panic) => {
+                self.rollback_quietly();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// ROLLBACK that cannot mask the real error. A connection that cannot roll back is marked broken so the pool drops it.
+    fn rollback_quietly(&mut self) {
+        if self.tx_status != b'I' && self.batch_execute("ROLLBACK").is_err() {
+            self.broken = true;
+        }
     }
 
     /// Read until ReadyForQuery. After an error the stream is drained so the connection stays usable.

@@ -11,6 +11,6 @@ pub mod escape;
 mod pool;
 mod tls;
 
-pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows};
+pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows, Transaction};
 pub use pool::{Pool, PoolSetError, Pooled, Pools};
 pub use tls::{TlsConfig, TlsError};

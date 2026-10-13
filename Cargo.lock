@@ -3121,6 +3121,7 @@ dependencies = [
  "melt-runtime",
  "postgres-protocol",
  "rustls",
+ "tokio",
 ]
 
 [[package]]

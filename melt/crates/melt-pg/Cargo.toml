@@ -13,5 +13,16 @@ melt-core = { path = "../melt-core" }
 postgres-protocol = "0.6.12"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+tokio = { version = "1", features = ["rt"], optional = true }
+
+[features]
+# `Pool::get_async`, for callers that run on tokio.
+async = ["dep:tokio"]
+
 [dev-dependencies]
 melt-runtime = { path = "../melt-runtime" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+
+[[test]]
+name = "async_pool"
+required-features = ["async"]
