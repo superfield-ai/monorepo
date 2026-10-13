@@ -1034,7 +1034,8 @@ mod tests {
         .expect("block insert failed")
     }
 
-    /// Insert a block with tsvector for full-text tests.
+    /// Insert a block for full-text tests. `tsv` is a generated column in the master seed, so
+    /// Postgres fills it from `content`. Writing it directly is an error.
     #[allow(dead_code)]
     async fn seed_test_block(
         pool: &PgPool,
@@ -1043,8 +1044,8 @@ mod tests {
         content: &str,
     ) -> Uuid {
         sqlx::query_scalar(
-            r#"INSERT INTO nexum.blocks (workspace_id, doc_id, content, content_hash, block_type, tsv)
-               VALUES ($1, $2, $3, $4, 'paragraph', to_tsvector('english', $3)) RETURNING id"#,
+            r#"INSERT INTO nexum.blocks (workspace_id, doc_id, content, content_hash, block_type)
+               VALUES ($1, $2, $3, $4, 'paragraph') RETURNING id"#,
         )
         .bind(workspace_id)
         .bind(doc_id)
@@ -1055,7 +1056,7 @@ mod tests {
         .expect("block insert (tsv) failed")
     }
 
-    /// Insert a block with both embedding and tsvector for semantic/hybrid tests.
+    /// Insert a block with an embedding for semantic/hybrid tests. Postgres generates `tsv`.
     #[allow(dead_code)]
     async fn seed_test_block_with_embedding(
         pool: &PgPool,
@@ -1073,8 +1074,8 @@ mod tests {
                 .join(",")
         );
         sqlx::query_scalar(
-            r#"INSERT INTO nexum.blocks (workspace_id, doc_id, content, content_hash, block_type, embedding, tsv)
-               VALUES ($1, $2, $3, $4, 'paragraph', $5::vector, to_tsvector('english', $3)) RETURNING id"#,
+            r#"INSERT INTO nexum.blocks (workspace_id, doc_id, content, content_hash, block_type, embedding)
+               VALUES ($1, $2, $3, $4, 'paragraph', $5::vector) RETURNING id"#,
         )
         .bind(workspace_id)
         .bind(doc_id)

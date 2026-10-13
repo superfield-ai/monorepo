@@ -10,14 +10,13 @@
 //! # Extension points
 //!
 //! - `SshTransport` — real SSH/SCP implementation (future).
-//! - `KubernetesTransport` — real kubectl/rollout implementation (future).
 
 use crate::{BuildArtifact, DeployError, TargetConfig};
 
 /// Object-safe transport interface for shipping a build artefact.
 ///
-/// Implementors are responsible for the actual I/O: copying a file over SSH,
-/// pushing an image to a registry, calling `kubectl set image`, etc.
+/// Implementors are responsible for the actual I/O, such as copying a file
+/// over SSH.
 pub trait DeployTransport {
     /// Ship `artifact` to `config`'s target.
     ///
@@ -37,7 +36,6 @@ pub trait RollbackTransport {
     ///
     /// The semantics are transport-specific:
     /// - SSH/bare-metal: swap the active symlink / restart the prior binary.
-    /// - Kubernetes: `kubectl rollout undo`.
     ///
     /// Returns the human-readable identifier of the version that was restored
     /// (e.g. an image digest or a file path).

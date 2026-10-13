@@ -14,10 +14,11 @@ path = "src/bin/melt-collector.rs"
 anomaly = { path = "../../../anomaly/crates/anomaly" }
 melt-core = { path = "../melt-core" }
 melt-pg = { path = "../melt-pg" }
+# preserve_order keeps `event` first on each line, as the hand-built lines did.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 melt-data = { path = "../melt-data" }
 melt-runtime = { path = "../melt-runtime" }
-serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
