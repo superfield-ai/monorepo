@@ -22,7 +22,7 @@ Human browser -> pairing page -> local agent + verified sf CLI + CCSD key
 
 Dave sits beside the control plane. He reaches a third-party model provider through an OpenAI-compatible API and reaches Platform only through its public API under the customer's grants. No repository content or secret crosses to the provider. The Superfield Git remote is the first service every customer uses, because every later service reads source from it.
 
-The local server in `src/main.rs` implements only a small portion of the Git ingress box. It binds to loopback and delegates Git smart HTTP to the installed `git-http-backend`. With a database, a claimed agent reaches only its own tenant's repositories, under the [tenant policy](#tenants-and-git-ingress) below. A process-wide bootstrap token still mints development tokens for the development space. Production ingress must still add TLS at the edge, limits, audit events, and protected ref updates.
+The local server in `src/main.rs` implements only a small portion of the Git ingress box. It serves TLS on a network address, or plain HTTP on loopback, under the [edge listener rules](#edge-listener-and-tls) below. It delegates Git smart HTTP to the installed `git-http-backend`. With a database, a claimed agent reaches only its own tenant's repositories, under the [tenant policy](#tenants-and-git-ingress) below. A process-wide bootstrap token still mints development tokens for the development space. With a database, every push and fetch is recorded under the [Git audit policy](#git-audit-records) below. The [Git quotas](#git-quotas) cap repository size and push rate. Production ingress must still add protected ref updates.
 
 The browser URL is derived from a persistent browser installation public key, not from ambient device attributes. The URL is a short-lived pairing rendezvous. The CLI signs a fresh claim challenge with a CCSD-held agent key; subsequent authorization uses the enrolled principal and scoped sessions, not the route hash. See [onboarding](onboarding.md) for recovery and one-time claim semantics.
 After claim, the browser must also prove possession of its installation key and receive an audience role before Platform serves a company surface or data.
@@ -36,6 +36,16 @@ After claim, the browser must also prove possession of its installation key and 
 - A `deployment_id` points at an immutable build artifact digest and the runtime configuration digest; promotion changes a route pointer only after health checks.
 - Git ref updates are treated as untrusted events until the identity, authorization, and source SHA are recorded. A mirror never gets to claim the protected merge gate's authority.
 
+### Protected refs
+
+Version 1, decided 11 October 2026 from the canon. The owner may widen it.
+
+1. **Lifting a protection is a role on the paired browser.** It follows the pattern of "Browser roles" in [onboarding](onboarding.md#browser-roles). The browser whose key registered the agent's pairing address holds the role for that agent's tenant. Recovery moves the role with the address.
+2. **It is never an agent scope.** An agent session never carries a scope that lifts a protection. A push never lifts one. Reason: an agent asserting a role is the failure that "Browser roles" already refuses.
+3. **Every lift is audited.** The audit entry names the tenant, the repository, the ref, the browser key, and the commit SHA before and after. A lift that cannot be audited is refused.
+
+The code that enforces this is separate work.
+
 ### Tenants and Git ingress
 
 This is Platform policy, decided for the `platform-tenant-git-ingress` feature. Projects do not exist yet, so a repository belongs to its tenant directly. A later project feature puts a `project_id` between them.
@@ -48,6 +58,132 @@ This is Platform policy, decided for the `platform-tenant-git-ingress` feature. 
 6. **The Git worker is the authority.** The edge passes the verified principal to the worker with every `repo.create` and `git.backend` call. The worker resolves the principal's tenant and checks the owner component itself. The edge checks only the scope.
 7. **A refusal reveals nothing.** A request for a repository outside the caller's tenant answers `404 not found`, byte for byte the same answer as a repository that does not exist. A create under another tenant's ID answers `404` too, before any lookup.
 8. **The development space.** A token minted with the bootstrap token (`POST /v1/tokens`) has no tenant. It reaches only repositories that have no tenant, whose owner is any safe name that is not shaped like a UUID. UUID-shaped owners are reserved for tenants. An agent session never reaches the development space, and a development token never reaches a tenant. Repositories created through the bootstrap path before tenants existed stay in the development space. `tests/git_roundtrip.sh` runs entirely there. Without a database there are no tenants, so only the development space exists.
+
+### Edge listener and TLS
+
+This is Platform policy, decided for the `platform-git-tls-edge` feature. One listener serves the API edge and Git ingress together. Platform writes no TLS. melt-http serves it through rustls.
+
+| Setting | Meaning |
+|---|---|
+| `PLATFORM_BIND` | The address and port to listen on. The default is `127.0.0.1:8080`. Port `0` lets the kernel pick a port. |
+| `PLATFORM_TLS_CERT` | A PEM file. It holds the server certificate first, then any intermediate certificates. |
+| `PLATFORM_TLS_KEY` | A PEM file. It holds the private key for that certificate. |
+| `PLATFORM_PUBLIC_ORIGIN` | The origin that pairing URLs use. The default is the scheme plus the bound address. |
+
+1. **TLS comes from configuration.** Set both TLS paths to serve TLS. Setting only one is refused at startup. A key file that other users can read is refused, as `signing.key` is. A bad certificate or key is refused before the server binds.
+2. **Plain HTTP is for loopback only.** Without TLS settings the server serves plain HTTP on a loopback address. It refuses to start on any other address, such as `0.0.0.0`. Development and the tests use plain loopback.
+3. **TLS is never optional on a TLS listener.** A plain HTTP client gets no HTTP answer. There is no redirect and no fallback.
+4. **The origin follows the scheme.** With TLS, `PLATFORM_PUBLIC_ORIGIN` must be an `https` origin. Behind a proxy that ends TLS, run the edge on loopback without TLS. Then set the origin to the proxy's public one.
+5. **The certificate is read once.** The server reads both files at startup. To rotate a certificate, replace the files and restart the server.
+6. **The internal authority stays internal.** `src/pki.rs` makes a throwaway authority at every start. It signs only the mutual TLS link between the API and the Git worker. It never signs the edge certificate, because no client could trust an authority that changes at every start. An operator supplies the edge certificate, from a public authority or a private one. A later feature may issue it from CCSD.
+7. **Git bodies stream.** The edge streams a pack to the worker as it arrives. It streams the reply back the same way. It never holds a whole pack in memory. One request body is capped at 100 MiB.
+8. **The ready line names the scheme.** The server prints `platform development server listening on <scheme>://<address>` once it listens.
+
+A Git client trusts a private authority through `http.sslCAInfo`. The test `tests/git_tls.rs` clones and pushes over TLS on a network address this way. It also proves the refusals: a client that trusts another authority, plain HTTP to the TLS listener, and a network address without TLS. It checks that a 72 MiB push and clone stay within a fixed memory bound.
+
+### Git quotas
+
+This is Platform policy, decided for the `platform-git-quotas` feature. The values are policy defaults. An operator changes them through the settings below. Every tenant gets the same caps. A per-tenant override does not exist yet.
+
+| Cap | Default | Setting | Enforced by |
+| --- | --- | --- | --- |
+| Size of one repository | 1 GiB | `PLATFORM_GIT_REPO_MAX_BYTES` | Worker |
+| Size of all of one tenant's repositories | 4 GiB | `PLATFORM_GIT_TENANT_MAX_BYTES` | Worker |
+| Push burst | 20 pushes | `PLATFORM_GIT_PUSH_BURST` | Edge |
+| Sustained push rate | 10 pushes per minute | `PLATFORM_GIT_PUSHES_PER_MINUTE` | Edge |
+
+1. **Size counts object storage.** A repository's size is the bytes under its `objects` directory. Hooks and configuration do not count. A tenant's size is the sum over its repositories. In the development space, the owner plays the tenant's part.
+2. **An oversized pack is refused as it arrives.** Before a push, the worker measures the room left under both caps. It passes that room to `git-receive-pack` as `receive.maxInputSize`. Git stops reading a pack that grows past it. Git receives every pack into a quarantine directory. A failed push deletes that directory. The repository is left as it was. The client sees Git's reason: `pack exceeds maximum allowed size`.
+3. **A full repository is refused at the advertisement.** A repository may end slightly over its cap, because stored objects are not exactly the pack's size. A lowered cap has the same effect. The worker then answers `413` to the advertisement that starts a push, with a plain text message. Git shows that message to the person pushing. Fetching is never refused for size.
+4. **Pushes to one tenant run one at a time.** The worker holds a lock per tenant while a push runs. The room it measured therefore stays true until the push ends.
+5. **The push rate is counted per principal.** A push is one `POST .../git-receive-pack`. The edge keeps a token bucket per principal, from melt-auth's rate limiter. A push over the rate answers `429` with `Retry-After` in whole seconds. The body says the cap and the wait. The worker never sees a refused push. One tenant has one agent today. The principal's rate is therefore the tenant's rate. The key must move to the tenant when a tenant can hold a second agent.
+6. **The rate counters live in the edge's memory.** A restart resets them. Several edge processes would each keep their own counters.
+7. **A bad setting stops the server at startup.** Each setting must be a whole number of at least 1.
+
+### Git audit records
+
+This is Platform policy, decided for the `platform-git-audit` feature. Every push and every fetch leaves durable rows in melt-data's audit log. The Git worker writes them in `src/git_audit.rs`.
+
+**Which requests are recorded.** A push is its `POST git-receive-pack`. A fetch is its `POST git-upload-pack`. Each pack request writes two rows:
+
+1. **The attempt row** is written before the backend runs. If it cannot be written, the worker runs nothing. It answers `503`.
+2. **The outcome row** is written when the backend is done, before the answer ends. A push's whole answer waits for it. If a push's outcome row cannot be written, the push answers `500`. The client never hears of success.
+
+An attempt row with no outcome row means the outcome was lost. Read it as unknown, never as success. The ref update may still have happened.
+
+A request the worker refuses writes one denied row instead. This covers a repository outside the caller's tenant, a repository that does not exist, and a registry that fails. The ref advertisement (`GET info/refs`) moves no objects. It is recorded only when it is refused, because the Git client stops there. A protocol v2 `command=ls-refs` request is the same advertisement sent as a `POST git-upload-pack`. It moves no objects, so it is recorded only when it is refused. A v2 `command=fetch` is a fetch, and its `wants` follow the request's delimiter.
+
+**The columns.** Each row uses melt-data's audit columns.
+
+| Column          | Value                                                                               |
+| --------------- | ----------------------------------------------------------------------------------- |
+| `at`            | When the row was written, by the database's clock.                                  |
+| `action`        | `git.push.attempt`, `git.push`, `git.fetch.attempt`, or `git.fetch`.                |
+| `actor_id`      | The principal the edge verified: `agent:<agent_id>` or `dev:<sub>`.                 |
+| `actor_kind`    | `agent` for an agent session. `user` for a development token.                       |
+| `resource_type` | `git_repository`.                                                                   |
+| `resource_id`   | `<owner>/<name>`, as the request named it.                                          |
+| `result`        | `allowed` when the worker let the request through. `denied` when it refused it.     |
+| `detail`        | The JSON object below. It holds nothing secret, so it is stored in the clear.       |
+
+**The detail.** Every row's `detail` has these fields.
+
+| Field         | Value                                                                                                                         |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `operation`   | `push` or `fetch`.                                                                                                            |
+| `tenant`      | The tenant the worker resolved for the principal. It is `null` for a development token, or when the refusal came first.      |
+| `repository`  | `<owner>/<name>`. For an allowed request the owner is the tenant ID.                                                          |
+| `refs`        | A push's ref updates: `ref`, `old`, and `new`. A SHA of all zeros means no object. A create has a zero `old`. A delete has a zero `new`. |
+| `wants`       | The SHAs a fetch asked for.                                                                                                   |
+| `partial`     | `true` when the request was not read to the end of its list, so `refs` or `wants` may be incomplete.                          |
+| `outcome`     | Not on an attempt row. `succeeded`, `failed`, or `unknown`. A denied row says `refused` for a `404` and `failed` otherwise.    |
+| `http_status` | Not on an attempt row. The status the worker answered with.                                                                   |
+| `unpack`      | A push's outcome row only. `ok`, or why the pack did not unpack.                                                              |
+| `error`       | A push's outcome row only, when present. The fatal error the backend sent.                                                    |
+
+A push's outcome row also gives each ref a `status`. It is `ok` when the repository took the update. It is `rejected` when it refused it, with the `reason`. It is `unknown` when no report names it. A push succeeded only when its pack unpacked. Every update must also be taken. The worker reads this from the push's own report. With no readable report, the outcome is `unknown`.
+
+**Rows cannot change.** The seed runs as an admin role, never as the application. It makes `audit_log` belong to `platform_audit_owner`, a role that cannot log in. The application's login is a member of `platform_app`, which holds `INSERT` and `SELECT` on the log and its sequence, and nothing else. The application cannot `UPDATE`, `DELETE`, `TRUNCATE`, or `ALTER` the table, drop its triggers, or assume the owner role. Triggers in the seed also refuse every `UPDATE`, `DELETE`, and `TRUNCATE`, as a second layer. The seed needs `CREATEROLE` the first time. It joins the owner role for its own run and leaves it at the end. An operator grants `platform_app` to the application's login. Tests prove each forbidden statement fails as a non-superuser member of `platform_app`, and a defeat run shows the check fails when ownership is given back. A superuser still bypasses all of this. The log still lives in the application's database. melt-data's design keeps it in a separate audit database, written by `audit_w`. Moving Platform onto that database is later work. The rest of Platform's tables are still owned by the seed's role, so running the application as a separate login also needs grants on them. That is later work too.
+
+**Edge refusals.** The edge writes one denied row for every Git or API request it refuses before the worker sees it. That covers a missing or invalid token, a bad bootstrap token, a missing scope, and a token with no valid principal. The row's `action` is `edge.refused`. The `actor_id` is the presented principal, or `anonymous` when no valid token came with the request. A Git route uses `git_repository` and `<owner>/<name>`. Any other route uses `api_route` and the path. The `detail` holds `route`, `method`, `reason`, `http_status`, and `outcome` of `refused`. The query string is never stored. The write waits at most two seconds. A failed or late write is logged, and the refusal still answers. A server with no database has no audit log, so it records nothing. `tests/git_roundtrip.sh` runs that way.
+
+### Interrupted pushes and fetches
+
+This is the guarantee of the `platform-git-interrupted-push` feature. A connection can drop at the client, at the edge, or on the QUIC hop between the edge and the worker. The repository stays consistent in each case.
+
+1. **A push moves every ref or none.** Git's `receive-pack` first reads the whole pack and checks its checksum. Only then does it update refs. No ref update waits on the network. A drop before the last byte of the request leaves every ref unchanged. A drop after that byte lets the update finish. A client that got no reply learns the result from its next fetch or push.
+2. **A fetch changes nothing on the server.** `upload-pack` only reads the repository.
+3. **The edge reports a broken request as broken.** When the client's request body fails, the edge resets the QUIC stream. It never ends the stream as if the body were whole.
+4. **The worker stops Git on a broken request.** The request stream may fail, or end short of its `Content-Length`. The worker then stops `git-http-backend` at once. Without this step, `git-http-backend` spins on the missing bytes and never exits.
+5. **The worker lets Git finish once the request is whole.** The edge may stop reading the answer. The worker then reads the rest of Git's output and drops it. Git exits on its own. It is never killed in the middle of a ref update. Without this step, a fetch whose client left kept `pack-objects` blocked forever.
+6. **A retry works.** No lock file is left behind. After a QUIC partition, the edge opens a new connection to the worker. After the edge dies, a new server on the same data directory serves the same repositories.
+
+One limit remains. A crash of the host, or of `receive-pack` itself, is not a dropped connection. Without `--atomic`, Git updates each ref in its own transaction. Such a crash during the updates can leave some refs moved. A client that needs every ref or none across a crash pushes with `git push --atomic`.
+
+`tests/git_interrupted.rs` proves the guarantee with real `git`, the real edge, and the real worker. It breaks pushes and fetches at many byte offsets in each of the three places.
+
+## Repository backup and restore
+
+Decided for the `platform-git-backup-restore` feature. The code is `src/backup.rs`.
+
+**The choice is `git bundle`, one per repository.** A bundle is Git's own transfer format. It holds refs and the objects they reach, not the files of the store. A filesystem snapshot would copy the worker's on-disk layout. The on-disk Git store is a development bridge. The strategy names versioned code in the store as a hard part ("Buy versus build", step 3). Repositories will move there later. A bundle depends on the old layout only to find each repository at `repos/<owner>/<name>.git`. The backup runs the same `git` binary the worker already runs. The strategy still lists the `git` binary under "Not yet settled".
+
+**Consistency.** Pushes may run during a backup. Git resolves each ref once. It then packs exactly the objects those values reach. A push writes its objects before it moves a ref. So every ref in a bundle has its complete history. Each ref is read at its own moment. Two refs moved by one push may land on different sides of the backup point. A clone gives the same guarantee. Each repository has its own backup point. There is no single point across repositories.
+
+**What a backup holds.** A backup directory holds `repos/<owner>/<name>.bundle` for each repository with refs. It also holds `manifest.json`, written last. The manifest names every repository, its `HEAD`, its refs, and the SHA-256 of its bundle. Its refs come from the bundle itself. A repository with no refs gets a manifest entry and no bundle. A backup with no manifest is incomplete. Restore refuses it.
+
+**Failure is never success.** The backup command exits non-zero on any failure. It then writes no manifest. It refuses an output directory that already holds files. It refuses anything under `repos/` that is not a repository. No repository is skipped in silence. Restore checks every repository in a staging directory first. It checks the bundle's SHA-256 against the manifest. It fetches the bundle, which checks every object and each ref's history. It compares the restored refs with the manifest. It runs `git fsck --full`. One failure fails the whole restore. Nothing is then placed. Restore never overwrites a repository that exists.
+
+**Scope.** The backup covers repositories only. With `PLATFORM_DB_*` set, the registry, tenants, and billing live in Postgres. Back up the database with Postgres tooling. A repository is served only when its registry row and its directory both exist. The data directory also holds `signing.key` and the audit key. This command does not copy them.
+
+**Operator steps.**
+
+1. Back up while the server runs. Set `PLATFORM_DATA_DIR` to the live data directory. Run `superfield-platform backup <dir>`. `<dir>` must be absent or empty.
+2. Treat the backup as good only when the command exits zero. It prints `backup complete: <n> repositories in <dir>`. Any other outcome is a failed backup.
+3. Copy `<dir>` off the host. Keep `manifest.json` with the bundles.
+4. To restore, set `PLATFORM_DATA_DIR` to a fresh data directory. No server may run on it yet. Run `superfield-platform restore <dir>`.
+5. Treat the restore as good only when the command exits zero. It prints `restore complete: <n> repositories into <data dir>/repos`. Any other outcome placed nothing.
+6. With a database, restore it from its own backup. Then start the server on the restored data directory.
 
 ## Integration contracts
 
@@ -71,5 +207,11 @@ Generated UI is also a request, not authority. Platform binds its Chord action n
 2. **Postgres-backed:** provision a project-scoped database, issue credentials through CCSD, and bind migrations to an application release.
 3. **FastEnv native:** run a task or service using FastEnv's project VM boundary and lifecycle.
 4. **Melt native:** consume Melt's application manifest, health and telemetry conventions, and package it into a supported runtime class.
+
+## Running Platform on a host
+
+Platform itself runs on a host through `melt deploy` (`melt/docs/design/deploy.md`), as a digest-pinned OCI image on `melt-runtime` with Postgres beside it. The API edge and its Git worker are one image and one container, because the edge starts the worker. This was proved on a test host by `platform/tests/deploy.rs`: deploy, a real Git round trip, a broken release rolled back by its health check, a redeploy of the same release that changes nothing, and an upgrade that keeps the repositories on the volume. The production host is not chosen yet.
+
+The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
 
 These are product interfaces, not claims that the corresponding runtime is implemented here today. The target trust boundary follows FastEnv's project VM design. Customer code, build scripts, and tests never execute in the platform API process.

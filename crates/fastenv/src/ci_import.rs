@@ -87,13 +87,15 @@ pub struct DefaultGithubActionsAdapter;
 // execution-affecting `working-directory`/`shell`/`continue-on-error` keys and
 // `defaults.run.{shell,working-directory}` — are captured into explicit fields
 // below so `import` can reject them loudly.
+// serde-saphyr has no value tree of its own, so opaque YAML values land in a
+// `serde_json::Value`.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct GhaWorkflowIn {
     name: Option<String>,
     #[serde(default)]
-    env: BTreeMap<String, serde_yaml::Value>,
+    env: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     jobs: BTreeMap<String, GhaJobIn>,
 }
@@ -103,22 +105,22 @@ struct GhaJobIn {
     #[serde(default)]
     needs: Option<StringOrVec>,
     #[serde(default)]
-    env: BTreeMap<String, serde_yaml::Value>,
+    env: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     steps: Vec<GhaStepIn>,
     // Loud-fail captures (carry what-runs / expansion semantics):
-    uses: Option<serde_yaml::Value>,
-    strategy: Option<serde_yaml::Value>,
+    uses: Option<serde_json::Value>,
+    strategy: Option<serde_json::Value>,
     #[serde(rename = "if")]
-    r#if: Option<serde_yaml::Value>,
-    services: Option<serde_yaml::Value>,
-    with: Option<serde_yaml::Value>,
+    r#if: Option<serde_json::Value>,
+    services: Option<serde_json::Value>,
+    with: Option<serde_json::Value>,
     // Execution-affecting captures the manifest cannot represent. `defaults`
     // is substrate-only EXCEPT `defaults.run.{shell,working-directory}`, which
     // change the interpreter / cwd of every step — see `defaults_alters_run`.
     #[serde(rename = "continue-on-error")]
-    continue_on_error: Option<serde_yaml::Value>,
-    defaults: Option<serde_yaml::Value>,
+    continue_on_error: Option<serde_json::Value>,
+    defaults: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,18 +129,18 @@ struct GhaStepIn {
     run: Option<String>,
     uses: Option<String>,
     #[serde(rename = "if")]
-    r#if: Option<serde_yaml::Value>,
-    with: Option<serde_yaml::Value>,
+    r#if: Option<serde_json::Value>,
+    with: Option<serde_json::Value>,
     #[serde(default)]
-    env: BTreeMap<String, serde_yaml::Value>,
+    env: BTreeMap<String, serde_json::Value>,
     // Execution-affecting captures the manifest cannot represent: `working-directory`
     // changes WHERE the command runs, `shell` changes the interpreter, and
     // `continue-on-error` changes pass/fail semantics. All fail loud (never dropped).
     #[serde(rename = "working-directory")]
-    working_directory: Option<serde_yaml::Value>,
-    shell: Option<serde_yaml::Value>,
+    working_directory: Option<serde_json::Value>,
+    shell: Option<serde_json::Value>,
     #[serde(rename = "continue-on-error")]
-    continue_on_error: Option<serde_yaml::Value>,
+    continue_on_error: Option<serde_json::Value>,
 }
 
 /// GHA `needs:` is either a single id or a sequence of ids.
@@ -204,11 +206,11 @@ fn synthesized_test_contract() -> TestContract {
 
 /// Convert a YAML scalar env value to a string, failing loud on `${{ }}`
 /// expression contexts (not modelled) and on non-scalar values.
-fn env_value_to_string(key: &str, value: &serde_yaml::Value, location: &str) -> Result<String> {
+fn env_value_to_string(key: &str, value: &serde_json::Value, location: &str) -> Result<String> {
     let s = match value {
-        serde_yaml::Value::String(s) => s.clone(),
-        serde_yaml::Value::Bool(b) => b.to_string(),
-        serde_yaml::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
         other => bail!(
             "unsupported GHA construct: env value for '{key}' in {location} is not a scalar \
              ({other:?}); the manifest only models string env values"
@@ -227,7 +229,7 @@ fn env_value_to_string(key: &str, value: &serde_yaml::Value, location: &str) -> 
 /// changes the interpreter and `defaults.run.working-directory` changes the cwd
 /// of every step — both are "what-runs" semantics the manifest cannot represent,
 /// so they must fail loud. Any other `defaults` content is substrate-only.
-fn defaults_alters_run(defaults: &serde_yaml::Value) -> bool {
+fn defaults_alters_run(defaults: &serde_json::Value) -> bool {
     defaults
         .get("run")
         .map(|run| run.get("shell").is_some() || run.get("working-directory").is_some())
@@ -267,8 +269,14 @@ fn split_run_to_argv(run: &str, location: &str) -> Result<(String, Vec<String>)>
 
 impl GithubActionsAdapter for DefaultGithubActionsAdapter {
     fn import(&self, workflow_yaml: &str) -> Result<CiManifest> {
-        let wf: GhaWorkflowIn =
-            serde_yaml::from_str(workflow_yaml).context("parse GitHub Actions workflow YAML")?;
+        // Match serde_yaml's YAML 1.2 reading: only `true`/`false` are booleans,
+        // so an env value such as `yes` stays the string "yes".
+        let options = serde_saphyr::options! {
+            strict_booleans: true,
+            reject_non_finite_typeless_float: false,
+        };
+        let wf: GhaWorkflowIn = serde_saphyr::from_str_with_options(workflow_yaml, options)
+            .context("parse GitHub Actions workflow YAML")?;
 
         let name = wf
             .name
@@ -436,7 +444,16 @@ impl GithubActionsAdapter for DefaultGithubActionsAdapter {
             on: vec!["push".to_string(), "pull_request".to_string()],
             jobs,
         };
-        serde_yaml::to_string(&out).context("serialize manifest to GitHub Actions YAML")
+        // YAML 1.2 rules keep `on:` a plain key, as GitHub Actions writes it.
+        // In that mode serde-saphyr opens the document with a `%YAML 1.2`
+        // directive. The golden fixture has no directive, so drop it.
+        let options = serde_saphyr::ser_options! { yaml_12: true };
+        let yaml = serde_saphyr::to_string_with_options(&out, options)
+            .context("serialize manifest to GitHub Actions YAML")?;
+        Ok(yaml
+            .strip_prefix("%YAML 1.2\n---\n")
+            .map(str::to_string)
+            .unwrap_or(yaml))
     }
 }
 
@@ -520,8 +537,19 @@ mod tests {
 
     #[test]
     fn env_value_rejects_expression_context() {
-        let v = serde_yaml::Value::String("${{ secrets.TOKEN }}".to_string());
+        let v = serde_json::Value::String("${{ secrets.TOKEN }}".to_string());
         assert!(env_value_to_string("TOKEN", &v, "t").is_err());
+    }
+
+    /// YAML 1.2 reading: `yes` and `on` stay strings, as they did under serde_yaml.
+    #[test]
+    fn import_keeps_yaml11_boolean_spellings_as_strings() {
+        let yaml = "name: wf\njobs:\n  build:\n    steps:\n      - run: cargo build\n        env:\n          A: yes\n          B: on\n          C: true\n";
+        let m = DefaultGithubActionsAdapter.import(yaml).expect("import");
+        let env = &m.jobs[0].commands[0].env;
+        assert_eq!(env.get("A").map(String::as_str), Some("yes"));
+        assert_eq!(env.get("B").map(String::as_str), Some("on"));
+        assert_eq!(env.get("C").map(String::as_str), Some("true"));
     }
 
     /// Build a one-job, one-step workflow injecting `step_extra` into the step

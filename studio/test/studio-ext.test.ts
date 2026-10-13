@@ -29,6 +29,7 @@ import {
   createStudioExt,
   fanOutToClients,
   mintSessionCredentials,
+  tokenMatches,
   type StudioExt,
 } from '../studio/server-ext';
 import { dispatchStudioIntent } from '../studio/intent-dispatch';
@@ -372,6 +373,23 @@ const TOKEN = 'phase2-secret-token';
 function distinctSpec(navSurfaceSpec: any, name: string) {
   return { ...JSON.parse(JSON.stringify(navSurfaceSpec)), name };
 }
+
+describe('tokenMatches (constant-time session token compare)', () => {
+  it('accepts the equal token', () => {
+    expect(tokenMatches('s3cret-token', 's3cret-token')).toBe(true);
+  });
+  it('refuses an unequal token of the same length', () => {
+    expect(tokenMatches('s3cret-tokem', 's3cret-token')).toBe(false);
+  });
+  it('refuses a token of a different length', () => {
+    expect(tokenMatches('s3cret-toke', 's3cret-token')).toBe(false);
+    expect(tokenMatches('s3cret-token!', 's3cret-token')).toBe(false);
+    expect(tokenMatches('', 's3cret-token')).toBe(false);
+  });
+  it('never matches an empty issued token', () => {
+    expect(tokenMatches('', '')).toBe(false);
+  });
+});
 
 describe('Phase 2 authentication boundary (token-gated privileged join)', () => {
   it('downgrades a tokenless editor claim to watch and DENIES its spec-op', async () => {

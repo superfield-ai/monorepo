@@ -104,6 +104,11 @@ impl Cgroup {
         }
     }
 
+    /// A cgroup this runtime made earlier, found again after a restart.
+    pub(crate) fn existing(path: PathBuf) -> Cgroup {
+        Cgroup { path }
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

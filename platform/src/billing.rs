@@ -30,6 +30,8 @@ use serde_json::Value;
 use std::fmt;
 use std::time::Duration;
 
+use crate::wire::{self, Enqueued, LedgerTotals};
+
 /// melt-queue's agent type for usage events, and the one job type.
 pub const QUEUE_AGENT: &str = "usage_ledger";
 pub const QUEUE_JOB: &str = "usage.record";
@@ -672,14 +674,18 @@ impl Ledger {
     }
 }
 
-/// The worker's billing operations, for the API to call. Plain text in, plain text out:
-/// - `usage.enqueue`: a usage event as JSON -> 202 `task_id\ncreated|existing`; 400 invalid.
-/// - `ledger.totals`: a tenant ID -> 200 JSON list of `{currency, amount_minor, entries}`.
+/// The worker's billing operations, for the API to call. JSON in, JSON out:
+/// - `usage.enqueue`: a usage event -> 202 [`Enqueued`]; 400 invalid.
+/// - `ledger.totals`: a [`LedgerTotals`] -> 200 a list of `{currency, amount_minor, entries}`.
 ///
-/// Both answer 503 without a database and 500 when the store fails.
+/// A refusal is `{"error", "message"}`. Both answer 503 without a database and 500 when the store fails.
 pub fn handle(op: &str, body: &str, ledger: Option<&Ledger>) -> (u16, String) {
+    let refused = |status: u16, error: &str, message: &str| {
+        let doc = serde_json::json!({ "error": error, "message": message });
+        (status, doc.to_string())
+    };
     let Some(ledger) = ledger else {
-        return (503, "billing needs the database".into());
+        return refused(503, "billing_unavailable", "billing needs the database");
     };
     let result = match op {
         "usage.enqueue" => serde_json::from_str::<Value>(body)
@@ -702,14 +708,18 @@ pub fn handle(op: &str, body: &str, ledger: Option<&Ledger>) -> (u16, String) {
             })
             .and_then(|ev| enqueue(&ledger.queue, &ev))
             .map(|q| {
-                let how = if q.created { "created" } else { "existing" };
-                (202, format!("{}\n{how}", q.id))
+                let done = Enqueued {
+                    task_id: q.id,
+                    created: q.created,
+                };
+                (202, wire::to_body(&done))
             }),
-        "ledger.totals" => ledger
-            .pool
-            .get(Duration::from_secs(5))
-            .map_err(BillingError::from)
-            .and_then(|mut c| tenant_totals(&mut c, body.trim()))
+        "ledger.totals" => wire::parse::<LedgerTotals>(body.as_bytes())
+            .ok_or_else(|| BillingError::Invalid("the request is not a tenant".into()))
+            .and_then(|r| {
+                let mut c = ledger.pool.get(Duration::from_secs(5))?;
+                tenant_totals(&mut c, &r.tenant_id)
+            })
             .map(|totals| {
                 let list: Vec<Value> = totals
                     .iter()
@@ -717,12 +727,12 @@ pub fn handle(op: &str, body: &str, ledger: Option<&Ledger>) -> (u16, String) {
                     .collect();
                 (200, Value::Array(list).to_string())
             }),
-        _ => Ok((404, String::new())),
+        _ => Ok(refused(404, "unknown_operation", "")),
     };
     match result {
         Ok(answer) => answer,
-        Err(BillingError::Invalid(m)) => (400, m),
-        Err(_) => (500, String::new()),
+        Err(BillingError::Invalid(m)) => refused(400, "invalid", &m),
+        Err(_) => refused(500, "store_failed", ""),
     }
 }
 
@@ -1201,14 +1211,16 @@ mod tests {
         payload.as_object_mut().unwrap().remove("tenant");
         let (status, body) = handle("usage.enqueue", &payload.to_string(), Some(&ledger));
         assert_eq!(status, 202, "{body}");
-        assert!(body.ends_with("\ncreated"));
+        let done: crate::wire::Enqueued = serde_json::from_str(&body).unwrap();
+        assert!(done.created, "{body}");
         payload["tenant"] = "someone-else".into();
         assert_eq!(
             handle("usage.enqueue", &payload.to_string(), Some(&ledger)).0,
             400
         );
         drain(&ledger.queue, &ledger.pool, "test-worker", 10).unwrap();
-        let (status, body) = handle("ledger.totals", &t, Some(&ledger));
+        let ask = serde_json::json!({ "tenant_id": t }).to_string();
+        let (status, body) = handle("ledger.totals", &ask, Some(&ledger));
         assert_eq!(status, 200);
         let totals: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(totals[0]["amount_minor"], 9);

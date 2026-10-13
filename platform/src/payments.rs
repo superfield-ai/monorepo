@@ -10,11 +10,11 @@
 //! bill. A row written before the tenant key still counts as its agent's tenant's ([`billing::TENANT_ROWS`]).
 //!
 //! **Admission** ([`admit`]) happens before work starts. A request is admitted while the balance plus the
-//! advance headroom is above zero. The advance is the next feature, so the headroom is zero today: a new
-//! principal pays before its first billable request. The request that crosses zero completes and is billed,
-//! so the balance may go negative. While it is not above zero, every billable request answers
-//! `402 Payment Required` with the amount owed and the billing page URL. [`billable`] wraps a unit of work in
-//! that rule and records its usage on completion.
+//! advance headroom is above zero. The headroom is an accepted advance while it is open (`credit.rs`), and
+//! zero for everyone else: a principal without one pays before its first billable request. The request that
+//! crosses zero completes and is billed, so the balance may go negative. While it is not above zero, every
+//! billable request answers `402 Payment Required` with the amount owed and the billing page URL.
+//! [`billable`] wraps a unit of work in that rule and records its usage on completion.
 //!
 //! **Checkout** ([`checkout`]) makes one payment of the amount owed plus any new prepaid amount, for example
 //! 10.01 owed plus 5.00 prepaid is one payment of 15.01. **Settlement** ([`apply_settlement`]) verifies the
@@ -36,6 +36,7 @@ use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde_json::Value;
 
 use crate::billing::{self, BillingError, Recorded, UsageEvent};
+use crate::wire::{self, Admit, BillingPage, MockSession, Settle};
 
 /// Payments, credits, and the billing page links, part of Platform's master seed (`seed.rs`).
 pub const PAYMENTS_DDL: &[&str] = &[
@@ -298,10 +299,10 @@ pub fn balance(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<i6
         .ok_or_else(|| PaymentError::Invalid("the balance does not fit".into()))
 }
 
-/// How far below zero a principal may go before it must pay. The advance is the next feature
-/// (`platform-credit-eligibility`); until then nobody has one.
-pub fn advance_headroom(_c: &mut Connection, _tenant_id: &str, _currency: &str) -> Result<i64> {
-    Ok(0)
+/// How far below zero a principal may go before it must pay: its accepted advance while it is open, and
+/// zero for everyone else (`credit.rs`).
+pub fn advance_headroom(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<i64> {
+    crate::credit::headroom(c, tenant_id, currency)
 }
 
 /// The `402 Payment Required` answer.
@@ -682,97 +683,116 @@ fn applied_body(a: &Applied, notice: Option<&str>) -> Value {
     doc
 }
 
-/// The worker's payment operations, for the API to call:
-/// - `billing.admit`: `origin\nagent\nservice\nunit` -> 200 `admitted`, or 402 with the JSON body. The
-///   agent's tenant is looked up; an agent with no tenant yet is refused with 400.
-/// - `billing.page`: `billing_id\naddress\nscopes` -> 200 JSON `{owed_minor, balance_minor, currency}`; 403
-///   when the browser at `address` holds no billing role for the page's principal; 404.
-/// - `billing.checkout`: `origin\nbilling_id\naddress\nscopes\n{"prepaid_minor": n}` -> 201 JSON checkout;
-///   403; 400; 404.
-/// - `payments.settle`: a settlement notice -> 200 JSON `{applied: new|replayed, ...}`; 401 forged; 404; 409.
-/// - `mockpay.show`: `session_id` -> 200 JSON `{amount_minor, currency}`; 404.
-/// - `mockpay.confirm`: `session_id` -> the mock's payer pays, and its notice is applied as `payments.settle`
-///   would; the answer carries the notice.
+/// The worker's payment operations, for the API to call. Each body is a JSON record from `wire.rs`:
+/// - `billing.admit`: [`Admit`] -> 200 `{"admitted": true}`, or 402 with the JSON body. The agent's tenant
+///   is looked up; an agent with no tenant yet is refused with 400.
+/// - `billing.page`: [`BillingPage`] -> 200 JSON `{owed_minor, balance_minor, currency}`; 403 when the
+///   browser at `address` holds no billing role for the page's principal; 404.
+/// - `billing.checkout`: [`wire::Checkout`], whose `request` is `{"prepaid_minor": n}` -> 201 JSON checkout; 403;
+///   400; 404.
+/// - `payments.settle`: [`Settle`] -> 200 JSON `{applied: new|replayed, ...}`; 401 forged; 404; 409.
+/// - `mockpay.show`: [`MockSession`] -> 200 JSON `{amount_minor, currency}`; 404.
+/// - `mockpay.confirm`: [`MockSession`] -> the mock's payer pays, and its notice is applied as
+///   `payments.settle` would; the answer carries the notice.
 ///
-/// All answer 503 without a database.
+/// A refusal is `{"error", "message"}`. A body that does not parse answers 400. All answer 503 without a
+/// database.
 pub fn handle(
     op: &str,
     body: &str,
     pool: Option<&Pool>,
     payments: Option<&Payments>,
 ) -> (u16, String) {
+    let refused = |status: u16, error: &str, message: &str| {
+        let doc = serde_json::json!({ "error": error, "message": message });
+        (status, doc.to_string())
+    };
     let (Some(pool), Some(payments)) = (pool, payments) else {
-        return (503, "payments need the database".into());
+        return refused(503, "payments_unavailable", "payments need the database");
     };
     let mut c = match pool.get(Duration::from_secs(5)) {
         Ok(c) => c,
-        Err(_) => return (500, String::new()),
+        Err(_) => return refused(500, "refused", ""),
     };
-    let lines: Vec<&str> = body.splitn(5, '\n').collect();
-    let scopes = |list: &str| -> Vec<String> { list.split(',').map(str::to_string).collect() };
     let provider = payments.provider.as_ref();
-    let result: Result<(u16, String)> = match (op, lines.as_slice()) {
-        ("billing.admit", [origin, agent, service, unit]) => {
-            billing::tenant_of_agent(&mut c, agent)
+    let result: Result<(u16, String)> = match op {
+        "billing.admit" => request::<Admit>(body).and_then(|r| {
+            billing::tenant_of_agent(&mut c, &r.agent)
                 .map_err(PaymentError::from)
                 .and_then(|t| {
                     t.ok_or_else(|| PaymentError::Invalid("the agent has no tenant yet".into()))
                 })
-                .and_then(|tenant| admit(&mut c, origin, &tenant, service, unit))
+                .and_then(|tenant| admit(&mut c, &r.origin, &tenant, &r.service, &r.unit))
                 .map(|a| match a {
-                    Admission::Admitted => (200, "admitted".into()),
+                    Admission::Admitted => (200, serde_json::json!({ "admitted": true }).to_string()),
                     Admission::PaymentRequired(p) => (402, p.body().to_string()),
                 })
-        }
-        ("billing.page", [id, address, list]) => {
-            let list = scopes(list);
-            let list: Vec<&str> = list.iter().map(String::as_str).collect();
-            authorize(&mut c, id, address, &list)
-                .and_then(|_| page(&mut c, id))
+        }),
+        "billing.page" => request::<BillingPage>(body).and_then(|r| {
+            let list: Vec<&str> = r.scopes.iter().map(String::as_str).collect();
+            authorize(&mut c, &r.billing_id, &r.address, &list)
+                .and_then(|_| page(&mut c, &r.billing_id))
                 .map(|p| {
                     let doc = serde_json::json!({ "owed_minor": p.owed_minor, "balance_minor": p.balance_minor, "currency": p.currency });
                     (200, doc.to_string())
                 })
-        }
-        ("billing.checkout", [origin, id, address, list, request]) => {
-            let list = scopes(list);
-            let list: Vec<&str> = list.iter().map(String::as_str).collect();
-            authorize(&mut c, id, address, &list).and_then(|tenant| {
-                let prepaid = parse_checkout_request(request)?;
-                checkout(&mut c, provider, &tenant, prepaid)
-                    .map(|k| (201, k.body(origin).to_string()))
-            })
-        }
-        ("payments.settle", _) => apply_settlement(&mut c, provider, body)
-            .map(|a| (200, applied_body(&a, None).to_string())),
-        ("mockpay.show", [id]) => payments
-            .mock
-            .session(id.trim())
-            .map(|(amount, currency)| {
-                (
-                    200,
-                    serde_json::json!({ "amount_minor": amount, "currency": currency }).to_string(),
-                )
-            })
-            .ok_or(PaymentError::Unknown),
-        ("mockpay.confirm", [id]) => payments.mock.confirm(id.trim()).and_then(|notice| {
-            apply_settlement(&mut c, provider, &notice)
-                .map(|a| (200, applied_body(&a, Some(&notice)).to_string()))
         }),
-        _ => Ok((400, String::new())),
+        "billing.checkout" => request::<wire::Checkout>(body).and_then(|r| {
+            let list: Vec<&str> = r.scopes.iter().map(String::as_str).collect();
+            authorize(&mut c, &r.billing_id, &r.address, &list).and_then(|tenant| {
+                let prepaid = parse_checkout_request(&r.request)?;
+                checkout(&mut c, provider, &tenant, prepaid)
+                    .map(|k| (201, k.body(&r.origin).to_string()))
+            })
+        }),
+        "payments.settle" => request::<Settle>(body).and_then(|r| {
+            apply_settlement(&mut c, provider, &r.notice)
+                .map(|a| (200, applied_body(&a, None).to_string()))
+        }),
+        "mockpay.show" => request::<MockSession>(body).and_then(|r| {
+            payments
+                .mock
+                .session(r.session_id.trim())
+                .map(|(amount, currency)| {
+                    (
+                        200,
+                        serde_json::json!({ "amount_minor": amount, "currency": currency })
+                            .to_string(),
+                    )
+                })
+                .ok_or(PaymentError::Unknown)
+        }),
+        "mockpay.confirm" => request::<MockSession>(body).and_then(|r| {
+            payments
+                .mock
+                .confirm(r.session_id.trim())
+                .and_then(|notice| {
+                    apply_settlement(&mut c, provider, &notice)
+                        .map(|a| (200, applied_body(&a, Some(&notice)).to_string()))
+                })
+        }),
+        _ => Err(PaymentError::Invalid("unknown operation".into())),
     };
     match result {
         Ok(answer) => answer,
-        Err(PaymentError::Invalid(m)) => (400, m),
-        Err(PaymentError::Unknown) => (404, String::new()),
-        Err(PaymentError::Forbidden) => (403, "forbidden".into()),
-        Err(PaymentError::Forged) => (401, "the settlement notice does not verify".into()),
-        Err(PaymentError::Mismatch(m)) => (409, m),
-        Err(PaymentError::Billing(BillingError::NotPriced { service, unit })) => {
-            (400, format!("no price for {service}/{unit}"))
+        Err(PaymentError::Invalid(m)) => refused(400, "refused", &m),
+        Err(PaymentError::Unknown) => refused(404, "unknown", ""),
+        Err(PaymentError::Forbidden) => refused(403, "refused", "forbidden"),
+        Err(PaymentError::Forged) => {
+            refused(401, "refused", "the settlement notice does not verify")
         }
-        Err(PaymentError::Billing(_)) => (500, String::new()),
+        Err(PaymentError::Mismatch(m)) => refused(409, "refused", &m),
+        Err(PaymentError::Billing(BillingError::NotPriced { service, unit })) => {
+            refused(400, "refused", &format!("no price for {service}/{unit}"))
+        }
+        Err(PaymentError::Billing(_)) => refused(500, "refused", ""),
     }
+}
+
+/// Read one operation body, or refuse it with 400.
+fn request<T: serde::de::DeserializeOwned>(body: &str) -> Result<T> {
+    wire::parse(body.as_bytes())
+        .ok_or_else(|| PaymentError::Invalid("the operation body is malformed".into()))
 }
 
 #[cfg(test)]

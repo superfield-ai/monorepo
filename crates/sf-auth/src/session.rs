@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(ctx.principal_id(), expected_principal);
 
         // acquire_workspace must accept the principal_id without error.
-        let _conn = sf_db::acquire_workspace(&pool, ctx.principal_id())
+        let _tx = sf_db::acquire_workspace(&pool, ctx.principal_id())
             .await
             .expect("acquire_workspace failed");
     }
