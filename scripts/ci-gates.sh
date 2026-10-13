@@ -18,7 +18,11 @@
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
-# The older Forge crates (crates/*, wham, and studio apart from chord-server-rs)
+# wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
+# cdp-runner unit tests run in `ci`. They need no database and no browser. The
+# cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
+# is wired into the CI image.
+# The older Forge crates (crates/*, the rest of wham, and studio apart from chord-server-rs)
 # are left out of `ci` on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
@@ -170,6 +174,8 @@ for p in meta["packages"]:
         print(p["name"])
     elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
         print(p["name"])
+    elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-ui") and rel.split(os.sep)[0] == "wham":
+        print(p["name"])
 ')
   if [ "${#packages[@]}" -eq 0 ]; then
     echo "found no package under platform/, melt/, ccsd/, or anomaly/" >&2
@@ -192,6 +198,10 @@ for p in meta["packages"]:
   pkg_args=()
   for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
   cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+
+  step "wham cdp-runner unit tests"
+  # The browser tests in wham/crates/cdp-runner/tests need Chromium and are not part of this step.
+  cargo test -p cdp-runner --lib 2>&1 | tee -a "$test_log"
 
   step "nexum database tests"
   # nexum's tests against a database built by the master seed. Its counts join the test report.
