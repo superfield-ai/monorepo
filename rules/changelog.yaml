@@ -379,3 +379,16 @@ entries:
     - ENV-X-005
     - OBS-D-004
     - PRUNE-A-003
+- version: 21
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 2 rules added
+    rules:
+    - IMPL-TQ-RS-013
+    - TQ-D-009
+  - action: modified
+    summary: 2 rules modified
+    rules:
+    - TQ-X-005
+    - WORKER-P-009

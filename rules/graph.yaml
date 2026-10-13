@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1387
+rule_count: 1389
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -629,6 +629,7 @@ nodes:
   2e8c0bffa8d2: [TQ-D-006, priority-ordered-fifo, design_pattern, TASK-QUEUE, blueprints/task-queue]
   05868a1ea754: [TQ-D-007, cron-and-hook-dispatch, design_pattern, TASK-QUEUE, blueprints/task-queue]
   611053538f60: [TQ-D-008, cron-idempotency-key, design_pattern, TASK-QUEUE, blueprints/task-queue]
+  8c3f5a17e2b4: [TQ-D-009, bounded-synchronous-work, design_pattern, TASK-QUEUE, blueprints/task-queue]
   9a4beaec3954: [TQ-A-001, single-table-postgres-queue, architecture, TASK-QUEUE, blueprints/task-queue]
   8beca431f24a: [TQ-C-001, claim-atomicity-tested, checklist, TASK-QUEUE, blueprints/task-queue]
   cbde8bbe3fe7: [TQ-C-002, stale-recovery-tested, checklist, TASK-QUEUE, blueprints/task-queue]
@@ -1073,6 +1074,7 @@ nodes:
   1d2ab9eea175: [IMPL-TQ-RS-010, worker-crate-no-db-write-dep, implementation, IMPL-TQ-RS, implementations/rs/task-queue-rs]
   d3c3f329cfac: [IMPL-TQ-RS-011, anti-sync-blocking-in-async, implementation, IMPL-TQ-RS, implementations/rs/task-queue-rs]
   c7e7338e85eb: [IMPL-TQ-RS-012, anti-unbounded-concurrency, implementation, IMPL-TQ-RS, implementations/rs/task-queue-rs]
+  4e9a1d62b7c0: [IMPL-TQ-RS-013, bounded-blocking-pool, implementation, IMPL-TQ-RS, implementations/rs/task-queue-rs]
   180adf8be8d5: [IMPL-TEST-RS-001, cargo-test-single-driver, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
   e75a9531e4bf: [IMPL-TEST-RS-002, cdp-browser-e2e, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
   11d19e993b94: [IMPL-TEST-RS-003, proptest-property-testing, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
@@ -2602,6 +2604,8 @@ edges:
 - [05868a1ea754, mitigates, 6a18e8f4ff97]
 - [611053538f60, refines, 05868a1ea754]
 - [611053538f60, depends_on, d3356916c05d]
+- [8c3f5a17e2b4, refines, 1ff01557fc89]
+- [8c3f5a17e2b4, refines, 05868a1ea754]
 - [9a4beaec3954, refines, 8660c94a5a85]
 - [9a4beaec3954, refines, 293e98fe383a]
 - [9a4beaec3954, refines, fee38de47d57]
@@ -3468,6 +3472,7 @@ edges:
 - [1d2ab9eea175, implements, 828eead860c0]
 - [d3c3f329cfac, implements, b878cdfcea39]
 - [c7e7338e85eb, implements, fc2ce2f78070]
+- [4e9a1d62b7c0, implements, 8c3f5a17e2b4]
 - [180adf8be8d5, implements, e71a98fb1de2]
 - [180adf8be8d5, implements, a12043dd7788]
 - [e75a9531e4bf, implements, f34f055c75c5]

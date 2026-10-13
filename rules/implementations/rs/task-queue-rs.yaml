@@ -207,3 +207,18 @@ rules:
     links:
       - {target: fc2ce2f78070, rel: implements}  # IMPL-TQ-RS-002 bounded-concurrency-semaphore
     deprecated: false
+
+  - number: IMPL-TQ-RS-013
+    hash: 4e9a1d62b7c0
+    name: bounded-blocking-pool
+    type: implementation
+    description: >
+      In-process work in the API server runs on a bounded blocking pool
+      (tokio spawn_blocking or the framework's equivalent) behind a Semaphore,
+      under a duration bound declared as a constant next to the handler. A
+      timeout enforces the bound, and a test runs the largest accepted input
+      inside it. Work that can exceed the bound creates a task_queue entry
+      instead.
+    links:
+      - {target: 8c3f5a17e2b4, rel: implements}  # TQ-D-009 bounded-synchronous-work
+    deprecated: false

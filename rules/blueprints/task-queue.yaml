@@ -461,6 +461,30 @@ rules:
       - {target: d3356916c05d, rel: depends_on}
     deprecated: false
 
+  - number: TQ-D-009
+    hash: 8c3f5a17e2b4
+    name: bounded-synchronous-work
+    type: design_pattern
+    description: >
+      In-process work inside the API server is allowed when it runs on a bounded blocking pool
+      behind a semaphore and the app declares a maximum duration for it. Work whose worst-case
+      duration exceeds that declared bound goes through the task queue.
+    problem: |
+      A rule that forbids all CPU work in the API server forces a queue, a worker, and polling for
+      work that finishes in seconds, while an unbounded in-process call starves the request path.
+    solution: |
+      Run the work on a blocking pool of fixed size so it never occupies the async executor. Guard
+      the pool with a semaphore so excess requests wait or fail fast. Declare a duration bound in
+      source and enforce it with a timeout and a test at the largest accepted input. Above the
+      bound, create a task_queue entry (TQ-X-005) and return immediately.
+    tradeoffs: |
+      The request holds a connection for up to the bound. The declared bound and pool size must be
+      reviewed when inputs grow, or the work silently crosses the line where a queue is required.
+    links:
+      - {target: 1ff01557fc89, rel: refines}
+      - {target: 05868a1ea754, rel: refines}
+    deprecated: false
+
   # ── Architectures ──
 
   - number: TQ-A-001
@@ -709,6 +733,8 @@ rules:
       path blocks the event loop (or thread pool), increases response latency for all clients, and
       makes the operation non-retryable if the request times out. The API server creates a
       task_queue entry and returns immediately; workers execute the work asynchronously.
+      Bounded synchronous work under the declared duration bound of TQ-D-009 is not this
+      antipattern.
     links:
       - {target: 1ff01557fc89, rel: contradicts}
       - {target: 05868a1ea754, rel: contradicts}

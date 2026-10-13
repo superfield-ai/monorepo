@@ -318,7 +318,8 @@ rules:
       (CLI babysitting, vendor API calls) is one category; ETL workflows, document generation,
       report compilation, and scheduled batch jobs are equally valid worker tasks. The API server
       is HTTP-only — it handles requests, creates task_queue entries, and returns. It never
-      executes CPU-bound work. This separation ensures the API server's response latency is
+      executes unbounded CPU-bound work. Bounded in-process work under a declared duration bound
+      is allowed by TQ-D-009. This separation ensures the API server's response latency is
       bounded by I/O, not by worker task duration.
     links:
       - {target: 828eead860c0, rel: refines}
