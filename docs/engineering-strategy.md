@@ -146,7 +146,7 @@ What the procedure predicted, checked against what happened:
 
 - Kubernetes manifests fail step 1. They were removed.
 - The hand-written IMAP client and Platform's hand-written JSON fail step 5. Both were replaced. Platform reads and writes JSON only through `serde_json`.
-- `testpg` driving the Docker CLI fails step 1. Moving it onto `melt-runtime` is in the plan.
+- `testpg` driving the Docker CLI failed step 1. It now runs on `melt-runtime`'s launcher (`melt-testpg-on-launcher`, 12 October 2026).
 - `testcontainers`, which the blueprint names, is refused by step 6.
 - `melt-pg` hand-writes the Postgres wire client, which steps 4 and 5 import. The owner withdrew its exception on 10 October 2026 (`melt/docs/decisions.md`). Moving it onto a bought client is in the plan.
 
@@ -226,12 +226,12 @@ The `ci` command runs everything `fast` runs, then:
 
 How the run gets what the tests need:
 
-- **Docker.** `.forgectl.yaml` requests the `nested_containers` capability, and flowd's policy grants it to the `ci` step. Under that grant ctl's sandbox runs the step `--privileged` with `FORGE_NESTED_CONTAINERS=1`, and never mounts the host's `docker.sock`. `ci/docker-entrypoint.sh` then starts the image's own `dockerd` with its own storage in `/var/lib/forge-dind` and points `DOCKER_HOST` at it. It refuses to run if a host socket is mounted. Melt's `testpg` starts Postgres on that inner daemon.
-- **Images.** `ci/prime-test-images.sh` loads `postgres:16` and the Greenmail image into the inner daemon before any test runs. It keeps them as tarballs in the `ci-images` forgectl cache, so later runs do not pull again.
+- **Docker.** `.forgectl.yaml` requests the `nested_containers` capability, and flowd's policy grants it to the `ci` step. Under that grant ctl's sandbox runs the step `--privileged` with `FORGE_NESTED_CONTAINERS=1`, and never mounts the host's `docker.sock`. `ci/docker-entrypoint.sh` then starts the image's own `dockerd` with its own storage in `/var/lib/forge-dind` and points `DOCKER_HOST` at it. It refuses to run if a host socket is mounted. Melt's `testpg` and `testmail` no longer use it: they start their servers on `melt-runtime`'s own launcher, as root in the same privileged container (`melt/docs/decisions.md`, 2026-10-12). The inner daemon stays for the tests that still need a Docker daemon, which are `sf-db`'s provisioner and replication tests, `fastenv`, and the `docker` tool check in `melt-cli`'s doctor and its tests. Docker in Docker therefore stays in CI, and the owner's decision of 9 October 2026 stands, until those no longer use Docker.
+- **Images.** Nothing primes them. The first test that needs `postgres:16` or Greenmail pulls it by digest into the launcher's store under the build's `target` directory, which is a per-checkout forgectl cache, so later runs on that checkout find it. The `ci-images` cache in `.forgectl.yaml` is unused now. Config is read from trunk first (section 5), so a later feature removes it.
 - **Binaries.** The `ccsd` daemon and the `sf` CLI the Platform tests run are built by cargo inside the CI run, into the CI's own target cache. Nothing is taken from the host.
 - **Chromium.** The image carries Debian's `chromium` and sets `CDP_CHROME_BIN`, for Platform's browser script tests.
 
-None of these tests skip. A test that cannot reach Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
+None of these tests skip. A test that cannot reach the launcher, the image registry (on the first run), Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
 
 What CI does not cover, and why:
 

@@ -5,8 +5,8 @@
 //! image with Linux namespaces, cgroup v2 limits, and an overlay root, checks its health, replaces it with a new
 //! digest, and rolls back to the previous one. There is no daemon and no other runtime binary.
 //!
-//! `testpg` and `testmail` are test helpers whose interim backend is still the `docker` CLI
-//! (`docs/decisions.md`, 2026-09-29). They move to the launcher once it has published ports.
+//! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
+//! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
 
 mod cgroup;
 mod error;
@@ -20,6 +20,7 @@ mod service;
 mod state;
 mod store;
 mod sys;
+mod testrt;
 mod unpack;
 mod users;
 
@@ -28,7 +29,7 @@ pub mod testpg;
 
 pub use error::Error;
 pub use health::{Health, HealthCheck, Probe};
-pub use launch::{Container, Exit, Limits, Network};
+pub use launch::{Container, Exit, Limits, Network, Published};
 pub use reference::{Digest, ImageRef, RefError};
 pub use registry::{Registry, Trust};
 pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};

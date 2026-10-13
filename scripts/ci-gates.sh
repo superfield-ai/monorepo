@@ -13,8 +13,9 @@
 #
 # `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
 # anomaly/. Those tests never skip: Postgres comes from melt-runtime's testpg on
-# Docker, CCSD and sf are built by cargo inside the run, and Chromium comes from
-# CDP_CHROME_BIN. A missing Docker, Postgres, or Chromium is a test failure.
+# melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
+# inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
+# Docker, Postgres, or Chromium is a test failure.
 # The older Forge crates (crates/*, wham, studio) are left out of `ci` on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
@@ -160,9 +161,6 @@ for p in meta["packages"]:
     echo "the integration tests need a Docker daemon and none answers. They cannot be skipped." >&2
     exit 1
   fi
-
-  step "test images"
-  bash ci/prime-test-images.sh
 
   step "cargo test"
   # No test is skipped. Do not add a skip without a feature in the plan.

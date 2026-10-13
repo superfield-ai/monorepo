@@ -101,7 +101,19 @@ A `ServiceSpec` names the service, the image digest, optional arguments and envi
 - `Runtime::detach()` ends the runtime and leaves its containers running, for an upgrade of the host process or a `melt deploy` command that returns. Dropping a runtime stops its containers instead.
 - `Runtime::gc()` deletes blobs and unpacked layers that no service's `current` or `previous` image uses. The previous image always survives, so a rollback never needs the network.
 
-A service on the host network starts its new container while the old one still holds the port, so its replacement fails the health check and the old one keeps serving. A private network has no such conflict. Port publishing and per-container network policy belong to `melt deploy`.
+A service on the host network starts its new container while the old one still holds the port, so its replacement fails the health check and the old one keeps serving. A private network has no such conflict. Per-container network policy belongs to `melt deploy`.
+
+`ServiceSpec::user` replaces the image's `User` when set. It takes the same forms (`name[:group]`, `uid[:gid]`), is resolved against the image's own files, is refused at "resolve the image user" when the name is undefined, and is kept in the state file, so a restart runs as the same user. A state file written before the field existed reads as no override.
+
+## Published loopback ports
+
+`Container::publish_loopback(container_port)` gives a service in a private network a port on the host's `127.0.0.1`, and on nothing else. The launcher binds a random loopback port and runs one accept thread. For each connection a new thread `setns(2)`s into the container's network namespace, connects to `127.0.0.1:<container_port>` there, and copies bytes both ways until either side closes. There is no veth, no bridge, no NAT, and no firewall rule, so a published port needs nothing from the host's network configuration, and the container's own listening sockets never appear in the host's namespace. The returned `Published` handle owns the listener. Dropping it closes the host port and leaves the container running. A connection to a port nothing listens on is accepted and then closed. This is the smallest thing the test helpers need. It is not `melt deploy`'s network model, which adds a real network and per-container policy.
+
+`Container::put_file` and `Container::read_file` write and read one file in a running container's root through `/proc/<pid>/root`, as the launcher. They exist for test setup, such as handing a server a TLS key. The path must be absolute, with no `..`, and must not cross a symlink, because the host kernel resolves it. Use them only on trusted images.
+
+## Test helpers
+
+`melt_runtime::testpg` and `melt_runtime::testmail` start Postgres 16 and Greenmail through this launcher. Neither runs a Docker CLI. Each image is named by tag and digest in the helper (`IMAGE`), and only the digest is used. A test process opens one `Runtime` on a persistent root, `target/melt-test-runtime` of its own build (or `MELT_TEST_RUNTIME_ROOT`), with cgroups under `/sys/fs/cgroup/melt-test-runtime`. The root holds the lock for the life of the process, so a second test process waits for the first. When a process opens the root it removes every container and cgroup a dead process left behind. The first run pulls each image by digest from Docker Hub over TLS. The helper reads the host's CA bundle and gives it to the registry client as the explicit authority, so the client itself still has no system roots. Later runs find the image in the store. Postgres starts as the image's root entrypoint and drops to `postgres` itself, as under Docker (starting as `postgres` fails, because `/run` is an empty tmpfs and the entrypoint's own `psql` ignores `PGHOST`). The host reaches it on a published loopback port. `TestPg::psql` and the readiness check go through `melt-pg`, so the host needs no `psql`. `TestPg::enable_tls` makes its keys with the host's `openssl` in a scratch directory that is removed before it returns, and puts the server's key in the container with `put_file`. The tests need root and cgroup v2, like the other launcher tests, and fail with a message that says so when they do not have them.
 
 ## Restart recovery
 
@@ -202,8 +214,7 @@ Each has a line in `docs/deps.md`.
 - AppArmor or SELinux labels.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
-- veth networking, port publishing, per-container network policy, and secret mounts. These are `melt deploy` (`melt-manifests-deploy`).
-- Moving `testpg` and `testmail` off the docker CLI. Named users now resolve, but both need published ports, which wait on the networking above.
+- veth networking, per-container network policy, and secret mounts. These are `melt deploy` (`melt-manifests-deploy`). Published loopback ports are built (above), without a veth.
 - Rootless mode.
 
 ## Tests

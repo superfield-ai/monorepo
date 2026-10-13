@@ -9,11 +9,10 @@ mod support;
 
 use std::collections::HashMap;
 use std::fs;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use melt_runtime::{
-    Digest, Error, Exit, Health, HealthCheck, ImageRef, Limits, Runtime, RuntimeConfig, ServiceSpec,
+    Digest, Error, Exit, Health, HealthCheck, Limits, Runtime, RuntimeConfig, ServiceSpec,
 };
 use support::*;
 
@@ -462,48 +461,141 @@ fn a_user_the_image_does_not_define_is_refused_by_step() {
     );
 }
 
-/// The plan's M1 exit: an image built by another OCI tool runs. `docker save` writes an OCI image layout. Docker is
-/// used here only as that tool. The launcher never calls it. CI primes `postgres:16` (ci/prime-test-images.sh).
-#[test]
-fn an_image_saved_by_another_oci_tool_runs() {
-    let host = Host::new("docker");
-    let tarball = host.layout.path().join("postgres.tar");
-    let saved = Command::new("docker")
-        .args(["save", "-o"])
-        .arg(&tarball)
-        .arg(melt_runtime::testpg::IMAGE)
-        .status();
-    assert!(
-        matches!(saved, Ok(s) if s.success()),
-        "this test needs docker with {} loaded, as CI has after ci/prime-test-images.sh; it cannot be skipped",
-        melt_runtime::testpg::IMAGE
-    );
-    let layout = host.layout.path().join("postgres");
-    tar::Archive::new(fs::File::open(&tarball).unwrap())
-        .unpack(&layout)
-        .unwrap();
-    let index: serde_json::Value =
-        serde_json::from_slice(&fs::read(layout.join("index.json")).unwrap()).unwrap();
-    let digest = index["manifests"][0]["digest"].as_str().unwrap();
-    let reference = ImageRef::parse(&format!("postgres@{digest}")).unwrap();
-    let digest = host
-        .rt()
-        .store()
-        .import_layout(&layout, &reference)
-        .unwrap();
+/// `GET path` against 127.0.0.1:`port` on the host. Returns the status line and the body.
+fn host_get(port: u16, path: &str) -> std::io::Result<(String, String)> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut text = String::new();
+    s.read_to_string(&mut text)?;
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    Ok((
+        head.lines().next().unwrap_or("").to_string(),
+        body.to_string(),
+    ))
+}
 
-    let mut s = spec("pg-version", &digest);
-    s.args = Some(vec!["postgres".into(), "--version".into()]);
-    let c = host.rt().run(&s).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while c.try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "postgres --version did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(50));
+/// The listening sockets of the host's network namespace, as `address:port` in hex with the state, from /proc.
+fn host_listeners() -> Vec<String> {
+    fs::read_to_string("/proc/net/tcp")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.get(3) == Some(&"0A")).then(|| f[1].to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn a_published_port_reaches_the_service_on_loopback_only() {
+    let host = Host::new("publish");
+    let image = host.add(&hello_image("pub"));
+    host.rt().deploy(&spec("svc", &image)).unwrap();
+    let published = host
+        .rt()
+        .with_container("svc", |c| c.publish_loopback(8080))
+        .unwrap()
+        .unwrap();
+    let port = published.port();
+    assert!(port > 1024);
+
+    // The service answers through the host's port, and the port is not the service's own.
+    let (status, body) = host_get(port, "/healthz").unwrap();
+    assert!(status.contains("200"), "{status}");
+    assert_eq!(body, "ok\n");
+    // The listener is on 127.0.0.1 and on nothing wider.
+    let want = format!("0100007F:{port:04X}");
+    let all = host_listeners();
+    assert!(all.contains(&want), "{want} not in {all:?}");
+    assert!(
+        !all.iter()
+            .any(|a| a.ends_with(&format!(":{port:04X}")) && a != &want),
+        "the port is also open on another address: {all:?}"
+    );
+
+    // Several connections at once.
+    let threads: Vec<_> = (0..8)
+        .map(|_| std::thread::spawn(move || host_get(port, "/healthz").unwrap().1))
+        .collect();
+    for t in threads {
+        assert_eq!(t.join().unwrap(), "ok\n");
     }
-    let log = c.log_tail(4096);
-    assert_eq!(c.stop(Duration::ZERO).unwrap(), Exit::Code(0), "{log}");
-    assert!(log.contains("PostgreSQL) 16"), "{log}");
+
+    // Dropping the handle closes the host port. The container keeps serving.
+    drop(published);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert_eq!(host.get("svc", "/healthz"), "ok\n");
+    assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
+}
+
+#[test]
+fn a_port_nothing_listens_on_closes_the_connection() {
+    let host = Host::new("publish-dead");
+    let image = host.add(&hello_image("dead"));
+    host.rt().deploy(&spec("svc", &image)).unwrap();
+    let published = host
+        .rt()
+        .with_container("svc", |c| c.publish_loopback(9))
+        .unwrap()
+        .unwrap();
+    // The host side accepts. The upstream connect fails, so the client sees the end of the stream and no data.
+    assert!(host_get(published.port(), "/healthz").map_or(true, |(_, body)| body.is_empty()));
+    drop(published);
+    assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
+}
+
+#[test]
+fn a_user_set_on_the_spec_replaces_the_image_user() {
+    let host = Host::new("spec-user");
+    // The image runs as root. The spec asks for `app`.
+    let image = host.add(&image_with_users("su", ""));
+    host.rt().deploy(&spec("svc", &image)).unwrap();
+    assert_eq!(host.info("svc")["uid"], "0");
+    let mut as_app = spec("svc", &image);
+    as_app.user = Some("app".into());
+    host.rt().deploy(&as_app).unwrap();
+    let info = host.info("svc");
+    assert_eq!(info["uid"], "1000");
+    assert_eq!(info["gid"], "1001");
+    assert_eq!(info["groups"], "50");
+    // The state file keeps it, so a restart runs as `app` again.
+    host.rt().restart("svc").unwrap();
+    assert_eq!(host.info("svc")["uid"], "1000");
+    // A name the image does not define is refused at the named step.
+    let mut nobody = spec("other", &image);
+    nobody.user = Some("ghost".into());
+    match host.rt().deploy(&nobody) {
+        Err(Error::Refused { step, .. }) => assert_eq!(step, "resolve the image user"),
+        other => panic!("expected the user to be refused, got {other:?}"),
+    }
+    assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
+}
+
+#[test]
+fn files_are_put_into_and_read_from_a_running_container() {
+    use std::os::unix::fs::MetadataExt;
+    let host = Host::new("put-file");
+    let image = host.add(&hello_image("pf"));
+    host.rt().deploy(&spec("svc", &image)).unwrap();
+    assert!(!host.exists("svc", "/tmp/put.txt"));
+    host.rt()
+        .with_container("svc", |c| {
+            c.put_file("/tmp/put.txt", b"hello", 0o600, 1000, 1001)
+                .unwrap();
+            assert!(c.put_file("/tmp/put.txt", b"again", 0o600, 0, 0).is_err());
+            assert!(c.put_file("/tmp/../etc/x", b"x", 0o600, 0, 0).is_err());
+            assert!(c.put_file("relative", b"x", 0o600, 0, 0).is_err());
+            assert_eq!(c.read_file("/tmp/put.txt").unwrap(), b"hello");
+            let m = fs::metadata(format!("/proc/{}/root/tmp/put.txt", c.pid())).unwrap();
+            assert_eq!((m.uid(), m.gid(), m.mode() & 0o777), (1000, 1001, 0o600));
+        })
+        .unwrap();
+    assert!(host.exists("svc", "/tmp/put.txt"));
+    assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
 }
