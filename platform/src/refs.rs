@@ -172,6 +172,26 @@ pub fn refusals(
         .collect()
 }
 
+/// The repository's own `hooks/pre-receive`, if it has one. `core.hooksPath` hides it from Git, so this hook
+/// runs it after the policy passes, with the same input. Its status is the push's status.
+fn repo_hook(input: &str) -> i32 {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let git_dir = std::env::var_os("GIT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let hook = git_dir.join("hooks").join("pre-receive");
+    if !std::fs::metadata(&hook).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        return 0;
+    }
+    let Ok(mut child) = Command::new(&hook).stdin(Stdio::piped()).spawn() else {
+        eprintln!("refusing the push: the repository's pre-receive hook could not start");
+        return 1;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    child.wait().map_or(1, |s| s.code().unwrap_or(1))
+}
+
 /// `superfield-platform pre-receive`, run by Git inside the repository with the pushed objects in quarantine.
 /// Returns the exit status: 0 accepts the push, anything else refuses all of it.
 pub fn run_hook() -> i32 {
@@ -210,7 +230,7 @@ pub fn run_hook() -> i32 {
         eprintln!("{r}");
     }
     if refused.is_empty() {
-        0
+        repo_hook(&input)
     } else {
         eprintln!("the push changed no ref");
         1
