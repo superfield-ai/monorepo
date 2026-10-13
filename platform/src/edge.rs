@@ -1072,8 +1072,16 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
     };
     let content_type = req.header("content-type").unwrap_or("").to_string();
     let length = req.header("content-length").unwrap_or("").to_string();
+    let content_encoding = req.header("content-encoding").unwrap_or("").to_string();
+    let git_protocol = req.header("git-protocol").unwrap_or("").to_string();
     let method = req.method().to_string();
-    let fields = [&query, &content_type, &length];
+    let fields = [
+        &query,
+        &content_type,
+        &length,
+        &content_encoding,
+        &git_protocol,
+    ];
     if fields.iter().any(|f| !clean_line(f)) {
         return text(StatusCode::BAD_REQUEST, "bad request");
     }
@@ -1088,6 +1096,8 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         query,
         content_type,
         content_length: length,
+        content_encoding,
+        git_protocol,
         principal,
     }) + "\n\n";
     let mut body = req.body;

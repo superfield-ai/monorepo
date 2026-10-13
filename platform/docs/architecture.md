@@ -70,7 +70,7 @@ This is Platform policy, decided for the `platform-git-audit` feature. Every pus
 
 An attempt row with no outcome row means the outcome was lost. Read it as unknown, never as success. The ref update may still have happened.
 
-A request the worker refuses writes one denied row instead. This covers a repository outside the caller's tenant, a repository that does not exist, and a registry that fails. The ref advertisement (`GET info/refs`) moves no objects. It is recorded only when it is refused, because the Git client stops there.
+A request the worker refuses writes one denied row instead. This covers a repository outside the caller's tenant, a repository that does not exist, and a registry that fails. The ref advertisement (`GET info/refs`) moves no objects. It is recorded only when it is refused, because the Git client stops there. A protocol v2 `command=ls-refs` request is the same advertisement sent as a `POST git-upload-pack`. It moves no objects, so it is recorded only when it is refused. A v2 `command=fetch` is a fetch, and its `wants` follow the request's delimiter.
 
 **The columns.** Each row uses melt-data's audit columns.
 
