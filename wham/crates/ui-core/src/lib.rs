@@ -42,7 +42,7 @@ pub mod ui;
 pub use wham_core::batch::{Batch, DrawCmd, Material, Quad, TextRun, Vertex};
 pub use wham_core::hit_test::{HitTestEntry, HitTestGrid};
 pub use wham_core::input::{
-    InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
+    FileSelectedEvent, InputEvent, KeyCode, Modifiers, PointerButton, PointerEvent, TextInputEvent,
 };
 pub use wham_core::state::History;
 pub use wham_core::theme::{Theme, ThemeColors};
@@ -62,7 +62,7 @@ pub use wham_elements::validation::{ValidationError, ValidationRule};
 
 // Re-export ui
 pub use app::FormApp;
-pub use ui::{Layout, Ui, WidgetInfo, WidgetKind};
+pub use ui::{FileInputModel, FilePickRequest, Layout, PickedFile, Ui, WidgetInfo, WidgetKind};
 
 // Shim module aliases for backward compatibility
 /// Accessibility tree — re-exported from `wham-elements`.

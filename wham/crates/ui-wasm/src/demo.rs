@@ -4,6 +4,7 @@ use ui_core::form::{
 };
 use ui_core::text::TextBuffer;
 use ui_core::ui::Ui;
+use ui_core::ui::{FileInputModel, PickedFile};
 use ui_core::validation::ValidationRule;
 
 #[derive(Clone, Copy, Debug)]
@@ -14,6 +15,7 @@ enum DemoMode {
     SignIn,
     Checkout,
     Notifications,
+    Upload,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +65,8 @@ pub struct DemoApp {
     checkout_address: TextBuffer,
     notif_email_enabled: bool,
     notif_sms_enabled: bool,
+    snapshot_input: FileInputModel,
+    received_file: Option<PickedFile>,
 }
 
 impl DemoApp {
@@ -97,6 +101,9 @@ impl DemoApp {
             checkout_address: TextBuffer::new(""),
             notif_email_enabled: false,
             notif_sms_enabled: false,
+            snapshot_input: FileInputModel::new("snapshot", "Receiving CSV")
+                .with_accept("text/csv,.csv"),
+            received_file: None,
         }
     }
 
@@ -109,6 +116,7 @@ impl DemoApp {
             "notifications" => DemoMode::Notifications,
             "dynamic" => DemoMode::Dynamic,
             "nested" => DemoMode::Nested,
+            "upload" => DemoMode::Upload,
             _ => DemoMode::Login,
         };
     }
@@ -307,6 +315,26 @@ impl DemoApp {
         }
     }
 
+    /// The last file delivered to the upload scenario, if any.
+    pub fn received_file(&self) -> Option<&PickedFile> {
+        self.received_file.as_ref()
+    }
+
+    fn build_upload(&mut self, ui: &mut Ui) {
+        ui.label("Upload snapshot");
+        if let Some(file) = ui.file_input(&self.snapshot_input) {
+            self.status = Some(format!(
+                "Received {} ({} bytes)",
+                file.name,
+                file.bytes.len()
+            ));
+            self.received_file = Some(file);
+        }
+        if let Some(status) = &self.status {
+            ui.label(status);
+        }
+    }
+
     fn build_notifications(&mut self, ui: &mut Ui) {
         ui.label("Notification Settings");
         ui.checkbox("Email notifications", &mut self.notif_email_enabled);
@@ -406,6 +434,10 @@ impl FormApp for DemoApp {
             }
             DemoMode::Notifications => {
                 self.build_notifications(ui);
+                return;
+            }
+            DemoMode::Upload => {
+                self.build_upload(ui);
                 return;
             }
             _ => {}

@@ -201,6 +201,50 @@ impl WasmApp {
         self.runtime.take_clipboard_request()
     }
 
+    /// Take the pending file pick request as `{ id, accept }`, or `null`.
+    ///
+    /// `accept` is `null` when the input accepts any file. The host opens a
+    /// hidden `<input type="file">` and answers with `handle_file_selected`.
+    pub fn take_file_pick_request(&mut self) -> JsValue {
+        let Some(req) = self.runtime.take_file_pick_request() else {
+            return JsValue::NULL;
+        };
+        let obj = js_sys::Object::new();
+        let accept = req.accept.map_or(JsValue::NULL, |a| JsValue::from_str(&a));
+        let _ = js_sys::Reflect::set(&obj, &"id".into(), &JsValue::from_str(&req.id));
+        let _ = js_sys::Reflect::set(&obj, &"accept".into(), &accept);
+        obj.into()
+    }
+
+    /// Deliver the file the user chose for the file input `id`.
+    pub fn handle_file_selected(
+        &mut self,
+        id: String,
+        name: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    ) {
+        self.runtime
+            .handle_file_selected(id, name, content_type, bytes);
+    }
+
+    /// The last file the demo app received, as `{ name, type, bytes }`, or
+    /// `null`. Lets browser tests observe what reached the app.
+    pub fn received_file(&mut self) -> JsValue {
+        let Some(file) = self.runtime.app_mut().received_file() else {
+            return JsValue::NULL;
+        };
+        let obj = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&obj, &"name".into(), &JsValue::from_str(&file.name));
+        let _ = js_sys::Reflect::set(&obj, &"type".into(), &JsValue::from_str(&file.content_type));
+        let _ = js_sys::Reflect::set(
+            &obj,
+            &"bytes".into(),
+            &js_sys::Uint8Array::from(file.bytes.as_slice()),
+        );
+        obj.into()
+    }
+
     /// Notify the renderer that the WebGL context has been lost.
     ///
     /// While the context is lost, `frame()` will skip all GPU work but
@@ -369,7 +413,7 @@ impl WasmApp {
     ///
     /// Called from the host page after reading the `?scenario=` query
     /// parameter.  Recognised values: `"sign-in"`, `"checkout"`,
-    /// `"notifications"`, `"dynamic"`, `"nested"`.  Any other value (or no
+    /// `"notifications"`, `"dynamic"`, `"nested"`, `"upload"`.  Any other value (or no
     /// value) leaves the app in its default mode.
     pub fn set_scenario(&mut self, scenario: &str) {
         self.runtime.app_mut().set_scenario(scenario);

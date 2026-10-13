@@ -253,6 +253,64 @@ impl BrowserSession {
         self.click_submit_again_and_wait_for_rollback()
     }
 
+    /// Click the canvas file input named `label`, then select the file at
+    /// `path` in the hidden `<input type="file">` the way a user would in the
+    /// native picker (CDP `DOM.setFileInputFiles`).  The click makes Wasm raise
+    /// the pick request, the host bridge records which input asked, and the
+    /// file selection fires the input's `change` event.
+    /// Assumes the page is showing a `file_input` control.
+    pub fn choose_file(&mut self, label: &str, path: &str) -> Result<(), String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        click_named(&mut cdp, label)?;
+        // Let the frame loop turn the click into a pick request and open the
+        // hidden input.
+        thread::sleep(Duration::from_millis(300));
+        tick_app(&mut cdp)?;
+        // Resolve the hidden input to a remote object, then hand it to DOM.
+        let obj = cdp.call(
+            "Runtime.evaluate",
+            "{\"expression\":\"document.querySelector('input[type=file][data-wham-file-input]')\"}",
+        )?;
+        let object_id = obj
+            .pointer("/result/result/objectId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "hidden file input not found: {}",
+                    obj.pointer("/result")
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                )
+            })?
+            .to_string();
+        let path_json = serde_json::to_string(path).map_err(|e| e.to_string())?;
+        cdp.call(
+            "DOM.setFileInputFiles",
+            &format!(
+                "{{\"objectId\":\"{}\",\"files\":[{}]}}",
+                object_id, path_json
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Wait until the demo app has received a file and return it as JSON
+    /// `{"name":..,"type":..,"bytes":[..]}`.
+    pub fn wait_for_received_file(&mut self, timeout: Duration) -> Result<String, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        let expr = "(function(){const f=window.__app.received_file(); return f ? JSON.stringify({name:f.name,type:f.type,bytes:Array.from(f.bytes)}) : \"\";})()";
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            tick_app(&mut cdp)?;
+            let json = cdp.eval_str(expr)?;
+            if !json.is_empty() {
+                return Ok(json);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err("timeout waiting for the app to receive a file".to_string())
+    }
+
     /// Take a screenshot and optionally run a visual regression check.
     /// Returns any regression errors via `regression_errors`.
     pub fn take_screenshot(
@@ -950,6 +1008,22 @@ impl<'a> CdpClient<'a> {
         self.ws.send_text(&msg)?;
         let _ = self.wait_for_id(id, Duration::from_secs(5))?;
         Ok(id)
+    }
+
+    /// Send a CDP command and return its full response.
+    fn call(&mut self, method: &str, params: &str) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = format!(
+            "{{\"id\":{},\"method\":\"{}\",\"params\":{}}}",
+            id, method, params
+        );
+        self.ws.send_text(&msg)?;
+        let resp = self.wait_for_id(id, Duration::from_secs(5))?;
+        if let Some(err) = resp.get("error") {
+            return Err(format!("{} failed: {}", method, err));
+        }
+        Ok(resp)
     }
 
     fn eval_str(&mut self, expr: &str) -> Result<String, String> {
