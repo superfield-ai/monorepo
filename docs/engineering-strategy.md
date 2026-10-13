@@ -93,7 +93,7 @@ Decided by the owner on 9 October 2026. An `AGENTS.md` file is not memory. It ho
 
 Melt's documents say the opposite of what Platform's previous strategy said. Melt: never send pull requests to `ccsd`, `anomaly`, `fastenv`, or `ctl`; rewrite the needed slice inside Melt. Previous Platform strategy: every gap goes upstream as a PR. Both are right about different things, so the rule of record is:
 
-1. **Melt links listed Superfield libraries and buys well-known ones.** Decided by the owner on 9 October 2026, recorded in `melt/docs/decisions.md`. This withdraws the earlier rule that Melt links no sibling crate. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`, and the dependency lint fails CI on any other link. Today Melt links `wham` and `anomaly`. `anomaly` itself links no sibling crate. Where no library fits, Melt implements the slice and speaks the sibling's protocol (CCSD socket frames, OCI, OTLP, W3C trace context). Melt buys mature, well-known libraries and utilities and never rewrites them: TLS, crypto, `serde_json`, HTTP, QUIC, and utilities such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`. The test is the procedure in "Buy versus build" below. Own the products, not the protocol plumbing.
+1. **Melt links listed Superfield libraries and buys well-known ones.** Decided by the owner on 9 October 2026, recorded in `melt/docs/decisions.md`. This withdraws the earlier rule that Melt links no sibling crate. Melt may depend on Superfield libraries and utilities. Each allowed link is listed in `scripts/product-deps.toml`, and the dependency lint fails CI on any other link. Today Melt links `wham`, `anomaly`, and `ccsd-protocol`. `anomaly` itself links no sibling crate. Where no library fits, Melt implements the slice and speaks the sibling's protocol (OCI, OTLP, W3C trace context). Melt buys mature, well-known libraries and utilities and never rewrites them: TLS, crypto, `serde_json`, HTTP, QUIC, and utilities such as `zeroize`, `base64`, `getrandom`, `pbkdf2`, and `blahaj`. The test is the procedure in "Buy versus build" below. Own the products, not the protocol plumbing.
 2. **Product findings go to the owner.** When Platform, as customer, finds that a tool cannot do what its README claims, the finding is filed as a feature under that product's plan group, or in the `ctl` or `blueprint` plan, with a reproducible case. A finding that changes Melt and Platform together is one feature and one merge. Platform never copies a stub from a sibling to make a milestone green. Melt never absorbs a sibling's product.
 3. **The development harness is not a runtime dependency.** `forgectl`, `workctl`, and `flowd` drive the monorepo's work from outside it. They are not linked into any product binary. Their gaps are `ctl` findings. A change that needs both a `ctl` change and a monorepo change is two features, with the monorepo one pinned to the `ctl` tag that unblocks it.
 
@@ -111,7 +111,7 @@ Decided by the owner on 10 October 2026. This procedure decides every buy-versus
 - **The moat is the hard parts.** Isolation that holds under a shared schema, access control that travels with the data, and a baseline trustworthy enough to gate deployment.
 - **Code is cheap.** Melt's README: agents make software cheap to write, so a vendor dependency now costs more than it saves.
 - **Self-improvement.** The loop can improve code Superfield owns. It can only upgrade code it imports.
-- **Agentic first.** Owner ruling, 10 October 2026: tooling whose main value is convenience for a human typing code is not agentic-first. Macros, code generators, and DSLs hide what runs. An agent cannot easily read, reproduce, or verify what they expand to. The owner refuses `sqlx` for this reason: it is mostly macros.
+- **Agentic first.** Owner ruling, 10 October 2026: tooling whose main value is convenience for a human typing code is not agentic-first. Macros, code generators, and DSLs hide what runs. An agent cannot easily read, reproduce, or verify what they expand to. The owner refuses `sqlx` for this reason: it is mostly macros. Derive macros for one mechanical job are not in this class ("Settled from the canon" below).
 - **Rate and source of change.** Owner observation, 10 October 2026: foundational libraries such as cryptography change rarely and are very stable. The application layer changes often, and it changes on the vendor's strategy.
 
 **The deciding property.** A dependency does harm when it brings its own store, schema, clock, identity, or trust model, because that reopens the distance the brain exists to close. It also does harm when it changes on someone else's strategy, because then the loop cannot own its behavior. A dependency is safe when it is inert computation inside our process that changes only when a public spec changes. Codecs, formats, protocol state machines, cryptographic primitives, math, and async runtimes are examples. They hold no state that an agent would have to ask about.
@@ -145,16 +145,20 @@ Decided by the owner on 10 October 2026. This procedure decides every buy-versus
 What the procedure predicted, checked against what happened:
 
 - Kubernetes manifests fail step 1. They were removed.
-- The hand-written IMAP client and Platform's hand-written JSON fail step 5. The IMAP client was replaced. The JSON fix is in the plan.
-- `testpg` driving the Docker CLI fails step 1. Moving it onto `melt-runtime` is in the plan.
+- The hand-written IMAP client and Platform's hand-written JSON fail step 5. Both were replaced. Platform reads and writes JSON only through `serde_json`.
+- `testpg` driving the Docker CLI failed step 1. It now runs on `melt-runtime`'s launcher (`melt-testpg-on-launcher`, 12 October 2026).
 - `testcontainers`, which the blueprint names, is refused by step 6.
 - `melt-pg` hand-writes the Postgres wire client, which steps 4 and 5 import. The owner withdrew its exception on 10 October 2026 (`melt/docs/decisions.md`). Moving it onto a bought client is in the plan.
+
+**Settled from the canon, 11 October 2026.** The coordinator answered these from the documents named in each item. The owner said "seems like you have all your answers". An agent applies them without asking.
+
+- **JSON Schema validation is a spec format, so it is imported (step 5).** `melt/docs/plan.md` keeps JSON Schema as a protocol, not as a vendor product. The `serde_json` entry in `melt/docs/decisions.md` records the owner's ruling that rewriting a parser crosses the buy-versus-build line. Blueprint rule DATA-D-003 asks only that every write is validated against its type schema. So the validation algorithm is bought. `melt-data` keeps the registry layer (step 2): the type registry, the audit entry before each access, and the call that checks each write. The entry dated 2026-10-11 in `melt/docs/decisions.md` records the choice. It changes no direction.
+- **HTTP for a library below Melt stays inside that library.** `docs/loop-collector.md` says the `anomaly` OTLP receiver, its wire decoding, and its store live in `anomaly`. Melt serves the receiver from its Postgres driver. `anomaly` keeps `tiny_http` as its small HTTP server and links no Melt crate. A library below Melt does not borrow `melt-http`.
+- **`serde` derive macros are acceptable.** The agentic-first rule targets macros that hide what runs. `sqlx` is the example. A derive generates readable code for one mechanical job: it maps a type to a format. An agent can expand it and read the result. The owner accepted `serde_json`, which these derives serve. `melt-runbook` and `melt-runtime` already use `derive(Deserialize)`. Step 6 still refuses a macro layer that carries a schema, a query language, or a model of the database.
 
 **Not yet settled.** The owner has not ruled on these. File a question for the owner. Do not act on a guess.
 
 - External systems the brain uses that are not on the substrate list: Chromium, Firecracker, the `git` binary, and third-party server images used as test peers.
-- Whether JSON Schema validation is the brain's data shape (step 2) or a spec format (step 5).
-- Where HTTP lives for a Superfield library below Melt, such as `anomaly`, which cannot link Melt.
 - Hosted model inference and a future payment processor, which the PRD accepts and step 4 refuses.
 - A size floor below which a few lines of hand-written code are acceptable, for example argument parsing.
 - One hard part built twice: `melt-cred` and CCSD both hold keys, and `melt-runtime` and fastenv both launch containers.
@@ -210,6 +214,11 @@ Rules that keep the loop honest:
 - Never skip or `#[ignore]` a failing test unless a feature in the plan tracks it.
 - The monorepo pins `ctl` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
 - Keep `platform/tests/git_roundtrip.sh` green through every change.
+- **CI evidence counts only from a run on the branch's own caught-up commit.** A run on an older commit, or on a branch that has not merged trunk, proves nothing about the merge. Evidence from 10 October 2026: run `20261010T021849Z` compiled `melt-runtime-restart-recovery` against main's `melt-runtime` through the shared target cache.
+- **A lost run is not a verdict.** If flowd drops the connection, the container exits 137, or no report arrives, the outcome is `Unknown`. Rerun it with `forgectl run-ci <id>`. Never read a lost run as red or green. Evidence from 11 October 2026: flowd exited on its idle timeout at 04:07 with a CI run in flight.
+- **A worker's local evidence is advisory.** It runs under the developer's uid with no protected runner. The worker records it in the feature's handoff as an "Execution record": what it ran, the commit, and the result. The gate's CI run decides, not the worker's report.
+- **A harness defect goes to ctl's `consumer-findings` group, with evidence.** The evidence is the run id, the log lines, and the root cause in ctl's code. ctl is the only owner of ctl. This repository does not patch it.
+- **Pin ctl by release tag.** forgectl refuses to work while the running flowd is older than the client. Restart the daemon after you move the pin.
 - **A failed backup never interrupts work.** Pushing trunk and feature branches to GitHub is a backup. A missing push key, a refused push, or a down network must not block a merge, park a feature, or stop `workctl run`. The merge lands on local trunk, the push stays pending, and `forgectl backup` retries it. ctl's spec says the same (`docs/technical/daemon.md` section 9.2). ctl build `018a8f1` contains `merge-lands-without-push-credential`, so `merge-feature` lands the merge even when the push key is unusable and leaves the push pending for `forgectl backup`. flowd's push key does not load on this host. So every merge here uses `merge-feature --no-push`, and trunk is pushed by hand with `git push origin main` when the network allows.
 
 ### What CI evidence covers
@@ -226,12 +235,12 @@ The `ci` command runs everything `fast` runs, then:
 
 How the run gets what the tests need:
 
-- **Docker.** `.forgectl.yaml` requests the `nested_containers` capability, and flowd's policy grants it to the `ci` step. Under that grant ctl's sandbox runs the step `--privileged` with `FORGE_NESTED_CONTAINERS=1`, and never mounts the host's `docker.sock`. `ci/docker-entrypoint.sh` then starts the image's own `dockerd` with its own storage in `/var/lib/forge-dind` and points `DOCKER_HOST` at it. It refuses to run if a host socket is mounted. Melt's `testpg` starts Postgres on that inner daemon.
-- **Images.** `ci/prime-test-images.sh` loads `postgres:16` and the Greenmail image into the inner daemon before any test runs. It keeps them as tarballs in the `ci-images` forgectl cache, so later runs do not pull again.
+- **Docker.** `.forgectl.yaml` requests the `nested_containers` capability, and flowd's policy grants it to the `ci` step. Under that grant ctl's sandbox runs the step `--privileged` with `FORGE_NESTED_CONTAINERS=1`, and never mounts the host's `docker.sock`. `ci/docker-entrypoint.sh` then starts the image's own `dockerd` with its own storage in `/var/lib/forge-dind` and points `DOCKER_HOST` at it. It refuses to run if a host socket is mounted. Melt's `testpg` and `testmail` no longer use it: they start their servers on `melt-runtime`'s own launcher, as root in the same privileged container (`melt/docs/decisions.md`, 2026-10-12). The inner daemon stays for the tests that still need a Docker daemon, which are `sf-db`'s provisioner and replication tests, `fastenv`, and the `docker` tool check in `melt-cli`'s doctor and its tests. Docker in Docker therefore stays in CI, and the owner's decision of 9 October 2026 stands, until those no longer use Docker.
+- **Images.** Nothing primes them. The first test that needs `postgres:16` or Greenmail pulls it by digest into the launcher's store under the build's `target` directory, which is a per-checkout forgectl cache, so later runs on that checkout find it. The `ci-images` cache in `.forgectl.yaml` is unused now. Config is read from trunk first (section 5), so a later feature removes it.
 - **Binaries.** The `ccsd` daemon and the `sf` CLI the Platform tests run are built by cargo inside the CI run, into the CI's own target cache. Nothing is taken from the host.
 - **Chromium.** The image carries Debian's `chromium` and sets `CDP_CHROME_BIN`, for Platform's browser script tests.
 
-None of these tests skip. A test that cannot reach Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
+None of these tests skip. A test that cannot reach the launcher, the image registry (on the first run), Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
 
 What CI does not cover, and why:
 
@@ -240,7 +249,31 @@ What CI does not cover, and why:
 
 The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests across 112 test binaries and found one test red on trunk: melt-runtime's `no_source_points_at_a_host_postgres` matched `5432` inside test data in `melt-telemetry` and `melt-cli`. The test data was changed and the guard was left as it is. Nothing is skipped by name.
 
+How the loop runs CI, decided 10 and 11 October 2026:
+
+- **One CI run per feature, merged serially.** Run `forgectl run-ci` for one feature at a time. Merge it before the next one starts. Reason: live runs share the host's cpus, memory, and disk. A branch that changes only documents runs the docs profile, described below.
+- **The target cache is per checkout.** `.forgectl.yaml` keys the `target` cache `per-${{ checkout }}`. Reason: every worktree mounts at `/workspace`, so a shared target let cargo's mtime freshness take another branch's crate for this one. Run `20261010T021849Z` is the evidence. A new worktree's first run is a cold build. forgectl reads CI settings from trunk, so the cache change merges first. Branches catch up to trunk afterwards.
+- **The CI container gets 4 cpus, 8g, and 4 cargo jobs.** `.forgectl.yaml` sets `--cpus=4`, `--memory=8g`, and `CARGO_BUILD_JOBS=4`. The host has 16 cpus and 62g. Reason: cargo sees every host cpu, and the cold per-checkout builds otherwise pass the run ceiling.
+
 A CI pass now requires executed tests. `.forgectl.yaml` sets `ci.require_test_evidence: true`. It was set by `ci-require-test-evidence` after the first trunk run under `ci` recorded 992 collected and 992 executed. `check-merge-ready` refuses a feature whose CI result has no test report (`ci-report-missing`). It also refuses one whose report collected tests but executed none (`tests-did-not-execute`). A green exit code alone no longer passes the gate. Evidence stays advisory, because flowd runs under the developer's uid.
+
+Decided by the owner on 10 October 2026: each feature gets one CI run. Features merge serially. A branch that changes only documents runs a lighter docs profile. Before this decision, every branch ran the full `ci` command. That took about an hour under load, even for a branch that changed only Markdown. forgectl also runs CI again after every catch-up merge. A document branch cost as much as a code branch.
+
+The docs profile is the `ci.profiles` entry named `docs` in `.forgectl.yaml`. It was set by `ci-docs-only-profile`, on the model of ctl's profile of the same name. forgectl reads the profile list from trunk. A branch cannot lighten its own gate. The profile applies when every path the branch changes against trunk matches one of its `when_only` globs:
+
+- `**/*.md`, which is any Markdown file anywhere.
+- `docs/**`, `melt/docs/**`, `platform/docs/**`, `ccsd/docs/**`, `crates/sharp/docs/**`, `studio/docs/**`, and `wham/docs/**`.
+
+`crates/fastenv/docs/**` is left out on purpose. fastenv's tests embed a JSON file from it. Its Markdown is still covered by `**/*.md`. A branch that changes any other path runs the full `ci` command. An empty diff runs the full command too. forgectl records the profile that ran on the CI result.
+
+The docs profile runs `bash scripts/ci-gates.sh docs`:
+
+- Every file check that `fast` runs, each with its selftest. These are product dependency boundaries, licensing, coverage truth, prettier on Markdown, doc conformance, the CCSD design findings, Melt doc authority, and the seccomp profile.
+- `melt check`.
+- The tests whose code embeds a document with `include_str!`. `cargo test -p melt-cli` covers Melt's conformance ledger and its pull request template. Platform's vendor guard covers `platform/docs/billing.md`. The step fails when the set of Rust files that embed a document changes. A new reader must be added to the docs mode first.
+- A test report. `ci/write-test-report.py --checks N` adds the N checks the mode ran to the cargo test counts. Each check counts as collected and as executed. The first local run, on 10 October 2026, counted 18 checks and 70 tests. It reported 88 collected and 88 executed.
+
+The docs profile skips rustfmt, clippy, `cargo check`, and the integration tests. No Rust source changed on such a branch. Those steps would give the same answer as on trunk. `require_test_evidence` still holds. A docs run that writes no report is refused with `ci-report-missing`, the same as a full run.
 
 ### Roles
 
@@ -298,6 +331,12 @@ Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all b
 - **Flow.** `develop-feature` is a registered workctl flow that implements one feature to its acceptance criteria, runs `scripts/ci-gates.sh fast`, and commits. Its definition is `ci/workctl-flows/develop-feature.yaml`. Register it with `workctl flow register develop-feature --file ci/workctl-flows/develop-feature.yaml`.
 - **One feature.** `workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox` claims the feature and creates its worktree. It drives the agent through `develop-feature` and commits on the feature branch. `--sync` then runs the CI gates in the CI image through flowd and records the result on the feature. The coordinator reads the agent's reply, runs `forgectl check-merge-ready <id>`, then `forgectl merge-feature <id> --no-push`.
 - **Unattended run.** `workctl run --vendor claude --flow develop-feature --merge --no-sandbox` run under a supervisor. The `gate` capability it needs comes from flowd's policy, not from `FORGECTL_CAPS` ("Capabilities" in section 4). Use `--limit N` for a bounded trial.
+- **No host cargo test of the ctl workspace or forge-ci while a CI run is live.** Reason: a second flowd started by a ctl host test removed live CI containers on 10 October 2026. The stale-daemon refusal in the last item below closes that hole once the monorepo pins it.
+- **Keep disk above 40 GB.** Nothing collects cache partitions before ctl's prune is pinned. When a branch merges, delete its cache partition and its worktree `target/` at once, through a container. Reason: the disk reached 100% on 11 October 2026 from 30 GB per-checkout partitions.
+- **A parallel worker uses a private `CARGO_TARGET_DIR` and deletes it when done.** Reason: a shared target directory is the cause of the cross-branch artifact bug above, and a private one that is not deleted fills the disk.
+- **Release tags: one per completed plan group.** The tag is `<group>/vYYYY.MM.DD`, cut with `forgectl release-tag` at the group's last green commit. flowd's policy must grant `release-tag`, and the gate refuses without that entry. The by-hand fallback is "Cutting a release tag" in ctl's `AGENTS.md`. Reason: the monorepo pins ctl by tag, and the plan shows seven completed groups with no tag.
+- **What ctl has fixed, promoted at v0.2.1.** forgectl refuses a stale daemon. An interrupted run is recorded as interrupted. flowd's idle-exit bug is fixed. The CI cache default is per checkout. A cache prune exists. The pin above is still `018a8f1`. When the monorepo pins v0.2.1 or later, these workarounds can come out: the ban on a host ctl test during a live run, the manual deletion of cache partitions, and the rule to keep flowd's idle exit off. The rules on caught-up evidence and on lost runs stay.
+- **Disk bounds.** `.forgectl.yaml` sets `ci.cache_budget_bytes` to 64 GiB and `ci.min_free_disk_bytes` to 4 GiB, decided by the owner on 12 October 2026. The budget must cover one 7 GiB build directory per parallel checkout, so 12 GiB refused a fourth parallel run. They were unset, so ctl's 20 GiB defaults refused CI on a disk with 12 GiB free. One CI run writes about 17 GiB (a 7 GiB target plus the nested Docker data), so keep at least that free before a run. Scratch and worktrees live under `~/tmp`, never under `/tmp` or another root directory.
 - **Known gaps.** No sandbox image holds the `claude` CLI, so the agent runs unconfined. CI containers keep only stdout in forgectl's CI log. Trunk is pushed by hand because flowd's push key is unusable. Features that need an owner decision, such as `fastenv-open-decisions`, park as needs-operator.
 
 ### Stage 1: Platform becomes a Melt application
