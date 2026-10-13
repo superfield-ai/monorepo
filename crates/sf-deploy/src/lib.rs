@@ -77,7 +77,7 @@ pub struct RollbackResult {
 ///
 /// On success the returned [`DeployResult`] contains a [`DeploymentRecord`] in
 /// the [`DeploymentLifecycleState::Live`] state. Callers should persist this
-/// record if they want to support [`rollback()`] without live cluster access.
+/// record if they want to support [`rollback()`] without live target access.
 ///
 /// Errors are returned as [`DeployError`]; no side effects occur before
 /// validation passes.
@@ -86,7 +86,7 @@ pub struct RollbackResult {
 ///
 /// * `config`    — validated target configuration (see [`TargetConfig::validate`]).
 /// * `artifact`  — the build artefact to ship.
-/// * `transport` — pluggable transport (real SSH/k8s or stub for tests).
+/// * `transport` — pluggable transport (real SSH or stub for tests).
 pub fn deploy(
     config: &TargetConfig,
     artifact: &BuildArtifact,
