@@ -27,4 +27,4 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-serde_yaml = "0.9"
+serde-saphyr = "1.3.0"
