@@ -1,5 +1,5 @@
 //! The master seed and the Postgres registry, against a real Postgres in a throwaway container.
-//! A missing Docker fails the run. These tests cannot be skipped.
+//! A missing launcher (root with cgroup v2) fails the run. These tests cannot be skipped.
 
 mod common;
 

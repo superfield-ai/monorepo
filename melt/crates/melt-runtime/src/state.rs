@@ -68,6 +68,9 @@ pub(crate) struct SpecRecord {
     pub health_deadline_ms: u64,
     pub read_only_root: bool,
     pub stop_grace_ms: u64,
+    /// The user the service was deployed with. A state file from before this field existed reads as none.
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 fn ms(d: Duration) -> u64 {
@@ -97,6 +100,7 @@ impl From<&ServiceSpec> for SpecRecord {
             health_deadline_ms: ms(s.health.deadline),
             read_only_root: s.read_only_root,
             stop_grace_ms: ms(s.stop_grace),
+            user: s.user.clone(),
         }
     }
 }
@@ -128,6 +132,7 @@ impl SpecRecord {
             },
             read_only_root: self.read_only_root,
             stop_grace: Duration::from_millis(self.stop_grace_ms),
+            user: self.user.clone(),
         })
     }
 }

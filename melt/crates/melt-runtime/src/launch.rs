@@ -8,12 +8,13 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cgroup::Cgroup;
@@ -83,6 +84,8 @@ pub(crate) struct LaunchSpec<'a> {
     pub limits: Limits,
     pub network: Network,
     pub read_only_root: bool,
+    /// Replaces the image's `User` when set. The same rules apply (`name[:group]` or `uid[:gid]`).
+    pub user: Option<String>,
 }
 
 // Docker's default capability set, so ordinary images run (docs/design/runtime.md).
@@ -358,11 +361,9 @@ fn plan(
         .iter()
         .map(|hex| store.root().join("layers").join(hex))
         .collect();
+    let image_user = process.and_then(|p| p.user().clone());
     let user = users::resolve(
-        process
-            .and_then(|p| p.user().clone())
-            .as_deref()
-            .unwrap_or(""),
+        spec.user.as_deref().or(image_user.as_deref()).unwrap_or(""),
         &layer_dirs,
     )?;
     if !env.iter().any(|(k, _)| k == "HOME") {
@@ -940,6 +941,90 @@ impl Container {
         *self.cleaned.lock().unwrap_or_else(|p| p.into_inner()) = true;
     }
 
+    /// Publish a TCP port of the container on a random port of the host's loopback (127.0.0.1), and nowhere else.
+    /// The launcher listens on the host side and, for each connection, connects to `127.0.0.1:<container_port>`
+    /// from a thread inside the container's network namespace, then copies bytes both ways. There is no veth, no
+    /// bridge, and no firewall rule. The publication ends when the returned handle is dropped. A connection already
+    /// open ends when either side closes, so stopping the container ends it.
+    pub fn publish_loopback(&self, container_port: u16) -> Result<Published> {
+        let ns = if self.network == Network::Host {
+            None
+        } else {
+            if self.try_wait()?.is_some() {
+                return Err(Error::Unhealthy(format!(
+                    "container {} has exited",
+                    self.id
+                )));
+            }
+            let ns = File::open(format!("/proc/{}/ns/net", self.pid))?;
+            // The pidfd says the number still belongs to PID 1, so the namespace just opened is its own.
+            if sys::pidfd_exited(&self.pidfd)? {
+                return Err(Error::Unhealthy(format!(
+                    "container {} has exited",
+                    self.id
+                )));
+            }
+            Some(Arc::new(ns))
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("publish-{port}"))
+            .spawn(move || accept_loop(listener, ns, container_port, flag))?;
+        Ok(Published {
+            port,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// Write a file into the container's root as the launcher, through `/proc/<pid>/root`. The parent directory
+    /// must exist. This is for trusted images and test setup: the path is resolved by the host kernel, so a symlink
+    /// in the image can lead outside the container, and a path must not cross one.
+    pub fn put_file(&self, path: &str, bytes: &[u8], mode: u32, uid: u32, gid: u32) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
+            return Err(Error::Invalid(format!(
+                "path {path:?} must be absolute with no .."
+            )));
+        }
+        if self.try_wait()?.is_some() || sys::pidfd_exited(&self.pidfd)? {
+            return Err(Error::Unhealthy(format!(
+                "container {} has exited",
+                self.id
+            )));
+        }
+        let target = format!("/proc/{}/root{path}", self.pid);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&target)?;
+        f.write_all(bytes)?;
+        std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+        Ok(())
+    }
+
+    /// Read a file out of the container's root through `/proc/<pid>/root`, with the caveat of [`Container::put_file`].
+    pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
+            return Err(Error::Invalid(format!(
+                "path {path:?} must be absolute with no .."
+            )));
+        }
+        if self.try_wait()?.is_some() || sys::pidfd_exited(&self.pidfd)? {
+            return Err(Error::Unhealthy(format!(
+                "container {} has exited",
+                self.id
+            )));
+        }
+        Ok(fs::read(format!("/proc/{}/root{path}", self.pid))?)
+    }
+
     /// Run `f` inside the container's network namespace, on a short-lived thread.
     pub(crate) fn in_netns<T: Send>(&self, f: impl FnOnce() -> T + Send) -> Result<T> {
         if self.network == Network::Host {
@@ -1160,6 +1245,87 @@ impl Drop for Container {
             let _ = self.cleanup();
         }
     }
+}
+
+/// A container port published on the host's loopback by [`Container::publish_loopback`]. Dropping it closes the
+/// listener.
+pub struct Published {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Published {
+    /// The port on 127.0.0.1.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl std::fmt::Debug for Published {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Published {{ port: {} }}", self.port)
+    }
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    ns: Option<Arc<File>>,
+    container_port: u16,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((client, _)) => {
+                let ns = ns.clone();
+                let _ = std::thread::Builder::new()
+                    .name("publish-conn".into())
+                    .spawn(move || relay(client, ns, container_port));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// One published connection. This thread enters the container's network namespace for good, so it only ever
+/// makes this one connection, then copies bytes from the client to the service.
+fn relay(client: TcpStream, ns: Option<Arc<File>>, container_port: u16) {
+    if let Some(ns) = &ns {
+        if sys::setns_net(&**ns).is_err() {
+            return;
+        }
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], container_port));
+    let Ok(upstream) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else {
+        return;
+    };
+    let _ = client.set_nonblocking(false);
+    let _ = client.set_nodelay(true);
+    let _ = upstream.set_nodelay(true);
+    let (Ok(mut client_r), Ok(mut upstream_w)) = (client.try_clone(), upstream.try_clone()) else {
+        return;
+    };
+    let (mut upstream_r, mut client_w) = (upstream, client);
+    let back = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut upstream_r, &mut client_w);
+        let _ = client_w.shutdown(Shutdown::Both);
+    });
+    let _ = std::io::copy(&mut client_r, &mut upstream_w);
+    let _ = upstream_w.shutdown(Shutdown::Both);
+    let _ = back.join();
 }
 
 #[cfg(test)]

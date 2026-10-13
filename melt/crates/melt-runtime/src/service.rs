@@ -45,6 +45,8 @@ pub struct ServiceSpec {
     pub read_only_root: bool,
     /// How long `SIGTERM` has before the cgroup is killed.
     pub stop_grace: Duration,
+    /// Replaces the image's `User` when set, resolved against the image's own passwd and group files.
+    pub user: Option<String>,
 }
 
 impl ServiceSpec {
@@ -59,6 +61,7 @@ impl ServiceSpec {
             health,
             read_only_root: true,
             stop_grace: Duration::from_secs(10),
+            user: None,
         }
     }
 }
@@ -320,6 +323,7 @@ impl Runtime {
                 limits: spec.limits,
                 network: spec.network,
                 read_only_root: spec.read_only_root,
+                user: spec.user.clone(),
             },
         )
     }
