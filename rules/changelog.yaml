@@ -426,3 +426,24 @@ entries:
     - IMPL-SM-RS-008
     - IMPL-SM-RS-009
     - IMPL-SM-RS-010
+- version: 24
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 3 rules added
+    rules:
+    - ARCH-P-006
+    - ENV-C-029
+    - IMPL-ENV-RS-015
+  - action: modified
+    summary: 9 rules modified
+    rules:
+    - DEPLOY-C-025
+    - DEPLOY-P-019
+    - ENV-D-007
+    - IMPL-DEPLOY-004
+    - IMPL-DEPLOY-008
+    - IMPL-DEPLOY-025
+    - IMPL-DEPLOY-RS-004
+    - IMPL-DEPLOY-RS-008
+    - IMPL-DEPLOY-RS-026

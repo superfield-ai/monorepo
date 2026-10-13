@@ -559,6 +559,9 @@ rules:
       bootstrap access is not the day-two operating path. A platform that
       requires any long-running service to run as root is rejected for that
       topology.
+      Named root opt-in under ARCH-P-006: this production-host bootstrap step may use root,
+      and the reason is that it installs the orchestrator and creates the dedicated non-root
+      service accounts.
     links:
       - {target: e5f6a1b2c3d4, rel: refines}
       - {target: 82fc909784a1, rel: mitigates}
@@ -1367,6 +1370,8 @@ rules:
     description: >
       Orchestration service KMS initialized and root key seeded during cluster
       bootstrapping via SSH. Subsequent secret operations use the control API only.
+      Named root opt-in under ARCH-P-006: the SSH bootstrap session is the one permitted use
+      of root for KMS seeding.
     links:
       - {target: e5f6a1b2c3d4, rel: verifies}
     deprecated: false

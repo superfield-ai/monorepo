@@ -162,3 +162,19 @@ rules:
     links:
       - {target: 4b34ef4dc4d7, rel: implements}  # ENV-C-014 frontend-no-build-tooling
     deprecated: false
+
+  - number: IMPL-ENV-RS-015
+    hash: 2f8b6d40e9a7
+    name: unprivileged-paths-and-opt-in-root
+    type: implementation
+    description: >
+      Rust tooling resolves config, state, cache, and log directories from XDG_CONFIG_HOME,
+      XDG_STATE_HOME, XDG_CACHE_HOME, and their HOME fallbacks, under a superfield
+      subdirectory. It never writes to /etc, /var, or /run unless a root opt-in is set. A
+      daemon runs as a systemd --user unit inside the user's delegated cgroup subtree and
+      isolates itself with user namespaces. A root opt-in is a flag or setting such as
+      --allow-root=<reason>. It refuses to run without a reason and prints the reason in its
+      startup log. Check for ENV-C-029.
+    links:
+      - {target: d5a7e2c91f48, rel: implements}   # ARCH-P-006 tooling-runs-unprivileged-by-default
+    deprecated: false

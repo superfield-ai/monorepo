@@ -52,6 +52,8 @@ rules:
     description: >
       No systemd services, PM2, or custom restart scripts on the host. The
       container orchestrator handles process lifecycle exclusively.
+      This applies to production workloads. Developer tooling may run as systemd --user
+      units under ARCH-P-006.
     links:
       - {target: "f4deae0ff5d3", rel: implements}  # DEPLOY-P-001 containers-are-the-great-unifier
       - {target: "b9d1a6dddde4", rel: implements}  # DEPLOY-C-002 orchestrator-auto-restart
@@ -106,8 +108,9 @@ rules:
     name: unique-error-log
     type: implementation
     description: >
-      Deduplicated error categories written to /var/log/superfield/uniques.log
-      with count and last-seen timestamp. Persisted via volume mounts or a
+      Deduplicated error categories written to uniques.log in the directory named by SUPERFIELD_LOG_DIR, default $XDG_STATE_HOME/superfield (~/.local/state/superfield when XDG_STATE_HOME is unset),
+      with count and last-seen timestamp. Conflict with ARCH-P-006 resolved: no system log path
+      is hardcoded. Persisted via volume mounts or a
       dedicated service.
     links:
       - {target: "4b71998780a6", rel: implements}  # DEPLOY-D-002 dual-log-architecture
@@ -338,6 +341,9 @@ rules:
       those accounts during bootstrap. If any required service cannot run
       unprivileged on the chosen platform, bootstrap fails rather than falling
       back to root-owned daemons.
+      Named root opt-in under ARCH-P-006: this production-host bootstrap step may use root,
+      and the reason is that it installs the orchestrator and creates the dedicated non-root
+      service accounts.
     links:
       - {target: "f28913ace8fa", rel: implements}  # DEPLOY-P-019 bootstrap-is-one-time-and-hardened
       - {target: "4287f5044d5c", rel: implements}  # DEPLOY-C-038 non-root-service-account-owns-orchestrator

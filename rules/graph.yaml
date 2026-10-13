@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1399
+rule_count: 1402
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -16,6 +16,7 @@ nodes:
   9be37f247b72: [ARCH-P-003, dependencies-are-liabilities, principle, ARCH, blueprints/arch]
   ccd33c7dd2c2: [ARCH-P-004, types-shared-logic-not, principle, ARCH, blueprints/arch]
   c4b55c6bb7a0: [ARCH-P-005, simplicity-scales-cleverness-does-not, principle, ARCH, blueprints/arch]
+  d5a7e2c91f48: [ARCH-P-006, tooling-runs-unprivileged-by-default, principle, ARCH, blueprints/arch]
   39e42948f441: [ARCH-D-001, strict-runtime-separation, design_pattern, ARCH, blueprints/arch]
   19ba825434e1: [ARCH-D-002, buy-vs-diy-decision-framework, design_pattern, ARCH, blueprints/arch]
   b5c27e8e1ed7: [ARCH-D-003, monorepo-explicit-package-boundaries, design_pattern, ARCH, blueprints/arch]
@@ -374,6 +375,7 @@ nodes:
   4e57e33623dd: [ENV-C-026, init-host-executed, checklist, ENV, blueprints/env]
   4e8cdad721fd: [ENV-C-027, db-init-secret-deleted, checklist, ENV, blueprints/env]
   49305029ccae: [ENV-C-028, mnemonic-disposed-after-derivation, checklist, ENV, blueprints/env]
+  7c1e94b3a6d0: [ENV-C-029, tooling-unprivileged-verified, checklist, ENV, blueprints/env]
   992c3496d647: [ENV-X-001, agent-running-locally, antipattern, ENV, blueprints/env]
   7a506c81d384: [ENV-X-002, ide-against-local-files, antipattern, ENV, blueprints/env]
   5cc4b57ba946: [ENV-X-003, frontend-with-build-tools, antipattern, ENV, blueprints/env]
@@ -1036,6 +1038,7 @@ nodes:
   f07925b500c0: [IMPL-ENV-RS-012, justified-gh, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
   c97103fba63d: [IMPL-ENV-RS-013, justified-playwright, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
   6d2b9f40c7a1: [IMPL-ENV-RS-014, frontend-image-no-build-tooling, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
+  2f8b6d40e9a7: [IMPL-ENV-RS-015, unprivileged-paths-and-opt-in-root, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
   0b37f5dc2592: [IMPL-PROCESS-RS-001, github-issues-based-planning, implementation, IMPL-PROCESS-RS, implementations/rs/process-rs]
   c8d2f1a5e9b3: [IMPL-PROCESS-RS-001-A, prd-userflow-state-machines, implementation, IMPL-PROCESS-RS, implementations/rs/process-rs]
   653a8ad8fbbc: [IMPL-PROCESS-RS-002, workflow-state-machine-definition, implementation, IMPL-PROCESS-RS, implementations/rs/process-rs]
@@ -1419,6 +1422,8 @@ edges:
 - [9be37f247b72, mitigates, 4f302fe9927a]
 - [ccd33c7dd2c2, mitigates, 481ad83fd69d]
 - [c4b55c6bb7a0, mitigates, f84854beddd9]
+- [d5a7e2c91f48, refines, 0fa329015368]
+- [d5a7e2c91f48, refines, c4b55c6bb7a0]
 - [39e42948f441, mitigates, 8a4c23247926]
 - [39e42948f441, mitigates, 13b949d1669d]
 - [39e42948f441, refines, 0fa329015368]
@@ -2127,6 +2132,7 @@ edges:
 - [4e8cdad721fd, verifies, 63e8b4ec098d]
 - [49305029ccae, verifies, b64df68f0ff9]
 - [49305029ccae, verifies, 326fded71953]
+- [7c1e94b3a6d0, verifies, d5a7e2c91f48]
 - [992c3496d647, depends_on, 7bbd3fbc842e]
 - [992c3496d647, contradicts, f619dc6453a3]
 - [7a506c81d384, contradicts, d832dee1f2b4]
@@ -3424,6 +3430,7 @@ edges:
 - [f07925b500c0, implements, 9bf3512d80fc]
 - [c97103fba63d, implements, 7add10d6242f]
 - [6d2b9f40c7a1, implements, 4b34ef4dc4d7]
+- [2f8b6d40e9a7, implements, d5a7e2c91f48]
 - [0b37f5dc2592, implements, ce4b1e4f537f]
 - [c8d2f1a5e9b3, implements, 60c41e0c35c7]
 - [653a8ad8fbbc, implements, d1479e8e74df]

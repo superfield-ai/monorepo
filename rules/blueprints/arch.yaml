@@ -204,6 +204,25 @@ rules:
       - {target: f84854beddd9, rel: mitigates}
     deprecated: false
 
+  - number: ARCH-P-006
+    hash: d5a7e2c91f48
+    name: tooling-runs-unprivileged-by-default
+    type: principle
+    description: >
+      Superfield tooling never uses root by default. Every tool, daemon, CI runner, test
+      harness, and install script runs as the invoking user, in that user's namespaces: user
+      namespaces, the user's systemd-delegated cgroup subtree, and the user's HOME and XDG paths
+      for config, state, cache, and logs. Root is allowed only as an explicit opt-in that names
+      why it is needed. The scope is tooling and developer hosts. The one-time bootstrap of a
+      production host (DEPLOY-P-019) is a named opt-in: it needs root to install the orchestrator
+      and create dedicated non-root service accounts, and DEPLOY-P-019 and DEPLOY-C-038 keep every
+      long-running service off root after it. A rule that mandates a system path (/etc, /var), a
+      system-wide service, or root without that opt-in conflicts with this principle.
+    links:
+      - {target: 0fa329015368, rel: refines}   # ARCH-P-001 boundaries-are-physical
+      - {target: c4b55c6bb7a0, rel: refines}   # ARCH-P-005 simplicity-scales
+    deprecated: false
+
   # ── Design Patterns ─────────────────────────────────────────────────────────
 
   - number: ARCH-D-001

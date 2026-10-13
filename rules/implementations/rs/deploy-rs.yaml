@@ -54,6 +54,8 @@ rules:
     description: >
       No systemd services, supervisord, or custom restart scripts. The
       container orchestrator handles process lifecycle exclusively.
+      This applies to production workloads. Developer tooling may run as systemd --user
+      units under ARCH-P-006.
     links:
       - {target: f4deae0ff5d3, rel: implements}  # DEPLOY-P-001 containers-are-the-great-unifier
       - {target: b9d1a6dddde4, rel: implements}  # DEPLOY-C-002 orchestrator-auto-restart
@@ -109,8 +111,9 @@ rules:
     type: implementation
     description: >
       Deduplicated error categories tracked in-memory with count and
-      last-seen timestamp, written to /var/log/superfield/uniques.log. A Tokio
-      background task flushes periodically.
+      last-seen timestamp, written to uniques.log in the directory named by SUPERFIELD_LOG_DIR, default $XDG_STATE_HOME/superfield (~/.local/state/superfield when XDG_STATE_HOME is unset). A Tokio
+      background task flushes periodically. Conflict with ARCH-P-006 resolved: no system log path
+      is hardcoded.
     links:
       - {target: 4b71998780a6, rel: implements}  # DEPLOY-D-002 dual-log-architecture
       - {target: a9c435b04f11, rel: implements}  # DEPLOY-C-010 uniques-log-implemented
@@ -373,8 +376,9 @@ rules:
     name: deployment-audit-jsonl
     type: implementation
     description: >
-      Deployment audit records written to /var/log/superfield/deployments.jsonl
-      as append-only JSON lines. Each record contains: timestamp (ISO 8601),
+      Deployment audit records written to deployments.jsonl in the directory named by SUPERFIELD_LOG_DIR, default $XDG_STATE_HOME/superfield (~/.local/state/superfield when XDG_STATE_HOME is unset),
+      as append-only JSON lines. Conflict with ARCH-P-006 resolved: no system log path is
+      hardcoded; a production host may set SUPERFIELD_LOG_DIR to its log volume. Each record contains: timestamp (ISO 8601),
       operator (CI service account or human identity), release_tag,
       environment, phase, outcome (success | failure | rollback), duration_ms,
       and image_digest. CI workflows write records via a small shell script
