@@ -106,7 +106,7 @@ compiled_in_ci = true
 migrated_in_ci = false
 tests_executed_in_ci = 11
 executed_by = "embedder-coverage.yml"
-note = "embedder gap CLOSED (issue #760): embedder-coverage.yml stands up pgvector + DATABASE_URL + governed weights (rev c9745ed) offline and runs `cargo test -p nexum --test integration --include-ignored` plus the embed.rs ignored unit tests for real (11 integration tests collected; embed_returns_governed_dimension asserts a 384-dim L2 vector; the ingest->embed->store->semantic-search round-trip returns a positive score). The count is a FLOOR (>0); the check does not pin the exact live count."
+note = "embedder gap CLOSED (issue #760): embedder-coverage.yml stands up pgvector + DATABASE_URL + governed weights (rev c9745ed) offline and runs `cargo test -p nexum --test integration --include-ignored` plus the embed.rs ignored unit tests for real (11 integration tests collected; embed_returns_governed_dimension asserts a 384-dim L2 vector; the ingest->embed->store->semantic-search round-trip returns a positive score). The count is a FLOOR (>0); the check does not pin the exact live count. The forgectl CI gate (scripts/ci-gates.sh ci) also runs ci/nexum-db-tests.sh: nexum's database tests against a pgvector database built by the master seed, with NEXUM_REQUIRE_DB=1; the tests that need the weights are skipped there by exact name until nexum-local-model-weights lands."
 
 [[unit]]
 path = "crates/sf-auth"

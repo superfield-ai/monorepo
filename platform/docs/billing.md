@@ -14,7 +14,38 @@ The anti-Sybil score must be a versioned decision based on all three enrolled si
 2. **Development device:** a stable enrolled device public-key fingerprint and proof of possession, preferably held by CCSD when that integration is available.
 3. **Agent harness:** an identified, supported harness installation with an integrity or provenance signal appropriate to its trust level.
 
-The precise thresholds, renewal rules, and abuse controls are still to be defined and tested. Browser attributes such as user agent and screen size are not sufficient proof. The pairing URL alone never qualifies someone for credit or grants service access. Eligibility affects the payment path only; authorization and workload admission remain separate.
+Browser attributes such as user agent and screen size are not sufficient proof. The pairing URL alone never qualifies someone for credit or grants service access. Eligibility affects the payment path only; authorization and workload admission remain separate.
+
+## Anti-Sybil policy, version 1
+
+**Version `sybil-v1`, 10 October 2026.** The owner left the thresholds, renewal, and abuse controls open. This is the first version, derived from the rules above. Any change to a rule here is a new version. Each decision records the version that made it.
+
+**Signals.** Platform scores the three signals after claim. Each signal passes or fails on its own.
+
+1. **Browser.** It passes when the agent's current paired browser has proved possession of its installation key, through the browser-session proof ([browser roles](onboarding.md#browser-roles)). Its fingerprint is the SHA-256 of that key, which is the pairing address. A revoked address never passes.
+2. **Development device.** It passes when a device key signs a fresh, single-use device challenge. The challenge is bound to the origin, the protocol version, and the agent. The device signs CCSD's domain followed by the challenge, as CCSD signs. Its fingerprint is the SHA-256 of the device key. The device key must not be an agent key. Rule derived: the threshold exists to stop one actor with many identities. Every identity comes with a new agent key. That key says nothing about the device. Only a key that stays with the device across identities can count.
+3. **Agent harness.** It passes when the agent names a supported harness, an installation ID, and a version. The supported harnesses are `claude-cli`, `codex`, `agy`, and `opencode`, from the PRD's list of local agents. Its fingerprint is the SHA-256 of the harness name and installation ID. Its trust level is `reported`. No harness offers an integrity or provenance proof Platform can check yet. A later version raises this signal when one exists.
+
+**Threshold.** Each passing signal scores one point. The threshold is three points. So every signal must pass. Rule derived: the decision must rest on all three enrolled signals.
+
+**Abuse controls.**
+
+- **One tenant per signal.** A signal that verifies is bound to the first tenant that presents it. The same signal from another tenant scores `reused` and no point. So a second identity from the same device or the same harness installation is refused credit. A signal that did not verify binds nothing.
+- **One advance per tenant, ever.** A tenant that has taken its advance gets no new decision.
+- **Explicit acceptance.** The offer carries the amount, the currency, and the repayment terms (`advance-terms-v1`). The agent shows them to its person. Acceptance must send `"accept": true` and name the terms version in force. It may take any amount from 0.01 to 10.00 USD.
+- **Only the latest decision counts.** Acceptance names the tenant's latest decision. That decision must pass, carry the version in force, and be less than one day old.
+- **Rows never change.** Decisions, signal bindings, and advances are immutable rows.
+
+**Renewal.** There is none. The advance is extended once, up front, at acceptance. The first settled payment that pays an amount owed after acceptance repays and closes it. Paying early closes it too. Later usage is pay as you go, drawing on the prepaid balance. Rule derived: once the payment settles, the advance is closed (see "Collecting the advance").
+
+**Everyone else.** A decision below the threshold carries no offer. It carries the pay-as-you-go billing page instead. Without an advance the admission headroom is zero. So the first billable request answers `402` with that billing page before any work runs.
+
+**Open items.** Each needs an owner decision or a later version:
+
+- A harness integrity or provenance proof, to raise the harness signal above `reported`.
+- Platform cannot see where a device key is held. The `sf` CLI keeps it in CCSD (see "The `sf` commands").
+- What happens to an advance that is never repaid. Today the `402` simply stays.
+- Whether a tenant with a second agent may present that agent's signals.
 
 ## Ledger and customer view
 
@@ -50,8 +81,23 @@ The payment method is whatever the billing page's payment provider accepts. Choo
 **What exists now, 9 October 2026.** `src/payments.rs` builds pay as you go on the usage ledger.
 
 - A tenant's balance is its settled payments minus its usage. Both are rows that never change. Admission, the `402`, and checkout look up the calling agent's tenant and work on that tenant's balance.
-- Every billable request is admitted before work starts, while the balance plus the advance headroom is above zero. The advance is the next feature, so the headroom is zero today, and a new principal pays before its first billable request. The request that crosses zero completes and is billed. After it, every billable request answers `402` with `amount_owed` (minor units and currency) and `billing_url`. Services call this gate around their work. Dave's replies are the first billable service. Each reply is admitted before its model call. [Onboarding](onboarding.md#3-dave) section 3 has the details.
+- Every billable request is admitted before work starts, while the balance plus the advance headroom is above zero. The headroom is an accepted advance while it is open, and zero otherwise. So a principal without an advance pays before its first billable request. The request that crosses zero completes and is billed. After it, every billable request answers `402` with `amount_owed` (minor units and currency) and `billing_url`. Services call this gate around their work. Dave's replies are the first billable service. Each reply is admitted before its model call. [Onboarding](onboarding.md#3-dave) section 3 has the details.
 - The billing page is `/billing/<id>`. Its ID is random and holds no credential. The page and its checkout open only for the browser that holds the billing role for that principal, after it proves possession of its installation key (onboarding, [browser roles](onboarding.md#browser-roles)). A request with only the link, or from another principal's browser, is refused and shows no amount. `sf billing` turns a `402` body into one line the agent can hand its person. It takes one payment of the amount owed plus a chosen prepaid amount through the provider interface. The mock provider's page is `/mock-pay/<session>`, and settlement notices arrive at `POST /v1/payments/notify`.
 - A settled payment is credited once. A replayed notice changes nothing, and a forged or altered one is refused. Admission resumes once the balance is above zero again.
 - A payment is one amount, paid once. No table or request can hold a period, an interval, or a recurring charge.
 - The mock's signing key and sessions live only in the worker process, so a restart forgets open mock sessions.
+
+**What exists now, 10 October 2026.** `src/credit.rs` builds the anti-Sybil decision and the advance on the ledger and on checkout. Each route needs an agent session.
+
+- `POST /v1/billing/eligibility/challenges` with `{"public_key"}` issues a device challenge.
+- `POST /v1/billing/eligibility` with `{"device": {"challenge_id", "public_key", "signature"}, "harness": {"name", "installation_id", "version"}}` scores the signals. A part left out makes that signal missing. The answer names the version, the score, the threshold, and each signal's status: `pass`, `missing`, `invalid`, or `reused`. A passing decision carries the offer and its terms. Any other decision carries the pay-as-you-go `billing_url`.
+- `POST /v1/billing/advance` with `{"decision_id", "accept": true, "amount_minor", "terms_version"}` takes the advance. A replay changes nothing. A decision below the threshold answers `403`.
+- `GET /v1/billing/ledger` shows the advance (`none`, `open`, or `closed`, with granted, used, and remaining amounts), the amount owed, the prepaid balance, and the latest decision.
+- The browser signal is recorded when a paired browser proves possession of its key.
+
+**The `sf` commands, 13 October 2026.** `sf` reaches the three routes above.
+
+- `sf eligibility` has CCSD create a development-device key once. It is a second CCSD key, never the agent key, and its ID stays in the state file across re-pairings. `sf` signs the device challenge with it, sends the harness from `--harness-name`, `--harness-installation`, and `--harness-version` (or `SF_HARNESS_NAME`, `SF_HARNESS_INSTALLATION_ID`, `SF_HARNESS_VERSION`), and prints the signals. An eligible decision prints the offer and every term, and says that nothing is accepted. Any other decision prints the pay-as-you-go billing page for the person to open in the paired browser.
+- `sf accept-advance [--amount USD]` is the only command that sends `"accept": true`. It uses the decision and the terms version that `sf eligibility` last showed. With no offer on file it refuses. The amount is 0.01 up to the offer, and defaults to the whole offer.
+- The end-to-end test `tests/sf_eligibility.rs` runs real `sf`, `ccsd`, and Postgres to an accepted advance. Its defeat run signs the device challenge with the agent key and shows the device signal fails.
+- Evidence is advisory. The tests run under the developer's own uid.

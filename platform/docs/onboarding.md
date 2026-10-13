@@ -31,8 +31,10 @@ The fingerprint is a high-entropy **pairing address**, not authorization after e
 **Release defaults.** These are the current defaults. The owner may revisit them.
 
 - A CLI release comes from a monorepo tag `platform/vX.Y.Z`, made by `forgectl release-tag platform X.Y.Z`. The release tool `superfield-platform release --version X.Y.Z --key <pem> --out <dir>` refuses unless HEAD is exactly at that tag and the working tree is clean.
-- The tool builds `sf` for the host target only and names the artifact `sf-<target triple>`. `--artifact` takes a binary built already.
-- `manifest.json` holds the version, the tag, the commit, `created_at`, and a list of artifacts. Each artifact has its target triple, file name, SHA-256 in hex, and size.
+- The tool clones the tagged commit into a fresh directory. It builds `sf` there with `cargo build --release --locked`, for the host target only, into a fresh target directory. It names the artifact `sf-<target triple>`. An ignored file, a local Cargo config, or an old build in the operator's checkout never reaches the build.
+- The toolchain is the one `rustc` names inside the clone. A `rust-toolchain.toml` at the tag therefore decides it. The tool clears Cargo and `RUSTFLAGS` settings from its environment before it builds. The user's own Cargo config files still apply.
+- The tool refuses `--artifact`. A binary built elsewhere is never signed as a release. A signed manifest therefore proves its artifact was built from the tagged commit.
+- `manifest.json` holds the version, the tag, the commit, `created_at`, a `build` object, and a list of artifacts. `build` records the commit the clone held, the first line of `rustc -vV`, the first line of `cargo -V`, and the exact build command. Each artifact has its target triple, file name, SHA-256 in hex, and size.
 - `manifest.sig` is an ES256 signature (ECDSA P-256 with SHA-256) over the exact manifest bytes, DER encoded. `release.pub.pem` is the public key. Plain `openssl dgst -sha256 -verify release.pub.pem -signature manifest.sig manifest.json` checks it, and `openssl dgst -sha256` checks each artifact.
 - The signing key is an operator-held PEM file. The tool refuses a key file that group or others can read.
 - With `PLATFORM_CLI_RELEASE_DIR` set, Platform serves `GET /v1/cli/releases/stable` (the manifest, byte for byte), `/v1/cli/releases/stable.sig`, `/v1/cli/releases/key.pem`, and `/v1/cli/releases/<version>/<file>`, all without a token. It checks the signature and every digest before it starts, and refuses to start on a mismatch. Without the setting these routes answer 404.
@@ -91,6 +93,18 @@ Dave is reachable only by a claimed agent, through the conversation endpoint the
 - **Open item.** The provider key is a file today. Move it into CCSD once CCSD brokers provider credentials.
 
 The integration test is `tests/dave.rs`. It runs a fake OpenAI-compatible provider on loopback. Its evidence is advisory.
+
+### Conversation retention
+
+Version 1, decided 11 October 2026 from PRD P18 and the retention shape of [the loop collector](../../docs/loop-collector.md#retention). The owner may change every number.
+
+- **Retention is required.** Platform refuses to start Dave without a window. No deployment keeps conversations forever.
+- **The window is per tenant.** The tenant sets it. It is at least 1 day and at most 90 days. The cap matches the collector's. The default is 30 days.
+- **The policy is versioned.** A change is a new version. It applies to messages recorded after it. Each message records the version it was kept under.
+- **Deletion is an audited background job.** The job runs on a schedule and deletes messages older than the tenant's window. Each run writes an audit entry with the tenant, the policy version, and the count removed.
+- **Usage events stay.** The billing ledger is immutable ([billing](billing.md)). Deleting a conversation never deletes its usage event.
+
+The code for the window and the job is separate work.
 
 ## 4. First service choices
 
