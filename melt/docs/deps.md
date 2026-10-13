@@ -85,6 +85,15 @@ Refused Postgres clients. `sqlx` is refused under step 6 and the agentic-first r
 
 Crates that arrive through wham are wham's to justify. melt lists them so the lockfile stays readable.
 
+`anomaly` is a Superfield library. `melt-telemetry` links it. Its crates reach every Melt app. Each row names the step of the buy-versus-build procedure that decides it.
+
+| Crate | Used by | Reason |
+|---|---|---|
+| `prost` | `anomaly`, through `melt-telemetry` | The protobuf codec for OTLP. It is a stable codec bound to a public spec. Step 4 buys it. prost-build generates the OTLP messages from the OpenTelemetry project's .proto files. The protos are vendored and pinned. The generated code is committed and checked against its pins in CI. prost-build runs only in anomaly's own generator workspace, `anomaly/tools/gen-otlp-proto`. It never ships. |
+| `serde` (`derive`), `serde_json`, `hex`, `base64` | `anomaly` | The OTLP JSON mapping of those messages: camelCase keys, hex ids, and base64 bytes. It is inert computation. Step 5 buys it. No OTLP JSON is built by hand. |
+| `opentelemetry`, `opentelemetry_sdk`, `opentelemetry-proto` | none, refused | Step 4 refuses them. The SDK is application-layer software that changes on the vendor's strategy. `opentelemetry-proto` always links the SDK, even with only its message features on. anomaly generates the same messages from the protos instead. |
+| `ureq` (`tls`), `tiny_http`, `flate2`, `subtle` | `anomaly` | The OTLP/HTTP client and the receiver's small server, gzip bodies, and constant-time token checks. Each is a small, mature library. Step 5 buys it. Where HTTP lives for a library below Melt is an open owner question in `docs/engineering-strategy.md`. `tiny_http` stays as it is until the owner rules. |
+
 ## Rules for adding a line
 
 - Name the crate and the melt crate that uses it.
