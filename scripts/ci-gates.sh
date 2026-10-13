@@ -72,6 +72,10 @@ check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
 
+step "ctl pin"
+# The pin parses, and the candidate rule holds on a synthetic tag set. It needs git only, never ctl.
+check bash tests/ctl-pin-selftest.sh
+
 if [ "$mode" != "docs" ]; then
   step "rustfmt"
   cargo fmt --all --check

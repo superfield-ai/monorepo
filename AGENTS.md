@@ -12,10 +12,11 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-Run every command from the repository root.
+Run every command from the repository root. The loop runs the pinned ctl release, never ctl's working build.
 
 ```sh
-export PATH=~/superfield/ctl/target/release:~/.bun/bin:$PATH
+bash scripts/ctl-pin.sh              # builds the tag in ctl.pin, prints the bin folder
+export PATH=~/tmp/ctl-pins/bin:~/.bun/bin:$PATH
 forgectl show-plan                   # what is ready, in pick order
 forgectl show-feature <id>           # criteria, test plan, handoff
 workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox --timeout 3600
@@ -39,6 +40,7 @@ docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1 -v "$PWD:$PWD" -w "$PW
 
 - Run one CI run at a time, and merge it before the next. Rerun a lost run with `forgectl run-ci <id>`. See "What CI evidence covers" in section 4.
 - Keep disk above 40 GB. Delete a merged branch's cache partition and worktree `target/` through a container. Give a parallel worker a private `CARGO_TARGET_DIR`. See "Running the loop unattended" in section 5.
+- To move the ctl pin, follow "Pinned ctl build" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
