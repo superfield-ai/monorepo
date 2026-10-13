@@ -17,6 +17,7 @@ use melt_http::{
 use melt_quic::{read_status, Client, Connection, OutCall, TraceContext};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use crate::discovery;
@@ -78,12 +79,8 @@ pub struct Api {
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
-    // Both inputs are secret-sized. Compare every byte before deciding.
-    let mut difference = candidate.len() ^ token.len();
-    for (a, b) in candidate.bytes().zip(token.bytes()) {
-        difference |= usize::from(a ^ b);
-    }
-    difference == 0
+    // A different length is refused at once. The length of the token is not a secret.
+    bool::from(candidate.as_bytes().ct_eq(token.as_bytes()))
 }
 
 fn authorized(req: &Request, token: &str) -> bool {
