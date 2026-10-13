@@ -29,7 +29,7 @@ pub mod testpg;
 
 pub use error::Error;
 pub use health::{Health, HealthCheck, Probe};
-pub use launch::{Container, Exit, Limits, Network, Published};
+pub use launch::{Container, Exit, Limits, Mount, Network, Published, MAX_MOUNTS};
 pub use reference::{Digest, ImageRef, RefError};
 pub use registry::{Registry, Trust};
 pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};

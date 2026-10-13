@@ -119,4 +119,10 @@ Generated UI is also a request, not authority. Platform binds its Chord action n
 3. **FastEnv native:** run a task or service using FastEnv's project VM boundary and lifecycle.
 4. **Melt native:** consume Melt's application manifest, health and telemetry conventions, and package it into a supported runtime class.
 
+## Running Platform on a host
+
+Platform itself runs on a host through `melt deploy` (`melt/docs/design/deploy.md`), as a digest-pinned OCI image on `melt-runtime` with Postgres beside it. The API edge and its Git worker are one image and one container, because the edge starts the worker. This was proved on a test host by `platform/tests/deploy.rs`: deploy, a real Git round trip, a broken release rolled back by its health check, a redeploy of the same release that changes nothing, and an upgrade that keeps the repositories on the volume. The production host is not chosen yet.
+
+The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
+
 These are product interfaces, not claims that the corresponding runtime is implemented here today. The target trust boundary follows FastEnv's project VM design. Customer code, build scripts, and tests never execute in the platform API process.

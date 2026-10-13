@@ -49,6 +49,24 @@ pub struct Limits {
     pub cpu_millis: Option<u64>,
 }
 
+/// A host directory bind-mounted into a container. A volume is read-write. A secret mount is read-only.
+///
+/// The source is cloned into a detached mount before the root changes, and moved onto the target after it, so a
+/// symbolic link in the image can never send the target to the host's file system. The mount is `nosuid` and
+/// `nodev`. The target's parent directories are made as needed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    /// An existing directory on the host, as an absolute path with no symbolic link as its last part.
+    pub source: PathBuf,
+    /// Where it appears in the container: an absolute path with no `.` or `..`, and not under `/proc`, `/sys`,
+    /// or `/dev`.
+    pub target: String,
+    pub read_only: bool,
+}
+
+/// The most mounts one container takes. The child holds their descriptors in a fixed array.
+pub const MAX_MOUNTS: usize = 16;
+
 /// How PID 1 of a container ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -86,6 +104,7 @@ pub(crate) struct LaunchSpec<'a> {
     pub read_only_root: bool,
     /// Replaces the image's `User` when set. The same rules apply (`name[:group]` or `uid[:gid]`).
     pub user: Option<String>,
+    pub mounts: Vec<Mount>,
 }
 
 // Docker's default capability set, so ordinary images run (docs/design/runtime.md).
@@ -139,6 +158,7 @@ const STEPS: &[&str] = &[
     "mount /dev/pts",
     "install the seccomp filter",
     "close inherited descriptors",
+    "mount a directory into the container",
 ];
 const S_WAIT: u32 = 0;
 const S_CGROUPNS: u32 = 1;
@@ -167,6 +187,23 @@ const S_EXEC: u32 = 23;
 const S_PTS: u32 = 24;
 const S_SECCOMP: u32 = 25;
 const S_CLOSEFDS: u32 = 26;
+const S_BIND: u32 = 27;
+
+// The new mount API (Linux 5.2). These numbers are the same on every architecture.
+const SYS_OPEN_TREE: libc::c_long = 428;
+const SYS_MOVE_MOUNT: libc::c_long = 429;
+const OPEN_TREE_CLONE: libc::c_ulong = 1;
+const OPEN_TREE_CLOEXEC: libc::c_ulong = libc::O_CLOEXEC as libc::c_ulong;
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_ulong = 4;
+
+/// One mount, ready for the child: no allocation is left to do.
+struct Bind {
+    source: CString,
+    target: CString,
+    /// Every directory from the first part of the target down to the target itself.
+    mkdirs: Vec<CString>,
+    read_only: bool,
+}
 
 struct Device {
     path: CString,
@@ -206,6 +243,7 @@ struct Plan {
     keep_caps: u64,
     cap_last: u32,
     log_fd: RawFd,
+    binds: Vec<Bind>,
 }
 
 /// One launch at a time per process. A concurrent `clone` would hold a copy of this launch's error pipe until it
@@ -466,7 +504,85 @@ fn plan(
         keep_caps: default_capabilities(),
         cap_last: sys::cap_last_cap(),
         log_fd,
+        binds: binds_for(&spec.mounts)?,
     })
+}
+
+/// Check each mount and build what the child needs to apply it.
+fn binds_for(mounts: &[Mount]) -> Result<Vec<Bind>> {
+    if mounts.len() > MAX_MOUNTS {
+        return Err(Error::Invalid(format!(
+            "{} mounts is more than the {MAX_MOUNTS} one container takes",
+            mounts.len()
+        )));
+    }
+    let bad = |m: String| Err(Error::Invalid(m));
+    let mut out: Vec<Bind> = Vec::new();
+    for m in mounts {
+        let Some(rest) = m.target.strip_prefix('/') else {
+            return bad(format!("mount target {:?} is not absolute", m.target));
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
+            return bad(format!(
+                "mount target {:?} has an empty part, `.`, or `..`",
+                m.target
+            ));
+        }
+        if matches!(parts[0], "proc" | "sys" | "dev") {
+            return bad(format!(
+                "mount target {:?} is under a system directory",
+                m.target
+            ));
+        }
+        if out
+            .iter()
+            .any(|b| b.target.to_bytes() == m.target.as_bytes())
+        {
+            return bad(format!("mount target {:?} is used twice", m.target));
+        }
+        if !m.source.is_absolute() {
+            return bad(format!(
+                "mount source {} is not absolute",
+                m.source.display()
+            ));
+        }
+        match fs::symlink_metadata(&m.source) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => {
+                return bad(format!(
+                    "mount source {} is not a directory (a symbolic link does not count)",
+                    m.source.display()
+                ))
+            }
+            Err(e) => {
+                return bad(format!(
+                    "mount source {} cannot be read ({e})",
+                    m.source.display()
+                ))
+            }
+        }
+        let c = |s: &str| {
+            CString::new(s).map_err(|_| Error::Invalid(format!("{s:?} holds a NUL byte")))
+        };
+        let mut mkdirs = Vec::new();
+        let mut at = String::new();
+        for part in &parts {
+            at.push('/');
+            at.push_str(part);
+            mkdirs.push(c(&at)?);
+        }
+        out.push(Bind {
+            source: cstr(&m.source)?,
+            target: c(&m.target)?,
+            mkdirs,
+            read_only: m.read_only,
+        });
+    }
+    Ok(out)
 }
 
 fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
@@ -711,6 +827,19 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
             Some(c"mode=755")
         )
     );
+    // Clone each mount source into a detached mount while the host's paths are still reachable. They are moved onto
+    // their targets after the pivot, where a link in the image can only point inside the container.
+    let mut trees = [-1 as libc::c_int; MAX_MOUNTS];
+    for (slot, b) in trees.iter_mut().zip(&p.binds) {
+        let fd = libc::syscall(
+            SYS_OPEN_TREE,
+            libc::AT_FDCWD,
+            b.source.as_ptr(),
+            OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
+        ) as libc::c_int;
+        must!(S_BIND, fd);
+        *slot = fd;
+    }
     // pivot_root(".", ".") stacks the old root on top of the new one, and the detach removes it.
     must!(S_PIVOT, libc::chdir(p.rootfs.as_ptr()));
     must!(
@@ -719,6 +848,33 @@ unsafe fn child(p: &Plan, sync: RawFd, err: RawFd) -> ! {
     );
     must!(S_OLDROOT, libc::umount2(c".".as_ptr(), libc::MNT_DETACH));
     must!(S_OLDROOT, libc::chdir(c"/".as_ptr()));
+    for (fd, b) in trees.iter().zip(&p.binds) {
+        for d in &b.mkdirs {
+            if libc::mkdir(d.as_ptr(), 0o755) < 0 && *libc::__errno_location() != libc::EEXIST {
+                fail(err, S_BIND);
+            }
+        }
+        must!(
+            S_BIND,
+            libc::syscall(
+                SYS_MOVE_MOUNT,
+                *fd,
+                c"".as_ptr(),
+                libc::AT_FDCWD,
+                b.target.as_ptr(),
+                MOVE_MOUNT_F_EMPTY_PATH,
+            ) as libc::c_int
+        );
+        libc::close(*fd);
+        let mut flags = libc::MS_REMOUNT | libc::MS_BIND | nosuid_nodev;
+        if b.read_only {
+            flags |= libc::MS_RDONLY;
+        }
+        must!(
+            S_BIND,
+            libc::mount(NONE, b.target.as_ptr(), NONE, flags, std::ptr::null())
+        );
+    }
     if p.read_only {
         must!(
             S_READONLY,

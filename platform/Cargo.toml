@@ -41,6 +41,10 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 
 [dev-dependencies]
+# The deploy test builds a Platform OCI image layout the way melt-runtime's launcher tests build theirs.
+flate2 = "1"
+libc = "0.2"
+tar = "0.4"
 # The pkt-line encoder, so unit tests build Git requests and reports.
 gix-packetline = { version = "0.21.4", features = ["blocking-io"] }
 melt-runtime = { path = "../melt/crates/melt-runtime" }

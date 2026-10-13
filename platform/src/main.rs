@@ -224,7 +224,10 @@ async fn run_worker() -> BoxResult<()> {
 }
 
 async fn run_api() -> BoxResult<()> {
-    let token = std::env::var("PLATFORM_TOKEN").map_err(|_| "PLATFORM_TOKEN is required")?;
+    // An unreadable password file would turn the registry off without a word, so refuse to start instead.
+    registry::secret_env("PLATFORM_DB_PASSWORD")?;
+    let token = registry::secret_env("PLATFORM_TOKEN")?
+        .ok_or("PLATFORM_TOKEN or PLATFORM_TOKEN_FILE is required")?;
     if token.len() < 32 {
         return Err("PLATFORM_TOKEN must be at least 32 characters".into());
     }
@@ -262,6 +265,7 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_PORT",
         "PLATFORM_DB_USER",
         "PLATFORM_DB_PASSWORD",
+        "PLATFORM_DB_PASSWORD_FILE",
         "PLATFORM_DB_NAME",
         "PLATFORM_PAIRING_TTL_SECS",
         "PLATFORM_QUEUE_SWEEP_SECS",
