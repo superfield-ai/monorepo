@@ -43,7 +43,7 @@ Browser attributes such as user agent and screen size are not sufficient proof. 
 **Open items.** Each needs an owner decision or a later version:
 
 - A harness integrity or provenance proof, to raise the harness signal above `reported`.
-- Device keys held by CCSD. Platform cannot see where a key is held. The `sf` CLI does not yet create a device key or ask for a decision.
+- Platform cannot see where a device key is held. The `sf` CLI keeps it in CCSD (see "The `sf` commands").
 - What happens to an advance that is never repaid. Today the `402` simply stays.
 - Whether a tenant with a second agent may present that agent's signals.
 
@@ -94,4 +94,10 @@ The payment method is whatever the billing page's payment provider accepts. Choo
 - `POST /v1/billing/advance` with `{"decision_id", "accept": true, "amount_minor", "terms_version"}` takes the advance. A replay changes nothing. A decision below the threshold answers `403`.
 - `GET /v1/billing/ledger` shows the advance (`none`, `open`, or `closed`, with granted, used, and remaining amounts), the amount owed, the prepaid balance, and the latest decision.
 - The browser signal is recorded when a paired browser proves possession of its key.
+
+**The `sf` commands, 13 October 2026.** `sf` reaches the three routes above.
+
+- `sf eligibility` has CCSD create a development-device key once. It is a second CCSD key, never the agent key, and its ID stays in the state file across re-pairings. `sf` signs the device challenge with it, sends the harness from `--harness-name`, `--harness-installation`, and `--harness-version` (or `SF_HARNESS_NAME`, `SF_HARNESS_INSTALLATION_ID`, `SF_HARNESS_VERSION`), and prints the signals. An eligible decision prints the offer and every term, and says that nothing is accepted. Any other decision prints the pay-as-you-go billing page for the person to open in the paired browser.
+- `sf accept-advance [--amount USD]` is the only command that sends `"accept": true`. It uses the decision and the terms version that `sf eligibility` last showed. With no offer on file it refuses. The amount is 0.01 up to the offer, and defaults to the whole offer.
+- The end-to-end test `tests/sf_eligibility.rs` runs real `sf`, `ccsd`, and Postgres to an accepted advance. Its defeat run signs the device challenge with the agent key and shows the device signal fails.
 - Evidence is advisory. The tests run under the developer's own uid.
