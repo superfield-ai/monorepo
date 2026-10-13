@@ -392,3 +392,21 @@ entries:
     rules:
     - TQ-X-005
     - WORKER-P-009
+- version: 22
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 12 rules modified
+    rules:
+    - DATA-A-001
+    - DEPLOY-C-016
+    - DEPLOY-D-009
+    - DEPLOY-X-009
+    - ENV-C-002
+    - ENV-C-003
+    - ENV-C-015
+    - ENV-C-026
+    - ENV-C-027
+    - ENV-D-007
+    - WORKER-C-006
+    - WORKER-C-020

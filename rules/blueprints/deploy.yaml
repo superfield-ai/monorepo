@@ -885,24 +885,25 @@ rules:
     name: migration-job-before-rollout
     type: design_pattern
     description: >
-      The deployment script (deploy.sh) runs the master seed program (see DATA-D-017) as a k8s
-      Job before the rolling update of application pods. Sequence: (1) apply the seed Job
-      targeting the new image tag, (2) kubectl wait for the Job to reach Complete (timeout 10
-      minutes), (3) abort if the Job fails and do not proceed to app rollout, (4) roll out the
-      new app version, (5) wait for rollout and verify the health endpoint. The seed is a
-      standalone program never imported by the app server. It converges the schema to the
-      declared version and passes its post-checks before any new application pod starts. Data
-      backfills are not part of this Job. They run afterwards as background migration workers
-      (see DATA-D-018).
+      The deployment script runs the master seed program (see DATA-D-017) as a one-shot seed
+      step before the rolling update of the application. Sequence: (1) run the seed step
+      targeting the new image, (2) wait for it to reach a successful end state within a declared
+      timeout (10 minutes by default), (3) abort if it fails and do not proceed to app rollout,
+      (4) roll out the new app version, (5) wait for rollout and verify the health endpoint and
+      the deployed image digest. The seed is a standalone program never imported by the app
+      server. It converges the schema to the declared version and passes its post-checks before
+      any new application instance starts. Data backfills are not part of this step. They run
+      afterwards as background migration workers (see DATA-D-018). Example (Kubernetes): a Job
+      waited on with kubectl wait, then a rolling update of the Deployment.
     problem: |
       Running migrations inside the application startup path means every pod restart executes
       migrations concurrently with other pods. Failed migrations leave the cluster in a
       partially-migrated state with no clear recovery path. Migrations that acquire locks block
       application health checks and cause cascading restarts.
     solution: |
-      Migrations run once as a pre-rollout Job. The Job's exit code gates the entire rollout.
-      On failure, no application pods are updated, preserving the known-good state. The deploy
-      agent must verify compatibility checkboxes before applying the Job.
+      Migrations run once as a pre-rollout seed step. Its exit status gates the entire rollout.
+      On failure, no application instances are updated, preserving the known-good state. The deploy
+      agent must verify compatibility checkboxes before running the seed step.
     tradeoffs: |
       Adds a sequential step to the deploy pipeline. Migrations cannot be parallelized with the
       app rollout. This is intentional — the database must be in its target state before new
@@ -1255,8 +1256,10 @@ rules:
     name: immutable-image-digest-verified
     type: checklist
     description: >
-      Deployment verified to use immutable image digest (not mutable tag)
-      in kubectl get deployment output.
+      Deployment verified to run an immutable image digest (not a mutable tag). The deployed
+      digest is read back from the orchestrator and matches the digest that was built and
+      released. Example (Kubernetes): the image field in kubectl get deployment output is a
+      digest.
     links:
       - {target: 765231ae4d6c, rel: verifies}
     deprecated: false
@@ -1781,11 +1784,12 @@ rules:
     name: migration-bypasses-job
     type: antipattern
     description: >
-      Running database migrations outside the k8s Job mechanism — e.g. calling migrator.ts
-      directly from a shell, embedding migration logic in the application startup path, or
-      running migrations from CI without kubectl wait. The Job mechanism provides timeout,
-      exit-code gating, and integration with the deploy script's abort logic. Bypassing it
-      means a failed migration does not prevent the app rollout from proceeding.
+      Running database migrations outside the one-shot seed step, for example calling the
+      migrator directly from a shell, embedding migration logic in the application startup path,
+      or running migrations from CI without waiting on the step's end state. The seed step
+      provides timeout, exit-status gating, and integration with the deploy script's abort
+      logic. Bypassing it means a failed migration does not prevent the app rollout from
+      proceeding.
     links:
       - {target: 899e9bc38f80, rel: contradicts}
       - {target: c5e9baf55574, rel: contradicts}

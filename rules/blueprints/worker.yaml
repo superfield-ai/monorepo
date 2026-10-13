@@ -761,12 +761,14 @@ rules:
     name: network-policy-blocks-direct-db
     type: checklist
     description: >
-      Worker container cannot reach the database port under any circumstances. Primary enforcement:
-      Kubernetes network policy denies all egress from the worker namespace to the database port.
-      Secondary enforcement: no database credentials are present in the worker environment
-      (WORKER-C-002). Both layers must be verified independently. Network policy test: kubectl exec
-      into a worker pod and attempt a TCP connection to the database host:port — connection must be
-      refused or timeout. This is the most critical checklist item for zero-database-connectivity.
+      Worker container cannot reach the database port under any circumstances. Primary
+      enforcement: a network policy denies all egress from the worker network segment to the
+      database port. Secondary enforcement: no database credentials are present in the worker
+      environment (WORKER-C-002). Both layers must be verified independently. Network policy
+      test: from inside a worker instance, attempt a TCP connection to the database host:port.
+      The connection must be refused or time out. This is the most critical checklist item for
+      zero-database-connectivity. Example (Kubernetes): a NetworkPolicy on the worker namespace,
+      tested with kubectl exec into a worker pod.
     links:
       - {target: 828eead860c0, rel: verifies}
       - {target: 04607753d09a, rel: verifies}
@@ -933,11 +935,12 @@ rules:
     type: checklist
     description: >
       Agent type isolation penetration tested across three axes: (1) worker network cannot reach
-      database port — network policy enforced, confirmed via kubectl exec TCP probe (WORKER-C-006);
-      (2) coding-agent service token cannot subscribe to analysis stream or claim analysis tasks —
-      API-layer type scope enforced, confirmed with 403 responses (WORKER-C-014); (3) worker
-      container environment contains no database credentials — confirmed by inspecting env and
-      mounted secrets (WORKER-C-002). All three must fail as expected.
+      database port, network policy enforced, confirmed by a TCP probe from inside a worker
+      (WORKER-C-006); (2) coding-agent service token cannot subscribe to analysis stream or
+      claim analysis tasks, API-layer type scope enforced, confirmed with 403 responses
+      (WORKER-C-014); (3) worker container environment contains no database credentials,
+      confirmed by inspecting env and mounted secrets (WORKER-C-002). All three must fail as
+      expected.
     links:
       - {target: 828eead860c0, rel: verifies}
       - {target: f84a99a27579, rel: verifies}

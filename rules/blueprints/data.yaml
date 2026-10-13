@@ -1051,14 +1051,13 @@ rules:
     name: three-database-single-instance
     type: architecture
     description: >
-      Baseline architecture: a single PostgreSQL instance hosts three databases
-      (superfield_app, superfield_analytics, superfield_audit) with three separate
-      connection pools and roles (app_rw, analytics_w, audit_w). KMS runs as a
-      separate process. Analytics events flow through an in-process pipeline
-      that pseudonymizes before writing. Local development uses Kubernetes or
-      Docker Compose to deploy the application container alongside PostgreSQL.
-      Acceptable for pre-production; replaced by independent managed
-      databases when availability SLAs require it.
+      Baseline architecture: a single PostgreSQL instance hosts three databases (superfield_app,
+      superfield_analytics, superfield_audit) with three separate connection pools and roles
+      (app_rw, analytics_w, audit_w). KMS runs as a separate process. Analytics events flow
+      through an in-process pipeline that pseudonymizes before writing. Local development
+      deploys the application container alongside PostgreSQL through the project's container
+      orchestrator (examples: Kubernetes, Docker Compose). Acceptable for pre-production;
+      replaced by independent managed databases when availability SLAs require it.
     diagram: |
       ┌──────────────────────────────────────────────────┐
       │                Application Server                │
