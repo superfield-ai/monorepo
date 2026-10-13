@@ -36,6 +36,16 @@ After claim, the browser must also prove possession of its installation key and 
 - A `deployment_id` points at an immutable build artifact digest and the runtime configuration digest; promotion changes a route pointer only after health checks.
 - Git ref updates are treated as untrusted events until the identity, authorization, and source SHA are recorded. A mirror never gets to claim the protected merge gate's authority.
 
+### Protected refs
+
+Version 1, decided 11 October 2026 from the canon. The owner may widen it.
+
+1. **Lifting a protection is a role on the paired browser.** It follows the pattern of "Browser roles" in [onboarding](onboarding.md#browser-roles). The browser whose key registered the agent's pairing address holds the role for that agent's tenant. Recovery moves the role with the address.
+2. **It is never an agent scope.** An agent session never carries a scope that lifts a protection. A push never lifts one. Reason: an agent asserting a role is the failure that "Browser roles" already refuses.
+3. **Every lift is audited.** The audit entry names the tenant, the repository, the ref, the browser key, and the commit SHA before and after. A lift that cannot be audited is refused.
+
+The code that enforces this is separate work.
+
 ### Tenants and Git ingress
 
 This is Platform policy, decided for the `platform-tenant-git-ingress` feature. Projects do not exist yet, so a repository belongs to its tenant directly. A later project feature puts a `project_id` between them.

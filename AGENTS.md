@@ -37,6 +37,8 @@ docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1 -v "$PWD:$PWD" -w "$PW
   monorepo-ci bash scripts/ci-gates.sh ci
 ```
 
+- Run one CI run at a time, and merge it before the next. Rerun a lost run with `forgectl run-ci <id>`. See "What CI evidence covers" in section 4.
+- Keep disk above 40 GB. Delete a merged branch's cache partition and worktree `target/` through a container. Give a parallel worker a private `CARGO_TARGET_DIR`. See "Running the loop unattended" in section 5.
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
