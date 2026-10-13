@@ -126,7 +126,58 @@ pub enum Node {
     ActionButton {
         id: String,
         label: String,
+        /// The view's one visually primary action. Absent on the wire means false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        primary: bool,
     },
+}
+
+/// Why a screen failed the one-primary-action rule (UX-D-002, UX-C-014).
+#[derive(Debug, PartialEq, Eq)]
+pub enum PrimaryActionError {
+    None,
+    Many(Vec<String>),
+}
+
+impl std::fmt::Display for PrimaryActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrimaryActionError::None => write!(f, "the view has no primary action"),
+            PrimaryActionError::Many(ids) => {
+                write!(
+                    f,
+                    "the view has {} primary actions: {}",
+                    ids.len(),
+                    ids.join(", ")
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PrimaryActionError {}
+
+/// Refuses a tree with zero or more than one primary action. Wire reading does not call it,
+/// because only a whole view carries the rule. The server calls it before it sends a screen.
+pub fn validate_primary_action(root: &Node) -> Result<(), PrimaryActionError> {
+    fn collect(n: &Node, out: &mut Vec<String>) {
+        match n {
+            Node::Screen { children, .. } | Node::Section { children, .. } => {
+                children.iter().for_each(|c| collect(c, out))
+            }
+            Node::ActionButton {
+                id, primary: true, ..
+            } => out.push(id.clone()),
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    collect(root, &mut ids);
+    match ids.len() {
+        0 => Err(PrimaryActionError::None),
+        1 => Ok(()),
+        _ => Err(PrimaryActionError::Many(ids)),
+    }
 }
 
 /// A tree plus the version a reader checks before it draws anything.
