@@ -146,3 +146,27 @@ fn listen_notify_delivers_across_connections() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].payload, "task-2");
 }
+
+#[test]
+fn scram_applies_saslprep_to_the_password() {
+    let pg = pg();
+    pg.psql("create role prepped login password 'pässwörd one'")
+        .unwrap();
+    let connect = |password: &str| {
+        let mut o = options(&pg, password);
+        o.user = "prepped".into();
+        Connection::connect(&o)
+    };
+    assert!(connect("pässwörd one").is_ok(), "the exact password");
+    // SASLprep maps a no-break space to an ASCII space, on the server and in the client. Without it this login fails.
+    assert!(
+        connect("pässwörd\u{a0}one").is_ok(),
+        "a no-break space is the same password"
+    );
+    assert_eq!(
+        connect("passwort one")
+            .err()
+            .and_then(|e| e.sqlstate().map(String::from)),
+        Some("28P01".into())
+    );
+}

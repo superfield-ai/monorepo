@@ -1,0 +1,1517 @@
+//! `melt deploy`: run a release on a host as digest-pinned OCI images through `melt-runtime` (docs/design/runtime.md,
+//! docs/design/deploy.md). No Kubernetes, no Docker daemon.
+//!
+//! A deploy spec is one YAML file. It names the runtime root, an ordered list of one-shot `jobs` (a schema seed, for
+//! example), and an ordered list of `services`. Every image is named by digest. A secret is a host file that the
+//! service sees under `/run/secrets` through a read-only mount. A volume is a host directory that survives a
+//! release. A secret never travels in an environment variable, and the spec refuses a variable that looks like one.
+//!
+//! One run does this:
+//!
+//! 1. Parse and check the spec, then make sure every image is in the runtime's store, verified by digest.
+//! 2. Work out what changed. A service changed when its fingerprint (its whole configuration and the hash of each
+//!    secret) is not the one recorded for the last release, or when it does not run healthy on that digest. When
+//!    nothing changed the run ends here, so the same release twice changes nothing.
+//! 3. Run each job to the end. A job that fails stops the run before any service is touched.
+//! 4. Roll the services out in order. A service on the host network stops first, because the new container
+//!    would fight the old one for its ports. Any other service starts beside the old one, which keeps serving until
+//!    the new one is healthy.
+//! 5. A service that never becomes healthy, or a service that is unhealthy at the end, rolls the whole release
+//!    back: every service the run replaced is deployed again from its recorded configuration, and a service the
+//!    release added is stopped.
+//! 6. On success the release is recorded, and the containers are left running for the next `melt deploy`.
+//!
+//! State lives under `<root>/deploy/`: `current.json` (the last good release, atomically replaced) and
+//! `deployments.jsonl` (one line per run that did something). Neither file holds a secret.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{chown, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use melt_runtime::{
+    Digest, Exit, Health, HealthCheck, ImageRef, Limits, Mount, Network, Probe, Registry, Runtime,
+    RuntimeConfig, ServiceSpec, Trust,
+};
+use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
+
+/// Where a service sees its secrets.
+pub const SECRETS_TARGET: &str = "/run/secrets";
+const MAX_SECRET_BYTES: u64 = 1 << 20;
+const DEFAULT_JOB_TIMEOUT_SECS: u64 = 600;
+const CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+];
+
+// ---------------------------------------------------------------------------------------------------------------
+// The spec
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One service or one job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workload {
+    pub name: String,
+    /// `[registry/]repository[:tag]@sha256:<hex>`. A tag alone is refused.
+    pub image: String,
+    /// A local OCI image layout to import the image from, instead of pulling it from its registry.
+    pub layout: Option<PathBuf>,
+    pub args: Option<Vec<String>>,
+    pub env: BTreeMap<String, String>,
+    pub user: Option<String>,
+    pub network: Network,
+    pub read_only_root: bool,
+    pub memory_mb: Option<u64>,
+    pub pids: Option<u64>,
+    pub cpu_millis: Option<u64>,
+    /// Services only.
+    pub health: Option<HealthSpec>,
+    pub stop_grace_secs: u64,
+    /// Jobs only: how long the job may run.
+    pub timeout_secs: u64,
+    /// File name under `/run/secrets` to the host file that holds the secret.
+    pub secrets: BTreeMap<String, PathBuf>,
+    /// Volume name to the path where it appears in the container.
+    pub volumes: BTreeMap<String, String>,
+    /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
+    raw: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthSpec {
+    pub probe: Probe,
+    pub timeout_ms: u64,
+    pub interval_ms: u64,
+    pub deadline_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Spec {
+    pub release: String,
+    pub root: PathBuf,
+    pub cgroup: PathBuf,
+    pub jobs: Vec<Workload>,
+    pub services: Vec<Workload>,
+}
+
+/// Reads one YAML mapping and refuses any key nobody asked for.
+struct Fields<'a> {
+    what: String,
+    map: &'a Map<String, Value>,
+    seen: BTreeSet<&'static str>,
+}
+
+impl<'a> Fields<'a> {
+    fn new(what: &str, v: &'a Value) -> Result<Fields<'a>, String> {
+        let map = v
+            .as_object()
+            .ok_or_else(|| format!("{what} must be a mapping"))?;
+        Ok(Fields {
+            what: what.to_string(),
+            map,
+            seen: BTreeSet::new(),
+        })
+    }
+
+    fn get(&mut self, key: &'static str) -> Option<&'a Value> {
+        self.seen.insert(key);
+        self.map.get(key).filter(|v| !v.is_null())
+    }
+
+    fn string(&mut self, key: &'static str) -> Result<Option<String>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("{}: {key} must be text", self.what)),
+        }
+    }
+
+    fn required(&mut self, key: &'static str) -> Result<String, String> {
+        self.string(key)?
+            .ok_or_else(|| format!("{}: {key} is required", self.what))
+    }
+
+    fn number(&mut self, key: &'static str) -> Result<Option<u64>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("{}: {key} must be a whole number", self.what)),
+        }
+    }
+
+    fn flag(&mut self, key: &'static str) -> Result<Option<bool>, String> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("{}: {key} must be true or false", self.what)),
+        }
+    }
+
+    fn done(self) -> Result<(), String> {
+        for k in self.map.keys() {
+            if !self.seen.contains(k.as_str()) {
+                return Err(format!("{}: unknown field {k}", self.what));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scalar_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn valid_service_name(n: &str) -> bool {
+    (1..=63).contains(&n.len())
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_file_name(n: &str) -> bool {
+    (1..=128).contains(&n.len())
+        && n != "."
+        && n != ".."
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// An environment name that stands for a secret. Such a value belongs in a mounted file, so the spec refuses it
+/// (the `_FILE` form names a path and is fine).
+fn looks_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "PASSWORD",
+        "PASSWD",
+        "TOKEN",
+        "SECRET",
+        "PRIVATE_KEY",
+        "API_KEY",
+        "MASTER_KEY",
+    ]
+    .iter()
+    .any(|w| upper.ends_with(w))
+}
+
+/// The numeric `uid[:gid]` of a user setting, when it is one.
+fn numeric_user(user: &str) -> Option<(u32, u32)> {
+    let (u, g) = match user.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (user, None),
+    };
+    let uid: u32 = u.parse().ok()?;
+    let gid: u32 = match g {
+        Some(g) => g.parse().ok()?,
+        None => uid,
+    };
+    Some((uid, gid))
+}
+
+fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
+    let name = entry
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("every service and job needs a name")?
+        .to_string();
+    if !valid_service_name(&name) {
+        return Err(format!(
+            "{name:?} is not a valid name (1 to 63 of a-z, 0-9, and dashes)"
+        ));
+    }
+    let what = format!("{} {name}", if job { "job" } else { "service" });
+    let mut f = Fields::new(&what, entry)?;
+    f.get("name");
+    let image = f.required("image")?;
+    ImageRef::parse(&image).map_err(|e| format!("{what}: {e}"))?;
+    let layout = f.string("layout")?.map(PathBuf::from);
+    if let Some(l) = &layout {
+        if !l.is_absolute() {
+            return Err(format!("{what}: layout must be an absolute path"));
+        }
+    }
+    let args = match f.get("args") {
+        None => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|v| {
+                    scalar_text(v).ok_or_else(|| format!("{what}: args must be a list of text"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => return Err(format!("{what}: args must be a list")),
+    };
+    let mut env = BTreeMap::new();
+    match f.get("env") {
+        None => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                if k.is_empty() || k.contains('=') {
+                    return Err(format!("{what}: environment name {k:?} is not valid"));
+                }
+                if looks_secret(k) {
+                    return Err(format!(
+                        "{what}: {k} looks like a secret. Mount it as a file under {SECRETS_TARGET} through `secrets`, and set {k}_FILE to its path"
+                    ));
+                }
+                let text = scalar_text(v)
+                    .ok_or_else(|| format!("{what}: environment value of {k} must be text"))?;
+                env.insert(k.clone(), text);
+            }
+        }
+        Some(_) => return Err(format!("{what}: env must be a mapping")),
+    }
+    let user = f.string("user")?;
+    let network = match f.string("network")?.as_deref() {
+        None | Some("private") => Network::Private,
+        Some("host") => Network::Host,
+        Some(other) => {
+            return Err(format!(
+                "{what}: network must be private or host, not {other:?}"
+            ))
+        }
+    };
+    let read_only_root = f.flag("read_only_root")?.unwrap_or(true);
+    let (mut memory_mb, mut pids, mut cpu_millis) = (None, None, None);
+    if let Some(l) = f.get("limits") {
+        let mut lf = Fields::new(&format!("{what} limits"), l)?;
+        memory_mb = lf.number("memory_mb")?;
+        pids = lf.number("pids")?;
+        cpu_millis = lf.number("cpu_millis")?;
+        lf.done()?;
+    }
+    let health = match f.get("health") {
+        None => None,
+        Some(h) => Some(parse_health(&what, h)?),
+    };
+    if !job && health.is_none() {
+        return Err(format!("{what}: a service needs a health check"));
+    }
+    if job && health.is_some() {
+        return Err(format!(
+            "{what}: a job has no health check. It succeeds by exiting 0"
+        ));
+    }
+    let stop_grace_secs = f.number("stop_grace_secs")?.unwrap_or(10);
+    let timeout_secs = f.number("timeout_secs")?;
+    if !job && timeout_secs.is_some() {
+        return Err(format!("{what}: timeout_secs is for jobs"));
+    }
+    let mut secrets = BTreeMap::new();
+    match f.get("secrets") {
+        None => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                if !valid_file_name(k) {
+                    return Err(format!(
+                        "{what}: secret name {k:?} is not a plain file name"
+                    ));
+                }
+                let path = v
+                    .as_str()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(|| {
+                        format!("{what}: secret {k} must name an absolute path on the host")
+                    })?;
+                secrets.insert(k.clone(), path);
+            }
+        }
+        Some(_) => return Err(format!("{what}: secrets must be a mapping")),
+    }
+    let mut volumes = BTreeMap::new();
+    match f.get("volumes") {
+        None => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                if !valid_file_name(k) {
+                    return Err(format!(
+                        "{what}: volume name {k:?} is not a plain file name"
+                    ));
+                }
+                let target = v
+                    .as_str()
+                    .filter(|t| t.starts_with('/'))
+                    .ok_or_else(|| format!("{what}: volume {k} must name an absolute path"))?;
+                if target == SECRETS_TARGET {
+                    return Err(format!("{what}: volume {k} would cover {SECRETS_TARGET}"));
+                }
+                volumes.insert(k.clone(), target.to_string());
+            }
+        }
+        Some(_) => return Err(format!("{what}: volumes must be a mapping")),
+    }
+    f.done()?;
+    if (!secrets.is_empty() || !volumes.is_empty())
+        && user.as_deref().is_some_and(|u| numeric_user(u).is_none())
+    {
+        return Err(format!(
+            "{what}: a service that owns secrets or volumes needs a numeric user (uid or uid:gid), so the host files can be given to it"
+        ));
+    }
+    Ok(Workload {
+        name,
+        image,
+        layout,
+        args,
+        env,
+        user,
+        network,
+        read_only_root,
+        memory_mb,
+        pids,
+        cpu_millis,
+        health,
+        stop_grace_secs,
+        timeout_secs: timeout_secs.unwrap_or(DEFAULT_JOB_TIMEOUT_SECS),
+        secrets,
+        volumes,
+        raw: entry.clone(),
+    })
+}
+
+fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
+    let mut hf = Fields::new(&format!("{what} health"), h)?;
+    let port =
+        hf.number("port")?
+            .filter(|p| (1..=65535).contains(p))
+            .ok_or_else(|| format!("{what}: health needs a port from 1 to 65535"))? as u16;
+    let probe = match hf.string("kind")?.as_deref() {
+        Some("http") => Probe::Http {
+            port,
+            path: hf
+                .string("path")?
+                .filter(|p| p.starts_with('/'))
+                .ok_or_else(|| format!("{what}: an http health check needs a path from /"))?,
+        },
+        Some("tcp") => {
+            hf.get("path");
+            Probe::Tcp { port }
+        }
+        _ => return Err(format!("{what}: health kind must be http or tcp")),
+    };
+    let timeout_ms = hf.number("timeout_ms")?.unwrap_or(2000);
+    let interval_ms = hf.number("interval_ms")?.unwrap_or(200);
+    let deadline_secs = hf.number("deadline_secs")?.unwrap_or(30);
+    hf.done()?;
+    if interval_ms == 0 || timeout_ms == 0 || deadline_secs == 0 {
+        return Err(format!("{what}: health timings must be above zero"));
+    }
+    Ok(HealthSpec {
+        probe,
+        timeout_ms,
+        interval_ms,
+        deadline_secs,
+    })
+}
+
+impl Spec {
+    pub fn parse(text: &str) -> Result<Spec, String> {
+        let doc: Value = serde_saphyr::from_str(text).map_err(|e| format!("deploy spec: {e}"))?;
+        let mut f = Fields::new("deploy spec", &doc)?;
+        let release = f.required("release")?;
+        if !valid_file_name(&release) {
+            return Err(format!(
+                "release {release:?} must be 1 to 128 of letters, digits, '.', '_', and '-'"
+            ));
+        }
+        let rt = f.get("runtime").ok_or("deploy spec: runtime is required")?;
+        let mut rf = Fields::new("runtime", rt)?;
+        let root = PathBuf::from(rf.required("root")?);
+        let cgroup = PathBuf::from(rf.required("cgroup")?);
+        rf.done()?;
+        if !root.is_absolute() || !cgroup.is_absolute() {
+            return Err("runtime root and cgroup must be absolute paths".into());
+        }
+        let list = |v: Option<&Value>, job: bool| -> Result<Vec<Workload>, String> {
+            match v {
+                None => Ok(Vec::new()),
+                Some(Value::Array(a)) => a.iter().map(|e| parse_workload(e, job)).collect(),
+                Some(_) => Err(format!(
+                    "{} must be a list",
+                    if job { "jobs" } else { "services" }
+                )),
+            }
+        };
+        let jobs = list(f.get("jobs"), true)?;
+        let services = list(f.get("services"), false)?;
+        f.done()?;
+        if services.is_empty() {
+            return Err("deploy spec: at least one service is required".into());
+        }
+        let mut names = BTreeSet::new();
+        for w in jobs.iter().chain(&services) {
+            if !names.insert(w.name.clone()) {
+                return Err(format!("the name {} is used twice", w.name));
+            }
+        }
+        Ok(Spec {
+            release,
+            root,
+            cgroup,
+            jobs,
+            services,
+        })
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.root.join("deploy")
+    }
+}
+
+impl Workload {
+    fn image_ref(&self) -> ImageRef {
+        ImageRef::parse(&self.image).expect("checked when the spec was parsed")
+    }
+
+    fn digest(&self) -> Digest {
+        self.image_ref().digest().clone()
+    }
+
+    fn secrets_dir(&self, root: &Path) -> PathBuf {
+        root.join("secrets").join(&self.name)
+    }
+
+    fn volume_dir(&self, root: &Path, volume: &str) -> PathBuf {
+        root.join("volumes").join(&self.name).join(volume)
+    }
+
+    /// The mounts a workload gets: its volumes read-write, and its secrets read-only.
+    fn mounts(&self, root: &Path) -> Vec<Mount> {
+        let mut m: Vec<Mount> = self
+            .volumes
+            .iter()
+            .map(|(name, target)| Mount {
+                source: self.volume_dir(root, name),
+                target: target.clone(),
+                read_only: false,
+            })
+            .collect();
+        if !self.secrets.is_empty() {
+            m.push(Mount {
+                source: self.secrets_dir(root),
+                target: SECRETS_TARGET.into(),
+                read_only: true,
+            });
+        }
+        m
+    }
+
+    fn service_spec(&self, root: &Path) -> ServiceSpec {
+        let health = match &self.health {
+            Some(h) => HealthCheck {
+                probe: h.probe.clone(),
+                timeout: Duration::from_millis(h.timeout_ms),
+                interval: Duration::from_millis(h.interval_ms),
+                deadline: Duration::from_secs(h.deadline_secs),
+            },
+            // A job has no gate: it is run, not deployed.
+            None => HealthCheck::http(1, "/"),
+        };
+        let mut s = ServiceSpec::new(&self.name, self.digest(), health);
+        s.args = self.args.clone();
+        s.env = self.env.clone().into_iter().collect();
+        s.limits = Limits {
+            memory_bytes: self.memory_mb.map(|m| m.saturating_mul(1 << 20)),
+            pids: self.pids,
+            cpu_millis: self.cpu_millis,
+        };
+        s.network = self.network;
+        s.read_only_root = self.read_only_root;
+        s.stop_grace = Duration::from_secs(self.stop_grace_secs);
+        s.user = self.user.clone();
+        s.mounts = self.mounts(root);
+        s
+    }
+
+    /// Give the workload its host directories: each volume, and the secrets directory with a copy of each secret,
+    /// owned by the workload's user and readable by nobody else. Returns the SHA-256 of each secret, which goes into
+    /// the fingerprint so a rotated secret redeploys the service.
+    fn prepare(&self, root: &Path) -> Result<BTreeMap<String, String>, String> {
+        let owner = self.user.as_deref().and_then(numeric_user);
+        let own = |p: &Path| -> Result<(), String> {
+            if let Some((uid, gid)) = owner {
+                chown(p, Some(uid), Some(gid)).map_err(|e| {
+                    format!("{}: cannot give {} to {uid}: {e}", self.name, p.display())
+                })?;
+            }
+            Ok(())
+        };
+        for v in self.volumes.keys() {
+            let dir = self.volume_dir(root, v);
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("{}: {}: {e}", self.name, dir.display()))?;
+            // The parents hold every volume of the service, so only the service's own account may enter them.
+            if let Some(parent) = dir.parent() {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o711)).ok();
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("{}: {}: {e}", self.name, dir.display()))?;
+            own(&dir)?;
+        }
+        let mut hashes = BTreeMap::new();
+        if self.secrets.is_empty() {
+            return Ok(hashes);
+        }
+        let dir = self.secrets_dir(root);
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {}: {e}", self.name, dir.display()))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("{}: {}: {e}", self.name, dir.display()))?;
+        for (name, from) in &self.secrets {
+            let meta = fs::symlink_metadata(from).map_err(|e| {
+                format!(
+                    "{}: secret {name}: cannot read {}: {e}",
+                    self.name,
+                    from.display()
+                )
+            })?;
+            if !meta.is_file() || meta.len() > MAX_SECRET_BYTES {
+                return Err(format!(
+                    "{}: secret {name}: {} must be a regular file of at most {MAX_SECRET_BYTES} bytes",
+                    self.name,
+                    from.display()
+                ));
+            }
+            let bytes = fs::read(from)
+                .map_err(|e| format!("{}: secret {name}: {}: {e}", self.name, from.display()))?;
+            hashes.insert(name.clone(), hex(&Sha256::digest(&bytes)));
+            let to = dir.join(name);
+            let tmp = dir.join(format!(".{name}.new"));
+            let _ = fs::remove_file(&tmp);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(&tmp)
+                .map_err(|e| format!("{}: secret {name}: {e}", self.name))?;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("{}: secret {name}: {e}", self.name))?;
+            own(&tmp)?;
+            fs::rename(&tmp, &to).map_err(|e| format!("{}: secret {name}: {e}", self.name))?;
+        }
+        // A secret the spec no longer lists goes away with the next release.
+        for e in fs::read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", self.name))?
+            .flatten()
+        {
+            if !self
+                .secrets
+                .contains_key(e.file_name().to_string_lossy().as_ref())
+            {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        own(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
+            .map_err(|e| format!("{}: {}: {e}", self.name, dir.display()))?;
+        Ok(hashes)
+    }
+
+    /// A hash of everything that decides how the service runs. The secrets count by content.
+    fn fingerprint(&self, secret_hashes: &BTreeMap<String, String>) -> String {
+        let probe = self.health.as_ref().map(|h| {
+            json!({
+                "probe": match &h.probe {
+                    Probe::Http { port, path } => json!({"http": [port, path]}),
+                    Probe::Tcp { port } => json!({"tcp": port}),
+                },
+                "timeout_ms": h.timeout_ms,
+                "interval_ms": h.interval_ms,
+                "deadline_secs": h.deadline_secs,
+            })
+        });
+        let doc = json!({
+            "image": self.digest().to_string(),
+            "args": self.args,
+            "env": self.env,
+            "user": self.user,
+            "network": format!("{:?}", self.network),
+            "read_only_root": self.read_only_root,
+            "memory_mb": self.memory_mb,
+            "pids": self.pids,
+            "cpu_millis": self.cpu_millis,
+            "health": probe,
+            "stop_grace_secs": self.stop_grace_secs,
+            "volumes": self.volumes,
+            "secrets": secret_hashes,
+        });
+        hex(&Sha256::digest(doc.to_string().as_bytes()))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// What the last release left behind
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+struct Recorded {
+    release: String,
+    /// Service name to its fingerprint and the spec entry it was deployed from.
+    services: BTreeMap<String, (String, Value)>,
+}
+
+fn read_recorded(spec: &Spec) -> Result<Option<Recorded>, String> {
+    let path = spec.state_dir().join("current.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let doc: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {e}", path.display()))?;
+    let bad = || format!("{} is not a deploy record", path.display());
+    let mut out = Recorded {
+        release: doc["release"].as_str().ok_or_else(bad)?.to_string(),
+        services: BTreeMap::new(),
+    };
+    for (name, v) in doc["services"].as_object().ok_or_else(bad)? {
+        out.services.insert(
+            name.clone(),
+            (
+                v["fingerprint"].as_str().ok_or_else(bad)?.to_string(),
+                v["entry"].clone(),
+            ),
+        );
+    }
+    Ok(Some(out))
+}
+
+fn write_recorded(spec: &Spec, rec: &Recorded) -> Result<(), String> {
+    let dir = spec.state_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let services: Map<String, Value> = rec
+        .services
+        .iter()
+        .map(|(n, (fp, entry))| (n.clone(), json!({"fingerprint": fp, "entry": entry})))
+        .collect();
+    let doc = json!({"release": rec.release, "services": services});
+    let tmp = dir.join("current.json.new");
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.write_all(format!("{doc:#}\n").as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::rename(&tmp, dir.join("current.json")).map_err(|e| format!("current.json: {e}"))
+}
+
+fn log_run(spec: &Spec, outcome: &str, changed: &[String], reason: Option<&str>) {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = json!({
+        "at": at,
+        "release": spec.release,
+        "outcome": outcome,
+        "services": changed,
+        "reason": reason,
+    });
+    let dir = spec.state_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("deployments.jsonl"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Deciding what to do
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What the runtime says about one service, reduced to what the decision needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Observed {
+    pub current: Option<Digest>,
+    pub health: Health,
+}
+
+/// Why a service needs a deploy, or `None` when it is as the release says.
+pub fn needs_deploy(
+    fingerprint: &str,
+    digest: &Digest,
+    recorded: Option<&str>,
+    observed: Option<&Observed>,
+) -> Option<&'static str> {
+    match (recorded, observed) {
+        (None, _) => Some("new in this release"),
+        (Some(r), _) if r != fingerprint => Some("its configuration changed"),
+        (_, None) => Some("it has never run"),
+        (_, Some(o)) if o.current.as_ref() != Some(digest) => Some("it runs another image"),
+        (_, Some(o)) if o.health != Health::Healthy => Some("it is not healthy"),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Running it
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Leaves the containers running when it goes out of scope. A dropped `Runtime` would stop them all.
+struct Hold(Option<Runtime>);
+
+impl Hold {
+    fn rt(&self) -> &Runtime {
+        self.0.as_ref().expect("held until drop")
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.detach();
+        }
+    }
+}
+
+fn open_runtime(spec: &Spec) -> Result<Hold, String> {
+    Runtime::open(RuntimeConfig {
+        root: spec.root.clone(),
+        cgroup_root: spec.cgroup.clone(),
+    })
+    .map(|rt| Hold(Some(rt)))
+    .map_err(|e| format!("cannot open the runtime at {}: {e}", spec.root.display()))
+}
+
+fn system_roots() -> Result<Vec<u8>, String> {
+    let mut tried: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("SSL_CERT_FILE") {
+        tried.push(PathBuf::from(p));
+    }
+    tried.extend(CA_BUNDLES.iter().map(PathBuf::from));
+    for p in &tried {
+        if let Ok(bytes) = fs::read(p) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+    }
+    Err(format!(
+        "no CA bundle found to trust an image registry. Set SSL_CERT_FILE. Tried {}",
+        tried
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// Make sure the runtime's store holds the whole image, imported from its layout or pulled by digest.
+fn ensure_image(rt: &Runtime, w: &Workload, out: &mut Vec<String>) -> Result<(), String> {
+    let digest = w.digest();
+    let store = rt.store();
+    if let Ok(image) = store.resolve(&digest) {
+        if image.blobs().iter().all(|b| store.has_blob(b)) {
+            return Ok(());
+        }
+    }
+    let reference = w.image_ref();
+    match &w.layout {
+        Some(dir) => {
+            store
+                .import_layout(dir, &reference)
+                .map_err(|e| format!("{}: import {}: {e}", w.name, dir.display()))?;
+            out.push(format!(
+                "{}: imported {digest} from {}",
+                w.name,
+                dir.display()
+            ));
+        }
+        None => {
+            let host = reference.registry().ok_or_else(|| {
+                format!(
+                    "{}: {} names no registry, and the spec gives no layout",
+                    w.name, w.image
+                )
+            })?;
+            let registry = Registry::new(host, Trust::Authority(system_roots()?))
+                .map_err(|e| format!("{}: registry {host}: {e}", w.name))?;
+            store
+                .pull(&registry, &reference)
+                .map_err(|e| format!("{}: pull {}: {e}", w.name, w.image))?;
+            out.push(format!("{}: pulled {digest} from {host}", w.name));
+        }
+    }
+    store.resolve(&digest).map_err(|e| {
+        format!(
+            "{}: {digest} is not usable after it was fetched: {e}",
+            w.name
+        )
+    })?;
+    Ok(())
+}
+
+/// Run one job to the end. Success is exit code 0 within its time limit.
+fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
+    job.prepare(root)?;
+    let spec = job.service_spec(root);
+    let container = rt
+        .run(&spec)
+        .map_err(|e| format!("job {}: cannot start: {e}", job.name))?;
+    let deadline = Instant::now() + Duration::from_secs(job.timeout_secs);
+    loop {
+        match container.try_wait() {
+            Ok(Some(exit)) => {
+                let tail = container.log_tail(2048);
+                let _ = container.stop(Duration::ZERO);
+                return match exit {
+                    Exit::Code(0) => Ok(()),
+                    other => Err(format!(
+                        "job {} ended with {other:?}. Log tail:\n{tail}",
+                        job.name
+                    )),
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = container.stop(Duration::ZERO);
+                return Err(format!("job {}: {e}", job.name));
+            }
+        }
+        if Instant::now() > deadline {
+            let tail = container.log_tail(2048);
+            let _ = container.stop(Duration::ZERO);
+            return Err(format!(
+                "job {} did not finish in {} seconds. Log tail:\n{tail}",
+                job.name, job.timeout_secs
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn observe(rt: &Runtime, name: &str) -> Option<Observed> {
+    rt.status(name).ok().map(|s| Observed {
+        current: s.current,
+        health: s.health,
+    })
+}
+
+pub struct Report {
+    /// 0 when the release is running, 1 when it failed and the last release was restored.
+    pub code: i32,
+    pub lines: Vec<String>,
+}
+
+/// `melt deploy <spec>`.
+pub fn deploy(spec: &Spec) -> Result<Report, String> {
+    let mut lines: Vec<String> = Vec::new();
+    let hold = open_runtime(spec)?;
+    let rt = hold.rt();
+    let recorded = read_recorded(spec)?;
+
+    for w in spec.jobs.iter().chain(&spec.services) {
+        ensure_image(rt, w, &mut lines)?;
+    }
+
+    // Prepare the host directories and decide what changed.
+    let mut fingerprints: BTreeMap<String, String> = BTreeMap::new();
+    let mut changed: Vec<(usize, &'static str)> = Vec::new();
+    for (i, w) in spec.services.iter().enumerate() {
+        let hashes = w.prepare(&spec.root)?;
+        let fp = w.fingerprint(&hashes);
+        let before = recorded
+            .as_ref()
+            .and_then(|r| r.services.get(&w.name))
+            .map(|(f, _)| f.as_str());
+        if let Some(why) = needs_deploy(&fp, &w.digest(), before, observe(rt, &w.name).as_ref()) {
+            changed.push((i, why));
+        }
+        fingerprints.insert(w.name.clone(), fp);
+    }
+    if changed.is_empty() {
+        lines.push(format!(
+            "release {}: nothing to change, every service runs as the release says",
+            spec.release
+        ));
+        return Ok(Report { code: 0, lines });
+    }
+    for (i, why) in &changed {
+        lines.push(format!("{}: will deploy ({why})", spec.services[*i].name));
+    }
+    let names: Vec<String> = changed
+        .iter()
+        .map(|(i, _)| spec.services[*i].name.clone())
+        .collect();
+
+    // Jobs run before any service is touched, so a failed seed leaves the last release alone.
+    for job in &spec.jobs {
+        match run_job(rt, &spec.root, job) {
+            Ok(()) => lines.push(format!("job {}: done", job.name)),
+            Err(e) => {
+                log_run(spec, "failed", &names, Some(&e));
+                lines.push(format!("error: {e}"));
+                lines.push("no service was changed".into());
+                return Ok(Report { code: 1, lines });
+            }
+        }
+    }
+
+    // Roll out in order. `replaced` holds the services whose running container this run took over.
+    let old_entry = |name: &str| -> Option<Workload> {
+        recorded
+            .as_ref()
+            .and_then(|r| r.services.get(name))
+            .and_then(|(_, entry)| parse_workload(entry, false).ok())
+    };
+    let mut replaced: Vec<usize> = Vec::new();
+    let mut failure: Option<String> = None;
+    for (i, _) in &changed {
+        let w = &spec.services[*i];
+        let target = w.service_spec(&spec.root);
+        if w.network == Network::Host
+            && observe(rt, &w.name).is_some_and(|o| o.health != Health::Stopped)
+        {
+            // The old container holds the ports the new one needs.
+            match rt.stop(&w.name) {
+                Ok(_) => {}
+                Err(e) => {
+                    failure = Some(format!("{}: cannot stop the old container: {e}", w.name));
+                    break;
+                }
+            }
+            replaced.push(*i);
+        }
+        match rt.deploy(&target) {
+            Ok(d) => {
+                if !replaced.contains(i) {
+                    replaced.push(*i);
+                }
+                lines.push(format!("{}: running {} (pid {})", w.name, d.digest, d.pid));
+            }
+            Err(e) => {
+                failure = Some(format!("{}: {e}", w.name));
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        // Postflight: every service must still be healthy with the whole release in place.
+        for w in &spec.services {
+            let ok = observe(rt, &w.name).is_some_and(|o| o.health == Health::Healthy);
+            if !ok {
+                failure = Some(format!("{}: unhealthy after the rollout", w.name));
+                break;
+            }
+        }
+    }
+
+    if let Some(reason) = failure {
+        lines.push(format!("error: {reason}"));
+        let mut stuck = Vec::new();
+        for i in replaced.iter().rev() {
+            let w = &spec.services[*i];
+            match old_entry(&w.name) {
+                Some(old) => {
+                    // A host-network container holds the ports the old one needs, so it goes first.
+                    if w.network == Network::Host || old.network == Network::Host {
+                        let _ = rt.stop(&w.name);
+                    }
+                    match rt.deploy(&old.service_spec(&spec.root)) {
+                        Ok(d) => lines.push(format!("{}: rolled back to {}", w.name, d.digest)),
+                        Err(e) => {
+                            stuck.push(w.name.clone());
+                            lines.push(format!("error: {}: rollback failed: {e}", w.name));
+                        }
+                    }
+                }
+                None => {
+                    let _ = rt.stop(&w.name);
+                    lines.push(format!("{}: stopped, it was new in this release", w.name));
+                }
+            }
+        }
+        let outcome = if stuck.is_empty() {
+            "rolled-back"
+        } else {
+            "failed"
+        };
+        log_run(spec, outcome, &names, Some(&reason));
+        match (&recorded, stuck.is_empty()) {
+            (Some(r), true) => lines.push(format!("release {} is back in place", r.release)),
+            (None, true) => {
+                lines.push("nothing ran before this release, so nothing runs now".into())
+            }
+            (_, false) => lines.push(format!(
+                "the previous release could not be restored for {}",
+                stuck.join(", ")
+            )),
+        }
+        return Ok(Report { code: 1, lines });
+    }
+
+    let mut rec = recorded.unwrap_or_default();
+    rec.release = spec.release.clone();
+    for w in &spec.services {
+        rec.services.insert(
+            w.name.clone(),
+            (fingerprints[&w.name].clone(), w.raw.clone()),
+        );
+    }
+    write_recorded(spec, &rec)?;
+    log_run(spec, "deployed", &names, None);
+    lines.push(format!("release {} is running", spec.release));
+    Ok(Report { code: 0, lines })
+}
+
+/// `melt deploy status <spec>`: one line per service.
+pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
+    let hold = open_runtime(spec)?;
+    let rt = hold.rt();
+    let recorded = read_recorded(spec)?;
+    let mut lines = vec![format!(
+        "release {}",
+        recorded
+            .as_ref()
+            .map(|r| r.release.as_str())
+            .unwrap_or("(none)")
+    )];
+    for w in &spec.services {
+        lines.push(match rt.status(&w.name) {
+            Ok(s) => format!(
+                "{} {} pid={} current={} previous={}",
+                w.name,
+                format!("{:?}", s.health).to_ascii_lowercase(),
+                s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
+                s.current
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                s.previous
+                    .map(|d| d.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            Err(e) => format!("{} unknown ({e})", w.name),
+        });
+    }
+    Ok(lines)
+}
+
+/// `melt deploy stop <spec>`: stop every service the spec names. Volumes, secrets, and records stay.
+pub fn stop(spec: &Spec) -> Result<Vec<String>, String> {
+    let hold = open_runtime(spec)?;
+    let rt = hold.rt();
+    let mut lines = Vec::new();
+    for w in spec.services.iter().rev() {
+        lines.push(match rt.stop(&w.name) {
+            Ok(exit) => format!("{} stopped ({exit:?})", w.name),
+            Err(e) => format!("{} was not running ({e})", w.name),
+        });
+    }
+    Ok(lines)
+}
+
+/// The command line after `melt deploy`. Returns the exit code and what to print.
+pub fn cli(args: &[String]) -> Result<(i32, String), String> {
+    let (sub, file) = match args {
+        [file] => ("deploy", file),
+        [sub, file] if matches!(sub.as_str(), "status" | "stop") => (sub.as_str(), file),
+        _ => return Err("usage: melt deploy <spec.yaml> | melt deploy status <spec.yaml> | melt deploy stop <spec.yaml>".into()),
+    };
+    let text = fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let spec = Spec::parse(&text)?;
+    match sub {
+        "status" => Ok((0, join(status(&spec)?))),
+        "stop" => Ok((0, join(stop(&spec)?))),
+        _ => {
+            let r = deploy(&spec)?;
+            Ok((r.code, join(r.lines)))
+        }
+    }
+}
+
+fn join(lines: Vec<String>) -> String {
+    let mut s = lines.join("\n");
+    s.push('\n');
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
+
+    fn spec_text(extra_service: &str) -> String {
+        format!(
+            "release: r1\nruntime:\n  root: /var/lib/melt\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: registry.example/web:1@{DIGEST}\n    health: {{kind: http, port: 8080, path: /healthz}}\n{extra_service}"
+        )
+    }
+
+    fn one(extra: &str) -> Result<Workload, String> {
+        Spec::parse(&spec_text(extra)).map(|s| s.services[0].clone())
+    }
+
+    #[test]
+    fn a_plain_spec_parses_with_its_defaults() {
+        let s = Spec::parse(&spec_text("")).unwrap();
+        assert_eq!(s.release, "r1");
+        assert_eq!(s.root, PathBuf::from("/var/lib/melt"));
+        let w = &s.services[0];
+        assert_eq!(w.network, Network::Private);
+        assert!(w.read_only_root);
+        assert_eq!(w.stop_grace_secs, 10);
+        assert_eq!(
+            w.health.as_ref().unwrap().probe,
+            Probe::Http {
+                port: 8080,
+                path: "/healthz".into()
+            }
+        );
+        assert!(w.secrets.is_empty() && w.volumes.is_empty());
+    }
+
+    #[test]
+    fn an_image_without_a_digest_is_refused() {
+        let text = spec_text("").replace(&format!("@{DIGEST}"), "");
+        let e = Spec::parse(&text).unwrap_err();
+        assert!(e.contains("digest"), "{e}");
+    }
+
+    #[test]
+    fn unknown_fields_are_refused_at_every_level() {
+        assert!(one("    surprise: 1\n")
+            .unwrap_err()
+            .contains("unknown field surprise"));
+        assert!(one("    limits: {memory_mb: 64, cores: 2}\n")
+            .unwrap_err()
+            .contains("unknown field cores"));
+        let text = spec_text("").replace("release: r1\n", "release: r1\nextra: true\n");
+        assert!(Spec::parse(&text)
+            .unwrap_err()
+            .contains("unknown field extra"));
+        let text = spec_text("").replace("cgroup:", "gid: 1\n  cgroup:");
+        assert!(Spec::parse(&text)
+            .unwrap_err()
+            .contains("unknown field gid"));
+    }
+
+    #[test]
+    fn a_secret_cannot_travel_in_the_environment() {
+        for name in [
+            "DB_PASSWORD",
+            "PLATFORM_TOKEN",
+            "api_key",
+            "APP_SECRET",
+            "TLS_PRIVATE_KEY",
+        ] {
+            let e = one(&format!("    env: {{{name}: hunter2}}\n")).unwrap_err();
+            assert!(e.contains("looks like a secret"), "{name}: {e}");
+        }
+        // The path of a mounted secret is not a secret.
+        let w = one("    env: {DB_PASSWORD_FILE: /run/secrets/db, PORT: 8080}\n").unwrap();
+        assert_eq!(w.env["PORT"], "8080");
+    }
+
+    #[test]
+    fn names_services_and_health_are_checked() {
+        let zero_port = spec_text("").replace(
+            "kind: http, port: 8080, path: /healthz",
+            "kind: tcp, port: 0",
+        );
+        assert!(Spec::parse(&zero_port)
+            .unwrap_err()
+            .contains("port from 1 to 65535"));
+        let no_health = spec_text("")
+            .lines()
+            .filter(|l| !l.contains("health:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(Spec::parse(&no_health)
+            .unwrap_err()
+            .contains("needs a health check"));
+        let bad_name = spec_text("").replace("name: web", "name: Web_1");
+        assert!(Spec::parse(&bad_name)
+            .unwrap_err()
+            .contains("not a valid name"));
+        let twice = format!(
+            "{}{}",
+            spec_text(""),
+            spec_text("").split("services:\n").nth(1).unwrap()
+        );
+        assert!(Spec::parse(&twice).unwrap_err().contains("used twice"));
+        let no_services = "release: r1\nruntime: {root: /a, cgroup: /b}\nservices: []\n";
+        assert!(Spec::parse(no_services)
+            .unwrap_err()
+            .contains("at least one service"));
+    }
+
+    #[test]
+    fn jobs_have_no_health_check_and_services_have_no_timeout() {
+        let job = "jobs:\n  - name: seed\n    image: registry.example/web:1@sha256:0000000000000000000000000000000000000000000000000000000000000001\n    args: [seed]\n    timeout_secs: 5\n";
+        let s = Spec::parse(&format!("{}{job}", spec_text(""))).unwrap();
+        assert_eq!(s.jobs[0].timeout_secs, 5);
+        assert!(s.jobs[0].health.is_none());
+        let with_health = format!("{}{job}    health: {{kind: tcp, port: 1}}\n", spec_text(""));
+        assert!(Spec::parse(&with_health)
+            .unwrap_err()
+            .contains("a job has no health check"));
+        assert!(one("    timeout_secs: 5\n")
+            .unwrap_err()
+            .contains("is for jobs"));
+    }
+
+    #[test]
+    fn owning_secrets_needs_a_numeric_user() {
+        let e = one("    user: app\n    secrets: {token: /etc/token}\n").unwrap_err();
+        assert!(e.contains("numeric user"), "{e}");
+        let w = one("    user: '10001:10002'\n    secrets: {token: /etc/token}\n").unwrap();
+        assert_eq!(
+            numeric_user(w.user.as_deref().unwrap()),
+            Some((10001, 10002))
+        );
+        assert_eq!(numeric_user("7"), Some((7, 7)));
+        assert_eq!(numeric_user("app"), None);
+        assert!(one("    secrets: {token: relative/path}\n").is_err());
+        assert!(one("    secrets: {'../x': /etc/token}\n").is_err());
+        assert!(one("    volumes: {data: /run/secrets}\n")
+            .unwrap_err()
+            .contains("would cover"));
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("melt-deploy-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_fingerprint_follows_every_setting_and_every_secret() {
+        let base = one("").unwrap();
+        let none = BTreeMap::new();
+        let fp = base.fingerprint(&none);
+        assert_eq!(fp, one("").unwrap().fingerprint(&none));
+        let variants = [
+            "    args: [serve]\n",
+            "    env: {A: b}\n",
+            "    user: '1000'\n",
+            "    network: host\n",
+            "    read_only_root: false\n",
+            "    limits: {memory_mb: 64}\n",
+            "    limits: {pids: 64}\n",
+            "    limits: {cpu_millis: 500}\n",
+            "    stop_grace_secs: 3\n",
+            "    volumes: {data: /data}\n",
+        ];
+        let mut seen = BTreeSet::from([fp.clone()]);
+        for v in variants {
+            let f = one(v).unwrap().fingerprint(&none);
+            assert!(seen.insert(f), "{v} did not change the fingerprint");
+        }
+        let other_image = Spec::parse(&spec_text("").replace(DIGEST, OTHER))
+            .unwrap()
+            .services[0]
+            .fingerprint(&none);
+        assert!(seen.insert(other_image));
+        let other_health = Spec::parse(&spec_text("").replace("8080", "8081"))
+            .unwrap()
+            .services[0]
+            .fingerprint(&none);
+        assert!(seen.insert(other_health));
+        // A secret counts by its content, not its path.
+        let a = BTreeMap::from([("token".to_string(), "aa".to_string())]);
+        let b = BTreeMap::from([("token".to_string(), "bb".to_string())]);
+        assert_ne!(base.fingerprint(&a), base.fingerprint(&b));
+        assert_ne!(base.fingerprint(&a), fp);
+        // The image reference's tag and layout path do not matter. The digest does.
+        let relabeled = Spec::parse(&spec_text("").replace("web:1@", "web:2@"))
+            .unwrap()
+            .services[0]
+            .fingerprint(&none);
+        assert_eq!(relabeled, fp);
+    }
+
+    #[test]
+    fn what_a_service_needs_follows_its_record_and_what_runs() {
+        let d = Digest::parse(DIGEST).unwrap();
+        let other = Digest::parse(OTHER).unwrap();
+        let running = Observed {
+            current: Some(d.clone()),
+            health: Health::Healthy,
+        };
+        assert_eq!(needs_deploy("a", &d, Some("a"), Some(&running)), None);
+        assert_eq!(
+            needs_deploy("a", &d, None, Some(&running)),
+            Some("new in this release")
+        );
+        assert_eq!(
+            needs_deploy("b", &d, Some("a"), Some(&running)),
+            Some("its configuration changed")
+        );
+        assert_eq!(
+            needs_deploy("a", &d, Some("a"), None),
+            Some("it has never run")
+        );
+        let wrong = Observed {
+            current: Some(other),
+            health: Health::Healthy,
+        };
+        assert_eq!(
+            needs_deploy("a", &d, Some("a"), Some(&wrong)),
+            Some("it runs another image")
+        );
+        for h in [Health::Unhealthy, Health::Stopped, Health::Starting] {
+            let o = Observed {
+                current: Some(d.clone()),
+                health: h,
+            };
+            assert_eq!(
+                needs_deploy("a", &d, Some("a"), Some(&o)),
+                Some("it is not healthy")
+            );
+        }
+    }
+
+    fn remove(dir: PathBuf) {
+        // A secrets directory is 0500, so its owner cannot unlink from it until it is opened up again.
+        if let Ok(rd) = fs::read_dir(dir.join("root/secrets")) {
+            for e in rd.flatten() {
+                let _ = fs::set_permissions(e.path(), fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secrets_are_copied_owned_read_only_and_hashed_and_a_stale_one_goes() {
+        let dir = scratch("secrets");
+        let src = dir.join("src-token");
+        fs::write(&src, "s3cret\n").unwrap();
+        let root = dir.join("root");
+        let w = one(&format!(
+            "    secrets: {{token: {}}}\n    volumes: {{data: /data}}\n",
+            src.display()
+        ))
+        .unwrap();
+        let hashes = w.prepare(&root).unwrap();
+        let copy = root.join("secrets/web/token");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "s3cret\n");
+        assert_eq!(
+            fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(
+            fs::metadata(root.join("secrets/web"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o500
+        );
+        assert_eq!(hashes["token"], hex(&Sha256::digest(b"s3cret\n")));
+        assert!(root.join("volumes/web/data").is_dir());
+        // The directory is read-only to its owner, so a stale file is removed through the directory's owner, root.
+        // Rotating the source changes the hash and the copy.
+        fs::set_permissions(root.join("secrets/web"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("secrets/web/old"), "x").unwrap();
+        fs::write(&src, "new\n").unwrap();
+        let again = w.prepare(&root).unwrap();
+        assert_ne!(again["token"], hashes["token"]);
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "new\n");
+        assert!(!root.join("secrets/web/old").exists());
+        // The mounts are the volume read-write and the secrets read-only.
+        let mounts = w.mounts(&root);
+        assert_eq!(mounts.len(), 2);
+        assert!(!mounts[0].read_only && mounts[0].target == "/data");
+        assert!(mounts[1].read_only && mounts[1].target == SECRETS_TARGET);
+        remove(dir);
+    }
+
+    #[test]
+    fn a_missing_a_linked_or_an_oversized_secret_is_refused() {
+        let dir = scratch("bad-secrets");
+        let root = dir.join("root");
+        let missing = one(&format!("    secrets: {{token: {}/none}}\n", dir.display())).unwrap();
+        assert!(missing.prepare(&root).unwrap_err().contains("cannot read"));
+        let real = dir.join("real");
+        fs::write(&real, "x").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let linked = one(&format!("    secrets: {{token: {}}}\n", link.display())).unwrap();
+        assert!(linked.prepare(&root).unwrap_err().contains("regular file"));
+        let big = dir.join("big");
+        fs::write(&big, vec![0u8; (MAX_SECRET_BYTES + 1) as usize]).unwrap();
+        let huge = one(&format!("    secrets: {{token: {}}}\n", big.display())).unwrap();
+        assert!(huge.prepare(&root).unwrap_err().contains("regular file"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_record_of_a_release_round_trips_and_parses_again() {
+        let dir = scratch("record");
+        let text = spec_text("").replace("/var/lib/melt", &dir.display().to_string());
+        let spec = Spec::parse(&text).unwrap();
+        assert!(read_recorded(&spec).unwrap().is_none());
+        let w = &spec.services[0];
+        let rec = Recorded {
+            release: "r1".into(),
+            services: BTreeMap::from([("web".to_string(), ("abc".to_string(), w.raw.clone()))]),
+        };
+        write_recorded(&spec, &rec).unwrap();
+        let back = read_recorded(&spec).unwrap().unwrap();
+        assert_eq!(back.release, "r1");
+        let (fp, entry) = &back.services["web"];
+        assert_eq!(fp, "abc");
+        assert_eq!(&parse_workload(entry, false).unwrap(), w);
+        assert_eq!(
+            fs::metadata(dir.join("deploy/current.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        log_run(&spec, "deployed", &["web".into()], None);
+        log_run(&spec, "failed", &["web".into()], Some("boom"));
+        let log = fs::read_to_string(dir.join("deploy/deployments.jsonl")).unwrap();
+        let lines: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["outcome"], "failed");
+        assert_eq!(lines[1]["reason"], "boom");
+        fs::write(dir.join("deploy/current.json"), "{}").unwrap();
+        assert!(read_recorded(&spec)
+            .unwrap_err()
+            .contains("not a deploy record"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_command_line_is_checked_before_the_host_is_touched() {
+        assert!(cli(&[]).unwrap_err().contains("usage"));
+        assert!(cli(&["status".into()]).is_err());
+        assert!(cli(&["frobnicate".into(), "x".into()])
+            .unwrap_err()
+            .contains("usage"));
+        assert!(cli(&["/nonexistent/spec.yaml".into()])
+            .unwrap_err()
+            .contains("cannot read"));
+    }
+}
