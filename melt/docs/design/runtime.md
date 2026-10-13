@@ -214,8 +214,16 @@ Each has a line in `docs/deps.md`.
 - AppArmor or SELinux labels.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
-- veth networking, per-container network policy, and secret mounts. These are `melt deploy` (`melt-manifests-deploy`). Published loopback ports are built (above), without a veth.
+- veth networking and per-container network policy. They are still pending. `melt deploy` runs the services that talk to each other on the host network (`docs/design/deploy.md`). Published loopback ports are built (above), without a veth.
 - Rootless mode.
+
+## Mounts
+
+`ServiceSpec::mounts` bind-mounts host directories into a container. `melt deploy` uses them for a service's volumes (read-write) and its secrets (read-only). A mount is a source directory on the host and an absolute target in the container. The launcher checks both before it clones anything: the source is an absolute path to a real directory (a symbolic link as the last part is refused), the target has no `.`, `..`, or empty part, it is not under `/proc`, `/sys`, or `/dev`, no two mounts share a target, and a container takes at most 16 (`MAX_MOUNTS`).
+
+The child clones each source with `open_tree(OPEN_TREE_CLONE)` while the host's paths are still reachable. After `pivot_root` it makes the target's directories inside the new root, moves the cloned mount onto the target with `move_mount`, and remounts it `nosuid`, `nodev`, and read-only when asked. The target is resolved after the pivot, so a link in the image can only lead somewhere inside the container. It can never send a mount to the host's file system. Both calls are the new mount API from Linux 5.2. The mounts are made before the root file system is remounted read-only, so the image does not need to hold the target directory.
+
+The state file records each mount's source and target and its read-only flag. It never records what the files hold, so a restart mounts the same directories again and a secret never reaches the state file.
 
 ## Tests
 
@@ -230,7 +238,9 @@ The tests that need root live in `crates/melt-runtime/tests/launcher.rs`. Each b
 - a tampered layer blob in the store is refused at launch;
 - the service runs in seccomp filter mode with two filters, `get_mempolicy` (which the kernel allows anyone) fails with `EPERM`, and a thread still starts;
 - `/dev/ptmx` opens and its peer appears as `/dev/pts/0` in the container's own devpts instance;
-- a named user takes its uid, gid, supplementary groups, and home from the image's files, `name:group` picks the group, and an undefined user, or one whose passwd file a higher layer whites out, is refused at "resolve the image user".
+- a named user takes its uid, gid, supplementary groups, and home from the image's files, `name:group` picks the group, and an undefined user, or one whose passwd file a higher layer whites out, is refused at "resolve the image user";
+- a volume takes a write that the host sees, a read-only mount refuses one with `EROFS` (including under `/run`, which is a tmpfs the launcher mounts), a restart mounts them again from the state file, which holds paths and no contents, and a bad mount (relative, `..`, a system directory, a file, a symbolic link, a missing source, a duplicate target, more than 16) is refused before a container starts;
+- a link in the image that points at an absolute host path cannot send a mount there.
 
 The restart tests live in `crates/melt-runtime/tests/restart.rs`. A separate runtime process, the same test binary run again as `helper_runtime_process`, deploys and is killed with `SIGKILL`, so it never stops its containers. A runtime in the test process then:
 

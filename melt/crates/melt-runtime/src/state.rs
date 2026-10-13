@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::health::{HealthCheck, Probe};
-use crate::launch::{ContainerRecord, Limits, Network};
+use crate::launch::{ContainerRecord, Limits, Mount, Network};
 use crate::reference::Digest;
 use crate::service::ServiceSpec;
 use crate::sys;
@@ -71,6 +71,17 @@ pub(crate) struct SpecRecord {
     /// The user the service was deployed with. A state file from before this field existed reads as none.
     #[serde(default)]
     pub user: Option<String>,
+    /// The directories mounted into the container. The paths are recorded, never what the files hold.
+    #[serde(default)]
+    pub mounts: Vec<MountRecord>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MountRecord {
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
 }
 
 fn ms(d: Duration) -> u64 {
@@ -101,6 +112,15 @@ impl From<&ServiceSpec> for SpecRecord {
             read_only_root: s.read_only_root,
             stop_grace_ms: ms(s.stop_grace),
             user: s.user.clone(),
+            mounts: s
+                .mounts
+                .iter()
+                .map(|m| MountRecord {
+                    source: m.source.to_string_lossy().into_owned(),
+                    target: m.target.clone(),
+                    read_only: m.read_only,
+                })
+                .collect(),
         }
     }
 }
@@ -133,6 +153,15 @@ impl SpecRecord {
             read_only_root: self.read_only_root,
             stop_grace: Duration::from_millis(self.stop_grace_ms),
             user: self.user.clone(),
+            mounts: self
+                .mounts
+                .iter()
+                .map(|m| Mount {
+                    source: PathBuf::from(&m.source),
+                    target: m.target.clone(),
+                    read_only: m.read_only,
+                })
+                .collect(),
         })
     }
 }

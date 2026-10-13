@@ -57,6 +57,8 @@ pub enum Entry {
     Whiteout(&'static str),
     /// An OCI opaque marker inside the directory.
     Opaque(&'static str),
+    /// A symbolic link at the path, pointing at the target.
+    Symlink(&'static str, &'static str),
 }
 
 pub fn file(path: &str, bytes: &[u8], mode: u32) -> Entry {
@@ -66,7 +68,7 @@ pub fn file(path: &str, bytes: &[u8], mode: u32) -> Entry {
 /// The uncompressed tar of one layer.
 pub fn layer_tar(entries: &[Entry]) -> Vec<u8> {
     let mut b = tar::Builder::new(Vec::new());
-    let mut add = |path: &str, data: &[u8], mode: u32, kind: tar::EntryType| {
+    let mut add = |path: &str, data: &[u8], mode: u32, kind: tar::EntryType, link: Option<&str>| {
         let mut h = tar::Header::new_ustar();
         h.set_path(path).unwrap();
         h.set_mode(mode);
@@ -75,13 +77,16 @@ pub fn layer_tar(entries: &[Entry]) -> Vec<u8> {
         h.set_mtime(0);
         h.set_size(data.len() as u64);
         h.set_entry_type(kind);
+        if let Some(l) = link {
+            h.set_link_name(l).unwrap();
+        }
         h.set_cksum();
         b.append(&h, data).unwrap();
     };
     for e in entries {
         match e {
-            Entry::Dir(p) => add(p, &[], 0o755, tar::EntryType::Directory),
-            Entry::File(p, data, mode) => add(p, data, *mode, tar::EntryType::Regular),
+            Entry::Dir(p) => add(p, &[], 0o755, tar::EntryType::Directory, None),
+            Entry::File(p, data, mode) => add(p, data, *mode, tar::EntryType::Regular, None),
             Entry::Whiteout(p) => {
                 let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
                 let path = if dir.is_empty() {
@@ -89,13 +94,15 @@ pub fn layer_tar(entries: &[Entry]) -> Vec<u8> {
                 } else {
                     format!("{dir}/.wh.{name}")
                 };
-                add(&path, &[], 0o644, tar::EntryType::Regular)
+                add(&path, &[], 0o644, tar::EntryType::Regular, None)
             }
+            Entry::Symlink(p, target) => add(p, &[], 0o777, tar::EntryType::Symlink, Some(target)),
             Entry::Opaque(dir) => add(
                 &format!("{dir}/.wh..wh..opq"),
                 &[],
                 0o644,
                 tar::EntryType::Regular,
+                None,
             ),
         }
     }
@@ -249,7 +256,9 @@ pub fn flip_byte(path: &Path) {
 pub fn hello_binary() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_service.rs");
+        // Relative to the crate that includes this file, so `melt-cli` can use it too.
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../melt-runtime/tests/fixtures/hello_service.rs");
         let out_dir =
             Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hello-{}", std::process::id()));
         fs::create_dir_all(&out_dir).unwrap();

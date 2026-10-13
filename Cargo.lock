@@ -2939,7 +2939,9 @@ name = "melt-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "hkdf 0.13.0",
+ "libc",
  "melt-auth",
  "melt-core",
  "melt-cred",
@@ -2953,6 +2955,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.0",
+ "tar",
  "zeroize",
 ]
 
@@ -5534,11 +5537,13 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "flate2",
  "getrandom 0.4.3",
  "gix-packetline",
  "hex",
  "http 1.4.1",
  "http-body-util",
+ "libc",
  "melt-auth",
  "melt-core",
  "melt-cred",
@@ -5553,6 +5558,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tar",
  "tokio",
  "tungstenite",
  "ureq",

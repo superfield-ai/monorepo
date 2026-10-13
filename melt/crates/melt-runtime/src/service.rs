@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cgroup::{self, Cgroup};
 use crate::error::{Error, Result};
 use crate::health::{probe_once, Health, HealthCheck};
-use crate::launch::{adopt, launch, Adoption, Container, Exit, LaunchSpec, Limits, Network};
+use crate::launch::{adopt, launch, Adoption, Container, Exit, LaunchSpec, Limits, Mount, Network};
 use crate::reference::Digest;
 use crate::state::{self, SpecRecord, State};
 use crate::store::ImageStore;
@@ -47,6 +47,8 @@ pub struct ServiceSpec {
     pub stop_grace: Duration,
     /// Replaces the image's `User` when set, resolved against the image's own passwd and group files.
     pub user: Option<String>,
+    /// Host directories mounted into the container: volumes (read-write) and secrets (read-only).
+    pub mounts: Vec<Mount>,
 }
 
 impl ServiceSpec {
@@ -62,6 +64,7 @@ impl ServiceSpec {
             read_only_root: true,
             stop_grace: Duration::from_secs(10),
             user: None,
+            mounts: Vec::new(),
         }
     }
 }
@@ -324,6 +327,7 @@ impl Runtime {
                 network: spec.network,
                 read_only_root: spec.read_only_root,
                 user: spec.user.clone(),
+                mounts: spec.mounts.clone(),
             },
         )
     }

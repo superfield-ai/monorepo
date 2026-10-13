@@ -213,7 +213,7 @@ rules:
 - {hash: 765231ae4d6c, id: DEPLOY-A-003, kind: architecture, status: pending, note: ""}
 - {hash: 3a7b8dab73da, id: DEPLOY-C-001, kind: checklist, status: pending, note: ""}
 - {hash: b9d1a6dddde4, id: DEPLOY-C-002, kind: checklist, status: pending, note: ""}
-- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime gives each workload its own read-only secret mount, shares none, and puts no secret value in env. Was marked at manifest level by melt manifests, removed 2026-10-09 because melt does not target Kubernetes"}
+- {hash: 3f7f5f443afe, id: DEPLOY-C-003, kind: checklist, status: framework, note: "melt deploy gives each workload its own read-only secret mount under /run/secrets, copied to a directory only that workload gets, and refuses an environment variable named like a secret; crates/melt-cli/tests/deploy.rs reads the secret through the mount, fails a write with EROFS, and keeps it out of the state files, and platform/tests/deploy.rs finds neither the token nor the database password in the edge's environment"}
 - {hash: 5286b4639f51, id: DEPLOY-C-004, kind: checklist, status: pending, note: ""}
 - {hash: 681125756d40, id: DEPLOY-C-005, kind: checklist, status: pending, note: ""}
 - {hash: 969f83c41da9, id: DEPLOY-C-006, kind: checklist, status: pending, note: ""}
@@ -226,7 +226,7 @@ rules:
 - {hash: cb07dc6a3f20, id: DEPLOY-C-013, kind: checklist, status: pending, note: ""}
 - {hash: 30358b6f4470, id: DEPLOY-C-014, kind: checklist, status: pending, note: ""}
 - {hash: e65b8926fb2d, id: DEPLOY-C-015, kind: checklist, status: pending, note: ""}
-- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: pending, note: "pending until melt-oci-launcher and melt deploy: melt-runtime launches an image only by name@sha256 digest and checks the digest of what it pulled. Was marked at manifest level by melt manifests, removed 2026-10-09"}
+- {hash: e0bfaa2d54c3, id: DEPLOY-C-016, kind: checklist, status: framework, note: "melt deploy refuses an image with no digest when it reads the spec, and melt-runtime imports or pulls an image by digest and hashes every blob again at launch; tested in crates/melt-cli/src/deploy.rs, crates/melt-runtime/tests/image.rs, and launcher.rs"}
 - {hash: a4907601abd3, id: DEPLOY-C-017, kind: checklist, status: pending, note: ""}
 - {hash: ab5db7cd8374, id: DEPLOY-C-018, kind: checklist, status: pending, note: ""}
 - {hash: bd28ad6f0308, id: DEPLOY-C-019, kind: checklist, status: pending, note: ""}
