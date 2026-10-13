@@ -60,21 +60,7 @@ Controls whether the server applies pending SQL migrations at startup. Default b
 SHARP_MIGRATE_ON_BOOT=0   # operator will run migrations manually
 ```
 
-Migrations are applied in a transaction; a failed migration rolls back and the server exits with a non-zero status. Setting this to `0` is useful when running migrations through a separate deployment step (e.g., a Kubernetes init container) rather than letting each pod race to apply them.
-
----
-
-### `SHARP_ALLOW_RAW_SHA1`
-
-Set to `1` to accept SHA-1 object hashes without running SHA-1DC (collision-detection variant) on intake. **Required until SHA-1DC is fully wired; development only.**
-
-```
-SHARP_ALLOW_RAW_SHA1=1
-```
-
-In production, Sharp runs SHA-1DC on every ingested object and rejects anything that triggers collision-detection. That safeguard is not yet wired end-to-end in v1; setting this flag bypasses the check so development and testing are not blocked. Do not leave it set in production once SHA-1DC is available.
-
-See also the Git interop doc for how this flag relates to `sharp git import`.
+Migrations are applied in a transaction; a failed migration rolls back and the server exits with a non-zero status. Setting this to `0` is useful when running migrations through a separate pre-rollout step rather than letting each server process race to apply them.
 
 ---
 
@@ -110,7 +96,6 @@ The server is a single Bun script with no build step required for development:
 
 ```bash
 SHARP_DSN=postgres://user:pass@localhost:5432/sharp \
-SHARP_ALLOW_RAW_SHA1=1 \
 bun apps/server/src/index.ts
 ```
 
@@ -176,7 +161,7 @@ SHARP_DSN=postgres://... bun apps/server/migrate.ts
 
 This is useful when:
 
-- Running migrations as a separate Kubernetes Job before rolling out new server pods.
+- Running migrations as a separate step before rolling out new server processes.
 - Inspecting the migration plan before applying it in a sensitive environment.
 - Rolling back a bad migration by shipping a new forward migration that undoes it (Sharp does not support down-migrations; moving forward only is the convention).
 

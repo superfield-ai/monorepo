@@ -5,6 +5,11 @@
 //! - `/healthz`: 200, or 503 when `HELLO_HEALTHY=0`.
 //! - `/info`: `key=value` lines describing what the service sees from inside its container.
 //! - `/exists/<path>`: `yes` or `no`.
+//! - `/read/<path>`: the file's text, or `error: ...`.
+//! - `/write/<path>`: writes one byte, and answers `ok` or `error <errno>`.
+//!
+//! Two variables make it a one-shot job. `HELLO_WRITE=<path>` writes one byte to the path first, and `HELLO_EXIT=<n>`
+//! then exits with that code instead of serving.
 //!
 //! On `SIGTERM` it prints a line and exits 0, which is how the tests tell a clean stop from a kill.
 
@@ -40,6 +45,13 @@ fn main() {
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         signal(15, on_term);
+    }
+    if let Ok(path) = std::env::var("HELLO_WRITE") {
+        std::fs::write(&path, b"x").unwrap_or_else(|e| panic!("HELLO_WRITE {path}: {e}"));
+    }
+    if let Ok(code) = std::env::var("HELLO_EXIT") {
+        println!("hello-service exiting with {code}");
+        std::process::exit(code.parse().unwrap_or(1));
     }
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -95,6 +107,12 @@ fn route(path: &str) -> (u16, String) {
     if let Some(p) = path.strip_prefix("/exists") {
         let there = std::fs::symlink_metadata(p).is_ok();
         return (200, if there { "yes" } else { "no" }.into());
+    }
+    if let Some(p) = path.strip_prefix("/read") {
+        return (200, read(p));
+    }
+    if let Some(p) = path.strip_prefix("/write") {
+        return (200, write_result(p));
     }
     if path == "/syscall/get_mempolicy" {
         // Allowed by the kernel to anyone, refused by the default seccomp filter.

@@ -33,6 +33,9 @@
 //!
 //! - `git_import_then_export_roundtrip` — imports a 3-commit linear git repo;
 //!   exports it; verifies exported SHA-1s are byte-identical to the source.
+//! - `git_import_of_delta_packed_repo_then_export` — imports a repo packed
+//!   into delta objects by `git gc --aggressive`; every object is stored and
+//!   the export passes `git fsck --strict`.
 //! - `git_export_refuses_merged_branch` — verifies that export of a branch
 //!   with a merge commit returns an error with guidance.
 //!
@@ -1166,6 +1169,117 @@ async fn git_import_then_export_roundtrip() {
         exported_shas, source_shas,
         "exported SHA-1s must be byte-identical to source"
     );
+}
+
+/// Integration test: import a repository that `git gc --aggressive` packed
+/// into delta objects, then export it.
+///
+/// Verifies:
+/// 1. Import stores every packed object, deltas included. Nothing is skipped.
+/// 2. Export writes a repository that `git fsck --strict` accepts.
+/// 3. The exported history has the source's commit SHA-1s.
+#[tokio::test]
+#[ignore = "integration: requires DATABASE_URL, git, and applied Sharp migrations including 0003"]
+async fn git_import_of_delta_packed_repo_then_export() {
+    use std::process::Command;
+    let pool = connect_pool().await;
+    apply_git_interop_migration(&pool).await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("delta-src");
+    std::fs::create_dir_all(&src).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=t@e.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "gc.auto=0"])
+            .args(args)
+            .current_dir(&src)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    let mut body = String::new();
+    for i in 0..30 {
+        for j in 0..20 {
+            body.push_str(&format!("line {i} {j}\n"));
+        }
+        std::fs::write(src.join("grow.txt"), &body).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", &format!("commit {i}")]);
+    }
+    git(&["gc", "-q", "--aggressive", "--prune=now"]);
+    let counts = git(&["count-objects", "-v"]);
+    let field = |name: &str| -> usize {
+        counts
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(field("count:"), 0, "every object must be packed");
+    let in_pack = field("in-pack:");
+    let deltas = git(&[
+        "cat-file",
+        "--batch-all-objects",
+        "--batch-check=%(deltabase)",
+    ])
+    .lines()
+    .filter(|l| l.chars().any(|c| c != '0'))
+    .count();
+    assert!(deltas >= 20, "expected many delta objects, got {deltas}");
+    let source_shas: Vec<String> = git(&["rev-list", "--reverse", "main"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+
+    let r = repo::init(&pool, &unique_name("git-delta"))
+        .await
+        .expect("repo init");
+    let import = git_interop::import_git_repo(&pool, r.id, &src)
+        .await
+        .expect("import");
+    assert_eq!(
+        import.objects_imported, in_pack,
+        "every packed object must be stored; warnings: {:?}",
+        import.warnings
+    );
+
+    let dest = tmp.path().join("delta-exported.git");
+    let export = git_interop::export_git_repo(&pool, r.id, "refs/heads/main", &dest)
+        .await
+        .expect("export");
+    assert_eq!(export.objects_exported, in_pack);
+    let fsck = Command::new("git")
+        .args([
+            "--git-dir",
+            dest.to_str().unwrap(),
+            "fsck",
+            "--full",
+            "--strict",
+        ])
+        .output()
+        .expect("git fsck");
+    assert!(fsck.status.success(), "git fsck failed: {fsck:?}");
+    let rev_list = Command::new("git")
+        .args([
+            "--git-dir",
+            dest.to_str().unwrap(),
+            "rev-list",
+            "--reverse",
+            "refs/heads/main",
+        ])
+        .output()
+        .expect("git rev-list");
+    let exported_shas: Vec<String> = String::from_utf8(rev_list.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(exported_shas, source_shas);
 }
 
 // ---------------------------------------------------------------------------

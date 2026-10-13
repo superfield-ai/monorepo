@@ -10,36 +10,17 @@ use melt_core::Config;
 use melt_telemetry::collector::{
     cutoff, db_options, seed, Collector, CollectorConfig, APP_ROLE_KEY, CREDENTIALS_FILE_KEY,
 };
+use melt_telemetry::logline::log_line;
 use melt_telemetry::store::Store;
+use serde_json::{json, Value};
 use std::process::ExitCode;
 
-fn escape(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| match c {
-            '"' => "\\\"".chars().collect::<Vec<_>>(),
-            '\\' => "\\\\".chars().collect(),
-            '\n' => "\\n".chars().collect(),
-            c if c.is_control() => format!("\\u{:04x}", c as u32).chars().collect(),
-            c => vec![c],
-        })
-        .collect()
-}
-
-fn line(event: &str, fields: &[(&str, String)]) {
-    let mut out = format!("{{\"event\":\"{}\"", escape(event));
-    for (k, v) in fields {
-        out.push_str(&format!(",\"{}\":{v}", escape(k)));
-    }
-    out.push('}');
-    println!("{out}");
-}
-
-fn quoted(s: &str) -> String {
-    format!("\"{}\"", escape(s))
+fn line(event: &str, fields: &[(&str, Value)]) {
+    println!("{}", log_line(event, fields));
 }
 
 fn fail(message: &str) -> ExitCode {
-    line("error", &[("message", quoted(message))]);
+    line("error", &[("message", json!(message))]);
     ExitCode::from(2)
 }
 
@@ -62,7 +43,7 @@ fn main() -> ExitCode {
             };
             match seed(&admin, &role) {
                 Ok(()) => {
-                    line("seeded", &[("app_role", quoted(&role))]);
+                    line("seeded", &[("app_role", json!(role))]);
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&format!("seed failed: {e}")),
@@ -78,7 +59,7 @@ fn main() -> ExitCode {
                 Ok(w) => {
                     line(
                         "pruned",
-                        &[("spans", w.spans.to_string()), ("logs", w.logs.to_string())],
+                        &[("spans", json!(w.spans)), ("logs", json!(w.logs))],
                     );
                     ExitCode::SUCCESS
                 }
@@ -98,9 +79,9 @@ fn main() -> ExitCode {
             let collector = match Collector::start(cfg, |result| match result {
                 Ok(w) => line(
                     "pruned",
-                    &[("spans", w.spans.to_string()), ("logs", w.logs.to_string())],
+                    &[("spans", json!(w.spans)), ("logs", json!(w.logs))],
                 ),
-                Err(e) => line("prune_failed", &[("message", quoted(&e.to_string()))]),
+                Err(e) => line("prune_failed", &[("message", json!(e.to_string()))]),
             }) {
                 Ok(c) => c,
                 Err(e) => return fail(&e),
@@ -108,10 +89,10 @@ fn main() -> ExitCode {
             line(
                 "listening",
                 &[
-                    ("addr", quoted(&collector.addr().to_string())),
-                    ("credentials", tenants.to_string()),
-                    ("retention_seconds", retention.to_string()),
-                    ("prune_interval_seconds", interval.to_string()),
+                    ("addr", json!(collector.addr().to_string())),
+                    ("credentials", json!(tenants)),
+                    ("retention_seconds", json!(retention)),
+                    ("prune_interval_seconds", json!(interval)),
                 ],
             );
             // The receiver is stateless: a stop signal ends the process and clients retry what was in flight.

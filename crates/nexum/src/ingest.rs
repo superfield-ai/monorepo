@@ -124,7 +124,10 @@ pub struct IngestResult {
 /// 2. SHA-256 hash each block's content.
 /// 3. Embed each block using `embedder`.
 /// 4. Open a transaction and write `documents`, `document_versions`, `blocks`
-///    (with dedup), `version_blocks`, and `links` rows.
+///    (with dedup), `version_blocks`, and `links` rows. When `external_id` is
+///    set and a document with that key already exists in the same workspace
+///    and corpus, the new version is added to that document instead of a new
+///    one.
 ///
 /// # Errors
 ///
@@ -168,20 +171,61 @@ pub async fn ingest_document(
     // 4. Write in a transaction.
     let mut tx = pool.begin().await?;
 
-    // Insert document — stamp workspace_id on every row per issue #429.
-    let doc_id: Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO nexum.documents (workspace_id, title, corpus_id, external_id)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id
-        "#,
-    )
-    .bind(opts.workspace_id)
-    .bind(&opts.title)
-    .bind(opts.corpus_id)
-    .bind(&opts.external_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    // A document with an external_id is keyed by (workspace, corpus, external_id). A re-ingest
+    // finds the existing row and adds a version to it, so its unchanged blocks are reused below.
+    // The advisory lock serialises two ingests of the same key, so they never make two rows.
+    let existing_doc: Option<Uuid> = match &opts.external_id {
+        Some(external_id) => {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!(
+                    "nexum.documents:{}:{}:{external_id}",
+                    opts.workspace_id, opts.corpus_id
+                ))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query_scalar(
+                r#"
+                SELECT id FROM nexum.documents
+                WHERE workspace_id = $1 AND corpus_id = $2 AND external_id = $3
+                ORDER BY created_at
+                LIMIT 1
+                "#,
+            )
+            .bind(opts.workspace_id)
+            .bind(opts.corpus_id)
+            .bind(external_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => None,
+    };
+
+    let doc_id: Uuid = match existing_doc {
+        Some(id) => {
+            sqlx::query("UPDATE nexum.documents SET title = $1 WHERE id = $2")
+                .bind(&opts.title)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            id
+        }
+        // Insert document — stamp workspace_id on every row per issue #429.
+        None => {
+            sqlx::query_scalar(
+                r#"
+                INSERT INTO nexum.documents (workspace_id, title, corpus_id, external_id)
+                VALUES ($1, $2, $3, $4)
+                RETURNING id
+                "#,
+            )
+            .bind(opts.workspace_id)
+            .bind(&opts.title)
+            .bind(opts.corpus_id)
+            .bind(&opts.external_id)
+            .fetch_one(&mut *tx)
+            .await?
+        }
+    };
 
     // Determine next version number.
     let version_num: i32 = sqlx::query_scalar(

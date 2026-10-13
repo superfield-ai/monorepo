@@ -16,6 +16,23 @@ sharp git import https://github.com/example/my-repo
 
 Sharp shells out to stock `git clone --mirror` for the network and pack work (Sharp does not implement the Git wire protocol), then walks the resulting object database into Sharp's CAS.
 
+### How import reads the object store
+
+Import reads the object database on disk. It runs no `git` subprocess for this step.
+
+- Loose objects under `objects/<xx>/` are inflated. The size in each header must match the payload.
+- Every pack under `objects/pack/` is opened with its index. The index and the pack must agree on the object count.
+- Delta objects of both kinds are resolved: `OFS_DELTA` and `REF_DELTA`.
+- Version 1 and version 2 indexes are read. Version 2 indexes with 64-bit offsets are read too.
+- Every object is hashed again and must match its id. The hash is collision-detecting SHA-1.
+- An object stored both loose and packed is imported once.
+
+Any object that cannot be read or verified fails the import. Nothing is skipped. Objects stored before the failure stay stored. A rerun is idempotent.
+
+A repository that borrows objects through `objects/info/alternates` is refused. Its objects live outside the repository. Run `git repack -a -d` and remove the alternates file first.
+
+Import reads SHA-1 repositories only. Import of a repository initialized with `objectformat=sha256` is not built yet.
+
 ### What is preserved
 
 | Item                           | Preserved | Notes                                                                                                    |
@@ -112,18 +129,33 @@ The guarantee is enforced by the **10-repo round-trip suite** in `apps/server/be
 
 ---
 
-## SHA-1DC and `SHARP_ALLOW_RAW_SHA1`
+## SHA-1DC
 
-Sharp uses Git's content-addressing hash (SHA-1 by default). In production, Sharp runs SHA-1DC (the collision-detection variant) on every ingested object and rejects anything that triggers collision detection — matching Git's own mitigation of the known SHA-1 weaknesses.
+Sharp uses Git's content-addressing hash (SHA-1 by default). Every SHA-1 object id Sharp computes uses SHA-1DC, the collision-detecting variant Git itself uses. That covers verification on import, ids written on export, and ids from `git_canonical::hash_object`. An object that triggers collision detection is refused. There is no bypass. The former `SHARP_ALLOW_RAW_SHA1` development flag is gone.
 
-SHA-1DC is not yet fully wired end-to-end in v1. Setting `SHARP_ALLOW_RAW_SHA1=1` on the server bypasses the check so development and testing are not blocked. Do not use this flag in production once SHA-1DC integration is complete.
+Repositories initialized with `objectformat=sha256` use SHA-256 throughout. SHA-1DC does not apply to them. The `algo` column on each object row records which hash algorithm was used, supporting mixed-algorithm repositories during the SHA-1 → SHA-256 ecosystem transition.
 
-```bash
-# Development: bypass SHA-1DC
-SHARP_DSN=postgres://... SHARP_ALLOW_RAW_SHA1=1 bun apps/server/src/index.ts
+---
 
-# Production (once SHA-1DC is wired): omit the flag
-SHARP_DSN=postgres://... bun apps/server/src/index.ts
-```
+## The Git codec
 
-Repositories initialized with `objectformat=sha256` use SHA-256 throughout and are not subject to the SHA-1DC gap. The `algo` column on each object row records which hash algorithm was used, supporting mixed-algorithm repositories during the SHA-1 → SHA-256 ecosystem transition.
+Sharp does not hand-write the Git codec. It imports it from gitoxide.
+
+| Crate        | What Sharp uses it for                                                          |
+| ------------ | ------------------------------------------------------------------------------- |
+| `gix-hash`   | Object ids. SHA-1 runs through `sha1dc`, which detects collision attacks.       |
+| `gix-object` | Loose object headers, and encoding and decoding of trees, commits, and tags.    |
+| `gix-actor`  | Parsing and writing the signature lines of commits and tags.                    |
+| `gix-pack`   | Pack indexes (v1, v2, and 64-bit offsets), pack entries, and delta resolution.  |
+| `gix-zlib`   | The inflater `gix-pack` takes. Loose objects still use `flate2`, already a dep. |
+
+`gix-pack` is built without default features. That drops pack generation and streaming input. The `pack-cache-lru-dynamic` feature is on. With it, long delta chains decode each base once. `cargo tree` shows no network, async, or TLS crate under these. The full `gix` crate is not used. It would add repository discovery, config, refs, and transport. Sharp needs none of them.
+
+**The deciding step.** The procedure is "Buy versus build" in `docs/engineering-strategy.md` section 3.
+
+- Step 3 keeps Sharp's versioned store in-house. It is one of the hard parts. So `git_interop` keeps the store logic: which objects to read, how to verify them, how they land in `sharp.git_objects`, and the linear-export rule. `git_canonical` keeps Sharp's own types and rules: the five tree modes, and the refusal of `/` and NUL in tree names.
+- Steps 4 and 5 decide the codec under it. The Git object, pack, and index formats are stable and bound to Git's public format. The codec holds no state. It is inert computation. So it is imported, not written. The hand-written reader this replaced skipped delta objects and 64-bit offsets without saying so. It also hashed with plain SHA-1.
+
+**Object id compare.** `git_canonical::id_equal` is a plain compare. It makes no constant-time claim. Object ids are public content addresses. Anyone with the content can compute the id. A timing difference leaks nothing secret. So `subtle` is not needed here. A constant-time compare belongs where a secret is compared, such as a token or a MAC.
+
+**Tests.** `crates/sharp/tests/git_codec.rs` builds repositories with the `git` binary. It packs them with `git gc --aggressive` into `OFS_DELTA` and into `REF_DELTA` entries. It re-indexes one pack so most offsets are 64-bit. It re-indexes another in index format 1. Each test checks every object against `git cat-file`. The objects are written back. `git fsck --strict` accepts them. Every tree, commit, and tag also decodes into Sharp's types and encodes back to the same bytes. Dropping delta handling fails five of these tests. Each failure names the 42 missing delta objects. The database test `git_import_of_delta_packed_repo_then_export` in `tests/integration.rs` runs the same check through import and export.

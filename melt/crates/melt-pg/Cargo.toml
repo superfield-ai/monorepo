@@ -1,17 +1,17 @@
 [package]
 name = "melt-pg"
-description = "Postgres wire protocol client. Parameterized queries only. Replaces sqlx and tokio-postgres."
+description = "Blocking Postgres layer over the bought postgres-protocol codec. Parameterized queries only. Pools per role, TLS from a caller-supplied authority."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-hmac = "0.13.0"
+bytes = "1"
+fallible-iterator = "0.2"
 melt-core = { path = "../melt-core" }
-pbkdf2 = "0.13.0"
-sha2 = "0.11.0"
+postgres-protocol = "0.6.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 melt-runtime = { path = "../melt-runtime" }

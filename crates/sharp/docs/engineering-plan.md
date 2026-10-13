@@ -89,7 +89,7 @@ Indexes that ship with v1:
 
 Object IDs are Git's content-addressing hash (SHA-1 by default; SHA-256 when the repo is initialized with `objectformat=sha256`). The hash is computed over Git's canonical form: `<kind> <decimal-size>\0<payload>`. Sharp stores the **inflated payload** in `objects.data`, not Git's zlib-deflated form, so the same row is queryable without decompression. The deflated form is reconstructed on demand for export.
 
-SHA-1DC (collision-detection variant) runs on intake; any collision-attempt-detection failure rejects the object. Implementation: a small native helper invoked over a stdin pipe, or a pure-TS port if one of acceptable performance exists. This is a hard requirement — we don't ship Sharp on raw SHA-1.
+SHA-1DC (collision-detection variant) runs on intake; any collision-attempt-detection failure rejects the object. This is a hard requirement — we don't ship Sharp on raw SHA-1. The Rust crate gets it from `gix-hash`, which runs `sha1dc`. See "The Git codec" in `git-interop.md`.
 
 The CAS API is intentionally narrow:
 
