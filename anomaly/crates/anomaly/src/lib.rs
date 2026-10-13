@@ -22,6 +22,7 @@ pub mod exporter;
 pub mod model;
 pub mod otlp;
 pub mod probe;
+pub mod proto;
 pub mod query;
 pub mod receiver;
 pub mod scrub;

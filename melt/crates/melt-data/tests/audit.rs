@@ -513,3 +513,39 @@ fn a_missing_id_is_not_found_and_one_tenants_entity_reads_as_missing_to_another(
         Err(DataError::BadInput(_))
     ));
 }
+
+#[test]
+fn structured_detail_is_stored_in_the_clear_and_queryable() {
+    use melt_core::{ActorKind, AuditEntry, AuditResult};
+    let env = Env::new();
+    let entry = |action: &str| AuditEntry {
+        action: action.into(),
+        actor_id: "agent-1".into(),
+        actor_kind: ActorKind::Agent,
+        resource_type: "git_repository".into(),
+        resource_id: "acme/app".into(),
+        result: AuditResult::Allowed,
+        justification: None,
+        on_behalf_of: None,
+    };
+    env.audit
+        .record_with_detail(
+            &entry("git.push"),
+            Some(&json!({"refs": [{"ref": "refs/heads/main", "new": "abc"}]})),
+        )
+        .unwrap();
+    env.audit.record(&entry("git.fetch")).unwrap();
+    let mut c =
+        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let rows = c
+        .query(
+            "select action, detail -> 'refs' -> 0 ->> 'ref', detail::text from audit_log order by id",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0][0].as_deref(), Some("git.push"));
+    assert_eq!(rows[0][1].as_deref(), Some("refs/heads/main"));
+    assert_eq!(rows[1][0].as_deref(), Some("git.fetch"));
+    assert_eq!(rows[1][2], None, "an entry without detail stores null");
+}

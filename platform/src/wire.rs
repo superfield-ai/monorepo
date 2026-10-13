@@ -1,20 +1,253 @@
 //! The API-to-worker protocol, over melt-quic.
 //!
-//! Both directions carry a text header block, a blank line, then the raw body, so Git packs
-//! stream without being held in memory.
+//! Every operation body is one JSON record, read and written by serde_json into the structs below. A
+//! field can hold any string, so no value can smuggle a separator. A body that does not parse, or that
+//! carries an unknown field, answers 400.
 //!
-//! - `repo.create` request body: `owner\nname`. Status 201, 400, 409, or 500.
-//! - `pairing.register` request body: a base64url P-256 public key. `pairing.lookup` request body: an address.
-//!   Both answer `address\nexpires_at`: 201 newly registered, 200 live, 410 expired, 404 unknown, 400 bad
-//!   input, 500 store failure. A refusal may carry an empty body.
-//! - `git.backend` request: `METHOD<tab>PATH<tab>QUERY<tab>CONTENT_TYPE<tab>CONTENT_LENGTH`, a blank
-//!   line, then the request body. PATH is `/owner/repo.git/...`. The response status is the Git backend's, then `name: value` header lines,
-//!   a blank line, and the response body.
+//! - `repo.create`: [`RepoCreate`] -> 201 [`RepoCreated`], 400, 404, 409, or 500.
+//! - `pairing.register`: [`PairingKey`]. `pairing.lookup`: [`PairingAddress`]. Both answer [`PairingState`]:
+//!   201 newly registered, 200 live, 410 expired or revoked, 404 unknown, 400 bad input, 500 store
+//!   failure. A refusal may carry an empty body.
+//! - The claim, session, recovery, and browser operations are listed in `claims.rs`.
+//! - The billing and payment operations are listed in `billing.rs` and `payments.rs`.
+//! - `git.backend` request: a [`GitRequest`] record, a blank line, then the request body. The response
+//!   status is the Git backend's, then a [`GitHeaders`] record, a blank line, and the response body.
+//!   Compact JSON holds no raw line break, so the blank line always ends the record. Git packs stream
+//!   without being held in memory.
 
 use bytes::{Bytes, BytesMut};
 use melt_quic::RecvStream;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 pub const MAX_HEAD: usize = 16 * 1024;
+
+/// Read one operation body. `None` when it is not JSON of the shape `T` names.
+pub fn parse<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
+    serde_json::from_slice(body).ok()
+}
+
+/// Write one operation body.
+pub fn to_body<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("a wire record always serializes")
+}
+
+/// `repo.create`. An agent may leave `owner` empty, and gets its tenant ID.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RepoCreate {
+    pub principal: String,
+    pub owner: String,
+    pub name: String,
+}
+
+/// What `repo.create` answers with 201.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoCreated {
+    pub owner: String,
+}
+
+/// `pairing.register`: a base64url P-256 public key.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingKey {
+    pub public_key: String,
+}
+
+/// `pairing.lookup`: a pairing address.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingAddress {
+    pub address: String,
+}
+
+/// A pairing answer. `claims` says the server takes claims. `revoked` says a recovery revoked a refused
+/// address.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingState {
+    pub address: String,
+    pub expires_at: u64,
+    pub claims: bool,
+    pub revoked: bool,
+}
+
+/// `claim.challenge` and `recovery.challenge`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressChallenge {
+    pub origin: String,
+    pub pairing_address: String,
+    pub public_key: String,
+}
+
+/// `session.challenge` and `browser.challenge`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyChallenge {
+    pub origin: String,
+    pub public_key: String,
+}
+
+/// Every challenge answer. `message` is base64url.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Challenge {
+    pub id: String,
+    pub expires_at: u64,
+    pub message: String,
+}
+
+/// `claim.submit`, `session.submit`, `recovery.submit`, and `browser.submit`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proof {
+    pub id: String,
+    pub public_key: String,
+    pub signature: String,
+}
+
+/// One agent: the `agent.get` request, and the answer of `claim.submit` and `session.submit`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRef {
+    pub agent_id: String,
+}
+
+/// What `agent.get` answers.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+    pub agent_id: String,
+    pub pairing_address: String,
+    pub public_key: String,
+    pub claimed_at: String,
+    pub tenant_id: Option<String>,
+}
+
+/// What `recovery.submit` answers: the agent, its new address, and the address it revoked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recovered {
+    pub agent_id: String,
+    pub pairing_address: String,
+    pub revoked_address: String,
+}
+
+/// What `browser.submit` answers: the browser's address and the tenant whose billing role it holds.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserRole {
+    pub pairing_address: String,
+    pub tenant_id: String,
+}
+
+/// A refused claim operation. `reason` is a word such as `replay`, `conflict`, `claimed`, `agent`, or
+/// `expired`. A replay names the recorded outcome when the caller holds the right key.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered: Option<Recovered>,
+}
+
+/// `billing.admit`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admit {
+    pub origin: String,
+    pub agent: String,
+    pub service: String,
+    pub unit: String,
+}
+
+/// `credit.device_challenge`, `credit.decide`, `credit.accept`, and `credit.ledger`. `request` is the agent's
+/// body, as it sent it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credit {
+    pub origin: String,
+    pub agent: String,
+    pub request: String,
+}
+
+/// `billing.page`. `scopes` are the roles the browser session holds.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BillingPage {
+    pub billing_id: String,
+    pub address: String,
+    pub scopes: Vec<String>,
+}
+
+/// `billing.checkout`. `request` is the browser's checkout body, as it sent it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkout {
+    pub origin: String,
+    pub billing_id: String,
+    pub address: String,
+    pub scopes: Vec<String>,
+    pub request: String,
+}
+
+/// `payments.settle`: the provider's notice, as it sent it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settle {
+    pub notice: String,
+}
+
+/// `mockpay.show` and `mockpay.confirm`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MockSession {
+    pub session_id: String,
+}
+
+/// `ledger.totals`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerTotals {
+    pub tenant_id: String,
+}
+
+/// What `usage.enqueue` answers with 202. `created` is false when the idempotency key was queued before.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Enqueued {
+    pub task_id: String,
+    pub created: bool,
+}
+
+/// The head of a `git.backend` request.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub content_type: String,
+    pub content_length: String,
+    /// The request's `Content-Encoding`: git gzips a fetch request over about 1 KB.
+    #[serde(default)]
+    pub content_encoding: String,
+    /// The request's `Git-Protocol`: how a client asks for protocol v2.
+    #[serde(default)]
+    pub git_protocol: String,
+    pub principal: String,
+}
+
+/// The head of a `git.backend` answer: the backend headers the worker allows, as name and value pairs.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitHeaders {
+    pub headers: Vec<(String, String)>,
+}
 
 /// Read until the blank line that ends a header block. Returns the block (without the blank line)
 /// and any body bytes that arrived with it.
@@ -62,6 +295,47 @@ mod tests {
             assert!(!valid_component(invalid), "{invalid}");
         }
         assert!(valid_component("team-1"));
+    }
+
+    #[test]
+    fn a_field_holds_any_string_and_cannot_smuggle_a_separator() {
+        let sent = RepoCreate {
+            principal: "dev:ops".into(),
+            owner: "a\nb\tc\"d".into(),
+            name: "caf\u{e9}".into(),
+        };
+        let body = to_body(&sent);
+        assert!(!body.contains('\n'), "{body}");
+        assert_eq!(parse::<RepoCreate>(body.as_bytes()), Some(sent));
+        let head = to_body(&GitRequest {
+            method: "GET".into(),
+            path: "/a/b.git/info/refs".into(),
+            query: "x\n\ny".into(),
+            content_type: String::new(),
+            content_length: String::new(),
+            content_encoding: String::new(),
+            git_protocol: String::new(),
+            principal: "dev:ops".into(),
+        });
+        assert!(!head.contains("\n\n"), "{head}");
+    }
+
+    #[test]
+    fn unknown_or_malformed_bodies_do_not_parse() {
+        let ok = br#"{"principal":"dev:ops","owner":"","name":"app"}"#;
+        assert!(parse::<RepoCreate>(ok).is_some());
+        for bad in [
+            &br#"{"principal":"dev:ops","owner":"","name":"app","extra":1}"#[..],
+            br#"{"principal":"dev:ops","name":"app"}"#,
+            b"dev:ops\n\napp",
+            b"",
+        ] {
+            assert!(
+                parse::<RepoCreate>(bad).is_none(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     #[test]

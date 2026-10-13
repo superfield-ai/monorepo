@@ -1,5 +1,5 @@
 //! The master seed and the Postgres registry, against a real Postgres in a throwaway container.
-//! A missing Docker fails the run. These tests cannot be skipped.
+//! A missing launcher (root with cgroup v2) fails the run. These tests cannot be skipped.
 
 mod common;
 
@@ -329,4 +329,124 @@ fn pairings_live_in_postgres_and_keep_their_first_expiry() {
     );
     assert!(gone.starts_with("HTTP/1.1 410"), "{gone}");
     assert!(post().starts_with("HTTP/1.1 410"));
+}
+
+/// A login role with a password, on the test cluster.
+fn login(pg: &TestPg, role: &str, attrs: &str) {
+    pg.psql(&format!(
+        "create role {role} login {attrs} password '{}'",
+        pg.password
+    ))
+    .unwrap();
+}
+
+fn connect_as(pg: &TestPg, role: &str, db: &str) -> Connection {
+    Connection::connect(&ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: role.into(),
+        password: Redacted::new(pg.password.clone()),
+        database: db.into(),
+        timeout: Some(Duration::from_secs(30)),
+    })
+    .expect("connect")
+}
+
+/// Every statement the application role must not be able to run against the audit log.
+const FORBIDDEN: &[&str] = &[
+    "update audit_log set actor_id = 'x'",
+    "delete from audit_log",
+    "truncate audit_log",
+    "alter table audit_log add column extra text",
+    "alter table audit_log disable trigger all",
+    "alter table audit_log owner to app_login",
+    "drop trigger audit_log_no_change on audit_log",
+    "drop table audit_log",
+    "set role platform_audit_owner",
+];
+
+/// The forbidden statements that ran, and the allowed ones that failed. Both lists must be empty.
+fn audit_authority_faults(app: &mut Connection) -> Vec<String> {
+    let mut faults = Vec::new();
+    // A grant by a non-owner is only a warning, so read the privileges back instead.
+    let _ = app.query("grant all on audit_log to app_login", &[]);
+    for p in ["UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] {
+        let r = app
+            .query(
+                &format!("select has_table_privilege('audit_log', '{p}')"),
+                &[],
+            )
+            .unwrap();
+        if r.rows[0][0].as_deref() != Some("f") {
+            faults.push(format!("holds {p}"));
+        }
+    }
+    for sql in FORBIDDEN {
+        match app.query(sql, &[]) {
+            Ok(_) => faults.push(format!("ran: {sql}")),
+            Err(e) if e.sqlstate() == Some("42501") => {}
+            Err(e) => faults.push(format!("{sql} failed for another reason: {e}")),
+        }
+    }
+    for sql in [
+        "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result)
+         values ('test', 'a', 'agent', 'repo', 'o/n', 'allowed')",
+        "select count(*) from audit_log",
+    ] {
+        if let Err(e) = app.query(sql, &[]) {
+            faults.push(format!("refused: {sql}: {e}"));
+        }
+    }
+    faults
+}
+
+/// The seed runs as an admin that is not a superuser. The application is a member of `platform_app`.
+fn seeded_for_app(pg: &TestPg, db: &str) -> Connection {
+    login(pg, "seed_admin", "createrole");
+    login(pg, "app_login", "");
+    pg.psql(&format!("create database {db} owner seed_admin"))
+        .unwrap();
+    for _ in 0..2 {
+        let out = platform(pg, db, Some("seed"))
+            .env("PLATFORM_DB_USER", "seed_admin")
+            .output()
+            .expect("seed runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    pg.psql("grant platform_app to app_login").unwrap();
+    connect_as(pg, "app_login", db)
+}
+
+#[test]
+fn the_app_role_cannot_change_the_audit_log_it_writes() {
+    let pg = melt_runtime::testpg::start();
+    let mut app = seeded_for_app(&pg, "audit_roles");
+    let owner = conn(&pg, "audit_roles")
+        .query(
+            "select pg_get_userbyid(relowner) from pg_class where relname = 'audit_log'",
+            &[],
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(owner[0][0].as_deref(), Some("platform_audit_owner"));
+    assert_eq!(audit_authority_faults(&mut app), Vec::<String>::new());
+}
+
+#[test]
+fn defeat_run_giving_ownership_back_to_the_app_role_fails_the_check() {
+    let pg = melt_runtime::testpg::start();
+    let mut app = seeded_for_app(&pg, "audit_defeat");
+    pg.psql("grant platform_audit_owner to app_login").unwrap();
+    let faults = audit_authority_faults(&mut app);
+    assert!(
+        faults
+            .iter()
+            .any(|f| f.contains("alter table audit_log add column")),
+        "the check missed an owner: {faults:?}"
+    );
+    assert!(!faults.is_empty());
 }

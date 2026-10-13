@@ -1,10 +1,17 @@
 //! The signed `sf` release, end to end: a throwaway git repository tagged `platform/v0.0.1`, the real
 //! release tool with an openssl-made key, the real Platform serving the release, and a clean directory
 //! that checks it with the `openssl` binary only.
+//!
+//! The release tool builds `sf` itself from a clean clone of the tag. The throwaway repository holds a
+//! small package whose `sf` says it was built from the tagged commit, so each release builds in a second.
+//! The onboarding acceptance test releases the real `sf` the same way.
 
 mod common;
 
-use common::release::{git, openssl_key, openssl_sha256, openssl_verifies, release_tool, run};
+use common::release::{
+    git, openssl_key, openssl_sha256, openssl_verifies, release_command, release_tool, run,
+    LEAK_VAR, SMALL_SF_SAYS,
+};
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -48,9 +55,23 @@ fn release(repo: &Path, version: &str, key: &Path, out: &Path) -> Output {
 
 /// A throwaway repository with one commit tagged `platform/v0.0.1`.
 fn tagged_repo() -> Dir {
+    tagged_repo_at().0
+}
+
+/// The same, with the tagged commit.
+fn tagged_repo_at() -> (Dir, String) {
     let repo = Dir::new("repo");
-    common::release::tagged_repo(&repo.0, "platform/v0.0.1");
-    repo
+    let head = common::release::tagged_repo(&repo.0, "platform/v0.0.1");
+    (repo, head)
+}
+
+fn first_line(cmd: &mut Command) -> String {
+    let out = run(cmd);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 fn refused(o: &Output, want: &str) {
@@ -164,7 +185,7 @@ fn a_tagged_release_is_served_and_verifies_with_openssl_alone() {
     assert_eq!(file, format!("sf-{target}"));
     assert_eq!(
         artifact["size"].as_u64().unwrap(),
-        std::fs::metadata(env!("CARGO_BIN_EXE_sf")).unwrap().len()
+        std::fs::metadata(out.join(&file)).unwrap().len()
     );
 
     // The private key never lands in the release.
@@ -201,7 +222,7 @@ fn a_tagged_release_is_served_and_verifies_with_openssl_alone() {
     // And what verified is the CLI.
     std::fs::set_permissions(clean.join(&file), std::fs::Permissions::from_mode(0o755)).unwrap();
     let help = run(Command::new(clean.join(&file)).arg("help"));
-    assert!(String::from_utf8_lossy(&help.stdout).contains("sf pair"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains(SMALL_SF_SAYS));
 
     // A tampered artifact fails the digest. A tampered manifest fails the signature.
     flip_byte(&clean.join(&file), 1000);
@@ -301,9 +322,9 @@ fn the_release_tool_refuses_untagged_wrong_dirty_and_open_keys() {
     );
 
     // A dirty tree, tracked or untracked.
-    std::fs::write(repo.join("README"), "changed\n").unwrap();
+    std::fs::write(repo.join("sf.rs"), "fn main() {}\n").unwrap();
     refused(&release(&repo.0, "0.0.1", &k, &out.join("r")), "not clean");
-    git(&repo.0, &["checkout", "-q", "README"]);
+    git(&repo.0, &["checkout", "-q", "sf.rs"]);
     std::fs::write(repo.join("stray"), "x").unwrap();
     refused(&release(&repo.0, "0.0.1", &k, &out.join("r")), "not clean");
     std::fs::remove_file(repo.join("stray")).unwrap();
@@ -336,4 +357,72 @@ fn platform_refuses_to_serve_a_tampered_release() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+/// A release builds `sf` from a clean clone of the tagged commit, and the manifest says how.
+///
+/// The throwaway repository has an ignored local Cargo config. `git status` calls the tree clean. The
+/// release goes ahead. A build in the checkout would see that config. The binary would then print it. A
+/// build from a clean clone never sees it.
+#[test]
+fn a_release_builds_sf_from_a_clean_clone_of_the_tag_and_records_how() {
+    let (repo, head) = tagged_repo_at();
+    let keys = Dir::new("keys");
+    let k = key(&keys, "release.pem");
+    let out = Dir::new("out");
+    let made = release(&repo.0, "0.0.1", &k, &out.0);
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    let build = &manifest["build"];
+    assert_eq!(build["commit"], head.as_str());
+    assert_eq!(manifest["commit"], head.as_str());
+    assert_eq!(
+        build["rustc"],
+        first_line(Command::new("rustc").current_dir(&repo.0).arg("-vV")).as_str()
+    );
+    assert_eq!(
+        build["cargo"],
+        first_line(Command::new("cargo").current_dir(&repo.0).arg("-V")).as_str()
+    );
+    assert_eq!(
+        build["command"],
+        "cargo build --release --locked -p superfield-platform --bin sf --message-format=json"
+    );
+
+    // The artifact is the tagged source, and nothing outside the commit reached its build.
+    let file = manifest["artifacts"][0]["file"].as_str().unwrap();
+    let said = run(&mut Command::new(out.join(file)));
+    let said = String::from_utf8_lossy(&said.stdout);
+    assert!(said.contains(SMALL_SF_SAYS), "{said}");
+    assert!(
+        !said.contains("leaked"),
+        "the ignored local config ({LEAK_VAR}) reached the release build: {said}"
+    );
+    // The release built nothing in the operator's checkout.
+    assert!(
+        !repo.join("target").exists(),
+        "the release built in the checkout"
+    );
+}
+
+/// A binary built elsewhere cannot be signed as a release.
+#[test]
+fn the_release_tool_refuses_a_handed_artifact() {
+    let repo = tagged_repo();
+    let keys = Dir::new("keys");
+    let k = key(&keys, "release.pem");
+    let out = Dir::new("out");
+    let o = release_command(&repo.0, "0.0.1", &k, &out.join("r"))
+        .arg("--artifact")
+        .arg(env!("CARGO_BIN_EXE_sf"))
+        .output()
+        .unwrap();
+    refused(&o, "--artifact is refused");
+    assert!(!out.join("r").exists(), "a refused release wrote files");
 }

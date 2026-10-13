@@ -110,12 +110,10 @@ Usage:
 
 Target config JSON fields:
   name       string   — target name, e.g. \"prod\"
-  kind       string   — \"stub\" | \"ssh\" | \"kubernetes\"
+  kind       string   — \"stub\" | \"ssh\" (Kubernetes is not supported)
   host       string?  — SSH host (required for ssh)
   user       string?  — SSH user (required for ssh)
   dest_dir   string?  — remote path (required for ssh)
-  namespace  string?  — k8s namespace (required for kubernetes)
-  image      string?  — OCI image ref (required for kubernetes)
 ";
 
 #[tokio::main]
