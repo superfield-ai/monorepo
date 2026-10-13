@@ -586,6 +586,29 @@ CREATE TABLE IF NOT EXISTS nexum.relations (
 CREATE INDEX IF NOT EXISTS relations_source_id_idx ON nexum.relations (source_id);
 CREATE INDEX IF NOT EXISTS relations_target_id_idx ON nexum.relations (target_id);
 
+-- Every relation carries the workspace that owns it (schema version 2). The runtime-signal
+-- projection (crates/nexum/src/runtime_signal_projection.rs) and the causal and decision chains
+-- write it. The column is nullable, so the seed converges a database that already holds rows
+-- without reading or rewriting them.
+ALTER TABLE nexum.relations ADD COLUMN IF NOT EXISTS workspace_id UUID;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_type = 'FOREIGN KEY'
+          AND table_schema    = 'nexum'
+          AND table_name      = 'relations'
+          AND constraint_name = 'fk_relations_workspace_id'
+    ) THEN
+        ALTER TABLE nexum.relations
+            ADD CONSTRAINT fk_relations_workspace_id
+            FOREIGN KEY (workspace_id) REFERENCES public.workspaces(id);
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS relations_workspace_id_idx ON nexum.relations (workspace_id);
+
 -- 10. corpus_access ----------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS nexum.corpus_access (

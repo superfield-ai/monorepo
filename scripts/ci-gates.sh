@@ -2,6 +2,7 @@
 # The monorepo's gates in one command.
 #
 #   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
+#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and cargo check, plus the tests that read documents
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -12,77 +13,146 @@
 #
 # `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
 # anomaly/. Those tests never skip: Postgres comes from melt-runtime's testpg on
-# Docker, CCSD and sf are built by cargo inside the run, and Chromium comes from
-# CDP_CHROME_BIN. A missing Docker, Postgres, or Chromium is a test failure.
+# melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
+# inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
+# Docker, Postgres, or Chromium is a test failure.
 # The older Forge crates (crates/*, wham, studio) are left out of `ci` on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
 # would not prove they ran. `full` still runs them on a developer host.
+# nexum is the exception: ci/nexum-db-tests.sh builds a pgvector database from
+# the master seed and runs nexum's database tests against it, with
+# NEXUM_REQUIRE_DB=1 so a missing database fails. No nexum test is skipped: the
+# script installs the governed weights into NEXUM_MODEL_DIR (a CI cache) first.
 # `ci` also runs platform/tests/git_roundtrip.sh, and writes test counts to
 # FORGECTL_CI_REPORT through ci/write-test-report.py.
+#
+# `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
+# runs it instead of `ci` when every path a branch changes is a document. It
+# runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
+# and cargo check, because no Rust source changed. It also runs the tests whose
+# code embeds a document, and fails if that set of readers changes. Its report
+# counts the checks it ran plus the tests it executed.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 mode="${1:-fast}"
-case "$mode" in fast | ci | full) ;; *)
-  echo "usage: scripts/ci-gates.sh [fast|ci|full]" >&2
+case "$mode" in fast | docs | ci | full) ;; *)
+  echo "usage: scripts/ci-gates.sh [fast|docs|ci|full]" >&2
   exit 2
   ;;
 esac
 
 step() { printf '\n== %s\n' "$1"; }
 
+# Every file check runs through `check`, so the docs report counts real checks.
+checks=0
+check() {
+  "$@"
+  checks=$((checks + 1))
+}
+
 step "product dependency boundaries"
-python3 scripts/check-product-deps.py --selftest
-python3 scripts/check-product-deps.py
+check python3 scripts/check-product-deps.py --selftest
+check python3 scripts/check-product-deps.py
 
 step "licensing policy"
-python3 scripts/check-licenses.py --selftest
-python3 scripts/check-licenses.py
+check python3 scripts/check-licenses.py --selftest
+check python3 scripts/check-licenses.py
 
 step "coverage truth"
-bash scripts/check-coverage-truth.sh
-bash tests/coverage-truth-selftest.sh
+check bash scripts/check-coverage-truth.sh
+check bash tests/coverage-truth-selftest.sh
 
 step "document format"
-bash scripts/check-doc-prettier.sh
-bash tests/doc-prettier-coverage-selftest.sh
+check bash scripts/check-doc-prettier.sh
+check bash tests/doc-prettier-coverage-selftest.sh
 
 step "document conformance"
-bash scripts/check-doc-conformance.sh
-bash tests/doc-conformance-selftest.sh
-bash scripts/check-ccsd-design-findings.sh
-bash tests/ccsd-design-findings-selftest.sh
-bash scripts/check-melt-doc-authority.sh
-bash tests/melt-doc-authority-selftest.sh
+check bash scripts/check-doc-conformance.sh
+check bash tests/doc-conformance-selftest.sh
+check bash scripts/check-ccsd-design-findings.sh
+check bash tests/ccsd-design-findings-selftest.sh
+check bash scripts/check-melt-doc-authority.sh
+check bash tests/melt-doc-authority-selftest.sh
+
+step "ctl pin"
+# The pin parses, and the candidate rule holds on a synthetic tag set. It needs git only, never ctl.
+check bash tests/ctl-pin-selftest.sh
 
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
 # tampered one is refused, and a defeat run without the check installs it.
-bash tests/install-selftest.sh
+check bash tests/install-selftest.sh
 
-step "rustfmt"
-cargo fmt --all --check
+if [ "$mode" != "docs" ]; then
+  step "rustfmt"
+  cargo fmt --all --check
 
-step "clippy"
-cargo clippy --workspace --all-targets -- -D warnings
+  step "clippy"
+  cargo clippy --workspace --all-targets -- -D warnings
 
-step "cargo check"
-cargo check --workspace --all-targets
+  step "cargo check"
+  cargo check --workspace --all-targets
+fi
 
 step "seccomp profile"
 # melt-runtime's seccomp allow list is generated from a vendored, hash-pinned copy of moby's default
 # profile and a vendored, hash-pinned syscall-number table. A hand edit to the generated file, or to
 # either vendored file, fails here. It reads only those files and needs no cargo registry or network.
-python3 melt/scripts/gen-seccomp-profile.py --selftest
-python3 melt/scripts/gen-seccomp-profile.py --check
+check python3 melt/scripts/gen-seccomp-profile.py --selftest
+check python3 melt/scripts/gen-seccomp-profile.py --check
+
+step "anomaly OTLP protos"
+# anomaly's OTLP message types are generated by prost-build from vendored, pinned .proto files.
+# A hand edit to a generated file or a vendored proto fails here. It reads only those files and the pins.
+bash anomaly/scripts/otlp-proto.sh check
 
 step "melt check"
 # Melt's own lint (melt/scripts/verify.sh runs it too). Every Melt dependency
 # has a line in melt/docs/deps.md, melt/docs/architecture.md names every crate,
 # browser and server crates stay apart, no dependency goes unused, and the
 # conformance ledger is valid. It reads files only, so it needs no git directory.
-(cd melt && cargo run -q -p melt-cli -- check)
+melt_check() { (cd melt && cargo run -q -p melt-cli -- check); }
+check melt_check
+
+if [ "$mode" = "docs" ]; then
+  step "tests that read documents"
+  # Rust code anywhere in the tree that embeds a document with include_str!.
+  # A document-only branch can break its build or its tests, so the docs
+  # profile runs them. A new or removed reader fails here until this list and
+  # the tests below are updated with it. crates/fastenv is left out because
+  # the profile does not cover its docs folder. It uses grep, not git, so it
+  # runs in the CI image.
+  expected_readers="melt/crates/melt-cli/src/new.rs
+platform/src/payments.rs"
+  readers=$(grep -rlE --include='*.rs' --exclude-dir=target --exclude-dir=node_modules \
+    --exclude-dir=.git 'include_(str|bytes)!\("[^"]*(docs/[^"]*|\.md)"\)' . |
+    sed 's|^\./||' | grep -v '^crates/fastenv/' | sort)
+  if [ "$readers" != "$expected_readers" ]; then
+    printf 'the Rust files that embed a document changed. Expected:\n%s\nFound:\n%s\n' \
+      "$expected_readers" "$readers" >&2
+    echo "update the docs mode in scripts/ci-gates.sh to run their tests" >&2
+    exit 1
+  fi
+  checks=$((checks + 1))
+  python3 ci/write-test-report.py --selftest
+  test_log=$(mktemp)
+  trap 'rm -f "$test_log"' EXIT
+  # melt-cli embeds Melt's conformance ledger and its pull request template.
+  cargo test --no-fail-fast -p melt-cli 2>&1 | tee "$test_log"
+  # Platform's vendor guard reads platform/docs/billing.md.
+  vendor_test=payments::tests::no_vendor_is_named_outside_the_mock
+  cargo test --no-fail-fast -p superfield-platform --bin superfield-platform "$vendor_test" -- --exact 2>&1 |
+    tee -a "$test_log"
+  if ! grep -q "^test $vendor_test \.\.\. ok$" "$test_log"; then
+    echo "the docs mode did not run $vendor_test" >&2
+    exit 1
+  fi
+
+  step "test report"
+  python3 ci/write-test-report.py --checks "$checks" "$test_log"
+fi
 
 if [ "$mode" = "ci" ]; then
   step "integration test packages"
@@ -110,9 +180,6 @@ for p in meta["packages"]:
     exit 1
   fi
 
-  step "test images"
-  bash ci/prime-test-images.sh
-
   step "cargo test"
   # No test is skipped. Do not add a skip without a feature in the plan.
   test_log=$(mktemp)
@@ -120,6 +187,10 @@ for p in meta["packages"]:
   pkg_args=()
   for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
   cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+
+  step "nexum database tests"
+  # nexum's tests against a database built by the master seed. Its counts join the test report.
+  bash ci/nexum-db-tests.sh 2>&1 | tee -a "$test_log"
 
   step "git round trip"
   bash platform/tests/git_roundtrip.sh

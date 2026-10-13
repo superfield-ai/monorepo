@@ -25,7 +25,7 @@ use sqlx::{Executor, PgPool};
 use thiserror::Error;
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 /// The master seed, embedded so the binary needs no files beside it.
 const SEED_SCHEMA: &str = include_str!("../seed/schema.sql");

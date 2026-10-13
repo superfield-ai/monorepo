@@ -15,6 +15,15 @@ use sqlx::{Executor, PgPool};
 
 const COMPONENTS: [&str; 5] = ["sf-db", "sf-auth", "nexum", "sharp", "orchestrator"];
 
+/// What the seed adds beyond the frozen old chain, one entry per schema version after 1. The old
+/// chain matched schema version 1 exactly. Each later seed change lists its schema-dump lines here.
+const ADDED_AFTER_THE_CHAIN: &[&str] = &[
+    // Version 2: nexum.relations carries its workspace.
+    "col nexum.relations.workspace_id uuid null=YES default= gen=",
+    "con nexum.relations fk_relations_workspace_id FOREIGN KEY (workspace_id) REFERENCES workspaces(id)",
+    "idx nexum.relations_workspace_id_idx CREATE INDEX relations_workspace_id_idx ON nexum.relations USING btree (workspace_id)",
+];
+
 async fn pool(pg: &DockerPg, db: &str) -> PgPool {
     PgPoolOptions::new()
         .max_connections(2)
@@ -125,7 +134,8 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
     let legacy = new_db(&admin, &pg, "legacy").await;
     let chain_only = new_db(&admin, &pg, "chain_only").await;
 
-    // The seed from an empty database is the schema the old chain produced.
+    // The seed from an empty database is the schema the old chain produced, plus the listed
+    // additions made since.
     apply_legacy_chain(&chain_only, None).await;
     assert!(sf_db::run_migrations(&fresh).await.expect("seed fresh"));
     assert!(sf_db::run_migrations(&twice).await.expect("seed twice"));
@@ -155,11 +165,16 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
 
     let expected = schema_dump(&fresh).await;
     let chain_dump = schema_dump(&chain_only).await;
+    let mut chain_plus_additions = chain_dump.clone();
+    chain_plus_additions.extend(ADDED_AFTER_THE_CHAIN.iter().map(|l| l.to_string()));
+    chain_plus_additions.sort();
+    let mut expected_sorted = expected.clone();
+    expected_sorted.sort();
     assert_eq!(
-        expected,
-        chain_dump,
-        "seed vs old chain: {}",
-        diff(&expected, &chain_dump)
+        expected_sorted,
+        chain_plus_additions,
+        "seed vs old chain plus additions: {}",
+        diff(&expected_sorted, &chain_plus_additions)
     );
     assert!(
         expected

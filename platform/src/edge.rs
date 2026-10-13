@@ -10,17 +10,21 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http_body_util::{channel::Channel, BodyExt, Limited};
 use melt_auth::token::{IssueRequest, Issuer, TokenKind, Verifier};
+use melt_data::audit::AuditLog;
 use melt_http::{
     bearer_auth, full, header, text, BoxError, Method, Middleware, Next, Request, Response, Router,
     StatusCode,
 };
 use melt_quic::{read_status, Client, Connection, OutCall, TraceContext};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use crate::discovery;
 use crate::pairing;
 use crate::release::{self, Release};
-use crate::wire::{clean_line, read_head, valid_component};
+use crate::wire::{self, clean_line, read_head, valid_component};
 
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 
@@ -73,15 +77,35 @@ pub struct Api {
     pub release: Option<Arc<Release>>,
     /// Checks the browser-session cookie the billing page needs. The same key signs every token.
     pub verifier: Arc<Verifier>,
+    /// Records every request the edge refuses. `None` without a database, which records nothing.
+    pub audit: Option<Arc<AuditLog>>,
+}
+
+/// Write the denied audit row for a request the edge refused. It does nothing without an audit log. The write
+/// is bounded, so it never holds the refusal for long.
+async fn record_refusal(
+    audit: Option<&Arc<AuditLog>>,
+    req: &Request,
+    status: StatusCode,
+    reason: &str,
+) {
+    let Some(log) = audit else { return };
+    let principal = principal_of(req);
+    crate::git_audit::edge_refused(
+        log,
+        req.method().as_str(),
+        req.path(),
+        req.head.uri.query().unwrap_or(""),
+        principal.as_deref(),
+        status.as_u16(),
+        reason,
+    )
+    .await;
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
-    // Both inputs are secret-sized. Compare every byte before deciding.
-    let mut difference = candidate.len() ^ token.len();
-    for (a, b) in candidate.bytes().zip(token.bytes()) {
-        difference |= usize::from(a ^ b);
-    }
-    difference == 0
+    // A different length is refused at once. The length of the token is not a secret.
+    bool::from(candidate.as_bytes().ct_eq(token.as_bytes()))
 }
 
 fn authorized(req: &Request, token: &str) -> bool {
@@ -97,20 +121,52 @@ fn authorized(req: &Request, token: &str) -> bool {
 /// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
 ///   other thing: it cannot create a repository or touch Git.
 /// - Everything else needs a `melt-auth` ES256 token that has not expired. The handler then checks its scope.
-pub fn auth_layer(bootstrap: &str, verifier: Arc<Verifier>) -> Middleware {
+pub fn auth_layer(
+    bootstrap: &str,
+    verifier: Arc<Verifier>,
+    audit: Option<Arc<AuditLog>>,
+) -> Middleware {
     let bootstrap = bootstrap.to_string();
-    let tokens = bearer_auth(verifier, None);
+    let tokens = bearer_auth(verifier.clone(), None);
     Arc::new(move |req: Request, next: Next| match req.path() {
         path if is_open(path) => next.run(req),
         "/v1/tokens" => {
             if authorized(&req, &bootstrap) {
                 next.run(req)
             } else {
-                Box::pin(async { text(StatusCode::UNAUTHORIZED, "unauthorized") })
+                let audit = audit.clone();
+                Box::pin(async move {
+                    let status = StatusCode::UNAUTHORIZED;
+                    record_refusal(audit.as_ref(), &req, status, "bootstrap_token_required").await;
+                    text(status, "unauthorized")
+                })
             }
         }
-        _ => tokens(req, next),
+        _ => {
+            let presented = req
+                .header("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(|t| verifier.verify(t, now_secs()).is_ok());
+            let reason = match presented {
+                Some(true) => return tokens(req, next),
+                Some(false) => "token_invalid_or_expired",
+                None => "token_missing",
+            };
+            let audit = audit.clone();
+            let tokens = tokens.clone();
+            Box::pin(async move {
+                record_refusal(audit.as_ref(), &req, StatusCode::UNAUTHORIZED, reason).await;
+                tokens(req, next).await
+            })
+        }
     })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn is_open(path: &str) -> bool {
@@ -149,13 +205,31 @@ fn is_billing_path(path: &str) -> bool {
 }
 
 /// 403 unless the verified token carries `scope`.
-fn require_scope(req: &Request, scope: &str) -> Option<Response> {
+async fn require_scope(api: &Api, req: &Request, scope: &str) -> Option<Response> {
     let held = req
         .ctx
         .claims
         .as_ref()
         .is_some_and(|c| c.scopes.iter().any(|s| s == scope || s == "*"));
-    (!held).then(|| text(StatusCode::FORBIDDEN, "forbidden"))
+    if held {
+        return None;
+    }
+    let status = StatusCode::FORBIDDEN;
+    record_refusal(
+        api.audit.as_ref(),
+        req,
+        status,
+        &format!("missing_scope:{scope}"),
+    )
+    .await;
+    Some(text(status, "forbidden"))
+}
+
+/// 403 for a verified token whose subject is not a valid principal name.
+async fn no_principal(api: &Api, req: &Request) -> Response {
+    let status = StatusCode::FORBIDDEN;
+    record_refusal(api.audit.as_ref(), req, status, "no_valid_principal").await;
+    text(status, "forbidden")
 }
 
 /// The scope a Git request needs. Fetching reads. Pushing writes. Anything else is treated as the stronger of the
@@ -396,15 +470,18 @@ fn revoked(req: &Request) -> Response {
     }
 }
 
-/// One call to any worker op. Returns its status and body.
-async fn worker_call(
+/// One call to any worker op with one JSON record. Returns its status and body.
+async fn worker_call<T: Serialize>(
     api: &Api,
     op: &str,
-    body: &str,
+    body: &T,
     trace: &TraceContext,
 ) -> Option<(u16, String)> {
     let mut call = api.link.start(op, trace).await.ok()?;
-    call.request().write_all(body.as_bytes()).await.ok()?;
+    call.request()
+        .write_all(wire::to_body(body).as_bytes())
+        .await
+        .ok()?;
     call.finish_request().ok()?;
     let status = call.status().await.ok()?;
     let reply = call.response().read_to_end(4096).await.ok()?;
@@ -422,13 +499,98 @@ const SESSION_SCOPES: [&str; 4] = [
 ];
 const SESSION_SECS: u64 = 3600;
 
-async fn json_body(req: Request) -> Option<serde_json::Value> {
-    let collected = Limited::new(req.body, 4096).collect().await.ok()?;
-    serde_json::from_slice(&collected.to_bytes()).ok()
+/// `{"public_key": ".."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyBody {
+    public_key: String,
 }
 
-fn field<'a>(doc: &'a serde_json::Value, name: &str) -> Option<&'a str> {
-    doc.get(name)?.as_str().filter(|v| !v.contains('\n'))
+/// `{"pairing_address": "..", "public_key": ".."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddressKeyBody {
+    pairing_address: String,
+    public_key: String,
+}
+
+/// `{"claim_id": "..", "public_key": "..", "signature": ".."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimProofBody {
+    claim_id: String,
+    public_key: String,
+    signature: String,
+}
+
+/// `{"challenge_id": "..", "public_key": "..", "signature": ".."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChallengeProofBody {
+    challenge_id: String,
+    public_key: String,
+    signature: String,
+}
+
+/// `{"owner": "..", "name": ".."}`. `owner` may be absent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoBody {
+    owner: Option<String>,
+    name: String,
+}
+
+/// `{"sub": "..", "scopes": [".."], "ttl_secs": n}`. `ttl_secs` may be absent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenBody {
+    sub: String,
+    scopes: Vec<String>,
+    ttl_secs: Option<u64>,
+}
+
+/// A JSON body read by serde_json. `Err(None)` when the body is not JSON. `Err(Some(()))` when it is JSON of
+/// another shape: a missing field, an unknown field, or a value of the wrong type.
+async fn read_json<T: DeserializeOwned>(req: Request, limit: usize) -> Result<T, Option<()>> {
+    let collected = Limited::new(req.body, limit)
+        .collect()
+        .await
+        .map_err(|_| None)?;
+    let doc: serde_json::Value = serde_json::from_slice(&collected.to_bytes()).map_err(|_| None)?;
+    serde_json::from_value(doc).map_err(|_| Some(()))
+}
+
+/// [`read_json`] for the claim routes. The error is the code a refusal names: `body_must_be_json` when
+/// the body is not JSON, or `shape` when it is JSON of another shape.
+async fn json_body<T: DeserializeOwned>(
+    req: Request,
+    shape: &'static str,
+) -> Result<T, &'static str> {
+    read_json(req, 4096).await.map_err(|e| match e {
+        None => "body_must_be_json",
+        Some(()) => shape,
+    })
+}
+
+/// A worker answer of the shape `T`.
+fn reply<T: DeserializeOwned>(body: &str) -> Option<T> {
+    wire::parse(body.as_bytes())
+}
+
+/// A claim operation's refusal. An answer that is not one reads as a refusal with no reason.
+fn refusal(body: &str) -> wire::Refusal {
+    reply(body).unwrap_or_default()
+}
+
+/// A `{"challenge_id", "public_key", "signature"}` body, as the worker's proof record.
+async fn challenge_proof(req: Request) -> Result<wire::Proof, &'static str> {
+    let body: ChallengeProofBody =
+        json_body(req, "challenge_id_public_key_and_signature_required").await?;
+    Ok(wire::Proof {
+        id: body.challenge_id,
+        public_key: body.public_key,
+        signature: body.signature,
+    })
 }
 
 fn error(status: StatusCode, code: &str) -> Response {
@@ -440,17 +602,16 @@ fn worker_down() -> Response {
 }
 
 /// What a signer needs: the challenge bytes and the prefix its signature covers.
-fn challenge_reply(id_name: &str, reply: &str) -> Response {
-    let mut parts = reply.split('\n');
-    let (Some(id), Some(exp), Some(message)) = (parts.next(), parts.next(), parts.next()) else {
+fn challenge_reply(id_name: &str, body: &str) -> Response {
+    let Some(c) = reply::<wire::Challenge>(body) else {
         return worker_down();
     };
     json(
         StatusCode::CREATED,
         &serde_json::json!({
-            id_name: id,
-            "expires_at": exp.parse::<u64>().unwrap_or(0),
-            "message": message,
+            id_name: c.id,
+            "expires_at": c.expires_at,
+            "message": c.message,
             "signature": {
                 "algorithm": "ES256",
                 "encoding": "64-byte r || s, low S, base64url",
@@ -483,17 +644,16 @@ fn issue_session(api: &Api, agent_id: &str, status: StatusCode) -> Response {
 /// `POST /v1/claims/challenges` with `{"pairing_address": "..", "public_key": ".."}`.
 async fn claim_challenge(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let body: AddressKeyBody = match json_body(req, "pairing_address_and_public_key_required").await
+    {
+        Ok(b) => b,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let (Some(address), Some(key)) = (field(&doc, "pairing_address"), field(&doc, "public_key"))
-    else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "pairing_address_and_public_key_required",
-        );
+    let body = wire::AddressChallenge {
+        origin: api.origin.clone(),
+        pairing_address: body.pairing_address,
+        public_key: body.public_key,
     };
-    let body = format!("{}\n{address}\n{key}", api.origin);
     match worker_call(&api, "claim.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("claim_id", &reply),
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
@@ -512,28 +672,25 @@ async fn claim_challenge(api: Arc<Api>, req: Request) -> Response {
 /// binds the address and gets a session. A repeat names the principal and gets no credential.
 async fn claim_submit(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let body: ClaimProofBody =
+        match json_body(req, "claim_id_public_key_and_signature_required").await {
+            Ok(b) => b,
+            Err(code) => return error(StatusCode::BAD_REQUEST, code),
+        };
+    let proof = wire::Proof {
+        id: body.claim_id,
+        public_key: body.public_key,
+        signature: body.signature,
     };
-    let (Some(id), Some(key), Some(sig)) = (
-        field(&doc, "claim_id"),
-        field(&doc, "public_key"),
-        field(&doc, "signature"),
-    ) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "claim_id_public_key_and_signature_required",
-        );
-    };
-    match worker_call(&api, "claim.submit", &format!("{id}\n{key}\n{sig}"), &trace).await {
-        Some((201, agent)) => issue_session(&api, &agent, StatusCode::CREATED),
-        Some((409, reply)) if reply.starts_with("replay") => {
-            let agent = reply.split_once('\n').map(|(_, a)| a);
-            json(
-                StatusCode::CONFLICT,
-                &serde_json::json!({ "error": "claim_already_completed", "agent_id": agent }),
-            )
-        }
+    match worker_call(&api, "claim.submit", &proof, &trace).await {
+        Some((201, body)) => match reply::<wire::AgentRef>(&body) {
+            Some(r) => issue_session(&api, &r.agent_id, StatusCode::CREATED),
+            None => worker_down(),
+        },
+        Some((409, body)) if refusal(&body).reason == "replay" => json(
+            StatusCode::CONFLICT,
+            &serde_json::json!({ "error": "claim_already_completed", "agent_id": refusal(&body).agent_id }),
+        ),
         Some((409, _)) => error(StatusCode::CONFLICT, "conflicting_key"),
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
@@ -546,20 +703,15 @@ async fn claim_submit(api: Arc<Api>, req: Request) -> Response {
 /// `POST /v1/sessions/challenges` with `{"public_key": ".."}`, for an agent that has claimed before.
 async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let body: KeyBody = match json_body(req, "public_key_required").await {
+        Ok(b) => b,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let Some(key) = field(&doc, "public_key") else {
-        return error(StatusCode::BAD_REQUEST, "public_key_required");
+    let body = wire::KeyChallenge {
+        origin: api.origin.clone(),
+        public_key: body.public_key,
     };
-    match worker_call(
-        &api,
-        "session.challenge",
-        &format!("{}\n{key}", api.origin),
-        &trace,
-    )
-    .await
-    {
+    match worker_call(&api, "session.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key"),
@@ -571,28 +723,15 @@ async fn session_challenge(api: Arc<Api>, req: Request) -> Response {
 /// `POST /v1/sessions` with `{"challenge_id": "..", "public_key": "..", "signature": ".."}`.
 async fn session_submit(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let proof = match challenge_proof(req).await {
+        Ok(p) => p,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let (Some(id), Some(key), Some(sig)) = (
-        field(&doc, "challenge_id"),
-        field(&doc, "public_key"),
-        field(&doc, "signature"),
-    ) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "challenge_id_public_key_and_signature_required",
-        );
-    };
-    match worker_call(
-        &api,
-        "session.submit",
-        &format!("{id}\n{key}\n{sig}"),
-        &trace,
-    )
-    .await
-    {
-        Some((200, agent)) => issue_session(&api, &agent, StatusCode::CREATED),
+    match worker_call(&api, "session.submit", &proof, &trace).await {
+        Some((200, body)) => match reply::<wire::AgentRef>(&body) {
+            Some(r) => issue_session(&api, &r.agent_id, StatusCode::CREATED),
+            None => worker_down(),
+        },
         Some((401, _)) => error(StatusCode::UNAUTHORIZED, "proof_of_possession_failed"),
         Some((410, _)) => error(StatusCode::GONE, "expired"),
         Some((400, _)) => error(StatusCode::BAD_REQUEST, "invalid_public_key_or_signature"),
@@ -605,20 +744,21 @@ async fn session_submit(api: Arc<Api>, req: Request) -> Response {
 /// enrolled agent's, and the address a live, unclaimed one from a new browser.
 async fn recovery_challenge(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let body: AddressKeyBody = match json_body(req, "pairing_address_and_public_key_required").await
+    {
+        Ok(b) => b,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let (Some(address), Some(key)) = (field(&doc, "pairing_address"), field(&doc, "public_key"))
-    else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "pairing_address_and_public_key_required",
-        );
+    let body = wire::AddressChallenge {
+        origin: api.origin.clone(),
+        pairing_address: body.pairing_address,
+        public_key: body.public_key,
     };
-    let body = format!("{}\n{address}\n{key}", api.origin);
     match worker_call(&api, "recovery.challenge", &body, &trace).await {
         Some((201, reply)) => challenge_reply("challenge_id", &reply),
-        Some((404, reply)) if reply == "agent" => error(StatusCode::NOT_FOUND, "unknown_agent"),
+        Some((404, reply)) if refusal(&reply).reason == "agent" => {
+            error(StatusCode::NOT_FOUND, "unknown_agent")
+        }
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_pairing_address"),
         Some((410, _)) => error(StatusCode::GONE, "pairing_address_expired"),
         Some((409, _)) => error(StatusCode::CONFLICT, "pairing_address_claimed"),
@@ -635,46 +775,26 @@ async fn recovery_challenge(api: Arc<Api>, req: Request) -> Response {
 /// to the new address and revokes its old one. A repeat names the recorded outcome and changes nothing.
 async fn recovery_submit(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let proof = match challenge_proof(req).await {
+        Ok(p) => p,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let (Some(id), Some(key), Some(sig)) = (
-        field(&doc, "challenge_id"),
-        field(&doc, "public_key"),
-        field(&doc, "signature"),
-    ) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "challenge_id_public_key_and_signature_required",
-        );
+    let outcome = |r: wire::Recovered| {
+        serde_json::json!({
+            "principal": { "agent_id": r.agent_id },
+            "pairing_address": r.pairing_address,
+            "revoked_address": r.revoked_address,
+        })
     };
-    let outcome = |reply: &str| {
-        let p: Vec<&str> = reply.split('\n').collect();
-        match p.as_slice() {
-            [agent, new, old] => Some(serde_json::json!({
-                "principal": { "agent_id": agent },
-                "pairing_address": new,
-                "revoked_address": old,
-            })),
-            _ => None,
-        }
-    };
-    match worker_call(
-        &api,
-        "recovery.submit",
-        &format!("{id}\n{key}\n{sig}"),
-        &trace,
-    )
-    .await
-    {
-        Some((200, reply)) => match outcome(&reply) {
-            Some(doc) => json(StatusCode::OK, &doc),
+    match worker_call(&api, "recovery.submit", &proof, &trace).await {
+        Some((200, reply)) => match self::reply::<wire::Recovered>(&reply) {
+            Some(r) => json(StatusCode::OK, &outcome(r)),
             None => worker_down(),
         },
-        Some((409, reply)) if reply.starts_with("replay") => {
-            let mut doc = reply
-                .split_once('\n')
-                .and_then(|(_, rest)| outcome(rest))
+        Some((409, reply)) if refusal(&reply).reason == "replay" => {
+            let mut doc = refusal(&reply)
+                .recovered
+                .map(outcome)
                 .unwrap_or_else(|| serde_json::json!({}));
             doc["error"] = "recovery_already_completed".into();
             json(StatusCode::CONFLICT, &doc)
@@ -691,70 +811,47 @@ async fn recovery_submit(api: Arc<Api>, req: Request) -> Response {
 
 /// `GET /v1/me`: the principal behind an agent session.
 async fn me(api: Arc<Api>, req: Request) -> Response {
-    if let Some(denied) = require_scope(&req, SCOPE_AGENT_SELF) {
+    if let Some(denied) = require_scope(&api, &req, SCOPE_AGENT_SELF).await {
         return denied;
     }
     let Some(sub) = req.ctx.claims.as_ref().map(|c| c.sub.clone()) else {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    match worker_call(&api, "agent.get", &sub, &trace_of(&req)).await {
-        Some((200, reply)) => {
-            let p: Vec<&str> = reply.split('\n').collect();
-            let [id, address, key, created, tenant] = p.as_slice() else {
-                return worker_down();
-            };
-            json(
+    let ask = wire::AgentRef { agent_id: sub };
+    match worker_call(&api, "agent.get", &ask, &trace_of(&req)).await {
+        Some((200, body)) => match reply::<wire::Agent>(&body) {
+            // The worker's record carries exactly the fields this route answers.
+            Some(agent) => json(
                 StatusCode::OK,
-                &serde_json::json!({
-                    "agent_id": id,
-                    "pairing_address": address,
-                    "public_key": key,
-                    "claimed_at": created,
-                    "tenant_id": (!tenant.is_empty()).then_some(tenant),
-                }),
-            )
-        }
+                &serde_json::to_value(agent).unwrap_or_default(),
+            ),
+            None => worker_down(),
+        },
         Some((404, _)) => error(StatusCode::NOT_FOUND, "unknown_agent"),
         _ => worker_down(),
     }
 }
 
-/// The third line of a pairing answer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Flag {
-    /// A live address on a server that takes claims.
-    Claims,
-    /// A refused address that a recovery revoked.
-    Revoked,
-    None,
-}
-
-/// One call to a pairing op on the worker. Returns its status, address, expiry, and flag.
-async fn pairing_call(
+/// One call to a pairing op on the worker. Returns its status and the pairing state.
+async fn pairing_call<T: Serialize>(
     api: &Api,
     op: &str,
-    body: &str,
+    body: &T,
     trace: &TraceContext,
-) -> Option<(u16, String, u64, Flag)> {
+) -> Option<(u16, wire::PairingState)> {
     let mut call = api.link.start(op, trace).await.ok()?;
-    call.request().write_all(body.as_bytes()).await.ok()?;
+    call.request()
+        .write_all(wire::to_body(body).as_bytes())
+        .await
+        .ok()?;
     call.finish_request().ok()?;
     let status = call.status().await.ok()?;
-    let reply = call.response().read_to_end(1024).await.ok()?;
-    // A refusal carries no address. Only a live answer must parse.
-    let reply = String::from_utf8(reply).unwrap_or_default();
-    let mut lines = reply.split('\n');
-    let address = lines.next().unwrap_or("").to_string();
-    let expires_at = lines.next().and_then(|t| t.parse::<u64>().ok());
-    let flag = match lines.next() {
-        Some("claims") => Flag::Claims,
-        Some("revoked") => Flag::Revoked,
-        _ => Flag::None,
-    };
-    match (status, expires_at) {
+    let body = call.response().read_to_end(1024).await.ok()?;
+    // A refusal may carry no state. Only a live answer must parse.
+    match (status, wire::parse::<wire::PairingState>(&body)) {
         (200 | 201, None) => None,
-        (_, Some(t)) => Some((status, address, t, flag)),
-        (_, None) => Some((status, String::new(), 0, flag)),
+        (_, Some(state)) => Some((status, state)),
+        (_, None) => Some((status, wire::PairingState::default())),
     }
 }
 
@@ -762,23 +859,22 @@ async fn pairing_call(
 /// key always gets the same address; an expired one answers 410 and the browser makes a new key.
 async fn register_pairing(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Ok(collected) = Limited::new(req.body, 1024).collect().await else {
-        return text(StatusCode::BAD_REQUEST, "bad body");
+    let key = match read_json::<KeyBody>(req, 1024).await {
+        Ok(body) => body.public_key,
+        Err(None) => return text(StatusCode::BAD_REQUEST, "the body must be JSON"),
+        Err(Some(())) => return text(StatusCode::BAD_REQUEST, "the body is one public_key"),
     };
-    let body = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
-    let Some(key) = json_field(&body, "public_key") else {
-        return text(StatusCode::BAD_REQUEST, "public_key is required");
-    };
-    match pairing_call(&api, "pairing.register", &key, &trace).await {
-        Some((code @ (200 | 201), address, expires_at, _)) => json(
+    let ask = wire::PairingKey { public_key: key };
+    match pairing_call(&api, "pairing.register", &ask, &trace).await {
+        Some((code @ (200 | 201), state)) => json(
             StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
             &serde_json::json!({
-                "address": address,
-                "pairing_url": format!("{}/{address}", api.origin),
-                "expires_at": expires_at,
+                "address": state.address,
+                "pairing_url": format!("{}/{}", api.origin, state.address),
+                "expires_at": state.expires_at,
             }),
         ),
-        Some((410, _, _, Flag::Revoked)) => json(
+        Some((410, state)) if state.revoked => json(
             StatusCode::GONE,
             &serde_json::json!({ "error": "pairing_address_revoked" }),
         ),
@@ -799,9 +895,10 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
     if !pairing::is_address(&address) {
         return text(StatusCode::NOT_FOUND, "not found");
     }
-    match pairing_call(&api, "pairing.lookup", &address, &trace_of(&req)).await {
-        Some((200, address, expires_at, flag)) => {
-            let claims = flag == Flag::Claims;
+    let ask = wire::PairingAddress { address };
+    match pairing_call(&api, "pairing.lookup", &ask, &trace_of(&req)).await {
+        Some((200, state)) => {
+            let (address, expires_at, claims) = (state.address, state.expires_at, state.claims);
             let url = format!("{}/{address}", api.origin);
             let doc = pairing::discovery_for(
                 &api.origin,
@@ -823,49 +920,39 @@ async fn pairing_page(api: Arc<Api>, req: Request) -> Response {
             );
             res
         }
-        Some((410, _, _, Flag::Revoked)) => revoked(&req),
+        Some((410, state)) if state.revoked => revoked(&req),
         Some((410, ..)) => expired(&req),
         Some((404, ..)) => text(StatusCode::NOT_FOUND, "not found"),
         _ => text(StatusCode::BAD_GATEWAY, "pairing unavailable"),
     }
 }
 
-/// Pull a quoted string field out of the small `{"owner":"..","name":".."}` body. Values are
-/// validated as path components afterwards, so escapes are not supported and are refused.
-fn json_field(body: &str, field: &str) -> Option<String> {
-    let key = format!("\"{field}\"");
-    let after = &body[body.find(&key)? + key.len()..];
-    let after = after.trim_start().strip_prefix(':')?.trim_start();
-    let value = after.strip_prefix('"')?;
-    let end = value.find('"')?;
-    let value = &value[..end];
-    (!value.contains('\\')).then(|| value.to_string())
-}
-
 /// `POST /v1/tokens` with `{"sub": "agent-1", "scopes": ["git:read"], "ttl_secs": 3600}`. Only the bootstrap token
 /// reaches this. It mints an agent token, capped by `melt-auth` at 24 hours.
 async fn mint_token(api: Arc<Api>, req: Request) -> Response {
-    let Ok(collected) = Limited::new(req.body, 4096).collect().await else {
-        return text(StatusCode::BAD_REQUEST, "bad body");
+    let doc = match read_json::<TokenBody>(req, 4096).await {
+        Ok(doc) => doc,
+        Err(None) => return text(StatusCode::BAD_REQUEST, "the body must be JSON"),
+        Err(Some(())) => {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "the body is sub, a list of scopes, and an optional whole number ttl_secs",
+            )
+        }
     };
-    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&collected.to_bytes()) else {
-        return text(StatusCode::BAD_REQUEST, "the body must be JSON");
-    };
-    let Some(sub) = doc
-        .get("sub")
-        .and_then(|v| v.as_str())
-        .filter(|s| valid_component(s))
-    else {
+    let sub = doc.sub.as_str();
+    if !valid_component(sub) {
         return text(
             StatusCode::BAD_REQUEST,
             "sub must be 1 to 64 safe characters",
         );
-    };
-    let Some(scopes) = doc.get("scopes").and_then(|v| v.as_array()).and_then(|a| {
-        a.iter()
-            .map(|s| s.as_str().filter(|s| ALLOWED_SCOPES.contains(s)))
-            .collect::<Option<Vec<&str>>>()
-    }) else {
+    }
+    let Some(scopes) = doc
+        .scopes
+        .iter()
+        .map(|s| ALLOWED_SCOPES.contains(&s.as_str()).then_some(s.as_str()))
+        .collect::<Option<Vec<&str>>>()
+    else {
         return text(
             StatusCode::BAD_REQUEST,
             "scopes must be a list of repo:create, git:read, git:write",
@@ -874,13 +961,7 @@ async fn mint_token(api: Arc<Api>, req: Request) -> Response {
     if scopes.is_empty() {
         return text(StatusCode::BAD_REQUEST, "a token needs at least one scope");
     }
-    let ttl = match doc.get("ttl_secs") {
-        None => DEFAULT_TOKEN_SECS,
-        Some(v) => match v.as_u64() {
-            Some(t) => t,
-            None => return text(StatusCode::BAD_REQUEST, "ttl_secs must be a whole number"),
-        },
-    };
+    let ttl = doc.ttl_secs.unwrap_or(DEFAULT_TOKEN_SECS);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -904,34 +985,44 @@ async fn mint_token(api: Arc<Api>, req: Request) -> Response {
 /// `POST /v1/repos` with `{"owner": "..", "name": ".."}`. A claimed agent may omit `owner`: the worker supplies
 /// its tenant ID. An owner outside the caller's space answers 404, the same whether or not it exists.
 async fn create_repo(api: Arc<Api>, req: Request) -> Response {
-    if let Some(denied) = require_scope(&req, SCOPE_REPO_CREATE) {
+    if let Some(denied) = require_scope(&api, &req, SCOPE_REPO_CREATE).await {
         return denied;
     }
     let Some(principal) = principal_of(&req) else {
-        return text(StatusCode::FORBIDDEN, "forbidden");
+        return no_principal(&api, &req).await;
     };
     let trace = trace_of(&req);
-    let Ok(collected) = Limited::new(req.body, 4096).collect().await else {
-        return text(StatusCode::BAD_REQUEST, "bad body");
+    let (owner, name) = match read_json::<RepoBody>(req, 4096).await {
+        Ok(body) => (body.owner.unwrap_or_default(), body.name),
+        Err(None) => return text(StatusCode::BAD_REQUEST, "the body must be JSON"),
+        Err(Some(())) => {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "the body is a name and an optional owner",
+            )
+        }
     };
-    let body = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
-    let Some(name) = json_field(&body, "name") else {
-        return text(StatusCode::BAD_REQUEST, "name is required");
-    };
-    let owner = json_field(&body, "owner").unwrap_or_default();
     if !valid_component(&name) || !(owner.is_empty() || valid_component(&owner)) {
         return text(StatusCode::BAD_REQUEST, "invalid owner or name");
     }
-    let payload = format!("{principal}\n{owner}\n{name}");
+    let payload = wire::RepoCreate {
+        principal,
+        owner: owner.clone(),
+        name: name.clone(),
+    };
+    let created = |body: &str| reply::<wire::RepoCreated>(body).map(|r| r.owner);
     match worker_call(&api, "repo.create", &payload, &trace).await {
-        Some((201, owner)) if valid_component(&owner) => json(
-            StatusCode::CREATED,
-            &serde_json::json!({
-                "owner": owner,
-                "name": name,
-                "git_path": format!("/git/{owner}/{name}.git"),
-            }),
-        ),
+        Some((201, body)) if created(&body).is_some_and(|o| valid_component(&o)) => {
+            let owner = created(&body).unwrap_or_default();
+            json(
+                StatusCode::CREATED,
+                &serde_json::json!({
+                    "owner": owner,
+                    "name": name,
+                    "git_path": format!("/git/{owner}/{name}.git"),
+                }),
+            )
+        }
         Some((400, _)) if owner.is_empty() => text(StatusCode::BAD_REQUEST, "owner is required"),
         Some((400, _)) => text(StatusCode::BAD_REQUEST, "invalid owner or name"),
         Some((404, _)) => text(StatusCode::NOT_FOUND, "not found"),
@@ -960,17 +1051,17 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let query = req.head.uri.query().unwrap_or("").to_string();
-    if let Some(denied) = require_scope(&req, git_scope(req.method(), &path, &query)) {
+    if let Some(denied) = require_scope(&api, &req, git_scope(req.method(), &path, &query)).await {
         return denied;
     }
     let Some(principal) = principal_of(&req) else {
-        return text(StatusCode::FORBIDDEN, "forbidden");
+        return no_principal(&api, &req).await;
     };
     let content_type = req.header("content-type").unwrap_or("").to_string();
     let length = req.header("content-length").unwrap_or("").to_string();
     let method = req.method().to_string();
     let fields = [&query, &content_type, &length];
-    if fields.iter().any(|f| !clean_line(f) || f.contains('\t')) {
+    if fields.iter().any(|f| !clean_line(f)) {
         return text(StatusCode::BAD_REQUEST, "bad request");
     }
     let trace = trace_of(&req);
@@ -978,7 +1069,14 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::BAD_GATEWAY, "worker unavailable");
     };
     let (mut send, mut recv) = call.into_streams();
-    let head = format!("{method}\t/{path}\t{query}\t{content_type}\t{length}\t{principal}\n\n");
+    let head = wire::to_body(&wire::GitRequest {
+        method,
+        path: format!("/{path}"),
+        query,
+        content_type,
+        content_length: length,
+        principal,
+    }) + "\n\n";
     let mut body = req.body;
     // The request streams to the worker while the response streams back.
     tokio::spawn(async move {
@@ -1007,6 +1105,9 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
     let Ok((headers, rest)) = read_head(&mut recv).await else {
         return text(StatusCode::BAD_GATEWAY, "worker failed");
     };
+    let Some(headers) = wire::parse::<wire::GitHeaders>(headers.as_bytes()) else {
+        return text(StatusCode::BAD_GATEWAY, "worker failed");
+    };
     let (mut tx, channel) = Channel::<Bytes, BoxError>::new(8);
     tokio::spawn(async move {
         if !rest.is_empty() && tx.send_data(rest).await.is_err() {
@@ -1029,14 +1130,12 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
     });
     let mut res = http::Response::new(channel.boxed());
     *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    for line in headers.lines() {
-        if let Some((name, value)) = line.split_once(": ") {
-            if let (Ok(n), Ok(v)) = (
-                header::HeaderName::from_bytes(name.as_bytes()),
-                header::HeaderValue::from_str(value),
-            ) {
-                res.headers_mut().insert(n, v);
-            }
+    for (name, value) in headers.headers {
+        if let (Ok(n), Ok(v)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(&value),
+        ) {
+            res.headers_mut().insert(n, v);
         }
     }
     res
@@ -1067,12 +1166,7 @@ fn worker_json(status: Option<(u16, String)>) -> Response {
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
             match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(doc) => json(status, &doc),
-                Err(_) if code == 404 => error(status, "unknown"),
-                Err(_) if code == 503 => error(status, "payments_unavailable"),
-                Err(_) => json(
-                    status,
-                    &serde_json::json!({ "error": "refused", "message": body }),
-                ),
+                Err(_) => worker_down(),
             }
         }
         None => worker_down(),
@@ -1089,14 +1183,12 @@ async fn billing_page(api: Arc<Api>, req: Request) -> Response {
     let Some((address, scopes)) = browser_of(&api, &req) else {
         return refused_page(StatusCode::UNAUTHORIZED);
     };
-    let page = match worker_call(
-        &api,
-        "billing.page",
-        &format!("{id}\n{address}\n{scopes}"),
-        &trace,
-    )
-    .await
-    {
+    let ask = wire::BillingPage {
+        billing_id: id,
+        address,
+        scopes,
+    };
+    let page = match worker_call(&api, "billing.page", &ask, &trace).await {
         Some((200, body)) => serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
         Some((403, _)) => return refused_page(StatusCode::FORBIDDEN),
         Some((404, _)) => return text(StatusCode::NOT_FOUND, "not found"),
@@ -1159,14 +1251,14 @@ async fn billing_checkout(api: Arc<Api>, req: Request) -> Response {
     let Some(body) = read_text(req, 1024).await else {
         return error(StatusCode::BAD_REQUEST, "body_too_large");
     };
-    let body = body.replace('\n', " ");
-    let reply = worker_call(
-        &api,
-        "billing.checkout",
-        &format!("{}\n{id}\n{address}\n{scopes}\n{body}", api.origin),
-        &trace,
-    )
-    .await;
+    let ask = wire::Checkout {
+        origin: api.origin.clone(),
+        billing_id: id,
+        address,
+        scopes,
+        request: body,
+    };
+    let reply = worker_call(&api, "billing.checkout", &ask, &trace).await;
     match reply {
         Some((403, _)) => error(StatusCode::FORBIDDEN, "no_billing_role"),
         other => worker_json(other),
@@ -1179,7 +1271,10 @@ async fn payment_notice(api: Arc<Api>, req: Request) -> Response {
     let Some(body) = read_text(req, 4096).await else {
         return error(StatusCode::BAD_REQUEST, "body_too_large");
     };
-    worker_json(worker_call(&api, "payments.settle", body.trim(), &trace).await)
+    let notice = wire::Settle {
+        notice: body.trim().to_string(),
+    };
+    worker_json(worker_call(&api, "payments.settle", &notice, &trace).await)
 }
 
 /// `GET /mock-pay/<session>`: the mock provider's own payment page.
@@ -1188,7 +1283,10 @@ async fn mock_pay_page(api: Arc<Api>, req: Request) -> Response {
     let Some(session) = req.param("session").map(str::to_string) else {
         return text(StatusCode::NOT_FOUND, "not found");
     };
-    let doc = match worker_call(&api, "mockpay.show", &session, &trace).await {
+    let ask = wire::MockSession {
+        session_id: session,
+    };
+    let doc = match worker_call(&api, "mockpay.show", &ask, &trace).await {
         Some((200, body)) => serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default(),
         Some((404, _)) => return text(StatusCode::NOT_FOUND, "not found"),
         _ => return worker_down(),
@@ -1234,7 +1332,10 @@ async fn mock_pay_confirm(api: Arc<Api>, req: Request) -> Response {
     let Some(session) = req.param("session").map(str::to_string) else {
         return text(StatusCode::NOT_FOUND, "not found");
     };
-    worker_json(worker_call(&api, "mockpay.confirm", &session, &trace).await)
+    let ask = wire::MockSession {
+        session_id: session,
+    };
+    worker_json(worker_call(&api, "mockpay.confirm", &ask, &trace).await)
 }
 
 // ---- Browser sessions: a browser proves possession of its installation key ----
@@ -1244,9 +1345,9 @@ pub const BROWSER_COOKIE: &str = "sf_browser";
 /// How long a browser session lasts. The role is checked again on every request regardless.
 const BROWSER_SESSION_SECS: u64 = 900;
 
-/// The browser session on a request: the browser's pairing address and the roles it was granted, comma
-/// separated. `None` without a valid cookie. The worker checks the role again against the database.
-fn browser_of(api: &Api, req: &Request) -> Option<(String, String)> {
+/// The browser session on a request: the browser's pairing address and the roles it was granted. `None`
+/// without a valid cookie. The worker checks the role again against the database.
+fn browser_of(api: &Api, req: &Request) -> Option<(String, Vec<String>)> {
     let cookies = req.header("cookie")?;
     let token = cookies
         .split(';')
@@ -1262,38 +1363,37 @@ fn browser_of(api: &Api, req: &Request) -> Option<(String, String)> {
     if !pairing::is_address(address) {
         return None;
     }
-    let scopes: Vec<&str> = claims
+    let scopes = claims
         .scopes
         .iter()
-        .map(String::as_str)
-        .filter(|s| s.starts_with("billing:") && !s.contains([',', '\n']))
+        .filter(|s| s.starts_with("billing:"))
+        .cloned()
         .collect();
-    Some((address.to_string(), scopes.join(",")))
+    Some((address.to_string(), scopes))
 }
 
 /// `POST /v1/browser-sessions/challenges` with `{"public_key": ".."}`, the browser's installation key.
 async fn browser_challenge(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let body: KeyBody = match json_body(req, "public_key_required").await {
+        Ok(b) => b,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let Some(key) = field(&doc, "public_key") else {
-        return error(StatusCode::BAD_REQUEST, "public_key_required");
+    let body = wire::KeyChallenge {
+        origin: api.origin.clone(),
+        public_key: body.public_key,
     };
-    let body = format!("{}\n{key}", api.origin);
     match worker_call(&api, "browser.challenge", &body, &trace).await {
         Some((201, reply)) => {
-            let mut parts = reply.split('\n');
-            let (Some(id), Some(exp), Some(message)) = (parts.next(), parts.next(), parts.next())
-            else {
+            let Some(c) = self::reply::<wire::Challenge>(&reply) else {
                 return worker_down();
             };
             json(
                 StatusCode::CREATED,
                 &serde_json::json!({
-                    "challenge_id": id,
-                    "expires_at": exp.parse::<u64>().unwrap_or(0),
-                    "message": message,
+                    "challenge_id": c.id,
+                    "expires_at": c.expires_at,
+                    "message": c.message,
                     "signature": {
                         "algorithm": "ES256",
                         "encoding": "64-byte r || s, low S, base64url",
@@ -1314,29 +1414,14 @@ async fn browser_challenge(api: Arc<Api>, req: Request) -> Response {
 /// role gets a short-lived session cookie naming its key and that role.
 async fn browser_session(api: Arc<Api>, req: Request) -> Response {
     let trace = trace_of(&req);
-    let Some(doc) = json_body(req).await else {
-        return error(StatusCode::BAD_REQUEST, "body_must_be_json");
+    let proof = match challenge_proof(req).await {
+        Ok(p) => p,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let (Some(id), Some(key), Some(sig)) = (
-        field(&doc, "challenge_id"),
-        field(&doc, "public_key"),
-        field(&doc, "signature"),
-    ) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "challenge_id_public_key_and_signature_required",
-        );
-    };
-    let reply = worker_call(
-        &api,
-        "browser.submit",
-        &format!("{id}\n{key}\n{sig}"),
-        &trace,
-    )
-    .await;
+    let reply = worker_call(&api, "browser.submit", &proof, &trace).await;
     let (address, tenant) = match reply {
-        Some((200, r)) => match r.split_once('\n') {
-            Some((a, g)) => (a.to_string(), g.to_string()),
+        Some((200, r)) => match self::reply::<wire::BrowserRole>(&r) {
+            Some(role) => (role.pairing_address, role.tenant_id),
             None => return worker_down(),
         },
         Some((403, _)) => return error(StatusCode::FORBIDDEN, "no_role"),
@@ -1470,14 +1555,5 @@ mod tests {
         assert!(!token_matches("abcd", "abc"));
         assert!(!token_matches("abd", "abc"));
         assert!(!token_matches("", "abc"));
-    }
-
-    #[test]
-    fn json_fields_are_read_and_escapes_refused() {
-        let body = r#"{"owner":"acme", "name": "blank"}"#;
-        assert_eq!(json_field(body, "owner").as_deref(), Some("acme"));
-        assert_eq!(json_field(body, "name").as_deref(), Some("blank"));
-        assert_eq!(json_field(body, "other"), None);
-        assert_eq!(json_field(r#"{"owner":"a\"b"}"#, "owner"), None);
     }
 }

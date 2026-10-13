@@ -18,11 +18,11 @@
 #
 # ── REUSE PATH (do NOT reinvent — both pieces are merged on main) ─────────────
 #   1. Governed weights (OFFLINE): the merged composite action
-#      `.github/actions/governed-embed-weights` (issue #760) restores/populates
-#      the hf-hub cache keyed on `models/embedding.lock` and PROVES offline
-#      resolution. #765 calls it as a step here (it is itself a composite
+#      `.github/actions/governed-embed-weights` installs the weights in a local
+#      directory, checks them against `models/embedding.sha256`, and exports
+#      NEXUM_MODEL_DIR. #765 calls it as a step here (it is itself a composite
 #      action; `uses:` is allowed inside a composite). Do NOT re-implement the
-#      curl/refs/snapshots dance — just `uses: ./.github/actions/governed-embed-weights`.
+#      install — just `uses: ./.github/actions/governed-embed-weights`.
 #   2. pgvector + DATABASE_URL + migrations: the merged job
 #      `.github/workflows/embedder-coverage.yml` (issue #760) is the working
 #      pattern — a `pgvector/pgvector:pg16` SERVICE, `DATABASE_URL=
@@ -64,10 +64,10 @@ inputs:
       job-level service URL here; the provision path probes + migrates it.
     required: false
     default: ""
-  hf-home:
+  model-dir:
     description: >-
-      Optional HF_HOME forwarded to the governed-embed-weights action. Empty =
-      that action's workspace-local default (.hf-cache).
+      Optional weights directory forwarded to the governed-embed-weights action.
+      Empty = that action's workspace-local default (.embed-weights).
     required: false
     default: ""
 
@@ -138,14 +138,13 @@ runs:
       run: cargo run --quiet -p superfield -- migrate
 
     # ── Make the governed weights present OFFLINE (reuse #760's action) ───────
-    # The merged composite action restores/populates the hf-hub cache keyed on
-    # models/embedding.lock and PROVES offline resolution, exporting HF_HOME for
-    # the test steps. We do NOT re-implement the curl/refs/snapshots dance.
+    # The composite action installs and verifies the weights against
+    # models/embedding.sha256 and exports NEXUM_MODEL_DIR for the test steps.
     - name: Provision governed embed weights (offline)
       if: inputs.mode == 'provision'
       uses: ./.github/actions/governed-embed-weights
       with:
-        hf-home: ${{ inputs.hf-home }}
+        model-dir: ${{ inputs.model-dir }}
 
     - name: Report substrate outputs
       id: report

@@ -167,7 +167,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Before using `forgectl` or `workctl`, source the environment script. It points `FORGECTL_BIN` and `PATH` at ctl's release build, and it fails with a message when a binary is missing, dirty, or stale.
+Before using `forgectl` or `workctl`, build the pinned ctl release with `bash scripts/ctl-pin.sh`. Then source the environment script. It points `FORGECTL_BIN` and `PATH` at the pinned build. It fails with a message when a binary is missing, dirty, or stale.
 
 ```bash
 source scripts/dev-env.sh
