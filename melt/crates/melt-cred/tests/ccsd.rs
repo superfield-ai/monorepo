@@ -92,9 +92,10 @@ impl Drop for Daemon {
     }
 }
 
+/// The uid the daemon will see for this process. `/proc/self` is owned by the process's effective uid, so this holds
+/// for root and for an unprivileged user alike. A tempdir's owner is not the process uid under every CI profile.
 fn own_uid() -> u32 {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::metadata(dir.path()).unwrap().uid()
+    std::fs::metadata("/proc/self").unwrap().uid()
 }
 
 #[test]
