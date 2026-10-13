@@ -52,13 +52,17 @@ fn build_scratch_install(name: &str) -> ScratchInstall {
         sweep_dead_scratch_dirs_1526000c();
         std::env::temp_dir()
     }
+    // Short on purpose: the socket path below has to fit `SUN_LEN` (107
+    // bytes). The old `flowd-gate-policy-reload-itest-<pid>-<nanos>-<name>`
+    // form came to 108 under a `~/tmp` TMPDIR with a six-digit pid, and the
+    // daemon refused to bind — a failure that came and went with the pid.
     .join(format!(
-        "flowd-gate-policy-reload-itest-{}-{}-{name}",
+        "fgpr-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
 

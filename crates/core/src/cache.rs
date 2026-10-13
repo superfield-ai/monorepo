@@ -38,6 +38,29 @@ use std::path::{Path, PathBuf};
 /// `forge_core::cache::CacheMount` and `forge_core::CacheMount` resolving.
 pub use forge_flow_model::types::CacheMount;
 
+/// `ci-volumes-disposed-and-deduped`: one ephemeral mount per path an image
+/// declares as a `VOLUME` and nothing else covers, so docker creates no
+/// anonymous volume there. Same mechanism as a step's own `ephemeral: true`
+/// cache — a per-run host directory under the state root, removed when the
+/// run ends — so the nested dockerd's data root lands on the state disk
+/// rather than under the docker root, and is disposed of either way. Names
+/// carry a prefix a step author's own `cache:` names will not collide with.
+pub fn volume_cover_mounts(uncovered_paths: &[String]) -> Vec<CacheMount> {
+    uncovered_paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| CacheMount {
+            name: format!("{VOLUME_COVER_PREFIX}{index}"),
+            key: String::new(),
+            paths: vec![path.clone()],
+            ephemeral: true,
+        })
+        .collect()
+}
+
+/// The `name` prefix of a mount [`volume_cover_mounts`] made.
+pub const VOLUME_COVER_PREFIX: &str = "declared-volume-";
+
 /// A `cache:` list is well-formed: every mount has a name, at least one
 /// path, no path is blank, and no two mounts on the same step share a name
 /// (which would make them the same host directory under two different
@@ -1103,6 +1126,44 @@ mod tests {
             ephemeral: true,
             ..mount(name, "", paths)
         }
+    }
+
+    /// `ci-volumes-disposed-and-deduped`: a declared `VOLUME` path becomes
+    /// an ephemeral mount at exactly that container path, served from a
+    /// per-run directory the guard removes — so docker has nothing left to
+    /// make an anonymous volume for, and nothing persists afterwards.
+    #[test]
+    fn a_declared_volume_is_covered_by_an_ephemeral_mount_at_its_path() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-volume-cover-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("wt");
+        std::fs::create_dir_all(&work).unwrap();
+        let mounts = volume_cover_mounts(&["/var/lib/forge-dind".to_string()]);
+        assert_eq!(mounts.len(), 1);
+        assert!(mounts[0].ephemeral);
+        assert!(mounts[0].name.starts_with(VOLUME_COVER_PREFIX));
+        let prepared =
+            prepare_mounts_in(&root.join("cache"), "ci", &mounts, &work, "/workspace").unwrap();
+        let v_at = prepared.docker_args.iter().position(|a| a == "-v").unwrap();
+        assert!(
+            prepared.docker_args[v_at + 1].ends_with(":/var/lib/forge-dind"),
+            "{:?}",
+            prepared.docker_args
+        );
+        assert_eq!(prepared.ephemeral_dirs.len(), 1);
+        let dir = prepared.ephemeral_dirs[0].clone();
+        assert!(dir.join("p0").is_dir());
+        drop(EphemeralDirs(prepared.ephemeral_dirs));
+        assert!(
+            !dir.exists(),
+            "the cover directory is disposed with the run"
+        );
+        assert!(volume_cover_mounts(&[]).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `ci-ephemeral-target-partitions`: an ephemeral mount gets a directory

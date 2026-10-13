@@ -50,7 +50,7 @@ fn unique_suffix() -> String {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     )
 }
 
@@ -100,7 +100,8 @@ fn build_scratch_install_allowing(
         std::env::temp_dir()
     }
     .join(format!(
-        "flowd-self-provisioned-egress-itest-{suffix}-{name}"
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fsp-{suffix}-{name}"
     ));
     std::fs::create_dir_all(&dir).unwrap();
 

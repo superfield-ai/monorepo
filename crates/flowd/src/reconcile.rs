@@ -268,6 +268,22 @@ pub fn reconcile_orphans_in_instance(
             .map_err(|e| format!("cannot create {}: {}", run_root.display(), e))?;
     }
 
+    // Volumes are not per instance — docker labels an anonymous one only as
+    // anonymous — but a dangling one belongs to no running container of
+    // anybody's, and a named one is never touched, so this sweep is safe
+    // from any instance. Off the reconcile thread: a node with a backlog
+    // (12,800 here, before this feature) would otherwise hold the daemon's
+    // first request for as long as `docker volume rm` takes.
+    std::thread::spawn(|| {
+        let volumes = forge_sandbox::sweep_dangling_anonymous_volumes();
+        if volumes.removed > 0 {
+            eprintln!(
+                "flowd: reconcile: removed {} dangling anonymous docker volume(s) ({} bytes)",
+                volumes.removed, volumes.bytes
+            );
+        }
+    });
+
     Ok(report)
 }
 
@@ -567,7 +583,7 @@ mod tests {
 
         let cleanup = || {
             for id in [&foreign_id, &unlabeled_id] {
-                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+                let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
             }
             std::fs::remove_dir_all(&dir).ok();
         };
@@ -655,7 +671,7 @@ mod tests {
         let bystander_survived = container_exists(&bystander);
         let mine_survived = container_exists(&mine);
         for id in [&bystander, &mine] {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
         }
         std::fs::remove_dir_all(&dir).ok();
 
@@ -777,7 +793,7 @@ mod tests {
         let own_survived = container_exists(&own);
         let sibling_survived = container_exists(&sibling);
         for id in [&own, &sibling] {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
         }
         std::fs::remove_dir_all(&dir).ok();
 

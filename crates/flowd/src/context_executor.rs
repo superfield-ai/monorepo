@@ -222,13 +222,13 @@ impl StepExecutor for ConfinedCommandExecutor {
             if cancel.is_cancelled() {
                 docker(&["kill", &name]);
                 let _ = child.wait();
-                docker(&["rm", "-f", &name]);
+                docker(&["rm", "-f", "-v", &name]);
                 return Err(ExecFailure::Cancelled);
             }
             if over.load(Ordering::SeqCst) {
                 docker(&["kill", &name]);
                 let _ = child.wait();
-                docker(&["rm", "-f", &name]);
+                docker(&["rm", "-f", "-v", &name]);
                 return Err(ExecFailure::Budget(BudgetExceeded {
                     kind: BudgetKind::OutputBytes,
                     limit,
@@ -239,7 +239,7 @@ impl StepExecutor for ConfinedCommandExecutor {
         };
         let _ = err.join();
         let kept = out.join().unwrap_or_default();
-        docker(&["rm", "-f", &name]);
+        docker(&["rm", "-f", "-v", &name]);
         // The reader stops at the budget, so the docker client can exit on a
         // broken pipe before the loop above noticed: the cause is the budget.
         if over.load(Ordering::SeqCst) {
