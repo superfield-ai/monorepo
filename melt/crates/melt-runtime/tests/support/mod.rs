@@ -315,7 +315,8 @@ pub fn require_root() {
     let euid = unsafe { libc::geteuid() };
     assert!(
         euid == 0,
-        "the melt-runtime launcher tests need root with CAP_SYS_ADMIN, cgroup v2, and overlayfs. They cannot be \
+        "the melt-runtime root-mode launcher tests need root with CAP_SYS_ADMIN, cgroup v2, and overlayfs. (The \
+         rootless tests are in tests/rootless.rs and run as an ordinary user: melt/scripts/test-rootless.sh.) They cannot be \
          skipped. Run them in the privileged CI image: docker build -t monorepo-ci -f ci/Dockerfile . && \
          docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1 -v \"$PWD:/workspace\" -w /workspace \
          monorepo-ci cargo test -p melt-runtime"

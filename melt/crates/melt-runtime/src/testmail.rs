@@ -5,7 +5,7 @@
 //! failure.
 
 use crate::health::{HealthCheck, Probe};
-use crate::launch::{Container, Published};
+use crate::launch::{Container, Network, Published};
 use crate::service::ServiceSpec;
 use crate::testrt;
 use std::io::{BufRead, BufReader, Write};
@@ -24,8 +24,8 @@ const SMTP_PORT: u16 = 3025;
 
 pub struct TestMail {
     // Field order is drop order: stop publishing before the container goes.
-    _imap: Published,
-    _smtp: Published,
+    _imap: Option<Published>,
+    _smtp: Option<Published>,
     container: Container,
     pub host: &'static str,
     pub imap_port: u16,
@@ -48,24 +48,37 @@ impl TestMail {
                 deadline: READY_LIMIT,
             },
         );
+        // Rootless runs on the host network, where the test ports are the container's own: bind loopback only, and
+        // run one TestMail per host at a time.
+        let rootless = testrt::rootless();
+        let hostname = if rootless { "127.0.0.1" } else { "0.0.0.0" };
+        if rootless {
+            spec.network = Network::Host;
+        }
         spec.env = vec![(
             "GREENMAIL_OPTS".into(),
             format!(
-                "-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users={LOGIN}:{PASSWORD}@localhost.com"
+                "-Dgreenmail.setup.test.all -Dgreenmail.hostname={hostname} -Dgreenmail.users={LOGIN}:{PASSWORD}@localhost.com"
             ),
         )];
         spec.read_only_root = false;
         spec.stop_grace = Duration::from_millis(100);
         let container = shared.rt.run(&spec).map_err(|e| e.to_string())?;
-        let imap = container
-            .publish_loopback(IMAP_PORT)
-            .map_err(|e| e.to_string())?;
-        let smtp = container
-            .publish_loopback(SMTP_PORT)
-            .map_err(|e| e.to_string())?;
+        let (imap, smtp, imap_port, smtp_port) = if rootless {
+            (None, None, IMAP_PORT, SMTP_PORT)
+        } else {
+            let imap = container
+                .publish_loopback(IMAP_PORT)
+                .map_err(|e| e.to_string())?;
+            let smtp = container
+                .publish_loopback(SMTP_PORT)
+                .map_err(|e| e.to_string())?;
+            let (i, s) = (imap.port(), smtp.port());
+            (Some(imap), Some(smtp), i, s)
+        };
         let mail = TestMail {
-            imap_port: imap.port(),
-            smtp_port: smtp.port(),
+            imap_port,
+            smtp_port,
             _imap: imap,
             _smtp: smtp,
             container,
@@ -198,7 +211,7 @@ pub fn start() -> TestMail {
     match TestMail::start() {
         Ok(m) => m,
         Err(e) => panic!(
-            "\n\nMail tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
+            "\n\nMail tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as root on a Linux host with cgroup v2 (the privileged CI image does), or as an ordinary user on a host that meets the rootless prerequisites (docs/design/runtime.md, Host requirements), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
     }
 }

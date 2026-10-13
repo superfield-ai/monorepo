@@ -4,7 +4,9 @@
 //! daemon), with its port published on a random 127.0.0.1 port, and removed on drop. The image is pinned by digest
 //! and pulled into the shared test runtime once (`testrt`). The entrypoint drops to the image's `postgres` user, as under Docker.
 //! Readiness is a real login, so no Postgres client is needed on the host. Setup SQL goes through `melt-pg`.
-//! The launcher needs root with cgroup v2 (docs/design/runtime.md, "Host requirements").
+//! The launcher needs root or the rootless prerequisites, and cgroup v2 (docs/design/runtime.md, "Host requirements").
+//! Rootless, the container runs on the host network (a private network needs root), so Postgres is told a free
+//! 127.0.0.1 port and no port is published.
 //! A test process that died leaves a container behind, and the next one that opens the runtime root removes it.
 
 use std::fmt;
@@ -14,7 +16,7 @@ use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
 
 use crate::health::{HealthCheck, Probe};
-use crate::launch::{Container, Published};
+use crate::launch::{Container, Network, Published};
 use crate::service::ServiceSpec;
 use crate::testrt;
 
@@ -31,7 +33,7 @@ const SERVER_PORT: u16 = 5432;
 
 #[derive(Debug)]
 pub enum StartError {
-    /// The launcher is missing or refused (not root, no cgroup v2, no image). Tests may not skip on this.
+    /// The launcher is missing or refused (a missing prerequisite, no cgroup v2, no image). Tests may not skip on this.
     Unavailable(String),
     /// The container started but Postgres never became ready.
     NotReady(String),
@@ -55,6 +57,13 @@ pub struct TestPg {
     pub host: &'static str,
     pub port: u16,
     pub password: String,
+}
+
+/// A loopback port nothing listens on now. Another process could take it before the server does, which the
+/// readiness check then reports.
+fn free_loopback_port() -> std::io::Result<u16> {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(l.local_addr()?.port())
 }
 
 /// A fresh password from the operating system's randomness, through `getrandom`.
@@ -96,17 +105,45 @@ impl TestPg {
         // ignores PGHOST. So the spec keeps the image's user. The named-user override is tested in launcher.rs.
         spec.read_only_root = false;
         spec.stop_grace = Duration::from_millis(100);
+        let rootless = testrt::rootless();
+        let mut host_port = None;
+        if rootless {
+            // Host network: pick a free loopback port for Postgres itself, and bind it to loopback only. The
+            // entrypoint still starts as root in the user namespace and drops to `postgres` (a subordinate id).
+            let port = free_loopback_port().map_err(|e| StartError::Unavailable(e.to_string()))?;
+            spec.network = Network::Host;
+            spec.args = Some(
+                [
+                    "postgres",
+                    "-c",
+                    &format!("port={port}"),
+                    "-c",
+                    "listen_addresses=127.0.0.1",
+                ]
+                .iter()
+                .map(|a| a.to_string())
+                .collect(),
+            );
+            spec.health.probe = Probe::Tcp { port };
+            host_port = Some(port);
+        }
         let container = shared
             .rt
             .run(&spec)
             .map_err(|e| StartError::Unavailable(e.to_string()))?;
         // From here on, Drop stops the container even if setup fails.
-        let published = container
-            .publish_loopback(SERVER_PORT)
-            .map_err(|e| StartError::NotReady(e.to_string()))?;
-        let port = published.port();
+        let (published, port) = match host_port {
+            Some(port) => (None, port),
+            None => {
+                let published = container
+                    .publish_loopback(SERVER_PORT)
+                    .map_err(|e| StartError::NotReady(e.to_string()))?;
+                let port = published.port();
+                (Some(published), port)
+            }
+        };
         let pg = TestPg {
-            published: Some(published),
+            published,
             container,
             host: "127.0.0.1",
             port,
@@ -342,7 +379,7 @@ pub fn start() -> TestPg {
     match TestPg::start() {
         Ok(pg) => pg,
         Err(e) => panic!(
-            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
+            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as root on a Linux host with cgroup v2 (the privileged CI image does), or as an ordinary user on a host that meets the rootless prerequisites (docs/design/runtime.md, Host requirements), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
     }
 }

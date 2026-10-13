@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::health::{probe_once, Health, HealthCheck};
 use crate::launch::{adopt, launch, Adoption, Container, Exit, LaunchSpec, Limits, Mount, Network};
 use crate::reference::Digest;
+use crate::rootless::{self, Access, HostFacts, Mode};
 use crate::state::{self, SpecRecord, State};
 use crate::store::ImageStore;
 use crate::sys;
@@ -24,7 +25,9 @@ pub struct RuntimeConfig {
     /// Where the image store, unpacked layers, containers, and service state live. It must be on a file system
     /// overlayfs accepts as an upper directory (ext4, xfs, tmpfs), not on overlayfs.
     pub root: PathBuf,
-    /// The cgroup under which each container gets its own, for example `/sys/fs/cgroup/melt`.
+    /// The cgroup under which each container gets its own, for example `/sys/fs/cgroup/melt`. Rootless, a relative
+    /// path is made below the cgroup systemd delegated to the user, and an absolute path outside it keeps only
+    /// its last part there.
     pub cgroup_root: PathBuf,
 }
 
@@ -106,6 +109,7 @@ struct Running {
 pub struct Runtime {
     root: PathBuf,
     cgroup_root: PathBuf,
+    access: Access,
     store: ImageStore,
     services: Mutex<HashMap<String, Running>>,
     /// Services whose state file this runtime refused to read.
@@ -176,14 +180,44 @@ impl Drop for RootLock {
 }
 
 impl Runtime {
-    /// Check the host and open the runtime. Fails with [`Error::Host`] naming what is missing: root, cgroup v2, a
-    /// controller, or a root directory overlayfs can use.
+    /// Check the host and open the runtime in [`Mode::from_euid`]: rootless for an ordinary user, root mode only
+    /// when the process is root. Fails with [`Error::Host`] naming every missing prerequisite.
     pub fn open(config: RuntimeConfig) -> Result<Runtime> {
-        if sys::geteuid() != 0 {
-            return Err(Error::Host(
-                "melt-runtime launches containers as root, and this process is not root".into(),
-            ));
-        }
+        Runtime::open_with(config, Mode::from_euid())
+    }
+
+    /// Check the host and open the runtime in `mode`. Root mode needs a root process. Rootless mode needs the
+    /// `uidmap` helpers, a subordinate id range, a working user namespace, a kernel that mounts overlayfs inside
+    /// one, and a delegated cgroup subtree. Every missing one is named in the error.
+    pub fn open_with(config: RuntimeConfig, mode: Mode) -> Result<Runtime> {
+        let (access, cgroup_root, delegated) = match mode {
+            Mode::Root => {
+                if sys::geteuid() != 0 {
+                    return Err(Error::Host(
+                        "root mode was asked for, and this process is not root; run as an ordinary user for rootless mode"
+                            .into(),
+                    ));
+                }
+                (Access::Root, config.cgroup_root.clone(), None)
+            }
+            Mode::Rootless => {
+                let facts = HostFacts::probe();
+                let problems = facts.problems();
+                match (facts.id_map(), facts.cgroup.clone()) {
+                    (Some(map), Ok(base)) if problems.is_empty() => {
+                        let root = rootless::rootless_cgroup_root(&config.cgroup_root, &base);
+                        (Access::Rootless(map), root, Some(base))
+                    }
+                    _ => {
+                        return Err(Error::Host(format!(
+                            "rootless mode is missing {} prerequisite(s):\n  - {}",
+                            problems.len(),
+                            problems.join("\n  - ")
+                        )))
+                    }
+                }
+            }
+        };
         let root = config.root;
         let text = root.to_string_lossy();
         if !root.is_absolute() || text.contains(',') || text.contains(':') {
@@ -202,14 +236,18 @@ impl Runtime {
                 root.display()
             )));
         }
-        cgroup::prepare_root(&config.cgroup_root)?;
+        match &delegated {
+            Some(base) => cgroup::prepare_root_rootless(&cgroup_root, base)?,
+            None => cgroup::prepare_root(&cgroup_root)?,
+        }
         fs::create_dir_all(root.join("containers"))?;
         state::prepare(&root.join("services"))?;
         let lock = RootLock::take(&root)?;
         let store = ImageStore::open(root.join("images"))?;
         let mut rt = Runtime {
             root,
-            cgroup_root: config.cgroup_root,
+            cgroup_root,
+            access,
             store,
             services: Mutex::new(HashMap::new()),
             unreadable: HashMap::new(),
@@ -240,7 +278,10 @@ impl Runtime {
                 continue;
             };
             let spec = st.spec.as_ref().map(SpecRecord::to_spec).transpose()?;
-            let note = match (adopt(&record, &self.cgroup_root, &containers), spec) {
+            let note = match (
+                adopt(&record, &self.cgroup_root, &containers, &self.access),
+                spec,
+            ) {
                 (Adoption::Adopted(container), Some(spec)) => {
                     self.services
                         .get_mut()
@@ -256,7 +297,7 @@ impl Runtime {
                 (Adoption::Dead(why), _) => {
                     // Nothing runs in its cgroup, so its leftovers can go now.
                     let _ = Cgroup::existing(self.cgroup_root.join(&record.id)).remove();
-                    let _ = fs::remove_dir_all(containers.join(&record.id));
+                    let _ = self.access.remove_tree(&containers.join(&record.id));
                     why
                 }
                 (Adoption::Refused(why), _) => why,
@@ -286,7 +327,9 @@ impl Runtime {
             let cg = Cgroup::existing(e.path());
             cg.kill();
             let _ = cg.remove();
-            let _ = fs::remove_dir_all(self.root.join("containers").join(&id));
+            let _ = self
+                .access
+                .remove_tree(&self.root.join("containers").join(&id));
         }
     }
 
@@ -296,6 +339,24 @@ impl Runtime {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The mode this runtime opened in.
+    pub fn mode(&self) -> Mode {
+        match self.access {
+            Access::Root => Mode::Root,
+            Access::Rootless(_) => Mode::Rootless,
+        }
+    }
+
+    /// Remove a tree this runtime made, whoever owns its files (rootless: through the user namespace).
+    pub(crate) fn remove_tree(&self, p: &Path) -> std::io::Result<()> {
+        self.access.remove_tree(p)
+    }
+
+    /// The cgroup under which this runtime makes its containers' cgroups.
+    pub fn cgroup_root(&self) -> &Path {
+        &self.cgroup_root
     }
 
     /// Start a container from `spec` with no health gate, and hand it to the caller, who stops it. The service is
@@ -317,6 +378,7 @@ impl Runtime {
             &self.store,
             &self.cgroup_root,
             &self.root.join("containers"),
+            &self.access,
             LaunchSpec {
                 id,
                 hostname: spec.name.clone(),
@@ -514,7 +576,7 @@ impl Runtime {
             let name = e.file_name().to_string_lossy().into_owned();
             let used = Digest::parse(&format!("sha256:{name}")).is_ok_and(|d| keep.contains(&d));
             if !used {
-                fs::remove_dir_all(e.path())?;
+                self.access.remove_tree(&e.path())?;
                 report.layers_removed += 1;
             }
         }
