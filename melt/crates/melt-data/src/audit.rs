@@ -4,6 +4,10 @@
 //! the access is denied. Entries go through the `audit_w` role, which can insert and nothing else, into
 //! a separate database. The justification is encrypted with its own key id, so a reader of the audit
 //! table learns who touched what and when, but not the free-text reason without the audit key.
+//!
+//! An entry may also carry `detail`: structured facts about the access that are not secret, such as the
+//! refs a Git push changed. It is stored as JSON, in the clear, so an auditor can query it. Secret text
+//! belongs in the justification, which is sealed.
 
 use melt_core::AuditEntry;
 use melt_cred::kms::{Kms, KmsError};
@@ -16,7 +20,8 @@ use std::time::Duration;
 pub const AUDIT_KEY_ID: &str = "melt-audit";
 
 /// Layer two for the audit database. Run as the admin. `audit_w` gets INSERT only, by default privileges.
-pub const AUDIT_DDL: &[&str] = &["CREATE TABLE IF NOT EXISTS audit_log (
+pub const AUDIT_DDL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS audit_log (
         id             BIGSERIAL PRIMARY KEY,
         at             TIMESTAMPTZ NOT NULL DEFAULT now(),
         action         TEXT NOT NULL,
@@ -27,7 +32,10 @@ pub const AUDIT_DDL: &[&str] = &["CREATE TABLE IF NOT EXISTS audit_log (
         resource_id    TEXT NOT NULL,
         result         TEXT NOT NULL CHECK (result IN ('allowed', 'denied')),
         justification  TEXT
-    )"];
+    )",
+    // Structured facts that are not secret. Null when the caller has none.
+    "ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS detail JSONB",
+];
 
 pub fn apply_audit(admin: &mut melt_pg::Connection) -> Result<(), PgError> {
     for sql in AUDIT_DDL {
@@ -101,6 +109,16 @@ impl AuditLog {
 
     /// Write one entry, synchronously. No batching, so the entry exists before the caller proceeds.
     pub fn record(&self, e: &AuditEntry) -> Result<(), AuditError> {
+        self.record_with_detail(e, None)
+    }
+
+    /// Write one entry with structured detail, as [`AuditLog::record`] does. The detail is stored in the
+    /// clear, so it must hold nothing secret.
+    pub fn record_with_detail(
+        &self,
+        e: &AuditEntry,
+        detail: Option<&serde_json::Value>,
+    ) -> Result<(), AuditError> {
         let justification = match &e.justification {
             Some(j) => Some(self.kms.encrypt(
                 AUDIT_KEY_ID,
@@ -109,10 +127,11 @@ impl AuditLog {
             )?),
             None => None,
         };
+        let detail = detail.map(serde_json::Value::to_string);
         let mut c = self.pool.get(self.wait)?;
         c.query(
-            "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of) values ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref(), e.on_behalf_of.as_deref()],
+            "insert into audit_log (action, actor_id, actor_kind, resource_type, resource_id, result, justification, on_behalf_of, detail) values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)",
+            &[Some(&e.action), Some(&e.actor_id), Some(e.actor_kind.as_str()), Some(&e.resource_type), Some(&e.resource_id), Some(e.result.as_str()), justification.as_deref(), e.on_behalf_of.as_deref(), detail.as_deref()],
         )?;
         Ok(())
     }

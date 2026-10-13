@@ -11,9 +11,13 @@ log, such as
 collected is passed + failed + ignored. executed is passed + failed, so an
 #[ignore]d test is counted as collected and never as executed.
 
-Usage: write-test-report.py LOG. Prints the counts. Writes the report when
-FORGECTL_CI_REPORT is set. Exits non-zero when the log shows no executed test,
-because a test step that ran nothing is not evidence.
+Usage: write-test-report.py [--checks N] LOG. Prints the counts. Writes the
+report when FORGECTL_CI_REPORT is set. Exits non-zero when the log shows no
+executed test, because a test step that ran nothing is not evidence.
+
+`--checks N` adds N document checks to both counts. The `docs` mode of
+scripts/ci-gates.sh passes the number of checks it ran. Each check is a script
+or selftest that exited 0, so it counts as collected and as executed.
 """
 
 import json
@@ -45,6 +49,14 @@ def counts(lines):
     }
 
 
+def add_checks(c, checks):
+    c = dict(c)
+    c["checks"] = checks
+    c["collected"] += checks
+    c["executed"] += checks
+    return c
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--selftest":
         sample = [
@@ -56,12 +68,20 @@ def main():
         want = {"collected": 7, "executed": 6, "passed": 5, "failed": 1, "ignored": 1, "binaries": 2}
         assert got == want, got
         assert counts(["running 0 tests"])["executed"] == 0
+        with_checks = add_checks(got, 4)
+        assert (with_checks["collected"], with_checks["executed"], with_checks["checks"]) == (11, 10, 4)
+        assert got["collected"] == 7, "add_checks must not change its input"
         print("write-test-report selftest: OK")
         return 0
-    if len(sys.argv) != 2:
-        print("usage: write-test-report.py LOG | --selftest", file=sys.stderr)
+    args = sys.argv[1:]
+    checks = 0
+    if len(args) == 3 and args[0] == "--checks" and args[1].isdigit():
+        checks = int(args[1])
+        args = args[2:]
+    if len(args) != 1:
+        print("usage: write-test-report.py [--checks N] LOG | --selftest", file=sys.stderr)
         return 2
-    with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    with open(args[0], encoding="utf-8", errors="replace") as f:
         c = counts(f)
     print(
         "tests: {collected} collected, {executed} executed ({passed} passed, {failed} failed), "
@@ -70,6 +90,12 @@ def main():
     if c["executed"] == 0:
         print("write-test-report: the log shows no executed test", file=sys.stderr)
         return 1
+    if checks:
+        c = add_checks(c, checks)
+        print(
+            "report: {checks} document checks plus the tests above, "
+            "{collected} collected, {executed} executed".format(**c)
+        )
     report = os.environ.get("FORGECTL_CI_REPORT")
     if report:
         with open(report, "w", encoding="utf-8") as f:

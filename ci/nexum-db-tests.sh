@@ -6,8 +6,7 @@
 #
 # What it does:
 #   1. Starts a throwaway pgvector Postgres on Docker. The image name comes from
-#      crates/sf-db/tests/common/mod.rs, the same constant ci/prime-test-images.sh
-#      primes. The seed creates the `vector` extension, so plain postgres:16 will
+#      crates/sf-db/tests/common/mod.rs, the constant sf-db's own tests use. The seed creates the `vector` extension, so plain postgres:16 will
 #      not do.
 #   2. Applies crates/sf-db/seed/schema.sql, the master seed, in one transaction.
 #   3. Runs `cargo test -p nexum -- --include-ignored` with DATABASE_URL set and
