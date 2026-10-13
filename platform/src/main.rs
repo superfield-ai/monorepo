@@ -255,6 +255,17 @@ async fn run_api() -> BoxResult<()> {
         );
     }
 
+    // Edge refusals are recorded in the same audit log the worker writes to. Without a database there is none.
+    let audit = match registry::options_from_env() {
+        Some(opts) => Some(Arc::new(melt_data::audit::AuditLog::new(
+            melt_pg::Pool::new(opts, 2),
+            Arc::new(
+                melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
+                    .map_err(|e| format!("audit key: {e:?}"))?,
+            ),
+        ))),
+        None => None,
+    };
     let pki = pki::generate()?;
     // The worker gets its own environment: the data directory and nothing else. No token.
     let mut worker_cmd = Command::new(std::env::current_exe()?);
@@ -319,8 +330,9 @@ async fn run_api() -> BoxResult<()> {
         origin,
         release: cli_release,
         verifier: verifier.clone(),
+        audit: audit.clone(),
     });
-    let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
+    let server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
     // The ready line. It carries the bound address, so a caller that asked for port 0 learns the port.
     println!("platform development server listening on http://{bound}");
     // Holding `stdin` open keeps the worker alive. Dropping it when this process exits stops the worker.

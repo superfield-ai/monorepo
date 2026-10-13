@@ -10,6 +10,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http_body_util::{channel::Channel, BodyExt, Limited};
 use melt_auth::token::{IssueRequest, Issuer, TokenKind, Verifier};
+use melt_data::audit::AuditLog;
 use melt_http::{
     bearer_auth, full, header, text, BoxError, Method, Middleware, Next, Request, Response, Router,
     StatusCode,
@@ -76,6 +77,30 @@ pub struct Api {
     pub release: Option<Arc<Release>>,
     /// Checks the browser-session cookie the billing page needs. The same key signs every token.
     pub verifier: Arc<Verifier>,
+    /// Records every request the edge refuses. `None` without a database, which records nothing.
+    pub audit: Option<Arc<AuditLog>>,
+}
+
+/// Write the denied audit row for a request the edge refused. It does nothing without an audit log. The write
+/// is bounded, so it never holds the refusal for long.
+async fn record_refusal(
+    audit: Option<&Arc<AuditLog>>,
+    req: &Request,
+    status: StatusCode,
+    reason: &str,
+) {
+    let Some(log) = audit else { return };
+    let principal = principal_of(req);
+    crate::git_audit::edge_refused(
+        log,
+        req.method().as_str(),
+        req.path(),
+        req.head.uri.query().unwrap_or(""),
+        principal.as_deref(),
+        status.as_u16(),
+        reason,
+    )
+    .await;
 }
 
 fn token_matches(candidate: &str, token: &str) -> bool {
@@ -96,20 +121,52 @@ fn authorized(req: &Request, token: &str) -> bool {
 /// - `/v1/tokens` takes the bootstrap token and nothing else. That token can mint credentials and can do no
 ///   other thing: it cannot create a repository or touch Git.
 /// - Everything else needs a `melt-auth` ES256 token that has not expired. The handler then checks its scope.
-pub fn auth_layer(bootstrap: &str, verifier: Arc<Verifier>) -> Middleware {
+pub fn auth_layer(
+    bootstrap: &str,
+    verifier: Arc<Verifier>,
+    audit: Option<Arc<AuditLog>>,
+) -> Middleware {
     let bootstrap = bootstrap.to_string();
-    let tokens = bearer_auth(verifier, None);
+    let tokens = bearer_auth(verifier.clone(), None);
     Arc::new(move |req: Request, next: Next| match req.path() {
         path if is_open(path) => next.run(req),
         "/v1/tokens" => {
             if authorized(&req, &bootstrap) {
                 next.run(req)
             } else {
-                Box::pin(async { text(StatusCode::UNAUTHORIZED, "unauthorized") })
+                let audit = audit.clone();
+                Box::pin(async move {
+                    let status = StatusCode::UNAUTHORIZED;
+                    record_refusal(audit.as_ref(), &req, status, "bootstrap_token_required").await;
+                    text(status, "unauthorized")
+                })
             }
         }
-        _ => tokens(req, next),
+        _ => {
+            let presented = req
+                .header("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(|t| verifier.verify(t, now_secs()).is_ok());
+            let reason = match presented {
+                Some(true) => return tokens(req, next),
+                Some(false) => "token_invalid_or_expired",
+                None => "token_missing",
+            };
+            let audit = audit.clone();
+            let tokens = tokens.clone();
+            Box::pin(async move {
+                record_refusal(audit.as_ref(), &req, StatusCode::UNAUTHORIZED, reason).await;
+                tokens(req, next).await
+            })
+        }
     })
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn is_open(path: &str) -> bool {
@@ -148,13 +205,31 @@ fn is_billing_path(path: &str) -> bool {
 }
 
 /// 403 unless the verified token carries `scope`.
-fn require_scope(req: &Request, scope: &str) -> Option<Response> {
+async fn require_scope(api: &Api, req: &Request, scope: &str) -> Option<Response> {
     let held = req
         .ctx
         .claims
         .as_ref()
         .is_some_and(|c| c.scopes.iter().any(|s| s == scope || s == "*"));
-    (!held).then(|| text(StatusCode::FORBIDDEN, "forbidden"))
+    if held {
+        return None;
+    }
+    let status = StatusCode::FORBIDDEN;
+    record_refusal(
+        api.audit.as_ref(),
+        req,
+        status,
+        &format!("missing_scope:{scope}"),
+    )
+    .await;
+    Some(text(status, "forbidden"))
+}
+
+/// 403 for a verified token whose subject is not a valid principal name.
+async fn no_principal(api: &Api, req: &Request) -> Response {
+    let status = StatusCode::FORBIDDEN;
+    record_refusal(api.audit.as_ref(), req, status, "no_valid_principal").await;
+    text(status, "forbidden")
 }
 
 /// The scope a Git request needs. Fetching reads. Pushing writes. Anything else is treated as the stronger of the
@@ -736,7 +811,7 @@ async fn recovery_submit(api: Arc<Api>, req: Request) -> Response {
 
 /// `GET /v1/me`: the principal behind an agent session.
 async fn me(api: Arc<Api>, req: Request) -> Response {
-    if let Some(denied) = require_scope(&req, SCOPE_AGENT_SELF) {
+    if let Some(denied) = require_scope(&api, &req, SCOPE_AGENT_SELF).await {
         return denied;
     }
     let Some(sub) = req.ctx.claims.as_ref().map(|c| c.sub.clone()) else {
@@ -910,11 +985,11 @@ async fn mint_token(api: Arc<Api>, req: Request) -> Response {
 /// `POST /v1/repos` with `{"owner": "..", "name": ".."}`. A claimed agent may omit `owner`: the worker supplies
 /// its tenant ID. An owner outside the caller's space answers 404, the same whether or not it exists.
 async fn create_repo(api: Arc<Api>, req: Request) -> Response {
-    if let Some(denied) = require_scope(&req, SCOPE_REPO_CREATE) {
+    if let Some(denied) = require_scope(&api, &req, SCOPE_REPO_CREATE).await {
         return denied;
     }
     let Some(principal) = principal_of(&req) else {
-        return text(StatusCode::FORBIDDEN, "forbidden");
+        return no_principal(&api, &req).await;
     };
     let trace = trace_of(&req);
     let (owner, name) = match read_json::<RepoBody>(req, 4096).await {
@@ -976,11 +1051,11 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
         return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     let query = req.head.uri.query().unwrap_or("").to_string();
-    if let Some(denied) = require_scope(&req, git_scope(req.method(), &path, &query)) {
+    if let Some(denied) = require_scope(&api, &req, git_scope(req.method(), &path, &query)).await {
         return denied;
     }
     let Some(principal) = principal_of(&req) else {
-        return text(StatusCode::FORBIDDEN, "forbidden");
+        return no_principal(&api, &req).await;
     };
     let content_type = req.header("content-type").unwrap_or("").to_string();
     let length = req.header("content-length").unwrap_or("").to_string();

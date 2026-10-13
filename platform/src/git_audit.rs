@@ -111,6 +111,68 @@ struct Asked {
     partial: bool,
 }
 
+/// The most an edge refusal waits for its audit row. A slow audit store never holds a refusal longer.
+pub const EDGE_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The `action` of a row the edge writes for a request it refused.
+pub const EDGE_ACTION: &str = "edge.refused";
+
+/// The edge refused a request with `status` before the worker saw it. Write one denied row naming the
+/// presented principal (`None` when no valid credential came with the request), the route, and the reason.
+/// The answer is a refusal either way. The write is bounded by [`EDGE_WRITE_LIMIT`], and a failed or late
+/// write is logged and changes nothing.
+pub async fn edge_refused(
+    log: &Arc<AuditLog>,
+    method: &str,
+    path: &str,
+    query: &str,
+    principal: Option<&str>,
+    status: u16,
+    reason: &str,
+) {
+    let git = path
+        .strip_prefix("/git")
+        .and_then(|p| Op::of(method, p, query));
+    let (resource_type, resource_id) = match &git {
+        Some((_, _, repository)) => (RESOURCE_TYPE, repository.clone()),
+        None => ("api_route", path.to_string()),
+    };
+    let actor_id = principal.unwrap_or("anonymous").to_string();
+    let entry = AuditEntry {
+        action: EDGE_ACTION.to_string(),
+        actor_kind: if actor_id.starts_with("agent:") {
+            ActorKind::Agent
+        } else {
+            ActorKind::User
+        },
+        actor_id,
+        resource_type: resource_type.to_string(),
+        resource_id,
+        result: AuditResult::Denied,
+        justification: None,
+        on_behalf_of: None,
+    };
+    let detail = json!({
+        "operation": git.as_ref().map_or("api", |(op, _, _)| op.name()),
+        "method": method,
+        "route": path,
+        "reason": reason,
+        "principal": principal,
+        "outcome": "refused",
+        "http_status": status,
+    });
+    let log = log.clone();
+    let write = tokio::task::spawn_blocking(move || log.record_with_detail(&entry, Some(&detail)));
+    match tokio::time::timeout(EDGE_WRITE_LIMIT, write).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => eprintln!("git audit: an edge refusal of {method} {path} was not recorded: {e}"),
+        Ok(Err(e)) => eprintln!("git audit: an edge refusal of {method} {path} was not recorded: {e}"),
+        Err(_) => eprintln!(
+            "git audit: an edge refusal of {method} {path} was not recorded within {EDGE_WRITE_LIMIT:?}"
+        ),
+    }
+}
+
 /// The audit of one Git request. It does nothing when the server has no audit log, or when the request is
 /// not a push or a fetch.
 pub struct Audit {
