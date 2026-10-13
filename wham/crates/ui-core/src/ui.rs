@@ -13,6 +13,12 @@ use wham_elements::form::{FieldValue, Form, FormPath};
 use wham_elements::icon::{IconId, IconPack};
 use wham_elements::text::TextBuffer;
 
+mod table;
+pub use table::{
+    natural_cmp, next_sort, sort_order, SortDirection, SortKey, SortMode, TableColumn, TableModel,
+    TableResponse, TableState, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
+};
+
 /// Persistent scroll state for a single scroll container, keyed by widget ID.
 #[derive(Clone, Debug)]
 pub struct ScrollState {
