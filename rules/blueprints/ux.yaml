@@ -1540,8 +1540,9 @@ rules:
     name: headless-chromium-testing
     type: checklist
     description: >
-     All interface surfaces tested in headless Chromium via Playwright; no
-      surface requires a GUI, display server, or live browser window.
+     All interface surfaces tested in headless Chromium driven over the Chrome
+      DevTools Protocol (CDP); no surface requires a GUI, display server, or
+      live browser window. The CDP driver may be Playwright or a native client.
     links:
       - {target: 5efd041cefe4, rel: verifies}
     deprecated: false

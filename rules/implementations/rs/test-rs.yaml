@@ -13,9 +13,10 @@ rules:
     type: implementation
     description: >
       cargo test is the single test driver for all Rust test categories (unit,
-      integration, property-based). No alternative test runner. Tests compile
-      and run through Cargo's built-in harness with the standard #[test]
-      attribute.
+      integration, property-based, browser E2E). No alternative test runner.
+      Tests compile and run through Cargo's built-in harness with the
+      standard #[test] attribute. A browser driver is a library called from a
+      test, never a second runner.
     links:
       - {target: e71a98fb1de2, rel: implements}   # TEST-C-001 unit-tests
       - {target: a12043dd7788, rel: implements}   # TEST-X-004 monolithic-ci-workflow
@@ -23,13 +24,15 @@ rules:
 
   - number: IMPL-TEST-RS-002
     hash: e75a9531e4bf
-    name: playwright-browser-e2e
+    name: cdp-browser-e2e
     type: implementation
     description: >
-      Playwright is used for E2E browser testing of the WASM UI. Tests are
-      written in TypeScript or Python (Playwright's native languages) and
-      driven against the compiled WASM application served by the Rust server.
-      This is the only permitted use of a non-Rust language in the test suite.
+      E2E browser tests drive headless Chromium over the Chrome DevTools
+      Protocol (CDP) against the compiled UI served by the Rust server. The
+      driver is a Rust CDP client called from #[test] functions under cargo
+      test. Tests stay in Rust. A non-Rust driver such as Playwright is
+      permitted only when a #[test] function launches it and fails on its
+      exit status, so cargo test remains the single runner.
     links:
       - {target: f34f055c75c5, rel: implements}   # TEST-D-004 headless-browser-testing
       - {target: 4276faad79f4, rel: implements}   # TEST-T-004 browser-fidelity
@@ -79,7 +82,7 @@ rules:
     name: e2e-test-location
     type: implementation
     description: >
-      E2E browser tests reside in /tests/e2e, run via Playwright against the
+      E2E browser tests reside in /tests/e2e, run under cargo test over CDP against the
       compiled WASM application served by a real Rust server instance with
       real PostgreSQL.
     links:
@@ -212,11 +215,12 @@ rules:
 
   - number: IMPL-TEST-RS-016
     hash: da8a37dc326a
-    name: playwright-dependency
+    name: cdp-driver-dependency
     type: implementation
     description: >
-      Playwright is a Buy dependency: browser automation for WASM E2E tests.
-      No viable Rust-native alternative for real headless browser testing.
+      The CDP driver for WASM E2E tests is a Buy dependency, or a thin DIY
+      client when the app's framework supplies one. Real headless Chromium is
+      required. Example (non-normative): Playwright, or a Rust CDP crate.
     links:
       - {target: cd9ec303e282, rel: implements}   # TEST-C-002 playwright-installed
     deprecated: false
@@ -253,8 +257,9 @@ rules:
     type: implementation
     description: >
       Do not run some test suites with cargo test and others with a custom
-      runner or standalone Playwright CLI. All Rust tests through cargo test;
-      E2E browser tests through Playwright. Two runners, clearly separated.
+      runner or standalone browser-driver CLI. All tests, including browser
+      E2E tests, run through cargo test. The browser driver is a library that
+      a test calls over CDP.
     links:
       - {target: a12043dd7788, rel: implements}   # TEST-X-004 monolithic-ci-workflow
     deprecated: false

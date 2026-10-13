@@ -85,12 +85,12 @@ rules:
 
   - number: IMPL-ARCH-RS-007
     hash: 5ca617b803e5
-    name: playwright-e2e-testing
+    name: cdp-e2e-testing
     type: implementation
     description: >
-      Playwright is the browser and E2E test runner for WASM UI testing. Tests
-      live in /tests/e2e. Playwright drives headless Chromium against the
-      compiled WASM application served by the Rust server.
+      Browser E2E tests for the WASM UI run under cargo test (IMPL-TEST-RS-002).
+      Tests live in /tests/e2e. A CDP driver drives headless Chromium against
+      the compiled WASM application served by the Rust server.
     links:
       - {target: ebad74d6a752, rel: implements}   # ARCH-A-001 monorepo-collocated-packages
     deprecated: false

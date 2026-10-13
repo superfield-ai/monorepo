@@ -305,3 +305,16 @@ entries:
     summary: 1 rules deprecated
     rules:
     - IMPL-TEST-RS-017
+- version: 15
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 7 rules modified
+    rules:
+    - IMPL-ARCH-RS-007
+    - IMPL-TEST-RS-001
+    - IMPL-TEST-RS-002
+    - IMPL-TEST-RS-006
+    - IMPL-TEST-RS-016
+    - IMPL-TEST-RS-019
+    - UX-C-017
