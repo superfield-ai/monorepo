@@ -108,6 +108,8 @@ impl Server {
             Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
                 .env("PLATFORM_TOKEN", TOKEN)
                 .env("PLATFORM_DATA_DIR", data)
+                // The test breaks and retries hundreds of pushes. The push rate cap is not under test here.
+                .env("PLATFORM_GIT_PUSH_BURST", "100000")
                 .stderr(Stdio::from(log)),
         );
         let worker = children_of(child.id())

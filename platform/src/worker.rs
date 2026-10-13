@@ -784,7 +784,12 @@ fn receive_limit(cmd: &mut Command, room: u64) {
 
 /// A refusal Git shows to the person: a plain text body.
 async fn reject_text(responder: melt_quic::Responder, status: u16, message: &str) {
-    let mut body = b"content-type: text/plain; charset=utf-8\n\n".to_vec();
+    let headers = vec![(
+        "content-type".to_string(),
+        "text/plain; charset=utf-8".to_string(),
+    )];
+    let mut body = wire::to_body(&GitHeaders { headers }).into_bytes();
+    body.extend_from_slice(b"\n\n");
     body.extend_from_slice(message.as_bytes());
     let _ = responder.respond(status, &body).await;
 }
