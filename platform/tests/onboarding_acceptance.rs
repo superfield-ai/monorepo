@@ -1,8 +1,9 @@
 //! The Stage 2 (M1) acceptance test: agent onboarding end to end, in the order a person and an agent
 //! live it (`platform/docs/onboarding.md`, sections 1, 2, and 5).
 //!
-//! 1. An operator cuts a signed `sf` release from a throwaway clone of this repository, tagged
-//!    `platform/v0.0.1`. The monorepo itself is never tagged.
+//! 1. An operator cuts a signed `sf` release from a throwaway copy of this repository, tagged
+//!    `platform/v0.0.1`. The release tool builds `sf` itself from a clean clone of that tag, and the
+//!    manifest records the commit and the toolchain. The monorepo itself is never tagged.
 //! 2. Platform starts with a real Postgres database and serves that release.
 //! 3. A browser registers a pairing with a fresh installation key, as the bootstrap page does.
 //! 4. The agent reads the pairing document, downloads the release it names, checks the signature and the
@@ -28,7 +29,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use common::ccsd::Ccsd;
 use common::release::{
-    openssl_key, openssl_sha256, openssl_verifies, release_tool, run, tagged_repo,
+    openssl_key, openssl_sha256, openssl_verifies, release_tool, run, tagged_source_repo,
 };
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
@@ -250,7 +251,7 @@ fn m1_onboarding_end_to_end() {
     // ---- 1. A signed release from a tagged throwaway repository ----
     let work = Dir::new("work");
     let repo = work.join("repo");
-    let head = tagged_repo(&repo, &format!("platform/v{VERSION}"));
+    let head = tagged_source_repo(&repo, &format!("platform/v{VERSION}"));
     let key = openssl_key(&work.join("release.pem"));
     let release_dir = work.join("release");
     let made = release_tool(&repo, VERSION, &key, &release_dir);
@@ -263,6 +264,10 @@ fn m1_onboarding_end_to_end() {
         serde_json::from_slice(&std::fs::read(release_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["tag"], format!("platform/v{VERSION}"));
     assert_eq!(manifest["commit"], head);
+    assert_eq!(manifest["build"]["commit"], head);
+    assert!(manifest["build"]["rustc"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("rustc ")));
 
     // ---- 2. Platform on Postgres, serving the release ----
     let pg = melt_runtime::testpg::start();

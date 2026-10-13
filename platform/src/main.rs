@@ -2,16 +2,20 @@
 //! or plain HTTP on loopback only (`listen.rs`). It spawns a Git worker as a separate process and reaches it
 //! over melt-quic with mutual TLS. The worker holds no token.
 
+mod backup;
 mod billing;
 mod claims;
+mod credit;
 mod discovery;
 mod edge;
+mod git_audit;
 mod keys;
 mod listen;
 mod moves;
 mod pairing;
 mod payments;
 mod pki;
+mod quota;
 mod registry;
 mod release;
 mod seed;
@@ -62,6 +66,10 @@ async fn main() -> BoxResult<()> {
         Some("prices") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
             billing::run_prices(&args).map_err(Into::into)
+        }
+        Some(cmd @ ("backup" | "restore")) => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            backup::run_cli(cmd, &data_root().await?, &args).map_err(Into::into)
         }
         Some("release") => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -169,7 +177,7 @@ async fn run_worker() -> BoxResult<()> {
             break;
         }
     }
-    let (registry, challenges, ledger, payments) = match registry::options_from_env() {
+    let (registry, challenges, ledger, payments, audit) = match registry::options_from_env() {
         Some(opts) => {
             // A second read of the same settings: ConnectOptions is not Clone.
             let pool = melt_pg::Pool::new(
@@ -185,28 +193,31 @@ async fn run_worker() -> BoxResult<()> {
                 2,
             )));
             // melt-queue's sweep audits each reset through melt-data's audit log, in the same database.
-            let audit = melt_data::audit::AuditLog::new(
+            // Every Git push and fetch is recorded there too (`git_audit`).
+            let audit = Arc::new(melt_data::audit::AuditLog::new(
                 melt_pg::Pool::new(
                     registry::options_from_env().ok_or("PLATFORM_DB_* changed")?,
-                    1,
+                    4,
                 ),
                 Arc::new(
                     melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
                         .map_err(|e| format!("audit key: {e:?}"))?,
                 ),
-            );
+            ));
             let sweep_every = sweep_interval()?;
             let drainer = ledger.clone();
-            std::thread::spawn(move || drain_usage(&drainer, &audit, sweep_every));
+            let sweep_audit = audit.clone();
+            std::thread::spawn(move || drain_usage(&drainer, &sweep_audit, sweep_every));
             (
                 Some(Arc::new(registry)),
                 Some(Arc::new(melt_auth::challenge::ChallengeStore::new(pool))),
                 Some(ledger),
                 // The owner chose a mock payment provider; the real one is still to be chosen.
                 Some(Arc::new(payments::Payments::mock()?)),
+                Some(audit),
             )
         }
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     let config = worker::Config {
         root: data_root().await?,
@@ -216,12 +227,17 @@ async fn run_worker() -> BoxResult<()> {
         challenges,
         billing: ledger,
         payments,
+        sizes: Arc::new(quota::SizeCaps::from_env()?),
+        audit,
     };
     worker::run(config, &bundle).await
 }
 
 async fn run_api() -> BoxResult<()> {
-    let token = std::env::var("PLATFORM_TOKEN").map_err(|_| "PLATFORM_TOKEN is required")?;
+    // An unreadable password file would turn the registry off without a word, so refuse to start instead.
+    registry::secret_env("PLATFORM_DB_PASSWORD")?;
+    let token = registry::secret_env("PLATFORM_TOKEN")?
+        .ok_or("PLATFORM_TOKEN or PLATFORM_TOKEN_FILE is required")?;
     if token.len() < 32 {
         return Err("PLATFORM_TOKEN must be at least 32 characters".into());
     }
@@ -231,6 +247,9 @@ async fn run_api() -> BoxResult<()> {
     git_backend_path().await?;
     data_root().await?;
     pairing::ttl_from_env()?;
+    // The worker reads the size caps. Check them here too, so a bad setting stops the API at startup.
+    quota::SizeCaps::from_env()?;
+    let push_rate = quota::PushRate::from_env()?;
     // A release directory is checked whole before the server starts: a bad one is never served.
     let cli_release = release::Release::from_env()?.map(Arc::new);
     // Bind before anything reads the address: with port 0 the kernel picks the port, and nobody else can
@@ -251,6 +270,17 @@ async fn run_api() -> BoxResult<()> {
         return Err("PLATFORM_PUBLIC_ORIGIN must be https when the edge serves TLS".into());
     }
 
+    // Edge refusals are recorded in the same audit log the worker writes to. Without a database there is none.
+    let audit = match registry::options_from_env() {
+        Some(opts) => Some(Arc::new(melt_data::audit::AuditLog::new(
+            melt_pg::Pool::new(opts, 2),
+            Arc::new(
+                melt_cred::kms::Kms::new(vec![(1, keys::audit_key(&data_root().await?)?)])
+                    .map_err(|e| format!("audit key: {e:?}"))?,
+            ),
+        ))),
+        None => None,
+    };
     let pki = pki::generate()?;
     // The worker gets its own environment: the data directory and nothing else. No token.
     let mut worker_cmd = Command::new(std::env::current_exe()?);
@@ -261,10 +291,14 @@ async fn run_api() -> BoxResult<()> {
         "PLATFORM_DB_PORT",
         "PLATFORM_DB_USER",
         "PLATFORM_DB_PASSWORD",
+        "PLATFORM_DB_PASSWORD_FILE",
         "PLATFORM_DB_NAME",
         "PLATFORM_PAIRING_TTL_SECS",
         "PLATFORM_QUEUE_SWEEP_SECS",
-    ] {
+    ]
+    .into_iter()
+    .chain(quota::WORKER_ENV)
+    {
         if let Ok(value) = std::env::var(key) {
             worker_cmd.env(key, value);
         }
@@ -314,8 +348,10 @@ async fn run_api() -> BoxResult<()> {
         origin,
         release: cli_release,
         verifier: verifier.clone(),
+        push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
+        audit: audit.clone(),
     });
-    let mut server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier));
+    let mut server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
     if let Some(tls) = listen.tls {
         server = server.tls(tls);
     }

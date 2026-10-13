@@ -9,7 +9,7 @@
 //!
 //! - **`deploy-env`** — validate a target config JSON and run a deploy via the
 //!   pluggable transport.  In this stub the transport is
-//!   [`sf_deploy::transport::StubTransport`]; a real SSH/k8s transport ships in
+//!   [`sf_deploy::transport::StubTransport`]; a real SSH transport ships in
 //!   a later issue.
 //! - **`rollback-env`** — roll back the target to its prior version using a
 //!   serialised [`sf_deploy::DeploymentRecord`].
