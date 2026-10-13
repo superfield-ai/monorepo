@@ -106,6 +106,21 @@ A push's outcome row also gives each ref a `status`. It is `ok` when the reposit
 
 **Edge refusals.** The edge writes one denied row for every Git or API request it refuses before the worker sees it. That covers a missing or invalid token, a bad bootstrap token, a missing scope, and a token with no valid principal. The row's `action` is `edge.refused`. The `actor_id` is the presented principal, or `anonymous` when no valid token came with the request. A Git route uses `git_repository` and `<owner>/<name>`. Any other route uses `api_route` and the path. The `detail` holds `route`, `method`, `reason`, `http_status`, and `outcome` of `refused`. The query string is never stored. The write waits at most two seconds. A failed or late write is logged, and the refusal still answers. A server with no database has no audit log, so it records nothing. `tests/git_roundtrip.sh` runs that way.
 
+### Interrupted pushes and fetches
+
+This is the guarantee of the `platform-git-interrupted-push` feature. A connection can drop at the client, at the edge, or on the QUIC hop between the edge and the worker. The repository stays consistent in each case.
+
+1. **A push moves every ref or none.** Git's `receive-pack` first reads the whole pack and checks its checksum. Only then does it update refs. No ref update waits on the network. A drop before the last byte of the request leaves every ref unchanged. A drop after that byte lets the update finish. A client that got no reply learns the result from its next fetch or push.
+2. **A fetch changes nothing on the server.** `upload-pack` only reads the repository.
+3. **The edge reports a broken request as broken.** When the client's request body fails, the edge resets the QUIC stream. It never ends the stream as if the body were whole.
+4. **The worker stops Git on a broken request.** The request stream may fail, or end short of its `Content-Length`. The worker then stops `git-http-backend` at once. Without this step, `git-http-backend` spins on the missing bytes and never exits.
+5. **The worker lets Git finish once the request is whole.** The edge may stop reading the answer. The worker then reads the rest of Git's output and drops it. Git exits on its own. It is never killed in the middle of a ref update. Without this step, a fetch whose client left kept `pack-objects` blocked forever.
+6. **A retry works.** No lock file is left behind. After a QUIC partition, the edge opens a new connection to the worker. After the edge dies, a new server on the same data directory serves the same repositories.
+
+One limit remains. A crash of the host, or of `receive-pack` itself, is not a dropped connection. Without `--atomic`, Git updates each ref in its own transaction. Such a crash during the updates can leave some refs moved. A client that needs every ref or none across a crash pushes with `git push --atomic`.
+
+`tests/git_interrupted.rs` proves the guarantee with real `git`, the real edge, and the real worker. It breaks pushes and fetches at many byte offsets in each of the three places.
+
 ## Repository backup and restore
 
 Decided for the `platform-git-backup-restore` feature. The code is `src/backup.rs`.

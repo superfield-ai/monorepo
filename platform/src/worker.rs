@@ -593,13 +593,48 @@ async fn run_backend(
         return Ran::Failed(responder, 502, b"backend pipes unavailable");
     };
 
-    // Request body into the backend, as it arrives.
-    let feeder = tokio::spawn(async move {
-        if stdin.write_all(&input).await.is_err() {
-            return;
+    // The backend runs under a reaper task so a broken request can stop it from the feeder.
+    let (kill, killed) = tokio::sync::oneshot::channel::<()>();
+    let reaper = tokio::spawn(async move {
+        tokio::select! {
+            status = child.wait() => status,
+            Ok(()) = killed => {
+                let _ = child.kill().await;
+                child.wait().await
+            }
         }
-        let _ = tokio::io::copy(&mut recv, &mut stdin).await;
-        let _ = stdin.shutdown().await;
+    });
+
+    // Request body into the backend, as it arrives. A stream that fails, or ends short of the
+    // CONTENT_LENGTH it promised, stops the backend at once. Git then never waits on a body that will not
+    // come. Git applies refs only after the whole pack has arrived, so nothing was being applied.
+    let expected: Option<u64> = length.parse().ok();
+    let feeder = tokio::spawn(async move {
+        let mut got = input.len() as u64;
+        let mut whole = stdin.write_all(&input).await.is_ok();
+        while whole {
+            match recv.read_chunk(64 * 1024, true).await {
+                Ok(Some(chunk)) => {
+                    got += chunk.bytes.len() as u64;
+                    // The backend stopped reading. Its own answer decides the outcome.
+                    if stdin.write_all(&chunk.bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    whole = expected.is_none_or(|len| got >= len);
+                    break;
+                }
+                Err(_) => {
+                    whole = false;
+                }
+            }
+        }
+        if whole {
+            let _ = stdin.shutdown().await;
+        } else {
+            let _ = kill.send(());
+        }
     });
 
     // The backend's CGI header block, then its body, back to the API.
@@ -634,7 +669,7 @@ async fn run_backend(
             }
         }
         let _ = feeder.await;
-        let _ = child.wait().await;
+        let _ = reaper.await;
         return Ran::Held {
             responder,
             status,
@@ -648,21 +683,40 @@ async fn run_backend(
         out: None,
     };
     let Ok(mut out) = responder.start(status).await else {
+        drain_and_reap(stdout, feeder, reaper).await;
         return failed;
     };
     let mut block = wire::to_body(&GitHeaders { headers });
     block.push_str("\n\n");
     if out.write_all(block.as_bytes()).await.is_err() || out.write_all(&body).await.is_err() {
+        drain_and_reap(stdout, feeder, reaper).await;
         return failed;
     }
     let copied = tokio::io::copy(&mut stdout, &mut out).await.is_ok();
+    if !copied {
+        // The API stopped listening. Git still runs to its own end and is never cut off in the middle of a
+        // ref update. Without this read, a fetch whose client left kept `pack-objects` blocked forever.
+        drain_and_reap(stdout, feeder, reaper).await;
+        return failed;
+    }
     let _ = feeder.await;
-    let exited = matches!(child.wait().await, Ok(s) if s.success());
+    let exited = matches!(reaper.await, Ok(Ok(s)) if s.success());
     Ran::Streamed {
         status,
-        ok: copied && exited,
+        ok: exited,
         out: Some(out),
     }
+}
+
+/// Read and drop the rest of the backend's output, then wait for it to exit.
+async fn drain_and_reap(
+    mut stdout: tokio::process::ChildStdout,
+    feeder: tokio::task::JoinHandle<()>,
+    reaper: tokio::task::JoinHandle<std::io::Result<std::process::ExitStatus>>,
+) {
+    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+    let _ = feeder.await;
+    let _ = reaper.await;
 }
 
 /// A path names one repository and one smart-HTTP endpoint inside it, and nothing else: no dot segments, no

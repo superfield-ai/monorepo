@@ -1107,7 +1107,13 @@ async fn git(api: Arc<Api>, req: Request) -> Response {
             return;
         }
         let mut total = 0usize;
-        while let Some(Ok(frame)) = body.frame().await {
+        while let Some(frame) = body.frame().await {
+            // When the client breaks off mid-body, the edge resets the stream. The worker must never
+            // take a cut request for a whole one.
+            let Ok(frame) = frame else {
+                let _ = send.reset(1u32.into());
+                return;
+            };
             if let Ok(data) = frame.into_data() {
                 total += data.len();
                 if total > MAX_REQUEST_BYTES {
