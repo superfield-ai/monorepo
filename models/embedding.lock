@@ -8,13 +8,16 @@
 # Constants:
 #   Rust  — nexum::embed::GOVERNED_MODEL, nexum::embed::GOVERNED_MODEL_REVISION, nexum::embed::GOVERNED_DIM
 #   TS    — GOVERNED_EMBEDDING in packages/db/index.ts
+# File digests: models/embedding.sha256 pins each weight file by SHA-256.
+#   Nexum refuses a file whose digest differs. scripts/fetch-embed-weights.sh
+#   installs the files at this revision and checks the same digests.
 #
-# To update: create a superseding ADR, update the revision here, update the
-# constants in both runtimes, run a corpus re-embedding pass, and migrate every
-# vector column.
+# To update: create a superseding ADR, update the revision here, replace the
+# digests in models/embedding.sha256, update the constants in both runtimes,
+# run a corpus re-embedding pass, and migrate every vector column.
 
 [model]
-# HuggingFace model ID (safetensors, used by the Rust crates/nexum/src/embed.rs via hf-hub + candle)
+# HuggingFace model ID (safetensors, loaded from local files by crates/nexum/src/embed.rs via candle)
 hf_model_id = "sentence-transformers/all-MiniLM-L6-v2"
 
 # HuggingFace model ID (ONNX, used by TypeScript via @xenova/transformers)

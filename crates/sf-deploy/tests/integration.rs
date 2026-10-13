@@ -2,7 +2,7 @@
 //!
 //! These tests exercise the full [`sf_deploy::deploy()`] and
 //! [`sf_deploy::rollback()`] paths against a [`StubTransport`] so they require
-//! no real infrastructure (no SSH host, no Kubernetes cluster).
+//! no real infrastructure (no SSH host).
 //!
 //! # Test plan (issue #379 + #380)
 //!
@@ -68,8 +68,6 @@ fn deploy_ssh_target_succeeds() {
         host: Some("10.0.0.1".to_string()),
         user: Some("deploy".to_string()),
         dest_dir: Some("/opt/superfield".to_string()),
-        namespace: None,
-        image: None,
     };
     let artifact = BuildArtifact {
         path: existing_path(),
@@ -81,27 +79,31 @@ fn deploy_ssh_target_succeeds() {
     assert_eq!(transport.ship_count(), 1);
 }
 
-/// Kubernetes target with all required fields passes validation and ships.
+/// A config that names the kubernetes target is refused when it is parsed.
+/// The message names the supported targets.
 #[test]
-fn deploy_kubernetes_target_succeeds() {
-    let transport = StubTransport::new();
-    let config = TargetConfig {
-        name: "k8s-staging".to_string(),
-        kind: sf_deploy::TargetKind::Kubernetes,
-        host: None,
-        user: None,
-        dest_dir: None,
-        namespace: Some("default".to_string()),
-        image: Some("ghcr.io/superfield-ai/superfield:0.1.0".to_string()),
-    };
-    let artifact = BuildArtifact {
-        path: existing_path(),
-        name: "superfield".to_string(),
-    };
+fn kubernetes_target_config_is_refused() {
+    let json = r#"{
+        "name": "k8s-staging",
+        "kind": "kubernetes",
+        "namespace": "default",
+        "image": "ghcr.io/superfield-ai/superfield:0.1.0"
+    }"#;
 
-    let result = deploy(&config, &artifact, &transport).unwrap();
-    assert_eq!(result.target, "k8s-staging");
-    assert_eq!(transport.ship_count(), 1);
+    let err = serde_json::from_str::<TargetConfig>(json).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("target kind 'kubernetes' is not supported"),
+        "unexpected message: {msg}"
+    );
+    assert!(
+        msg.contains("Superfield does not target Kubernetes"),
+        "unexpected message: {msg}"
+    );
+    assert!(
+        msg.contains("Supported targets: ssh, stub"),
+        "unexpected message: {msg}"
+    );
 }
 
 // ── Acceptance criteria: invalid target config fails fast ─────────────────────
@@ -140,8 +142,6 @@ fn invalid_config_ssh_missing_host_fails_fast() {
         host: None, // missing
         user: Some("deploy".to_string()),
         dest_dir: Some("/opt/superfield".to_string()),
-        namespace: None,
-        image: None,
     };
     let artifact = BuildArtifact {
         path: existing_path(),
@@ -163,31 +163,6 @@ fn invalid_config_ssh_missing_user_fails_fast() {
         host: Some("10.0.0.1".to_string()),
         user: None, // missing
         dest_dir: Some("/opt/superfield".to_string()),
-        namespace: None,
-        image: None,
-    };
-    let artifact = BuildArtifact {
-        path: existing_path(),
-        name: "superfield".to_string(),
-    };
-
-    let err = deploy(&config, &artifact, &transport).unwrap_err();
-    assert!(matches!(err, DeployError::InvalidConfig(_)));
-    assert_eq!(transport.ship_count(), 0);
-}
-
-/// Kubernetes target missing `image` fails with `InvalidConfig`.
-#[test]
-fn invalid_config_k8s_missing_image_fails_fast() {
-    let transport = StubTransport::new();
-    let config = TargetConfig {
-        name: "incomplete-k8s".to_string(),
-        kind: sf_deploy::TargetKind::Kubernetes,
-        host: None,
-        user: None,
-        dest_dir: None,
-        namespace: Some("default".to_string()),
-        image: None, // missing
     };
     let artifact = BuildArtifact {
         path: existing_path(),
@@ -247,8 +222,6 @@ fn config_serde_round_trip() {
         host: Some("203.0.113.10".to_string()),
         user: Some("sf".to_string()),
         dest_dir: Some("/srv/superfield".to_string()),
-        namespace: None,
-        image: None,
     };
 
     let json = serde_json::to_string(&config).unwrap();

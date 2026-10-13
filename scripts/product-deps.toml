@@ -1,8 +1,10 @@
 # Allowed cross-product path dependencies, read by scripts/check-product-deps.py.
 #
-# A product is a top-level directory, except that every crate under crates/ belongs
-# to the product named "core". A path dependency that leaves its own product must
-# be listed here. The default is that products link nothing from each other.
+# A product is a top-level directory. A crate under crates/ belongs to the product
+# that [crates] names for it. A path dependency that leaves its own product must be
+# listed in [allow]. The default is that products link nothing from each other.
+# A dependency inherited with `workspace = true` counts as a link of the crate that
+# inherits it.
 #
 # Melt may depend on Superfield libraries and utilities (owner decision,
 # 9 October 2026, melt/docs/decisions.md). Each allowed link is listed here.
@@ -11,7 +13,39 @@
 # Nothing may depend on platform. It is proprietary and the rest is MIT or
 # Apache-2.0. Leaving it out of every allow list enforces that.
 
+# Every crate directory under crates/ names its product here. A new crate with no
+# entry fails the lint. fastenv, sharp, and nexum are products in the strategy's
+# section 3 table. The strategy names no product for the other older Forge crates,
+# so they stay in "core".
+[crates]
+fastenv = "fastenv"
+nexum = "nexum"
+sharp = "sharp"
+sf-auth = "core"
+sf-cli = "core"
+sf-connector = "core"
+sf-db = "core"
+sf-deploy = "core"
+sf-eval = "core"
+sf-loop = "core"
+sf-notify = "core"
+sf-serve = "core"
+superfield = "core"
+
 [allow]
-melt = ["wham", "anomaly"]
+# melt-cred links ccsd-protocol for the CCSD socket client. Step 7 of "Buy versus
+# build" decides it: two products need the protocol, so it is a Superfield library.
+melt = ["wham", "anomaly", "ccsd"]
 # Platform is Melt's first customer. It may link Melt crates, never the other way round.
 platform = ["melt"]
+# The core crates are the Forge applications that use the products.
+# - core links fastenv: superfield reads fastenv's deployment health.
+# - core links nexum: sf-serve and sf-cli ingest and query documents, and sf-eval
+#   runs semantic search. superfield declares nexum but does not use it in source.
+# - core links sharp: sf-cli runs repository and episode commands, and sf-loop uses
+#   semantic merge. superfield declares sharp but does not use it in source.
+core = ["fastenv", "nexum", "sharp"]
+# nexum links sf-db: it opens the shared substrate through sf-db's pool and config.
+nexum = ["core"]
+# sharp links sf-db in dev-dependencies only: its tests load the schema from sf_db::seed_sql.
+sharp = ["core"]

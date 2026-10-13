@@ -6,6 +6,31 @@ arbiter: ''
 peers: []
 ci:
   command: 'bash scripts/ci-gates.sh ci'
+  # `ci-docs-only-profile`: when every path a branch changes is covered by
+  # these globs, forgectl runs this command instead of `command`. A branch
+  # that changes any other path runs `command`. forgectl reads this list from
+  # trunk, so a branch cannot lighten its own gate. The docs mode runs the
+  # document checks, melt check, and the tests whose code embeds a document.
+  # Its report counts those checks and tests (docs/engineering-strategy.md,
+  # "What CI evidence covers"). crates/fastenv/docs is left out on purpose:
+  # fastenv's tests embed a JSON file from it. Its Markdown is still covered
+  # by **/*.md.
+  profiles:
+    - name: docs
+      when_only:
+        - '**/*.md'
+        - 'docs/**'
+        - 'melt/docs/**'
+        - 'platform/docs/**'
+        - 'ccsd/docs/**'
+        - 'crates/sharp/docs/**'
+        - 'studio/docs/**'
+        - 'wham/docs/**'
+      command: 'bash scripts/ci-gates.sh docs'
+  # Both bounds were unset, so ctl's 20 GiB defaults applied: one CI run refused
+  # to start on a disk with 12 GiB free. Set to what this machine can carry.
+  cache_budget_bytes: 68719476736
+  min_free_disk_bytes: 4294967296
   capabilities: ['network', 'nested_containers']
   cache:
     - name: cargo-registry
@@ -14,9 +39,20 @@ ci:
     - name: cargo-git
       paths:
         - /usr/local/cargo/git
+    # One build directory per live checkout. Every checkout is mounted at
+    # /workspace, so a shared target lets cargo's mtime freshness take another
+    # checkout's artifact for this one's (run 20261010T021849Z compiled a
+    # branch's tests against main's melt-runtime). A new worktree's first run
+    # is a cold build.
     - name: target
+      key: 'per-${{ checkout }}'
       paths:
         - /workspace/target
+    # The governed embedding weights (about 90 MB), verified against
+    # models/embedding.sha256 by scripts/fetch-embed-weights.sh.
+    - name: embed-weights
+      paths:
+        - /var/cache/embed-weights
     - name: ci-images
       paths:
         - /var/cache/ci-images
@@ -24,11 +60,20 @@ ci:
   required_checks: []
   image: 'dockerfile:ci/Dockerfile:.'
   env: []
+  # Per-checkout targets make every new worktree's first run a cold build.
+  # Four cpus and 8g (the host has 16 and 62g) keep that under the run ceiling.
+  # Cargo sees every host cpu, so CARGO_BUILD_JOBS caps its jobs at the four it has.
   docker_args:
     - -e
     - CARGO_TARGET_DIR=/workspace/target
     - -e
+    - CARGO_BUILD_JOBS=4
+    - --cpus=4
+    - --memory=8g
+    - -e
     - CI_IMAGE_CACHE=/var/cache/ci-images
+    - -e
+    - NEXUM_MODEL_DIR=/var/cache/embed-weights
   require_test_evidence: true
 sandbox:
   image: ''
