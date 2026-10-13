@@ -17,9 +17,13 @@ use melt_quic::{Call, Identity, Server, Trust};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::git_audit::Audit;
 use crate::pairing::{self, State};
 use crate::registry::{uuid_shape, Registry};
-use crate::wire::{clean_line, read_head, valid_component, MAX_HEAD};
+use crate::wire::{
+    self, clean_line, read_head, valid_component, GitHeaders, GitRequest, PairingAddress,
+    PairingKey, PairingState, RepoCreate, RepoCreated, MAX_HEAD,
+};
 
 pub struct Config {
     pub root: PathBuf,
@@ -34,6 +38,8 @@ pub struct Config {
     pub billing: Option<Arc<crate::billing::Ledger>>,
     /// Admission, checkout, and settlement through the payment provider. Present exactly when `registry` is.
     pub payments: Option<Arc<crate::payments::Payments>>,
+    /// melt-data's audit log. Every push and fetch is recorded in it. Present exactly when `registry` is.
+    pub audit: Option<Arc<melt_data::audit::AuditLog>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -93,28 +99,31 @@ async fn handle(config: Arc<Config>, call: Call) {
     }
 }
 
-/// `pairing.register` takes a base64url public key; `pairing.lookup` takes an address. Both answer
-/// `address\nexpires_at\nflag`: 201 when newly registered, 200 when live, 410 when expired or revoked (flag
-/// `revoked`), 404 when unknown,
-/// 400 for a bad key or address, 500 when the store fails.
+/// `pairing.register` takes a [`PairingKey`]; `pairing.lookup` takes a [`PairingAddress`]. Both answer a
+/// [`PairingState`]: 201 when newly registered, 200 when live, 410 when expired or revoked (`revoked` set),
+/// 404 when unknown, 400 for a bad key or address, 500 when the store fails.
 async fn pairing_op(config: &Config, mut call: Call, register: bool) {
     let Ok(body) = call.read_body(1024).await else {
         return;
     };
-    let text = String::from_utf8_lossy(&body).trim().to_string();
     let (address, key) = if register {
-        match pairing::parse_public_key(&text) {
-            Some(raw) => (pairing::address_of(&raw), Some(text)),
+        match wire::parse::<PairingKey>(&body)
+            .and_then(|r| Some((pairing::parse_public_key(&r.public_key)?, r.public_key)))
+        {
+            Some((raw, key)) => (pairing::address_of(&raw), Some(key)),
             None => {
                 let _ = call.respond(400, b"").await;
                 return;
             }
         }
-    } else if pairing::is_address(&text) {
-        (text, None)
     } else {
-        let _ = call.respond(400, b"").await;
-        return;
+        match wire::parse::<PairingAddress>(&body).filter(|r| pairing::is_address(&r.address)) {
+            Some(r) => (r.address, None),
+            None => {
+                let _ = call.respond(400, b"").await;
+                return;
+            }
+        }
     };
     let (root, registry, ttl) = (
         config.root.clone(),
@@ -146,19 +155,15 @@ async fn pairing_op(config: &Config, mut call: Call, register: bool) {
         Ok(Ok(State::Unknown)) => (404, 0),
         _ => (500, 0),
     };
-    // The third line says whether claims are on, or that a refused address was revoked.
-    let claims = if revoked {
-        "revoked"
-    } else if config.challenges.is_some() {
-        "claims"
-    } else {
-        ""
+    // The answer says whether claims are on, or that a refused address was revoked.
+    let answer = PairingState {
+        address,
+        expires_at,
+        claims: !revoked && config.challenges.is_some(),
+        revoked,
     };
     let _ = call
-        .respond(
-            status,
-            format!("{address}\n{expires_at}\n{claims}").as_bytes(),
-        )
+        .respond(status, wire::to_body(&answer).as_bytes())
         .await;
 }
 
@@ -275,7 +280,7 @@ async fn space_of(config: &Config, principal: &str) -> Result<Option<Space>, ()>
     }
 }
 
-/// `repo.create`: `principal\nowner\nname` -> 201 `owner`; 404 when the owner is outside the principal's
+/// `repo.create`: a [`RepoCreate`] -> 201 [`RepoCreated`]; 404 when the owner is outside the principal's
 /// space; 409 when the name is taken in it; 400 bad input. An agent may leave the owner empty, and gets its
 /// tenant ID.
 async fn repo_create(config: &Config, mut call: Call) {
@@ -283,17 +288,20 @@ async fn repo_create(config: &Config, mut call: Call) {
         Ok(b) => b,
         Err(_) => return,
     };
-    let text = String::from_utf8_lossy(&body).into_owned();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let [principal, owner, name] = lines.as_slice() else {
+    let Some(RepoCreate {
+        principal,
+        owner,
+        name,
+    }) = wire::parse(&body)
+    else {
         let _ = call.respond(400, b"").await;
         return;
     };
-    if !valid_component(name) || !(owner.is_empty() || valid_component(owner)) {
+    if !valid_component(&name) || !(owner.is_empty() || valid_component(&owner)) {
         let _ = call.respond(400, b"").await;
         return;
     }
-    let space = match space_of(config, principal).await {
+    let space = match space_of(config, &principal).await {
         Ok(Some(space)) => space,
         Ok(None) => {
             let _ = call.respond(404, b"").await;
@@ -310,7 +318,7 @@ async fn repo_create(config: &Config, mut call: Call) {
             let _ = call.respond(400, b"").await;
             return;
         }
-        (_, false) => owner.to_string(),
+        (_, false) => owner,
     };
     // Another tenant's ID, or any owner outside this space: refused before any lookup, so the answer says
     // nothing about what exists there.
@@ -318,8 +326,10 @@ async fn repo_create(config: &Config, mut call: Call) {
         let _ = call.respond(404, b"").await;
         return;
     }
-    let status = create(config, &owner, name, space.tenant()).await;
-    let _ = call.respond(status, owner.as_bytes()).await;
+    let status = create(config, &owner, &name, space.tenant()).await;
+    let _ = call
+        .respond(status, wire::to_body(&RepoCreated { owner }).as_bytes())
+        .await;
 }
 
 async fn create(config: &Config, owner: &str, name: &str, tenant: Option<&str>) -> u16 {
@@ -376,29 +386,35 @@ async fn create_on_disk(config: &Config, owner: &str, name: &str) -> u16 {
     }
 }
 
-/// An error answer in the `git.backend` shape: an empty header block, then the message.
+/// An error answer in the `git.backend` shape: an empty header record, then the message.
 async fn reject(responder: melt_quic::Responder, status: u16, msg: &[u8]) {
-    let mut body = b"\n\n".to_vec();
+    let mut body = wire::to_body(&GitHeaders::default()).into_bytes();
+    body.extend_from_slice(b"\n\n");
     body.extend_from_slice(msg);
     let _ = responder.respond(status, &body).await;
 }
 
 async fn git_backend(config: &Config, call: Call) {
     let (mut recv, responder) = call.split();
-    let Ok((head, rest)) = read_head(&mut recv).await else {
+    let Some((head, rest)) = read_head(&mut recv)
+        .await
+        .ok()
+        .and_then(|(head, rest)| Some((wire::parse::<GitRequest>(head.as_bytes())?, rest)))
+    else {
         reject(responder, 400, b"bad request header").await;
         return;
     };
-    let mut fields = head.split('\t');
     let (method, path, query, content_type, length, principal) = (
-        fields.next().unwrap_or(""),
-        fields.next().unwrap_or(""),
-        fields.next().unwrap_or(""),
-        fields.next().unwrap_or(""),
-        fields.next().unwrap_or(""),
-        fields.next().unwrap_or(""),
+        head.method.as_str(),
+        head.path.as_str(),
+        head.query.as_str(),
+        head.content_type.as_str(),
+        head.content_length.as_str(),
+        head.principal.as_str(),
     );
+    let mut audit = Audit::new(config.audit.as_ref(), method, path, query, principal);
     if !matches!(method, "GET" | "POST") || !valid_repo_path(&config.root, path) {
+        audit.refused(404).await;
         reject(responder, 404, b"not found").await;
         return;
     }
@@ -413,25 +429,130 @@ async fn git_backend(config: &Config, call: Call) {
     // answers exactly as one that does not exist.
     let space = match space_of(config, principal).await {
         Ok(Some(space)) if space.owns(&owner) => space,
-        Ok(_) => {
+        Ok(space) => {
+            audit.set_tenant(space.as_ref().and_then(Space::tenant));
+            audit.refused(404).await;
             reject(responder, 404, b"not found").await;
             return;
         }
         Err(()) => {
+            audit.refused(500).await;
             reject(responder, 500, b"registry unavailable").await;
             return;
         }
     };
+    audit.set_tenant(space.tenant());
     if let Some(registry) = config.registry.clone() {
         let tenant = space.tenant().map(str::to_string);
         let known =
             tokio::task::spawn_blocking(move || registry.exists(&owner, &repo, tenant.as_deref()))
                 .await;
         if !matches!(known, Ok(Ok(true))) {
+            audit.refused(404).await;
             reject(responder, 404, b"not found").await;
             return;
         }
     }
+    // A push or fetch is recorded before the backend runs. If it cannot be, nothing runs.
+    let input = match audit.begin(&mut recv, rest).await {
+        Ok(input) => input,
+        Err(e) => {
+            eprintln!("git audit: refused a request that could not be recorded: {e}");
+            reject(responder, 503, b"audit unavailable").await;
+            return;
+        }
+    };
+    let cgi = Cgi {
+        method,
+        path,
+        query,
+        content_type,
+        length,
+        principal,
+    };
+    match run_backend(config, &cgi, input, recv, responder, audit.holds_reply()).await {
+        Ran::Streamed { status, ok, out } => {
+            // The outcome row is written before the answer ends, so the client finishes after it.
+            audit.fetched(status, ok).await;
+            if let Some(out) = out {
+                let _ = out.finish().await;
+            }
+        }
+        Ran::Failed(responder, status, msg) => {
+            audit.failed(status).await;
+            reject(responder, status, msg).await;
+        }
+        Ran::Held {
+            responder,
+            status,
+            headers,
+            body,
+        } => {
+            // A push answers only once its outcome is recorded. A lost outcome is never reported as success.
+            if !audit.pushed(status, &body).await {
+                reject(responder, 500, b"the push outcome could not be recorded").await;
+                return;
+            }
+            let Ok(mut out) = responder.start(status).await else {
+                return;
+            };
+            let mut block = wire::to_body(&GitHeaders { headers });
+            block.push_str("\n\n");
+            if out.write_all(block.as_bytes()).await.is_ok() && out.write_all(&body).await.is_ok() {
+                let _ = out.finish().await;
+            }
+        }
+    }
+}
+
+/// The CGI request `git-http-backend` gets.
+struct Cgi<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: &'a str,
+    content_type: &'a str,
+    length: &'a str,
+    principal: &'a str,
+}
+
+/// How a backend run ended.
+enum Ran {
+    /// The answer was streamed to the API, all but its end. `ok` says whether the stream and the backend both
+    /// ended cleanly. `out` is still open when the stream did not fail.
+    Streamed {
+        status: u16,
+        ok: bool,
+        out: Option<melt_quic::ResponseWriter>,
+    },
+    /// The backend failed before it answered. Nothing was sent yet.
+    Failed(melt_quic::Responder, u16, &'static [u8]),
+    /// The whole answer is held, unsent: the status, the allowed headers, and the body.
+    Held {
+        responder: melt_quic::Responder,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+}
+
+/// Run `git-http-backend` for one request. `input` is what was read of the request body so far, and `recv`
+/// carries the rest. With `hold`, the whole answer is read and returned unsent.
+async fn run_backend(
+    config: &Config,
+    cgi: &Cgi<'_>,
+    input: bytes::Bytes,
+    mut recv: melt_quic::RecvStream,
+    responder: melt_quic::Responder,
+    hold: bool,
+) -> Ran {
+    let Cgi {
+        method,
+        path,
+        query,
+        content_type,
+        length,
+        principal,
+    } = *cgi;
     let mut cmd = Command::new(&config.git_backend);
     cmd.env_clear()
         .env("GIT_PROJECT_ROOT", config.root.join("repos"))
@@ -451,17 +572,15 @@ async fn git_backend(config: &Config, call: Call) {
         .kill_on_drop(true)
         .spawn()
     else {
-        reject(responder, 502, b"backend failed to start").await;
-        return;
+        return Ran::Failed(responder, 502, b"backend failed to start");
     };
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        reject(responder, 502, b"backend pipes unavailable").await;
-        return;
+        return Ran::Failed(responder, 502, b"backend pipes unavailable");
     };
 
     // Request body into the backend, as it arrives.
     let feeder = tokio::spawn(async move {
-        if stdin.write_all(&rest).await.is_err() {
+        if stdin.write_all(&input).await.is_err() {
             return;
         }
         let _ = tokio::io::copy(&mut recv, &mut stdin).await;
@@ -476,38 +595,59 @@ async fn git_backend(config: &Config, call: Call) {
             break found;
         }
         if buf.len() > MAX_HEAD {
-            reject(responder, 502, b"backend header too large").await;
-            return;
+            return Ran::Failed(responder, 502, b"backend header too large");
         }
         match stdout.read(&mut chunk).await {
-            Ok(0) | Err(_) => {
-                reject(responder, 502, b"backend ended early").await;
-                return;
-            }
+            Ok(0) | Err(_) => return Ran::Failed(responder, 502, b"backend ended early"),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
     let Some((status, headers)) = parse_cgi_head(&buf[..boundary.0]) else {
-        reject(responder, 502, b"backend header malformed").await;
-        return;
+        return Ran::Failed(responder, 502, b"backend header malformed");
+    };
+    let mut body = buf.split_off(boundary.0 + boundary.1);
+    if hold {
+        // A push's answer is small: its report, and any progress lines. Read it whole.
+        loop {
+            if body.len() > crate::git_audit::MAX_PUSH_REPLY {
+                return Ran::Failed(responder, 502, b"backend answer too large");
+            }
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => return Ran::Failed(responder, 502, b"backend ended early"),
+            }
+        }
+        let _ = feeder.await;
+        let _ = child.wait().await;
+        return Ran::Held {
+            responder,
+            status,
+            headers,
+            body,
+        };
+    }
+    let failed = Ran::Streamed {
+        status,
+        ok: false,
+        out: None,
     };
     let Ok(mut out) = responder.start(status).await else {
-        return;
+        return failed;
     };
-    let mut block = headers;
+    let mut block = wire::to_body(&GitHeaders { headers });
     block.push_str("\n\n");
-    if out.write_all(block.as_bytes()).await.is_err()
-        || out
-            .write_all(&buf[boundary.0 + boundary.1..])
-            .await
-            .is_err()
-    {
-        return;
+    if out.write_all(block.as_bytes()).await.is_err() || out.write_all(&body).await.is_err() {
+        return failed;
     }
-    let _ = tokio::io::copy(&mut stdout, &mut out).await;
-    let _ = out.finish().await;
+    let copied = tokio::io::copy(&mut stdout, &mut out).await.is_ok();
     let _ = feeder.await;
-    let _ = child.wait().await;
+    let exited = matches!(child.wait().await, Ok(s) if s.success());
+    Ran::Streamed {
+        status,
+        ok: copied && exited,
+        out: Some(out),
+    }
 }
 
 /// A path names one repository and one smart-HTTP endpoint inside it, and nothing else: no dot segments, no
@@ -548,8 +688,8 @@ fn cgi_boundary(buf: &[u8]) -> Option<(usize, usize)> {
         .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2)))
 }
 
-/// The status and the allowed headers, one `name: value` per line.
-fn parse_cgi_head(head: &[u8]) -> Option<(u16, String)> {
+/// The status and the allowed headers, as name and value pairs.
+fn parse_cgi_head(head: &[u8]) -> Option<(u16, Vec<(String, String)>)> {
     let text = std::str::from_utf8(head).ok()?;
     let mut status = 200;
     let mut out = Vec::new();
@@ -562,14 +702,10 @@ fn parse_cgi_head(head: &[u8]) -> Option<(u16, String)> {
             "content-type" | "cache-control" | "expires" | "pragma"
         ) && clean_line(value)
         {
-            out.push(format!(
-                "{}: {}",
-                name.trim().to_ascii_lowercase(),
-                value.trim()
-            ));
+            out.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
     }
-    Some((status, out.join("\n")))
+    Some((status, out))
 }
 
 #[cfg(test)]
@@ -582,7 +718,10 @@ mod tests {
             parse_cgi_head(b"Status: 404 Not Found\r\nContent-Type: text/plain\r\nX-Evil: 1")
                 .unwrap();
         assert_eq!(status, 404);
-        assert_eq!(headers, "content-type: text/plain");
+        assert_eq!(
+            headers,
+            [("content-type".to_string(), "text/plain".to_string())]
+        );
         assert_eq!(parse_cgi_head(b"Content-Type: a").unwrap().0, 200);
         assert!(parse_cgi_head(b"no colon here").is_none());
     }

@@ -1,23 +1,32 @@
 //! Ephemeral IMAP and SMTP server for tests (blueprint ENV-X-009: tests never touch a shared server).
 //!
-//! Each `TestMail` is a fresh Greenmail container with both ports published on 127.0.0.1 only, removed on drop, and
-//! labelled like `testpg` containers so `testpg::sweep_orphans` cleans up after a crashed run. As with Postgres there
-//! is no fallback: a missing Docker is a loud failure.
+//! Each `TestMail` is a fresh Greenmail container started by melt-runtime's own launcher, with both ports published
+//! on 127.0.0.1 only, removed on drop. As with Postgres there is no fallback: a launcher that cannot run is a loud
+//! failure.
 
-use crate::testpg::{docker, LABEL};
+use crate::health::{HealthCheck, Probe};
+use crate::launch::{Container, Published};
+use crate::service::ServiceSpec;
+use crate::testrt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-pub const IMAGE: &str = "greenmail/standalone:2.1.3";
+/// Pinned by digest, so a moved tag cannot change what the tests run. The tag is for people.
+pub const IMAGE: &str = "registry-1.docker.io/greenmail/standalone:2.1.3@sha256:d6db42a4fc258fec0948b1ae7b579fd06947cc92087c162ec0597972a6c36850";
 /// The address mail is delivered to. The IMAP login is `LOGIN`.
 pub const ADDRESS: &str = "test@localhost.com";
 pub const LOGIN: &str = "test";
 pub const PASSWORD: &str = "test123";
 const READY_LIMIT: Duration = Duration::from_secs(120);
+const IMAP_PORT: u16 = 3143;
+const SMTP_PORT: u16 = 3025;
 
 pub struct TestMail {
-    id: String,
+    // Field order is drop order: stop publishing before the container goes.
+    _imap: Published,
+    _smtp: Published,
+    container: Container,
     pub host: &'static str,
     pub imap_port: u16,
     pub smtp_port: u16,
@@ -25,56 +34,58 @@ pub struct TestMail {
     pub password: &'static str,
 }
 
-fn published(id: &str, container_port: &str) -> Result<u16, String> {
-    let out = docker(&["port", id, container_port])?;
-    crate::testpg::parse_port(&out).ok_or_else(|| format!("bad port output {out:?}"))
-}
-
 impl TestMail {
     pub fn start() -> Result<TestMail, String> {
-        let opts = format!(
-            "GREENMAIL_OPTS=-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users={LOGIN}:{PASSWORD}@localhost.com"
+        let shared = testrt::shared()?;
+        let image = testrt::image(IMAGE)?;
+        let mut spec = ServiceSpec::new(
+            "testmail",
+            image,
+            HealthCheck {
+                probe: Probe::Tcp { port: IMAP_PORT },
+                timeout: Duration::from_secs(2),
+                interval: Duration::from_millis(200),
+                deadline: READY_LIMIT,
+            },
         );
-        let id = docker(&[
-            "run",
-            "-d",
-            "--rm",
-            "--label",
-            LABEL,
-            "-p",
-            "127.0.0.1::3143",
-            "-p",
-            "127.0.0.1::3025",
-            "-e",
-            &opts,
-            IMAGE,
-        ])?;
-        let mut mail = TestMail {
-            id,
+        spec.env = vec![(
+            "GREENMAIL_OPTS".into(),
+            format!(
+                "-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.users={LOGIN}:{PASSWORD}@localhost.com"
+            ),
+        )];
+        spec.read_only_root = false;
+        spec.stop_grace = Duration::from_millis(100);
+        let container = shared.rt.run(&spec).map_err(|e| e.to_string())?;
+        let imap = container
+            .publish_loopback(IMAP_PORT)
+            .map_err(|e| e.to_string())?;
+        let smtp = container
+            .publish_loopback(SMTP_PORT)
+            .map_err(|e| e.to_string())?;
+        let mail = TestMail {
+            imap_port: imap.port(),
+            smtp_port: smtp.port(),
+            _imap: imap,
+            _smtp: smtp,
+            container,
             host: "127.0.0.1",
-            imap_port: 0,
-            smtp_port: 0,
             user: LOGIN,
             password: PASSWORD,
         };
         let deadline = Instant::now() + READY_LIMIT;
-        loop {
-            match (
-                published(&mail.id, "3143/tcp"),
-                published(&mail.id, "3025/tcp"),
-            ) {
-                (Ok(i), Ok(s)) => {
-                    mail.imap_port = i;
-                    mail.smtp_port = s;
-                    break;
-                }
-                _ if Instant::now() > deadline => return Err("ports were never published".into()),
-                _ => std::thread::sleep(Duration::from_millis(300)),
-            }
-        }
         while !mail.imap_ready() {
+            if let Ok(Some(exit)) = mail.container.try_wait() {
+                return Err(format!(
+                    "the container exited ({exit:?}). Log tail:\n{}",
+                    mail.container.log_tail(4000)
+                ));
+            }
             if Instant::now() > deadline {
-                return Err("IMAP never became ready".into());
+                return Err(format!(
+                    "IMAP never became ready. Log tail:\n{}",
+                    mail.container.log_tail(4000)
+                ));
             }
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -178,7 +189,7 @@ impl TestMail {
 
 impl Drop for TestMail {
     fn drop(&mut self) {
-        let _ = docker(&["rm", "-f", &self.id]);
+        let _ = self.container.stop(Duration::from_millis(100));
     }
 }
 
@@ -187,7 +198,7 @@ pub fn start() -> TestMail {
     match TestMail::start() {
         Ok(m) => m,
         Err(e) => panic!(
-            "\n\nMail tests require Docker and it is not usable.\n  cause: {e}\n  fix: install Docker, start the daemon, and make sure this user can run `docker ps`.\n  These tests cannot be skipped.\n"
+            "\n\nMail tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
     }
 }

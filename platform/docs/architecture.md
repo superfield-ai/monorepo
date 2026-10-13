@@ -22,7 +22,7 @@ Human browser -> pairing page -> local agent + verified sf CLI + CCSD key
 
 Dave sits beside the control plane. He reaches a third-party model provider through an OpenAI-compatible API and reaches Platform only through its public API under the customer's grants. No repository content or secret crosses to the provider. The Superfield Git remote is the first service every customer uses, because every later service reads source from it.
 
-The local server in `src/main.rs` implements only a small portion of the Git ingress box. It binds to loopback and delegates Git smart HTTP to the installed `git-http-backend`. With a database, a claimed agent reaches only its own tenant's repositories, under the [tenant policy](#tenants-and-git-ingress) below. A process-wide bootstrap token still mints development tokens for the development space. Production ingress must still add TLS at the edge, limits, audit events, and protected ref updates.
+The local server in `src/main.rs` implements only a small portion of the Git ingress box. It binds to loopback and delegates Git smart HTTP to the installed `git-http-backend`. With a database, a claimed agent reaches only its own tenant's repositories, under the [tenant policy](#tenants-and-git-ingress) below. A process-wide bootstrap token still mints development tokens for the development space. With a database, every push and fetch is recorded under the [Git audit policy](#git-audit-records) below. Production ingress must still add TLS at the edge, limits, and protected ref updates.
 
 The browser URL is derived from a persistent browser installation public key, not from ambient device attributes. The URL is a short-lived pairing rendezvous. The CLI signs a fresh claim challenge with a CCSD-held agent key; subsequent authorization uses the enrolled principal and scoped sessions, not the route hash. See [onboarding](onboarding.md) for recovery and one-time claim semantics.
 After claim, the browser must also prove possession of its installation key and receive an audience role before Platform serves a company surface or data.
@@ -36,6 +36,16 @@ After claim, the browser must also prove possession of its installation key and 
 - A `deployment_id` points at an immutable build artifact digest and the runtime configuration digest; promotion changes a route pointer only after health checks.
 - Git ref updates are treated as untrusted events until the identity, authorization, and source SHA are recorded. A mirror never gets to claim the protected merge gate's authority.
 
+### Protected refs
+
+Version 1, decided 11 October 2026 from the canon. The owner may widen it.
+
+1. **Lifting a protection is a role on the paired browser.** It follows the pattern of "Browser roles" in [onboarding](onboarding.md#browser-roles). The browser whose key registered the agent's pairing address holds the role for that agent's tenant. Recovery moves the role with the address.
+2. **It is never an agent scope.** An agent session never carries a scope that lifts a protection. A push never lifts one. Reason: an agent asserting a role is the failure that "Browser roles" already refuses.
+3. **Every lift is audited.** The audit entry names the tenant, the repository, the ref, the browser key, and the commit SHA before and after. A lift that cannot be audited is refused.
+
+The code that enforces this is separate work.
+
 ### Tenants and Git ingress
 
 This is Platform policy, decided for the `platform-tenant-git-ingress` feature. Projects do not exist yet, so a repository belongs to its tenant directly. A later project feature puts a `project_id` between them.
@@ -48,6 +58,53 @@ This is Platform policy, decided for the `platform-tenant-git-ingress` feature. 
 6. **The Git worker is the authority.** The edge passes the verified principal to the worker with every `repo.create` and `git.backend` call. The worker resolves the principal's tenant and checks the owner component itself. The edge checks only the scope.
 7. **A refusal reveals nothing.** A request for a repository outside the caller's tenant answers `404 not found`, byte for byte the same answer as a repository that does not exist. A create under another tenant's ID answers `404` too, before any lookup.
 8. **The development space.** A token minted with the bootstrap token (`POST /v1/tokens`) has no tenant. It reaches only repositories that have no tenant, whose owner is any safe name that is not shaped like a UUID. UUID-shaped owners are reserved for tenants. An agent session never reaches the development space, and a development token never reaches a tenant. Repositories created through the bootstrap path before tenants existed stay in the development space. `tests/git_roundtrip.sh` runs entirely there. Without a database there are no tenants, so only the development space exists.
+
+### Git audit records
+
+This is Platform policy, decided for the `platform-git-audit` feature. Every push and every fetch leaves durable rows in melt-data's audit log. The Git worker writes them in `src/git_audit.rs`.
+
+**Which requests are recorded.** A push is its `POST git-receive-pack`. A fetch is its `POST git-upload-pack`. Each pack request writes two rows:
+
+1. **The attempt row** is written before the backend runs. If it cannot be written, the worker runs nothing. It answers `503`.
+2. **The outcome row** is written when the backend is done, before the answer ends. A push's whole answer waits for it. If a push's outcome row cannot be written, the push answers `500`. The client never hears of success.
+
+An attempt row with no outcome row means the outcome was lost. Read it as unknown, never as success. The ref update may still have happened.
+
+A request the worker refuses writes one denied row instead. This covers a repository outside the caller's tenant, a repository that does not exist, and a registry that fails. The ref advertisement (`GET info/refs`) moves no objects. It is recorded only when it is refused, because the Git client stops there.
+
+**The columns.** Each row uses melt-data's audit columns.
+
+| Column          | Value                                                                               |
+| --------------- | ----------------------------------------------------------------------------------- |
+| `at`            | When the row was written, by the database's clock.                                  |
+| `action`        | `git.push.attempt`, `git.push`, `git.fetch.attempt`, or `git.fetch`.                |
+| `actor_id`      | The principal the edge verified: `agent:<agent_id>` or `dev:<sub>`.                 |
+| `actor_kind`    | `agent` for an agent session. `user` for a development token.                       |
+| `resource_type` | `git_repository`.                                                                   |
+| `resource_id`   | `<owner>/<name>`, as the request named it.                                          |
+| `result`        | `allowed` when the worker let the request through. `denied` when it refused it.     |
+| `detail`        | The JSON object below. It holds nothing secret, so it is stored in the clear.       |
+
+**The detail.** Every row's `detail` has these fields.
+
+| Field         | Value                                                                                                                         |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `operation`   | `push` or `fetch`.                                                                                                            |
+| `tenant`      | The tenant the worker resolved for the principal. It is `null` for a development token, or when the refusal came first.      |
+| `repository`  | `<owner>/<name>`. For an allowed request the owner is the tenant ID.                                                          |
+| `refs`        | A push's ref updates: `ref`, `old`, and `new`. A SHA of all zeros means no object. A create has a zero `old`. A delete has a zero `new`. |
+| `wants`       | The SHAs a fetch asked for.                                                                                                   |
+| `partial`     | `true` when the request was not read to the end of its list, so `refs` or `wants` may be incomplete.                          |
+| `outcome`     | Not on an attempt row. `succeeded`, `failed`, or `unknown`. A denied row says `refused` for a `404` and `failed` otherwise.    |
+| `http_status` | Not on an attempt row. The status the worker answered with.                                                                   |
+| `unpack`      | A push's outcome row only. `ok`, or why the pack did not unpack.                                                              |
+| `error`       | A push's outcome row only, when present. The fatal error the backend sent.                                                    |
+
+A push's outcome row also gives each ref a `status`. It is `ok` when the repository took the update. It is `rejected` when it refused it, with the `reason`. It is `unknown` when no report names it. A push succeeded only when its pack unpacked. Every update must also be taken. The worker reads this from the push's own report. With no readable report, the outcome is `unknown`.
+
+**Rows cannot change.** The seed runs as an admin role, never as the application. It makes `audit_log` belong to `platform_audit_owner`, a role that cannot log in. The application's login is a member of `platform_app`, which holds `INSERT` and `SELECT` on the log and its sequence, and nothing else. The application cannot `UPDATE`, `DELETE`, `TRUNCATE`, or `ALTER` the table, drop its triggers, or assume the owner role. Triggers in the seed also refuse every `UPDATE`, `DELETE`, and `TRUNCATE`, as a second layer. The seed needs `CREATEROLE` the first time. It joins the owner role for its own run and leaves it at the end. An operator grants `platform_app` to the application's login. Tests prove each forbidden statement fails as a non-superuser member of `platform_app`, and a defeat run shows the check fails when ownership is given back. A superuser still bypasses all of this. The log still lives in the application's database. melt-data's design keeps it in a separate audit database, written by `audit_w`. Moving Platform onto that database is later work. The rest of Platform's tables are still owned by the seed's role, so running the application as a separate login also needs grants on them. That is later work too.
+
+**Edge refusals.** The edge writes one denied row for every Git or API request it refuses before the worker sees it. That covers a missing or invalid token, a bad bootstrap token, a missing scope, and a token with no valid principal. The row's `action` is `edge.refused`. The `actor_id` is the presented principal, or `anonymous` when no valid token came with the request. A Git route uses `git_repository` and `<owner>/<name>`. Any other route uses `api_route` and the path. The `detail` holds `route`, `method`, `reason`, `http_status`, and `outcome` of `refused`. The query string is never stored. The write waits at most two seconds. A failed or late write is logged, and the refusal still answers. A server with no database has no audit log, so it records nothing. `tests/git_roundtrip.sh` runs that way.
 
 ## Integration contracts
 
@@ -71,5 +128,11 @@ Generated UI is also a request, not authority. Platform binds its Chord action n
 2. **Postgres-backed:** provision a project-scoped database, issue credentials through CCSD, and bind migrations to an application release.
 3. **FastEnv native:** run a task or service using FastEnv's project VM boundary and lifecycle.
 4. **Melt native:** consume Melt's application manifest, health and telemetry conventions, and package it into a supported runtime class.
+
+## Running Platform on a host
+
+Platform itself runs on a host through `melt deploy` (`melt/docs/design/deploy.md`), as a digest-pinned OCI image on `melt-runtime` with Postgres beside it. The API edge and its Git worker are one image and one container, because the edge starts the worker. This was proved on a test host by `platform/tests/deploy.rs`: deploy, a real Git round trip, a broken release rolled back by its health check, a redeploy of the same release that changes nothing, and an upgrade that keeps the repositories on the volume. The production host is not chosen yet.
+
+The deployment hands Platform its secrets as mounted files, never as environment variables. `PLATFORM_TOKEN_FILE` names the bootstrap token's file. `PLATFORM_DB_PASSWORD_FILE` names the database password's file, and a process refuses to start when it holds both the variable and its `_FILE` form. The other settings (`PLATFORM_BIND`, `PLATFORM_DATA_DIR`, `PLATFORM_DB_HOST`, `PLATFORM_DB_PORT`, `PLATFORM_DB_USER`, `PLATFORM_DB_NAME`) are plain environment variables. The `seed` command runs as a job before the edge starts. The data directory is a volume, so a release changes the code and keeps the repositories.
 
 These are product interfaces, not claims that the corresponding runtime is implemented here today. The target trust boundary follows FastEnv's project VM design. Customer code, build scripts, and tests never execute in the platform API process.
