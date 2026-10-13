@@ -64,7 +64,9 @@ fn main() -> ExitCode {
             }
         }
         Some("new") => match args.get(1) {
-            Some(name) if new::valid_name(name) => match new::generate(Path::new(name), name) {
+            Some(name) if new::valid_name(name) => match new_source(&args[2..])
+                .and_then(|melt| new::generate(Path::new(name), name, &melt).map_err(|e| e.to_string()))
+            {
                 Ok(()) => {
                     println!("created {name}");
                     ExitCode::SUCCESS
@@ -279,4 +281,19 @@ fn run_runbook(sub: &str, rest: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Reads `--melt-git <url>` and `--melt-tag <tag>` after the app name. Anything else is refused.
+fn new_source(rest: &[String]) -> Result<new::MeltSource, String> {
+    let mut melt = new::MeltSource::default();
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let slot = match flag.as_str() {
+            "--melt-git" => &mut melt.git,
+            "--melt-tag" => &mut melt.tag,
+            other => return Err(format!("unknown option for melt new: {other}")),
+        };
+        *slot = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
+    }
+    Ok(melt)
 }

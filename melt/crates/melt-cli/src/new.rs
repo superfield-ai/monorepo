@@ -64,33 +64,56 @@ const WORKFLOWS: [(&str, &str); 13] = [
 ];
 const RULESET: &str = include_str!("../templates/ruleset.json");
 const PR_TEMPLATE: &str = include_str!("../templates/PULL_REQUEST_TEMPLATE.md");
-const CRATES: [(&str, &str, &str); 5] = [
+const CRATES: [(&str, &str, &str, &[&str]); 5] = [
     (
         "core",
         "Shared types and contracts. Both server and web import this. Nothing else is shared.",
         "any",
+        &["melt-core"],
     ),
     (
         "server",
         "Native only. HTTP API, auth, and agent routes.",
         "native",
+        &["melt-auth", "melt-http"],
     ),
     (
         "web",
         "Builds for wasm32 only. No server dependency may resolve.",
         "wasm",
+        &[],
     ),
     (
         "db",
         "Pools, migrations, and queries. Never a dependency of the worker.",
         "native",
+        &["melt-data", "melt-pg"],
     ),
     (
         "worker",
         "API-only worker. No database crate, no database env vars.",
         "native",
+        &["melt-worker"],
     ),
 ];
+
+/// Where an app outside the monorepo finds melt: a tagged git source, pinned in every melt dependency line.
+pub struct MeltSource {
+    pub git: String,
+    pub tag: String,
+}
+
+impl Default for MeltSource {
+    fn default() -> Self {
+        MeltSource {
+            git: "https://github.com/superfield-ai/monorepo".into(),
+            tag: format!("melt-v{}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+/// `cargo deny check` policy for a generated app. Registry and git sources are named, never open.
+const DENY: &str = "[advisories]\nversion = 2\n\n[licenses]\nversion = 2\nallow = [\"Apache-2.0\", \"MIT\", \"BSD-3-Clause\", \"ISC\", \"Unicode-3.0\", \"Zlib\", \"CC0-1.0\"]\n\n[bans]\nmultiple-versions = \"warn\"\nwildcards = \"deny\"\n\n[sources]\nunknown-registry = \"deny\"\nunknown-git = \"deny\"\nallow-registry = [\"https://github.com/rust-lang/crates.io-index\"]\nallow-git = [\"{GIT}\"]\n";
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -109,7 +132,7 @@ fn write(root: &Path, rel: &str, body: &str) -> io::Result<()> {
     fs::write(p, body)
 }
 
-pub fn generate(root: &Path, name: &str) -> io::Result<()> {
+pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
     if root.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -118,7 +141,7 @@ pub fn generate(root: &Path, name: &str) -> io::Result<()> {
     }
     let members: Vec<String> = CRATES
         .iter()
-        .map(|(c, _, _)| format!("\"crates/{c}\""))
+        .map(|(c, _, _, _)| format!("\"crates/{c}\""))
         .collect();
     write(
         root,
@@ -129,19 +152,26 @@ pub fn generate(root: &Path, name: &str) -> io::Result<()> {
         ),
     )?;
     write(root, "rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\ncomponents = [\"rustfmt\", \"clippy\"]\ntargets = [\"wasm32-unknown-unknown\"]\n")?;
+    write(root, "deny.toml", &DENY.replace("{GIT}", &melt.git))?;
     write(
         root,
         ".gitignore",
         "/target\nnext-prompt.md\n.env\n.env.*\n",
     )?;
 
-    for (c, purpose, target) in CRATES {
+    for (c, purpose, target, deps) in CRATES {
         let pkg = format!("{name}-{c}");
         write(
             root,
             &format!("crates/{c}/Cargo.toml"),
             &format!(
-                "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\n"
+                "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\n{}",
+                deps.iter()
+                    .map(|d| format!(
+                        "{d} = {{ git = \"{}\", tag = \"{}\" }}\n",
+                        melt.git, melt.tag
+                    ))
+                    .collect::<String>()
             ),
         )?;
         let guard = match target {
@@ -167,7 +197,7 @@ pub fn generate(root: &Path, name: &str) -> io::Result<()> {
             "# {name} architecture\n\nMatches the tree. Update with any change to `crates/`.\n\n{}",
             CRATES
                 .iter()
-                .map(|(c, p, _)| format!("- `crates/{c}`: {p}\n"))
+                .map(|(c, p, _, _)| format!("- `crates/{c}`: {p}\n"))
                 .collect::<String>()
         ),
     )?;
@@ -205,7 +235,7 @@ mod tests {
     #[test]
     fn generates_layout_and_ledger() {
         let root = scratch("layout").join("demo");
-        generate(&root, "demo").unwrap();
+        generate(&root, "demo", &MeltSource::default()).unwrap();
         for p in [
             "Cargo.toml",
             "crates/core/src/lib.rs",
@@ -235,7 +265,7 @@ mod tests {
     fn refuses_to_overwrite() {
         let root = scratch("exists");
         fs::create_dir_all(&root).unwrap();
-        assert!(generate(&root, "demo").is_err());
+        assert!(generate(&root, "demo", &MeltSource::default()).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
