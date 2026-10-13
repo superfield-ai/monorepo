@@ -8,6 +8,7 @@
 //! - `pairing.register`: [`PairingKey`]. `pairing.lookup`: [`PairingAddress`]. Both answer [`PairingState`]:
 //!   201 newly registered, 200 live, 410 expired or revoked, 404 unknown, 400 bad input, 500 store
 //!   failure. A refusal may carry an empty body.
+//! - `refs.list` and `refs.protect`: a [`RefsRequest`] -> 200 or 201 [`RefsAnswer`], 400, 404, 409, 501, or 500.
 //! - The claim, session, recovery, and browser operations are listed in `claims.rs`.
 //! - The billing and payment operations are listed in `billing.rs` and `payments.rs`.
 //! - `git.backend` request: a [`GitRequest`] record, a blank line, then the request body. The response
@@ -46,6 +47,25 @@ pub struct RepoCreate {
 #[serde(deny_unknown_fields)]
 pub struct RepoCreated {
     pub owner: String,
+}
+
+/// `refs.list` and `refs.protect`. `refs.protect` names the `ref_name` to protect. `refs.list` leaves it out.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RefsRequest {
+    pub principal: String,
+    pub owner: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<String>,
+}
+
+/// What `refs.list` and `refs.protect` answer: the default branch, then each named protected ref.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefsAnswer {
+    pub default_ref: String,
+    pub named_refs: Vec<String>,
 }
 
 /// `pairing.register`: a base64url P-256 public key.

@@ -15,7 +15,7 @@
 //!   version before it runs (`Registry::open`).
 //!
 //! melt-data's own framework tables (the property graph and the data-move journal) come first. Then
-//! Platform's tables, melt-auth's challenge table, the billing catalog and ledger (`billing.rs`), payments
+//! Platform's tables, melt-auth's challenge table, the protected refs (`refs.rs`), the billing catalog and ledger (`billing.rs`), payments
 //! (`payments.rs`), the anti-Sybil decision and the advance (`credit.rs`),
 //! melt-queue's task table, which carries usage events to the ledger, and melt-data's audit log, which
 //! the queue's sweep and the Git audit write to. Last, triggers make the audit log append-only, and its ownership moves to a role the application cannot assume.
@@ -26,7 +26,7 @@ use melt_data::seed::{Seed, SeedError, Stmt};
 use melt_pg::{Connection, PgError};
 
 /// Bump on every schema change.
-pub const SCHEMA_VERSION: i32 = 13;
+pub const SCHEMA_VERSION: i32 = 14;
 
 /// Repositories, pairings, agents, claims, and recoveries.
 const PLATFORM_DDL: &[&str] = &[
@@ -176,6 +176,8 @@ pub fn seed() -> &'static Seed {
             // melt-auth's one-time challenge table. Platform owns its schema, so the seed carries it.
             .chain(melt_auth::challenge::CHALLENGE_DDL)
             .chain(IDENTITY_DDL)
+            // The refs a repository's owner named as protected (`refs.rs`).
+            .chain(crate::refs::REFS_DDL)
             .chain(crate::billing::BILLING_DDL)
             .chain(crate::payments::PAYMENTS_DDL)
             .chain(crate::credit::CREDIT_DDL)

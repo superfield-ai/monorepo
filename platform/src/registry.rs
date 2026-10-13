@@ -437,6 +437,50 @@ impl Registry {
         })
     }
 
+    /// The protected refs the repository's owner named, in name order. The default branch is not stored here.
+    pub fn protected_refs(&self, owner: &str, name: &str) -> Result<Vec<String>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select ref_name from protected_refs where owner = $1 and name = $2 order by ref_name",
+                &[Some(owner), Some(name)],
+            )?;
+            Ok(r.rows.into_iter().filter_map(|row| row[0].clone()).collect())
+        })
+    }
+
+    /// Name one more protected ref for a repository. Never removes one. `limit` caps how many a repository
+    /// holds.
+    pub fn protect_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        ref_name: &str,
+        limit: usize,
+    ) -> Result<Protect, PgError> {
+        let max = limit.to_string();
+        self.with(|c| {
+            let r = c.query(
+                "insert into protected_refs (owner, name, ref_name)
+                 select $1, $2, $3
+                 where (select count(*) from protected_refs where owner = $1 and name = $2) < $4::bigint
+                 on conflict do nothing",
+                &[Some(owner), Some(name), Some(ref_name), Some(&max)],
+            )?;
+            if r.affected() == Some(1) {
+                return Ok(Protect::Added);
+            }
+            let held = c.query(
+                "select 1 from protected_refs where owner = $1 and name = $2 and ref_name = $3",
+                &[Some(owner), Some(name), Some(ref_name)],
+            )?;
+            Ok(if held.rows.is_empty() {
+                Protect::Full
+            } else {
+                Protect::Held
+            })
+        })
+    }
+
     /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown agent, or one
     /// enrolled before tenants existed that has not renewed its session since.
     pub fn agent_tenant(&self, agent_id: &str) -> Result<Option<String>, PgError> {
@@ -474,6 +518,17 @@ impl Registry {
         })?;
         self.agent_tenant(agent_id)
     }
+}
+
+/// What naming a protected ref did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protect {
+    /// The ref is protected now.
+    Added,
+    /// It was protected already.
+    Held,
+    /// The repository holds as many named refs as it may.
+    Full,
 }
 
 /// `(pairing_address, public_key, created_at, tenant_id)`.

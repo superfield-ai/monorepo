@@ -281,7 +281,8 @@ pub fn router(api: Arc<Api>) -> Router {
     let (m, n) = (l.clone(), l.clone());
     let (p1, p2, p3, p4, p5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
     let (c1, c2, c3, c4) = (l.clone(), l.clone(), l.clone(), l.clone());
-    let (b1, b2) = (l.clone(), l);
+    let (b1, b2) = (l.clone(), l.clone());
+    let (q1, q2) = (l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
     Router::new()
@@ -292,6 +293,12 @@ pub fn router(api: Arc<Api>) -> Router {
         .get(discovery::PATH, discovery::serve)
         .post("/v1/tokens", move |req| mint_token(d.clone(), req))
         .post("/v1/repos", move |req| create_repo(a.clone(), req))
+        .get("/v1/repos/:owner/:name/protected-refs", move |req| {
+            protected_refs(q1.clone(), req)
+        })
+        .post("/v1/repos/:owner/:name/protected-refs", move |req| {
+            protected_refs(q2.clone(), req)
+        })
         .post("/v1/pairings", move |req| register_pairing(e.clone(), req))
         .post("/v1/claims/challenges", move |req| {
             claim_challenge(g.clone(), req)
@@ -499,7 +506,7 @@ async fn worker_call<T: Serialize>(
         .ok()?;
     call.finish_request().ok()?;
     let status = call.status().await.ok()?;
-    let reply = call.response().read_to_end(4096).await.ok()?;
+    let reply = call.response().read_to_end(65536).await.ok()?;
     Some((status, String::from_utf8(reply).ok()?))
 }
 
@@ -552,6 +559,14 @@ struct ChallengeProofBody {
 #[serde(deny_unknown_fields)]
 struct RepoBody {
     owner: Option<String>,
+    name: String,
+}
+
+/// `{"ref": "refs/heads/release"}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectBody {
+    #[serde(rename = "ref")]
     name: String,
 }
 
@@ -1048,6 +1063,82 @@ async fn create_repo(api: Arc<Api>, req: Request) -> Response {
         ),
         None => text(StatusCode::BAD_GATEWAY, "worker unavailable"),
     }
+}
+
+/// `GET /v1/repos/<owner>/<name>/protected-refs` lists a repository's protected refs. It needs `git:read`.
+/// `POST` with `{"ref": "refs/heads/release"}` protects one more. It needs `git:write`, and answers 201 when it
+/// added the ref and 200 when it was protected already. No call removes a protected ref. Both answer
+/// `{"default_ref": "refs/heads/main", "named_refs": [..]}`. A repository outside the caller's space answers
+/// 404, the same as one that does not exist. The worker enforces the refs on every push.
+async fn protected_refs(api: Arc<Api>, req: Request) -> Response {
+    let protect = req.method() == Method::POST;
+    let scope = if protect {
+        SCOPE_GIT_WRITE
+    } else {
+        SCOPE_GIT_READ
+    };
+    if let Some(denied) = require_scope(&api, &req, scope).await {
+        return denied;
+    }
+    let Some(principal) = principal_of(&req) else {
+        return no_principal(&api, &req).await;
+    };
+    let (owner, name) = (
+        req.param("owner").unwrap_or("").to_string(),
+        req.param("name").unwrap_or("").to_string(),
+    );
+    if !valid_component(&owner) || !valid_component(&name) {
+        return error(StatusCode::NOT_FOUND, "not_found");
+    }
+    let trace = trace_of(&req);
+    let ref_name = if protect {
+        let wanted = match read_json::<ProtectBody>(req, 4096).await {
+            Ok(body) => body.name,
+            Err(None) => return error(StatusCode::BAD_REQUEST, "bad_body"),
+            Err(Some(())) => return error(StatusCode::BAD_REQUEST, "ref_required"),
+        };
+        if !wanted.starts_with("refs/") || wanted.len() > 255 || !clean_line(&wanted) {
+            return error(StatusCode::BAD_REQUEST, "invalid_ref");
+        }
+        Some(wanted)
+    } else {
+        None
+    };
+    let op = if protect { "refs.protect" } else { "refs.list" };
+    let payload = wire::RefsRequest {
+        principal,
+        owner: owner.clone(),
+        name: name.clone(),
+        ref_name,
+    };
+    let reply = worker_call(&api, op, &payload, &trace).await;
+    let status = match reply.as_ref().map(|(s, _)| *s) {
+        Some(200) => StatusCode::OK,
+        Some(201) => StatusCode::CREATED,
+        Some(400) => return error(StatusCode::BAD_REQUEST, "invalid_ref"),
+        Some(404) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Some(409) => return error(StatusCode::CONFLICT, "too_many_protected_refs"),
+        Some(501) => {
+            return error(
+                StatusCode::NOT_IMPLEMENTED,
+                "protected_refs_need_a_database",
+            )
+        }
+        Some(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "protected_refs_failed"),
+        None => return worker_down(),
+    };
+    let Some(answer) = reply.and_then(|(_, b)| self::reply::<wire::RefsAnswer>(&b)) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "protected_refs_failed");
+    };
+    json(
+        status,
+        &serde_json::json!({
+            "owner": owner,
+            "name": name,
+            "default_ref": answer.default_ref,
+            "named_refs": answer.named_refs,
+        }),
+    )
 }
 
 async fn git(api: Arc<Api>, req: Request) -> Response {
