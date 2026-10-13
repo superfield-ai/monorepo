@@ -278,6 +278,7 @@ pub fn router(api: Arc<Api>) -> Router {
     let release = l.release.clone();
     let (m, n) = (l.clone(), l.clone());
     let (p1, p2, p3, p4, p5) = (l.clone(), l.clone(), l.clone(), l.clone(), l.clone());
+    let (c1, c2, c3, c4) = (l.clone(), l.clone(), l.clone(), l.clone());
     let (b1, b2) = (l.clone(), l);
     let (r1, r2, r3, r4) = (release.clone(), release.clone(), release.clone(), release);
     // The router takes the first match, so `/:address` comes after every fixed one-segment path.
@@ -312,6 +313,18 @@ pub fn router(api: Arc<Api>) -> Router {
         .get("/billing/:id", move |req| billing_page(p1.clone(), req))
         .post("/billing/:id/checkout", move |req| {
             billing_checkout(p2.clone(), req)
+        })
+        .post("/v1/billing/eligibility/challenges", move |req| {
+            credit(c1.clone(), req, "credit.device_challenge")
+        })
+        .post("/v1/billing/eligibility", move |req| {
+            credit(c2.clone(), req, "credit.decide")
+        })
+        .post("/v1/billing/advance", move |req| {
+            credit(c3.clone(), req, "credit.accept")
+        })
+        .get("/v1/billing/ledger", move |req| {
+            credit(c4.clone(), req, "credit.ledger")
         })
         .post("/v1/payments/notify", move |req| {
             payment_notice(p3.clone(), req)
@@ -1171,6 +1184,27 @@ fn worker_json(status: Option<(u16, String)>) -> Response {
         }
         None => worker_down(),
     }
+}
+
+/// The advance's agent routes (`credit.rs`): the device challenge, the anti-Sybil decision, acceptance, and
+/// the ledger view. Each needs an agent session. The worker answers JSON, passed through with its status.
+async fn credit(api: Arc<Api>, req: Request, op: &'static str) -> Response {
+    if let Some(denied) = require_scope(&api, &req, SCOPE_AGENT_SELF).await {
+        return denied;
+    }
+    let Some(sub) = req.ctx.claims.as_ref().map(|c| c.sub.clone()) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    let trace = trace_of(&req);
+    let Some(body) = read_text(req, 4096).await else {
+        return error(StatusCode::BAD_REQUEST, "body_too_large");
+    };
+    let ask = wire::Credit {
+        origin: api.origin.clone(),
+        agent: sub,
+        request: body,
+    };
+    worker_json(worker_call(&api, op, &ask, &trace).await)
 }
 
 /// `GET /billing/<id>`: what is owed, and one form that pays it plus any new prepaid balance.

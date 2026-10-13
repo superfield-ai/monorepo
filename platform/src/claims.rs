@@ -303,13 +303,16 @@ fn browser_submit(
         None => None,
     };
     Ok(match tenant {
-        Some(tenant_id) => answer(
-            200,
-            &BrowserRole {
-                pairing_address: address,
-                tenant_id,
-            },
-        ),
+        Some(tenant_id) => {
+            reg.record_browser_proof(&address)?;
+            answer(
+                200,
+                &BrowserRole {
+                    pairing_address: address,
+                    tenant_id,
+                },
+            )
+        }
         None => refuse(403, "no_role"),
     })
 }

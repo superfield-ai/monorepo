@@ -296,6 +296,18 @@ impl Registry {
         })
     }
 
+    /// Remember that the browser behind this pairing address proved possession of its key. The anti-Sybil
+    /// decision reads it as the browser signal (`credit.rs`).
+    pub fn record_browser_proof(&self, address: &str) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into browser_proofs (address) values ($1) on conflict do nothing",
+                &[Some(address)],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// The pairing address a browser-session challenge was issued for.
     pub fn browser_challenge_target(&self, challenge_id: &str) -> Result<Option<String>, PgError> {
         self.with(|c| {

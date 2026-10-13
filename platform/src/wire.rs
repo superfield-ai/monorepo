@@ -165,6 +165,16 @@ pub struct Admit {
     pub unit: String,
 }
 
+/// `credit.device_challenge`, `credit.decide`, `credit.accept`, and `credit.ledger`. `request` is the agent's
+/// body, as it sent it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credit {
+    pub origin: String,
+    pub agent: String,
+    pub request: String,
+}
+
 /// `billing.page`. `scopes` are the roles the browser session holds.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

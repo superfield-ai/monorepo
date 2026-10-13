@@ -3,6 +3,7 @@
 
 mod billing;
 mod claims;
+mod credit;
 mod discovery;
 mod edge;
 mod git_audit;

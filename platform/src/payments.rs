@@ -10,11 +10,11 @@
 //! bill. A row written before the tenant key still counts as its agent's tenant's ([`billing::TENANT_ROWS`]).
 //!
 //! **Admission** ([`admit`]) happens before work starts. A request is admitted while the balance plus the
-//! advance headroom is above zero. The advance is the next feature, so the headroom is zero today: a new
-//! principal pays before its first billable request. The request that crosses zero completes and is billed,
-//! so the balance may go negative. While it is not above zero, every billable request answers
-//! `402 Payment Required` with the amount owed and the billing page URL. [`billable`] wraps a unit of work in
-//! that rule and records its usage on completion.
+//! advance headroom is above zero. The headroom is an accepted advance while it is open (`credit.rs`), and
+//! zero for everyone else: a principal without one pays before its first billable request. The request that
+//! crosses zero completes and is billed, so the balance may go negative. While it is not above zero, every
+//! billable request answers `402 Payment Required` with the amount owed and the billing page URL.
+//! [`billable`] wraps a unit of work in that rule and records its usage on completion.
 //!
 //! **Checkout** ([`checkout`]) makes one payment of the amount owed plus any new prepaid amount, for example
 //! 10.01 owed plus 5.00 prepaid is one payment of 15.01. **Settlement** ([`apply_settlement`]) verifies the
@@ -293,10 +293,10 @@ pub fn balance(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<i6
         .ok_or_else(|| PaymentError::Invalid("the balance does not fit".into()))
 }
 
-/// How far below zero a principal may go before it must pay. The advance is the next feature
-/// (`platform-credit-eligibility`); until then nobody has one.
-pub fn advance_headroom(_c: &mut Connection, _tenant_id: &str, _currency: &str) -> Result<i64> {
-    Ok(0)
+/// How far below zero a principal may go before it must pay: its accepted advance while it is open, and
+/// zero for everyone else (`credit.rs`).
+pub fn advance_headroom(c: &mut Connection, tenant_id: &str, currency: &str) -> Result<i64> {
+    crate::credit::headroom(c, tenant_id, currency)
 }
 
 /// The `402 Payment Required` answer.
