@@ -354,10 +354,11 @@ mod tests {
         .await
         .expect("repo insert failed");
 
+        // sharp.episodes has no workspace_id in the master seed. The episode is scoped through its
+        // repo, which does carry one.
         let episode_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO sharp.episodes (workspace_id, repo_id, title) VALUES ($1, $2, $3) RETURNING id",
+            "INSERT INTO sharp.episodes (repo_id, title) VALUES ($1, $2) RETURNING id",
         )
-        .bind(workspace_id)
         .bind(repo_id)
         .bind("projection test episode")
         .fetch_one(pool)
