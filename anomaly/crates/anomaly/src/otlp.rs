@@ -253,8 +253,12 @@ fn key_value(key: &str, v: &Value) -> KeyValue {
     }
 }
 
+/// Entries are sorted by key. Whether `serde_json` keeps insertion order depends on a feature that other crates
+/// in a workspace build can switch on, so sorting keeps the export identical in every build.
 fn key_values(map: &Map<String, Value>) -> Vec<KeyValue> {
-    map.iter().map(|(k, v)| key_value(k, v)).collect()
+    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries.into_iter().map(|(k, v)| key_value(k, v)).collect()
 }
 
 /// An OTLP attribute list. An object becomes one entry per key. Anything else that is not null is kept whole
@@ -367,13 +371,33 @@ fn resource(r: &Value) -> Option<Resource> {
     })
 }
 
+/// The JSON text of a value with every object's keys sorted, so the group order does not depend on the build.
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let body: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), canonical(v)))
+                .collect();
+            format!("{{{}}}", body.join(","))
+        }
+        Value::Array(items) => {
+            let body: Vec<String> = items.iter().map(canonical).collect();
+            format!("[{}]", body.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Group rows by their resource, so each distinct resource becomes one `resource*` entry.
 fn by_resource<T>(items: &[T], resource: impl Fn(&T) -> &Value) -> Vec<(&Value, Vec<&T>)> {
     let mut groups: BTreeMap<String, (&Value, Vec<&T>)> = BTreeMap::new();
     for item in items {
         let r = resource(item);
         groups
-            .entry(r.to_string())
+            .entry(canonical(r))
             .or_insert_with(|| (r, Vec::new()))
             .1
             .push(item);
