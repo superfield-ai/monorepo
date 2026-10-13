@@ -109,6 +109,8 @@ struct Asked {
     sideband: bool,
     /// Set when the list could not be read to its end, so it may be incomplete.
     partial: bool,
+    /// A protocol v2 `command=ls-refs` request. It lists refs and moves no objects.
+    ls_refs: bool,
 }
 
 /// The most an edge refusal waits for its audit row. A slow audit store never holds a refusal longer.
@@ -253,6 +255,12 @@ impl Audit {
         };
         let (bytes, lines, complete) = read_prefix(recv, rest).await;
         i.asked = parse_request(i.op, &lines, complete);
+        // A protocol v2 ls-refs request is a ref advertisement in a POST. It moves no objects, so like the
+        // advertisement it is recorded only when refused.
+        if i.op == Op::Fetch && i.asked.ls_refs {
+            i.step = Step::Advertisement;
+            return Ok(bytes);
+        }
         let detail = i.detail("");
         i.write(i.op.attempt_action(), AuditResult::Allowed, detail)
             .await?;
@@ -423,6 +431,8 @@ async fn read_prefix(recv: &mut RecvStream, rest: Bytes) -> (Bytes, Vec<Vec<u8>>
                 at += bytes_consumed;
                 match line {
                     PacketLineRef::Data(d) => lines.push(d.to_vec()),
+                    // Protocol v2 puts a delimiter between the command's capabilities and its arguments.
+                    PacketLineRef::Delimiter => {}
                     _ => return (buf.freeze(), lines, true),
                 }
             }
@@ -462,6 +472,9 @@ fn parse_request(op: Op, lines: &[Vec<u8>], complete: bool) -> Asked {
             asked.sideband |= caps
                 .split(' ')
                 .any(|c| c == "side-band-64k" || c == "side-band");
+        }
+        if op == Op::Fetch && main == "command=ls-refs" {
+            asked.ls_refs = true;
         }
         let words: Vec<&str> = main.split(' ').collect();
         match (op, words.as_slice()) {
@@ -666,6 +679,21 @@ mod tests {
         let asked = parse_request(Op::Fetch, &split(&body), true);
         assert_eq!(asked.wants, [A, B]);
         assert!(!asked.partial);
+    }
+
+    #[test]
+    fn a_v2_fetch_names_its_wants_past_the_delimiter_and_ls_refs_is_told_apart() {
+        let lines = [
+            b"command=fetch\n".to_vec(),
+            b"object-format=sha1\n".to_vec(),
+            format!("want {A}\n").into_bytes(),
+            b"done\n".to_vec(),
+        ];
+        let asked = parse_request(Op::Fetch, &lines, true);
+        assert_eq!(asked.wants, [A]);
+        assert!(!asked.ls_refs);
+        let ls = parse_request(Op::Fetch, &[b"command=ls-refs\n".to_vec()], true);
+        assert!(ls.ls_refs);
     }
 
     fn sideband(inner: &[u8], progress: &[u8]) -> Vec<u8> {
