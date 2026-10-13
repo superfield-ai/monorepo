@@ -293,3 +293,15 @@ entries:
     - IMPL-TQ-RS-009
     - IMPL-WORKER-RS-002
     - IMPL-WORKER-RS-003
+- version: 14
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 2 rules modified
+    rules:
+    - IMPL-TEST-RS-013
+    - IMPL-TEST-RS-020
+  - action: deprecated
+    summary: 1 rules deprecated
+    rules:
+    - IMPL-TEST-RS-017

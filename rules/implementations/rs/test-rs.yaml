@@ -170,12 +170,15 @@ rules:
 
   - number: IMPL-TEST-RS-013
     hash: faad5634eb0a
-    name: testcontainers-postgres
+    name: ephemeral-postgres
     type: implementation
     description: >
-      Integration tests use testcontainers-rs to spawn ephemeral PostgreSQL
-      containers. Each test suite gets a fresh database on a random port.
-      Container is torn down unconditionally in Drop. No fixed DATABASE_URL.
+      Integration tests run against an ephemeral per-suite PostgreSQL
+      container on a random port, owned by the test harness. Each test suite
+      gets a fresh database. The harness tears the container down
+      unconditionally, including on panic. Tests never read a fixed
+      DATABASE_URL. Example (non-normative): testcontainers-rs or
+      melt_runtime::testpg meets this rule.
     links:
       - {target: 1b3bbdf1be70, rel: implements}   # TEST-P-001 prefer-real-systems
       - {target: 217845b40c8f, rel: implements}   # TEST-P-005 suite-independence
@@ -223,12 +226,12 @@ rules:
     name: testcontainers-dependency
     type: implementation
     description: >
-      testcontainers-rs is a Buy dependency: ephemeral Docker container
-      management for integration tests. Handles lifecycle, port mapping,
-      and cleanup.
+      DEPRECATED. Naming one container library as a Buy dependency is
+      superseded by IMPL-TEST-RS-013, which states the ephemeral Postgres
+      capability and leaves the harness to the app's framework.
     links:
       - {target: 1b3bbdf1be70, rel: implements}   # TEST-P-001 prefer-real-systems
-    deprecated: false
+    deprecated: true
 
   - number: IMPL-TEST-RS-018
     hash: 0a4a4dcc3c47
@@ -262,7 +265,7 @@ rules:
     type: implementation
     description: >
       Do not use mockall or mock traits for database or external service
-      testing. Use testcontainers for real PostgreSQL. Use recorded fixtures
+      testing. Use an ephemeral real PostgreSQL (IMPL-TEST-RS-013). Use recorded fixtures
       for external APIs. Rust's type system catches interface drift at compile
       time; mocks hide it at runtime.
     links:

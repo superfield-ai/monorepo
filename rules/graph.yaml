@@ -1083,7 +1083,7 @@ nodes:
   59a5a77cdac4: [IMPL-TEST-RS-010, local-ci-command-parity, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
   ab2dcc4ac8a1: [IMPL-TEST-RS-011, golden-fixture-recorder, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
   920d5e075748: [IMPL-TEST-RS-012, fixtures-are-files, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
-  faad5634eb0a: [IMPL-TEST-RS-013, testcontainers-postgres, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
+  faad5634eb0a: [IMPL-TEST-RS-013, ephemeral-postgres, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
   558f243e337e: [IMPL-TEST-RS-014, miri-for-unsafe, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
   5404c7da1990: [IMPL-TEST-RS-015, proptest-dependency, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
   da8a37dc326a: [IMPL-TEST-RS-016, playwright-dependency, implementation, IMPL-TEST-RS, implementations/rs/test-rs]
