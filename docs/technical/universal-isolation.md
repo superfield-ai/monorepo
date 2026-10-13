@@ -117,6 +117,8 @@ matter to the loop working at all:
   passed" converge, which is the property that makes a distributed plan's CI
   records worth merging across nodes at all.
 
+Backend alternatives to docker (fastenv) are surveyed in `docs/technical/ci-isolation-backends.md`. The recommendation there is to hold.
+
 ## Boundaries this does not cross
 
 - It does not confine the **plan store's own git plumbing**. Those are
