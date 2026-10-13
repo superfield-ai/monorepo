@@ -135,11 +135,10 @@ jobs:
         run: cargo run --quiet -p superfield -- migrate
 
       # ── Make the governed weights present OFFLINE (Mechanism A) ─────────────
-      # Restores the hf-hub cache tree keyed on models/embedding.lock, or on a
-      # miss does ONE online Embedder::new() populate, then asserts the exact
-      # refs/<rev> + snapshots/<full-sha>/ layout exists. Exports HF_HOME so the
-      # test steps below resolve weights cache-first with NO huggingface.co
-      # egress. A missing tree fails LOUDLY here (never silently skipped).
+      # Installs the weights in a local directory and checks them against
+      # models/embedding.sha256. Exports NEXUM_MODEL_DIR so the test steps
+      # below load them with no network call. A missing or mismatched file
+      # fails LOUDLY here (never silently skipped).
       - name: Provision governed embed weights (offline)
         uses: ./.github/actions/governed-embed-weights
 

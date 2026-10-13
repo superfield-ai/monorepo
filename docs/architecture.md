@@ -274,6 +274,22 @@ Rejected alternatives:
 | OpenAI `text-embedding-ada-002` (1536-dim) | Same objections as above.                                                                                                                              |
 | A larger local model (768+ dim)            | Re-embedding all existing Nexum corpora; larger index; no demonstrated retrieval gain for code/document block workloads.                               |
 
+### Model weights
+
+Nexum makes no network call to embed. It does not download weights at runtime. `hf-hub` is not a dependency.
+
+**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators run it once per host. CI runs it through the `governed-embed-weights` action. The download happens at install time, never at runtime.
+
+**How nexum finds them.** The `NEXUM_MODEL_DIR` environment variable names the directory. `Embedder::new()` reads the three files from it. An unset variable is an error. A missing file is an error. There is no fallback to the network.
+
+**How they are verified.** `models/embedding.sha256` pins each file by SHA-256. It is the one source of truth for the digests. It uses the `sha256sum` format.
+
+- Nexum compiles the manifest into the binary. It reads each file into memory. It hashes those bytes with the `sha2` crate. It refuses a file whose digest differs. It then builds the model from the same bytes it hashed. A file cannot change between the check and the load.
+- The install script checks the same manifest with `sha256sum --strict -c`. It fails if any file still differs after the fetch.
+- The CI action keys its cache on the manifest and the lockfile. A digest or revision change rotates the cache.
+
+**Changing the weights.** A new revision needs a superseding decision, as the standard above says. Update the revision in `models/embedding.lock`. Replace the digests in `models/embedding.sha256`. Re-embed every corpus.
+
 ### Vector column inventory
 
 Every vector column across all stores must match the governed standard. Current inventory:

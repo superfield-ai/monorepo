@@ -28,7 +28,7 @@ All Superfield components **must** embed text using:
 
 | Property          | Value                                                                                       |
 | ----------------- | ------------------------------------------------------------------------------------------- |
-| **Model**         | `sentence-transformers/all-MiniLM-L6-v2` (safetensors, via `hf-hub` + `candle`)             |
+| **Model**         | `sentence-transformers/all-MiniLM-L6-v2` (safetensors, local files + `candle`)              |
 | **Runtime**       | Rust (`crates/nexum/src/embed.rs`) — the sole shipping runtime _(see Amendment 2026-07-02)_ |
 | **HF revision**   | `c9745ed` — `sentence-transformers/all-MiniLM-L6-v2@c9745ed`                                |
 | **Dimensions**    | **384**                                                                                     |
@@ -51,7 +51,7 @@ ADR that also covers corpus re-embedding and schema migration.
   produces strong retrieval quality on document-block workloads.
 - 384 dimensions are small enough for low-latency HNSW queries while still
   capturing semantic nuance adequate for code/document retrieval.
-- Local inference (safetensors via `hf-hub` + `candle` in Rust; historically
+- Local inference (safetensors loaded from local files by `candle` in Rust; historically
   also ONNX in the retired JS prototype — see Amendment 2026-07-02) keeps all
   vector production inside the one-binary boundary — no external API key, no
   network call at inference time, no vendor lock-in.
@@ -101,8 +101,10 @@ pub const GOVERNED_DIM: usize = 384;
 
 ### Model checkpoint lockfile (`models/embedding.lock`)
 
-The canonical pinned revision is declared in `models/embedding.lock`. CI
-resolves the checkpoint using this file.
+The canonical pinned revision is declared in `models/embedding.lock`. The
+SHA-256 digest of each weight file is pinned in `models/embedding.sha256`.
+Nexum loads the files from `NEXUM_MODEL_DIR`. It refuses any file whose digest
+differs. See "Model weights" in `docs/architecture.md` _(Amendment 2026-10-10)_.
 
 ---
 
