@@ -97,17 +97,44 @@ const CRATES: [(&str, &str, &str, &[&str]); 5] = [
     ),
 ];
 
-/// Where an app outside the monorepo finds melt: a tagged git source, pinned in every melt dependency line.
+/// The commit on the monorepo trunk that `melt new` pins by default. Release tags for the melt group go through
+/// flowd (`forgectl release-tag`), so until one exists the default is an exact rev. Move it when melt changes.
+pub const DEFAULT_MELT_REV: &str = "2a27bd5c43a37fd25464b688f6633916141ebeb4";
+
+/// How a melt dependency line is pinned. Both forms are exact: a branch is never accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pin {
+    Rev(String),
+    Tag(String),
+}
+
+/// Where an app outside the monorepo finds melt: a git source pinned in every melt dependency line.
+/// Melt crates inherit version, edition, license and repository from the monorepo root, so they resolve only as git
+/// or path dependencies of a full checkout. They cannot be copied out or published to a registry (`docs/design/new.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeltSource {
     pub git: String,
-    pub tag: String,
+    pub pin: Pin,
+}
+
+impl MeltSource {
+    fn dependency(&self, name: &str) -> String {
+        let (key, value) = match &self.pin {
+            Pin::Rev(v) => ("rev", v),
+            Pin::Tag(v) => ("tag", v),
+        };
+        format!(
+            "{name} = {{ git = \"{}\", {key} = \"{value}\" }}\n",
+            self.git
+        )
+    }
 }
 
 impl Default for MeltSource {
     fn default() -> Self {
         MeltSource {
             git: "https://github.com/superfield-ai/monorepo".into(),
-            tag: format!("melt-v{}", env!("CARGO_PKG_VERSION")),
+            pin: Pin::Rev(DEFAULT_MELT_REV.into()),
         }
     }
 }
@@ -147,7 +174,7 @@ pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
         root,
         "Cargo.toml",
         &format!(
-            "[workspace]\nmembers = [{}]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\nversion = \"0.1.0\"\n\n[profile.release]\nlto = true\ncodegen-units = 1\n",
+            "[workspace]\nmembers = [{}]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\nversion = \"0.1.0\"\npublish = false\n\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n\n[profile.release]\nlto = true\ncodegen-units = 1\n",
             members.join(", ")
         ),
     )?;
@@ -165,13 +192,8 @@ pub fn generate(root: &Path, name: &str, melt: &MeltSource) -> io::Result<()> {
             root,
             &format!("crates/{c}/Cargo.toml"),
             &format!(
-                "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\n{}",
-                deps.iter()
-                    .map(|d| format!(
-                        "{d} = {{ git = \"{}\", tag = \"{}\" }}\n",
-                        melt.git, melt.tag
-                    ))
-                    .collect::<String>()
+                "[package]\nname = \"{pkg}\"\nversion.workspace = true\nedition.workspace = true\npublish.workspace = true\n\n[lints]\nworkspace = true\n\n[dependencies]\n{}",
+                deps.iter().map(|d| melt.dependency(d)).collect::<String>()
             ),
         )?;
         let guard = match target {
@@ -259,6 +281,45 @@ mod tests {
         assert_eq!(crate::ledger::parse(&ledger).unwrap().len(), 1372);
         crate::runbook::validate_file(&root.join("runbooks/upgrade.yaml")).unwrap();
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn manifests_pin_forbid_unsafe_and_never_publish() {
+        let root = scratch("manifest").join("demo");
+        generate(&root, "demo", &MeltSource::default()).unwrap();
+        let ws = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(ws.contains("unsafe_code = \"forbid\"") && ws.contains("publish = false"));
+        let core = fs::read_to_string(root.join("crates/core/Cargo.toml")).unwrap();
+        assert!(core.contains(&format!("rev = \"{DEFAULT_MELT_REV}\"")));
+        assert!(core.contains("[lints]\nworkspace = true"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// The default pin must name a commit that is public. Outside a git checkout there is nothing to ask.
+    #[test]
+    fn default_rev_is_on_the_trunk() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(here)
+                .args(args)
+                .output()
+        };
+        if !git(&["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let known = git(&["cat-file", "-e", &format!("{DEFAULT_MELT_REV}^{{commit}}")]).unwrap();
+        assert!(
+            known.status.success(),
+            "default rev {DEFAULT_MELT_REV} is not in this repository"
+        );
+        for trunk in ["origin/main", "main"] {
+            let o = git(&["merge-base", "--is-ancestor", DEFAULT_MELT_REV, trunk]).unwrap();
+            if o.status.success() {
+                return;
+            }
+        }
+        panic!("default rev {DEFAULT_MELT_REV} is not an ancestor of the trunk");
     }
 
     #[test]

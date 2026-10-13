@@ -699,7 +699,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("melt-arch-gen-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let app = root.join("demo");
-        crate::new::generate(&app, "demo").unwrap();
+        crate::new::generate(&app, "demo", &crate::new::MeltSource::default()).unwrap();
         assert_eq!(check_all(&app), Vec::<String>::new());
         let _ = fs::remove_dir_all(&root);
     }

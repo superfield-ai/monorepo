@@ -69,6 +69,7 @@ fn main() -> ExitCode {
             }) {
                 Ok(()) => {
                     println!("created {name}");
+                    lock_new_app(Path::new(name));
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -290,10 +291,30 @@ fn new_source(rest: &[String]) -> Result<new::MeltSource, String> {
     while let Some(flag) = it.next() {
         let slot = match flag.as_str() {
             "--melt-git" => &mut melt.git,
-            "--melt-tag" => &mut melt.tag,
+            "--melt-tag" | "--melt-rev" => {
+                let value = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
+                melt.pin = if flag == "--melt-tag" {
+                    new::Pin::Tag(value)
+                } else {
+                    new::Pin::Rev(value)
+                };
+                continue;
+            }
             other => return Err(format!("unknown option for melt new: {other}")),
         };
         *slot = it.next().cloned().ok_or(format!("{flag} needs a value"))?;
     }
     Ok(melt)
+}
+
+/// Writes `Cargo.lock` so `cargo build --locked` works on a fresh app. A failure is a warning, never a failed scaffold.
+fn lock_new_app(root: &Path) {
+    let ok = std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("warning: could not write Cargo.lock; run `cargo generate-lockfile` in the new app before a --locked build");
+    }
 }
