@@ -209,15 +209,21 @@ rules:
     name: tooling-runs-unprivileged-by-default
     type: principle
     description: >
-      Superfield tooling never uses root by default. Every tool, daemon, CI runner, test
-      harness, and install script runs as the invoking user, in that user's namespaces: user
-      namespaces, the user's systemd-delegated cgroup subtree, and the user's HOME and XDG paths
-      for config, state, cache, and logs. Root is allowed only as an explicit opt-in that names
-      why it is needed. The scope is tooling and developer hosts. The one-time bootstrap of a
-      production host (DEPLOY-P-019) is a named opt-in: it needs root to install the orchestrator
-      and create dedicated non-root service accounts, and DEPLOY-P-019 and DEPLOY-C-038 keep every
-      long-running service off root after it. A rule that mandates a system path (/etc, /var), a
-      system-wide service, or root without that opt-in conflicts with this principle.
+      Superfield tooling never uses root by default, and it works on a stock host with zero
+      admin setup. Every tool, daemon, CI runner, test harness, and install script runs as the
+      invoking user, with the user's HOME and XDG paths for config, state, cache, and logs. It
+      needs no sudo, no setuid helper (such as newuidmap), no subuid or subgid range, no LSM
+      profile change, and no membership in the docker group. The unprivileged baseline is
+      plain processes with no_new_privs, seccomp filters, Landlock rules for files and
+      network, and the user's delegated cgroup subtree. User namespaces are an optional tier:
+      a stock host such as Ubuntu 24.04 refuses them to ordinary binaries, so tooling detects
+      the refusal and keeps working on the baseline. Root or any admin path is allowed only as
+      an explicit opt-in that names why it is needed. The scope is tooling and developer
+      hosts. The one-time bootstrap of a production host (DEPLOY-P-019) is a named opt-in: it
+      needs root to install the orchestrator and create dedicated non-root service accounts,
+      and DEPLOY-P-019 and DEPLOY-C-038 keep every long-running service off root after it. A
+      rule that mandates a system path (/etc, /var), a system-wide service, root, or any admin
+      setup step without that opt-in conflicts with this principle.
     links:
       - {target: 0fa329015368, rel: refines}   # ARCH-P-001 boundaries-are-physical
       - {target: c4b55c6bb7a0, rel: refines}   # ARCH-P-005 simplicity-scales

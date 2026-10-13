@@ -456,3 +456,12 @@ entries:
     - TEST-C-002
     - TEST-C-005
     - UX-C-017
+- version: 26
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - ARCH-P-006
+    - ENV-C-029
+    - IMPL-ENV-RS-015
