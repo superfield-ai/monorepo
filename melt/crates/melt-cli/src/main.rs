@@ -64,9 +64,9 @@ fn main() -> ExitCode {
             }
         }
         Some("new") => match args.get(1) {
-            Some(name) if new::valid_name(name) => match new_source(&args[2..])
-                .and_then(|melt| new::generate(Path::new(name), name, &melt).map_err(|e| e.to_string()))
-            {
+            Some(name) if new::valid_name(name) => match new_source(&args[2..]).and_then(|melt| {
+                new::generate(Path::new(name), name, &melt).map_err(|e| e.to_string())
+            }) {
                 Ok(()) => {
                     println!("created {name}");
                     ExitCode::SUCCESS
