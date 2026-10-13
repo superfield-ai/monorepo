@@ -425,7 +425,7 @@ pub(crate) async fn create_as(
     if !valid_component(name) || !(owner.is_empty() || valid_component(owner)) {
         return (400, String::new());
     }
-    let space = match space_of(config, &principal).await {
+    let space = match space_of(config, principal).await {
         Ok(Some(space)) => space,
         Ok(None) => return (404, String::new()),
         Err(()) => return (500, String::new()),
