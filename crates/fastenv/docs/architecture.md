@@ -463,12 +463,9 @@ starting anything.
 
 ### FastenvManifest consumer contract
 
-`deployment::FastenvManifest` (Rust) is the consumer-side mirror of the
-**engine-agnostic** `FastenvManifest` emitted by
-`packages/control-core/fastenv-translate.ts` (which translates Kubernetes
-manifests / docker-compose into the engine-agnostic spec). **That TypeScript
-artifact is the source of truth for the wire shape**; the Rust types are kept in
-sync field-for-field, and both sides have JSON round-trip / contract tests. The
+`deployment::FastenvManifest` (Rust) is the only definition of the
+**engine-agnostic** wire shape. The TypeScript emitter that translated
+Kubernetes manifests into this spec was deleted with the `packages/*` tree. The
 `Workload` fields the supervisor reads: `name`, `image`, `command`, `env`,
 `stateful`, and an optional `health` probe.
 
@@ -479,16 +476,13 @@ sync field-for-field, and both sides have JSON round-trip / contract tests. The
 | readiness / liveness probe         | `HealthProbe` consumed by the `doctor` readiness surface         |
 | StatefulSet (Postgres)             | `Workload` with `stateful: true` (start-before / stop-after app) |
 
-### Backend selector wiring (TypeScript)
+### Deploy path
 
-The deploy path coexists with k3s until parity. `runDeployCommand`
-(`packages/core/commands/deploy.ts`) takes a `backend: "k3s" | "fastenv"`
-option (default `k3s`; CLI flag `superfield deploy --backend fastenv`). On the
-fastenv backend it: translates `deploy/base/*.yaml` into a `FastenvManifest`,
-runs `fastenv doctor` for provision, and `fastenv up --manifest … --health-gate`
-for deploy + readiness. The recorded command trace contains **only `fastenv`
-commands** — no kubectl/docker/k3d (issue #660 criterion 4), covered by
-`packages/core/tests/integration/deploy-fastenv-backend.integration.test.ts`.
+fastenv is the only deploy backend. There is no k3s backend. The TypeScript
+selector that offered one was deleted with the `packages/*` tree. A deploy runs
+`fastenv doctor` to provision. Then it runs `fastenv up --manifest …
+--health-gate` to deploy and wait for readiness. It runs no kubectl, k3d, or
+docker command (issue #660 criterion 4).
 
 ### Open questions / future work
 

@@ -1,0 +1,16 @@
+# Regenerates anomaly's OTLP message types from the vendored .proto files with prost-build.
+# It is its own workspace. prost-build never enters the monorepo's Cargo.lock or any product's tree.
+# Run it from the repository root: cargo run --manifest-path anomaly/tools/gen-otlp-proto/Cargo.toml
+[package]
+name = "anomaly-gen-otlp-proto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The same prost line as anomaly's runtime `prost`. `cleanup-markdown` turns proto comments into rustdoc that
+# never runs as a doc test, as opentelemetry-proto does. prost-build needs `protoc` on PATH or in PROTOC.
+prost-build = { version = "=0.14.4", features = ["cleanup-markdown"] }

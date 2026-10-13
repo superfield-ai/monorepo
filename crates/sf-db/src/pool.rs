@@ -2,8 +2,8 @@
 //!
 //! All component crates call [`connect`] once at startup and retain the returned
 //! [`sqlx::PgPool`].  Per-request, callers use [`acquire_workspace`] to obtain a
-//! connection with the workspace (principal) context already set via
-//! `SELECT set_config('app.current_principal_id', '<id>', false)` so that
+//! transaction with the workspace (principal) context already set via
+//! `SELECT set_config('app.current_principal_id', '<id>', true)` inside a transaction so that
 //! per-schema RLS policies can fire correctly. `set_config` is used instead of
 //! `SET LOCAL ... = $1` because Postgres's `SET` statement does not accept
 //! bind parameters for its value.
@@ -11,7 +11,7 @@
 //! See `docs/architecture.md` §RLS policies are scoped per schema.
 
 use crate::config::DbConfig;
-use sqlx::{pool::PoolConnection, postgres::PgPoolOptions, PgPool, Postgres};
+use sqlx::{pool::PoolConnection, postgres::PgPoolOptions, PgPool, Postgres, Transaction};
 use thiserror::Error;
 
 /// Errors that can occur when acquiring a workspace-context connection.
@@ -39,37 +39,19 @@ pub async fn connect(cfg: &DbConfig) -> Result<PgPool, sqlx::Error> {
         .await
 }
 
-/// Acquire a [`PoolConnection<Postgres>`] with workspace context applied.
+/// Begin a transaction on a pooled connection with workspace context applied.
 ///
-/// After taking a connection from the pool, this function runs:
+/// The transaction runs:
 ///
 /// ```sql
-/// SELECT set_config('app.current_principal_id', '<principal_id>', false);
+/// SELECT set_config('app.current_principal_id', '<principal_id>', true);
 /// ```
 ///
-/// This makes the principal identity available to RLS policies via
-/// `current_setting('app.current_principal_id')` for the lifetime of this
-/// pooled *connection* (the third `set_config` argument, `false`, scopes the
-/// setting to the session rather than to a transaction). A transaction-scoped
-/// (`true` / `SET LOCAL`-equivalent) setting would revert as soon as the
-/// `set_config` call's own implicit statement transaction completes — since
-/// this function issues `set_config` as a standalone statement with no
-/// surrounding transaction, that would silently discard the context before
-/// the caller ever gets to use it. Session scoping is the fix: it survives
-/// until this connection sets a different value or is dropped.
-///
-/// Because the setting lives on the physical connection, callers must not
-/// hand this connection back to the pool and then rely on
-/// `app.current_principal_id` still being set on a *different* connection
-/// acquired later — always re-derive workspace context via
-/// [`acquire_workspace`] (or [`acquire_with_workspace_id`]) per logical unit
-/// of work.
-///
-/// # Arguments
-///
-/// * `pool` — the shared pool obtained from [`connect`].
-/// * `principal_id` — the workspace / principal UUID to set.  Pass an empty
-///   string to clear the context (useful in tests).
+/// The third argument, `true`, scopes the setting to the transaction. It
+/// ends on commit, on rollback, or when the returned transaction is dropped.
+/// No session-level setting is made, so the next borrower of the same pooled
+/// connection never inherits this caller's principal. Run the caller's
+/// queries on the returned transaction so RLS policies can read the setting.
 ///
 /// # Errors
 ///
@@ -78,13 +60,13 @@ pub async fn connect(cfg: &DbConfig) -> Result<PgPool, sqlx::Error> {
 pub async fn acquire_workspace(
     pool: &PgPool,
     principal_id: &str,
-) -> Result<PoolConnection<Postgres>, PoolError> {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("SELECT set_config('app.current_principal_id', $1, false)")
+) -> Result<Transaction<'static, Postgres>, PoolError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.current_principal_id', $1, true)")
         .bind(principal_id)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
-    Ok(conn)
+    Ok(tx)
 }
 
 /// Acquire a [`PoolConnection<Postgres>`] with both the workspace identity and
@@ -204,15 +186,48 @@ mod tests {
             .await
             .expect("acquire_workspace failed");
 
-        // Read on the SAME connection acquire_workspace returned: the setting
-        // is session-scoped (see acquire_workspace's doc comment), so it is
-        // visible to any subsequent statement on this connection without
-        // needing an explicit wrapping transaction.
         let row: (String,) = sqlx::query_as("SELECT current_setting('app.current_principal_id')")
             .fetch_one(&mut *conn)
             .await
             .expect("current_setting query failed");
 
         assert_eq!(row.0, principal_id);
+    }
+
+    /// Integration test: the principal does not leak to the next borrower.
+    ///
+    /// A one-connection pool forces the second borrow to reuse the physical
+    /// connection the first caller used.
+    #[tokio::test]
+    #[ignore = "integration: requires DATABASE_URL"]
+    async fn acquire_workspace_does_not_leak_principal_to_next_borrower() {
+        let cfg = DbConfig::from_env().expect("DATABASE_URL must be set for integration tests");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&cfg.database_url)
+            .await
+            .expect("pool creation failed");
+
+        // Handler-style use: borrow, query, drop.
+        {
+            let mut tx = acquire_workspace(&pool, "leaky-principal")
+                .await
+                .expect("acquire_workspace failed");
+            let row: (String,) =
+                sqlx::query_as("SELECT current_setting('app.current_principal_id')")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .expect("current_setting query failed");
+            assert_eq!(row.0, "leaky-principal");
+        }
+
+        let mut next = pool.acquire().await.expect("second acquire failed");
+        let row: (String,) = sqlx::query_as(
+            "SELECT coalesce(current_setting('app.current_principal_id', true), '')",
+        )
+        .fetch_one(&mut *next)
+        .await
+        .expect("current_setting query failed");
+        assert_eq!(row.0, "");
     }
 }

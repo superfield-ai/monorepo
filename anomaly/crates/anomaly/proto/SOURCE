@@ -1,0 +1,6 @@
+The .proto files under opentelemetry/ are copied unchanged from
+https://github.com/open-telemetry/opentelemetry-proto at commit ca839c51f706f5d53bfb46f06c3e90c3af3a52c6.
+opentelemetry-proto 0.33.0 (opentelemetry-rust commit 19833847) generated its types from that commit.
+They are Apache-2.0. Each file keeps its license header. LICENSE-APACHE at the repository root holds the text.
+SHA256SUMS pins them and the Rust files generated from them.
+anomaly/scripts/otlp-proto.sh regenerates the Rust files and checks the pins.

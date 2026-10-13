@@ -70,12 +70,13 @@ assert_match "non-stream /analytics/check-runs?sha= route documented" \
 assert_match "cluster events continuous health poller documented" \
   "continuous health poller|continuous poller|run_cluster_status_poller" "$ARCH"
 
-# 3. RLS paragraph names the k3s/TS-migrator track AND states the appliance
-#    runner now applies/enforces it (issue #710 landed).
-assert_match "RLS paragraph references k3s/migrator track" \
-  "migrator|k3s" "$ARCH"
+# 3. RLS paragraph names the master seed as the one place the policies live
+#    AND states the appliance runner now enforces them (issue #710 landed).
+#    The k3s/TS-migrator track was deleted with packages/*.
+assert_match "RLS paragraph names the master seed" \
+  "workspace-isolation section of the master seed" "$ARCH"
 assert_match "RLS paragraph states appliance now enforces it" \
-  "enforced on both deployment tracks|appliance .*(now denied|now applies|now enforced)|now denied by the database" \
+  "appliance .*(now denied|now applies|now enforced)|now denied by the database" \
   "$ARCH"
 
 # 3b. RLS must NOT carry a bare unqualified "not yet implemented".

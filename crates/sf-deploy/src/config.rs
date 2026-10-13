@@ -13,22 +13,52 @@
 //! | `host`     | for SSH  | Hostname or IP of the remote host                |
 //! | `user`     | for SSH  | SSH login user                                   |
 //! | `dest_dir` | for SSH  | Remote directory where the artefact is placed    |
-//! | `namespace`| for k8s  | Kubernetes namespace                             |
-//! | `image`    | for k8s  | OCI image reference to deploy                    |
+//!
+//! Superfield does not target Kubernetes. A config whose `kind` is
+//! `"kubernetes"` is refused when it is parsed. See the buy-versus-build
+//! procedure in `docs/engineering-strategy.md` section 3, step 6.
 
 use crate::DeployError;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The type of target that will receive the build.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
     /// Ship via SSH (scp + remote exec). Used for bare-metal and VPS targets.
     Ssh,
-    /// Deploy a container image to a Kubernetes cluster via `kubectl`.
-    Kubernetes,
     /// In-memory stub used in integration tests — no real I/O.
     Stub,
+}
+
+impl TargetKind {
+    /// The `kind` values a target config may name.
+    pub const SUPPORTED: &'static [&'static str] = &["ssh", "stub"];
+
+    /// Parse a `kind` value. Any value outside [`TargetKind::SUPPORTED`] is
+    /// refused with a message that lists the supported targets.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let supported = Self::SUPPORTED.join(", ");
+        match value {
+            "ssh" => Ok(Self::Ssh),
+            "stub" => Ok(Self::Stub),
+            "kubernetes" => Err(format!(
+                "target kind 'kubernetes' is not supported. \
+                 Superfield does not target Kubernetes. \
+                 Supported targets: {supported}."
+            )),
+            other => Err(format!(
+                "target kind '{other}' is not supported. Supported targets: {supported}."
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TargetKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Full configuration for a single deploy target.
@@ -48,13 +78,6 @@ pub struct TargetConfig {
     pub user: Option<String>,
     /// Remote destination directory (required for [`TargetKind::Ssh`]).
     pub dest_dir: Option<String>,
-
-    // Kubernetes-specific fields.
-    /// Kubernetes namespace (required for [`TargetKind::Kubernetes`]).
-    pub namespace: Option<String>,
-    /// OCI image reference, e.g. `"ghcr.io/superfield-ai/superfield:0.1.0"`
-    /// (required for [`TargetKind::Kubernetes`]).
-    pub image: Option<String>,
 }
 
 impl TargetConfig {
@@ -66,8 +89,6 @@ impl TargetConfig {
             host: None,
             user: None,
             dest_dir: None,
-            namespace: None,
-            image: None,
         }
     }
 
@@ -88,10 +109,6 @@ impl TargetConfig {
                 require_field(&self.host, "host", &self.name)?;
                 require_field(&self.user, "user", &self.name)?;
                 require_field(&self.dest_dir, "dest_dir", &self.name)?;
-            }
-            TargetKind::Kubernetes => {
-                require_field(&self.namespace, "namespace", &self.name)?;
-                require_field(&self.image, "image", &self.name)?;
             }
             TargetKind::Stub => {
                 // Stub requires no extra fields — used in tests.
@@ -136,20 +153,6 @@ mod tests {
             host: host.map(str::to_string),
             user: user.map(str::to_string),
             dest_dir: dest_dir.map(str::to_string),
-            namespace: None,
-            image: None,
-        }
-    }
-
-    fn k8s_config(name: &str, namespace: Option<&str>, image: Option<&str>) -> TargetConfig {
-        TargetConfig {
-            name: name.to_string(),
-            kind: TargetKind::Kubernetes,
-            host: None,
-            user: None,
-            dest_dir: None,
-            namespace: namespace.map(str::to_string),
-            image: image.map(str::to_string),
         }
     }
 
@@ -210,33 +213,29 @@ mod tests {
     }
 
     #[test]
-    fn k8s_all_fields_ok() {
-        k8s_config(
-            "staging",
-            Some("default"),
-            Some("ghcr.io/superfield-ai/superfield:0.1.0"),
-        )
-        .validate()
-        .unwrap();
+    fn supported_kinds_parse() {
+        for kind in TargetKind::SUPPORTED {
+            let parsed: TargetKind = serde_json::from_str(&format!("\"{kind}\"")).unwrap();
+            assert_eq!(
+                serde_json::to_string(&parsed).unwrap(),
+                format!("\"{kind}\"")
+            );
+        }
     }
 
     #[test]
-    fn k8s_missing_namespace_fails() {
-        let err = k8s_config(
-            "staging",
-            None,
-            Some("ghcr.io/superfield-ai/superfield:0.1.0"),
-        )
-        .validate()
-        .unwrap_err();
-        assert!(matches!(err, DeployError::InvalidConfig(_)));
+    fn kubernetes_kind_is_refused() {
+        let err = serde_json::from_str::<TargetKind>("\"kubernetes\"").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("'kubernetes' is not supported"), "{msg}");
+        assert!(msg.contains("Supported targets: ssh, stub"), "{msg}");
     }
 
     #[test]
-    fn k8s_missing_image_fails() {
-        let err = k8s_config("staging", Some("default"), None)
-            .validate()
-            .unwrap_err();
-        assert!(matches!(err, DeployError::InvalidConfig(_)));
+    fn unknown_kind_is_refused() {
+        let err = serde_json::from_str::<TargetKind>("\"nomad\"").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("'nomad' is not supported"), "{msg}");
+        assert!(msg.contains("Supported targets: ssh, stub"), "{msg}");
     }
 }

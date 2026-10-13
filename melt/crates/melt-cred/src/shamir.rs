@@ -16,6 +16,7 @@ use base64::Engine;
 use blahaj::{Share, Sharks};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub const MAX_SECRET: usize = 4096;
@@ -64,6 +65,11 @@ pub(crate) fn check_of(body: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Whether a recovered tag equals the verifier, compared in constant time. A different length is refused.
+fn tag_matches(tag: &[u8], expected: &[u8]) -> bool {
+    bool::from(tag.ct_eq(expected))
 }
 
 fn verifier(secret: &[u8]) -> [u8; VERIFIER] {
@@ -206,7 +212,7 @@ pub fn recover(texts: &[&str]) -> Result<Zeroizing<Vec<u8>>, ShamirError> {
     if parsed.iter().any(|p| {
         distinct
             .iter()
-            .any(|d| d.index == p.index && *d.data != *p.data)
+            .any(|d| d.index == p.index && !bool::from(d.data.as_slice().ct_eq(p.data.as_slice())))
     }) {
         return Err(ShamirError::WrongSecret);
     }
@@ -230,7 +236,7 @@ pub fn recover(texts: &[&str]) -> Result<Zeroizing<Vec<u8>>, ShamirError> {
         if let Ok(payload) = Sharks(threshold).recover(&subset) {
             let payload = Zeroizing::new(payload);
             let (secret, tag) = payload.split_at(payload.len() - VERIFIER);
-            if tag == verifier(secret) {
+            if tag_matches(tag, &verifier(secret)) {
                 return Ok(Zeroizing::new(secret.to_vec()));
             }
         }
@@ -415,6 +421,15 @@ mod tests {
             recover(&[a[0].as_str(), d[1].as_str()]).unwrap_err(),
             ShamirError::Mixed
         );
+    }
+
+    #[test]
+    fn the_verifier_tag_must_match_exactly() {
+        let good = verifier(b"secret");
+        assert!(tag_matches(&good, &verifier(b"secret")));
+        assert!(!tag_matches(&verifier(b"secreT"), &good));
+        assert!(!tag_matches(&good[..VERIFIER - 1], &good));
+        assert!(!tag_matches(&[], &good));
     }
 
     #[test]
