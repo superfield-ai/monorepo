@@ -17,7 +17,6 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
-sha1 = { workspace = true }
 hex = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
@@ -28,6 +27,17 @@ tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 # Temporary worktrees / scratch dirs for merge and cargo-check gating.
 tempfile = { workspace = true }
+# The Git codec is bought, not hand-written (docs/git-interop.md, "The Git codec").
+# gix-hash computes object ids with collision-detecting SHA-1 (sha1dc).
+# gix-object encodes and decodes objects. gix-pack reads packs, indexes, and deltas.
+# Default features are off. That drops pack generation and streaming input.
+# gix-actor parses and writes signature lines. gix-zlib is the inflater gix-pack takes.
+# pack-cache-lru-dynamic caches delta bases so long delta chains decode once.
+gix-actor = "0.44"
+gix-hash = { version = "0.28", features = ["sha1", "sha256"] }
+gix-object = { version = "0.66", features = ["sha1", "sha256"] }
+gix-pack = { version = "0.76", default-features = false, features = ["sha1", "sha256", "pack-cache-lru-dynamic"] }
+gix-zlib = "0.3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }

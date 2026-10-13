@@ -101,14 +101,18 @@ pub async fn store(
 ///
 /// # Errors
 ///
-/// Returns [`SharpError::Db`] on a database error.
+/// Returns [`SharpError::Db`] on a database error, or
+/// [`SharpError::GitInterop`] if the hasher refuses the payload.
 pub async fn store_canonical(
     pool: &PgPool,
     repo_id: Uuid,
     kind: ObjectKind,
     payload: &[u8],
 ) -> Result<String, SharpError> {
-    let id = id_hex(&hash_object(kind, payload, HashAlgo::Sha256));
+    let id = id_hex(
+        &hash_object(kind, payload, HashAlgo::Sha256)
+            .map_err(|e| SharpError::GitInterop(e.to_string()))?,
+    );
     // `sharp.objects.object_type` mirrors Git's keywords. Tags are not produced
     // by the worktree paths; map defensively to "commit".
     let object_type = match kind {
