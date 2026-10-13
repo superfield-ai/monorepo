@@ -18,6 +18,9 @@ pub use table::{
     natural_cmp, next_sort, sort_order, SortDirection, SortKey, SortMode, TableColumn, TableModel,
     TableResponse, TableState, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT,
 };
+#[path = "detail.rs"]
+mod detail;
+pub use detail::{KeyValueEntry, TimelineEntry};
 
 /// Persistent scroll state for a single scroll container, keyed by widget ID.
 #[derive(Clone, Debug)]
@@ -139,6 +142,17 @@ impl Layout {
             width,
             spacing: 10.0,
             stack: Vec::new(),
+        }
+    }
+
+    /// Width the next rect would get, without advancing the cursor.
+    fn peek_width(&self) -> f32 {
+        match self.stack.last() {
+            Some(ctx) => match ctx.direction {
+                LayoutDirection::Vertical => ctx.width,
+                LayoutDirection::Horizontal => Self::compute_slot(ctx, ctx.child_index).1,
+            },
+            None => self.width,
         }
     }
 
