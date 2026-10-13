@@ -598,7 +598,7 @@ async fn run_backend(
     let reaper = tokio::spawn(async move {
         tokio::select! {
             status = child.wait() => status,
-            _ = killed => {
+            Ok(()) = killed => {
                 let _ = child.kill().await;
                 child.wait().await
             }

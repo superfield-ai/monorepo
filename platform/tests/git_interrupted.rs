@@ -850,10 +850,14 @@ impl Env {
         let out = fetch(&self.token, &client, &relay.url(&name));
         let case = format!("{breaker:?} break of a fetch at {at:?}");
         assert!(relay.fired(), "{case}: the transfer ended before the break");
-        assert!(
-            !out.status.success(),
-            "{case}: the client must see the break"
-        );
+        // A protocol v2 client stops reading at the flush packet that ends its answer. A break that only
+        // withholds the chunk terminator after that packet may go unseen. The client then has every byte.
+        if !matches!(at, At::ResponseEnd(_)) {
+            assert!(
+                !out.status.success(),
+                "{case}: the client must see the break"
+            );
+        }
         self.recover(breaker);
         wait_quiet(&repo);
         assert_eq!(
