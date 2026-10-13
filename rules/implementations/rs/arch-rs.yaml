@@ -35,37 +35,39 @@ rules:
 
   - number: IMPL-ARCH-RS-003
     hash: bffe43fc9da6
-    name: leptos-wasm-ui-framework
+    name: wasm-ui-framework
     type: implementation
     description: >
-      Leptos is the UI framework for browser-side rendering via WASM. Fine-grained
-      reactivity with server-side rendering and hydration support. No React,
-      Yew, or Dioxus. Leptos compiles to WASM with minimal binary size and
-      streaming HTML rendering for first-paint performance on mobile PWAs.
+      The browser UI is rendered from Rust compiled to WASM by the framework
+      the app builds on (see IMPL-ARCH-RS-029; melt for melt apps). The
+      framework must give fine-grained reactivity and small WASM binaries for
+      first-paint performance on mobile PWAs. No JavaScript UI framework such
+      as React.
     links:
       - {target: ebad74d6a752, rel: implements}   # ARCH-A-001 monorepo-collocated-packages
     deprecated: false
 
   - number: IMPL-ARCH-RS-004
     hash: 687e6a91f564
-    name: tailwind-css-styling
+    name: single-styling-approach
     type: implementation
     description: >
-      Tailwind CSS (vanilla, no pre/post processors) is the only styling
-      approach. Integrated via Trunk or cargo-leptos build pipeline. No
-      CSS-in-Rust, Sass, or runtime CSS generation.
+      One styling approach is used across the app, supplied by the framework
+      the app builds on (see IMPL-ARCH-RS-029). Styles come from shared design
+      tokens, with no pre/post processors, CSS-in-Rust, Sass, or runtime CSS
+      generation unless the framework itself provides them.
     links:
       - {target: ebad74d6a752, rel: implements}   # ARCH-A-001 monorepo-collocated-packages
     deprecated: false
 
   - number: IMPL-ARCH-RS-005
     hash: 183dbc92e50b
-    name: leptos-signals-state-management
+    name: framework-reactive-state-management
     type: implementation
     description: >
-      State management uses Leptos signals and derived signals only. No
-      external state management library. Signals provide fine-grained
-      reactivity without virtual DOM diffing overhead.
+      Client state management uses the reactive primitives of the framework
+      the app builds on (see IMPL-ARCH-RS-029). No external state management
+      library. Fine-grained reactivity avoids virtual DOM diffing overhead.
     links:
       - {target: c4b55c6bb7a0, rel: implements}   # ARCH-P-005 simplicity-scales
     deprecated: false
@@ -98,8 +100,8 @@ rules:
     name: rest-api-style
     type: implementation
     description: >
-      REST is the API style for all business integrations. Axum handles HTTP
-      routing with typed extractors and responses. No GraphQL or gRPC unless
+      REST is the API style for all business integrations. The app's HTTP
+      server framework handles routing with typed extractors and responses. No GraphQL or gRPC unless
       the product requires massive concurrency or sub-second real-time.
     links:
       - {target: 4211a13461f0, rel: implements}   # ARCH-D-004 type-safe-api-contracts
@@ -107,12 +109,13 @@ rules:
 
   - number: IMPL-ARCH-RS-009
     hash: 20f2a701e5c8
-    name: axum-http-server
+    name: typed-http-server
     type: implementation
     description: >
-      Axum is the HTTP server framework, built on Tokio and Hyper. Type-safe
-      extractors, middleware via tower, and compile-time route validation.
-      No Actix, Rocket, or Warp.
+      The HTTP server framework is the one the app builds on (see
+      IMPL-ARCH-RS-029; melt apps use wham). It runs on Tokio and gives
+      type-safe extractors, middleware, and compile-time route validation.
+      Do not mix in a second server framework.
     links:
       - {target: ebad74d6a752, rel: implements}   # ARCH-A-001 monorepo-collocated-packages
     deprecated: false
@@ -136,8 +139,8 @@ rules:
     name: workspace-directory-layout
     type: implementation
     description: >
-      Fixed Cargo workspace layout: /crates/server (Axum API server),
-      /crates/web (Leptos WASM client), /crates/core (shared domain types
+      Fixed Cargo workspace layout: /crates/server (API server),
+      /crates/web (WASM client), /crates/core (shared domain types
       and logic), /crates/db (database layer), /crates/crypto (encryption
       primitives), /crates/worker (agent task runner), /tests/integration,
       /tests/e2e, /docs. Workspace root Cargo.toml declares all members.
@@ -178,8 +181,8 @@ rules:
     name: ci-separate-build-targets
     type: implementation
     description: >
-      CI/CD runs separate build targets: cargo build --release for server,
-      trunk build --release or cargo-leptos for WASM client. No shared
+      CI/CD runs separate build targets: cargo build --release for server, the
+      framework's WASM build tool for the client. No shared
       compilation unit spans both targets.
     links:
       - {target: 0fa329015368, rel: implements}   # ARCH-P-001 boundaries-are-physical
@@ -255,8 +258,8 @@ rules:
     name: auth-in-server-middleware
     type: implementation
     description: >
-      Authentication and authorization implemented as Axum middleware via tower
-      layers in /crates/server. No auth logic in the WASM client bundle.
+      Authentication and authorization implemented as server middleware in
+      /crates/server, using the middleware layer of the app's HTTP framework. No auth logic in the WASM client bundle.
     links:
       - {target: 39e42948f441, rel: implements}   # ARCH-D-001 strict-runtime-separation
     deprecated: false
@@ -307,14 +310,32 @@ rules:
 
   - number: IMPL-ARCH-RS-024
     hash: c8aa779a5f9f
-    name: trunk-wasm-build-tool
+    name: wasm-build-tool
     type: implementation
     description: >
-      Trunk (or cargo-leptos) is the WASM build and bundling tool. Manages
-      wasm-bindgen, wasm-opt, asset hashing, and Tailwind integration. No
-      webpack, vite, or Node.js in the build pipeline.
+      One Rust-native tool, supplied by the app's framework, builds and bundles
+      the WASM client. It manages wasm-bindgen, wasm-opt, asset hashing, and
+      styling. No webpack, vite, or Node.js in the build pipeline.
     links:
       - {target: ebad74d6a752, rel: implements}   # ARCH-A-001 monorepo-collocated-packages
+    deprecated: false
+
+  # ── Framework ──────────────────────────────────────────────────────────────
+
+  - number: IMPL-ARCH-RS-029
+    hash: 3b7d51e0a9c4
+    name: melt-application-framework
+    type: implementation
+    description: >
+      Rust apps build on melt (UI, reactivity, styling, WASM build) and wham
+      (HTTP server). Vendor crates enter the app only through melt's
+      dependency budget, so melt owns the choice of UI, server, and build
+      crates. An app does not add its own UI, styling, or server framework
+      beside melt. Rules IMPL-ARCH-RS-003, -004, -005, -009, -011, -020, and
+      -024 describe the capabilities melt supplies.
+    links:
+      - {target: 9be37f247b72, rel: implements}   # ARCH-P-003 dependencies-are-liabilities
+      - {target: 19ba825434e1, rel: implements}   # ARCH-D-002 buy-vs-diy-decision-framework
     deprecated: false
 
   # ── Antipatterns (Rust-Specific) ───────────────────────────────────────────

@@ -59,7 +59,7 @@ rules:
     type: implementation
     description: >
       All agent writes submitted as authenticated HTTP requests via reqwest
-      to the Axum API server. The worker crate has no dependency on the
+      to the API server. The worker crate has no dependency on the
       database write layer. Compile-time enforcement: the worker crate does
       not depend on crates/db write modules.
     links:

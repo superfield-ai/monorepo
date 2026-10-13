@@ -12,8 +12,8 @@ rules:
     name: workspace-surface-layout
     type: implementation
     description: >
-      Workspace organized into crates/web (Leptos WASM end-user UI),
-      crates/server (Axum API with agent router), crates/core (capability
+      Workspace organized into crates/web (WASM end-user UI),
+      crates/server (HTTP API with agent router), crates/core (capability
       types, service flow types). Each actor type maps to a distinct crate
       or module consuming shared types from crates/core.
     links:
@@ -80,7 +80,7 @@ rules:
     description: >
       ServiceFlowState struct with id, label, and available_transitions
       (Vec<ServiceFlowTransition>). The authoritative UX specification unit
-      from which Leptos components are derived.
+      from which UI components are derived.
     links:
       - {target: 173636ad122f, rel: implements}  # UX-D-001 service-flow-mapping
       - {target: d7f85752c1b1, rel: implements}  # UX-P-001 service-delivery-precedes-surface
@@ -90,24 +90,26 @@ rules:
 
   - number: IMPL-UX-RS-007
     hash: 9e3ab29688c9
-    name: leptos-buy-decision
+    name: wasm-ui-framework-buy-decision
     type: implementation
     description: >
-      Leptos is a buy decision for the WASM UI framework. Fine-grained
-      reactivity, SSR + hydration, and Rust-native component model. No viable
-      DIY alternative for browser rendering via WASM.
+      The WASM UI framework is a buy decision: melt for melt apps (see
+      IMPL-ARCH-RS-029). Fine-grained reactivity and a Rust-native component
+      model. No viable DIY alternative for browser rendering via WASM beyond
+      the framework the app builds on.
     links:
       - {target: 95f2b6bff569, rel: implements}  # UX-P-004 beauty-is-functional-requirement
     deprecated: false
 
   - number: IMPL-UX-RS-008
     hash: 4e16f38acdca
-    name: tailwind-buy-decision
+    name: styling-tokens-buy-decision
     type: implementation
     description: >
-      Tailwind CSS is a buy decision for design tokens and utility classes.
-      Provides the token system for the shared design system across all
-      surfaces. Integrated via the WASM build pipeline.
+      The styling system of the app's framework is a buy decision for design
+      tokens and styling primitives. It provides the token system for the
+      shared design system across all surfaces and is integrated via the WASM
+      build pipeline.
     links:
       - {target: 95f2b6bff569, rel: implements}  # UX-P-004 beauty-is-functional-requirement
       - {target: 60c41e0c35c7, rel: implements}  # UX-D-004 unified-design-system
@@ -130,8 +132,8 @@ rules:
     name: design-token-diy
     type: implementation
     description: >
-      Design token definitions are a JSON/TOML file consumed by the Tailwind
-      config. No external design token package needed.
+      Design token definitions are a JSON/TOML file consumed by the framework's
+      styling config. No external design token package needed.
     links:
       - {target: 60c41e0c35c7, rel: implements}  # UX-D-004 unified-design-system
     deprecated: false
@@ -143,8 +145,8 @@ rules:
     name: no-technology-specific-specs
     type: implementation
     description: >
-      Design documents must not specify "use a Leptos component" or "apply
-      Tailwind flex." Specifications describe user states and transitions;
+      Design documents must not specify "use a framework component" or
+      "apply a utility class." Specifications describe user states and transitions;
       implementations satisfy them independently.
     links:
       - {target: e49ebcb9644c, rel: implements}  # UX-P-006 specifications-describe-needs-not-implementations

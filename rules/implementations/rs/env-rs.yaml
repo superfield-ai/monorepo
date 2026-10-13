@@ -50,11 +50,11 @@ rules:
 
   - number: IMPL-ENV-RS-005
     hash: e7e382ca1d1b
-    name: host-dep-trunk
+    name: host-dep-wasm-build-tool
     type: implementation
     description: >
-      Trunk (or cargo-leptos) installed on the host for WASM build and
-      bundling. Manages wasm-bindgen, wasm-opt, and asset pipeline.
+      The WASM build tool of the app's framework (see IMPL-ARCH-RS-029)
+      installed on the host for WASM build and bundling. Manages wasm-bindgen, wasm-opt, and asset pipeline.
     links:
       - {target: 9bf3512d80fc, rel: implements}  # ENV-C-001
     deprecated: false

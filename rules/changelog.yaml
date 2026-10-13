@@ -221,3 +221,40 @@ entries:
     - DATA-C-038
     - DATA-D-017
     - DATA-D-018
+- version: 11
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 1 rules added
+    rules:
+    - IMPL-ARCH-RS-029
+  - action: modified
+    summary: 27 rules modified
+    rules:
+    - IMPL-ARCH-RS-003
+    - IMPL-ARCH-RS-004
+    - IMPL-ARCH-RS-005
+    - IMPL-ARCH-RS-008
+    - IMPL-ARCH-RS-009
+    - IMPL-ARCH-RS-011
+    - IMPL-ARCH-RS-014
+    - IMPL-ARCH-RS-020
+    - IMPL-ARCH-RS-024
+    - IMPL-AUTH-RS-007
+    - IMPL-AUTH-RS-015
+    - IMPL-AUTH-RS-016
+    - IMPL-AUTH-RS-019
+    - IMPL-DEPLOY-RS-010
+    - IMPL-DEPLOY-RS-014
+    - IMPL-DEPLOY-RS-015
+    - IMPL-DEPLOY-RS-020
+    - IMPL-DEPLOY-RS-021
+    - IMPL-DEPLOY-RS-023
+    - IMPL-ENV-RS-005
+    - IMPL-UX-RS-001
+    - IMPL-UX-RS-006
+    - IMPL-UX-RS-007
+    - IMPL-UX-RS-008
+    - IMPL-UX-RS-010
+    - IMPL-UX-RS-011
+    - IMPL-WORKER-RS-004

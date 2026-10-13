@@ -136,8 +136,8 @@ rules:
     type: implementation
     description: >
       WASM panics captured via console_error_panic_hook and forwarded to
-      the server logging endpoint. Leptos error boundaries catch component
-      rendering failures.
+      the server logging endpoint. the UI framework's error boundaries catch
+      component rendering failures.
     links:
       - {target: aef55d669b45, rel: implements}  # DEPLOY-D-003 browser-to-server-error-forwarding
       - {target: 2a36bd9bbcb2, rel: implements}  # DEPLOY-C-008 browser-error-forwarding
@@ -187,7 +187,7 @@ rules:
     name: trace-id-server-middleware
     type: implementation
     description: >
-      Axum middleware (Tower layer) extracts X-Trace-Id from incoming requests
+      Server middleware (tower layer or HTTP framework equivalent) extracts X-Trace-Id from incoming requests
       and attaches it to the tracing span for that request lifecycle. All log
       entries for that request include the trace_id field.
     links:
@@ -203,7 +203,7 @@ rules:
     name: wasm-build-command
     type: implementation
     description: >
-      WASM client built via trunk build --release or cargo-leptos. Output is
+      WASM client built via the framework's release build command. Output is
       optimized via wasm-opt with size optimization (-Oz) for mobile PWA
       performance.
     links:
@@ -271,7 +271,7 @@ rules:
     type: implementation
     description: >
       GET /health/live returns 200 if the Tokio runtime is responsive.
-      Implementation: a minimal Axum handler that returns immediately with
+      Implementation: a minimal HTTP handler that returns immediately with
       no dependency checks. Configured as the Kubernetes livenessProbe
       (httpGet, path: /health/live, period: 10s, failureThreshold: 3).
       If this fails, the process is deadlocked and should be restarted.
@@ -306,7 +306,7 @@ rules:
       APIs (HTTP HEAD or equivalent). Each dependency reports its own status
       and latency. The endpoint returns 200 only if all dependencies are
       healthy; 503 with the failing dependency details otherwise.
-      Implementation: Axum handler that runs dependency checks concurrently
+      Implementation: HTTP handler that runs dependency checks concurrently
       via tokio::join! with individual timeouts (default 2s per check).
       Used by the rollout health gate — failure triggers eager rollback.
     links:
@@ -413,7 +413,7 @@ rules:
     description: >
       Do not use cargo-watch with hot-reloading as a substitute for
       containerized deployment. Build the container. Run the container.
-      Agents do not benefit from hot-reloading. cargo-leptos serve is
+      Agents do not benefit from hot-reloading. The framework's dev server is
       acceptable only as a development convenience for the WASM compilation
       cycle, not as the deployment model.
     links:
