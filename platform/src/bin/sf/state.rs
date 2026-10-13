@@ -1,7 +1,7 @@
-//! The state file: the session credential and the CCSD key ID, nothing else.
+//! The state file: the session credential, the CCSD key IDs, and the latest offer, nothing else.
 //!
 //! It holds the origin, the agent ID, the session token and its expiry, and the ID of the CCSD key that
-//! claimed. The key ID only names a key inside CCSD; it is not key material. The file is written with
+//! claimed, and of the development-device key. A key ID only names a key inside CCSD; it is not key material. The file is written with
 //! mode 0600 under a 0700 directory, through a temporary file and a rename, so a reader never sees half
 //! a file. A file or directory that others can read is refused, not repaired.
 
@@ -24,6 +24,12 @@ pub struct State {
     pub agent_id: Option<String>,
     pub token: Option<String>,
     pub expires_at: Option<u64>,
+    /// The CCSD ID of the development-device key. It is never the agent key, and it outlives a re-pairing.
+    pub device_key_id: Option<String>,
+    /// The latest passing decision, kept so `sf accept-advance` names exactly what `sf eligibility` showed.
+    pub decision_id: Option<String>,
+    pub terms_version: Option<String>,
+    pub offer_minor: Option<u64>,
 }
 
 /// The state file path: `--state`, then `SF_STATE`, then `$XDG_STATE_HOME/superfield/session.json`,
@@ -80,6 +86,10 @@ pub fn load(path: &Path) -> Result<Option<State>, Fail> {
         agent_id: text_of("agent_id"),
         token: text_of("token"),
         expires_at: doc.get("expires_at").and_then(|v| v.as_u64()),
+        device_key_id: text_of("device_key_id"),
+        decision_id: text_of("decision_id"),
+        terms_version: text_of("terms_version"),
+        offer_minor: doc.get("offer_minor").and_then(|v| v.as_u64()),
     }))
 }
 
@@ -124,6 +134,10 @@ pub fn save(path: &Path, state: &State) -> Result<(), Fail> {
     put("key_id", state.key_id.clone().map(Into::into));
     put("token", state.token.clone().map(Into::into));
     put("expires_at", state.expires_at.map(Into::into));
+    put("device_key_id", state.device_key_id.clone().map(Into::into));
+    put("decision_id", state.decision_id.clone().map(Into::into));
+    put("terms_version", state.terms_version.clone().map(Into::into));
+    put("offer_minor", state.offer_minor.map(Into::into));
     let body = serde_json::Value::Object(doc).to_string();
 
     let tmp = path.with_extension("tmp");
