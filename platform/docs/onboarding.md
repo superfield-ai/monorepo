@@ -78,6 +78,18 @@ Dave is the Superfield agent (working name). The first Dave is a small, versione
 
 Dave is reachable only by a claimed agent, through a conversation endpoint that the discovery document will name when it ships. He acts only through the public API under the customer's own grants, so anything he files is a request, never a grant. His model prompts carry no repository content and no secret, because they leave Superfield for a third-party provider. Conversations are tenant-scoped and metered. Messages from the customer's agent are untrusted input to Dave, and Dave's replies are untrusted input to the customer's agent. Grounding Dave in Blueprint rules and customer code is the later expert model.
 
+### Conversation retention
+
+Version 1, decided 11 October 2026 from PRD P18 and the retention shape of [the loop collector](../../docs/loop-collector.md#retention). The owner may change every number.
+
+- **Retention is required.** Platform refuses to start Dave without a window. No deployment keeps conversations forever.
+- **The window is per tenant.** The tenant sets it. It is at least 1 day and at most 90 days. The cap matches the collector's. The default is 30 days.
+- **The policy is versioned.** A change is a new version. It applies to messages recorded after it. Each message records the version it was kept under.
+- **Deletion is an audited background job.** The job runs on a schedule and deletes messages older than the tenant's window. Each run writes an audit entry with the tenant, the policy version, and the count removed.
+- **Usage events stay.** The billing ledger is immutable ([billing](billing.md)). Deleting a conversation never deletes its usage event.
+
+The code for the window and the job is separate work.
+
 ## 4. First service choices
 
 Every choice reads source from the Superfield remote, because Platform cannot inspect code it does not hold.

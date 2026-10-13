@@ -15,7 +15,7 @@ The work is tracked as the `melt-http-hyper` and `melt-quic` features in the mon
 
 Already built, kept, and open to review:
 
-- `melt-pg` (Postgres wire protocol client, replaces sqlx and tokio-postgres). Works and is tested against Postgres 16. The blueprint says buy sqlx.
+- `melt-pg`. It is now a thin layer over the bought `postgres-protocol` codec (`docs/decisions.md`, 2026-10-10). sqlx stays out under step 6.
 - `melt-data::jsonschema` (fail-closed validator for a fixed keyword subset). The blueprint says buy the `jsonschema` crate, which supports `pattern` and `$ref`. The subset validator refuses what it cannot enforce, which is a deliberate safety property. Revisit if schemas need `pattern` or `$ref`.
 
 What the loop did before the decision: M2 (`melt-cred` on the exception crates), M4 (`melt-auth`), M5 queue logic, M8 ETL, and the layer-three migrator. It skips anything that needs the HTTP or runtime decision.

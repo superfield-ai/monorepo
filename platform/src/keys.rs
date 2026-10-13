@@ -13,19 +13,6 @@ pub const KEY_FILE: &str = "signing.key";
 /// The `kid` in every token header.
 pub const KEY_ID: &str = "platform-1";
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok())
-        .collect()
-}
-
 /// Read the signing key, or create it on the first start.
 pub fn load_or_create(dir: &Path) -> Result<SigningKey, String> {
     let path = dir.join(KEY_FILE);
@@ -37,7 +24,7 @@ pub fn load_or_create(dir: &Path) -> Result<SigningKey, String> {
     {
         Ok(mut f) => {
             let key = generate_signing_key().map_err(|e| format!("no randomness: {e}"))?;
-            let text = format!("{}\n", hex(&key.to_bytes()));
+            let text = format!("{}\n", hex::encode(key.to_bytes()));
             f.write_all(text.as_bytes())
                 .and_then(|()| f.sync_all())
                 .map_err(|e| {
@@ -65,7 +52,7 @@ fn read(path: &Path) -> Result<SigningKey, String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let bytes = unhex(text.trim()).ok_or("the signing key file is not hex")?;
+    let bytes = hex::decode(text.trim()).map_err(|_| "the signing key file is not hex")?;
     SigningKey::from_slice(&bytes).map_err(|_| "the signing key file is not a P-256 key".into())
 }
 
@@ -85,7 +72,7 @@ pub fn audit_key(dir: &Path) -> Result<[u8; 32], String> {
         Ok(mut f) => {
             let mut key = [0u8; 32];
             getrandom::fill(&mut key).map_err(|e| format!("no randomness: {e}"))?;
-            f.write_all(format!("{}\n", hex(&key)).as_bytes())
+            f.write_all(format!("{}\n", hex::encode(key)).as_bytes())
                 .and_then(|()| f.sync_all())
                 .map_err(|e| {
                     let _ = std::fs::remove_file(&path);
@@ -107,7 +94,8 @@ pub fn audit_key(dir: &Path) -> Result<[u8; 32], String> {
             }
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            unhex(text.trim())
+            hex::decode(text.trim())
+                .ok()
                 .and_then(|b| <[u8; 32]>::try_from(b).ok())
                 .ok_or_else(|| format!("{} is not 32 bytes of hex", path.display()))
         }
