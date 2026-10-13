@@ -23,6 +23,7 @@ use crate::launch::{ContainerRecord, Limits, Mount, Network};
 use crate::reference::Digest;
 use crate::service::ServiceSpec;
 use crate::sys;
+use crate::unpriv::Tier;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -42,6 +43,9 @@ pub(crate) struct State {
     /// Why no container runs, when a runtime found it dead or refused its record.
     #[serde(default)]
     pub note: Option<String>,
+    /// The launcher tier of the last deploy. A file from before tiers existed reads as none.
+    #[serde(default)]
+    pub tier: Option<Tier>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -74,6 +78,10 @@ pub(crate) struct SpecRecord {
     /// The directories mounted into the container. The paths are recorded, never what the files hold.
     #[serde(default)]
     pub mounts: Vec<MountRecord>,
+    #[serde(default)]
+    pub tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub weak_isolation_ok: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -121,6 +129,8 @@ impl From<&ServiceSpec> for SpecRecord {
                     read_only: m.read_only,
                 })
                 .collect(),
+            tcp_ports: s.tcp_ports.clone(),
+            weak_isolation_ok: s.weak_isolation_ok,
         }
     }
 }
@@ -162,6 +172,8 @@ impl SpecRecord {
                     read_only: m.read_only,
                 })
                 .collect(),
+            tcp_ports: self.tcp_ports.clone(),
+            weak_isolation_ok: self.weak_isolation_ok,
         })
     }
 }

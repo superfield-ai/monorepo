@@ -1,6 +1,6 @@
 # Unprivileged service launch
 
-Status: design approved by the owner on 13 October 2026 with the decisions below. Not built yet.
+Status: design approved by the owner on 13 October 2026 with the decisions below. Built by `melt-runtime-unprivileged` (13 October 2026): `Runtime::open` probes the tiers, and the unprivileged launcher is `crates/melt-runtime/src/unpriv.rs` with `landlock.rs`. See "What was built".
 
 ## Why
 
@@ -57,3 +57,17 @@ For each service the launcher:
 - Untrusted images are allowed on this tier with a warning. `melt` prints that isolation is weak (no namespaces, a confinement aid and not a boundary). The tier is recorded in the run record and the service state.
 - `melt deploy` works on this tier. Untrusted images get the same warning.
 - Merged layers must never let a service corrupt the cache. Landlock makes the merged root read-only except the service's own data and volume directories. A test has the service try to write a root file and shows it refused. The defeat run removes that rule and shows the write lands. Files that a service may write are copied, not hard-linked, as a second line of defence.
+
+## What was built
+
+- `Runtime::open` calls the tier probe. Root (euid 0) wins. Otherwise rootless is tried, and then unprivileged. The rootless launcher (`melt-runtime-rootless`) is not part of this build, so its probe says so and the order falls through to the unprivileged tier. `Runtime::tier`, `Runtime::notes` (why a better tier was not used, and limits the host cannot give) and `Runtime::warning` report the choice. `MELT_RUNTIME_TIER` (`root`, `rootless`, or `unprivileged`) caps the tier. It only lowers the choice. The tests use it to run this tier as root in the privileged CI image.
+- The unprivileged probe needs Landlock ABI 4 (Linux 6.7, for TCP rules) and a seccomp filter for the CPU. An older kernel makes the tier unavailable, and `Runtime::open` names that.
+- Layers are unpacked once per digest into `<cache>/layers/<hex>` (`$XDG_CACHE_HOME/melt`, as `testpg` does), with whiteouts kept as marker files. The merged tree is `containers/<id>/root`. A file is a hard link into the cache, and a file under an image volume (`Volumes` in the image configuration) is copied. When the file system refuses a link the file is copied.
+- Landlock handles every file right and both TCP rights. The tree gets read and execute only. Write rights go to `containers/<id>/data` (also `HOME`), `containers/<id>/tmp` (`TMPDIR`), the image's volume paths, and read-write mounts. A read-only mount gets read. `/proc` is readable and four `/dev` files are usable. Ports are the health probe's port and `ServiceSpec::tcp_ports` (0 allows a random port), for bind and connect alike.
+- Mounts are not remapped to their target path, because there is no mount namespace. The service reads the host source path from `MELT_MOUNT_<TARGET>` (`/run/secrets` is `MELT_MOUNT_RUN_SECRETS`).
+- A spec the tier cannot honour is refused by name: a private network, a `user` override, or an image user other than root. `ServiceSpec::weak_isolation_ok` accepts them. `melt deploy` sets it, and prints the warning. A writable root (`read_only_root: false`) is always refused, because the tree shares inodes with the cache.
+- The tier is in `services/<name>.json` and in the container record (a runtime of another tier does not adopt it), in `ServiceStatus::tier`, and in each `deployments.jsonl` line of `melt deploy` (`tier`). `melt deploy` and `melt deploy status` print `launcher tier:` and the weak-isolation warning. The deploy spec takes `ports: [..]` for `tcp_ports`.
+- The cgroup is a child of the user's delegated cgroup, joined before Landlock and seccomp are applied. When it cannot be made, services run without limits, and `Runtime::notes` and the warning say `no cgroup limits`.
+- `put_file` and `read_file` are refused on this tier, because they go through `/proc/<pid>/root`, which is the host's root here.
+
+Not covered: a dynamic binary that starts another program of the image gets the host loader (`testpg` wraps `postgres` for this). A script entry point is not run through the image's loader. UDP, Unix sockets, and ICMP are not limited by Landlock ABI 4. The tier was run on Ubuntu 24.04 (Linux 6.8, Landlock ABI 4, cgroup v2 with cpu, memory and pids delegated) as uid 1003 and as root with the tier capped.

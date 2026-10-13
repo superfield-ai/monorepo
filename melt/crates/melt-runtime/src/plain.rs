@@ -61,7 +61,7 @@ fn shared() -> std::result::Result<&'static Shared, String> {
     SHARED.get_or_init(open).as_ref().map_err(|e| e.clone())
 }
 
-fn base_dir() -> std::result::Result<PathBuf, String> {
+pub(crate) fn base_dir() -> std::result::Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("MELT_TEST_RUNTIME_ROOT") {
         let p = PathBuf::from(p);
         if !p.is_absolute() {
@@ -107,7 +107,7 @@ pub(crate) fn swept() -> usize {
 
 /// The cgroup this user may create children in: the `user@<uid>.service` ancestor of this process's own cgroup, or
 /// the cgroup itself when there is no such ancestor.
-fn delegated_root() -> std::result::Result<PathBuf, String> {
+pub(crate) fn delegated_root() -> std::result::Result<PathBuf, String> {
     let text =
         fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("/proc/self/cgroup: {e}"))?;
     let rel = text
@@ -323,7 +323,7 @@ pub(crate) fn resolve_in(root: &Path, path: &str) -> Option<PathBuf> {
     Some(root.join(cur))
 }
 
-fn find_loader(root: &Path) -> std::result::Result<PathBuf, String> {
+pub(crate) fn find_loader(root: &Path) -> std::result::Result<PathBuf, String> {
     let names = [
         format!("/lib/{TRIPLE}/ld-linux-x86-64.so.2"),
         format!("/lib/{TRIPLE}/ld-linux-aarch64.so.1"),
@@ -342,7 +342,7 @@ fn find_loader(root: &Path) -> std::result::Result<PathBuf, String> {
         })
 }
 
-fn library_path(root: &Path) -> String {
+pub(crate) fn library_path(root: &Path) -> String {
     let dirs = [
         format!("/lib/{TRIPLE}"),
         format!("/usr/lib/{TRIPLE}"),

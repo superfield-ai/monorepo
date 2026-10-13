@@ -1,0 +1,600 @@
+//! The unprivileged tier, end to end: a service that is a plain process of the invoking user, confined by
+//! `no_new_privs`, seccomp, Landlock (files and TCP ports), and a child of the user's delegated cgroup. No root, no
+//! namespace, no overlayfs, no admin setup.
+//!
+//! These tests run as an ordinary user. In the privileged CI image they run as root with `MELT_RUNTIME_TIER` set to
+//! `unprivileged` (each test sets it), so the same tier is exercised there too. Landlock confines root as well.
+//! None of them skips.
+//!
+//! Tests share the process environment (the layer cache is `XDG_CACHE_HOME`), so they run one at a time.
+
+mod support;
+
+use std::fs;
+use std::net::TcpListener;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use melt_runtime::{
+    Digest, Error, Exit, Health, HealthCheck, Mount, Runtime, RuntimeConfig, ServiceSpec, Tier,
+    TIER_CAP,
+};
+use support::*;
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// A scratch directory under `~/tmp` that holds the cache, the runtime root, and the OCI layout, so the cache and
+/// the container trees are on one file system and layers are hard-linked. Removed on drop.
+struct Host {
+    dir: PathBuf,
+    root: PathBuf,
+    layout: PathBuf,
+    runtime: Option<Runtime>,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Host {
+    fn new(tag: &str) -> Host {
+        let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let home = std::env::var_os("HOME").expect("HOME");
+        let dir = PathBuf::from(home)
+            .join("tmp")
+            .join(format!("melt-unpriv-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache")).unwrap();
+        std::env::remove_var("MELT_TEST_RUNTIME_ROOT");
+        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+        std::env::set_var(TIER_CAP, "unprivileged");
+        let mut h = Host {
+            root: dir.join("runtime"),
+            layout: dir.join("layout"),
+            dir,
+            runtime: None,
+            _guard: guard,
+        };
+        h.runtime = Some(h.open());
+        h
+    }
+
+    fn open(&self) -> Runtime {
+        Runtime::open(RuntimeConfig {
+            root: self.root.clone(),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup/unused-by-this-tier"),
+        })
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn rt(&self) -> &Runtime {
+        self.runtime.as_ref().unwrap()
+    }
+
+    fn cache_layers(&self) -> PathBuf {
+        self.dir.join("cache/melt/layers")
+    }
+
+    fn add(&self, image: &Image) -> (Digest, Vec<Digest>) {
+        let built = write_image(&self.layout, image);
+        let d = self
+            .rt()
+            .store()
+            .import_layout(&self.layout, &built.reference("hello"))
+            .unwrap();
+        (d, built.layers)
+    }
+
+    fn get(&self, name: &str, port: u16, path: &str) -> String {
+        let (status, body) = self
+            .rt()
+            .with_container(name, |c| c.http_get(port, path, Duration::from_secs(5)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    fn container_dir(&self, name: &str) -> PathBuf {
+        let id = self
+            .rt()
+            .with_container(name, |c| c.id().to_string())
+            .unwrap();
+        self.root.join("containers").join(id)
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        drop(self.runtime.take());
+        std::env::remove_var(TIER_CAP);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn spec(name: &str, image: &Digest, port: u16) -> ServiceSpec {
+    let mut s = ServiceSpec::new(name, image.clone(), HealthCheck::http(port, "/healthz"));
+    s.env = vec![("PORT".into(), port.to_string())];
+    s.stop_grace = Duration::from_secs(5);
+    s.weak_isolation_ok = true;
+    s
+}
+
+#[test]
+fn a_non_root_user_gets_the_unprivileged_tier_with_no_setting_at_all() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    // SAFETY: geteuid takes no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root takes the first tier, which the launcher tests cover. The order itself is a unit test.
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("tmp")
+        .join(format!("melt-unpriv-probe-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("cache")).unwrap();
+    std::env::remove_var(TIER_CAP);
+    std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+    let rt = Runtime::open(RuntimeConfig {
+        root: dir.join("runtime"),
+        cgroup_root: PathBuf::from("/sys/fs/cgroup/melt"),
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rt.tier(), Tier::Unprivileged);
+    assert!(
+        rt.notes().iter().any(|n| n.starts_with("root tier")),
+        "{:?}",
+        rt.notes()
+    );
+    assert!(
+        rt.notes().iter().any(|n| n.starts_with("rootless tier")),
+        "{:?}",
+        rt.notes()
+    );
+    let w = rt.warning().expect("a weak tier warns");
+    assert!(
+        w.contains("isolation is weak") && w.contains("not a security boundary"),
+        "{w}"
+    );
+    drop(rt);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_service_runs_warns_and_records_its_tier() {
+    let host = Host::new("tier");
+    assert_eq!(host.rt().tier(), Tier::Unprivileged);
+    let w = host.rt().warning().unwrap();
+    assert!(w.contains("isolation is weak"), "{w}");
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let d = host.rt().deploy(&spec("hello", &image, port)).unwrap();
+    assert!(d.pid > 1);
+    let st = host.rt().status("hello").unwrap();
+    assert_eq!(st.health, Health::Healthy);
+    assert_eq!(st.tier, Some(Tier::Unprivileged));
+    // The service state file records the tier, and it is the tier of the container too.
+    let state = fs::read_to_string(host.root.join("services/hello.json")).unwrap();
+    assert!(state.contains("\"tier\": \"unprivileged\""), "{state}");
+    assert_eq!(
+        host.rt().with_container("hello", |c| c.tier()).unwrap(),
+        Tier::Unprivileged
+    );
+    // It is a plain process of this user, in this user's namespaces.
+    let info = host.get("hello", port, "/info");
+    let uid = info.lines().find_map(|l| l.strip_prefix("uid=")).unwrap();
+    // SAFETY: getuid takes no arguments.
+    assert_eq!(uid, unsafe { libc::getuid() }.to_string());
+    let ns = |kind: &str| fs::read_link(format!("/proc/{}/ns/{kind}", d.pid)).unwrap();
+    let mine = |kind: &str| fs::read_link(format!("/proc/self/ns/{kind}")).unwrap();
+    for kind in ["pid", "mnt", "net", "user"] {
+        assert_eq!(ns(kind), mine(kind), "no {kind} namespace on this tier");
+    }
+    // no_new_privs and the root tier's seccomp filters (two programs) are on.
+    let status = host.get("hello", port, "/read/proc/self/status");
+    assert!(status.contains("NoNewPrivs:\t1"), "{status}");
+    assert_eq!(
+        info.lines().find_map(|l| l.strip_prefix("seccomp=")),
+        Some("2")
+    );
+    assert_eq!(
+        info.lines()
+            .find_map(|l| l.strip_prefix("seccomp_filters=")),
+        Some("2")
+    );
+    assert_eq!(host.get("hello", port, "/syscall/get_mempolicy"), "errno 1");
+}
+
+#[test]
+fn what_the_tier_cannot_give_is_refused_by_name() {
+    let host = Host::new("refuse");
+    let (image, _) = host.add(&hello_image("a"));
+    let mut s = spec("hello", &image, free_port());
+    s.weak_isolation_ok = false;
+    match host.rt().deploy(&s) {
+        Err(Error::Refused { reason, .. }) => {
+            assert!(reason.contains("private network"), "{reason}");
+            assert!(reason.contains("weak_isolation_ok"), "{reason}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    s.weak_isolation_ok = true;
+    s.read_only_root = false;
+    match host.rt().deploy(&s) {
+        Err(Error::Refused { reason, .. }) => assert!(reason.contains("writable root"), "{reason}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(
+        fs::read_dir(host.root.join("containers"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "a refused launch leaves nothing behind"
+    );
+}
+
+#[test]
+fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
+    let host = Host::new("rofs");
+    let (image, layers) = host.add(&hello_image("a"));
+    let port = free_port();
+    host.rt().deploy(&spec("hello", &image, port)).unwrap();
+    let dir = host.container_dir("hello");
+    let tree = dir.join("root");
+    let cached = host
+        .cache_layers()
+        .join(layers[0].hex())
+        .join("etc/kept.txt");
+    let merged = tree.join("etc/kept.txt");
+    // The tree and the cache share the inode. This is what makes the rule matter.
+    let (a, b) = (
+        fs::metadata(&cached).unwrap(),
+        fs::metadata(&merged).unwrap(),
+    );
+    assert_eq!(
+        a.ino(),
+        b.ino(),
+        "the merged file must be a hard link to the cache"
+    );
+    assert!(a.nlink() >= 2);
+    let before = fs::read(&cached).unwrap();
+    assert_eq!(before, b"kept");
+
+    // Overwrite a rootfs file, create one, and overwrite another: all refused with EACCES.
+    for target in [
+        merged.clone(),
+        tree.join("etc/new-file"),
+        tree.join("data/new"),
+    ] {
+        let r = host.get("hello", port, &format!("/write{}", target.display()));
+        assert_eq!(
+            r,
+            "error 13",
+            "write to {} must be refused",
+            target.display()
+        );
+    }
+    assert_eq!(
+        fs::read(&cached).unwrap(),
+        before,
+        "the cache layer changed"
+    );
+    assert_eq!(fs::read(&merged).unwrap(), before);
+    assert!(!tree.join("etc/new-file").exists());
+    assert_eq!(
+        fs::metadata(&cached).unwrap().mtime_nsec(),
+        a.mtime_nsec(),
+        "the cache layer was touched"
+    );
+
+    // Its own data directory takes writes. The rest of the host is refused.
+    let data = dir.join("data/out");
+    assert_eq!(
+        host.get("hello", port, &format!("/write{}", data.display())),
+        "ok"
+    );
+    assert_eq!(fs::read(&data).unwrap(), b"x");
+    let outside = host.dir.join("outside");
+    assert_eq!(
+        host.get("hello", port, &format!("/write{}", outside.display())),
+        "error 13"
+    );
+    assert!(!outside.exists());
+    let r = host.get("hello", port, &format!("/read{}", cached.display()));
+    assert!(
+        r.starts_with("error:") && r.contains("Permission denied"),
+        "the layer cache itself must not be readable: {r}"
+    );
+    // Reads of the image's own files work.
+    assert_eq!(
+        host.get("hello", port, &format!("/read{}", merged.display())),
+        "kept"
+    );
+}
+
+#[test]
+fn volumes_and_mounts_are_writable_and_a_read_only_mount_is_not() {
+    let host = Host::new("mounts");
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let vol = host.dir.join("vol");
+    let ro = host.dir.join("ro");
+    fs::create_dir_all(&vol).unwrap();
+    fs::create_dir_all(&ro).unwrap();
+    let mut s = spec("hello", &image, port);
+    s.mounts = vec![
+        Mount {
+            source: vol.clone(),
+            target: "/vol".into(),
+            read_only: false,
+        },
+        Mount {
+            source: ro.clone(),
+            target: "/run/secrets".into(),
+            read_only: true,
+        },
+    ];
+    host.rt().deploy(&s).unwrap();
+    assert_eq!(
+        host.get("hello", port, &format!("/write{}/f", vol.display())),
+        "ok"
+    );
+    assert!(vol.join("f").exists());
+    assert_eq!(
+        host.get("hello", port, &format!("/write{}/f", ro.display())),
+        "error 13"
+    );
+    // The mount is not remapped to its target, so the service is told where it is.
+    let env = host.get("hello", port, "/read/proc/self/environ");
+    assert!(
+        env.contains(&format!("MELT_MOUNT_VOL={}", vol.display())),
+        "{env}"
+    );
+    assert!(env.contains("MELT_MOUNT_RUN_SECRETS="), "{env}");
+}
+
+#[test]
+fn tcp_is_confined_to_the_declared_ports() {
+    let host = Host::new("tcp");
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let (allowed, refused) = (free_port(), free_port());
+    // Something listens on a declared port and on an undeclared one, outside the service.
+    let declared_peer = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let undeclared_peer = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let declared_port = declared_peer.local_addr().unwrap().port();
+    let undeclared_port = undeclared_peer.local_addr().unwrap().port();
+    let mut s = spec("hello", &image, port);
+    s.tcp_ports = vec![allowed, declared_port];
+    host.rt().deploy(&s).unwrap();
+
+    // Bind: a declared port works, an undeclared one and a random one are refused (EACCES).
+    assert_eq!(
+        host.get("hello", port, &format!("/bind/{allowed}")),
+        format!("ok {allowed}")
+    );
+    assert_eq!(
+        host.get("hello", port, &format!("/bind/{refused}")),
+        "error 13"
+    );
+    assert_eq!(host.get("hello", port, "/bind/0"), "error 13");
+    // Connect: the same rule.
+    assert_eq!(
+        host.get("hello", port, &format!("/connect/{declared_port}")),
+        "ok"
+    );
+    assert_eq!(
+        host.get("hello", port, &format!("/connect/{undeclared_port}")),
+        "error 13"
+    );
+    drop((declared_peer, undeclared_peer));
+}
+
+#[test]
+fn port_zero_declared_lets_the_service_ask_for_a_random_port() {
+    let host = Host::new("port0");
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let mut s = spec("hello", &image, port);
+    s.tcp_ports = vec![0];
+    host.rt().deploy(&s).unwrap();
+    let r = host.get("hello", port, "/bind/0");
+    assert!(r.starts_with("ok "), "{r}");
+}
+
+#[test]
+fn limits_apply_in_the_delegated_cgroup_or_the_runtime_says_why_not() {
+    let host = Host::new("cgroup");
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let mut s = spec("hello", &image, port);
+    s.limits = melt_runtime::Limits {
+        memory_bytes: Some(256 << 20),
+        pids: Some(64),
+        cpu_millis: Some(500),
+    };
+    let d = host.rt().deploy(&s).unwrap();
+    let st = host.rt().status("hello").unwrap();
+    let missing = host
+        .rt()
+        .notes()
+        .iter()
+        .find(|n| n.starts_with("no cgroup limits"));
+    match (&st.cgroup, missing) {
+        (Some(cg), None) => {
+            assert_eq!(
+                fs::read_to_string(cg.join("memory.max")).unwrap().trim(),
+                (256u64 << 20).to_string()
+            );
+            assert_eq!(
+                fs::read_to_string(cg.join("pids.max")).unwrap().trim(),
+                "64"
+            );
+            assert_eq!(
+                fs::read_to_string(cg.join("cpu.max")).unwrap().trim(),
+                "50000 100000"
+            );
+            let procs = fs::read_to_string(cg.join("cgroup.procs")).unwrap();
+            assert!(
+                procs.lines().any(|l| l.trim() == d.pid.to_string()),
+                "{procs}"
+            );
+            host.rt().stop("hello").unwrap();
+            assert!(!cg.exists(), "the cgroup is removed on stop");
+        }
+        (None, Some(why)) => assert!(why.contains("cgroup"), "{why}"),
+        other => panic!("cgroup and note disagree: {other:?}"),
+    }
+}
+
+#[test]
+fn stop_ends_the_service_and_removes_everything_it_made() {
+    let host = Host::new("stop");
+    let (image, layers) = host.add(&hello_image("a"));
+    let port = free_port();
+    let d = host.rt().deploy(&spec("hello", &image, port)).unwrap();
+    let dir = host.container_dir("hello");
+    assert_eq!(host.rt().stop("hello").unwrap(), Exit::Code(0));
+    assert!(!dir.exists(), "the container directory is removed");
+    assert!(
+        !Path::new(&format!("/proc/{}", d.pid)).exists(),
+        "the process is gone"
+    );
+    // The cache stays: the next launch merges from it without unpacking again.
+    assert!(host.cache_layers().join(layers[0].hex()).is_dir());
+    assert_eq!(host.rt().status("hello").unwrap().health, Health::Stopped);
+}
+
+#[test]
+fn a_later_runtime_adopts_a_running_service_and_stops_it() {
+    let host = Host::new("adopt");
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let mut host = host;
+    let d = host.rt().deploy(&spec("hello", &image, port)).unwrap();
+    host.runtime.take().unwrap().detach();
+    let rt = host.open();
+    let st = rt.status("hello").unwrap();
+    assert!(st.adopted, "{st:?}");
+    assert_eq!(st.health, Health::Healthy);
+    assert_eq!(st.pid, Some(d.pid));
+    assert_eq!(st.tier, Some(Tier::Unprivileged));
+    // This test process started the service, so it can still reap it. Another process would see Unobserved.
+    let exit = rt.stop("hello").unwrap();
+    assert!(matches!(exit, Exit::Code(0) | Exit::Unobserved), "{exit:?}");
+    assert!(!Path::new(&format!("/proc/{}", d.pid)).exists());
+    host.runtime = Some(rt);
+}
+
+#[test]
+fn a_replacement_waits_for_health_and_a_bad_one_leaves_the_old_running() {
+    let host = Host::new("replace");
+    let (a, _) = host.add(&hello_image("a"));
+    let (b, _) = host.add(&hello_image("b"));
+    let port = free_port();
+    let first = host.rt().deploy(&spec("hello", &a, port)).unwrap();
+    assert_eq!(first.previous, None);
+    // A second digest on another port is healthy and replaces the first.
+    let port2 = free_port();
+    let second = host.rt().deploy(&spec("hello", &b, port2)).unwrap();
+    assert_eq!(second.previous, Some(a.clone()));
+    assert_eq!(host.rt().status("hello").unwrap().current, Some(b.clone()));
+    // An unhealthy one is refused and the running one keeps serving.
+    let mut bad = spec("hello", &a, free_port());
+    bad.env.push(("HELLO_HEALTHY".into(), "0".into()));
+    bad.health.deadline = Duration::from_millis(600);
+    assert!(matches!(host.rt().deploy(&bad), Err(Error::Unhealthy(_))));
+    assert_eq!(host.rt().status("hello").unwrap().health, Health::Healthy);
+}
+
+/// The libraries `ldd` lists for `bin`, and the dynamic loader, as (path in the image, bytes).
+fn libs_of(bin: &Path) -> Vec<(String, Vec<u8>)> {
+    let out = Command::new("ldd").arg(bin).output().unwrap();
+    assert!(out.status.success(), "ldd {}", bin.display());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut libs = Vec::new();
+    for line in text.lines() {
+        let path = if let Some((_, rest)) = line.split_once("=>") {
+            rest.split_whitespace().next()
+        } else {
+            line.split_whitespace()
+                .next()
+                .filter(|p| p.starts_with('/'))
+        };
+        let Some(path) = path.filter(|p| p.starts_with('/')) else {
+            continue;
+        };
+        let name = Path::new(path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        libs.push((name, fs::read(path).unwrap()));
+    }
+    libs
+}
+
+#[test]
+fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
+    let host = Host::new("loader");
+    // Build the hello service dynamically linked, and put its libraries and loader into the image.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_service.rs");
+    let out_dir = host.dir.join("dyn");
+    fs::create_dir_all(&out_dir).unwrap();
+    let bin = out_dir.join("hello");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let st = Command::new(&rustc)
+        .args([
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "panic=abort",
+            "-o",
+        ])
+        .arg(&bin)
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let triple = if cfg!(target_arch = "aarch64") {
+        "aarch64-linux-gnu"
+    } else {
+        "x86_64-linux-gnu"
+    };
+    let mut entries = vec![
+        file("bin/hello", &fs::read(&bin).unwrap(), 0o755),
+        file("tmp/.keep", b"", 0o644),
+    ];
+    for (name, bytes) in libs_of(&bin) {
+        entries.push(file(&format!("lib/{triple}/{name}"), &bytes, 0o755));
+    }
+    let mut image = Image::new(vec![entries]);
+    image.entrypoint = vec!["/bin/hello".into()];
+    image.env = vec!["PATH=/bin".into()];
+    let (digest, _) = host.add(&image);
+    let port = free_port();
+    host.rt().deploy(&spec("hello", &digest, port)).unwrap();
+    let tree = host.container_dir("hello").join("root");
+    let maps = host.get("hello", port, "/read/proc/self/maps");
+    let libc = maps
+        .lines()
+        .find(|l| l.contains("libc.so.6"))
+        .unwrap_or_else(|| panic!("no libc in {maps}"));
+    assert!(
+        libc.contains(&tree.display().to_string()),
+        "libc must come from the image's tree, not the host: {libc}"
+    );
+    assert!(
+        !maps
+            .lines()
+            .any(|l| l.contains("libc.so.6") && !l.contains(&tree.display().to_string())),
+        "a host libc is mapped too"
+    );
+}
