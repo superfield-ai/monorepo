@@ -13,54 +13,26 @@
 #      NEXUM_REQUIRE_DB=1. Under that marker a missing database is a loud failure,
 #      never a silent skip.
 #
-# Tests that need the embedding weights are skipped by exact name, and the list
-# is printed. The plan tracks them: nexum-local-model-weights replaces the
-# runtime weight download, and CI then needs the weights installed. Until both
-# land, Embedder::new() cannot load weights here. Each name must still exist,
-# so a renamed or deleted test fails this script instead of dropping out of the
-# list unseen. Never add a test here unless a plan feature tracks it.
+# No test is skipped. The embedding weights come from a pinned cache:
+# scripts/fetch-embed-weights.sh installs them into NEXUM_MODEL_DIR and checks
+# every file against models/embedding.sha256. The CI cache `embed-weights`
+# (.forgectl.yaml) holds that directory, so only the first run fetches. Nexum
+# itself never reaches the network. A missing or corrupt file fails the
+# script on the digest. Never add a skip here unless a plan feature tracks it.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-needs_weights=(
-  # crates/nexum/src (lib)
-  ai_link::tests::process_ai_links_smoke
-  embed::tests::embed_returns_governed_dimension
-  embed::tests::embed_is_deterministic
-  embed::tests::embed_batch_returns_correct_count
-  embed::tests::real_weights_with_flipped_byte_are_refused
-  ingest::tests::ingest_fixture_block_and_link_parity
-  ingest::tests::reingest_reuses_block_ids
-  query::tests::semantic_returns_results_on_seeded_data
-  query::tests::hybrid_combines_semantic_and_graph_without_duplicates
-  # crates/nexum/tests/integration.rs
-  test_ingest_round_trip
-  test_ai_linker_and_edge_semantic_search
-  test_fulltext_search_finds_ingested_doc
-  test_semantic_search_returns_positive_score
-  ingest_creates_document_version
-  ingest_idempotent_second_run_creates_new_version
-  ingest_blocks_have_384_dim_embeddings
-  ingest_links_prd_to_background_blocks
-  # crates/nexum/tests/offline_weights_probe.rs
-  embedder_resolves_governed_weights_offline
-)
+# CI sets NEXUM_MODEL_DIR to the cache mount. A developer host falls back to a
+# per-user directory.
+export NEXUM_MODEL_DIR="${NEXUM_MODEL_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/superfield/embed-weights}"
+bash scripts/fetch-embed-weights.sh "$NEXUM_MODEL_DIR"
 
 image=$(sed -n 's/^pub const IMAGE: &str = "\(.*\)";$/\1/p' crates/sf-db/tests/common/mod.rs)
 if [ -z "$image" ]; then
   echo "nexum-db-tests: found no IMAGE constant in crates/sf-db/tests/common/mod.rs" >&2
   exit 1
 fi
-
-# Every skipped name must be a real test, or the skip list has drifted.
-listed=$(cargo test -q -p nexum -- --list --include-ignored 2>/dev/null | sed -n 's/: test$//p')
-for t in "${needs_weights[@]}"; do
-  if ! grep -qxF "$t" <<<"$listed"; then
-    echo "nexum-db-tests: skip list names '$t', which is not a nexum test. Fix the list." >&2
-    exit 1
-  fi
-done
 
 id=$(docker run -d --rm --label nexum-db-test=1 -p 127.0.0.1::5432 \
   -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=superfield -e POSTGRES_DB=superfield \
@@ -87,11 +59,5 @@ docker exec -i -e PGOPTIONS='-c client_min_messages=warning' "$id" \
   <crates/sf-db/seed/schema.sql
 echo "nexum-db-tests: master seed applied to $image on 127.0.0.1:$port"
 
-echo "nexum-db-tests: skipped until the weights load in CI (nexum-local-model-weights):"
-printf '  %s\n' "${needs_weights[@]}"
-
-skip_args=()
-for t in "${needs_weights[@]}"; do skip_args+=(--skip "$t"); done
-
 DATABASE_URL="postgres://superfield@127.0.0.1:${port}/superfield" NEXUM_REQUIRE_DB=1 \
-  cargo test --no-fail-fast -p nexum -- --include-ignored --exact "${skip_args[@]}"
+  cargo test --no-fail-fast -p nexum -- --include-ignored

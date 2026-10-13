@@ -230,7 +230,7 @@ Decided by the owner on 9 October 2026: CI runs Docker in Docker. The forgectl C
 The `ci` command runs everything `fast` runs, then:
 
 - `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`. That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, and the CCSD daemon tests.
-- nexum's database tests, through `ci/nexum-db-tests.sh`. It builds a pgvector database from the master seed and runs `cargo test -p nexum -- --include-ignored` with `NEXUM_REQUIRE_DB=1`, so a missing database fails. The tests that need the embedding weights are skipped by exact name, and the script prints them. `nexum-local-model-weights` tracks them. The script fails if a skipped name is not a real test.
+- nexum's database tests, through `ci/nexum-db-tests.sh`. It builds a pgvector database from the master seed and runs `cargo test -p nexum -- --include-ignored` with `NEXUM_REQUIRE_DB=1`, so a missing database fails. It first installs the governed embedding weights into `NEXUM_MODEL_DIR` with `scripts/fetch-embed-weights.sh`, which checks them against `models/embedding.sha256`. CI keeps that directory in the `embed-weights` cache, so only the first run fetches. No nexum test is skipped.
 - `platform/tests/git_roundtrip.sh`.
 - A test report. `ci/write-test-report.py` sums cargo's per-binary summaries and writes `{"collected": N, "executed": M}` to `FORGECTL_CI_REPORT`, so forgectl records test counts on the CI result. An `#[ignore]`d test counts as collected, never as executed.
 
@@ -241,7 +241,7 @@ How the run gets what the tests need:
 - **Binaries.** The `ccsd` daemon and the `sf` CLI the Platform tests run are built by cargo inside the CI run, into the CI's own target cache. Nothing is taken from the host.
 - **Chromium.** The image carries Debian's `chromium` and sets `CDP_CHROME_BIN`, for Platform's browser script tests.
 
-None of these tests skip, except nexum's named weight tests (`ci/nexum-db-tests.sh`, tracked by `nexum-ci-runs-weight-tests`). A test that cannot reach the launcher, the image registry (on the first run), Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
+None of these tests skip. A test that cannot reach the launcher, the image registry (on the first run), Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
 
 What CI does not cover, and why:
 

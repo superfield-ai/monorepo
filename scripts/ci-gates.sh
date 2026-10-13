@@ -22,9 +22,8 @@
 # would not prove they ran. `full` still runs them on a developer host.
 # nexum is the exception: ci/nexum-db-tests.sh builds a pgvector database from
 # the master seed and runs nexum's database tests against it, with
-# NEXUM_REQUIRE_DB=1 so a missing database fails. The tests that need the
-# embedding weights are skipped by exact name until nexum-local-model-weights
-# lands and CI installs the weights.
+# NEXUM_REQUIRE_DB=1 so a missing database fails. No nexum test is skipped: the
+# script installs the governed weights into NEXUM_MODEL_DIR (a CI cache) first.
 # `ci` also runs platform/tests/git_roundtrip.sh, and writes test counts to
 # FORGECTL_CI_REPORT through ci/write-test-report.py.
 #
