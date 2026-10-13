@@ -33,7 +33,7 @@ rules:
     type: threat
     description: >
       Server-side code imported into the browser bundle exposes server secrets,
-      Node APIs, and database access to the client. Runtime separation must
+      server-only runtime APIs, and database access to the client. Runtime separation must
       prevent any server module from being reachable by client import paths.
     links:
       - {target: 0fa329015368, rel: depends_on}  # ARCH-P-001 boundaries-are-physical-not-conceptual
@@ -721,7 +721,7 @@ rules:
     description: >
       Importing a server utility "just for one function" into the client. The
       bundler pulls in the entire module and its dependencies. At best the
-      bundle bloats; at worst server secrets or Node-only APIs are shipped to
+      bundle bloats; at worst server secrets or server-only runtime APIs are shipped to
       the browser.
     links:
       - {target: 0fa329015368, rel: contradicts}

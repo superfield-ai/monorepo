@@ -71,7 +71,7 @@ rules:
     name: browser-fidelity
     type: threat
     description: >
-      Browser test passes in Node/JSDOM but fails in real Chromium. Component
+      Browser test passes in a simulated DOM but fails in real Chromium. Component
       and E2E tests must run in a real browser engine.
     links:
       - {target: f34f055c75c5, rel: depends_on}
@@ -648,11 +648,11 @@ rules:
 
   - number: TEST-C-001
     hash: e71a98fb1de2
-    name: vitest-unit-tests
+    name: unit-test-runner-configured
     type: checklist
     description: >
-      Vitest configured and running for unit tests with at least one passing
-      test.
+      A unit test runner is configured and running with at least one passing
+      test. Each implementation set names the runner.
     links:
       - {target: 217845b40c8f, rel: verifies}
     deprecated: false
@@ -842,8 +842,9 @@ rules:
     name: no-mocks
     type: checklist
     description: >
-      No mocks in any test file; grep for mock, jest.fn, vi.fn returns zero
-      results in test code.
+      No mocks in any test file; a search of test code for mock constructs
+      returns zero results. Each implementation set lists the literal patterns
+      to search for.
     links:
       - {target: 1b3bbdf1be70, rel: verifies}
       - {target: 02319b90c14c, rel: verifies}

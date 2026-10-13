@@ -777,7 +777,7 @@ rules:
     name: vendor-cli-array-form-spawn
     type: checklist
     description: >
-      Vendor CLI binary invoked without shell. Bun.spawn call uses array form, not
+      Vendor CLI binary invoked without shell. The spawn call uses array form, not
       string-with-shell.
     links:
       - {target: 6a55cc478eca, rel: verifies}
@@ -1082,7 +1082,7 @@ rules:
     type: antipattern
     description: >
       Any mechanism allowing the worker container to download and execute a new vendor CLI
-      version at runtime (npm install, pip install, curl-pipe-bash) is a remote code execution
+      version at runtime (a package-manager install, curl-pipe-bash) is a remote code execution
       vulnerability. Vendor CLI versions are fixed at image build time; updates require a new
       image build and rolling deployment.
     links:

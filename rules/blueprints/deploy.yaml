@@ -1678,7 +1678,7 @@ rules:
     name: process-babysitting
     type: antipattern
     description: >
-      Starting the application with bun run in a tmux pane and hoping it
+      Starting the application from a dev-runner command in a tmux pane and hoping it
       does not crash. When it does, no one notices until a user reports
       downtime. The container orchestrator eliminates this class of failure.
     links:

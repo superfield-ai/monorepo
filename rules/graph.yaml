@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1386
+rule_count: 1387
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -673,7 +673,7 @@ nodes:
   79e2238757ad: [TEST-A-001, single-cluster-sequential-gate, architecture, TEST, blueprints/test]
   298ede0dfa7f: [TEST-A-002, parallel-ci-suites, architecture, TEST, blueprints/test]
   cd574357727a: [TEST-A-003, fixture-refresh-pipeline, architecture, TEST, blueprints/test]
-  e71a98fb1de2: [TEST-C-001, vitest-unit-tests, checklist, TEST, blueprints/test]
+  e71a98fb1de2: [TEST-C-001, unit-test-runner-configured, checklist, TEST, blueprints/test]
   cd9ec303e282: [TEST-C-002, playwright-installed, checklist, TEST, blueprints/test]
   a8a20e29fa32: [TEST-C-003, golden-fixture-recorded, checklist, TEST, blueprints/test]
   70cc4097e39b: [TEST-C-004, integration-tests-in-k8s, checklist, TEST, blueprints/test]
@@ -1034,6 +1034,7 @@ nodes:
   18b3632e4f2a: [IMPL-ENV-RS-011, justified-rustup, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
   f07925b500c0: [IMPL-ENV-RS-012, justified-gh, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
   c97103fba63d: [IMPL-ENV-RS-013, justified-playwright, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
+  6d2b9f40c7a1: [IMPL-ENV-RS-014, frontend-image-no-build-tooling, implementation, IMPL-ENV-RS, implementations/rs/env-rs]
   0b37f5dc2592: [IMPL-PROCESS-RS-001, github-issues-based-planning, implementation, IMPL-PROCESS-RS, implementations/rs/process-rs]
   c8d2f1a5e9b3: [IMPL-PROCESS-RS-001-A, prd-userflow-state-machines, implementation, IMPL-PROCESS-RS, implementations/rs/process-rs]
   653a8ad8fbbc: [IMPL-PROCESS-RS-002, workflow-state-machine-definition, implementation, IMPL-PROCESS-RS, implementations/rs/process-rs]
@@ -3408,6 +3409,7 @@ edges:
 - [18b3632e4f2a, implements, 9bf3512d80fc]
 - [f07925b500c0, implements, 9bf3512d80fc]
 - [c97103fba63d, implements, 7add10d6242f]
+- [6d2b9f40c7a1, implements, 4b34ef4dc4d7]
 - [0b37f5dc2592, implements, ce4b1e4f537f]
 - [c8d2f1a5e9b3, implements, 60c41e0c35c7]
 - [653a8ad8fbbc, implements, d1479e8e74df]

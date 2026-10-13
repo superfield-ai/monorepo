@@ -14,7 +14,8 @@ rules:
     description: >
       Vitest is the single test driver for all TypeScript test categories
       (unit, API integration, component, E2E). No other test runner (Jest,
-      Mocha, standalone Playwright runner) is permitted.
+      Mocha, standalone Playwright runner) is permitted. Check for TEST-C-018:
+      a grep for jest.fn and vi.fn in test code returns zero results.
     links:
       - {target: e71a98fb1de2, rel: implements}   # TEST-C-001 vitest-unit-tests
       - {target: a12043dd7788, rel: implements}   # TEST-X-004 monolithic-ci-workflow

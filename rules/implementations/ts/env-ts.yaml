@@ -110,6 +110,8 @@ rules:
     description: >
       Bun is justified as a buy decision. Runtime, bundler, test runner, and
       package manager in one binary; replaces Node + npm + webpack + jest.
+      Check for ENV-C-014: git, npm, bun install, and tsc are absent from the
+      frontend image.
     links:
       - {target: 9bf3512d80fc, rel: implements}  # ENV-C-001
     deprecated: false

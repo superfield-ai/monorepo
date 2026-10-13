@@ -150,3 +150,15 @@ rules:
     links:
       - {target: 7add10d6242f, rel: implements}  # ENV-C-016
     deprecated: false
+
+  - number: IMPL-ENV-RS-014
+    hash: 6d2b9f40c7a1
+    name: frontend-image-no-build-tooling
+    type: implementation
+    description: >
+      Check for ENV-C-014: git, cargo, rustc, the WASM build tool, and
+      wasm-opt are absent from the frontend runtime image. The image holds
+      only the built assets and the server binary.
+    links:
+      - {target: 4b34ef4dc4d7, rel: implements}  # ENV-C-014 frontend-no-build-tooling
+    deprecated: false

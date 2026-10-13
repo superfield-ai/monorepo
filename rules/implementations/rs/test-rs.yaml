@@ -272,7 +272,8 @@ rules:
       Do not use mockall or mock traits for database or external service
       testing. Use an ephemeral real PostgreSQL (IMPL-TEST-RS-013). Use recorded fixtures
       for external APIs. Rust's type system catches interface drift at compile
-      time; mocks hide it at runtime.
+      time; mocks hide it at runtime. Check for TEST-C-018: a grep for mockall,
+      mock!, and automock in test code returns zero results.
     links:
       - {target: 1b3bbdf1be70, rel: implements}   # TEST-P-001 prefer-real-systems
     deprecated: false
