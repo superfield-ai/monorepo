@@ -15,6 +15,17 @@ use sqlx::{Executor, PgPool};
 
 const COMPONENTS: [&str; 5] = ["sf-db", "sf-auth", "nexum", "sharp", "orchestrator"];
 
+/// What the seed adds beyond the frozen old chain, one entry per schema version after 1. The old
+/// chain matched schema version 1 exactly. Each later seed change lists its schema-dump lines here.
+/// Version 3 replaces the sessions plaintext token with a hash; the convergence test asserts that
+/// change directly, so it is not an addition here.
+const ADDED_AFTER_THE_CHAIN: &[&str] = &[
+    // Version 2: nexum.relations carries its workspace.
+    "col nexum.relations.workspace_id uuid null=YES default= gen=",
+    "con nexum.relations fk_relations_workspace_id FOREIGN KEY (workspace_id) REFERENCES workspaces(id)",
+    "idx nexum.relations_workspace_id_idx CREATE INDEX relations_workspace_id_idx ON nexum.relations USING btree (workspace_id)",
+];
+
 async fn pool(pg: &DockerPg, db: &str) -> PgPool {
     PgPoolOptions::new()
         .max_connections(2)
@@ -125,7 +136,8 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
     let legacy = new_db(&admin, &pg, "legacy").await;
     let chain_only = new_db(&admin, &pg, "chain_only").await;
 
-    // The seed from an empty database is the schema the old chain produced.
+    // The seed from an empty database is the schema the old chain produced, plus the listed
+    // additions made since.
     apply_legacy_chain(&chain_only, None).await;
     assert!(sf_db::run_migrations(&fresh).await.expect("seed fresh"));
     assert!(sf_db::run_migrations(&twice).await.expect("seed twice"));
@@ -155,11 +167,41 @@ async fn the_seed_converges_empty_seeded_and_legacy_databases_and_keeps_their_ro
 
     let expected = schema_dump(&fresh).await;
     let chain_dump = schema_dump(&chain_only).await;
+    let mut chain_plus_additions = chain_dump.clone();
+    chain_plus_additions.extend(ADDED_AFTER_THE_CHAIN.iter().map(|l| l.to_string()));
+    chain_plus_additions.sort();
+    let mut expected_sorted = expected.clone();
+    expected_sorted.sort();
+    // The seed has also moved past the old chain at sessions: they are keyed on a token hash, not
+    // the plaintext token. Compare everything else, then assert the sessions change directly.
+    let past_chain = |l: &&String| l.contains("auth.sessions") && l.contains("token");
+    let seed_rest: Vec<String> = expected_sorted
+        .iter()
+        .filter(|l| !past_chain(l))
+        .cloned()
+        .collect();
+    let chain_rest: Vec<String> = chain_plus_additions
+        .iter()
+        .filter(|l| !past_chain(l))
+        .cloned()
+        .collect();
     assert_eq!(
-        expected,
-        chain_dump,
-        "seed vs old chain: {}",
-        diff(&expected, &chain_dump)
+        seed_rest,
+        chain_rest,
+        "seed vs old chain plus additions: {}",
+        diff(&seed_rest, &chain_rest)
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|l| l.contains("col auth.sessions.token_hash bytea")),
+        "the seed keys sessions on a token hash"
+    );
+    assert!(
+        !expected
+            .iter()
+            .any(|l| l.starts_with("col auth.sessions.token ")),
+        "the seed has no plaintext token column"
     );
     assert!(
         expected
@@ -326,4 +368,54 @@ async fn the_seed_creates_the_orchestrator_gardening_cursor() {
             .await
             .unwrap();
     assert!(found.0);
+}
+
+/// An old database keyed sessions on the plaintext token. The seed drops that column only when the
+/// table is empty. While a plaintext row remains it aborts, and it changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_seed_drops_the_plaintext_session_token_only_when_no_session_remains() {
+    let Some(pg) = start_or_skip() else { return };
+    let admin = pool(&pg, "superfield").await;
+    let fresh = new_db(&admin, &pg, "fresh").await;
+    let old = new_db(&admin, &pg, "old").await;
+    sf_db::run_migrations(&fresh).await.expect("seed fresh");
+
+    apply_legacy_chain(&old, None).await;
+    old.execute(
+        "INSERT INTO auth.sessions (token, workspace_id, user_id, role, expires_at)
+             VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'owner', now())",
+    )
+    .await
+    .expect("a plaintext session row");
+
+    match sf_db::apply_seed(&old).await {
+        Err(MigrationError::Seed(e)) => assert!(
+            e.to_string().contains("plaintext session tokens"),
+            "the refusal names the cause: {e}"
+        ),
+        other => panic!("expected the seed to abort on a plaintext session row, got {other:?}"),
+    }
+    let left: (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM auth.sessions),
+                EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'auth' AND table_name = 'sessions'
+                          AND column_name = 'token')",
+    )
+    .fetch_one(&old)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        (1, true),
+        "the aborted seed keeps the row and the column"
+    );
+
+    // Once the plaintext rows are gone, the seed converges the table to the hashed shape.
+    old.execute("DELETE FROM auth.sessions").await.unwrap();
+    assert!(sf_db::run_migrations(&old)
+        .await
+        .expect("seed the emptied database"));
+    let expected = schema_dump(&fresh).await;
+    let got = schema_dump(&old).await;
+    assert_eq!(expected, got, "{}", diff(&expected, &got));
 }

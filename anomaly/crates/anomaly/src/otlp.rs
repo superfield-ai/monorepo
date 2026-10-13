@@ -1,9 +1,10 @@
 //! OTLP/HTTP export (blueprint OBS-P-001, OBS-D-001). A [`Sink`] that posts spans and logs as OTLP JSON to a
 //! collector elsewhere, so telemetry can leave the one Postgres that the episodes store writes to.
 //!
-//! The rows are already OTLP-shaped, so this module only renames fields and encodes values the way the
-//! OTLP JSON mapping asks: ids as lowercase hex, 64-bit integers as decimal strings, attributes as key/value
-//! lists. Rows are validated and scrubbed before they leave the process, exactly as the store does. Trace and span
+//! The rows are already OTLP-shaped, so this module only copies them into the generated OTLP messages
+//! ([`crate::proto`]). serde writes those messages in the OTLP JSON mapping: ids as lowercase hex, 64-bit integers
+//! as decimal strings, attributes as key/value lists. No JSON is built by hand.
+//! Rows are validated and scrubbed before they leave the process, exactly as the store does. Trace and span
 //! ids are never rewritten, so a trace that started in a browser header is the same trace at the collector.
 //!
 //! Failure handling follows the OTLP specification: a transport failure, `429`, `502`, `503`, or `504` keeps every
@@ -13,9 +14,19 @@
 
 use crate::exporter::{Delivery, Sink};
 use crate::model::{LogRow, Row, SpanRow};
+use crate::proto::collector::logs::v1::ExportLogsServiceRequest;
+use crate::proto::collector::trace::v1::ExportTraceServiceRequest;
+use crate::proto::common::v1::any_value::Value as Kind;
+use crate::proto::common::v1::{
+    AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList,
+};
+use crate::proto::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use crate::proto::resource::v1::Resource;
+use crate::proto::trace::v1::span::Event;
+use crate::proto::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use crate::scrub::scrub_row;
 use crate::store::Written;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -214,46 +225,65 @@ impl Sink for OtlpHttp {
     }
 }
 
-/// The OTLP `AnyValue` for a JSON value. Integers travel as decimal strings, as the JSON mapping requires.
-pub fn any_value(v: &Value) -> Value {
-    match v {
-        Value::Null => json!({}),
-        Value::Bool(b) => json!({ "boolValue": b }),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => json!({ "intValue": i.to_string() }),
-            None => json!({ "doubleValue": n.as_f64().unwrap_or(0.0) }),
-        },
-        Value::String(s) => json!({ "stringValue": s }),
-        Value::Array(items) => {
-            json!({ "arrayValue": { "values": items.iter().map(any_value).collect::<Vec<_>>() } })
-        }
-        Value::Object(map) => json!({ "kvlistValue": { "values": key_values(map) } }),
+/// The OTLP `AnyValue` for a JSON value. serde writes integers as decimal strings, as the JSON mapping requires.
+pub fn any_value(v: &Value) -> AnyValue {
+    let value = match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(Kind::BoolValue(*b)),
+        Value::Number(n) => Some(match n.as_i64() {
+            Some(i) => Kind::IntValue(i),
+            None => Kind::DoubleValue(n.as_f64().unwrap_or(0.0)),
+        }),
+        Value::String(s) => Some(Kind::StringValue(s.clone())),
+        Value::Array(items) => Some(Kind::ArrayValue(ArrayValue {
+            values: items.iter().map(any_value).collect(),
+        })),
+        Value::Object(map) => Some(Kind::KvlistValue(KeyValueList {
+            values: key_values(map),
+        })),
+    };
+    AnyValue { value }
+}
+
+fn key_value(key: &str, v: &Value) -> KeyValue {
+    KeyValue {
+        key: key.to_string(),
+        value: Some(any_value(v)),
+        ..KeyValue::default()
     }
 }
 
-fn key_values(map: &Map<String, Value>) -> Vec<Value> {
-    map.iter()
-        .map(|(k, v)| json!({ "key": k, "value": any_value(v) }))
-        .collect()
+/// Entries are sorted by key. Whether `serde_json` keeps insertion order depends on a feature that other crates
+/// in a workspace build can switch on, so sorting keeps the export identical in every build.
+fn key_values(map: &Map<String, Value>) -> Vec<KeyValue> {
+    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries.into_iter().map(|(k, v)| key_value(k, v)).collect()
 }
 
 /// An OTLP attribute list. An object becomes one entry per key. Anything else that is not null is kept whole
 /// under the key `value`, so no attribute is lost.
-pub fn attributes(v: &Value) -> Vec<Value> {
+pub fn attributes(v: &Value) -> Vec<KeyValue> {
     match v {
         Value::Object(map) => key_values(map),
         Value::Null => Vec::new(),
-        other => vec![json!({ "key": "value", "value": any_value(other) })],
+        other => vec![key_value("value", other)],
     }
 }
 
-fn nanos(n: i64) -> Value {
-    Value::String(n.to_string())
+/// OTLP times are unsigned. A time before 1970 cannot be sent, so it becomes zero.
+fn nanos(n: i64) -> u64 {
+    u64::try_from(n).unwrap_or(0)
+}
+
+/// The bytes of a hex id. Rows are validated before export, so their ids are always lowercase hex.
+fn id(hex_id: &str) -> Vec<u8> {
+    hex::decode(hex_id).unwrap_or_default()
 }
 
 /// One span event. An object with `name`, `time_unix_nano`, and `attributes` maps directly. Other shapes keep every
 /// field as an attribute and are stamped with the span's start.
-fn event(ev: &Value, span_start: i64) -> Value {
+fn event(ev: &Value, span_start: i64) -> Event {
     let (name, time, attrs) = match ev {
         Value::Object(map) => {
             let name = map.get("name").and_then(Value::as_str).unwrap_or("event");
@@ -279,48 +309,87 @@ fn event(ev: &Value, span_start: i64) -> Value {
         }
         other => ("event".to_string(), span_start, attributes(other)),
     };
-    json!({ "name": name, "timeUnixNano": nanos(time), "attributes": attrs })
+    Event {
+        time_unix_nano: nanos(time),
+        name,
+        attributes: attrs,
+        ..Event::default()
+    }
 }
 
-fn span_json(s: &SpanRow) -> Value {
-    let mut span = json!({
-        "traceId": s.trace_id,
-        "spanId": s.span_id,
-        "name": s.name,
-        "kind": s.kind,
-        "startTimeUnixNano": nanos(s.start_unix_nano),
-        "endTimeUnixNano": nanos(s.end_unix_nano),
-        "attributes": attributes(&s.attributes),
-        "status": { "code": s.status_code },
-        "events": s.events.as_array().map(|evs| evs.iter().map(|e| event(e, s.start_unix_nano)).collect::<Vec<_>>()).unwrap_or_default(),
-    });
-    if let Some(parent) = &s.parent_span_id {
-        span["parentSpanId"] = json!(parent);
+fn otlp_span(s: &SpanRow) -> Span {
+    Span {
+        trace_id: id(&s.trace_id),
+        span_id: id(&s.span_id),
+        parent_span_id: s.parent_span_id.as_deref().map(id).unwrap_or_default(),
+        name: s.name.clone(),
+        kind: i32::from(s.kind),
+        start_time_unix_nano: nanos(s.start_unix_nano),
+        end_time_unix_nano: nanos(s.end_unix_nano),
+        attributes: attributes(&s.attributes),
+        events: s
+            .events
+            .as_array()
+            .map(|evs| evs.iter().map(|e| event(e, s.start_unix_nano)).collect())
+            .unwrap_or_default(),
+        status: Some(Status {
+            message: s.status_message.clone().unwrap_or_default(),
+            code: i32::from(s.status_code),
+        }),
+        ..Span::default()
     }
-    if let Some(message) = &s.status_message {
-        span["status"]["message"] = json!(message);
-    }
-    span
 }
 
-fn log_json(l: &LogRow) -> Value {
-    let mut log = json!({
-        "timeUnixNano": nanos(l.time_unix_nano),
-        "severityNumber": l.severity_number,
-        "severityText": l.severity_text,
-        "body": { "stringValue": l.body },
-        "attributes": attributes(&l.attributes),
-    });
-    if let Some(trace_id) = &l.trace_id {
-        log["traceId"] = json!(trace_id);
+fn otlp_log(l: &LogRow) -> LogRecord {
+    LogRecord {
+        time_unix_nano: nanos(l.time_unix_nano),
+        severity_number: i32::from(l.severity_number),
+        severity_text: l.severity_text.clone(),
+        body: Some(AnyValue {
+            value: Some(Kind::StringValue(l.body.clone())),
+        }),
+        attributes: attributes(&l.attributes),
+        trace_id: l.trace_id.as_deref().map(id).unwrap_or_default(),
+        span_id: l.span_id.as_deref().map(id).unwrap_or_default(),
+        ..LogRecord::default()
     }
-    if let Some(span_id) = &l.span_id {
-        log["spanId"] = json!(span_id);
-    }
-    log
 }
 
 const SCOPE_NAME: &str = "anomaly";
+
+fn scope() -> Option<InstrumentationScope> {
+    Some(InstrumentationScope {
+        name: SCOPE_NAME.into(),
+        ..InstrumentationScope::default()
+    })
+}
+
+fn resource(r: &Value) -> Option<Resource> {
+    Some(Resource {
+        attributes: attributes(r),
+        ..Resource::default()
+    })
+}
+
+/// The JSON text of a value with every object's keys sorted, so the group order does not depend on the build.
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let body: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| format!("{}:{}", Value::String(k.clone()), canonical(v)))
+                .collect();
+            format!("{{{}}}", body.join(","))
+        }
+        Value::Array(items) => {
+            let body: Vec<String> = items.iter().map(canonical).collect();
+            format!("[{}]", body.join(","))
+        }
+        other => other.to_string(),
+    }
+}
 
 /// Group rows by their resource, so each distinct resource becomes one `resource*` entry.
 fn by_resource<T>(items: &[T], resource: impl Fn(&T) -> &Value) -> Vec<(&Value, Vec<&T>)> {
@@ -328,7 +397,7 @@ fn by_resource<T>(items: &[T], resource: impl Fn(&T) -> &Value) -> Vec<(&Value, 
     for item in items {
         let r = resource(item);
         groups
-            .entry(r.to_string())
+            .entry(canonical(r))
             .or_insert_with(|| (r, Vec::new()))
             .1
             .push(item);
@@ -336,70 +405,88 @@ fn by_resource<T>(items: &[T], resource: impl Fn(&T) -> &Value) -> Vec<(&Value, 
     groups.into_values().collect()
 }
 
-/// The `ExportTraceServiceRequest` body for these spans.
-pub fn encode_spans(spans: &[SpanRow]) -> Value {
-    let resource_spans: Vec<Value> = by_resource(spans, |s| &s.resource)
-        .into_iter()
-        .map(|(resource, group)| {
-            json!({
-                "resource": { "attributes": attributes(resource) },
-                "scopeSpans": [{
-                    "scope": { "name": SCOPE_NAME },
-                    "spans": group.iter().map(|s| span_json(s)).collect::<Vec<_>>(),
+/// The `ExportTraceServiceRequest` for these spans.
+pub fn traces_request(spans: &[SpanRow]) -> ExportTraceServiceRequest {
+    ExportTraceServiceRequest {
+        resource_spans: by_resource(spans, |s| &s.resource)
+            .into_iter()
+            .map(|(r, group)| ResourceSpans {
+                resource: resource(r),
+                scope_spans: vec![ScopeSpans {
+                    scope: scope(),
+                    spans: group.into_iter().map(otlp_span).collect(),
+                    ..ScopeSpans::default()
                 }],
+                ..ResourceSpans::default()
             })
-        })
-        .collect();
-    json!({ "resourceSpans": resource_spans })
+            .collect(),
+    }
 }
 
-/// The `ExportLogsServiceRequest` body for these logs.
-pub fn encode_logs(logs: &[LogRow]) -> Value {
-    let resource_logs: Vec<Value> = by_resource(logs, |l| &l.resource)
-        .into_iter()
-        .map(|(resource, group)| {
-            json!({
-                "resource": { "attributes": attributes(resource) },
-                "scopeLogs": [{
-                    "scope": { "name": SCOPE_NAME },
-                    "logRecords": group.iter().map(|l| log_json(l)).collect::<Vec<_>>(),
+/// The `ExportLogsServiceRequest` for these logs.
+pub fn logs_request(logs: &[LogRow]) -> ExportLogsServiceRequest {
+    ExportLogsServiceRequest {
+        resource_logs: by_resource(logs, |l| &l.resource)
+            .into_iter()
+            .map(|(r, group)| ResourceLogs {
+                resource: resource(r),
+                scope_logs: vec![ScopeLogs {
+                    scope: scope(),
+                    log_records: group.into_iter().map(otlp_log).collect(),
+                    ..ScopeLogs::default()
                 }],
+                ..ResourceLogs::default()
             })
-        })
-        .collect();
-    json!({ "resourceLogs": resource_logs })
+            .collect(),
+    }
+}
+
+/// The OTLP JSON body for these spans: [`traces_request`], serialized by serde.
+pub fn encode_spans(spans: &[SpanRow]) -> Value {
+    serde_json::to_value(traces_request(spans)).unwrap_or_default()
+}
+
+/// The OTLP JSON body for these logs: [`logs_request`], serialized by serde.
+pub fn encode_logs(logs: &[LogRow]) -> Value {
+    serde_json::to_value(logs_request(logs)).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::fixtures::{log, span};
+    use serde_json::json;
+
+    /// The JSON serde writes for one generated message.
+    fn js(message: impl serde::Serialize) -> Value {
+        serde_json::to_value(message).unwrap()
+    }
 
     #[test]
     fn values_follow_the_otlp_json_mapping() {
-        assert_eq!(any_value(&json!(null)), json!({}));
-        assert_eq!(any_value(&json!(true)), json!({ "boolValue": true }));
-        assert_eq!(any_value(&json!(7)), json!({ "intValue": "7" }));
-        assert_eq!(any_value(&json!(-7)), json!({ "intValue": "-7" }));
-        assert_eq!(any_value(&json!(1.5)), json!({ "doubleValue": 1.5 }));
+        assert_eq!(js(any_value(&json!(null))), json!({}));
+        assert_eq!(js(any_value(&json!(true))), json!({ "boolValue": true }));
+        assert_eq!(js(any_value(&json!(7))), json!({ "intValue": "7" }));
+        assert_eq!(js(any_value(&json!(-7))), json!({ "intValue": "-7" }));
+        assert_eq!(js(any_value(&json!(1.5))), json!({ "doubleValue": 1.5 }));
         assert_eq!(
-            any_value(&json!(u64::MAX)),
+            js(any_value(&json!(u64::MAX))),
             json!({ "doubleValue": u64::MAX as f64 })
         );
-        assert_eq!(any_value(&json!("x")), json!({ "stringValue": "x" }));
+        assert_eq!(js(any_value(&json!("x"))), json!({ "stringValue": "x" }));
         assert_eq!(
-            any_value(&json!([1, "a"])),
+            js(any_value(&json!([1, "a"]))),
             json!({ "arrayValue": { "values": [{ "intValue": "1" }, { "stringValue": "a" }] } })
         );
         assert_eq!(
-            any_value(&json!({ "k": { "n": 2 } })),
+            js(any_value(&json!({ "k": { "n": 2 } }))),
             json!({ "kvlistValue": { "values": [{ "key": "k", "value": { "kvlistValue": { "values": [{ "key": "n", "value": { "intValue": "2" } }] } } }] } })
         );
         assert_eq!(
-            attributes(&json!(["loose"])),
-            vec![
-                json!({ "key": "value", "value": { "arrayValue": { "values": [{ "stringValue": "loose" }] } } })
-            ]
+            js(attributes(&json!(["loose"]))),
+            json!([
+                { "key": "value", "value": { "arrayValue": { "values": [{ "stringValue": "loose" }] } } }
+            ])
         );
         assert!(attributes(&json!(null)).is_empty());
     }
@@ -477,6 +564,92 @@ mod tests {
         );
         assert!(records[1].get("traceId").is_none());
         assert!(records[1].get("spanId").is_none());
+    }
+
+    /// The export fixtures. They cover every attribute value type, each event shape, a resource that is not an
+    /// object, and every optional field both present and absent.
+    fn golden_rows() -> (Vec<SpanRow>, Vec<LogRow>) {
+        let mut a = span(1);
+        a.parent_span_id = Some("00f067aa0ba902b7".into());
+        a.status_message = Some("boom".into());
+        a.attributes = json!({
+            "http.method": "GET",
+            "retries": 2,
+            "ratio": 0.25,
+            "negative": -7,
+            "huge": u64::MAX,
+            "ok": true,
+            "nothing": null,
+            "tags": ["a", 1, false],
+            "nested": { "k": { "n": 2 }, "empty": {} }
+        });
+        a.events = json!([
+            { "name": "retry", "time_unix_nano": 1500, "attributes": { "n": 1 } },
+            { "name": "camel", "timeUnixNano": 1600 },
+            { "note": "loose", "count": 3 },
+            "text",
+            7
+        ]);
+        let mut b = span(2);
+        b.resource = json!({ "service.name": "other" });
+        b.events = json!({ "not": "an array" });
+        let mut c = span(3);
+        c.kind = 0;
+        c.status_code = 0;
+        c.attributes = json!({});
+        c.resource = json!("loose");
+        let mut d = span(4);
+        d.attributes = json!(["loose", 1]);
+        d.resource = json!(null);
+        d.status_code = 2;
+        d.status_message = Some(String::new());
+        let mut l = log(4);
+        l.attributes = json!({ "k": true, "list": [1.5, "x"] });
+        let mut bare = log(5);
+        bare.trace_id = None;
+        bare.span_id = None;
+        bare.severity_text = String::new();
+        bare.body = String::new();
+        bare.attributes = json!("loose");
+        bare.resource = json!({ "service.name": "other", "melt.tier": "app" });
+        let mut no_span = log(6);
+        no_span.span_id = None;
+        no_span.attributes = json!(null);
+        no_span.resource = json!(null);
+        (vec![a, b, c, d, span(5)], vec![l, bare, no_span])
+    }
+
+    /// The exported OTLP JSON for the fixtures, pinned in `tests/golden/otlp-export.json`. The file was written from
+    /// the hand-built encoder before the export moved onto the generated OTLP types. It is kept as written then.
+    /// One difference is allowed, and it changes no meaning. The old encoder wrote an empty status message as `""`.
+    /// Protobuf cannot tell an empty message from none, and OTLP JSON reads a missing field as empty, so the
+    /// generated types leave it out. Everything else must be equal.
+    #[test]
+    fn export_matches_the_golden_file() {
+        let (spans, logs) = golden_rows();
+        let actual = json!({ "traces": encode_spans(&spans), "logs": encode_logs(&logs) });
+        let mut golden: Value =
+            serde_json::from_str(include_str!("../tests/golden/otlp-export.json")).unwrap();
+        let mut empty_messages = 0;
+        for group in golden["traces"]["resourceSpans"].as_array_mut().unwrap() {
+            for span in group["scopeSpans"][0]["spans"].as_array_mut().unwrap() {
+                let status = span["status"].as_object_mut().unwrap();
+                if status.get("message") == Some(&json!("")) {
+                    status.remove("message");
+                    empty_messages += 1;
+                }
+            }
+        }
+        assert_eq!(
+            empty_messages, 1,
+            "the golden file has one empty status message"
+        );
+        assert_eq!(
+            actual,
+            golden,
+            "export drifted from the golden file. Actual:\n{}",
+            serde_json::to_string_pretty(&actual).unwrap()
+        );
     }
 
     #[test]

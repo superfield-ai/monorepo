@@ -142,7 +142,7 @@ ones:
 
 Environment variables (`server-config.md`): `SHARP_DSN`, `SHARP_PORT`,
 `SHARP_LOG_LEVEL`, `SHARP_MIGRATE_ON_BOOT`, `SHARP_AUTH_DISABLED`,
-`SHARP_ALLOW_RAW_SHA1`, `SHARP_SLOW_QUERY_MS`, `SHARP_HOOK_TIMEOUT_MS`. **None
+`SHARP_SLOW_QUERY_MS`, `SHARP_HOOK_TIMEOUT_MS`. **None
 of these are parsed by the Rust crate yet** — they describe the prototype/target
 server binary. The crate reads only `DATABASE_URL`, and only in integration
 tests.
@@ -270,8 +270,6 @@ rate(sharp_ref_cas_retries_total[5m])
   row-level-security policies in the Sharp migrations; isolation depends on every
   query carrying the right `repo_id`. (Postgres RLS for per-workspace isolation
   exists elsewhere in the monorepo but is not applied to the `sharp` schema.)
-- **SHA-1DC not wired.** Git intake accepts raw SHA-1 under
-  `SHARP_ALLOW_RAW_SHA1`; collision-detection on intake is still a target.
 - **Metrics are targets, not measurements.** Every latency/throughput number
   here comes from v1-plan §3 / the engineering plan as an acceptance _target_.
   v1's promise is "we measure"; hitting the thresholds is a v2 commitment.

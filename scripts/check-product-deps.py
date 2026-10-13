@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Fail when a Cargo path dependency crosses a product boundary without permission.
 
+A product is a top-level directory. A crate under crates/ belongs to the product
+that the [crates] table of scripts/product-deps.toml names for it. Every crate
+directory under crates/ must be named there.
+
+A dependency written as `name = { workspace = true }` is resolved through the
+workspace root's [workspace.dependencies] table. The link belongs to the crate that
+inherits it, not to the workspace root.
+
 Usage: check-product-deps.py [--root DIR] [--selftest]
 """
 import os
@@ -10,52 +18,104 @@ import tomllib
 
 SKIP_DIRS = {"target", "node_modules", ".git", "~", ".agents"}
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+CRATES = "crates"
 
 
-def product_of(root, path):
+def rel_parts(root, path):
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
-    if rel.startswith(".."):
+    if rel == ".." or rel.startswith(".." + os.sep):
         return None
-    if os.sep not in rel:
+    return rel.split(os.sep)
+
+
+def product_of(root, path, crate_map):
+    parts = rel_parts(root, path)
+    if parts is None:
+        return None
+    if len(parts) == 1:
         return "core"
-    top = rel.split(os.sep)[0]
-    return "core" if top == "crates" else top
+    if parts[0] == CRATES:
+        return crate_map.get(parts[1], "core")
+    return parts[0]
 
 
 def manifests(root):
     for base, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         if "Cargo.toml" in files:
             yield os.path.join(base, "Cargo.toml")
 
 
-def path_deps(doc):
+def load(path):
+    with open(path, "rb") as fh:
+        return tomllib.load(fh)
+
+
+def workspace_root(root, manifest_dir):
+    """Return (dir, doc) of the nearest manifest at or above manifest_dir with [workspace]."""
+    here = os.path.realpath(manifest_dir)
+    top = os.path.realpath(root)
+    while True:
+        candidate = os.path.join(here, "Cargo.toml")
+        if os.path.isfile(candidate):
+            doc = load(candidate)
+            if "workspace" in doc:
+                return here, doc
+        if here == top or os.path.dirname(here) == here:
+            return None, None
+        here = os.path.dirname(here)
+
+
+def member_tables(doc):
     tables = [doc.get(t, {}) for t in DEP_TABLES]
-    ws = doc.get("workspace", {})
-    tables.append(ws.get("dependencies", {}))
     for target in doc.get("target", {}).values():
         tables.extend(target.get(t, {}) for t in DEP_TABLES)
-    for table in tables:
+    return tables
+
+
+def path_deps(root, manifest, doc):
+    """Yield (name, path as written, absolute target) for each path dependency of a crate."""
+    base = os.path.dirname(manifest)
+    ws_dir = ws_deps = None
+    for table in member_tables(doc):
         for name, spec in table.items():
-            if isinstance(spec, dict) and "path" in spec:
-                yield name, spec["path"]
+            if not isinstance(spec, dict):
+                continue
+            if "path" in spec:
+                yield name, spec["path"], os.path.normpath(os.path.join(base, spec["path"]))
+            elif spec.get("workspace") is True:
+                if ws_deps is None:
+                    ws_dir, ws_doc = workspace_root(root, base)
+                    ws_deps = (ws_doc or {}).get("workspace", {}).get("dependencies", {})
+                inherited = ws_deps.get(name)
+                if isinstance(inherited, dict) and "path" in inherited:
+                    rel = inherited["path"]
+                    yield name, rel, os.path.normpath(os.path.join(ws_dir, rel))
 
 
 def check(root):
     allow_file = os.path.join(root, "scripts", "product-deps.toml")
-    allow = {}
-    if os.path.isfile(allow_file):
-        with open(allow_file, "rb") as fh:
-            allow = tomllib.load(fh).get("allow", {})
+    config = load(allow_file) if os.path.isfile(allow_file) else {}
+    allow = config.get("allow", {})
+    crate_map = config.get("crates", {})
     errors = []
+    crates_dir = os.path.join(root, CRATES)
+    if os.path.isdir(crates_dir):
+        for name in sorted(os.listdir(crates_dir)):
+            if os.path.isfile(os.path.join(crates_dir, name, "Cargo.toml")) and name not in crate_map:
+                errors.append(f"crates/{name}: no product named for it in [crates] of scripts/product-deps.toml")
     for manifest in manifests(root):
-        with open(manifest, "rb") as fh:
-            doc = tomllib.load(fh)
-        owner = product_of(root, manifest)
-        for name, rel in path_deps(doc):
-            target = os.path.normpath(os.path.join(os.path.dirname(manifest), rel))
-            dest = product_of(root, target)
-            where = os.path.relpath(manifest, root)
+        doc = load(manifest)
+        where = os.path.relpath(manifest, root)
+        owner = product_of(root, manifest, crate_map)
+        ws_deps = doc.get("workspace", {}).get("dependencies", {})
+        for name, spec in ws_deps.items():
+            if isinstance(spec, dict) and "path" in spec:
+                target = os.path.join(os.path.dirname(manifest), spec["path"])
+                if product_of(root, target, crate_map) is None:
+                    errors.append(f"{where}: dependency '{name}' points outside the repository ({spec['path']})")
+        for name, rel, target in path_deps(root, manifest, doc):
+            dest = product_of(root, target, crate_map)
             if dest is None:
                 errors.append(f"{where}: dependency '{name}' points outside the repository ({rel})")
             elif dest != owner and dest not in allow.get(owner, []):
@@ -70,6 +130,10 @@ def selftest():
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as fh:
                 fh.write(text)
+
+        def remove(rel):
+            os.remove(os.path.join(tmp, rel))
+
         write("melt/crates/a/Cargo.toml", '[package]\nname="a"\n[dependencies]\nb={path="../b"}\n')
         write("melt/crates/b/Cargo.toml", '[package]\nname="b"\n')
         write("wham/crates/w/Cargo.toml", '[package]\nname="w"\n')
@@ -82,10 +146,48 @@ def selftest():
         assert len(errs) == 1 and "ccsd" in errs[0], "unlisted dependency must fail"
         write("ccsd/crates/c/Cargo.toml", '[package]\nname="c"\n[target.x.dependencies]\nb={path="../../../melt/crates/b"}\n')
         assert len(check(tmp)) == 1, "target-specific dependency must fail"
-        write("Cargo.toml", '[workspace.dependencies]\nx={path="crates/x"}\n')
-        write("crates/x/Cargo.toml", '[package]\nname="x"\n')
-        assert len(check(tmp)) == 1, "root workspace manifest must count as core"
-    print("SELFTEST PASS  same-product and allowed links pass; unlisted and target-specific links fail.")
+        remove("ccsd/crates/c/Cargo.toml")
+        assert check(tmp) == [], "removing the unlisted dependency must pass again"
+
+        # The crates/ split: each crate directory names its product.
+        crates_map = '[crates]\nsf-db="core"\nsf-cli="core"\nsharp="sharp"\nfastenv="fastenv"\n'
+        write("crates/sf-db/Cargo.toml", '[package]\nname="sf-db"\n')
+        write("crates/sf-cli/Cargo.toml", '[package]\nname="sf-cli"\n[dependencies]\nsf-db={path="../sf-db"}\n')
+        write("crates/sharp/Cargo.toml", '[package]\nname="sharp"\n')
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n')
+        write("scripts/product-deps.toml", '[allow]\nmelt=["wham"]\n' + crates_map)
+        assert check(tmp) == [], "links inside the core product must pass"
+        write("crates/stray/Cargo.toml", '[package]\nname="stray"\n')
+        errs = check(tmp)
+        assert len(errs) == 1 and "crates/stray" in errs[0], "a crate with no product named must fail"
+        remove("crates/stray/Cargo.toml")
+        write("crates/sharp/Cargo.toml", '[package]\nname="sharp"\n[dev-dependencies]\nsf-db={path="../sf-db"}\n')
+        errs = check(tmp)
+        assert len(errs) == 1 and "'sharp' links 'sf-db' from product 'core'" in errs[0], \
+            "an unlisted link between crates/ products must fail"
+        write("scripts/product-deps.toml", '[allow]\nmelt=["wham"]\nsharp=["core"]\n' + crates_map)
+        assert check(tmp) == [], "a listed link between crates/ products must pass"
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n[dependencies]\nsharp={path="../sharp"}\n')
+        errs = check(tmp)
+        assert len(errs) == 1 and "'fastenv' links 'sharp'" in errs[0], "an allowance is per product, not shared"
+
+        # Workspace inheritance: the link belongs to the crate that inherits it.
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n')
+        write("Cargo.toml", '[workspace]\nmembers=["crates/*"]\n[workspace.dependencies]\n'
+                            'sharp={path="crates/sharp"}\nsf-db={path="crates/sf-db"}\n')
+        assert check(tmp) == [], "workspace.dependencies alone links nothing"
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n[dependencies]\nsharp.workspace=true\n')
+        errs = check(tmp)
+        assert len(errs) == 1 and "crates/fastenv" in errs[0] and "'fastenv' links 'sharp'" in errs[0], \
+            "an inherited workspace dependency must be checked as a link"
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n[target.x.build-dependencies]\nsf-db={workspace=true}\n')
+        assert len(check(tmp)) == 1, "an inherited target-specific dependency must be checked"
+        write("crates/fastenv/Cargo.toml", '[package]\nname="fastenv"\n')
+        write("Cargo.toml", '[workspace]\n[workspace.dependencies]\nx={path="../outside"}\n')
+        errs = check(tmp)
+        assert len(errs) == 1 and "outside the repository" in errs[0], "a workspace path outside the repository must fail"
+    print("SELFTEST PASS  same-product and listed links pass; unlisted, target-specific, inherited, "
+          "and unmapped-crate links fail.")
 
 
 if __name__ == "__main__":

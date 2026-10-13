@@ -9,14 +9,38 @@ use melt_pg::{ConnectOptions, Connection, PgError};
 use crate::pairing::State;
 use crate::seed::{recorded_version, SCHEMA_VERSION};
 
-/// Connection settings from `PLATFORM_DB_*`. All five must be present, or the registry is off.
+/// A secret setting. `<KEY>_FILE` names a file that holds it, which is how `melt deploy` hands one over: a
+/// read-only mount, never an environment variable. The file's last line break is dropped. Setting both `<KEY>` and
+/// `<KEY>_FILE` is refused, and so is an empty or unreadable file. `Ok(None)` means neither is set.
+pub fn secret_env(key: &str) -> Result<Option<String>, String> {
+    let file = std::env::var(format!("{key}_FILE")).ok();
+    let direct = std::env::var(key).ok();
+    match (direct, file) {
+        (Some(_), Some(_)) => Err(format!("set {key} or {key}_FILE, not both")),
+        (Some(v), None) => Ok(Some(v)),
+        (None, None) => Ok(None),
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("{key}_FILE: cannot read {path}: {e}"))?;
+            let value = text.strip_suffix('\n').unwrap_or(&text);
+            if value.is_empty() {
+                return Err(format!("{key}_FILE: {path} is empty"));
+            }
+            Ok(Some(value.to_string()))
+        }
+    }
+}
+
+/// Connection settings from `PLATFORM_DB_*`. All five must be present, or the registry is off. The password may
+/// come from `PLATFORM_DB_PASSWORD_FILE`. A file that cannot be read turns the registry off here, so the API
+/// checks it at startup (`secret_env`) and refuses to run instead.
 pub fn options_from_env() -> Option<ConnectOptions> {
     let get = |k: &str| std::env::var(k).ok();
     Some(ConnectOptions {
         host: get("PLATFORM_DB_HOST")?,
         port: get("PLATFORM_DB_PORT")?.parse().ok()?,
         user: get("PLATFORM_DB_USER")?,
-        password: Redacted::new(get("PLATFORM_DB_PASSWORD")?),
+        password: Redacted::new(secret_env("PLATFORM_DB_PASSWORD").ok()??),
         database: get("PLATFORM_DB_NAME")?,
         timeout: Some(Duration::from_secs(30)),
     })
@@ -272,6 +296,18 @@ impl Registry {
         })
     }
 
+    /// Remember that the browser behind this pairing address proved possession of its key. The anti-Sybil
+    /// decision reads it as the browser signal (`credit.rs`).
+    pub fn record_browser_proof(&self, address: &str) -> Result<(), PgError> {
+        self.with(|c| {
+            c.query(
+                "insert into browser_proofs (address) values ($1) on conflict do nothing",
+                &[Some(address)],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// The pairing address a browser-session challenge was issued for.
     pub fn browser_challenge_target(&self, challenge_id: &str) -> Result<Option<String>, PgError> {
         self.with(|c| {
@@ -401,6 +437,50 @@ impl Registry {
         })
     }
 
+    /// The protected refs the repository's owner named, in name order. The default branch is not stored here.
+    pub fn protected_refs(&self, owner: &str, name: &str) -> Result<Vec<String>, PgError> {
+        self.with(|c| {
+            let r = c.query(
+                "select ref_name from protected_refs where owner = $1 and name = $2 order by ref_name",
+                &[Some(owner), Some(name)],
+            )?;
+            Ok(r.rows.into_iter().filter_map(|row| row[0].clone()).collect())
+        })
+    }
+
+    /// Name one more protected ref for a repository. Never removes one. `limit` caps how many a repository
+    /// holds.
+    pub fn protect_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        ref_name: &str,
+        limit: usize,
+    ) -> Result<Protect, PgError> {
+        let max = limit.to_string();
+        self.with(|c| {
+            let r = c.query(
+                "insert into protected_refs (owner, name, ref_name)
+                 select $1, $2, $3
+                 where (select count(*) from protected_refs where owner = $1 and name = $2) < $4::bigint
+                 on conflict do nothing",
+                &[Some(owner), Some(name), Some(ref_name), Some(&max)],
+            )?;
+            if r.affected() == Some(1) {
+                return Ok(Protect::Added);
+            }
+            let held = c.query(
+                "select 1 from protected_refs where owner = $1 and name = $2 and ref_name = $3",
+                &[Some(owner), Some(name), Some(ref_name)],
+            )?;
+            Ok(if held.rows.is_empty() {
+                Protect::Full
+            } else {
+                Protect::Held
+            })
+        })
+    }
+
     /// The tenant an agent belongs to, read fresh on every request. `None` for an unknown agent, or one
     /// enrolled before tenants existed that has not renewed its session since.
     pub fn agent_tenant(&self, agent_id: &str) -> Result<Option<String>, PgError> {
@@ -438,6 +518,17 @@ impl Registry {
         })?;
         self.agent_tenant(agent_id)
     }
+}
+
+/// What naming a protected ref did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protect {
+    /// The ref is protected now.
+    Added,
+    /// It was protected already.
+    Held,
+    /// The repository holds as many named refs as it may.
+    Full,
 }
 
 /// `(pairing_address, public_key, created_at, tenant_id)`.
@@ -489,4 +580,61 @@ pub fn uuid_shape(text: &str) -> Option<()> {
             _ => b.is_ascii_hexdigit(),
         });
     ok.then_some(())
+}
+
+#[cfg(test)]
+mod secret_env_tests {
+    use super::secret_env;
+    use std::sync::Mutex;
+
+    // The process environment is shared by every test thread, so these tests take turns.
+    static ENV: Mutex<()> = Mutex::new(());
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("platform-secret-env-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_secret_comes_from_the_variable_or_from_the_file_named_beside_it() {
+        let _one = ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let key = "PLATFORM_TEST_SECRET_A";
+        let dir = scratch("a");
+        let file = dir.join("value");
+        std::fs::write(&file, "from-file\n").unwrap();
+        std::env::remove_var(key);
+        std::env::remove_var(format!("{key}_FILE"));
+        assert_eq!(secret_env(key), Ok(None));
+        std::env::set_var(key, "from-env");
+        assert_eq!(secret_env(key), Ok(Some("from-env".into())));
+        std::env::remove_var(key);
+        std::env::set_var(format!("{key}_FILE"), &file);
+        // Only the final line break goes. The rest of the file is the secret.
+        assert_eq!(secret_env(key), Ok(Some("from-file".into())));
+        std::fs::write(&file, "a b\n\n").unwrap();
+        assert_eq!(secret_env(key), Ok(Some("a b\n".into())));
+        std::env::remove_var(format!("{key}_FILE"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn both_set_an_empty_file_and_a_missing_file_are_refused() {
+        let _one = ENV.lock().unwrap_or_else(|p| p.into_inner());
+        let key = "PLATFORM_TEST_SECRET_B";
+        let dir = scratch("b");
+        let file = dir.join("value");
+        std::fs::write(&file, "x").unwrap();
+        std::env::set_var(key, "y");
+        std::env::set_var(format!("{key}_FILE"), &file);
+        assert!(secret_env(key).unwrap_err().contains("not both"));
+        std::env::remove_var(key);
+        std::fs::write(&file, "\n").unwrap();
+        assert!(secret_env(key).unwrap_err().contains("is empty"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(secret_env(key).unwrap_err().contains("cannot read"));
+        std::env::remove_var(format!("{key}_FILE"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

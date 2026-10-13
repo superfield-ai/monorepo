@@ -25,6 +25,10 @@ import {
   extractJson,
   backendChain,
   buildArgs,
+  buildEnv,
+  claudePermissionArgs,
+  opencodePermission,
+  CLAUDE_BYPASS_FLAG,
   runCli,
   runCliStream,
   parseClaude,
@@ -34,6 +38,7 @@ import {
   type RunResult,
   type RunCli,
   type RunCliStream,
+  type CliAccess,
 } from './keyless-cli';
 
 // Re-export the shared keyless-CLI contract so this module's long-standing public surface
@@ -46,6 +51,10 @@ export {
   extractJson,
   backendChain,
   buildArgs,
+  buildEnv,
+  claudePermissionArgs,
+  opencodePermission,
+  CLAUDE_BYPASS_FLAG,
   runCli,
   runCliStream,
   parseClaude,
@@ -53,7 +62,7 @@ export {
   parseFor,
   modelFor,
 };
-export type { RunResult, RunCli, RunCliStream };
+export type { RunResult, RunCli, RunCliStream, CliAccess };
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.SF_LLM_TIMEOUT_MS || 150_000);
 const DEBUG = /^(1|true|yes|on)$/i.test(process.env.SF_LLM_DEBUG || '');
@@ -75,14 +84,16 @@ export interface StreamEvent {
 }
 
 /** Claude argv for the LINE-streaming path: `--output-format stream-json` (requires
- * `--verbose`) emits one JSON event per line as the turn progresses (Phase 4). */
+ * `--verbose`) emits one JSON event per line as the turn progresses (Phase 4).
+ * Generation needs no tools: the spec, seed and task are all inline in the prompt.
+ * So the stream runs with the empty allow list (claudePermissionArgs with no access). */
 export function buildStreamArgs(model: string, prompt: string): string[] {
   return [
     '--print',
     '--output-format',
     'stream-json',
     '--verbose', // stream-json requires --verbose
-    '--dangerously-skip-permissions',
+    ...claudePermissionArgs(),
     '--max-turns',
     '6',
     '--model',
@@ -182,7 +193,8 @@ export async function runAgentCLI(
     log(`→ generating via ${backend} (model=${model}, prompt=${fullPrompt.length} chars)…`);
     debug(`${backend} argv: ${[backend, ...args.slice(0, -1)].join(' ')} <prompt:${fullPrompt.length}c>`);
     try {
-      const run = await exec(backend, args, timeoutMs, opts.signal);
+      // Generation reads nothing from disk, so it gets the empty allow list.
+      const run = await exec(backend, args, timeoutMs, opts.signal, buildEnv(backend));
       const text = parseFor(backend, run);
       if (!text || !text.trim()) {
         throw new Error(`${backend} produced empty text — ${describeRun(run)}`);

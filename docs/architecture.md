@@ -126,14 +126,11 @@ The seed is ordered by component dependency: **`sf-db → sf-auth → nexum → 
 
 **Joins are cheap because all schemas live in the same instance.** A query can join `sharp.objects` to `nexum.blocks` to `orchestrator.gardening_cursor` in a single statement with no network round-trip. This is the primary motivation for the single-instance architecture.
 
-**RLS policies are scoped per schema, and are now enforced on both deployment tracks.** The workspace-isolation policies are real: `ENABLE` + `FORCE ROW LEVEL SECURITY` with full CRUD policies across the sharp/nexum/auth tables, keyed on the `app.workspace_id` session variable. They exist in two interchangeable forms with passing acceptance tests:
+**RLS policies are scoped per schema, and the database enforces them.** The workspace-isolation policies are real: `ENABLE` + `FORCE ROW LEVEL SECURITY` with full CRUD policies across the sharp/nexum/auth tables, keyed on the `app.workspace_id` session variable. They live in one place, the workspace-isolation section of the master seed `crates/sf-db/seed/schema.sql`. The acceptance test is `crates/sf-db/tests/rls_workspace_isolation_integration.rs`.
 
-- the k3s/TS form, `packages/db/migrations/0001_rls_workspace_isolation.sql` (`packages/db/tests/integration/rls-workspace-isolation.test.ts`);
-- the appliance form, the workspace-isolation section of `crates/sf-db/seed/schema.sql` (`crates/sf-db/tests/rls_workspace_isolation_integration.rs`).
+Each component's policies apply to its own schema tables only. `acquire_with_workspace_id()` begins a transaction. It sets `app.workspace_id` and the legacy `app.current_principal_id` with `SET LOCAL` semantics. The policies fire for every query in that transaction. The settings end with the transaction. A pooled connection never carries them to the next borrower. No handler calls the helper yet. The handlers call `acquire_workspace()`, which sets only the legacy variable. An unscoped connection sees no workspace-keyed rows. There `current_setting('app.workspace_id', true)` is NULL or empty, so the policies fail closed. A `superfield_admin` BYPASSRLS role lets migrations and background jobs touch every row.
 
-Each component's policies apply to its own schema tables only, and `acquire_with_workspace_id()` sets `app.workspace_id` (and the legacy `app.current_principal_id`) via `SET LOCAL` from the real handlers so the policies can fire. An unscoped connection sees no workspace-keyed rows (`current_setting('app.workspace_id', true)` is NULL → fail-closed). A `superfield_admin` BYPASSRLS role lets migrations and background jobs touch every row.
-
-**The two tracks (no longer split on enforcement):** the **k3s / TS-migrator** track applies `packages/db/migrations` via `packages/db/migrator.ts` (the standalone k8s-Job migrator, never imported by the app server). The **appliance daemon** applies its mirror as the workspace-isolation section of the master seed (`crates/sf-db/seed/schema.sql`), which sits after every RLS-scoped schema in the seed so it matches the TS migrator's "RLS applied last" ordering. That section also self-ensures the `workspace_id` column on each target table before enabling RLS. So on the running self-provisioning appliance, cross-workspace reads/writes are now denied by the database (issue #710).
+**One track.** The appliance daemon applies the policies as the workspace-isolation section of the master seed. That section sits after every RLS-scoped schema in the seed, so RLS is applied last. It also ensures the `workspace_id` column on each target table before it enables RLS. On the running self-provisioning appliance, cross-workspace reads and writes are now denied by the database (issue #710). The old TypeScript migrator track was deleted with the `packages/*` tree. It ran as a Kubernetes Job. The appliance needs no container orchestration platform (PRD §9).
 
 #### Sample cross-component query
 
@@ -276,6 +273,22 @@ Rejected alternatives:
 | OpenAI `text-embedding-3-small` (1536-dim) | External API dependency; breaks the one-binary constraint; costs per embedding; dimension mismatch with existing Nexum data requiring a full re-embed. |
 | OpenAI `text-embedding-ada-002` (1536-dim) | Same objections as above.                                                                                                                              |
 | A larger local model (768+ dim)            | Re-embedding all existing Nexum corpora; larger index; no demonstrated retrieval gain for code/document block workloads.                               |
+
+### Model weights
+
+Nexum makes no network call to embed. It does not download weights at runtime. `hf-hub` is not a dependency.
+
+**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators run it once per host. CI runs it through the `governed-embed-weights` action. The download happens at install time, never at runtime.
+
+**How nexum finds them.** The `NEXUM_MODEL_DIR` environment variable names the directory. `Embedder::new()` reads the three files from it. An unset variable is an error. A missing file is an error. There is no fallback to the network.
+
+**How they are verified.** `models/embedding.sha256` pins each file by SHA-256. It is the one source of truth for the digests. It uses the `sha256sum` format.
+
+- Nexum compiles the manifest into the binary. It reads each file into memory. It hashes those bytes with the `sha2` crate. It refuses a file whose digest differs. It then builds the model from the same bytes it hashed. A file cannot change between the check and the load.
+- The install script checks the same manifest with `sha256sum --strict -c`. It fails if any file still differs after the fetch.
+- The CI action keys its cache on the manifest and the lockfile. A digest or revision change rotates the cache.
+
+**Changing the weights.** A new revision needs a superseding decision, as the standard above says. Update the revision in `models/embedding.lock`. Replace the digests in `models/embedding.sha256`. Re-embed every corpus.
 
 ### Vector column inventory
 
@@ -655,7 +668,11 @@ The daemon serves a single HTTP API over TCP (default bind `0.0.0.0:7000`). All 
 
 ### Authentication model
 
-Session tokens are issued via `POST /api/auth/session` and accepted as:
+An operator issues session tokens on the host with `superfield session issue <ws-id> <uid> <role>`. That command needs the database credential. It is the only verified credential the Forge has today. The HTTP API has no login path. It has no password store and no passkey ceremony. So `POST /api/auth/session` and `POST /api/auth/register` refuse every request with `403 Forbidden`. They once minted a session, or an Owner, for any caller. A real login path belongs to the planned move onto melt-auth.
+
+The database never holds a bearer token. `auth.sessions` stores only `token_hash`, the SHA-256 of the token's 16 bytes. `sf_auth::session::hash_token` computes it with the `sha2` crate. After a row is found by its hash, the stored hash is compared again in constant time with the `subtle` crate. Schema version 3 of the master seed drops the old plaintext `token` column. It aborts while any plaintext session row remains.
+
+Session tokens are accepted as:
 
 - `X-Session-Token: <uuid>` request header, or
 - `session` or `superfield_auth` cookie.
@@ -670,9 +687,9 @@ The `role` carried by the `AuthContext` is one of seven implemented roles (`owne
 | ------------ | ------------------------------- | ------------------------ | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET`        | `/health`                       | None                     | `lib`          | Unauthenticated liveness probe — returns `{"status":"ok"}` for load balancers and E2E setup                                                                                                                                                                                                                                                                                           |
 | `GET`        | `/api/auth/health`              | None                     | `auth`         | Liveness probe — always returns `{"status":"ok"}`                                                                                                                                                                                                                                                                                                                                     |
-| `POST`       | `/api/auth/session`             | None                     | `auth`         | Issue a session token for a `(workspace_id, user_id, role)` triple                                                                                                                                                                                                                                                                                                                    |
+| `POST`       | `/api/auth/session`             | Refused                  | `auth`         | Always `403`. The HTTP API cannot verify a credential. Sessions come from `superfield session issue`                                                                                                                                                                                                                                                                                  |
 | `DELETE`     | `/api/auth/session/{token}`     | None                     | `auth`         | Revoke an existing session token (idempotent, 204)                                                                                                                                                                                                                                                                                                                                    |
-| `POST`       | `/api/auth/register`            | None                     | `auth`         | Dev/E2E bootstrap: mint a fresh workspace + user, issue a token                                                                                                                                                                                                                                                                                                                       |
+| `POST`       | `/api/auth/register`            | Refused                  | `auth`         | Always `403`. It once created an Owner with no password check                                                                                                                                                                                                                                                                                                                         |
 | `GET`        | `/api/status`                   | Required                 | `api`          | Authenticated liveness probe — echoes workspace/user/role                                                                                                                                                                                                                                                                                                                             |
 | `GET`        | `/api/me`                       | Required                 | `api`          | Current principal identity + RLS session-variable verification                                                                                                                                                                                                                                                                                                                        |
 | `GET`        | `/studio/status`                | Required                 | `studio`       | Studio mode flag + auth context (browser UI health check)                                                                                                                                                                                                                                                                                                                             |
@@ -709,7 +726,7 @@ The `role` carried by the `AuthContext` is one of seven implemented roles (`owne
 ```
 crates/sf-serve/src/routes/
 ├── mod.rs          — module declarations and route-table doc comment
-├── auth.rs         — /api/auth/* (public — session lifecycle, register)
+├── auth.rs         — /api/auth/* (public — session revoke; issuance and register refused with 403)
 ├── api.rs          — /api/* (auth required — app API)
 ├── studio.rs       — /studio/* (auth required — control-panel API: status, issues, steer) (#672)
 ├── orchestrator.rs — /orchestrator/*, /analytics/* (auth required — control + loop/slot analytics + SSE) (#674)
@@ -831,11 +848,11 @@ The host-process backend behind the supervisor is `deployment::WorkloadLauncher`
 
 ### FastenvManifest consumer contract
 
-The deployment tier is driven by the **engine-agnostic `FastenvManifest`**. The Rust `deployment::FastenvManifest` is the **canonical** definition of the wire shape (ratified 2026-07-02, archive-the-prototype decision: Rust canonical, with the TS artifact generated or deleted). The TypeScript emitter `packages/control-core/fastenv-translate.ts` (which translates Kubernetes manifests / docker-compose into the engine-agnostic spec) is archived-prototype interim — it survives only until the `packages/*` tree is archived, kept in sync field-for-field with JSON round-trip / contract tests on both sides in the meantime. The supervisor reads each `Workload`'s `name`, `image`, `command`, `env`, `stateful`, and optional `health` probe. A `Workload` with `stateful: true` is the StatefulSet equivalent (Postgres), an in-process service registry plus host-local addressing replaces kube-proxy + CoreDNS, and `HealthProbe` is consumed by the `doctor` readiness surface.
+The deployment tier is driven by the **engine-agnostic `FastenvManifest`**. The Rust `deployment::FastenvManifest` is the **canonical** definition of the wire shape (ratified 2026-07-02, archive-the-prototype decision: Rust canonical, with the TS artifact generated or deleted). It is now the only definition. The TypeScript emitter that translated Kubernetes manifests into this spec was deleted with the `packages/*` tree. The supervisor reads each `Workload`'s `name`, `image`, `command`, `env`, `stateful`, and optional `health` probe. A `Workload` with `stateful: true` is the StatefulSet equivalent (Postgres), an in-process service registry plus host-local addressing replaces kube-proxy + CoreDNS, and `HealthProbe` is consumed by the `doctor` readiness surface.
 
-### Backend selector and doctor
+### Deploy backend and doctor
 
-**fastenv is the default deploy backend** (ratified 2026-07-02, archive-the-prototype decision). The TS selector `runDeployCommand` (`packages/core/commands/deploy.ts`) — which takes a `backend: "k3s" | "fastenv"` option and still hardcodes `k3s` as its default (CLI flag `superfield deploy --backend fastenv`) — is archived-prototype interim: its k3s path and its default are slated for archival with the rest of `packages/*` and are not appliance architecture. On the fastenv backend it translates `deploy/base/*.yaml` into a `FastenvManifest`, runs `fastenv doctor` for provision, then `fastenv up --manifest … --health-gate` for deploy + readiness — and the recorded command trace contains **only `fastenv` commands** (issue #660 criterion 4). `fastenv doctor` (the subcommand that shipped with Milestone 1, see below) is the host-prerequisite preflight: it verifies KVM, CPU virtualisation flags, the Firecracker and `crun` binaries, TUN/TAP, overlayfs, and kernel version before any VM lifecycle command is attempted.
+**fastenv is the deploy backend** (ratified 2026-07-02, archive-the-prototype decision). There is no k3s backend. The TypeScript selector that offered one was deleted with the `packages/*` tree. A deploy runs `fastenv doctor` to provision. Then it runs `fastenv up --manifest … --health-gate` to deploy and wait for readiness. It runs no `kubectl`, `k3d`, or `docker` command (issue #660 criterion 4). `fastenv doctor` (the subcommand that shipped with Milestone 1, see below) is the host-prerequisite preflight: it verifies KVM, CPU virtualisation flags, the Firecracker and `crun` binaries, TUN/TAP, overlayfs, and kernel version before any VM lifecycle command is attempted.
 
 ---
 

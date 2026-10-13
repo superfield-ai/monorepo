@@ -59,8 +59,10 @@ use crate::state::AppState;
 
 /// Process-wide embedding model, loaded lazily on the first `POST /studio/docs`.
 ///
-/// [`Embedder::new`] downloads / mmaps the governed model weights, which is
-/// expensive — far too costly to repeat per request. The CLI builds one
+/// [`Embedder::new`] reads the governed model weights from the local directory
+/// named by `NEXUM_MODEL_DIR`. It checks each file's SHA-256 digest. It makes
+/// no network call. A missing or mismatched file fails the request with a
+/// `500`. The load is far too costly to repeat per request. The CLI builds one
 /// embedder per `superfield garden` invocation; the long-lived server builds
 /// one per process and shares it (the model is read-only and `Send + Sync`).
 static EMBEDDER: OnceCell<Arc<Embedder>> = OnceCell::const_new();

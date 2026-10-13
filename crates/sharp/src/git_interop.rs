@@ -2,25 +2,31 @@
 //!
 //! Implements byte-identical Git interoperability:
 //!
-//! **Import** reads the Git object store on disk (loose objects in
-//! `objects/<xx>/<rest>` and packed objects in `objects/pack/*.pack`) without
-//! executing any `git` subprocess.  Each inflated canonical payload is verified
-//! against its SHA-1, then stored in `sharp.git_objects` keyed by that SHA-1.
-//! Refs in `refs/` and `HEAD` are mirrored to `sharp.git_refs`.
+//! **Import** reads the Git object store on disk without running any `git`
+//! subprocess. It reads loose objects in `objects/<xx>/<rest>` and packed
+//! objects in `objects/pack/*.pack`. Delta objects of both kinds (`OFS_DELTA`
+//! and `REF_DELTA`) are resolved. Index files with 64-bit offsets are read.
+//! Each inflated canonical payload is verified against its SHA-1, then stored
+//! in `sharp.git_objects` keyed by that SHA-1. Refs in `refs/` and `HEAD` are
+//! mirrored to `sharp.git_refs`. An object that cannot be read or verified
+//! fails the import. Nothing is skipped.
 //!
 //! **Export** is linear-only: it walks the parent chain from the branch tip,
 //! refuses (returns `Err`) if any commit has more than one parent, then
-//! materialises every reachable object as a zlib-deflated loose object in a
-//! fresh bare repo directory.  The resulting bare repo passes `git fsck`
+//! materialises every stored object as a zlib-deflated loose object in a
+//! fresh bare repo directory. The resulting bare repo passes `git fsck`
 //! without warnings because Sharp's stored bytes are already the canonical
 //! form Git would hash.
 //!
-//! SHA-1 is the default (matching Git's default).  The `SHARP_ALLOW_RAW_SHA1`
-//! environment variable is checked before skipping the SHA-1DC collision guard;
-//! v1 simply uses the standard `sha1` crate (no DC check) and defers the DC
-//! posture decision per `docs/architecture.md §Sharp — Tier-1 Rust Semantic Merge § Components (crates/sharp)`.
+//! The Git codec is bought. `gix-pack` reads pack indexes and packs, and
+//! resolves deltas. `gix-object` parses and writes object headers and commit
+//! bodies. `gix-hash` computes ids with collision-detecting SHA-1 (`sha1dc`).
+//! This module keeps only Sharp's store logic above the codec: which objects
+//! to read, how to verify them, and how they land in `sharp.git_objects`.
 //!
 //! Submodule recursion and Git LFS object fetch are explicit v1 punts.
+//! Repositories that borrow objects through `objects/info/alternates` are
+//! refused, since their objects live outside the repository.
 //!
 //! Canonical doc: `crates/sharp/docs/git-interop.md`.
 //!
@@ -29,7 +35,9 @@
 use crate::error::SharpError;
 use crate::git_canonical::{self, HashAlgo, ObjectKind};
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use gix_hash::ObjectId;
 use sqlx::{PgPool, Row};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -58,6 +66,9 @@ pub enum GitInteropError {
 
     #[error("malformed pack file {path}: {reason}")]
     MalformedPack { path: PathBuf, reason: String },
+
+    #[error("unsupported repository layout: {0}")]
+    Unsupported(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -74,7 +85,7 @@ pub struct ImportResult {
     /// Symbolic target of HEAD (`refs/heads/main`, etc.), if HEAD is a
     /// symbolic ref.  `None` for a detached HEAD.
     pub head: Option<String>,
-    /// Non-fatal per-object warnings (hash mismatches, unsupported types …).
+    /// Non-fatal warnings about refs. Object errors are fatal, not warnings.
     pub warnings: Vec<String>,
 }
 
@@ -92,122 +103,254 @@ pub struct ExportResult {
 }
 
 // ---------------------------------------------------------------------------
-// Git object kinds
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitKind {
-    Blob,
-    Tree,
-    Commit,
-    Tag,
-}
-
-impl GitKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            GitKind::Blob => "blob",
-            GitKind::Tree => "tree",
-            GitKind::Commit => "commit",
-            GitKind::Tag => "tag",
-        }
-    }
-
-    /// Map to the git-canonical [`ObjectKind`].
-    fn to_canonical(self) -> ObjectKind {
-        match self {
-            GitKind::Blob => ObjectKind::Blob,
-            GitKind::Tree => ObjectKind::Tree,
-            GitKind::Commit => ObjectKind::Commit,
-            GitKind::Tag => ObjectKind::Tag,
-        }
-    }
-
-    fn from_str(s: &str) -> Option<GitKind> {
-        match s {
-            "blob" => Some(GitKind::Blob),
-            "tree" => Some(GitKind::Tree),
-            "commit" => Some(GitKind::Commit),
-            "tag" => Some(GitKind::Tag),
-            _ => None,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Git canonical hashing
 // ---------------------------------------------------------------------------
 
-/// Compute the Git SHA-1 for a canonical payload.
+/// The hash Git interop uses. Import and export are SHA-1, Git's default.
+const INTEROP_ALGO: HashAlgo = HashAlgo::Sha1;
+
+/// Compute the Git SHA-1 hex for a canonical payload.
 ///
-/// Git hashes `"<kind> <decimal-size>\0<payload>"`.
-fn git_sha1(kind: GitKind, payload: &[u8]) -> String {
-    let id = git_canonical::hash_object(kind.to_canonical(), payload, HashAlgo::Sha1);
-    git_canonical::id_hex(&id)
+/// The hasher is collision-detecting. A payload that carries a known SHA-1
+/// collision attack is refused.
+fn git_sha1(kind: ObjectKind, payload: &[u8]) -> Result<String, String> {
+    git_canonical::hash_object(kind, payload, INTEROP_ALGO)
+        .map(|id| git_canonical::id_hex(&id))
+        .map_err(|e| e.to_string())
+}
+
+/// Check that `payload` hashes to `expected`.
+fn verify_id(expected: &ObjectId, kind: ObjectKind, payload: &[u8]) -> Result<(), GitInteropError> {
+    let expected = expected.to_string();
+    let computed = git_sha1(kind, payload).map_err(|reason| GitInteropError::HashMismatch {
+        expected: expected.clone(),
+        computed: reason,
+    })?;
+    if computed != expected {
+        return Err(GitInteropError::HashMismatch { expected, computed });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Loose object reading
+// Reading Git's object store
+// ---------------------------------------------------------------------------
+
+/// One Git object read from disk and verified against its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitObject {
+    /// Lowercase hex SHA-1.
+    pub id: String,
+    /// Object kind.
+    pub kind: ObjectKind,
+    /// Inflated canonical payload, without the `<kind> <size>\0` header.
+    pub data: Vec<u8>,
+}
+
+/// Git's on-disk object store: loose objects and packs.
+///
+/// [`GitObjectStore::objects`] yields every object exactly once. Loose objects
+/// come first, then each pack in offset order. An object stored twice is
+/// yielded once, since both copies hash to the same id.
+pub struct GitObjectStore {
+    loose: Vec<(ObjectId, PathBuf)>,
+    packs: Vec<(PathBuf, gix_pack::Bundle)>,
+}
+
+/// Memory the delta-base cache may use while reading one store.
+const DELTA_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+impl GitObjectStore {
+    /// Open the object store under `git_dir`, which is a bare repo or a
+    /// `.git` directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the store borrows objects through alternates, or if a pack
+    /// or its index cannot be opened, or if a pack and its index disagree on
+    /// the object count.
+    pub fn open(git_dir: &Path) -> Result<Self, GitInteropError> {
+        let objects_dir = git_dir.join("objects");
+        let alternates = objects_dir.join("info").join("alternates");
+        if let Ok(content) = std::fs::read_to_string(&alternates) {
+            if content.lines().any(|l| !l.trim().is_empty()) {
+                return Err(GitInteropError::Unsupported(format!(
+                    "{} borrows objects from another repository; repack it with \
+                     `git repack -a -d` and remove the alternates file first",
+                    alternates.display()
+                )));
+            }
+        }
+
+        let loose = collect_loose_objects(git_dir)?;
+
+        let mut packs = Vec::new();
+        let pack_dir = objects_dir.join("pack");
+        if pack_dir.is_dir() {
+            let mut pack_paths: Vec<PathBuf> = std::fs::read_dir(&pack_dir)?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<Result<Vec<_>, _>>()?;
+            pack_paths.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("pack"));
+            pack_paths.sort();
+            for path in pack_paths {
+                let bundle = gix_pack::Bundle::at(&path, INTEROP_ALGO.to_gix()).map_err(|e| {
+                    GitInteropError::MalformedPack {
+                        path: path.clone(),
+                        reason: format!("cannot open pack and index: {e}"),
+                    }
+                })?;
+                if bundle.index.num_objects() != bundle.pack.num_objects() {
+                    return Err(GitInteropError::MalformedPack {
+                        path,
+                        reason: format!(
+                            "index lists {} objects but the pack holds {}",
+                            bundle.index.num_objects(),
+                            bundle.pack.num_objects()
+                        ),
+                    });
+                }
+                packs.push((path, bundle));
+            }
+        }
+        Ok(GitObjectStore { loose, packs })
+    }
+
+    /// Iterate over every object in the store, verified against its id.
+    pub fn objects(&self) -> GitObjects<'_> {
+        GitObjects {
+            store: self,
+            loose_next: 0,
+            pack_next: 0,
+            pack_order: Vec::new(),
+            entry_next: 0,
+            seen: HashSet::new(),
+            inflate: gix_zlib::Inflate::default(),
+            cache: gix_pack::cache::lru::MemoryCappedHashmap::new(DELTA_CACHE_BYTES),
+            buf: Vec::new(),
+        }
+    }
+}
+
+/// Iterator returned by [`GitObjectStore::objects`].
+pub struct GitObjects<'a> {
+    store: &'a GitObjectStore,
+    loose_next: usize,
+    pack_next: usize,
+    /// Entry indices of the current pack, sorted by pack offset. Bases come
+    /// before their deltas in that order, so the cache serves them.
+    pack_order: Vec<u32>,
+    entry_next: usize,
+    seen: HashSet<ObjectId>,
+    inflate: gix_zlib::Inflate,
+    cache: gix_pack::cache::lru::MemoryCappedHashmap,
+    buf: Vec<u8>,
+}
+
+impl GitObjects<'_> {
+    fn read_packed(&mut self, pack: usize, entry: u32) -> Result<GitObject, GitInteropError> {
+        let (path, bundle) = &self.store.packs[pack];
+        let id = ObjectId::from(bundle.index.oid_at_index(entry));
+        let (data, _location) = bundle
+            .get_object_by_index(entry, &mut self.buf, &mut self.inflate, &mut self.cache)
+            .map_err(|e| GitInteropError::MalformedPack {
+                path: path.clone(),
+                reason: format!("cannot decode object {id}: {e}"),
+            })?;
+        let kind = ObjectKind::from_gix(data.kind);
+        verify_id(&id, kind, data.data)?;
+        Ok(GitObject {
+            id: id.to_string(),
+            kind,
+            data: data.data.to_vec(),
+        })
+    }
+}
+
+impl Iterator for GitObjects<'_> {
+    type Item = Result<GitObject, GitInteropError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some((id, path)) = self.store.loose.get(self.loose_next) {
+            self.loose_next += 1;
+            if !self.seen.insert(*id) {
+                continue;
+            }
+            return Some(read_loose_object(path).and_then(|(kind, data)| {
+                verify_id(id, kind, &data)?;
+                Ok(GitObject {
+                    id: id.to_string(),
+                    kind,
+                    data,
+                })
+            }));
+        }
+        while self.pack_next < self.store.packs.len() {
+            let (_, bundle) = &self.store.packs[self.pack_next];
+            if self.entry_next == 0 && self.pack_order.is_empty() {
+                let mut order: Vec<u32> = (0..bundle.index.num_objects()).collect();
+                order.sort_by_key(|&i| bundle.index.pack_offset_at_index(i));
+                self.pack_order = order;
+            }
+            if let Some(&entry) = self.pack_order.get(self.entry_next) {
+                self.entry_next += 1;
+                let id = ObjectId::from(bundle.index.oid_at_index(entry));
+                if !self.seen.insert(id) {
+                    continue;
+                }
+                return Some(self.read_packed(self.pack_next, entry));
+            }
+            self.pack_next += 1;
+            self.entry_next = 0;
+            self.pack_order.clear();
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loose objects
 // ---------------------------------------------------------------------------
 
 /// Read and inflate a single loose Git object file.
 ///
 /// Returns `(kind, payload_bytes)` where `payload` is the raw content (the
-/// part after `<kind> <size>\0`).
-fn read_loose_object(path: &Path) -> Result<(GitKind, Vec<u8>), GitInteropError> {
-    let compressed = std::fs::read(path)?;
-    let mut decoder = ZlibDecoder::new(compressed.as_slice());
-    let mut raw = Vec::new();
-    decoder
-        .read_to_end(&mut raw)
-        .map_err(|e| GitInteropError::MalformedObject {
-            path: path.to_owned(),
-            reason: format!("zlib decompress failed: {e}"),
-        })?;
-
-    // Parse `<kind> <decimal-size>\0<payload>`.
-    let nul = raw
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(|| GitInteropError::MalformedObject {
-            path: path.to_owned(),
-            reason: "missing NUL byte in object header".to_string(),
-        })?;
-    let header =
-        std::str::from_utf8(&raw[..nul]).map_err(|e| GitInteropError::MalformedObject {
-            path: path.to_owned(),
-            reason: format!("non-UTF-8 header: {e}"),
-        })?;
-    let space = header
-        .find(' ')
-        .ok_or_else(|| GitInteropError::MalformedObject {
-            path: path.to_owned(),
-            reason: "missing space in header".to_string(),
-        })?;
-    let kind_str = &header[..space];
-    let kind = GitKind::from_str(kind_str).ok_or_else(|| GitInteropError::MalformedObject {
+/// part after `<kind> <size>\0`). `gix-object` parses the header. The size it
+/// declares must match the payload.
+fn read_loose_object(path: &Path) -> Result<(ObjectKind, Vec<u8>), GitInteropError> {
+    let malformed = |reason: String| GitInteropError::MalformedObject {
         path: path.to_owned(),
-        reason: format!("unsupported object type: {kind_str}"),
-    })?;
-    let payload = raw[nul + 1..].to_vec();
-    Ok((kind, payload))
+        reason,
+    };
+    let compressed = std::fs::read(path)?;
+    let mut raw = Vec::new();
+    ZlibDecoder::new(compressed.as_slice())
+        .read_to_end(&mut raw)
+        .map_err(|e| malformed(format!("zlib decompress failed: {e}")))?;
+    let (kind, size, header_len) = gix_object::decode::loose_header(&raw)
+        .map_err(|e| malformed(format!("bad object header: {e}")))?;
+    let payload = raw.split_off(header_len);
+    if payload.len() as u64 != size {
+        return Err(malformed(format!(
+            "header declares {size} bytes but the payload holds {}",
+            payload.len()
+        )));
+    }
+    Ok((ObjectKind::from_gix(kind), payload))
 }
 
 /// Walk `<git_dir>/objects/` collecting all loose object paths.
 ///
 /// Each subdirectory is two hex characters; each file is the remaining 38
-/// characters.  Returns `(sha1_hex, path)` pairs.
-fn collect_loose_objects(git_dir: &Path) -> Result<Vec<(String, PathBuf)>, std::io::Error> {
+/// characters. Other files, such as Git's own temporary files, are not
+/// objects. A SHA-256 object name means a SHA-256 repository, which import
+/// does not read yet. That is an error, not a skip.
+fn collect_loose_objects(git_dir: &Path) -> Result<Vec<(ObjectId, PathBuf)>, GitInteropError> {
     let objects_dir = git_dir.join("objects");
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&objects_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        // Skip pack/ and info/ directories.
-        if name_str == "pack" || name_str == "info" {
-            continue;
-        }
         if name_str.len() != 2 || !name_str.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
@@ -217,198 +360,78 @@ fn collect_loose_objects(git_dir: &Path) -> Result<Vec<(String, PathBuf)>, std::
             for sub in std::fs::read_dir(&sub_path)? {
                 let sub = sub?;
                 let sub_name = sub.file_name();
-                let sub_str = sub_name.to_string_lossy();
-                if sub_str.len() == 38 && sub_str.chars().all(|c| c.is_ascii_hexdigit()) {
-                    let sha1 = format!("{prefix}{sub_str}");
-                    out.push((sha1, sub.path()));
+                let hex = format!("{prefix}{}", sub_name.to_string_lossy());
+                if let Ok(id) = ObjectId::from_hex(hex.as_bytes()) {
+                    if id.kind() != INTEROP_ALGO.to_gix() {
+                        return Err(GitInteropError::Unsupported(format!(
+                            "{} is a {:?} object; import reads SHA-1 repositories only",
+                            sub.path().display(),
+                            id.kind()
+                        )));
+                    }
+                    out.push((id, sub.path()));
                 }
             }
         }
     }
+    out.sort();
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// Pack file reading
-// ---------------------------------------------------------------------------
-
-/// Read all objects from a pack file.
+/// Write one object as a loose Git object file and return its SHA-1 hex.
 ///
-/// Pack format (v2):
-///   - 4-byte magic: `PACK`
-///   - 4-byte version: `2` (big-endian)
-///   - 4-byte object count (big-endian)
-///   - N objects (variable-length, type+size-encoded header, zlib payload)
-///   - 20-byte trailer SHA-1 (of all preceding bytes)
-///
-/// Alongside each `.pack` file lives a `.idx` file.  We use the v2 index to
-/// locate each object by offset, then extract kind+payload from the pack.
-///
-/// Returns `Vec<(sha1_hex, kind, payload)>`.
-fn read_pack_objects(pack_path: &Path) -> Result<Vec<(String, GitKind, Vec<u8>)>, GitInteropError> {
-    let idx_path = pack_path.with_extension("idx");
-    if !idx_path.exists() {
-        // Without an index we cannot efficiently decode the pack.
-        // Return an empty list with a warning handled by the caller.
-        return Ok(vec![]);
+/// The file is placed at `objects/<xx>/<rest>`. The content is the
+/// zlib-deflated `"<kind> <size>\0<payload>"`, with the header from
+/// `gix-object`. The id is computed with the collision-detecting hasher.
+pub fn write_loose_object(
+    git_dir: &Path,
+    kind: ObjectKind,
+    payload: &[u8],
+) -> Result<String, GitInteropError> {
+    let sha1 = git_sha1(kind, payload).map_err(|reason| GitInteropError::MalformedObject {
+        path: git_dir.to_owned(),
+        reason,
+    })?;
+    let dir = git_dir.join("objects").join(&sha1[..2]);
+    std::fs::create_dir_all(&dir)?;
+    let file_path = dir.join(&sha1[2..]);
+
+    // Idempotent: skip if already written.
+    if file_path.exists() {
+        return Ok(sha1);
     }
 
-    let pack_data = std::fs::read(pack_path)?;
-    let idx_data = std::fs::read(&idx_path)?;
+    let header = gix_object::encode::loose_header(kind.to_gix(), payload.len() as u64);
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&header)?;
+    encoder.write_all(payload)?;
+    let compressed = encoder.finish()?;
 
-    // --- Parse v2 pack index ---
-    // Magic + version check.
-    if idx_data.len() < 8 {
-        return Err(GitInteropError::MalformedPack {
-            path: idx_path.clone(),
-            reason: "index too short".to_string(),
-        });
-    }
-    let magic = &idx_data[0..4];
-    let version = u32::from_be_bytes(idx_data[4..8].try_into().unwrap());
-    if magic != b"\xff\x74\x4f\x63" || version != 2 {
-        // v1 index — not supported in v1 of this importer.  Return empty.
-        return Ok(vec![]);
-    }
-
-    // Fan-out table: 256 × 4 bytes starting at offset 8.
-    let fan_out_offset = 8usize;
-    let total_objects = {
-        let last_fan_out = &idx_data[fan_out_offset + 255 * 4..fan_out_offset + 256 * 4];
-        u32::from_be_bytes(last_fan_out.try_into().unwrap()) as usize
-    };
-
-    // SHA-1 table: total_objects × 20 bytes immediately after the fan-out table.
-    let sha1_table_offset = fan_out_offset + 256 * 4;
-    // CRC table: total_objects × 4 bytes.
-    let crc_table_offset = sha1_table_offset + total_objects * 20;
-    // Offset table: total_objects × 4 bytes.
-    let offset_table_offset = crc_table_offset + total_objects * 4;
-
-    // Pack file header validation.
-    if pack_data.len() < 12 {
-        return Err(GitInteropError::MalformedPack {
-            path: pack_path.to_owned(),
-            reason: "pack too short".to_string(),
-        });
-    }
-    if &pack_data[0..4] != b"PACK" {
-        return Err(GitInteropError::MalformedPack {
-            path: pack_path.to_owned(),
-            reason: "missing PACK magic".to_string(),
-        });
-    }
-
-    let mut result = Vec::with_capacity(total_objects);
-
-    for i in 0..total_objects {
-        // SHA-1 of this object.
-        let sha1_start = sha1_table_offset + i * 20;
-        if sha1_start + 20 > idx_data.len() {
-            break;
-        }
-        let sha1 = hex::encode(&idx_data[sha1_start..sha1_start + 20]);
-
-        // Offset of this object in the pack.
-        let off_start = offset_table_offset + i * 4;
-        if off_start + 4 > idx_data.len() {
-            break;
-        }
-        let raw_offset = u32::from_be_bytes(idx_data[off_start..off_start + 4].try_into().unwrap());
-        // High bit set → 64-bit offset table; v1 uses only 32-bit offsets here.
-        if raw_offset & 0x8000_0000 != 0 {
-            // Skip large-file offsets for now (rare in test repos).
-            continue;
-        }
-        let offset = raw_offset as usize;
-
-        // Read type+size-encoded header at offset.
-        let (kind_byte, inflated_size, header_len) =
-            match read_pack_object_header(&pack_data, offset) {
-                Some(v) => v,
-                None => continue,
-            };
-
-        // Object types: 1=commit, 2=tree, 3=blob, 4=tag, 6=ofs_delta, 7=ref_delta.
-        // Delta types are resolved by git before reaching the object store; a
-        // mirror-clone guarantees non-delta objects, so we skip them.
-        let kind = match kind_byte {
-            1 => GitKind::Commit,
-            2 => GitKind::Tree,
-            3 => GitKind::Blob,
-            4 => GitKind::Tag,
-            _ => continue, // delta — skip
-        };
-
-        // Decompress payload.
-        let compressed_start = offset + header_len;
-        let mut decoder = ZlibDecoder::new(&pack_data[compressed_start..]);
-        let mut payload = Vec::with_capacity(inflated_size);
-        if decoder.read_to_end(&mut payload).is_err() {
-            continue;
-        }
-
-        result.push((sha1, kind, payload));
-    }
-
-    Ok(result)
-}
-
-/// Read a pack object type+size header at `offset`.
-///
-/// The first byte encodes:
-///   bit 7    — MSB continuation flag
-///   bits 6-4 — object type (3 bits)
-///   bits 3-0 — low 4 bits of inflated size
-///
-/// Subsequent bytes (while the previous byte had MSB set) each contribute
-/// 7 more bits to the inflated size.
-///
-/// Returns `(type_bits_3, inflated_size, bytes_consumed)` or `None` on error.
-fn read_pack_object_header(pack: &[u8], offset: usize) -> Option<(u8, usize, usize)> {
-    let mut pos = offset;
-    if pos >= pack.len() {
-        return None;
-    }
-    let first = pack[pos];
-    pos += 1;
-    let type_bits = (first >> 4) & 0x07;
-    let mut size = (first & 0x0f) as usize;
-    let mut shift = 4usize;
-
-    // Continue reading while the MSB of the previous byte was set.
-    let mut prev_msb = first & 0x80 != 0;
-    while prev_msb {
-        if pos >= pack.len() {
-            return None;
-        }
-        let cont = pack[pos];
-        pos += 1;
-        size |= ((cont & 0x7f) as usize) << shift;
-        shift += 7;
-        prev_msb = cont & 0x80 != 0;
-    }
-
-    Some((type_bits, size, pos - offset))
+    std::fs::write(file_path, compressed)?;
+    Ok(sha1)
 }
 
 // ---------------------------------------------------------------------------
 // Import
 // ---------------------------------------------------------------------------
 
+/// Objects decoded ahead of the database writer.
+const IMPORT_QUEUE: usize = 64;
+
 /// Import a Git repository from a path on disk into Sharp.
 ///
 /// `git_path` may be either a working directory (`.git/` is appended if no
 /// `HEAD` file is found directly) or a bare repo directory.
 ///
-/// All reachable objects are stored in `sharp.git_objects`; refs and HEAD are
-/// mirrored to `sharp.git_refs`.
+/// Every object in the store is stored in `sharp.git_objects`; refs and HEAD
+/// are mirrored to `sharp.git_refs`. Objects are decoded on a blocking thread
+/// and handed to the database writer through a bounded queue.
 ///
 /// # Errors
 ///
-/// Returns [`SharpError`] on database errors.  Per-object hash mismatches and
-/// unsupported types are recorded as [`ImportResult::warnings`] rather than
-/// aborting the import.
+/// Returns [`SharpError`] on database errors, and on any object that cannot
+/// be read or does not hash to its id. No object is skipped. Objects stored
+/// before the failure stay stored, and a rerun is idempotent.
 pub async fn import_git_repo(
     pool: &PgPool,
     repo_id: Uuid,
@@ -417,47 +440,35 @@ pub async fn import_git_repo(
     let git_dir = resolve_git_dir(git_path);
     let mut result = ImportResult::default();
 
-    // --- Collect objects from loose files ---
-    let loose = collect_loose_objects(&git_dir)
-        .map_err(|e| SharpError::GitInterop(format!("failed to list loose objects: {e}")))?;
-
-    for (expected_sha1, path) in &loose {
-        match import_one_loose_object(pool, repo_id, expected_sha1, path).await {
-            Ok(true) => result.objects_imported += 1,
-            Ok(false) => {} // already existed (idempotent)
-            Err(e) => result.warnings.push(format!("{expected_sha1}: {e}")),
-        }
-    }
-
-    // --- Collect objects from pack files ---
-    let pack_dir = git_dir.join("objects").join("pack");
-    if pack_dir.is_dir() {
-        let packs: Vec<PathBuf> = std::fs::read_dir(&pack_dir)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("pack"))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for pack_path in &packs {
-            match read_pack_objects(pack_path) {
-                Ok(objects) => {
-                    for (sha1, kind, payload) in objects {
-                        match import_one_object(pool, repo_id, &sha1, kind, &payload).await {
-                            Ok(true) => result.objects_imported += 1,
-                            Ok(false) => {}
-                            Err(e) => result.warnings.push(format!("{sha1}: {e}")),
-                        }
-                    }
-                }
-                Err(e) => result
-                    .warnings
-                    .push(format!("pack file {}: {e}", pack_path.display())),
+    // --- Objects: loose and packed ---
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<Result<GitObject, GitInteropError>>(IMPORT_QUEUE);
+    let reader_dir = git_dir.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        let store = match GitObjectStore::open(&reader_dir) {
+            Ok(store) => store,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        };
+        for object in store.objects() {
+            let failed = object.is_err();
+            // A closed queue means the writer stopped. Stop reading too.
+            if tx.blocking_send(object).is_err() || failed {
+                return;
             }
         }
+    });
+    while let Some(object) = rx.recv().await {
+        let object = object.map_err(|e| SharpError::GitInterop(e.to_string()))?;
+        if import_one_object(pool, repo_id, &object.id, object.kind, &object.data).await? {
+            result.objects_imported += 1;
+        }
     }
+    reader
+        .await
+        .map_err(|e| SharpError::GitInterop(format!("object reader failed: {e}")))?;
 
     // --- Mirror refs ---
     let refs_dir = git_dir.join("refs");
@@ -512,33 +523,13 @@ fn is_hex_sha1(s: &str) -> bool {
     s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Import a single loose object.  Returns `Ok(true)` on insert, `Ok(false)`
-/// on duplicate.
-async fn import_one_loose_object(
-    pool: &PgPool,
-    repo_id: Uuid,
-    expected_sha1: &str,
-    path: &Path,
-) -> Result<bool, String> {
-    let (kind, payload) = read_loose_object(path).map_err(|e| e.to_string())?;
-    let computed = git_sha1(kind, &payload);
-    if computed != expected_sha1 {
-        return Err(format!(
-            "hash mismatch: expected {expected_sha1}, computed {computed}"
-        ));
-    }
-    import_one_object(pool, repo_id, expected_sha1, kind, &payload)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 /// Insert one object into `sharp.git_objects`.  Returns `Ok(true)` on new
 /// insert, `Ok(false)` when already present.
 async fn import_one_object(
     pool: &PgPool,
     repo_id: Uuid,
     sha1: &str,
-    kind: GitKind,
+    kind: ObjectKind,
     payload: &[u8],
 ) -> Result<bool, SharpError> {
     let rows_affected = sqlx::query(
@@ -728,20 +719,12 @@ pub async fn linear_history(
 
 /// Parse parent SHA-1s from a raw git commit payload.
 ///
-/// The commit payload has header lines followed by `\n\n` then the message.
-/// Parent lines look like `parent <sha1>`.
+/// `gix-object` parses the commit. A payload that is not a valid commit is an
+/// error, never an empty parent list.
 fn parse_commit_parents(payload: &[u8]) -> Result<Vec<String>, SharpError> {
-    let text = std::str::from_utf8(payload)
-        .map_err(|e| SharpError::GitInterop(format!("commit payload is not valid UTF-8: {e}")))?;
-    let header_end = text.find("\n\n").unwrap_or(text.len());
-    let headers = &text[..header_end];
-    let mut parents = Vec::new();
-    for line in headers.lines() {
-        if let Some(sha) = line.strip_prefix("parent ") {
-            parents.push(sha.trim().to_string());
-        }
-    }
-    Ok(parents)
+    let commit = gix_object::CommitRef::from_bytes(payload, INTEROP_ALGO.to_gix())
+        .map_err(|e| SharpError::GitInterop(format!("malformed commit payload: {e}")))?;
+    Ok(commit.parents().map(|p| p.to_string()).collect())
 }
 
 /// Resolve a ref name to its SHA-1, following symbolic refs one level.
@@ -808,7 +791,7 @@ pub async fn export_git_repo(
         ))
     })?;
 
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
 
     // 4. Collect all objects reachable from the tip via the commit graph.
     //    For v1 we export every object stored for this repo.
@@ -832,11 +815,26 @@ pub async fn export_git_repo(
         let Some(row) = row else { continue };
         let kind_str: String = row.try_get("kind")?;
         let payload: Vec<u8> = row.try_get("data")?;
+        let kind = ObjectKind::from_str(&kind_str).ok_or_else(|| {
+            SharpError::GitInterop(format!(
+                "{sha1}: stored kind {kind_str:?} is not a Git kind"
+            ))
+        })?;
 
-        match write_loose_object(destination, sha1, &kind_str, &payload) {
-            Ok(()) => objects_exported += 1,
-            Err(e) => warnings.push(format!("{sha1}: {e}")),
+        // The id is recomputed from the stored bytes. A row whose bytes do
+        // not hash to its key fails the export, so no broken object ships.
+        let written = write_loose_object(destination, kind, &payload)
+            .map_err(|e| SharpError::GitInterop(format!("{sha1}: {e}")))?;
+        if written != *sha1 {
+            return Err(SharpError::GitInterop(
+                GitInteropError::HashMismatch {
+                    expected: sha1.clone(),
+                    computed: written,
+                }
+                .to_string(),
+            ));
         }
+        objects_exported += 1;
     }
 
     // 5. Write the branch ref.
@@ -880,42 +878,6 @@ fn init_bare_repo(dest: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// Write one object as a loose Git object file.
-///
-/// The file is placed at `objects/<xx>/<rest>` where `<xx>` is the first two
-/// hex characters and `<rest>` is the remaining 38.  The content is the
-/// zlib-deflated `"<kind> <size>\0<payload>"`.
-fn write_loose_object(
-    git_dir: &Path,
-    sha1: &str,
-    kind: &str,
-    payload: &[u8],
-) -> Result<(), std::io::Error> {
-    if sha1.len() < 4 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "sha1 too short",
-        ));
-    }
-    let dir = git_dir.join("objects").join(&sha1[..2]);
-    std::fs::create_dir_all(&dir)?;
-    let file_path = dir.join(&sha1[2..]);
-
-    // Idempotent: skip if already written.
-    if file_path.exists() {
-        return Ok(());
-    }
-
-    let header = format!("{kind} {}\0", payload.len());
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(header.as_bytes())?;
-    encoder.write_all(payload)?;
-    let compressed = encoder.finish()?;
-
-    std::fs::write(file_path, compressed)?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -930,13 +892,13 @@ mod tests {
 
     #[test]
     fn git_sha1_empty_blob() {
-        let sha = git_sha1(GitKind::Blob, &[]);
+        let sha = git_sha1(ObjectKind::Blob, &[]).unwrap();
         assert_eq!(sha, EMPTY_BLOB_SHA1);
     }
 
     #[test]
     fn git_sha1_empty_tree() {
-        let sha = git_sha1(GitKind::Tree, &[]);
+        let sha = git_sha1(ObjectKind::Tree, &[]).unwrap();
         assert_eq!(sha, EMPTY_TREE_SHA1);
     }
 
@@ -945,7 +907,7 @@ mod tests {
         // echo -ne "what is up, doc?\n" | git hash-object --stdin
         //   → 7108f7ecb345ee9d0084193f147cdad4d2998293
         let payload = b"what is up, doc?\n";
-        let sha = git_sha1(GitKind::Blob, payload);
+        let sha = git_sha1(ObjectKind::Blob, payload).unwrap();
         assert_eq!(sha, "7108f7ecb345ee9d0084193f147cdad4d2998293");
     }
 
@@ -953,16 +915,17 @@ mod tests {
     fn write_and_read_loose_object_roundtrip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let payload = b"hello, git!";
-        let kind = GitKind::Blob;
-        let sha1 = git_sha1(kind, payload);
+        let kind = ObjectKind::Blob;
+        let sha1 = git_sha1(kind, payload).unwrap();
 
-        write_loose_object(dir.path(), &sha1, kind.as_str(), payload).expect("write");
+        let written = write_loose_object(dir.path(), kind, payload).expect("write");
+        assert_eq!(written, sha1);
 
         let obj_path = dir.path().join("objects").join(&sha1[..2]).join(&sha1[2..]);
         assert!(obj_path.exists(), "loose object file should exist");
 
         let (read_kind, read_payload) = read_loose_object(&obj_path).expect("read");
-        assert_eq!(read_kind, GitKind::Blob);
+        assert_eq!(read_kind, ObjectKind::Blob);
         assert_eq!(read_payload, payload);
     }
 
@@ -970,10 +933,10 @@ mod tests {
     fn write_loose_object_is_idempotent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let payload = b"idempotent";
-        let sha1 = git_sha1(GitKind::Blob, payload);
-
-        write_loose_object(dir.path(), &sha1, "blob", payload).expect("first write");
-        write_loose_object(dir.path(), &sha1, "blob", payload).expect("second write (idempotent)");
+        let first = write_loose_object(dir.path(), ObjectKind::Blob, payload).expect("first write");
+        let second =
+            write_loose_object(dir.path(), ObjectKind::Blob, payload).expect("second write");
+        assert_eq!(first, second);
     }
 
     #[test]
@@ -1018,9 +981,88 @@ mod tests {
         std::fs::create_dir_all(&obj_dir).unwrap();
         let hex = "ab".to_string() + &"c".repeat(38); // 40-char hex
         std::fs::write(obj_dir.join("c".repeat(38)), b"fake").unwrap();
+        // Git's temporary files are not objects.
+        std::fs::write(obj_dir.join("tmp_obj_123"), b"partial").unwrap();
 
         let found = collect_loose_objects(dir.path()).expect("collect");
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0, hex);
+        assert_eq!(found[0].0.to_string(), hex);
+    }
+
+    #[test]
+    fn corrupt_loose_object_fails_the_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = write_loose_object(dir.path(), ObjectKind::Blob, b"original").unwrap();
+        // Put another object's bytes under this id.
+        let other = tempfile::tempdir().expect("tempdir");
+        let other_id = write_loose_object(other.path(), ObjectKind::Blob, b"swapped").unwrap();
+        let path = |root: &Path, id: &str| root.join("objects").join(&id[..2]).join(&id[2..]);
+        std::fs::copy(path(other.path(), &other_id), path(dir.path(), &id)).unwrap();
+
+        let store = GitObjectStore::open(dir.path()).expect("open");
+        let results: Vec<_> = store.objects().collect();
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(results[0], Err(GitInteropError::HashMismatch { .. })),
+            "got {results:?}"
+        );
+    }
+
+    #[test]
+    fn loose_object_with_wrong_declared_size_fails_the_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("obj");
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"blob 99 short").unwrap();
+        std::fs::write(&path, encoder.finish().unwrap()).unwrap();
+        let err = read_loose_object(&path).unwrap_err();
+        assert!(err.to_string().contains("declares 99 bytes"), "got {err}");
+    }
+
+    #[test]
+    fn alternates_are_refused_not_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("objects/info")).unwrap();
+        std::fs::write(
+            dir.path().join("objects/info/alternates"),
+            "/elsewhere/objects\n",
+        )
+        .unwrap();
+        let err = GitObjectStore::open(dir.path()).err().expect("must refuse");
+        assert!(matches!(err, GitInteropError::Unsupported(_)), "got {err}");
+    }
+
+    #[test]
+    fn pack_without_index_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("objects/pack")).unwrap();
+        std::fs::write(dir.path().join("objects/pack/pack-x.pack"), b"PACK").unwrap();
+        let err = GitObjectStore::open(dir.path()).err().expect("must fail");
+        assert!(
+            matches!(err, GitInteropError::MalformedPack { .. }),
+            "got {err}"
+        );
+    }
+
+    #[test]
+    fn sha256_loose_object_is_refused_not_skipped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let obj_dir = dir.path().join("objects").join("ab");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        std::fs::write(obj_dir.join("c".repeat(62)), b"fake").unwrap();
+        let err = GitObjectStore::open(dir.path()).err().expect("must refuse");
+        assert!(matches!(err, GitInteropError::Unsupported(_)), "got {err}");
+    }
+
+    #[test]
+    fn parse_commit_parents_rejects_garbage() {
+        assert!(parse_commit_parents(b"not a commit").is_err());
+    }
+
+    /// The import future must be `Send`, so a multi-threaded runtime can run it.
+    #[allow(dead_code)]
+    fn import_future_is_send(pool: &PgPool, path: &Path) {
+        fn assert_send<T: Send>(_: T) {}
+        assert_send(import_git_repo(pool, Uuid::nil(), path));
     }
 }
