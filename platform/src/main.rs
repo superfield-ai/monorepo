@@ -351,7 +351,8 @@ async fn run_api() -> BoxResult<()> {
         push_limit: Arc::new(quota::PushLimiter::new(push_rate)),
         audit: audit.clone(),
     });
-    let mut server = Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
+    let mut server =
+        Server::new(edge::router(api)).layer(edge::auth_layer(&token, verifier, audit));
     if let Some(tls) = listen.tls {
         server = server.tls(tls);
     }
