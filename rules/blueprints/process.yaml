@@ -318,7 +318,7 @@ rules:
     type: principle
     description: >
       Every commit on main has passed all nine required CI checks: build,
-      lint, format, unit, integration, e2e, coverage (≥99% line threshold),
+      lint, format, unit, integration, e2e, coverage (≥99% line threshold on the declared decision-logic scope),
       checklist, and depends-on. No bypass actors are permitted — not even admins. The
       branch protection ruleset is applied to the repository immediately after
       first push and is never relaxed. Violations are not corrected after the
@@ -1450,8 +1450,13 @@ rules:
     name: coverage-gate-verified
     type: checklist
     description: >
-      Coverage threshold verified: a PR that drops below 99% line coverage is
-      blocked by the coverage required status check and cannot be merged.
+      Coverage threshold verified. The repository declares a set of
+      decision-logic crates or paths. A PR that drops that set below 99% line
+      coverage is blocked by the coverage required status check and cannot be
+      merged. Other crates report coverage in CI without a gate. A crate left
+      out of the declared set (derive output, renderer, route glue) needs
+      behaviour coverage through E2E tests and acceptance fixtures, and the
+      declaration lists each such crate with the tests that cover it.
     links:
       - {target: 7d2a9f1e50c3, rel: verifies}
       - {target: b4e71d903a28, rel: verifies}
@@ -1553,7 +1558,7 @@ repo_standards:
       - name: e2e
         verifies: End-to-end tests pass
       - name: coverage
-        verifies: "Line coverage >= 99%"
+        verifies: "Line coverage >= 99% on the declared decision-logic scope; other crates report only"
       - name: checklist
         verifies: All unchecked task items in PR body are checked before merge
       - name: depends-on
@@ -1582,7 +1587,7 @@ repo_standards:
     - ".github/workflows/pr-checklist.yml present and triggering on PR open/edit/sync/reopen"
     - "First PR through the gate demonstrates all 9 checks required and passing before merge"
     - "Admin account verified unable to bypass the gate (test with a PR that has a failing check)"
-    - "Coverage threshold verified: a PR that drops below 99% line coverage is blocked"
+    - "Coverage threshold verified: a PR that drops the declared decision-logic scope below 99% line coverage is blocked"
     - "Merge queue ruleset applied via ScaffoldMergeQueue init step with grouping_strategy: HEADGREEN"
     - "Merge agent submits PRs via `gh pr merge --merge` to enqueue them through the active ruleset"
 

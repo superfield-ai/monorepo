@@ -339,3 +339,11 @@ entries:
     - ARCH-A-001
     - IMPL-ARCH-009
     - IMPL-ARCH-RS-011
+- version: 18
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 2 rules modified
+    rules:
+    - PROCESS-C-027
+    - PROCESS-P-009
