@@ -412,6 +412,8 @@ async fn git_backend(config: &Config, call: Call) {
         head.content_length.as_str(),
         head.principal.as_str(),
     );
+    let (content_encoding, git_protocol) =
+        (head.content_encoding.as_str(), head.git_protocol.as_str());
     let mut audit = Audit::new(config.audit.as_ref(), method, path, query, principal);
     if !matches!(method, "GET" | "POST") || !valid_repo_path(&config.root, path) {
         audit.refused(404).await;
@@ -468,6 +470,8 @@ async fn git_backend(config: &Config, call: Call) {
         query,
         content_type,
         length,
+        content_encoding,
+        git_protocol,
         principal,
     };
     match run_backend(config, &cgi, input, recv, responder, audit.holds_reply()).await {
@@ -512,6 +516,8 @@ struct Cgi<'a> {
     query: &'a str,
     content_type: &'a str,
     length: &'a str,
+    content_encoding: &'a str,
+    git_protocol: &'a str,
     principal: &'a str,
 }
 
@@ -551,6 +557,8 @@ async fn run_backend(
         query,
         content_type,
         length,
+        content_encoding,
+        git_protocol,
         principal,
     } = *cgi;
     let mut cmd = Command::new(&config.git_backend);
@@ -564,6 +572,13 @@ async fn run_backend(
         .env("REMOTE_USER", principal);
     if !length.is_empty() {
         cmd.env("CONTENT_LENGTH", length);
+    }
+    // git-http-backend inflates a gzip request itself, and reads the protocol version from `GIT_PROTOCOL`.
+    if !content_encoding.is_empty() {
+        cmd.env("HTTP_CONTENT_ENCODING", content_encoding);
+    }
+    if !git_protocol.is_empty() {
+        cmd.env("GIT_PROTOCOL", git_protocol);
     }
     let Ok(mut child) = cmd
         .stdin(Stdio::piped())

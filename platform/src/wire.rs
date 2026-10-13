@@ -233,6 +233,12 @@ pub struct GitRequest {
     pub query: String,
     pub content_type: String,
     pub content_length: String,
+    /// The request's `Content-Encoding`: git gzips a fetch request over about 1 KB.
+    #[serde(default)]
+    pub content_encoding: String,
+    /// The request's `Git-Protocol`: how a client asks for protocol v2.
+    #[serde(default)]
+    pub git_protocol: String,
     pub principal: String,
 }
 
@@ -307,6 +313,8 @@ mod tests {
             query: "x\n\ny".into(),
             content_type: String::new(),
             content_length: String::new(),
+            content_encoding: String::new(),
+            git_protocol: String::new(),
             principal: "dev:ops".into(),
         });
         assert!(!head.contains("\n\n"), "{head}");
