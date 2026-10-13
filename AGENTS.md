@@ -92,7 +92,10 @@ today and which still rely on you.
    `cargo test --workspace` refuses a plugin change without a bump.
 2. **Promote.** `cargo release-all` from the clean tree at that commit,
    then `scripts/check-release.sh`. The banner must read the new version
-   and the trunk sha, with no suffix.
+   and the trunk sha, with no suffix. Then `scripts/install-release.sh`
+   copies the three binaries to `~/.local/bin` (never root, never outside
+   `$HOME`), so other sessions on `PATH` get the same build without pointing
+   at `./target/release`.
 3. **Restart flowd** (`systemctl --user restart flowd`) unless a CI run is
    in flight. The promoted file on disk is not the executor until the
    daemon is restarted; see "Promoting workctl and flowd".
