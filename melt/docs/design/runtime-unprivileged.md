@@ -1,6 +1,6 @@
 # Unprivileged service launch
 
-Status: design for owner review. Nothing is built.
+Status: design approved by the owner on 13 October 2026 with the decisions below. Not built yet.
 
 ## Why
 
@@ -52,7 +52,8 @@ For each service the launcher:
 2. This feature generalises it into the service launcher: tree merge, Landlock builder, tier probe, refusal messages.
 3. `melt-runtime-rootless` stays as the optional second tier.
 
-## Open questions for the owner
+## Owner decisions (13 October 2026)
 
-- Is "not a security boundary against a hostile image" acceptable for the unprivileged tier? If not, services from untrusted images must require tier 1 or 2.
-- Should `melt deploy` run on this tier, or only tests and local development?
+- Untrusted images are allowed on this tier with a warning. `melt` prints that isolation is weak (no namespaces, a confinement aid and not a boundary). The tier is recorded in the run record and the service state.
+- `melt deploy` works on this tier. Untrusted images get the same warning.
+- Merged layers must never let a service corrupt the cache. Landlock makes the merged root read-only except the service's own data and volume directories. A test has the service try to write a root file and shows it refused. The defeat run removes that rule and shows the write lands. Files that a service may write are copied, not hard-linked, as a second line of defence.
