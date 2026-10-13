@@ -1189,7 +1189,7 @@ fn worker_json(status: Option<(u16, String)>) -> Response {
 /// The advance's agent routes (`credit.rs`): the device challenge, the anti-Sybil decision, acceptance, and
 /// the ledger view. Each needs an agent session. The worker answers JSON, passed through with its status.
 async fn credit(api: Arc<Api>, req: Request, op: &'static str) -> Response {
-    if let Some(denied) = require_scope(&req, SCOPE_AGENT_SELF) {
+    if let Some(denied) = require_scope(&api, &req, SCOPE_AGENT_SELF).await {
         return denied;
     }
     let Some(sub) = req.ctx.claims.as_ref().map(|c| c.sub.clone()) else {
