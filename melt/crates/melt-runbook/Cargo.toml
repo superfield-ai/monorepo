@@ -9,8 +9,15 @@ repository.workspace = true
 [dependencies]
 glob = "0.3.4"
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
+melt-pg = { version = "0.1.0", path = "../melt-pg" }
+melt-telemetry = { version = "0.1.0", path = "../melt-telemetry" }
 melt-worker = { version = "0.1.0", path = "../melt-worker" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = "1.3.0"
 serde_json = "1.0.151"
 sha2 = "0.11.0"
+
+[dev-dependencies]
+melt-core = { path = "../melt-core" }
+melt-data = { path = "../melt-data" }
+melt-runtime = { path = "../melt-runtime" }

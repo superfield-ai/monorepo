@@ -17,6 +17,7 @@ use melt_quic::{Call, Identity, Server, Trust};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::git_audit::Audit;
 use crate::pairing::{self, State};
 use crate::registry::{uuid_shape, Registry};
 use crate::wire::{
@@ -37,6 +38,8 @@ pub struct Config {
     pub billing: Option<Arc<crate::billing::Ledger>>,
     /// Admission, checkout, and settlement through the payment provider. Present exactly when `registry` is.
     pub payments: Option<Arc<crate::payments::Payments>>,
+    /// melt-data's audit log. Every push and fetch is recorded in it. Present exactly when `registry` is.
+    pub audit: Option<Arc<melt_data::audit::AuditLog>>,
 }
 
 /// The pieces the API sends over the worker's stdin, split by a line holding `====`.
@@ -390,7 +393,9 @@ async fn git_backend(config: &Config, call: Call) {
         head.content_length.as_str(),
         head.principal.as_str(),
     );
+    let mut audit = Audit::new(config.audit.as_ref(), method, path, query, principal);
     if !matches!(method, "GET" | "POST") || !valid_repo_path(&config.root, path) {
+        audit.refused(404).await;
         reject(responder, 404, b"not found").await;
         return;
     }
@@ -405,25 +410,130 @@ async fn git_backend(config: &Config, call: Call) {
     // answers exactly as one that does not exist.
     let space = match space_of(config, principal).await {
         Ok(Some(space)) if space.owns(&owner) => space,
-        Ok(_) => {
+        Ok(space) => {
+            audit.set_tenant(space.as_ref().and_then(Space::tenant));
+            audit.refused(404).await;
             reject(responder, 404, b"not found").await;
             return;
         }
         Err(()) => {
+            audit.refused(500).await;
             reject(responder, 500, b"registry unavailable").await;
             return;
         }
     };
+    audit.set_tenant(space.tenant());
     if let Some(registry) = config.registry.clone() {
         let tenant = space.tenant().map(str::to_string);
         let known =
             tokio::task::spawn_blocking(move || registry.exists(&owner, &repo, tenant.as_deref()))
                 .await;
         if !matches!(known, Ok(Ok(true))) {
+            audit.refused(404).await;
             reject(responder, 404, b"not found").await;
             return;
         }
     }
+    // A push or fetch is recorded before the backend runs. If it cannot be, nothing runs.
+    let input = match audit.begin(&mut recv, rest).await {
+        Ok(input) => input,
+        Err(e) => {
+            eprintln!("git audit: refused a request that could not be recorded: {e}");
+            reject(responder, 503, b"audit unavailable").await;
+            return;
+        }
+    };
+    let cgi = Cgi {
+        method,
+        path,
+        query,
+        content_type,
+        length,
+        principal,
+    };
+    match run_backend(config, &cgi, input, recv, responder, audit.holds_reply()).await {
+        Ran::Streamed { status, ok, out } => {
+            // The outcome row is written before the answer ends, so the client finishes after it.
+            audit.fetched(status, ok).await;
+            if let Some(out) = out {
+                let _ = out.finish().await;
+            }
+        }
+        Ran::Failed(responder, status, msg) => {
+            audit.failed(status).await;
+            reject(responder, status, msg).await;
+        }
+        Ran::Held {
+            responder,
+            status,
+            headers,
+            body,
+        } => {
+            // A push answers only once its outcome is recorded. A lost outcome is never reported as success.
+            if !audit.pushed(status, &body).await {
+                reject(responder, 500, b"the push outcome could not be recorded").await;
+                return;
+            }
+            let Ok(mut out) = responder.start(status).await else {
+                return;
+            };
+            let mut block = wire::to_body(&GitHeaders { headers });
+            block.push_str("\n\n");
+            if out.write_all(block.as_bytes()).await.is_ok() && out.write_all(&body).await.is_ok() {
+                let _ = out.finish().await;
+            }
+        }
+    }
+}
+
+/// The CGI request `git-http-backend` gets.
+struct Cgi<'a> {
+    method: &'a str,
+    path: &'a str,
+    query: &'a str,
+    content_type: &'a str,
+    length: &'a str,
+    principal: &'a str,
+}
+
+/// How a backend run ended.
+enum Ran {
+    /// The answer was streamed to the API, all but its end. `ok` says whether the stream and the backend both
+    /// ended cleanly. `out` is still open when the stream did not fail.
+    Streamed {
+        status: u16,
+        ok: bool,
+        out: Option<melt_quic::ResponseWriter>,
+    },
+    /// The backend failed before it answered. Nothing was sent yet.
+    Failed(melt_quic::Responder, u16, &'static [u8]),
+    /// The whole answer is held, unsent: the status, the allowed headers, and the body.
+    Held {
+        responder: melt_quic::Responder,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+}
+
+/// Run `git-http-backend` for one request. `input` is what was read of the request body so far, and `recv`
+/// carries the rest. With `hold`, the whole answer is read and returned unsent.
+async fn run_backend(
+    config: &Config,
+    cgi: &Cgi<'_>,
+    input: bytes::Bytes,
+    mut recv: melt_quic::RecvStream,
+    responder: melt_quic::Responder,
+    hold: bool,
+) -> Ran {
+    let Cgi {
+        method,
+        path,
+        query,
+        content_type,
+        length,
+        principal,
+    } = *cgi;
     let mut cmd = Command::new(&config.git_backend);
     cmd.env_clear()
         .env("GIT_PROJECT_ROOT", config.root.join("repos"))
@@ -443,17 +553,15 @@ async fn git_backend(config: &Config, call: Call) {
         .kill_on_drop(true)
         .spawn()
     else {
-        reject(responder, 502, b"backend failed to start").await;
-        return;
+        return Ran::Failed(responder, 502, b"backend failed to start");
     };
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        reject(responder, 502, b"backend pipes unavailable").await;
-        return;
+        return Ran::Failed(responder, 502, b"backend pipes unavailable");
     };
 
     // Request body into the backend, as it arrives.
     let feeder = tokio::spawn(async move {
-        if stdin.write_all(&rest).await.is_err() {
+        if stdin.write_all(&input).await.is_err() {
             return;
         }
         let _ = tokio::io::copy(&mut recv, &mut stdin).await;
@@ -468,38 +576,59 @@ async fn git_backend(config: &Config, call: Call) {
             break found;
         }
         if buf.len() > MAX_HEAD {
-            reject(responder, 502, b"backend header too large").await;
-            return;
+            return Ran::Failed(responder, 502, b"backend header too large");
         }
         match stdout.read(&mut chunk).await {
-            Ok(0) | Err(_) => {
-                reject(responder, 502, b"backend ended early").await;
-                return;
-            }
+            Ok(0) | Err(_) => return Ran::Failed(responder, 502, b"backend ended early"),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
     let Some((status, headers)) = parse_cgi_head(&buf[..boundary.0]) else {
-        reject(responder, 502, b"backend header malformed").await;
-        return;
+        return Ran::Failed(responder, 502, b"backend header malformed");
+    };
+    let mut body = buf.split_off(boundary.0 + boundary.1);
+    if hold {
+        // A push's answer is small: its report, and any progress lines. Read it whole.
+        loop {
+            if body.len() > crate::git_audit::MAX_PUSH_REPLY {
+                return Ran::Failed(responder, 502, b"backend answer too large");
+            }
+            match stdout.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(_) => return Ran::Failed(responder, 502, b"backend ended early"),
+            }
+        }
+        let _ = feeder.await;
+        let _ = child.wait().await;
+        return Ran::Held {
+            responder,
+            status,
+            headers,
+            body,
+        };
+    }
+    let failed = Ran::Streamed {
+        status,
+        ok: false,
+        out: None,
     };
     let Ok(mut out) = responder.start(status).await else {
-        return;
+        return failed;
     };
     let mut block = wire::to_body(&GitHeaders { headers });
     block.push_str("\n\n");
-    if out.write_all(block.as_bytes()).await.is_err()
-        || out
-            .write_all(&buf[boundary.0 + boundary.1..])
-            .await
-            .is_err()
-    {
-        return;
+    if out.write_all(block.as_bytes()).await.is_err() || out.write_all(&body).await.is_err() {
+        return failed;
     }
-    let _ = tokio::io::copy(&mut stdout, &mut out).await;
-    let _ = out.finish().await;
+    let copied = tokio::io::copy(&mut stdout, &mut out).await.is_ok();
     let _ = feeder.await;
-    let _ = child.wait().await;
+    let exited = matches!(child.wait().await, Ok(s) if s.success());
+    Ran::Streamed {
+        status,
+        ok: copied && exited,
+        out: Some(out),
+    }
 }
 
 /// A path names one repository and one smart-HTTP endpoint inside it, and nothing else: no dot segments, no

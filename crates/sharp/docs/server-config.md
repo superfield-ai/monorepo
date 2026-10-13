@@ -60,7 +60,7 @@ Controls whether the server applies pending SQL migrations at startup. Default b
 SHARP_MIGRATE_ON_BOOT=0   # operator will run migrations manually
 ```
 
-Migrations are applied in a transaction; a failed migration rolls back and the server exits with a non-zero status. Setting this to `0` is useful when running migrations through a separate deployment step (e.g., a Kubernetes init container) rather than letting each pod race to apply them.
+Migrations are applied in a transaction; a failed migration rolls back and the server exits with a non-zero status. Setting this to `0` is useful when running migrations through a separate pre-rollout step rather than letting each server process race to apply them.
 
 ---
 
@@ -176,7 +176,7 @@ SHARP_DSN=postgres://... bun apps/server/migrate.ts
 
 This is useful when:
 
-- Running migrations as a separate Kubernetes Job before rolling out new server pods.
+- Running migrations as a separate step before rolling out new server processes.
 - Inspecting the migration plan before applying it in a sensitive environment.
 - Rolling back a bad migration by shipping a new forward migration that undoes it (Sharp does not support down-migrations; moving forward only is the convention).
 
