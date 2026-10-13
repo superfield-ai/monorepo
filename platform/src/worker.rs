@@ -913,11 +913,12 @@ async fn size_gate(
     }
 }
 
-/// Git refuses an incoming pack larger than `room` as it arrives, and deletes its quarantine.
+/// Git refuses an incoming pack larger than `room` as it arrives, and deletes its quarantine. The hook's
+/// `core.hooksPath` (`refs::hook_env`) holds entry 0 of Git's config environment, so this one is entry 1.
 fn receive_limit(cmd: &mut Command, room: u64) {
-    cmd.env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "receive.maxInputSize")
-        .env("GIT_CONFIG_VALUE_0", room.to_string());
+    cmd.env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_1", "receive.maxInputSize")
+        .env("GIT_CONFIG_VALUE_1", room.to_string());
 }
 
 /// A refusal Git shows to the person: a plain text body.
