@@ -15,7 +15,7 @@ Agents make software cheap to write. A vendor dependency now costs more than it 
 | Container runtime | Docker, Kubernetes | `melt-runtime` |
 | Secrets | HashiCorp Vault, Bitwarden | `melt-cred` |
 | Telemetry | Datadog, Grafana, OTel Collector | `melt-telemetry` |
-| External probes | Checkly, Pingdom | `melt-probe` |
+| External probes | Checkly, Pingdom | `anomaly::probe`, in the `anomaly` Superfield library that melt links |
 | Task queue and workers | Redis, RabbitMQ, SQS | `melt-queue`, `melt-worker` |
 | HTTP | axum, reqwest | `melt-http` |
 | Agent graphs | LangGraph, Temporal | `melt-flow` |

@@ -540,6 +540,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bstr"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63044e1ae8e69f3b5a92c736ca6269b8d12fa7efe39bf34ddb06d102cf0e2cab"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1516,6 +1526,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
+
+[[package]]
 name = "fancy-regex"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1549,6 +1565,16 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "faster-hex"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7223ae2d2f179b803433d9c830478527e92b8117eab39460edae7f1614d9fb73"
+dependencies = [
+ "heapless",
+ "serde",
 ]
 
 [[package]]
@@ -1971,6 +1997,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-packetline"
+version = "0.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb18337ba2830bb43367d1af43819c8c78f31337f079fc76d0f1f1750a173126"
+dependencies = [
+ "bstr",
+ "faster-hex",
+ "gix-trace",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "gix-trace"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44dc45eae785c0eb14173e0f152e6e224dcf4d45b6a6999a3aed22af541ad678"
+
+[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2051,6 +2095,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2097,6 +2150,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
 dependencies = [
  "hashbrown 0.15.5",
+]
+
+[[package]]
+name = "heapless"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -2842,6 +2905,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "melt-auth"
 version = "0.1.0"
 dependencies = [
@@ -2866,7 +2939,9 @@ name = "melt-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "hkdf 0.13.0",
+ "libc",
  "melt-auth",
  "melt-core",
  "melt-cred",
@@ -2880,6 +2955,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.0",
+ "tar",
  "zeroize",
 ]
 
@@ -2894,7 +2970,7 @@ dependencies = [
  "aes-gcm",
  "base64 0.23.1",
  "blahaj",
- "ciborium",
+ "ccsd-protocol",
  "getrandom 0.4.3",
  "hkdf 0.13.0",
  "libc",
@@ -2971,12 +3047,12 @@ dependencies = [
 name = "melt-pg"
 version = "0.1.0"
 dependencies = [
- "hmac 0.13.0",
+ "bytes",
+ "fallible-iterator",
  "melt-core",
  "melt-runtime",
- "pbkdf2",
+ "postgres-protocol",
  "rustls",
- "sha2 0.11.0",
 ]
 
 [[package]]
@@ -3007,7 +3083,12 @@ name = "melt-runbook"
 version = "0.1.0"
 dependencies = [
  "glob",
+ "melt-core",
  "melt-cred",
+ "melt-data",
+ "melt-pg",
+ "melt-runtime",
+ "melt-telemetry",
  "melt-worker",
  "serde",
  "serde-saphyr",
@@ -3020,7 +3101,10 @@ name = "melt-runtime"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "getrandom 0.4.3",
  "libc",
+ "melt-core",
+ "melt-pg",
  "oci-spec",
  "rustls",
  "seccompiler",
@@ -3626,16 +3710,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pbkdf2"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
-dependencies = [
- "digest 0.11.3",
- "hmac 0.13.0",
-]
-
-[[package]]
 name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3814,6 +3888,24 @@ name = "portable-atomic"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c33a9471896f1c69cecef8d20cbe2f7accd12527ce60845ff44c153bb2a21b49"
+
+[[package]]
+name = "postgres-protocol"
+version = "0.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
+dependencies = [
+ "base64 0.22.1",
+ "byteorder",
+ "bytes",
+ "fallible-iterator",
+ "hmac 0.13.0",
+ "md-5 0.11.0",
+ "memchr",
+ "rand 0.10.3",
+ "sha2 0.11.0",
+ "stringprep",
+]
 
 [[package]]
 name = "potential_utf"
@@ -5249,7 +5341,7 @@ dependencies = [
  "hmac 0.12.1",
  "itoa",
  "log",
- "md-5",
+ "md-5 0.10.6",
  "memchr",
  "once_cell",
  "percent-encoding",
@@ -5290,7 +5382,7 @@ dependencies = [
  "home",
  "itoa",
  "log",
- "md-5",
+ "md-5 0.10.6",
  "memchr",
  "once_cell",
  "rand 0.8.6",
@@ -5432,9 +5524,13 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "flate2",
  "getrandom 0.4.3",
+ "gix-packetline",
+ "hex",
  "http 1.4.1",
  "http-body-util",
+ "libc",
  "melt-auth",
  "melt-core",
  "melt-cred",
@@ -5446,8 +5542,10 @@ dependencies = [
  "melt-runtime",
  "p256",
  "rcgen",
+ "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tar",
  "tokio",
  "tungstenite",
  "ureq",
