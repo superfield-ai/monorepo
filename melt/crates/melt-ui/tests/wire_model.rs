@@ -1,7 +1,8 @@
 //! Wire model proof: every node kind round-trips, and the PO-1042-1 cockpit screens use these nodes only.
 
 use melt_ui::{
-    Column, Entry, Field, Filter, Node, Sort, SortDir, Tone, WireError, WireMessage, WIRE_VERSION,
+    Column, Entry, Field, FieldKind, Filter, Node, Sort, SortDir, StatusTone, Tone, WireError,
+    WireMessage, WIRE_VERSION,
 };
 
 fn s(x: &str) -> String {
@@ -107,6 +108,7 @@ fn case_detail() -> Node {
                         fields: vec![Field {
                             id: s("owner"),
                             label: s("Owner"),
+                            kind: FieldKind::Text,
                             required: true,
                             value: String::new(),
                         }],
@@ -116,6 +118,37 @@ fn case_detail() -> Node {
                         id: s("evidence"),
                         label: s("Supplier delivery evidence"),
                         accept: vec![s("text/csv"), s("application/pdf")],
+                    },
+                    Node::Form {
+                        id: s("review"),
+                        fields: vec![
+                            Field {
+                                id: s("role"),
+                                label: s("Simulated role"),
+                                kind: FieldKind::Select {
+                                    options: vec![s("buyer"), s("approver")],
+                                },
+                                required: true,
+                                value: s("buyer"),
+                            },
+                            Field {
+                                id: s("as_of"),
+                                label: s("Evaluation date"),
+                                kind: FieldKind::Date,
+                                required: false,
+                                value: s("2026-10-13"),
+                            },
+                        ],
+                        submit_label: s("Evaluate"),
+                    },
+                    Node::Tabs {
+                        id: s("policy"),
+                        tabs: vec![s("Rules"), s("History")],
+                        selected: 1,
+                    },
+                    Node::Status {
+                        tone: StatusTone::Success,
+                        text: s("Open"),
                     },
                     Node::ActionButton {
                         id: s("resolve"),
@@ -157,7 +190,9 @@ fn every_node_kind_round_trips() {
             "list",
             "screen",
             "section",
+            "status",
             "table",
+            "tabs",
             "timeline_entry"
         ]
     );
@@ -187,4 +222,35 @@ fn readers_refuse_other_versions_and_unknown_kinds() {
         WireMessage::from_json(unknown),
         Err(WireError::Malformed(_))
     ));
+}
+
+fn refused(root: &str) {
+    let text = format!("{{\"version\":1,\"root\":{root}}}");
+    assert!(
+        matches!(WireMessage::from_json(&text), Err(WireError::Malformed(_))),
+        "accepted: {root}"
+    );
+}
+
+#[test]
+fn malformed_new_shapes_are_refused() {
+    let form = |field: &str| {
+        format!("{{\"kind\":\"form\",\"id\":\"f\",\"submit_label\":\"Go\",\"fields\":[{field}]}}")
+    };
+    refused(&form(
+        "{\"id\":\"a\",\"label\":\"A\",\"kind\":{\"type\":\"colour\"}}",
+    ));
+    refused(&form(
+        "{\"id\":\"a\",\"label\":\"A\",\"kind\":{\"type\":\"select\",\"options\":[]}}",
+    ));
+    refused(&form("{\"id\":\"a\",\"label\":\"A\",\"value\":\"x\",\"kind\":{\"type\":\"select\",\"options\":[\"y\"]}}"));
+    refused("{\"kind\":\"tabs\",\"id\":\"t\",\"tabs\":[\"a\"],\"selected\":1}");
+    refused("{\"kind\":\"status\",\"tone\":\"loud\",\"text\":\"x\"}");
+}
+
+#[test]
+fn text_field_without_kind_still_reads() {
+    let old = "{\"version\":1,\"root\":{\"kind\":\"form\",\"id\":\"f\",\"submit_label\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\"}]}}";
+    let msg = WireMessage::from_json(old).unwrap();
+    assert!(matches!(&msg.root, Node::Form { fields, .. } if fields[0].kind == FieldKind::Text));
 }

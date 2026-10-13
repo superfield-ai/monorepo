@@ -30,7 +30,8 @@ pub use validator::{
     DiagnosticKind, Observation, Validator, Verdict,
 };
 pub use wire::{
-    Column, Entry, Field, Filter, Node, Sort, SortDir, Tone, WireError, WireMessage, WIRE_VERSION,
+    Column, Entry, Field, FieldKind, Filter, Node, Sort, SortDir, StatusTone, Tone, WireError,
+    WireMessage, WIRE_VERSION,
 };
 
 #[cfg(test)]
