@@ -48,6 +48,11 @@ ci:
       key: 'per-${{ checkout }}'
       paths:
         - /workspace/target
+    # The governed embedding weights (about 90 MB), verified against
+    # models/embedding.sha256 by scripts/fetch-embed-weights.sh.
+    - name: embed-weights
+      paths:
+        - /var/cache/embed-weights
     - name: ci-images
       paths:
         - /var/cache/ci-images
@@ -67,6 +72,8 @@ ci:
     - --memory=8g
     - -e
     - CI_IMAGE_CACHE=/var/cache/ci-images
+    - -e
+    - NEXUM_MODEL_DIR=/var/cache/embed-weights
   require_test_evidence: true
 sandbox:
   image: ''
