@@ -15,6 +15,7 @@ pub mod pin;
 pub mod service;
 pub mod surface;
 pub mod validator;
+pub mod wire;
 
 pub use action::{execute_action, ActionError, ActionResult};
 pub use authority::{ActionDef, Authority, AuthorityError};
@@ -27,6 +28,10 @@ pub use surface::{scope_surface, RoleScopedSurface, SurfaceClass, SurfaceError};
 pub use validator::{
     capability_registry, component_registry, privileged_capabilities, validate_spec,
     DiagnosticKind, Observation, Validator, Verdict,
+};
+pub use wire::{
+    Column, Entry, Field, FieldKind, Filter, Node, Sort, SortDir, StatusTone, Tone, WireError,
+    WireMessage, WIRE_VERSION,
 };
 
 #[cfg(test)]

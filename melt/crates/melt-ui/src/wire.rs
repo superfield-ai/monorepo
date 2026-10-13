@@ -1,0 +1,246 @@
+//! The renderable UI model and its versioned JSON wire format (UX-C-017, UX-C-026).
+//!
+//! The server builds a [`Node`] tree per request and sends it as a [`WireMessage`]. A renderer
+//! (server-side HTML or wham) draws the tree and sends nothing back except the ids of actions and
+//! forms. The format is renderer-neutral and written down in `docs/design/ui.md`.
+
+use serde::{Deserialize, Serialize};
+
+/// The wire version this crate writes. A reader refuses any other value.
+pub const WIRE_VERSION: u32 = 1;
+
+/// Sort order of a table column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+/// The column a table is sorted by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sort {
+    pub column: String,
+    pub dir: SortDir,
+}
+
+/// One active filter: a column and the exact value it shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filter {
+    pub column: String,
+    pub value: String,
+}
+
+/// A table column. `filterable` columns offer a filter control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Column {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub sortable: bool,
+    #[serde(default)]
+    pub filterable: bool,
+}
+
+/// Visual weight of a banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tone {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Visual weight of a status chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusTone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// The input a form field asks for. A field without a `kind` is `text`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum FieldKind {
+    #[default]
+    Text,
+    /// One choice from `options`. A non-empty `value` must be one of them.
+    Select { options: Vec<String> },
+    /// A calendar date. The value is `YYYY-MM-DD` text or empty.
+    Date,
+}
+
+impl FieldKind {
+    fn is_text(&self) -> bool {
+        matches!(self, FieldKind::Text)
+    }
+}
+
+/// A form field. Values are text on the wire; the server parses them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Field {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "FieldKind::is_text")]
+    pub kind: FieldKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// A label and value pair in a detail block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub label: String,
+    pub value: String,
+}
+
+/// Every renderable node kind. The `kind` field names the variant on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Node {
+    Screen {
+        title: String,
+        children: Vec<Node>,
+    },
+    Section {
+        title: String,
+        children: Vec<Node>,
+    },
+    Table {
+        id: String,
+        columns: Vec<Column>,
+        rows: Vec<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<Sort>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<Filter>,
+    },
+    List {
+        items: Vec<String>,
+    },
+    TimelineEntry {
+        at: String,
+        actor: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    KeyValue {
+        entries: Vec<Entry>,
+    },
+    Banner {
+        tone: Tone,
+        text: String,
+    },
+    Form {
+        id: String,
+        fields: Vec<Field>,
+        submit_label: String,
+    },
+    FileInput {
+        id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accept: Vec<String>,
+    },
+    ActionButton {
+        id: String,
+        label: String,
+    },
+    /// Tab labels with the index of the selected tab. Selecting a tab sends a new tree.
+    Tabs {
+        id: String,
+        tabs: Vec<String>,
+        selected: usize,
+    },
+    /// A short status chip.
+    Status {
+        tone: StatusTone,
+        text: String,
+    },
+}
+
+impl Node {
+    /// Checks the rules serde cannot: a tabs node has a selected tab, a select has options.
+    fn check_shape(&self) -> Result<(), String> {
+        match self {
+            Node::Screen { children, .. } | Node::Section { children, .. } => {
+                children.iter().try_for_each(Node::check_shape)
+            }
+            Node::Tabs { id, tabs, selected } if *selected >= tabs.len() => Err(format!(
+                "tabs {id}: selected {selected} is outside {} tabs",
+                tabs.len()
+            )),
+            Node::Form { fields, .. } => fields.iter().try_for_each(|f| match &f.kind {
+                FieldKind::Select { options }
+                    if options.is_empty()
+                        || !(f.value.is_empty() || options.contains(&f.value)) =>
+                {
+                    Err(format!(
+                        "select {}: no options or value not an option",
+                        f.id
+                    ))
+                }
+                _ => Ok(()),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A tree plus the version a reader checks before it draws anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireMessage {
+    pub version: u32,
+    pub root: Node,
+}
+
+/// Why a wire message was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WireError {
+    Malformed(String),
+    UnsupportedVersion(u32),
+}
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WireError::Malformed(m) => write!(f, "malformed wire message: {m}"),
+            WireError::UnsupportedVersion(v) => {
+                write!(f, "wire version {v} is not {WIRE_VERSION}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+impl WireMessage {
+    pub fn new(root: Node) -> Self {
+        WireMessage {
+            version: WIRE_VERSION,
+            root,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a node tree always serializes")
+    }
+
+    /// Unknown kinds and unknown fields are refused, never ignored.
+    pub fn from_json(text: &str) -> Result<Self, WireError> {
+        let msg: WireMessage =
+            serde_json::from_str(text).map_err(|e| WireError::Malformed(e.to_string()))?;
+        if msg.version != WIRE_VERSION {
+            return Err(WireError::UnsupportedVersion(msg.version));
+        }
+        msg.root.check_shape().map_err(WireError::Malformed)?;
+        Ok(msg)
+    }
+}
