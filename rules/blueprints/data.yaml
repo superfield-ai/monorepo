@@ -264,10 +264,13 @@ rules:
     name: postgresql-with-graph-patterns
     type: principle
     description: >
-      PostgreSQL is the database across all stores. The system implements
-      property graph patterns (entities, relations, type registries) directly
-      on PostgreSQL using JSONB for flexible properties and recursive CTEs for
-      traversal, combining graph flexibility with relational reliability.
+      PostgreSQL is the database across all stores. An app whose domain model
+      changes often implements property graph patterns (entities, relations,
+      type registries) directly on PostgreSQL using JSONB for flexible
+      properties and recursive CTEs for traversal. An app with a small fixed
+      domain model may instead use typed relational tables with
+      database-enforced constraints (NOT NULL, CHECK, UNIQUE, foreign keys).
+      Each app records which shape it chose.
     links:
       - {target: ad20dbdec789, rel: depends_on}
       - {target: e58dde384025, rel: depends_on}
@@ -1287,7 +1290,9 @@ rules:
     name: property-graph-tables-initialized
     type: checklist
     description: >
-      Core property graph tables initialized: entities, relations, entity_types.
+      If the property graph is chosen, core property graph tables are
+      initialized: entities, relations, entity_types. Fixed-schema apps mark
+      this item not applicable.
     links:
       - {target: ad20dbdec789, rel: verifies}
     deprecated: false
@@ -1703,6 +1708,20 @@ rules:
       - {target: "37dc530e8d19", rel: verifies}
       - {target: "1f2a3b4c5d6e", rel: verifies}
       - {target: "2a3b4c5d6e7f", rel: verifies}
+    deprecated: false
+
+  - number: DATA-C-039
+    hash: "7e41c9a05b2d"
+    name: fixed-schema-declares-sensitive-columns
+    type: checklist
+    description: >
+      An app that uses typed relational tables instead of the property graph
+      declares its sensitive columns in source, one list per table. Each
+      declared column is encrypted before insert and is excluded from logs
+      and from the analytics tier.
+    links:
+      - {target: "2148c73bfc28", rel: verifies}
+      - {target: "8b531a730c7d", rel: verifies}
     deprecated: false
 
   # ── Antipatterns ─────────────────────────────────────────────────────────

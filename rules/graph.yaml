@@ -1,6 +1,6 @@
 corpus_version: 1
 generated: '2026-03-14T00:00:00Z'
-rule_count: 1383
+rule_count: 1384
 nodes:
   8a4c23247926: [ARCH-T-001, server-code-in-browser-bundle, threat, ARCH, blueprints/arch]
   13b949d1669d: [ARCH-T-002, browser-code-on-server, threat, ARCH, blueprints/arch]
@@ -204,6 +204,7 @@ nodes:
   0c5daf43769f: [DATA-C-036, migration-compatibility-verified, checklist, DATA, blueprints/data]
   ff40be005079: [DATA-C-037, master-seed-single-and-idempotent, checklist, DATA, blueprints/data]
   67cda901dc8e: [DATA-C-038, data-migrations-versioned-batched-offline, checklist, DATA, blueprints/data]
+  7e41c9a05b2d: [DATA-C-039, fixed-schema-declares-sensitive-columns, checklist, DATA, blueprints/data]
   ab2f526af532: [DATA-X-001, privacy-policy-as-technical-control, antipattern, DATA, blueprints/data]
   a2708f81463a: [DATA-X-002, disk-encryption-as-data-privacy, antipattern, DATA, blueprints/data]
   f2c4aa2f6dee: [DATA-X-003, analytics-on-transactional-store, antipattern, DATA, blueprints/data]
@@ -1727,6 +1728,8 @@ edges:
 - [67cda901dc8e, verifies, 37dc530e8d19]
 - [67cda901dc8e, verifies, 1f2a3b4c5d6e]
 - [67cda901dc8e, verifies, 2a3b4c5d6e7f]
+- [7e41c9a05b2d, verifies, 2148c73bfc28]
+- [7e41c9a05b2d, verifies, 8b531a730c7d]
 - [ab2f526af532, contradicts, 3be027de3daf]
 - [a2708f81463a, contradicts, 3be027de3daf]
 - [f2c4aa2f6dee, contradicts, d7eca61da7e1]

@@ -258,3 +258,19 @@ entries:
     - IMPL-UX-RS-010
     - IMPL-UX-RS-011
     - IMPL-WORKER-RS-004
+- version: 12
+  date: '2026-10-13'
+  changes:
+  - action: added
+    summary: 1 rules added
+    rules:
+    - DATA-C-039
+  - action: modified
+    summary: 6 rules modified
+    rules:
+    - DATA-C-003
+    - DATA-P-004
+    - IMPL-DATA-RS-001
+    - IMPL-DATA-RS-002
+    - IMPL-DATA-RS-008
+    - IMPL-DATA-RS-009

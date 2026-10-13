@@ -12,8 +12,10 @@ rules:
     name: postgresql-from-first-commit
     type: implementation
     description: >
-      PostgreSQL is the database from the first commit. Three core tables in
-      superfield_app provide a flexible property graph model.
+      PostgreSQL is the database from the first commit. When the property
+      graph is chosen (DATA-P-004), three core tables in superfield_app
+      provide a flexible property graph model. A fixed-schema app uses typed
+      relational tables instead.
     links:
       - {target: 2148c73bfc28, rel: implements}  # DATA-P-004 postgresql-with-graph-patterns
       - {target: 38d305fb7362, rel: implements}  # DATA-C-001 three-databases-provisioned
@@ -24,7 +26,8 @@ rules:
     name: three-table-property-graph
     type: implementation
     description: >
-      Three tables: entities (id UUID, type TEXT, properties JSONB, tenant_id
+      Applies only when the property graph is chosen (DATA-P-004). Three
+      tables: entities (id UUID, type TEXT, properties JSONB, tenant_id
       UUID, version INT), relations (id UUID, source_id UUID, target_id UUID,
       type TEXT, properties JSONB), and entity_types (type TEXT PK, schema
       JSONB, sensitive TEXT[], kms_key_id TEXT). Domain types in /crates/core
@@ -108,7 +111,8 @@ rules:
     name: schema-evolution-via-registry
     type: implementation
     description: >
-      Adding a new entity type is INSERT INTO entity_types. Adding a property
+      Applies only when the property graph is chosen (DATA-P-004). Adding a
+      new entity type is INSERT INTO entity_types. Adding a property
       is UPDATE entity_types SET schema. Registry changes are audited and
       revertible. No DDL migrations for business model changes.
     links:
@@ -121,9 +125,11 @@ rules:
     name: application-layer-validation
     type: implementation
     description: >
-      Validation performed in the application layer against the JSON Schema in
-      the entity_types registry before SQL execution. Uses the jsonschema crate
-      for JSON Schema validation in Rust.
+      Applies only when the property graph is chosen (DATA-P-004). Validation
+      performed in the application layer against the JSON Schema in the
+      entity_types registry before SQL execution. Uses the jsonschema crate
+      for JSON Schema validation in Rust. A fixed-schema app relies on
+      database constraints instead.
     links:
       - {target: 522c78fa3ceb, rel: implements}  # DATA-D-003 type-registry-validation
     deprecated: false
