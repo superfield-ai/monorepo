@@ -100,7 +100,9 @@ rules:
     name: monorepo-directory-layout
     type: implementation
     description: >
-      Fixed directory layout: /apps/web, /apps/server, /packages/ui,
+      Fixed directory layout, which sets the paths for the ARCH-A-001 roles
+      (browser app is /apps/web, server app is /apps/server): /apps/web,
+      /apps/server, /packages/ui,
       /packages/core, /packages/services, /packages/integrations, /tests/unit,
       /tests/integration, /tests/e2e, /docs.
     links:

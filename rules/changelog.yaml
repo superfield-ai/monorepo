@@ -330,3 +330,12 @@ entries:
     summary: 1 rules modified
     rules:
     - UX-C-026
+- version: 17
+  date: '2026-10-13'
+  changes:
+  - action: modified
+    summary: 3 rules modified
+    rules:
+    - ARCH-A-001
+    - IMPL-ARCH-009
+    - IMPL-ARCH-RS-011

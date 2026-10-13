@@ -340,34 +340,36 @@ rules:
     type: architecture
     description: >
       Monorepo with collocated packages for a single product with one to three
-      agents. Structure includes /apps/web (browser bundle), /apps/server (API
-      server), /packages/core (business logic and domain types), /packages/ui
-      (shared UI components), /packages/services (API clients and external
-      adapters), /packages/integrations (third-party SDK wrappers), /tests
-      (unit, integration, e2e), and /docs. All code shares a single version
+      agents. The layout names roles, not paths: a browser app (browser
+      bundle), a server app (API server), a core library (business logic and
+      domain types), a shared UI library, a services library (API clients and
+      external adapters), an integrations library (third-party SDK wrappers),
+      tests (unit, integration, e2e), and docs. Each implementation set fixes
+      the directory paths for these roles. All code shares a single version
       with no independent package versioning. Simpler to navigate but harder to
       extract a package for reuse later.
     diagram: |
       ┌────────────────────────────────────────────────────┐
-      │  Repository Root                                   │
+      │  Repository Root (role names; paths set by the     │
+      │  implementation set)                               │
       │                                                    │
-      │  /apps                                             │
-      │    /web        ← Browser bundle (UI framework +    │
-      │    │              styles, client-only)              │
-      │    /server     ← API server (runtime, ESM)         │
+      │  Apps                                              │
+      │    browser app ← Browser bundle (UI framework +    │
+      │                  styles, client-only)              │
+      │    server app  ← API server                        │
       │                                                    │
-      │  /packages                                         │
-      │    /core       ← Business logic, domain types      │
-      │    /ui         ← Shared UI components              │
-      │    /services   ← API clients, external adapters    │
-      │    /integrations ← Third-party SDK wrappers        │
+      │  Libraries                                         │
+      │    core        ← Business logic, domain types      │
+      │    ui          ← Shared UI components              │
+      │    services    ← API clients, external adapters    │
+      │    integrations ← Third-party SDK wrappers         │
       │                                                    │
-      │  /tests                                            │
-      │    /unit       ← Pure logic tests                  │
-      │    /integration ← API contract tests               │
-      │    /e2e        ← Full-page browser tests           │
+      │  Tests                                             │
+      │    unit        ← Pure logic tests                  │
+      │    integration ← API contract tests                │
+      │    e2e         ← Full-page browser tests           │
       │                                                    │
-      │  /docs         ← Architecture, product, roadmap    │
+      │  Docs          ← Architecture, product, roadmap    │
       └────────────────────────────────────────────────────┘
     when_appropriate: |
       Single product, one to three agents, early through mid-stage development. The entire codebase

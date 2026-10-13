@@ -139,7 +139,9 @@ rules:
     name: workspace-directory-layout
     type: implementation
     description: >
-      Fixed Cargo workspace layout: /crates/server (API server),
+      Fixed Cargo workspace layout, which sets the paths for the ARCH-A-001
+      roles (browser app is /crates/web, server app is /crates/server, core
+      library is /crates/core): /crates/server (API server),
       /crates/web (WASM client), /crates/core (shared domain types
       and logic), /crates/db (database layer), /crates/crypto (encryption
       primitives), /crates/worker (agent task runner), /tests/integration,
