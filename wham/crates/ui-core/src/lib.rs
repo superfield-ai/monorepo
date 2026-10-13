@@ -50,21 +50,22 @@ pub use wham_core::types::{Color, Rect, Vec2};
 
 // Re-export wham-elements (form model, text editing, validation, accessibility)
 pub use wham_elements::accessibility::{
-    A11yNode, A11yNodeEl, A11yRole, A11yState, A11yTree, A11yTreeEl,
+    A11yNode, A11yNodeEl, A11yRole, A11ySort, A11yState, A11yTree, A11yTreeEl,
 };
 pub use wham_elements::form::{
     AutocompleteHint, FieldId, FieldSchema, FieldState, FieldType, FieldValue, Form, FormEvent,
     FormPath, FormSchema, FormState, PendingSubmission,
 };
 pub use wham_elements::icon::{IconEntry, IconId, IconPack};
+pub use wham_elements::link::{Link, LinkState};
 pub use wham_elements::text::{Caret, Selection, TextBuffer, TextEditOp};
 pub use wham_elements::validation::{ValidationError, ValidationRule};
 
 // Re-export ui
 pub use app::FormApp;
 pub use ui::{
-    FileInputModel, FilePickRequest, KeyValueEntry, Layout, PickedFile, TimelineEntry, Ui, WidgetInfo,
-    WidgetKind,
+    FileInputModel, FilePickRequest, KeyValueEntry, Layout, PickedFile, TimelineEntry, Ui,
+    WidgetInfo, WidgetKind,
 };
 
 // Shim module aliases for backward compatibility

@@ -114,6 +114,8 @@ impl Ui {
         });
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Banner,
             label: text.to_string(),
             value: Some(tone.as_str().to_string()),
@@ -150,6 +152,8 @@ impl Ui {
         });
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Status,
             label: text.to_string(),
             value: Some(tone.as_str().to_string()),
@@ -202,6 +206,8 @@ impl Ui {
         );
         self.widgets.push(WidgetInfo {
             id,
+            role: None,
+            parent: None,
             kind: WidgetKind::Link,
             label: link.label.clone(),
             value: Some(link.href.clone()),

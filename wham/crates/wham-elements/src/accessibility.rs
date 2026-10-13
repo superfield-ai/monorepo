@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 // Re-export role-independent core primitives so callers can import everything
 // from a single module path.
-pub use wham_core::accessibility::{A11yNode, A11yState, A11yTree};
+pub use wham_core::accessibility::{A11yNode, A11ySort, A11yState, A11yTree};
 
 /// ARIA roles recognised by the wham element layer.
 ///
@@ -19,6 +19,32 @@ pub enum A11yRole {
     RadioButton,
     Button,
     ComboBox,
+    /// Data table container (`role="table"`).
+    Table,
+    /// Row of a table (`role="row"`).
+    Row,
+    /// Data cell of a row (`role="cell"`).
+    Cell,
+    /// Header cell of a column (`role="columnheader"`).
+    ColumnHeader,
+    /// Ordered or unordered list (`role="list"`).
+    List,
+    /// Entry of a list (`role="listitem"`).
+    ListItem,
+    /// Informational banner message (`role="banner"`).
+    Banner,
+    /// Non-urgent status message (`role="status"`).
+    Status,
+    /// Urgent message such as an error (`role="alert"`).
+    Alert,
+    /// Navigational link (`role="link"`).
+    Link,
+    /// One tab of a tab strip (`role="tab"`).
+    Tab,
+    /// Container of tabs (`role="tablist"`).
+    TabList,
+    /// Named page section (`role="region"`).
+    Region,
 }
 
 /// Convenience alias: an [`A11yNode`] whose role is [`A11yRole`].

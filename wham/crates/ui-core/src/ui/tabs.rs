@@ -3,7 +3,7 @@
 use wham_core::batch::{Material, Quad, TextRun};
 use wham_core::input::{InputEvent, KeyCode};
 use wham_core::types::Rect;
-use wham_elements::accessibility::A11yState;
+use wham_elements::accessibility::{A11yRole, A11yState};
 
 use super::{Ui, WidgetInfo, WidgetKind};
 
@@ -60,6 +60,18 @@ impl Ui {
             self.focused = Some(ids[cur]);
         }
 
+        let list_id = self.hash_id("tablist");
+        self.push_a11y_node(WidgetInfo {
+            id: list_id,
+            role: Some(A11yRole::TabList),
+            parent: None,
+            kind: WidgetKind::Group,
+            label: label.to_string(),
+            value: None,
+            rect: row,
+            state: A11yState::default(),
+        });
+
         let clip = self.effective_clip();
         let uv = Rect::new(0.0, 0.0, 1.0, 1.0);
         let c = self.theme.colors.clone();
@@ -97,6 +109,8 @@ impl Ui {
             });
             self.widgets.push(WidgetInfo {
                 id: ids[i],
+                role: None,
+                parent: Some(list_id),
                 kind: WidgetKind::Tab,
                 label: t.clone(),
                 value: Some(label.to_string()),

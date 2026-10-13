@@ -94,12 +94,42 @@ function createFrameStatsOverlay() {
   return { update, el };
 }
 
+/** Depth-first search for the focused node; nested nodes (tabs, headers) count. */
+function findFocusedNode(nodes) {
+  for (const n of nodes) {
+    if (n.state && n.state.focused) return n;
+    const inner = n.children && n.children.length ? findFocusedNode(n.children) : null;
+    if (inner) return inner;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // AccessibilityMirror — hidden DOM tree that mirrors canvas widgets for
 // screen readers.  Elements are visually hidden (sr-only pattern) but remain
 // in the accessibility tree so that NVDA, VoiceOver, TalkBack, etc. can
 // navigate and interact with the GPU-rendered UI.
 // ---------------------------------------------------------------------------
+// Wasm A11yRole name -> ARIA role, for roles that have no native element.
+const ARIA_ROLES = {
+  Table: "table",
+  Row: "row",
+  Cell: "cell",
+  ColumnHeader: "columnheader",
+  List: "list",
+  ListItem: "listitem",
+  Banner: "banner",
+  Status: "status",
+  Alert: "alert",
+  Link: "link",
+  Tab: "tab",
+  TabList: "tablist",
+  Region: "region",
+};
+// Of those, the roles a keyboard user can reach.
+const FOCUSABLE_ARIA_ROLES = new Set(["Table", "ColumnHeader", "Link", "Tab"]);
+const ARIA_SORT = { None: "none", Ascending: "ascending", Descending: "descending" };
+
 class AccessibilityMirror {
   /**
    * @param {HTMLCanvasElement} canvas  The rendering canvas.
@@ -155,19 +185,50 @@ class AccessibilityMirror {
    */
   update(a11yTree) {
     if (!a11yTree || !a11yTree.root) return;
-    const children = a11yTree.root.children || [];
     const seenIds = new Set();
 
-    for (const node of children) {
-      seenIds.add(this._idKey(node.id));
-      this._upsertNode(node);
-    }
+    // The live region stays first; mirrored nodes follow it in tree order.
+    this._reconcile(
+      this._container,
+      a11yTree.root.children || [],
+      seenIds,
+      { x: 0, y: 0 },
+      this._liveRegion
+    );
 
     // Remove stale nodes that are no longer in the tree.
     for (const [key, el] of this._nodes) {
       if (!seenIds.has(key)) {
         el.remove();
         this._nodes.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Make `parentEl` hold exactly the elements for `nodes`, in order, and
+   * recurse into each node's children so tables, lists and tab strips keep
+   * their nesting in the DOM.
+   *
+   * @param {HTMLElement} parentEl  Element that owns the child elements.
+   * @param {object[]}    nodes     A11yNode children, in tree order.
+   * @param {Set<string>} seenIds   Collects the ids present in this update.
+   * @param {{x:number,y:number}} origin  Parent bounds origin; child bounds are
+   *                                      positioned relative to it.
+   * @param {Node|null}   prev      Sibling the first child must follow.
+   */
+  _reconcile(parentEl, nodes, seenIds, origin, prev) {
+    for (const node of nodes) {
+      seenIds.add(this._idKey(node.id));
+      const el = this._upsertNode(node, origin);
+      const want = prev ? prev.nextSibling : parentEl.firstChild;
+      // Only move an element that is out of place so focus is not lost.
+      if (el.parentNode !== parentEl || el !== want) {
+        parentEl.insertBefore(el, want);
+      }
+      prev = el;
+      if (node.children && node.children.length) {
+        this._reconcile(el, node.children, seenIds, node.bounds || origin, null);
       }
     }
   }
@@ -207,25 +268,32 @@ class AccessibilityMirror {
     return String(id);
   }
 
-  _upsertNode(node) {
+  _upsertNode(node, origin) {
     const key = this._idKey(node.id);
     let el = this._nodes.get(key);
     const role = node.role;
 
+    // A node keeps its id but may change role; rebuild the element then.
+    if (el && el.getAttribute("data-wham-role") !== role) {
+      el.remove();
+      el = null;
+    }
     if (!el) {
       el = this._createElement(role);
+      el.setAttribute("data-wham-role", role);
       this._attachFocusHandler(el, node.id);
-      this._container.appendChild(el);
       this._nodes.set(key, el);
     }
 
     // Update content & ARIA attributes.
     this._updateElement(el, node);
-    this._positionElement(el, node.bounds);
+    this._positionElement(el, node.bounds, origin);
+    return el;
   }
 
   _createElement(role) {
     let el;
+    const aria = ARIA_ROLES[role];
     switch (role) {
       case "TextBox":
         el = document.createElement("input");
@@ -258,7 +326,9 @@ class AccessibilityMirror {
         el.setAttribute("role", "group");
         break;
       default:
-        el = document.createElement("span");
+        // Roles with no native element are plain elements carrying the ARIA role.
+        el = document.createElement(role === "Link" ? "span" : "div");
+        if (aria) el.setAttribute("role", aria);
         break;
     }
 
@@ -276,7 +346,8 @@ class AccessibilityMirror {
       margin: "-1px",
       pointerEvents: "auto", // allow screen reader interaction
     });
-    el.tabIndex = 0;
+    // Structural roles (rows, cells, lists, ...) are read, not tabbed to.
+    if (!ARIA_ROLES[role] || FOCUSABLE_ARIA_ROLES.has(role)) el.tabIndex = 0;
 
     return el;
   }
@@ -285,7 +356,20 @@ class AccessibilityMirror {
     el.setAttribute("aria-label", node.name || "");
     el.setAttribute("data-wham-id", this._idKey(node.id));
 
-    if (node.value != null) {
+    const aria = ARIA_ROLES[node.role];
+    const hasChildren = !!(node.children && node.children.length);
+    if (aria && !hasChildren) {
+      // Leaf nodes carry their text so it can be read and navigated.
+      const text =
+        node.role === "ListItem" && node.value != null
+          ? `${node.name}: ${node.value}`
+          : node.name || "";
+      if (el.textContent !== text) el.textContent = text;
+    }
+
+    if (aria) {
+      // The value of these roles (a tone, an href, a count) is not an ARIA value.
+    } else if (node.value != null) {
       if (el.tagName === "INPUT" && el.type === "text") {
         el.value = node.value;
       } else if (el.tagName === "SELECT") {
@@ -329,13 +413,45 @@ class AccessibilityMirror {
     if (node.role === "ComboBox") {
       el.setAttribute("aria-expanded", st.expanded ? "true" : "false");
     }
+
+    // aria-selected on rows and tabs, aria-current on the current link.
+    this._setAttr(
+      el,
+      "aria-selected",
+      node.role === "Row" || node.role === "Tab" ? String(!!st.selected) : null
+    );
+    this._setAttr(
+      el,
+      "aria-current",
+      node.role === "Link" && st.selected ? "page" : null
+    );
+    // aria-sort on sortable column headers.
+    this._setAttr(
+      el,
+      "aria-sort",
+      node.role === "ColumnHeader" && st.sort ? ARIA_SORT[st.sort] : null
+    );
+    // A virtualized table mirrors only the visible rows. aria-rowcount and
+    // aria-rowindex tell a screen reader the full size and each row's place.
+    this._setAttr(el, "aria-rowcount", st.row_count != null ? String(st.row_count) : null);
+    this._setAttr(el, "aria-rowindex", st.row_index != null ? String(st.row_index) : null);
   }
 
-  _positionElement(el, bounds) {
+  /** Set an attribute, or remove it when `value` is null. */
+  _setAttr(el, name, value) {
+    if (value == null) {
+      el.removeAttribute(name);
+    } else if (el.getAttribute(name) !== value) {
+      el.setAttribute(name, value);
+    }
+  }
+
+  _positionElement(el, bounds, origin) {
     if (!bounds) return;
-    // bounds are in canvas (physical) pixels — convert to CSS pixels.
-    const x = bounds.x / this._dpr;
-    const y = bounds.y / this._dpr;
+    // bounds are in canvas (physical) pixels — convert to CSS pixels. A nested
+    // element is positioned inside its parent, so subtract the parent origin.
+    const x = (bounds.x - origin.x) / this._dpr;
+    const y = (bounds.y - origin.y) / this._dpr;
     const w = bounds.w / this._dpr;
     const h = bounds.h / this._dpr;
     el.style.left = `${x}px`;
@@ -1260,9 +1376,7 @@ async function main() {
     // Sync focus from Wasm to the DOM mirror so screen readers track
     // the canvas focus state.
     if (a11y && a11y.root) {
-      const focusedNode = (a11y.root.children || []).find(
-        (n) => n.state && n.state.focused
-      );
+      const focusedNode = findFocusedNode(a11y.root.children || []);
       if (focusedNode) {
         a11yMirror.syncFocus(focusedNode.id);
       }
