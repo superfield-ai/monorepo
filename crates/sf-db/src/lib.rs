@@ -11,9 +11,9 @@
 //! - [`acquire_workspace`]: begins a transaction and sets
 //!   `app.current_principal_id` transaction-locally so that per-schema RLS
 //!   policies can reference it via `current_setting('app.current_principal_id')`.
-//! - [`acquire_with_workspace_id`]: preferred helper for issue #429 callers —
-//!   sets both `app.workspace_id` and `app.current_principal_id` from a typed
-//!   [`uuid::Uuid`].
+//! - [`acquire_with_workspace_id`]: the preferred helper. It begins a
+//!   transaction and sets `app.workspace_id` and `app.current_principal_id`
+//!   with `SET LOCAL` semantics. The settings end with the transaction.
 //! - [`backup::SubstrateBackup`]: seam interface for recording backup events.
 //!   RPO ≤ 5 min, RTO ≤ 15 min — see `docs/architecture.md` §Substrate Reliability.
 //! - [`provisioner::PostgresProvisioner`]: seam interface for starting and
