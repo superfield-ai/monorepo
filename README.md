@@ -89,6 +89,26 @@ cargo build --release
 
 The binary lands at `target/release/superfield`.
 
+## Install from a release (prototype)
+
+`install.sh` installs a published `superfield` binary into `~/.local/bin`. It is the prototype path. It is not the signed appliance installer described above.
+
+How the checksum is published:
+
+- A `v*` tag runs `.github/workflows/release.yml`. It builds `superfield-linux-amd64`. Only amd64 is built today.
+- The workflow runs `scripts/release-checksums.sh` on the binaries. That script writes `SHA256SUMS` in the format `sha256sum` writes.
+- The workflow uploads `SHA256SUMS` to the release beside the binary.
+
+How `install.sh` checks it:
+
+- It reads the latest tag from the release JSON with python3's `json` module. `--version X.Y.Z` skips that step.
+- It downloads `SHA256SUMS` and the binary for this machine.
+- It installs only when the binary's SHA-256 matches its line in `SHA256SUMS`. A missing file, a missing line, or a mismatch stops the install. An existing binary is left as it was.
+
+The checksum proves the download matches what the release published. It does not prove who published it. A signature check is still planned.
+
+`SUPERFIELD_RELEASE_API` and `SUPERFIELD_RELEASE_BASE` point the script at a mirror. `tests/install-selftest.sh` uses them to test a good, a tampered, and an incomplete release on a local server.
+
 ---
 
 ## Running the appliance

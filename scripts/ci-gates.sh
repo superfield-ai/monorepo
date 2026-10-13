@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, doc checks, formatting, clippy, cargo check, melt check (default)
+#   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and cargo check, plus the tests that read documents
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
@@ -79,6 +79,11 @@ check bash tests/melt-doc-authority-selftest.sh
 step "ctl pin"
 # The pin parses, and the candidate rule holds on a synthetic tag set. It needs git only, never ctl.
 check bash tests/ctl-pin-selftest.sh
+
+step "installer checksum"
+# install.sh against a fake release on 127.0.0.1: a good binary installs, a
+# tampered one is refused, and a defeat run without the check installs it.
+check bash tests/install-selftest.sh
 
 if [ "$mode" != "docs" ]; then
   step "rustfmt"
