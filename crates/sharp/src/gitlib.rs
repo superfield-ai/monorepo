@@ -1360,3 +1360,12 @@ mod tests {
         assert_eq!(std::fs::read(&ln).unwrap(), b"../../etc/passwd");
     }
 }
+
+// ── Appended by the projection work ─────────────────────────────────────────
+
+/// Create an empty bare repository at `path` and open it. Used by tests and
+/// by callers that need a scratch object store.
+pub fn init_bare(path: &Path) -> Result<Repo, SharpError> {
+    let inner = gix::init_bare(path).map_err(g)?;
+    Ok(Repo { inner })
+}
