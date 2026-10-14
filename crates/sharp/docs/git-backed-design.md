@@ -80,6 +80,20 @@ Only the conflicted paths enter the Tier-1 ladder (`tier1.rs`). The three blobs 
 
 The result is stored as a ref, `refs/sharp/projections/<branch>`, pointing at a commit of the merged tree, with the status and conflict paths in a git note on that commit. It is a cache. Losing it costs one recompute. Staleness needs no trigger: Sharp owns every ref move, so the request that moves a ref also deletes the projections that depend on it.
 
+## 4.1 Conflicted commits and memoized resolution (from jj)
+
+A clash must never leave the agent holding a broken working copy. It has no working copy. It holds a commit.
+
+**A dilemma is a commit.** When `merge-tree` and the Tier-1 ladder leave paths unresolved, `sharp projection` still writes a projection commit. Its tree is git's own merge-tree output. A note on that commit under `refs/notes/sharp/conflict` holds the **term**: for each unresolved path, the three blob ids (base, ours, theirs), the Tier-1 classification, and a term id that is the hash of the three blob ids. The same three blobs always give the same term id, on any machine.
+
+**Resolution is a changeset.** `sharp dilemma <branch>` prints the terms with the three sides materialised for the agent. The agent writes a resolved file and runs `sharp resolve <term-id> <file>`. Sharp stores the blob, records it under `refs/notes/sharp/resolutions/<term-id>`, appends a resolution changeset to the branch, and recomputes the projection. The resolution is in history, so it survives the agent, the sandbox, and a restart.
+
+**Resolutions propagate.** Every later projection that meets the same term id applies the memoized blob without asking. A fleet pays for each genuine decision once. The memo is a note, so it is rebuildable from the resolution changesets if lost.
+
+**Terms cancel by recomputation.** jj simplifies conflict algebra when a conflicted commit is rebased. Sharp never rebases a conflicted commit. It recomputes the projection from the branch tip and the current trunk. If trunk moved so that the other side now equals the base, the term is gone with no algebra. If a sibling superseded the branch, the projection is deleted. This gives jj's cancellation property for free, at the cost of a recompute, which `merge-tree` makes cheap.
+
+**Recovery recipe for an agent.** On a dilemma: read the terms, resolve the ones it understands, leave the rest, land the landable prefix through fission (§8.2), and record the remainder in the episode. Nothing is lost at any step because every step is a commit.
+
 ## 5. The compile gate
 
 The gate is the one place a tree touches disk. `sharp land`, never the agent, materialises the projection tree into a scratch directory:
@@ -101,6 +115,18 @@ git update-ref refs/heads/main "$merge" "$target_tip"
 A real two-parent merge commit, landed by git's own compare-and-swap. A loser gets a non-zero exit, its projection is recomputed, and it tries again. No queue holds the tip ([`branch-semantics.md`](./branch-semantics.md), "Landing without a merge queue").
 
 When the repository has a remote, landing ends with `git push origin main`. The remote refuses a non-fast-forward push, which is the same compare-and-swap one hop away. GitHub branch protection, if present, stays in force. Several agents on one machine share one repository and rely on git's ref locks. Several machines share the remote. In neither case does Sharp run as a service.
+
+## 6.1 Operation log and undo (from jj)
+
+Every Sharp verb that moves a ref appends an operation to `refs/sharp/ops`: a commit whose tree holds one file naming the refs it moved, each with the id before and after, the verb, and the episode. The log is linear and its ref moves by compare-and-swap like any other.
+
+`sharp undo` reverses the last operation with `update-ref <ref> <before> <after>`, which fails loudly if anything moved since. `sharp undo --episode <id>` reverses every operation that episode performed, newest first, which is jj's episode-scoped restore. Reversed commits stay addressable by id and keep their notes, so a bad run becomes labelled data instead of lost work.
+
+git's reflog remains underneath as the recovery of last resort.
+
+**Change ids.** The `Change:` trailer is the stable identity jj calls a change id. Fan-out siblings share it. A changeset re-parented by fission keeps it and adds `Supersedes:`. An agent tracks its change, never a commit id.
+
+**Recovery commits are unnecessary.** jj snapshots a crashed workspace into a recovery commit. Sharp agents have no workspace. Every `write-changeset` is already a durable commit, so a crash loses at most the work since the last write, which the agent chooses by how often it writes.
 
 ## 7. Episodes
 
