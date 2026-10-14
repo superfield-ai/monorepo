@@ -1,12 +1,12 @@
-# Sharp on Git: The Simplest Possible VCS
+# Sharp: Agent Version Control on Git's Formats
 
-_Status: design of record, owner decisions of 2026-10-14. Nothing in this document is implemented. §12 names the module each part replaces in `crates/sharp/src`. Every "Owner decision" paragraph is the canonical record of that decision._
+_Status: design of record, owner decisions of 2026-10-14. Nothing in this document is implemented. §14 names the module each part replaces in `crates/sharp/src`. Every "Owner decision" paragraph is the canonical record of that decision._
 
 ## 1. The decision
 
-Sharp is the simplest possible version control system for agent-authored code. One git repository is the only store. There is no Postgres, no second object format and no second hash. Everything Sharp adds is either a git ref, a git object, or a cache that can be rebuilt from them.
+Sharp is the simplest possible version control system for agent-authored code. It stores everything in a standard git repository: blobs, trees, commits, refs and packfiles, in the formats git defines. It adds a small set of verbs that an agent uses instead of git. It adds no server, no database, no second object format and no second hash. Everything Sharp derives is a git ref, a git object, or a note that can be rebuilt from them.
 
-There is no Sharp server. Sharp is a CLI and a library that run git plumbing against a repository's object database. It works inside any existing clone, including one cloned from GitHub today. The git remote is the only server, and the remote's refusal of a non-fast-forward push is the compare-and-swap. Nothing new is hosted, installed as a daemon, or operated. Adoption is a `cargo install`, not a migration.
+Sharp is one binary. It embeds git's object model through the gitoxide library (§3) and never runs the `git` program. A machine running Sharp does not need git installed. A repository Sharp has worked on is an ordinary repository that any git client, including GitHub, reads without change.
 
 The decision rests on four findings from the 2026-10-13 review and the Scion comparison ([`comparison-to-anthropic-scion.md`](./comparison-to-anthropic-scion.md)):
 
@@ -15,271 +15,312 @@ The decision rests on four findings from the 2026-10-13 review and the Scion com
 3. Native Sharp commits could not be exported, so adoption was a one-way door.
 4. The target customer has no engineers and cannot operate a bespoke store.
 
-Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids, the JSON commit records, [`postgres-storage-plugin.md`](./postgres-storage-plugin.md), and the "single queryable substrate" argument in [`storage-substrate.md`](./storage-substrate.md). The semantic-merge thesis of the whitepaper is unchanged. The merge still happens at symbol altitude. Only the floor under it changes. §11 shows how every whitepaper promise is delivered on this floor.
+Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids, the JSON commit records, [`postgres-storage-plugin.md`](./postgres-storage-plugin.md), and the "single queryable substrate" argument in [`storage-substrate.md`](./storage-substrate.md). The semantic-merge thesis of the whitepaper is unchanged. The merge still happens at symbol altitude. Only the floor under it changes. §12 shows how every whitepaper promise is delivered on this floor.
 
 ## 2. Principles
 
-### 2.1 Riding git's rails
+### 2.1 Git's formats, not git's commands
 
-Owner assumption, 2026-10-14: Sharp rides on the existing git rails until a better rail exists. Git repositories, git remotes, GitHub and its branch protection, packfiles, and the git CLI are the substrate. Sharp adds verbs on top and invents nothing underneath. When a limit appears, the first move is a better use of git, the second is a better git remote, and only the last is a different store. Anthropic's Scion write-up gives the same advice to everyone outside the largest monorepos.
+Owner assumption, 2026-10-14: Sharp rides on git's rails until a better rail exists. The rails are git's formats and protocols: the object model, the `.git` directory, packfiles, refs, notes, and the fetch and push protocols that every remote speaks. Sharp invents nothing underneath them. When a limit appears, the first move is a better use of those formats, the second is a better remote, and only the last is a different store. Anthropic's Scion write-up gives the same advice to everyone outside the largest monorepos.
+
+The rails do not include git's command line. §2.4 says why.
 
 ### 2.2 Standalone
 
-Owner decision, 2026-10-14: Sharp ships as one standalone program that is useful on its own, with no other Superfield tool present. The rules that follow:
+Owner decision, 2026-10-14: Sharp ships as one standalone program that is useful on its own, with no other Superfield tool present.
 
-- `cargo install sharp` or one static binary. Sharp has no runtime dependency, not even the `git` binary (§2.4). Language servers are optional and detected at run time.
-- `sharp` runs inside any clone with no configuration. `.sharp/` is optional and holds only policy: resources, size limits, the gate command, task declarations.
+- `cargo install sharp` or one static binary. Sharp has no runtime dependency. Language servers are optional and detected at run time.
+- `sharp` runs inside any clone with no configuration. `.sharp/` is optional and holds only policy (§4).
 - No verb imports forgectl, nexum, melt or sf-db. Anything a planner supplies, such as a task's declared paths, arrives as command-line input or a file under `.sharp/tasks/`. forgectl is one client among any.
 - Episodes do not need a harness. `sharp task start`, `sharp read`, `sharp task touch` and `sharp task finish` record a task from the command line. A harness that wants richer episodes writes the same refs through the library.
-- Every verb has a machine-readable output, so any agent, including one driven by a plain shell tool, can use it. An MCP server is a thin adapter over the same verbs.
+- Every verb prints one JSON object on stdout, prints a JSON error on stderr on failure, and uses a fixed exit code per failure class (§10). Any agent, including one driven by a plain shell tool, can use it. An MCP server is a thin adapter over the same verbs.
 - The dogfood repository is this monorepo. The first external user is any agent working in any git repository.
 
 ### 2.3 No working copy for agents
 
-An agent never checks out. It reads objects by id, sends changed files, and receives commit ids. The only tree that touches disk is a scratch directory that Sharp creates for the gate and deletes afterwards. This is the property that removes checkouts, worktrees, dirty trees and stale copies from an agent's day, and it is the property Scion's write-up names first.
+An agent never checks out. It reads objects by id, sends changed files, and receives commit ids. The only tree that touches disk is a scratch directory that Sharp creates for the gate and deletes afterwards. This removes checkouts, worktrees, dirty trees and stale copies from an agent's day. It is the property Scion's write-up names first.
 
 ### 2.4 No `git` on the box
 
-Owner decision, 2026-10-14: neither users nor agents run `git`. Every operation goes through `sharp`. The `git` binary may be uninstalled from the machine, and in the appliance sandbox it is absent, so an agent cannot route around Sharp's gate, its footprints or its operation log with git's own porcelain. Git gives an agent rope. Sharp gives it a handful of verbs.
+Owner decision, 2026-10-14: neither users nor agents run `git`. Every operation goes through `sharp`. The `git` binary may be uninstalled, and in the appliance sandbox it is absent, so an agent cannot route around Sharp's gate, footprints or operation log with git's own porcelain. Git gives an agent rope. Sharp gives it a handful of verbs.
 
-What follows from this:
+- Sharp never shells out, to git or to anything else except the gate command and hooks (§7).
+- The verb set covers a whole day's work, so there is nothing to miss (§10). `clone`, `fetch`, `push`, `log`, `diff`, `blame` and `show` exist as thin wrappers with JSON output.
+- The repository on disk stays a standard `.git` directory. Reinstalling git loses nothing.
+- A harness that still has `git` on its PATH is a configuration error, not a Sharp failure. The appliance enforces absence. A standalone user chooses it.
 
-- Sharp embeds git's object model, refs, packfiles, diff, merge and transport through a library linked into the binary. It never shells out. The repository on disk stays a standard `.git` directory, so `git` can be reinstalled at any time and nothing is lost. The library choice is recorded in §14.
-- The verb set covers everything a day's work needs, so there is nothing to miss: `clone`, `fetch`, `push`, `log`, `diff`, `blame`, `show`, in addition to the verbs of §9. Each is a thin, read-mostly wrapper over the library with JSON output.
-- The scratch tree for the gate (§6) is extracted by Sharp from a tree id, not by `git archive`.
-- Riding git's rails (§2.1) means git's formats and remotes, not git's command line. GitHub and every remote still see an ordinary repository.
-- A harness that still has `git` on its PATH is a configuration error, not a Sharp failure. The appliance enforces absence; a standalone user chooses it.
+### 2.5 One footprint note
 
-## 3. What git provides for free
+Every promise in the whitepaper that makes agents faster and conflict-free is a consumer of one piece of data: the footprint of a changeset, stored as a note on its commit (§5). Admission, incremental re-gating, test selection, fission and the plan loop all read it and nothing else. §12 lays this out.
 
-| Need                       | Git mechanism                                                  | Replaces in the crate                        |
-| -------------------------- | -------------------------------------------------------------- | -------------------------------------------- |
-| Content-addressed objects  | blobs, trees, commits, packfiles, GC                           | `object.rs`, `workspace.rs`, `sharp.objects` |
-| Compare-and-swap on refs   | `git update-ref <ref> <new> <old>`                             | `refs.rs::update_ref`, `RefCasFailed`        |
-| Merge without a checkout   | `git merge-tree --write-tree`                                  | `projections.rs::combine_text`               |
-| Merge base                 | `git merge-base`, `commit-graph` generation numbers            | the base-equals-target approximation         |
-| Path history and blame     | `git log -- path`, `git blame`, `commit-graph --changed-paths` | `commit_paths`                               |
-| Changed-path list          | `git diff-tree -r --no-commit-id`                              | `commit_paths` population                    |
-| Batch object reads         | `git cat-file --batch`                                         | one-row-per-object loads                     |
-| Data attached to an object | `git notes --ref=<name>`                                       | the `representations` and `projections` rows |
-| Import and export          | `git fetch`, `git push`                                        | `git_interop.rs`, `git_canonical.rs`         |
-| Multi-parent merge commits | `git commit-tree -p a -p b`                                    | single-parent JSON commits                   |
-| Hash                       | SHA-1 with collision detection, SHA-256 per git's transition   | the two SHA-256 schemes                      |
+## 3. The library
 
-The command names in this document name git's plumbing semantics. The binary performs each of them through the gitoxide (`gix`) library (§2.4, §14), never by running `git`.
+Owner decision, 2026-10-14: the embedded git library is gitoxide (`gix`), pure Rust, already a dependency of the crate. libgit2 was declined for its C build, its static-binary cost, and because the loop cannot improve it.
 
-Notes are used throughout for anything Sharp derives from an object. A note is keyed by the object's id, lives under its own ref, and can be deleted and rebuilt without loss.
+| Need                            | gitoxide mechanism                                                             | Replaces in the crate                        |
+| ------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------- |
+| Content-addressed objects       | object database read and write, loose and packed                               | `object.rs`, `workspace.rs`, `sharp.objects` |
+| Compare-and-swap on refs        | ref transactions with an expected previous value                               | `refs.rs::update_ref`, `RefCasFailed`        |
+| Build a tree without a checkout | tree editor over an existing tree id                                           | `workspace.rs`                               |
+| Merge without a checkout        | tree merge with conflict listing                                               | `projections.rs::combine_text`               |
+| Merge base and ancestry         | revision walk, merge-base, commit-graph                                        | the base-equals-target approximation         |
+| Changed-path list               | tree diff between two commits                                                  | `commit_paths`                               |
+| Path history and blame          | revision walk filtered by path, blame                                          | `commit_paths`                               |
+| Data attached to any object     | notes: a ref whose tree is keyed by object id, written with the tree editor    | the `representations` and `projections` rows |
+| Extract a tree to a directory   | worktree checkout from a tree id into a scratch path                           | `git archive`                                |
+| Fetch and clone                 | transport and negotiation                                                      | `git_interop.rs` import                      |
+| Push                            | **not in gitoxide yet.** Sharp implements send-pack over `gix-transport` (§16) | `git_interop.rs` export                      |
+| Hash                            | SHA-1 with collision detection, SHA-256 per git's transition                   | the two SHA-256 schemes                      |
 
-## 4. Changesets
+Every verb in this document is implemented through these calls. Where a later section describes a step in git's vocabulary, such as "read-tree then write-tree", it names the semantics, not a command.
 
-A changeset is the unit of agent work, as in Scion: a parent commit, a list of changed paths with blob ids, and provenance. In Sharp on git a changeset is a commit, built by the `sharp` CLI in the repository's object database from the parent tree, with no working copy:
+## 4. Repository layout
 
-```sh
-oid=$(git hash-object -w --stdin < file)              # per changed file
+A repository Sharp works on is a standard `.git` directory plus three things.
 
-export GIT_INDEX_FILE=$(mktemp)
-git read-tree "$parent"
-printf '100644 blob %s\t%s\n' "$oid" "src/lib.rs"     | git update-index --index-info
-printf '0 %s\t%s\n' 0000000000000000000000000000000000000000 "old/path.rs" | git update-index --index-info
-tree=$(git write-tree)
-commit=$(git commit-tree "$tree" -p "$parent" -F message)
-```
+**Refs Sharp owns.**
 
-Provenance travels as commit trailers: `Change:`, `Agent:`, `Model:`, `Harness:`, `Episode:`. The changed-path list is `git diff-tree`. No table stores it.
+| Ref                                        | Holds                                                   | Rebuildable |
+| ------------------------------------------ | ------------------------------------------------------- | ----------- |
+| `refs/sharp/projections/<target>/<branch>` | the speculative merge of a branch over a target (§6)    | yes         |
+| `refs/sharp/episodes/<episode-id>`         | an episode's append-only tree (§9)                      | no          |
+| `refs/sharp/ops`                           | the operation log (§8.1)                                | no          |
+| `refs/sharp/mono/main`                     | the monorepo projection's view commit (§11)             | yes         |
+| `refs/notes/sharp/footprint`               | per commit: read set and write set (§5)                 | partly      |
+| `refs/notes/sharp/conflict`                | per projection commit: status and conflict terms (§6.1) | yes         |
+| `refs/notes/sharp/resolutions`             | per term id: the resolved blob (§6.1)                   | yes         |
+| `refs/notes/sharp/symbols`                 | per blob: symbols defined and referenced (§12)          | yes         |
+| `refs/notes/sharp/drift`                   | per episode tip: declared paths versus actual (§12)     | yes         |
 
-`Change:` is the stable identity jj calls a change id. Fan-out siblings share it. A changeset re-parented by fission (§11) keeps it and adds `Supersedes:`. An agent tracks its change, never a commit id.
+Notes keyed by a term id or an episode id attach to a blob whose content is that id, so every note still hangs off a real object.
 
-## 5. Projections
+**Policy, versioned in the repository under `.sharp/`.** All optional.
 
-For each `(target, branch)` pair, `sharp projection` runs:
+- `policy.toml`: the gate command, the changeset size limit, the push remote.
+- `resources.toml`: path patterns mapped to named resources (§12).
+- `mono.toml`: members of a monorepo projection (§11).
+- `tasks/<id>.toml`: a planner's declared paths for a task (§12).
+- `hooks/<event>/*`: pre-merge hooks, same contract as `hooks.rs`.
 
-```sh
-git merge-tree --write-tree -z --name-only "$branch_tip" "$target_tip"
-```
+**Runtime state, unversioned, under `<git-dir>/sharp/`.**
 
-Exit 0 returns a merged tree id. Exit 1 returns the tree plus the conflicted paths. Git finds the merge base, which retires the base-equals-target approximation and the dropped target-side edits it caused.
+- `task/current.json`: the open task, if any (§9).
+- `mono/<member>.git`: bare clones of remote members (§11).
 
-Only the conflicted paths enter the Tier-1 ladder (`tier1.rs`). The three blobs for each path come from `git cat-file --batch`. A resolved blob is written with `hash-object -w` and overlaid on the merge-tree result through `read-tree`, `update-index` and `write-tree`.
+## 5. Changesets
 
-The result is a commit of the merged tree under `refs/sharp/projections/<target>/<branch>`, with its status in a note. It is a cache. Losing it costs one recompute. Staleness needs no trigger: Sharp owns every ref move, so the verb that moves a ref also deletes the projections that depend on it. Projections are computed on demand. `merge-tree` is cheap enough that no background refresh is needed. A `sharp watch` loop that recomputes on every ref move is an optional convenience, not a service the design depends on.
+A changeset is the unit of agent work, as in Scion: a parent commit, a set of changed paths with blob ids, and provenance. In Sharp a changeset is an ordinary commit, built with no working copy.
 
-### 5.1 Conflicted commits and memoized resolution (from jj)
+`sharp write-changeset` takes a parent commit, a list of files to add or replace with their bytes and modes, a list of paths to delete, a message, and trailers. It:
+
+1. Writes each file's bytes as a blob.
+2. Opens the parent's tree in the tree editor, applies the adds, replacements and deletions, and writes the new tree.
+3. Writes a commit with that tree, the parent, the message, and the trailers `Change:`, `Agent:`, `Model:`, `Harness:`, `Episode:`.
+4. Diffs the parent tree against the new tree to get the write set. Takes the read set from the open task (§9), if any.
+5. Writes the footprint note on the commit: `{writes: [paths], reads: [paths], resources: [names]}`, with resources derived from `.sharp/resources.toml`.
+6. Returns the commit id. It moves no ref. A branch ref, if the caller names one, is moved by compare-and-swap and the move is logged (§8.1).
+
+`Change:` is the stable identity jj calls a change id. Fan-out siblings share it. A changeset re-parented by fission (§12) keeps it and adds `Supersedes:`. An agent tracks its change, never a commit id.
+
+## 6. Projections
+
+A projection is the merge of a branch over a target, kept as a commit, recomputed on demand.
+
+`sharp projection <branch> [--target <ref>]`:
+
+1. Finds the merge base of the two tips.
+2. Runs the library's tree merge. The result is a tree plus a list of conflicted paths.
+3. For each conflicted path only, fetches the base, ours and theirs blobs and runs the Tier-1 ladder from `tier1.rs`: file-rename redirection, symbol-rename propagation through rust-analyzer or the tsserver bridge, AST whitespace equivalence, concat additions, modify/delete escalation. A resolved path's blob replaces the conflicted entry through the tree editor.
+4. For each path still unresolved, computes a term (§6.1) and applies a memoized resolution if one exists.
+5. Writes a commit of the final tree with the branch tip as parent, moves `refs/sharp/projections/<target>/<branch>` to it, and writes the status note: `clean`, or `dilemma` with the terms.
+6. Prints the status, the commit, the tree, and the terms.
+
+A projection is a cache. Losing it costs one recompute. Staleness needs no trigger: Sharp owns every ref move, so the verb that moves a ref also deletes the projections that depend on it. `merge-tree` is cheap enough that nothing runs in the background. `sharp watch` is an optional convenience that recomputes on every ref move, not a service the design depends on.
+
+### 6.1 Conflicted commits and memoized resolution (from jj)
 
 A clash must never leave an agent holding a broken working copy. It has no working copy. It holds a commit.
 
-**A dilemma is a commit.** When `merge-tree` and the ladder leave paths unresolved, `sharp projection` still writes the projection commit. Its tree is git's own merge-tree output. A note on it under `refs/notes/sharp/conflict` holds the **term**: for each unresolved path, the three blob ids (base, ours, theirs), the Tier-1 classification, and a term id that is the hash of the three blob ids. The same three blobs always give the same term id, on any machine. This note is the dilemma payload.
+**A dilemma is a commit.** When the ladder leaves paths unresolved, `sharp projection` still writes the projection commit. Its tree is the library's merge output for those paths. The conflict note holds the **term** for each: the three blob ids (base, ours, theirs), the Tier-1 classification, and a term id that is the hash of the three blob ids. The same three blobs give the same term id on any machine. This note is the dilemma payload.
 
-**Resolution is a changeset.** `sharp dilemma <branch>` prints the terms with the three sides materialised for the agent. The agent writes a resolved file and runs `sharp resolve <term-id> <file>`. Sharp stores the blob, records it under `refs/notes/sharp/resolutions/<term-id>`, appends a resolution changeset to the branch, and recomputes the projection. The resolution is in history, so it survives the agent, the sandbox and a restart.
+**Resolution is a changeset.** `sharp dilemma <branch>` prints the terms with the three sides materialised. The agent writes a resolved file and runs `sharp resolve <term-id> <file>`. Sharp writes the blob, records it under the resolutions note for that term id, appends a resolution changeset to the branch, and recomputes the projection. The resolution is in history, so it survives the agent, the sandbox and a restart.
 
-**Resolutions propagate.** Every later projection that meets the same term id applies the memoized blob without asking. A fleet pays for each genuine decision once. The memo is a note, so it is rebuildable from the resolution changesets if lost.
+**Resolutions propagate.** Every later projection that meets the same term id applies the memoized blob without asking. A fleet pays for each genuine decision once. The memo is a note, rebuildable from the resolution changesets.
 
-**Terms cancel by recomputation.** jj simplifies conflict algebra when a conflicted commit is rebased. Sharp never rebases a conflicted commit. It recomputes the projection from the branch tip and the current trunk. If trunk moved so that the other side now equals the base, the term is gone with no algebra. If a sibling superseded the branch, the projection is deleted. This is jj's cancellation property at the cost of a recompute, which `merge-tree` makes cheap.
+**Terms cancel by recomputation.** jj simplifies conflict algebra when a conflicted commit is rebased. Sharp never rebases a conflicted commit. It recomputes the projection from the branch tip and the current trunk. If trunk moved so that the other side now equals the base, the term is gone with no algebra. If a sibling superseded the branch, the projection is deleted.
 
-**Recovery recipe for an agent.** On a dilemma: read the terms, resolve the ones it understands, leave the rest, land the landable prefix through fission (§11), and record the remainder in the episode. Nothing is lost at any step because every step is a commit.
+**Recovery recipe for an agent.** On a dilemma: read the terms, resolve the ones it understands, leave the rest, land the landable prefix through fission (§12), and record the remainder in the episode. Nothing is lost at any step because every step is a commit.
 
-## 6. The gate
+## 7. The gate
 
-The gate is the one place a tree touches disk. `sharp land`, never the agent, materialises the projection tree into a scratch directory:
+The gate is the one place a tree touches disk. `sharp land`, never the agent, extracts the projection tree into a scratch directory through the library's checkout, runs the gate command there, and deletes the directory whether the gate passes or fails. Nothing is left behind. This retires the finding that refused merges stayed in the caller's workspace.
 
-```sh
-git archive "$merged_tree" | tar -x -C "$scratch"
-cargo check --manifest-path "$scratch/Cargo.toml"
-```
+The gate command is detected from the tree: `Cargo.toml` gives `cargo check`, `tsconfig.json` gives `tsc --noEmit`, `go.mod` gives `go vet`. `.sharp/policy.toml` overrides it. A tree with no detected gate lands on the merge result alone and says so in the landing record.
 
-Refusal deletes the scratch directory and leaves nothing behind. This retires the finding that refused merges stayed in the caller's workspace. Pre-merge hooks run here, with the same JSON contract as `hooks.rs`.
+Pre-merge hooks run in the same directory with the JSON contract of `hooks.rs`. A non-zero exit or a timeout vetoes.
 
-The gate command is detected from the repository: `Cargo.toml` gives `cargo check`, `tsconfig.json` gives `tsc --noEmit`, `go.mod` gives `go vet`. `.sharp/policy.toml` overrides it. A repository with no detected gate lands on the merge result alone, and says so in the landing record.
+**Incremental re-gate.** The projection note records the trunk commit the gate last ran against. On a landing retry, if trunk moved, Sharp diffs the old and new trunk trees and intersects the changed paths with the changeset's footprint. An empty intersection lands without re-running the gate. This is what keeps landing throughput above one per gate-time.
 
-A retry after a lost compare-and-swap re-runs the gate only when the trunk delta since the last gate intersects the changeset's footprint (§11). Disjoint deltas land without re-checking.
+The gate command and the hooks are the only subprocesses Sharp ever starts.
 
-## 7. Landing
+## 8. Landing
 
-```sh
-merge=$(git commit-tree "$merged_tree" -p "$target_tip" -p "$branch_tip" -F message)
-git update-ref refs/heads/main "$merge" "$target_tip"
-```
+`sharp land <branch> [--target <ref>] [--no-push]`:
 
-A real two-parent merge commit, landed by git's own compare-and-swap. A loser gets a non-zero exit, its projection is recomputed, and it tries again. No queue holds the tip ([`branch-semantics.md`](./branch-semantics.md), "Landing without a merge queue").
+1. Requires a clean projection. On a dilemma it prints the terms and stops.
+2. Runs the gate (§7), unless the incremental rule skips it.
+3. Writes a two-parent merge commit of the projection tree, parents target tip then branch tip.
+4. Moves the target ref to it by compare-and-swap against the tip the projection was computed from. On failure, recomputes the projection and retries, up to a bounded count.
+5. Logs the operation (§8.1), deletes dependent projections.
+6. If the repository has a push remote and `--no-push` is absent, pushes the target ref. A rejected push is the same compare-and-swap one hop away and is retried the same way. GitHub branch protection, if present, stays in force.
 
-When the repository has a remote, landing ends with `git push origin main`. The remote refuses a non-fast-forward push, which is the same compare-and-swap one hop away. GitHub branch protection, if present, stays in force. Several agents on one machine share one repository and rely on git's ref locks. Several machines share the remote. In neither case does Sharp run as a service.
+A real merge commit, landed by git's own compare-and-swap semantics. No queue holds the tip ([`branch-semantics.md`](./branch-semantics.md), "Landing without a merge queue"). Several agents on one machine share one repository and rely on ref transactions. Several machines share the remote. In neither case does Sharp run as a service.
 
-### 7.1 Operation log and undo (from jj)
+### 8.1 Operation log and undo (from jj)
 
-Every Sharp verb that moves a ref appends an operation to `refs/sharp/ops`: a commit whose tree holds one file naming the refs it moved, each with the id before and after, the verb, and the episode. The log is linear and its ref moves by compare-and-swap like any other.
+Every verb that moves a ref appends an operation to `refs/sharp/ops`: a commit whose tree holds one file naming the refs moved, each with the id before and after, the verb, and the episode. The log is linear. Its ref moves by compare-and-swap like any other.
 
-`sharp undo` reverses the last operation with `update-ref <ref> <before> <after>`, which fails loudly if anything moved since. `sharp undo --episode <id>` reverses every operation that episode performed, newest first, which is jj's episode-scoped restore. Reversed commits stay addressable by id and keep their notes, so a bad run becomes labelled data instead of lost work. git's reflog remains underneath as the recovery of last resort.
+`sharp undo` reverses the last operation by moving each ref from its after-id back to its before-id, failing loudly if anything moved since. `sharp undo --episode <id>` reverses every operation that episode performed, newest first, which is jj's episode-scoped restore. Reversed commits stay addressable by id and keep their notes, so a bad run becomes labelled data instead of lost work. The reflog remains underneath as the recovery of last resort.
 
-**Recovery commits are unnecessary.** jj snapshots a crashed workspace into a recovery commit. Sharp agents have no workspace. Every `write-changeset` is already a durable commit, so a crash loses at most the work since the last write, which the agent chooses by how often it writes.
+**Recovery commits are unnecessary.** jj snapshots a crashed workspace into a recovery commit. Sharp agents have no workspace. Every `write-changeset` is a durable commit, so a crash loses at most the work since the last write.
 
-## 8. Episodes
+## 9. Tasks and episodes
 
-Episodes are the one thing git does not already model. They live under refs:
+A task is the unit of agent attention. An episode is its record. Episodes are the one thing git does not already model, so they live under refs.
+
+`sharp task start [--change <id>] [--agent --model --harness] [--paths ...]` opens `<git-dir>/sharp/task/current.json` with an episode id, the declared paths, and provenance, and writes the episode's first commit. `sharp read` and `sharp task touch` append to the task's read set. `sharp task finish [--status completed|failed|abandoned] [--promoted <commit>]` writes the closing event and clears the open task. `sharp task drift <id>` compares declared paths with the union of footprint writes of commits carrying `Episode: <id>` and stores the result as a note (§12). `sharp task redact <id> <event>` replaces one event blob with a redaction record in a new commit.
 
 ```
 refs/sharp/episodes/<episode-id>
-  meta.json          agent, model, harness, tool versions, decoding params, parent commit
-  events/0001.json   prompt, tool call, tool result, intermediate patch, validation, judge
+  meta.json          agent, model, harness, tool versions, decoding params, parent commit, declared paths
+  events/0001.json   start, touch, tool call, tool result, intermediate patch, validation, judge, finish
   events/0002.json
   links.json         sibling, retry-of, replay-of, superseded-by
 ```
 
-Each append is a new commit on the episode ref. Redaction is a commit that replaces the blob and names who redacted it, so the audit trail is the ref's own history. The promoted commit carries `Episode:` in its trailer, which is the link in the other direction. Failed siblings stay under their own refs, which is the negative-example corpus the whitepaper describes.
+Each append is a new commit on the episode ref, built with the tree editor. Redaction is a commit that replaces the blob and names who redacted it, so the audit trail is the ref's own history. The promoted commit carries `Episode:` in its trailer, which is the link in the other direction. Failed siblings stay under their own refs, which is the negative-example corpus the whitepaper describes.
 
-A query such as "every failed sibling of this task on this model" needs an index. The index is in memory or SQLite, built by walking `refs/sharp/episodes/*`, and deleted without loss. Nexum integration is out of scope.
+A query such as "every failed sibling of this task on this model" needs an index. The index is in memory, built by walking `refs/sharp/episodes/*`, and never persisted. Nexum integration is out of scope.
 
-## 9. The agent interface
+## 10. The verb set
 
-Every verb runs inside the repository, prints machine-readable output, and appends to the operation log when it moves a ref.
+Every verb runs inside the repository found from `--repo` or the current directory, prints one JSON object on stdout, and appends to the operation log when it moves a ref. Exit codes: 0 success, 2 dilemma or refusal (the output says which), 3 compare-and-swap lost after retries, 64 not implemented, 1 any other error.
 
-| Verb                                        | Does                                                                              | Whitepaper kernel verb |
-| ------------------------------------------- | --------------------------------------------------------------------------------- | ---------------------- |
-| `read <ref> <path>`, `tree <ref>`           | Serve objects by id through `cat-file --batch`. Record the read in the open task. | object get             |
-| `write-changeset {parent, files, trailers}` | Build a commit with no working copy (§4). Return its id.                          | tree build, commit     |
-| `projection <branch> [--target <ref>]`      | Return `clean`, `dilemma` with terms, or `stale` (§5).                            | merge                  |
-| `dilemma <branch>`, `resolve <term> <file>` | Materialise terms, record a resolution, recompute (§5.1).                         | merge                  |
-| `land <branch>`                             | Gate, then compare-and-swap, then push (§6, §7).                                  | ref CAS                |
-| `undo [--episode <id>]`                     | Reverse operations (§7.1).                                                        | ref CAS                |
-| `task start                                 | touch                                                                             | finish                 | drift`                                  | Open, annotate, close a task; report footprint drift (§8, §11). | episode append |
-| `admit <task>`                              | Compare declared paths with in-flight footprints (§11).                           | advisory               |
-| `mono members                               | ref                                                                               | build`                 | Maintain the monorepo projection (§10). | tree build                                                      |
+| Verb                                                                 | Does                                                                    | Section |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------- |
+| `read <ref> <path>`, `tree <ref> [<path>]`                           | Serve a blob or a tree listing by id. Record the read in the open task. | §5, §9  |
+| `show <commit>`                                                      | Commit metadata, trailers, changed paths, footprint note.               | §5      |
+| `log [<ref>] [-- <path>]`                                            | Revision walk with trailers and changed paths.                          | §3      |
+| `diff <a> <b> [-- <path>]`                                           | Tree diff as JSON, with per-file patches on request.                    | §3      |
+| `blame <ref> <path>`                                                 | Line attribution.                                                       | §3      |
+| `write-changeset`                                                    | Build a commit from a parent and changed files, with footprint note.    | §5      |
+| `projection <branch> [--target]`                                     | `clean`, `dilemma` with terms, or `stale`.                              | §6      |
+| `dilemma <branch>`, `resolve <term> <file>`                          | Materialise terms, record a resolution, recompute.                      | §6.1    |
+| `land <branch> [--target] [--no-push] [--fission]`                   | Gate, compare-and-swap, push; or land the landable prefix.              | §7, §8  |
+| `undo [--episode <id>]`                                              | Reverse operations.                                                     | §8.1    |
+| `task start                                                          | touch                                                                   | finish  | drift                             | redact` | Open, annotate, close a task; report drift; redact an event. | §9  |
+| `admit <task> [--paths ...]`                                         | Compare declared paths with in-flight footprints.                       | §12     |
+| `clone <url> [<dir>]`, `fetch [<remote>]`, `push [<remote>] [<ref>]` | Transport, through the library and Sharp's send-pack.                   | §3      |
+| `mono members                                                        | ref                                                                     | build`  | Maintain the monorepo projection. | §11     |
+| `watch`                                                              | Optional: recompute projections on every ref move.                      | §6      |
 
-A task that needs tests runs them in the same scratch sandbox as the gate, from a tree id.
+A task that needs tests runs them in the same scratch directory as the gate, from a tree id, through `sharp land --dry-run` or a dedicated `sharp scratch <tree> -- <command>` verb that extracts, runs, and deletes.
 
-## 10. The monorepo projection
+## 11. The monorepo projection
 
 Owner decision, 2026-10-14: an organisation with many repositories gets one view of all of them, the way Scion's monorepo gives Anthropic one view, without merging any history. The view is a projection: derived, rebuildable, and read through the same verbs as any repository.
 
-**Building the view.** A projection repository `org/` lists its members in `.sharp/mono.toml`: a name, a source (local path or remote URL, fetched into a bare clone), and a ref. Its object database reaches every member's objects through `objects/info/alternates`, so nothing is copied. The view commit is built with no working copy:
+**Building the view.** A projection repository lists its members in `.sharp/mono.toml`: a name, a source (local path or remote URL, fetched into a bare clone under `<git-dir>/sharp/mono/`), and a ref. Its object database reaches every member's objects through `objects/info/alternates`, so nothing is copied. `sharp mono build` opens an empty tree in the editor, inserts each member's tip tree under its name as a subtree, writes the root tree, writes a commit with the previous view as parent and a message listing each member's ref and commit, and moves `refs/sharp/mono/main` by compare-and-swap. Only the root tree is new. Every member subtree is shared by id with the member repository. A rebuild after a member ref moves costs one subtree insertion per member.
 
-```sh
-export GIT_INDEX_FILE=$(mktemp)
-for member in $(sharp mono members); do
-  git read-tree --prefix="$member/" "$(sharp mono ref "$member")"
-done
-tree=$(git write-tree)
-commit=$(git commit-tree "$tree" -p "$(git rev-parse refs/sharp/mono/main)" -F message)
-git update-ref refs/sharp/mono/main "$commit" "$old"
-```
+**Reading.** `sharp read`, `sharp log -- <member>/<path>` and `sharp diff` over the view work unchanged. An agent reads only the paths it needs, so the view is sparse by construction. There is no fully materialised copy anywhere, which is the property Scion names.
 
-Only the root tree is new. Every member subtree is shared by id with the member repository. Rebuilding after a member ref moves costs one `read-tree` per member and one `write-tree`. The commit message records each member's ref and commit, so the view is reproducible from its own history.
+**Writing.** A changeset against the view is split by its top-level prefix into one changeset per member repository. Each lands in its member with that member's compare-and-swap and that member's remote. The view is rebuilt afterwards. The `Change:` trailer carries one id across every member commit, which is the cross-repository change that [`monorepo-isolation.md`](./monorepo-isolation.md) proposes as the unit. Landing across members is ordered and recorded, not atomic. Remotes offer no cross-repository transaction, and Sharp does not pretend to one. A member that refuses leaves the earlier members landed and the change marked partial in its episode.
 
-**Reading.** `sharp read mono:main <member>/<path>`, `git grep` across the whole tree, and `git log -- <member>/<path>` over the view's history all work unchanged. An agent reads only the paths it needs, so the view is sparse by construction. There is no fully materialised copy anywhere, which is the property Scion names.
-
-**Writing.** A changeset against the view is split by its top-level prefix into one changeset per member repository. Each lands in its member with that member's compare-and-swap and that member's remote. The view is rebuilt afterwards. The `Change:` trailer carries one id across every member commit, which is the cross-repository change that [`monorepo-isolation.md`](./monorepo-isolation.md) proposes as the unit. Landing across members is ordered and recorded, not atomic. Git remotes offer no cross-repository transaction, and Sharp does not pretend to one. A member that refuses leaves the earlier members landed and the change marked partial in its episode.
-
-**Mergeability.** A projection of a cross-member branch is the conjunction of `merge-tree` per member. One dilemma anywhere is a dilemma for the change.
+**Mergeability.** A projection of a cross-member branch is the conjunction of the per-member projections. One dilemma anywhere is a dilemma for the change.
 
 **Why not submodules.** Submodules record pointers and need a checkout per member, which is the working copy the design removes.
 
-**One real monorepo remains the simpler answer.** An organisation that can consolidate its repositories into one, with `git subtree add` preserving history, gets one trunk, one compare-and-swap, one gate, and no partial landings. That consolidation is a one-time use of git's own tools and is within the rails principle. The projection serves organisations that cannot or will not consolidate. Which is the default for the appliance customer is open (§14).
+**One real monorepo remains the simpler answer.** An organisation that can consolidate its repositories into one, importing each with its history as a subtree, gets one trunk, one compare-and-swap, one gate, and no partial landings. The projection serves organisations that cannot or will not consolidate. Which is the default for the appliance customer is open (§16).
 
-## 11. Reconciliation with the whitepaper
+## 12. Reconciliation with the whitepaper
 
-The whitepaper's promises fall into two groups. The storage-level ones are kept by §3 to §8. The rest, which are the promises that make agentic development faster and conflict-free, are delivered by one mechanism: a **footprint note** on each changeset, and a few verbs that read it. This section states the status of every promise and its delivery on git rails.
+The whitepaper's promises fall into two groups. The storage-level ones are kept by §3 to §9. The rest, which make agentic development faster and conflict-free, are delivered by the footprint note of §5 and a few verbs that read it.
 
-| Whitepaper promise                                           | Status             | On git rails                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Content-addressed snapshots as the root                      | Kept               | Git trees.                                                                                                                                                                                                                                                                                                                                                   |
-| Six-verb kernel, workflows composed on the client            | Kept               | The verbs of §9 over plumbing.                                                                                                                                                                                                                                                                                                                               |
-| No-non-compiling merge                                       | Kept               | The gate of §6.                                                                                                                                                                                                                                                                                                                                              |
-| Continuous speculative merge, landing is promotion           | Kept               | `merge-tree`, then `commit-tree` and `update-ref` (§5, §7).                                                                                                                                                                                                                                                                                                  |
-| Landing without a merge queue                                | Kept               | §7.                                                                                                                                                                                                                                                                                                                                                          |
-| Git interop with byte-identical ids                          | Kept, trivially    | It is git.                                                                                                                                                                                                                                                                                                                                                   |
-| Episodes: provenance, failed siblings, replay, redaction     | Kept               | Refs of §8. Queries through a rebuilt index.                                                                                                                                                                                                                                                                                                                 |
-| Structured dilemmas, no conflict markers for the agent       | Kept, strengthened | A dilemma is a commit with a canonical term, and resolutions are memoized (§5.1).                                                                                                                                                                                                                                                                            |
-| Footprints: read and write sets per operation                | Delivered here     | **Write set** is `diff-tree` of the changeset. **Read set** is captured, not reconstructed: every `sharp read` during a task is recorded by Sharp, and a harness that reads files directly reports them through `sharp task touch`. Stored as a note on the commit under `refs/notes/sharp/footprint`. Path level first, symbol level when extractors exist. |
-| Independence certificate, tri-state                          | Delivered here     | Intersection of footprints. Empty is independent. Non-empty is dependent. A language with no extractor yields unknown, treated as dependent.                                                                                                                                                                                                                 |
-| Semantic representations keyed by object id                  | Delivered here     | Notes on blob ids under `refs/notes/sharp/symbols`, written by tree-sitter or rust-analyzer in the gate sandbox. Rebuildable.                                                                                                                                                                                                                                |
-| Resource-extended footprints across language seams           | Delivered here     | `.sharp/resources.toml` maps paths to resources: schema files, config keys, proto files, migrations. Two changesets touching one resource interfere regardless of language.                                                                                                                                                                                  |
-| Dynamic phases: admission by disjoint footprints             | Delivered here     | `sharp admit <task>`: the task's declared paths, given on the command line or in `.sharp/tasks/<id>.toml`, against the footprints of in-flight changesets. A planner such as forgectl is one client that supplies the paths. This is the prevention that conflict-free trunk development requires.                                                           |
-| Branch fission: land the landable prefix                     | Delivered here     | `merge-tree` each changeset of the branch onto trunk in order. Those that merge clean and avoid the conflict set land. The rest are re-parented onto the new trunk with `merge-tree --merge-base=<parent>`, committed as new changesets carrying `Supersedes:`. No working copy.                                                                             |
-| The plan loop: footprint hypothesis updated by measurement   | Delivered here     | After landing, compare the task's declared paths with `diff-tree`. `sharp task drift <id>` prints the difference and stores it as a note. A planner reads it and tightens its plan. Sharp takes no planning decision itself.                                                                                                                                 |
-| Oracle discipline, warm language servers                     | Deferred           | Language servers run in the gate sandbox from a tree id. Warming per `(feature, target)` is an optimisation, not a promise.                                                                                                                                                                                                                                  |
-| The queryable-substrate moat: joins across objects, episodes | Declined           | Notes, `git log --format`, and the rebuilt index. Weaker ad-hoc queries, accepted.                                                                                                                                                                                                                                                                           |
-| A concurrency runtime for the development plan               | Delivered here     | Footprints, certificate, admission and the plan loop are the runtime. `sharp` holds the footprints and answers `admit` and `drift`. Any planner holds the plan: forgectl in the appliance, a Makefile or a person elsewhere. The loop closes through those two verbs.                                                                                        |
+| Whitepaper promise                                           | Status             | On git's formats                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Content-addressed snapshots as the root                      | Kept               | Git trees.                                                                                                                                                                                                                                                                                                                                |
+| Six-verb kernel, workflows composed on the client            | Kept               | The verbs of §10.                                                                                                                                                                                                                                                                                                                         |
+| No-non-compiling merge                                       | Kept               | The gate of §7.                                                                                                                                                                                                                                                                                                                           |
+| Continuous speculative merge, landing is promotion           | Kept               | §6 and §8.                                                                                                                                                                                                                                                                                                                                |
+| Landing without a merge queue                                | Kept               | §8.                                                                                                                                                                                                                                                                                                                                       |
+| Git interop with byte-identical ids                          | Kept, trivially    | It is git's format.                                                                                                                                                                                                                                                                                                                       |
+| Episodes: provenance, failed siblings, replay, redaction     | Kept               | §9.                                                                                                                                                                                                                                                                                                                                       |
+| Structured dilemmas, no conflict markers for the agent       | Kept, strengthened | A dilemma is a commit with a canonical term, and resolutions are memoized (§6.1).                                                                                                                                                                                                                                                         |
+| Footprints: read and write sets per operation                | Delivered here     | **Write set** is the tree diff of the changeset. **Read set** is captured, not reconstructed: every `sharp read` during a task is recorded, and a harness that reads files directly reports them through `sharp task touch`. Stored as the footprint note. Path level first, symbol level when extractors exist.                          |
+| Independence certificate, tri-state                          | Delivered here     | Intersection of footprints. Empty is independent. Non-empty is dependent. A language with no extractor yields unknown, treated as dependent.                                                                                                                                                                                              |
+| Semantic representations keyed by object id                  | Delivered here     | Notes on blob ids under `refs/notes/sharp/symbols`, written by tree-sitter or rust-analyzer in the gate directory. Rebuildable.                                                                                                                                                                                                           |
+| Resource-extended footprints across language seams           | Delivered here     | `.sharp/resources.toml` maps paths to resources: schema files, config keys, proto files, migrations. Two changesets touching one resource interfere regardless of language.                                                                                                                                                               |
+| Dynamic phases: admission by disjoint footprints             | Delivered here     | `sharp admit <task>`: the task's declared paths against the footprints of every commit reachable from a branch or projection ref but not from the target, plus open task declarations. A planner such as forgectl supplies the paths. This is the prevention that conflict-free trunk development requires.                               |
+| Branch fission: land the landable prefix                     | Delivered here     | `sharp land --fission`: merge each changeset of the branch onto trunk in order. Those that merge clean and whose footprint avoids the conflict set land. The rest are re-parented onto the new trunk by a merge with the old parent as base, committed as new changesets carrying `Supersedes:`, on `<branch>-deferred`. No working copy. |
+| The plan loop: footprint hypothesis updated by measurement   | Delivered here     | `sharp task drift <id>` compares declared paths with actual writes, prints the difference, stores it as a note. A planner reads it and tightens its plan. Sharp takes no planning decision itself.                                                                                                                                        |
+| Oracle discipline, warm language servers                     | Deferred           | Language servers run in the gate directory from a tree id. Warming per `(feature, target)` is an optimisation, not a promise.                                                                                                                                                                                                             |
+| The queryable-substrate moat: joins across objects, episodes | Declined           | Notes, `sharp log`, and the in-memory episode index. Weaker ad-hoc queries, accepted.                                                                                                                                                                                                                                                     |
+| A concurrency runtime for the development plan               | Delivered here     | Footprints, certificate, admission and the plan loop are the runtime. `sharp` holds the footprints and answers `admit` and `drift`. Any planner holds the plan: forgectl in the appliance, a Makefile or a person elsewhere.                                                                                                              |
 
-Three further gaps come from the adversarial review of 2026-10-14 and have no whitepaper row:
+Three further gaps come from the adversarial review of 2026-10-14:
 
-| Gap                                                      | On git rails                                                                                                                                                                  |
-| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Every landing retry re-runs the gate, capping throughput | Re-gate only when the trunk delta since the last gate intersects the changeset's footprint (§6). Disjoint deltas land without re-checking.                                    |
-| Behavioural breakage lands and blocks every agent        | Run the tests of crates affected by the changed paths after landing. Auto-revert a red trunk with `update-ref` to the previous tip. Both are consumers of the footprint note. |
-| Nothing bounds changeset size                            | A size limit per changeset in `.sharp/policy.toml`, until fission is built. Large changesets are split by the agent before `land`.                                            |
-
-**What this adds up to.** Every promise that was not storage-level returns as a note on a git object plus a verb that reads it. The read set comes from `sharp read` calls, which the whitepaper calls "capture, not reconstruction", and which Sharp records on its own. Admission, incremental re-gating, test selection and the plan loop are four consumers of one footprint note. None needs a server, a database, or a new object format.
+| Gap                                                      | On git's formats                                                                                                                                          |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Every landing retry re-runs the gate, capping throughput | Incremental re-gate (§7).                                                                                                                                 |
+| Behavioural breakage lands and blocks every agent        | Run the tests of crates affected by the changed paths after landing. Auto-revert a red trunk with `sharp undo`. Both are consumers of the footprint note. |
+| Nothing bounds changeset size                            | A size limit per changeset in `.sharp/policy.toml`, until fission is built. Large changesets are split by the agent before `land`.                        |
 
 **Order of delivery.** Footprint note first, since four promises consume it. Then `admit`, since prevention is the goal. Then incremental re-gate, then fission. Symbol-level extractors replace path-level footprints last, without changing any consumer.
 
 **One honest limit remains.** The certificate ceiling is type-level, as whitepaper §6.1 states. Two changes with disjoint footprints can still break a runtime invariant together. Affected-crate tests after landing are the complement, not a replacement.
 
-## 12. What stays, what goes
+## 13. Proof: the confounding-merge corpus
 
-| Module                                                                            | Fate                                                   |
-| --------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `tier1.rs`, `oracle.rs`, `file_rename.rs`, `ast_equivalence.rs`, analyzer clients | Stay. They operate on blobs.                           |
-| `semantic_merge.rs`, `cargo_check.rs`, `merge_flow.rs`                            | Stay, re-pointed at a scratch tree from `git archive`. |
-| `hooks.rs`                                                                        | Stays. Runs in the gate.                               |
-| `episode.rs`                                                                      | Rewritten to write refs instead of rows. Same model.   |
-| `commit.rs`                                                                       | Becomes the changeset writer of §4.                    |
-| `projections.rs`                                                                  | Becomes the `merge-tree` wrapper of §5.                |
-| `refs.rs`                                                                         | Becomes `update-ref` calls plus the operation log.     |
-| `object.rs`, `workspace.rs`                                                       | Deleted. Git is the object store.                      |
-| `git_interop.rs`, `git_canonical.rs`                                              | Deleted. Interop is `fetch` and `push`.                |
-| `runtime_signal.rs`                                                               | Stays as a consumer, keyed by commit id.               |
-| The `sharp` Postgres schema                                                       | Retired from `crates/sf-db/seed/schema.sql`.           |
+Owner decision, 2026-10-14: the experiment passes when merges that confound plain git are seamless under Sharp. The acceptance test is a corpus under `crates/sharp/tests/confound/`.
 
-## 13. Scale posture
+- Each case is a script that builds a throwaway repository with a base and two branches such that git's own merge either conflicts or silently produces a wrong result, plus an `expect.toml` naming the taxonomy row from [`merge-conflict-taxonomy.md`](./merge-conflict-taxonomy.md), the git outcome, the required Sharp outcome (`clean`, or `dilemma` where two resolutions are both valid), and a check command the merged tree must pass.
+- `run.sh` runs every case under git and under `sharp projection`, runs the check in the projection tree, and prints a scoreboard.
+- The corpus runs with the `git` binary shadowed by a shim that fails, so a Sharp that shells out fails the whole corpus.
+- Honesty rule: a case where one side changes a signature and the other adds a caller must be a dilemma or a refusal, never clean-but-broken. A case that git handles correctly is not a confounding merge and is removed.
 
-The appliance is one node with a handful of agents. Git's packfiles and commit-graph serve that for free. No load test is claimed. The numbers in [`scale-limits.md`](./scale-limits.md) are retired with the Postgres store. When measurement shows a limit, the first move is the one Scion's write-up suggests for git: a smarter git remote, not a different store and not a Sharp service.
+Every case green, with dilemmas only where `expect.toml` says so, is the definition of done for the experiment. The whitepaper's base-rate experiment, the split between structural and behavioural integration failures, is measured on the same corpus.
 
-## 14. Open items
+## 14. What stays, what goes
 
-1. Whether the episode index of §8 is SQLite or in memory. Default: in memory, rebuilt at start, until episode volume says otherwise.
-2. How the scratch directory of §6 is provisioned. Default: a temporary directory. The appliance uses its per-project microVM from `docs/architecture.md`.
-3. Whether the appliance customer gets one consolidated repository by default or the projection of §10. Default: the projection, since the owner asked for a Scion-style view. The consolidated repository is the simpler answer where it is possible.
-4. Whether a member of the monorepo projection may itself be a projection, giving nested views. Default: no, until a need appears.
-5. How a partial cross-member landing is retried or reverted. Default: the episode records which members landed, and the agent retries the remainder from the same change id.
-6. Decided 2026-10-14: the embedded git library is gitoxide (`gix`), pure Rust and already a dependency of the crate. Push is not implemented in gitoxide yet, so Sharp implements send-pack over `gix-transport` itself. libgit2 was declined for its C build, its static-binary cost, and because the loop cannot improve it.
-7. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
+| Module                                                                            | Fate                                                                       |
+| --------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `tier1.rs`, `oracle.rs`, `file_rename.rs`, `ast_equivalence.rs`, analyzer clients | Stay. They operate on blobs.                                               |
+| `semantic_merge.rs`, `cargo_check.rs`, `merge_flow.rs`                            | Stay, re-pointed at a scratch directory extracted by the library.          |
+| `hooks.rs`                                                                        | Stays. Runs in the gate directory.                                         |
+| `episode.rs`                                                                      | Rewritten to write refs instead of rows. Same model.                       |
+| `commit.rs`                                                                       | Becomes the changeset writer of §5.                                        |
+| `projections.rs`                                                                  | Becomes the tree-merge wrapper of §6.                                      |
+| `refs.rs`                                                                         | Becomes ref transactions plus the operation log.                           |
+| `object.rs`, `workspace.rs`                                                       | Deleted. The library is the object store.                                  |
+| `git_interop.rs`, `git_canonical.rs`                                              | Deleted. Interop is fetch, push and clone.                                 |
+| `runtime_signal.rs`                                                               | Stays as a consumer, keyed by commit id.                                   |
+| `sqlx` and the `sharp` Postgres schema                                            | Removed from the crate. Retired from `crates/sf-db/seed/schema.sql`.       |
+| New: `gitlib.rs`                                                                  | The one module that talks to gitoxide. Every other module goes through it. |
+| New: one module per verb, `main.rs`, `cli.rs`                                     | The binary.                                                                |
 
-In one sentence: Sharp becomes a standalone CLI over any git repository, with no server of its own, in which agents never hold a working copy, changesets are commits, projections are `merge-tree`, landing is `update-ref`, dilemmas are commits with memoized resolutions, bad runs are undone from an operation log, episodes and footprints are refs and notes, and every whitepaper promise is delivered through one footprint note and the verbs that read it.
+Crates that link `sharp` for the Postgres paths (`sf-cli`, `sf-loop`, `nexum`, `sf-db`) are kept compiling by a `postgres` cargo feature, default off, until they migrate.
+
+## 15. Scale posture
+
+The appliance is one node with a handful of agents. Git's packfiles and commit-graph serve that for free. No load test is claimed. The numbers in [`scale-limits.md`](./scale-limits.md) are retired with the Postgres store. When measurement shows a limit, the first move is the one Scion's write-up suggests for git: a smarter remote, not a different store and not a Sharp service.
+
+## 16. Open items
+
+1. Push: gitoxide has no send-pack. Sharp implements it over `gix-transport`. Until it lands, `sharp push` may fail with exit 64 and say so. The corpus does not need push.
+2. Whether the appliance customer gets one consolidated repository by default or the projection of §11. Default: the projection, since the owner asked for a Scion-style view. The consolidated repository is the simpler answer where it is possible.
+3. Whether a member of the monorepo projection may itself be a projection. Default: no, until a need appears.
+4. How a partial cross-member landing is retried or reverted. Default: the episode records which members landed, and the agent retries the remainder from the same change id.
+5. How the scratch directory of §7 is provisioned. Default: a temporary directory. The appliance uses its per-project microVM from `docs/architecture.md`.
+6. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
+
+In one sentence: Sharp is one standalone binary that embeds git's formats through gitoxide so the `git` program can be uninstalled, gives agents a handful of verbs and no working copy, builds changesets as commits, merges as projections with memoized dilemma resolution, lands by compare-and-swap behind a gate, records every ref move for undo and every task as an episode under refs, delivers each whitepaper promise through one footprint note, and is proven by a corpus of merges that confound git.

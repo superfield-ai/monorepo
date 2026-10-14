@@ -4,11 +4,11 @@
 >
 > | Item                                  | On git rails                                                                                                       |
 > | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-> | §1 operation/view layer               | `refs/sharp/ops` (design §7.1). Ref races stay compare-and-swap. Divergent views are not adopted.                  |
-> | §2 episode-scoped undo                | `sharp undo --episode` over the ops log (design §7.1).                                                             |
-> | §3 change ids, intentional divergence | The `Change:` trailer shared by fan-out siblings (design §7.1).                                                    |
-> | §4 algebraic conflict terms           | Conflicted projection commits with a term note, memoized resolutions, cancellation by recomputation (design §5.1). |
-> | §5 workspaces and recovery commits    | Not needed. Agents have no workspace; every `write-changeset` is durable (design §7.1).                            |
+> | §1 operation/view layer               | `refs/sharp/ops` (design §8.1). Ref races stay compare-and-swap. Divergent views are not adopted.                  |
+> | §2 episode-scoped undo                | `sharp undo --episode` over the ops log (design §8.1).                                                             |
+> | §3 change ids, intentional divergence | The `Change:` trailer shared by fan-out siblings (design §8.1).                                                    |
+> | §4 algebraic conflict terms           | Conflicted projection commits with a term note, memoized resolutions, cancellation by recomputation (design §6.1). |
+> | §5 workspaces and recovery commits    | Not needed. Agents have no workspace; every `write-changeset` is durable (design §8.1).                            |
 > | §6 automatic snapshotting             | Not needed, same reason.                                                                                           |
 > | §7 anonymous heads                    | Changesets land from a parent; branches are optional refs.                                                         |
 > | §8 revset vocabulary as SQL           | Not adopted. `git log`, `rev-list` and `merge-base` are the vocabulary.                                            |
