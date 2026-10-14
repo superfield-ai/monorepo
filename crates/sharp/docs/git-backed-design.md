@@ -17,6 +17,10 @@ The decision rests on four findings from the 2026-10-13 review and the Scion com
 
 Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids, the JSON commit records, [`postgres-storage-plugin.md`](./postgres-storage-plugin.md), and the "single queryable substrate" argument in [`storage-substrate.md`](./storage-substrate.md). The semantic-merge thesis of the whitepaper is unchanged. The merge still happens at symbol altitude. Only the floor under it changes.
 
+## 1.1 Riding git's rails
+
+Owner assumption, 2026-10-14: Sharp rides on the existing git rails until a better rail exists. Git repositories, git remotes, GitHub and its branch protection, packfiles, and the git CLI are the substrate. Sharp adds verbs on top and invents nothing underneath. When a limit appears, the first move is a better use of git, the second is a better git remote, and only the last is a different store. Scion's write-up gives the same advice to everyone outside the largest monorepos ([`comparison-to-anthropic-scion.md`](./comparison-to-anthropic-scion.md), §7).
+
 ## 2. What git provides for free
 
 | Need                       | Git mechanism                                                  | Replaces in the crate                        |
@@ -116,6 +120,32 @@ A task that needs tests runs them in the same scratch sandbox as the gate, from 
 
 Projections are computed on demand. `merge-tree` is cheap enough that no background refresh is needed. A `sharp watch` loop that recomputes projections on every ref move is an optional convenience, not a service the design depends on.
 
+## 8.1 The monorepo projection
+
+Owner decision, 2026-10-14: an organisation with many repositories gets one view of all of them, the way Scion's monorepo gives Anthropic one view, without merging any history. The view is a projection: derived, rebuildable, and read through the same verbs as any repository.
+
+**Building the view.** A projection repository `org/` lists its members in `.sharp/mono.toml`: a name, a source (local path or remote URL, fetched into a bare clone), and a ref. Its object database reaches every member's objects through `objects/info/alternates`, so nothing is copied. The view commit is built with no working copy:
+
+```sh
+export GIT_INDEX_FILE=$(mktemp)
+for member in $(sharp mono members); do
+  git read-tree --prefix="$member/" "$(sharp mono ref "$member")"
+done
+tree=$(git write-tree)
+commit=$(git commit-tree "$tree" -p "$(git rev-parse refs/sharp/mono/main)" -F message)
+git update-ref refs/sharp/mono/main "$commit" "$old"
+```
+
+Only the root tree is new. Every member subtree is shared by id with the member repository. Rebuilding after a member ref moves costs one `read-tree` per member and one `write-tree`. The commit message records each member's ref and commit, so the view is reproducible from its own history.
+
+**Reading.** `sharp read mono:main <member>/<path>`, `git grep` across the whole tree, and `git log -- <member>/<path>` over the view's history all work unchanged. An agent reads only the paths it needs through `cat-file`, so the view is sparse by construction. There is no fully materialised copy anywhere, which is the property Scion names.
+
+**Writing.** A changeset against the view is split by its top-level prefix into one changeset per member repository. Each lands in its member with that member's compare-and-swap and that member's remote. The view is rebuilt afterwards. The `Change:` trailer carries one id across every member commit, which is the cross-repository change that [`monorepo-isolation.md`](./monorepo-isolation.md) proposes as the unit. Landing across members is ordered and recorded, not atomic. Git remotes offer no cross-repository transaction, and Sharp does not pretend to one. A member that refuses leaves the earlier members landed and the change marked partial in its episode.
+
+**Mergeability.** A projection of a cross-member branch is the conjunction of `merge-tree` per member. One dilemma anywhere is a dilemma for the change.
+
+**Why not submodules or subtree.** Submodules record pointers and need a checkout per member, which is the working copy the design removes. Subtree merges rewrite history into one repository, which is the migration the rails assumption forbids. The projection is a tree of trees, which git already understands.
+
 ## 9. What stays, what goes
 
 | Module                                                                            | Fate                                                   |
@@ -141,6 +171,8 @@ The appliance is one node with a handful of agents. Git's packfiles and commit-g
 1. Whether the index of §7 is SQLite or in memory. Default: in memory, rebuilt at start, until episode volume says otherwise.
 2. Whether projection refs are per branch or per `(branch, target)` pair. Default: per pair, named `refs/sharp/projections/<target>/<branch>`.
 3. How the sandbox of §5 is provisioned. Default: the per-project microVM in `docs/architecture.md`.
-4. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
+4. Whether a member of the monorepo projection may itself be a projection, giving nested views. Default: no, until a need appears.
+5. How a partial cross-member landing is retried or reverted. Default: the episode records which members landed, and the agent retries the remainder from the same change id.
+6. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
 
 In one sentence: Sharp becomes a CLI over any git repository, with no server of its own, adding changesets built without a working copy, `merge-tree` projections, `update-ref` landing and episode refs, with the semantic merge ladder unchanged above it and no database underneath.
