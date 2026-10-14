@@ -15,12 +15,12 @@ cargo locks a target dir per build, so parallel worktrees serialize, and its
 freshness check is mtimes plus a path fingerprint, which is how monorepo run
 20261010T021849Z compiled a branch's tests against main's `melt-runtime`.
 
-## Choice: a cargo config at this repo's own roots, written by forgectl
+## Choice: a cargo config in this repo's worktree folder, written by forgectl
 
 `forgectl cache enable`, run inside a repo, writes one `.cargo/config.toml`
-at each of that repo's own roots: its worktree folder
-`$HOME/tmp/superfield-worktrees/<repo>` and its checkout. `--root` names
-others explicitly.
+in that repo's worktree folder `$HOME/tmp/superfield-worktrees/<repo>`.
+`--root` names other worktree folders explicitly. It never writes into a
+checkout.
 
 ```toml
 # forge-rustc-cache: managed by `forgectl cache enable`; ...
@@ -37,10 +37,8 @@ Why this and not the alternatives:
   runs in. One file in the repo's worktree folder covers every worktree that
   will ever be created there, with no env hook that a fresh shell, an IDE or
   an agent's Bash call could miss.
-- It is not committed to any repo, so absolute host paths are fine. A repo
-  whose own committed `.cargo/config.toml` exists at the checkout root makes
-  `enable` refuse that root (it never edits a file it did not write); the
-  worktree folder still gets its config.
+- It sits above the worktrees, outside every git tree, so it is never
+  untracked state in a checkout and absolute host paths are fine.
 - An env hook in the worktree tooling covers only the shells that tooling
   spawns. `~/.cargo/config.toml` would reach every project on the node.
 - `[env]` does not override a variable already set, so CI (which sets
@@ -53,18 +51,26 @@ into their builds. So:
 
 - `enable` is never run by `scripts/install-release.sh`; it is a per-repo,
   explicit step.
-- Default roots are only the current repo's worktree folder and checkout.
-- Every root is checked, from the filesystem: it must be this repo's
-  checkout (same git common dir), or a folder whose every entry is a
-  worktree of this repo. A different repository, or any other project
-  folder, is refused by name unless `--force` is passed.
+- The default root is only the current repo's worktree folder.
+- A checkout (any git working tree, including a single worktree) is refused
+  by name, even with `--force`. Decided 2026-10-14: an untracked config in a
+  checkout is invisible state; hiding it with `.git/info/exclude` would clash
+  silently the day the repo commits its own `.cargo/config.toml` (`git pull`
+  refuses to overwrite the untracked file); and workers build in worktrees
+  anyway. A trunk-checkout build compiles without the store.
+- Every other root is checked, from the filesystem: it must be a folder
+  whose every entry is a worktree of this repo (same git common dir). A
+  different repository, or any other project folder, is refused by name
+  unless `--force` is passed. `--force` covers foreign worktree folders,
+  never checkouts.
 
 Opting out is `forgectl cache disable` (removes only the files it wrote), or
 `RUSTC_WRAPPER= cargo build` for one build.
 
 Refusals, by name, so nothing breaks silently:
 
-- a root holding anything but this repo (above), without `--force`.
+- a checkout, always; a folder holding anything but this repo's worktrees,
+  without `--force` (above).
 - no `forge-rustc-cache` next to forgectl (or `--wrapper`): `enable` refuses
   and writes nothing; a node without the wrapper never gets a config naming
   one.
@@ -127,7 +133,8 @@ CI still gets its own per-run file through `FORGE_RUSTC_CACHE_EVENTS`.
   through the wrapper.
 - `host::tests::a_root_holding_another_project_is_refused_unless_forced`:
   real git worktrees; the shared parent, another repo and a plain project
-  folder are refused, this repo's roots are not.
+  folder are refused, this repo's worktree folder is not; a checkout (this
+  repo's, one worktree, another repo) is refused with and without `--force`.
 - `evict::tests::a_reader_paused_mid_eviction_sees_all_of_an_entry_or_none`:
   a test-only pause point after the first file of an evicted entry is
   removed; an in-place delete fails it (a reader restores 1 of 2 outputs).

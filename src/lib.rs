@@ -1658,15 +1658,16 @@ pub enum CacheCommands {
     /// Write the managed `.cargo/config.toml` at each root, so every cargo
     /// build below it compiles through the shared store.
     Enable {
-        /// A root to cover (repeatable). Default: this repo's own worktree
-        /// folder `$HOME/tmp/superfield-worktrees/<repo>` and its checkout.
+        /// A worktree folder to cover (repeatable). Default: this repo's own
+        /// `$HOME/tmp/superfield-worktrees/<repo>`. A checkout is always
+        /// refused.
         #[arg(long = "root")]
         roots: Vec<PathBuf>,
         /// The wrapper to name. Default: forge-rustc-cache next to forgectl.
         #[arg(long)]
         wrapper: Option<PathBuf>,
-        /// Write even at a root holding something other than this repo's
-        /// checkout or its worktrees.
+        /// Write even in a worktree folder holding something other than this
+        /// repo's worktrees. Never overrides the checkout refusal.
         #[arg(long)]
         force: bool,
     },

@@ -54,22 +54,36 @@ pub fn common_dir_of(dir: &Path) -> Option<PathBuf> {
     common.canonicalize().ok()
 }
 
-/// The default roots for the repo whose git common dir is `common`: its
-/// own worktree folder `$HOME/tmp/superfield-worktrees/<repo>` and its own
-/// checkout. Never the shared worktree parent (other projects build there),
-/// never the folder holding the checkout.
+/// The default root for the repo whose git common dir is `common`: its own
+/// worktree folder `$HOME/tmp/superfield-worktrees/<repo>`, only. Never the
+/// shared worktree parent (other projects build there), never a checkout
+/// (see [`refuse_checkout`]).
 pub fn default_roots(home: &Path, common: &Path) -> Vec<PathBuf> {
-    let checkout = common.parent().map(Path::to_path_buf);
-    let mut roots = Vec::new();
-    if let Some(name) = checkout.as_deref().and_then(Path::file_name) {
-        roots.push(home.join("tmp").join("superfield-worktrees").join(name));
-    }
-    roots.extend(checkout);
-    roots
+    common
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| vec![home.join("tmp").join("superfield-worktrees").join(name)])
+        .unwrap_or_default()
 }
 
-/// `superfield-shared-compile-cache`: a root may hold only this repo — its
-/// checkout, or a folder whose every entry is one of its worktrees. Anything
+/// A checkout (any git working tree) is never a root, `--force` or not: an
+/// untracked config there is invisible state, and the day the repo commits
+/// its own `.cargo/config.toml`, `git pull` refuses to overwrite it.
+pub fn refuse_checkout(root: &Path) -> Result<(), String> {
+    if root.join(".git").exists() {
+        return Err(format!(
+            "refusing root {}: it is a git checkout, and `forgectl cache enable` never writes \
+             into a checkout (an untracked .cargo/config.toml is invisible state that collides \
+             with the repo's own the day it commits one). Name the folder holding this repo's \
+             worktrees instead; --force covers foreign worktree folders, not checkouts",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// `superfield-shared-compile-cache`: a root may hold only this repo: a
+/// folder whose every entry is one of its worktrees. Anything
 /// else is somebody else's project, whose builds a parent config would
 /// silently route through this wrapper.
 pub fn check_root(root: &Path, own_common: &Path) -> Result<(), String> {
@@ -85,12 +99,6 @@ pub fn check_root(root: &Path, own_common: &Path) -> Result<(), String> {
             what.display()
         ))
     };
-    if root.join(".git").exists() {
-        return match common_dir_of(root) {
-            Some(c) if c == own => Ok(()),
-            _ => foreign(root, "is a different repository"),
-        };
-    }
     let Ok(rd) = std::fs::read_dir(root) else {
         return Ok(()); // a folder that does not exist yet holds nothing
     };
@@ -184,6 +192,7 @@ pub fn enable(
                 home.display()
             ));
         }
+        refuse_checkout(root)?;
         if !force {
             let own = own_common.ok_or_else(|| {
                 "not inside a git checkout, so no root can be shown to hold only this repo; \
@@ -421,18 +430,7 @@ mod tests {
         );
         let common = common_dir_of(&mine.join("wt-a")).expect("worktree common dir");
         assert_eq!(common, repo.join(".git").canonicalize().unwrap());
-        assert_eq!(
-            default_roots(&home, &common),
-            vec![
-                mine.clone(),
-                repo.join(".git")
-                    .canonicalize()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .to_path_buf()
-            ]
-        );
+        assert_eq!(default_roots(&home, &common), vec![mine.clone()]);
         let shared = home.join("tmp/superfield-worktrees");
         let other = shared.join("robotmoney/wt-x");
         std::fs::create_dir_all(&other).unwrap();
@@ -445,14 +443,33 @@ mod tests {
             &home,
             &w,
             &store,
-            &[mine.clone(), repo.clone()],
+            std::slice::from_ref(&mine),
             Some(&common),
             false,
         )
-        .expect("this repo's own roots are allowed");
+        .expect("this repo's own worktree folder is allowed");
+        // A checkout is refused even with --force: this repo's own, its
+        // worktree, another repo.
+        for root in [repo.clone(), mine.join("wt-a"), other.clone()] {
+            for force in [false, true] {
+                let err = enable(
+                    &home,
+                    &w,
+                    &store,
+                    std::slice::from_ref(&root),
+                    Some(&common),
+                    force,
+                )
+                .unwrap_err();
+                assert!(
+                    err.contains("is a git checkout"),
+                    "{root:?} force={force}: {err}"
+                );
+                assert!(!config_path(&root).exists(), "a refusal writes nothing");
+            }
+        }
         for (root, why) in [
             (shared.clone(), "is not a worktree of this repo"),
-            (other.clone(), "is a different repository"),
             (shared.join("robotmoney"), "is a different repository"),
         ] {
             let err = enable(
