@@ -4,7 +4,9 @@ _Status: design of record, owner decision 2026-10-14. Nothing in this document i
 
 ## 1. The decision
 
-Sharp is the simplest possible version control system for agent-authored code. One bare git repository is the only store. There is no Postgres, no second object format and no second hash. Everything Sharp adds is either a git ref, a git object, or a cache that can be rebuilt from them.
+Sharp is the simplest possible version control system for agent-authored code. One git repository is the only store. There is no Postgres, no second object format and no second hash. Everything Sharp adds is either a git ref, a git object, or a cache that can be rebuilt from them.
+
+There is no Sharp server. Sharp is a CLI and a library that run git plumbing against a repository's object database. It works inside any existing clone, including one cloned from GitHub today. The git remote is the only server, and the remote's refusal of a non-fast-forward push is the compare-and-swap. Nothing new is hosted, installed as a daemon, or operated. This is what makes adoption a `cargo install`, not a migration.
 
 The decision rests on four findings from the 2026-10-13 review and the Scion comparison ([`comparison-to-anthropic-scion.md`](./comparison-to-anthropic-scion.md)):
 
@@ -32,7 +34,7 @@ Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids
 
 ## 3. Changesets
 
-A changeset is the unit of agent work, as in Scion: a parent commit, a list of changed paths with blob ids, and provenance. In Sharp on git a changeset is a commit, built on the server from the parent tree with no working copy:
+A changeset is the unit of agent work, as in Scion: a parent commit, a list of changed paths with blob ids, and provenance. In Sharp on git a changeset is a commit, built by the `sharp` CLI in the repository's object database from the parent tree, with no working copy:
 
 ```sh
 oid=$(git hash-object -w --stdin < file)              # per changed file
@@ -51,7 +53,7 @@ An agent never checks out. It sends changed files and receives a commit id. `com
 
 ## 4. Projections
 
-For each `(branch, target)` pair the server runs:
+For each `(branch, target)` pair, `sharp projection` runs:
 
 ```sh
 git merge-tree --write-tree -z --name-only "$branch_tip" "$target_tip"
@@ -65,7 +67,7 @@ The result is stored as a ref, `refs/sharp/projections/<branch>`, pointing at a 
 
 ## 5. The compile gate
 
-The gate is the one place a tree touches disk. The server, never the agent, materialises the projection tree into a scratch directory inside the project sandbox:
+The gate is the one place a tree touches disk. `sharp land`, never the agent, materialises the projection tree into a scratch directory:
 
 ```sh
 git archive "$merged_tree" | tar -x -C "$scratch"
@@ -82,6 +84,8 @@ git update-ref refs/heads/main "$merge" "$target_tip"
 ```
 
 A real two-parent merge commit, landed by git's own compare-and-swap. A loser gets a non-zero exit, its projection is recomputed, and it tries again. No queue holds the tip ([`branch-semantics.md`](./branch-semantics.md), "Landing without a merge queue").
+
+When the repository has a remote, landing ends with `git push origin main`. The remote refuses a non-fast-forward push, which is the same compare-and-swap one hop away. GitHub branch protection, if present, stays in force. Several agents on one machine share one repository and rely on git's ref locks. Several machines share the remote. In neither case does Sharp run as a service.
 
 ## 7. Episodes
 
@@ -101,7 +105,7 @@ A query such as "every failed sibling of this task on this model" needs an index
 
 ## 8. The agent interface
 
-Four verbs, matching the whitepaper's kernel:
+Four verbs on the `sharp` CLI, matching the whitepaper's kernel, each run inside the repository:
 
 - `read <ref> <path>` and `tree <ref>`, served by `cat-file --batch`.
 - `write-changeset {parent, files, trailers}` returns a commit id.
@@ -109,6 +113,8 @@ Four verbs, matching the whitepaper's kernel:
 - `land <branch>` runs the gate, then the compare-and-swap.
 
 A task that needs tests runs them in the same scratch sandbox as the gate, from a tree id. The agent never owns a checkout.
+
+Projections are computed on demand. `merge-tree` is cheap enough that no background refresh is needed. A `sharp watch` loop that recomputes projections on every ref move is an optional convenience, not a service the design depends on.
 
 ## 9. What stays, what goes
 
@@ -128,7 +134,7 @@ A task that needs tests runs them in the same scratch sandbox as the gate, from 
 
 ## 10. Scale posture
 
-The appliance is one node with a handful of agents. Git's packfiles and commit-graph serve that for free. No load test is claimed. The numbers in [`scale-limits.md`](./scale-limits.md) are retired with the Postgres store. When measurement shows a limit, the first move is the one Scion's write-up suggests for git: a smarter server, not a different store.
+The appliance is one node with a handful of agents. Git's packfiles and commit-graph serve that for free. No load test is claimed. The numbers in [`scale-limits.md`](./scale-limits.md) are retired with the Postgres store. When measurement shows a limit, the first move is the one Scion's write-up suggests for git: a smarter git remote, not a different store and not a Sharp service.
 
 ## 11. Open items
 
@@ -137,4 +143,4 @@ The appliance is one node with a handful of agents. Git's packfiles and commit-g
 3. How the sandbox of §5 is provisioned. Default: the per-project microVM in `docs/architecture.md`.
 4. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
 
-In one sentence: Sharp becomes a bare git repository plus server-side changesets, `merge-tree` projections, `update-ref` landing and episode refs, with the semantic merge ladder unchanged above it and no database underneath.
+In one sentence: Sharp becomes a CLI over any git repository, with no server of its own, adding changesets built without a working copy, `merge-tree` projections, `update-ref` landing and episode refs, with the semantic merge ladder unchanged above it and no database underneath.
