@@ -30,11 +30,6 @@ const SEQ_WIDTH: usize = 8;
 /// How many times `record` retries a lost compare-and-swap on the log ref.
 const RECORD_RETRIES: usize = 16;
 
-/// Projection invalidation hook. `undo` calls it once per moved ref after the
-/// ref is back. The integrator points it at the projection module's
-/// invalidation function once that exists; until then it is `None`.
-const PROJECTION_INVALIDATE: Option<fn(&Repo, &str) -> Result<(), SharpError>> = None;
-
 /// One ref move inside an operation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RefMove {
@@ -262,12 +257,11 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let open_episode = task::load_current(repo)?.map(|t| t.episode);
     let (commit, seq) = record_with(repo, "undo", &moves, open_episode.as_deref(), &undone)?;
 
+    // Every projection that named a moved ref as target or branch is stale
+    // now (§6.2): drop it so the next `projection` or `dilemma` recomputes.
     let mut invalidated = Vec::new();
-    if let Some(f) = PROJECTION_INVALIDATE {
-        for m in &moves {
-            f(repo, &m.name)?;
-            invalidated.push(m.name.clone());
-        }
+    for m in &moves {
+        invalidated.extend(crate::projection_git::invalidate(repo, &m.name)?);
     }
 
     Ok(json!({

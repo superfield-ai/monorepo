@@ -1773,7 +1773,15 @@ pub fn clone_bare(url: &str, dest: &Path) -> Result<(Repo, Transfer), SharpError
                 mode: "new".into(),
             });
         }
-        if let Some(head) = head_ref(&src)? {
+        // The local branch follows the remote's HEAD. When that HEAD is
+        // unborn (a bare `git init` whose only branch has another name) and
+        // the remote has exactly one branch, follow that branch instead.
+        let head = match head_ref(&src)? {
+            Some(h) if heads.iter().any(|(n, _)| *n == h) => Some(h),
+            _ if heads.len() == 1 => Some(heads[0].0.clone()),
+            _ => None,
+        };
+        if let Some(head) = head {
             if let Some((_, id)) = heads.iter().find(|(n, _)| *n == head) {
                 update_ref_cas(&dst, &head, *id, None, "clone")?;
                 set_head_symbolic(&dst, &head)?;

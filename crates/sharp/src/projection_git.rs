@@ -340,16 +340,20 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
         terms,
     };
     gitlib::notes_set(repo, CONFLICT_NOTES, commit, &serde_json::to_vec(&note)?)?;
-    ops::record(
-        repo,
-        "projection",
-        &[RefMove {
-            name: refname.clone(),
-            before,
-            after: Some(commit),
-        }],
-        None,
-    )?;
+    // A recompute that lands on the same commit moved nothing: log only
+    // real moves, so `undo` never records a no-op.
+    if before != Some(commit) {
+        ops::record(
+            repo,
+            "projection",
+            &[RefMove {
+                name: refname.clone(),
+                before,
+                after: Some(commit),
+            }],
+            None,
+        )?;
+    }
     Ok(Projection {
         refname,
         commit,

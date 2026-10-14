@@ -181,8 +181,14 @@ pub fn push_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> 
         }
     }
     record_moves(repo, "push", &updates)?;
+    // A moved tracking ref makes any projection against it stale (§6.2).
+    let mut invalidated = Vec::new();
+    for u in &updates {
+        invalidated.extend(crate::projection_git::invalidate(repo, &u.name)?);
+    }
     Ok(json!({
         "verb": "push",
+        "invalidated": invalidated,
         "remote": remote,
         "url": out.url,
         "local": out.local,
