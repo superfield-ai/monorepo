@@ -527,7 +527,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let project = ledger_adopt::ledger_project(db);
     let ctx_sha = branch_sha.clone().unwrap_or_default();
     let workflow_hash = db.config().ci_cost_workflow_hash();
-    let workflow_source = db.config().ci_command.layer.describe(db.config());
+    // `ci-run-outlives-submitter`: a light profile ran a different command
+    // under the same hash, so the ledger line says which one. Ledger
+    // adoption reads it back (`ledger_adopt::line_profile`).
+    let workflow_source = ledger_adopt::with_profile_mark(
+        db.config().ci_command.layer.describe(db.config()),
+        profile.as_ref().map(|p| p.name.as_str()),
+    );
     // The plan group this feature sits directly in (the lowest id when more
     // than one holds it), so flowd's run ledger can tell a release-tag which
     // group's gate a green line belongs to. Empty when it sits in none.

@@ -53,6 +53,26 @@ pub(crate) fn ledger_project(db: &Database) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// The suffix `run_ci` appends to a ledger line's `workflow_source` when a
+/// light CI profile ran in place of the full command.
+const PROFILE_MARK: &str = " ci-profile=";
+
+/// `source` with the profile mark appended when `profile` is set.
+pub(crate) fn with_profile_mark(source: String, profile: Option<&str>) -> String {
+    match profile {
+        Some(name) => format!("{source}{PROFILE_MARK}{name}"),
+        None => source,
+    }
+}
+
+/// The light CI profile a ledger line's `workflow_source` names, if any.
+pub(crate) fn line_profile(source: Option<&str>) -> Option<String> {
+    let source = source?;
+    let at = source.rfind(PROFILE_MARK)?;
+    let name = source[at + PROFILE_MARK.len()..].trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Adopt from the flowd this node's configuration names. A node that names
 /// no flowd socket has no ledger to ask and says nothing. A node on the v2
 /// endpoint is told by name that this request speaks the v1 socket only:
@@ -151,9 +171,66 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
         );
     }
 
+    // A light-profile line counts only for a diff that profile covers. No
+    // such line should exist otherwise, since `run_ci` picks the profile from
+    // this same diff; this makes that assumption explicit.
+    let profile = line_profile(line.workflow_source.as_deref());
+    if let Some(name) = &profile {
+        let Some(pinned) = crate::scope::pinned_profiles(db, &trunk)
+            .into_iter()
+            .find(|p| &p.name == name)
+        else {
+            return Adoption::not(
+                feature_id,
+                format!(
+                    "flowd's line for {short} (run {}) ran ci profile '{name}', which trunk does                      not pin",
+                    line.run_id
+                ),
+            );
+        };
+        let worktree = forge_git::git_worktree_for_branch(&db.features[feature_id].branch_name);
+        let changed = match crate::scope::changed_paths(worktree.as_deref(), &trunk, &sha) {
+            Ok(changed) => changed,
+            Err(why) => return Adoption::not(feature_id, why),
+        };
+        let outside: Vec<&String> = changed
+            .iter()
+            .filter(|path| {
+                !pinned
+                    .when_only
+                    .iter()
+                    .any(|glob| forge_core::ownership::glob_covers(glob, path))
+            })
+            .collect();
+        if changed.is_empty() || !outside.is_empty() {
+            return Adoption::not(
+                feature_id,
+                format!(
+                    "profile-outside-diff: flowd's line for {short} (run {}) ran ci profile                      '{name}', but the diff against {trunk} touches paths outside its when_only:                      {}",
+                    line.run_id,
+                    if outside.is_empty() {
+                        "(no changed paths)".to_string()
+                    } else {
+                        outside
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                ),
+            );
+        }
+    }
+
     let provenance = format!(
-        "adopted from flowd ledger: run_id={} ts={} step={} sha={} workflow_hash={} exit=0",
-        line.run_id, line.ts, line.step_id, sha, workflow_hash
+        "adopted from flowd ledger: run_id={} ts={} step={} sha={} workflow_hash={} exit=0 \
+         profile={}",
+        line.run_id,
+        line.ts,
+        line.step_id,
+        sha,
+        workflow_hash,
+        profile.as_deref().unwrap_or("full")
     );
     // The config-keyed result too, so a project on `required_checks` sees
     // the same evidence. No receipt: this node did not watch the run.
@@ -171,7 +248,7 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             recorded_at: line.ts.parse().unwrap_or(0),
             receipt: None,
             selection: Vec::new(),
-            profile: None,
+            profile: profile.clone(),
             job_evidence: None,
         };
         let _ = forge_core::plan::results::write_step_result(&store, &record);

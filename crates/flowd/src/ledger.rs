@@ -177,6 +177,10 @@ pub fn verdict_for(
                 .get("stopped_by")
                 .and_then(|x| x.as_str())
                 .map(str::to_string),
+            workflow_source: v
+                .get("workflow_source")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
         };
         if parsed.workflow_hash == workflow_hash {
             answer.matched = Some(parsed.clone());

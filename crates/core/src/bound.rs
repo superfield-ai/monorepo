@@ -383,6 +383,10 @@ pub mod wire {
         pub exit_code: Option<i32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub stopped_by: Option<String>,
+        /// Where the hash came from, and for a light CI profile which one ran
+        /// (`ci-profile=<name>` suffix).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workflow_source: Option<String>,
     }
 
     /// flowd's answer. `matched` is the newest line for the exact

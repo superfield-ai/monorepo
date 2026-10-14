@@ -81,6 +81,17 @@ fn repo_with_feature(base: &Path, xdg: &Path) -> (PathBuf, String) {
 }
 
 fn ledger_line(log_root: &Path, sha: &str, workflow_hash: &str, exit: i32, run_id: &str) {
+    ledger_line_from(log_root, sha, workflow_hash, exit, run_id, None);
+}
+
+fn ledger_line_from(
+    log_root: &Path,
+    sha: &str,
+    workflow_hash: &str,
+    exit: i32,
+    run_id: &str,
+    source: Option<&str>,
+) {
     forge_flowd::ledger::append(
         log_root,
         &forge_flowd::ledger::RunLedgerLine {
@@ -97,7 +108,7 @@ fn ledger_line(log_root: &Path, sha: &str, workflow_hash: &str, exit: i32, run_i
             network: false,
             profile: Default::default(),
             execution_profile: forge_flowd::profile_limits::DEFAULT_PROFILE_NAME.to_string(),
-            workflow_source: None,
+            workflow_source: source.map(str::to_string),
             group: None,
             stopped_by: None,
         },
@@ -205,4 +216,87 @@ fn an_old_flowd_is_named_never_silently_skipped() {
     );
     assert!(!ci_green(&repo, &old_xdg));
     let _ = std::fs::remove_file(&old);
+}
+
+/// The coordinator's guard: a passing docs-profile line is adopted, with
+/// `profile=docs` shown, only for a diff the docs profile covers. The same
+/// line for a branch that touches code is refused by name.
+#[test]
+fn a_docs_profile_line_is_adopted_only_for_a_docs_only_diff() {
+    let (socket, log_root) = start_scratch_flowd_granting(&[], None);
+    let base = socket.parent().unwrap().to_path_buf();
+    let xdg = xdg_config_home_for(&socket);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  command: 'true'\n  profiles:\n    - name: docs\n      when_only: ['docs/**']\n      command: 'true'\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("README.md"), "start\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "init"]);
+    for (branch, path) in [
+        ("feature/code", "auth.rs"),
+        ("feature/docs", "docs/guide.md"),
+    ] {
+        git(&repo, &["checkout", "-q", "-b", branch]);
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join(path), "x\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", branch]);
+        git(&repo, &["checkout", "-q", "main"]);
+    }
+    for args in [
+        vec!["add-feature", "code", "code change", "feature/code"],
+        vec!["set-criteria", "code", "--criterion", "works"],
+        vec!["add-feature", "docs", "docs change", "feature/docs"],
+        vec!["set-criteria", "docs", "--criterion", "reads well"],
+    ] {
+        let out = forgectl(&repo, &xdg, &args);
+        assert!(out.status.success(), "{args:?}: {}", both(&out));
+    }
+    let code_sha = git(&repo, &["rev-parse", "feature/code"]);
+    let docs_sha = git(&repo, &["rev-parse", "feature/docs"]);
+
+    // Learn the current hash from the client's own mismatch message.
+    ledger_line(&log_root, &code_sha, "probe-hash", 0, "run-probe");
+    let probe = both(&forgectl(&repo, &xdg, &["sync-branch", "code"]));
+    let hash = probe
+        .split("the current hash is ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no hash in: {probe}"))
+        .to_string();
+
+    let source = "the project file ci-profile=docs";
+    ledger_line_from(
+        &log_root,
+        &code_sha,
+        &hash,
+        0,
+        "run-docs-on-code",
+        Some(source),
+    );
+    let out = both(&forgectl(&repo, &xdg, &["check-merge-ready", "code"]));
+    assert!(
+        out.contains("profile-outside-diff") && out.contains("auth.rs"),
+        "{out}"
+    );
+    assert!(out.contains("checks-not-green"), "{out}");
+    let shown = both(&forgectl(&repo, &xdg, &["show-feature", "code"]));
+    assert!(shown.contains("CI: green=false"), "{shown}");
+
+    ledger_line_from(&log_root, &docs_sha, &hash, 0, "run-docs", Some(source));
+    let out = both(&forgectl(&repo, &xdg, &["sync-branch", "docs"]));
+    assert!(
+        out.contains("adopted from flowd ledger: run_id=run-docs") && out.contains("profile=docs"),
+        "{out}"
+    );
+    let ready = both(&forgectl(&repo, &xdg, &["check-merge-ready", "docs"]));
+    assert!(ready.contains("(ci profile: docs)"), "{ready}");
+    assert!(!ready.contains("checks-not-green"), "{ready}");
 }
