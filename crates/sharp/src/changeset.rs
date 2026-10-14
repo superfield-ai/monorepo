@@ -94,7 +94,7 @@ pub fn command() -> Command {
             Arg::new("branch")
                 .long("branch")
                 .value_name("NAME")
-                .help("Move this branch to the new commit by compare-and-swap (fast-forward from the parent only)"),
+                .help("Move this branch to the new commit by compare-and-swap against the parent; exit 3 when it is elsewhere"),
         )
 }
 
@@ -109,10 +109,10 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         .map(|v| v.map(|s| s.trim_matches('/').to_string()).collect())
         .unwrap_or_default();
     for spec in matches.get_many::<String>("add").into_iter().flatten() {
-        let (path, file) = spec
-            .split_once('=')
-            .ok_or_else(|| SharpError::Usage(format!("--add wants PATH=FILE, got {spec:?}")))?;
-        let bytes = std::fs::read(file)?;
+        let (path, file) = split_add_spec(spec)?;
+        let bytes = std::fs::read(file).map_err(|e| {
+            SharpError::Usage(format!("--add {spec:?}: cannot read {file:?}: {e}"))
+        })?;
         let mode = if is_executable(file) {
             "100755"
         } else {
@@ -174,14 +174,12 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         } else {
             format!("refs/heads/{branch}")
         };
-        let before = gitlib::ref_target(repo, &refname)?;
-        if let Some(cur) = before {
-            if cur != parent {
-                return Err(SharpError::Refused(format!(
-                    "{refname} is at {cur}, not at the parent {parent}: not a fast-forward"
-                )));
-            }
-        }
+        // The branch must be absent or at the parent. Expecting the parent
+        // itself in the compare-and-swap, rather than whatever was observed a
+        // moment ago, makes the one transaction both the fast-forward guard
+        // and the race guard: a branch that is elsewhere, or that another
+        // process moved first, fails with exit 3 and names the observed id.
+        let before = gitlib::ref_target(repo, &refname)?.map(|_| parent);
         gitlib::update_ref_cas(
             repo,
             &refname,
@@ -226,12 +224,15 @@ pub fn write_changeset(
 ) -> Result<Written, SharpError> {
     let parent_commit = gitlib::read_commit(repo, parent)?;
 
+    // Refuse bad paths before any object is written, so a `..`, `.git` or
+    // empty component never leaves dangling blobs and trees behind.
+    for path in files.iter().map(|f| f.path.as_str()).chain(deletes.iter().map(String::as_str)) {
+        validate_path(path)?;
+    }
+
     // 1. blobs
     let mut upserts = Vec::with_capacity(files.len());
     for f in files {
-        if f.path.is_empty() {
-            return Err(SharpError::Usage("a file has an empty path".into()));
-        }
         let id = gitlib::write_blob(repo, &f.bytes)?;
         upserts.push((f.path.clone(), f.mode.clone(), id));
     }
@@ -352,6 +353,40 @@ pub fn changed_paths(repo: &Repo, a: ObjectId, b: ObjectId) -> Result<Vec<String
 
 fn new_change_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// A tree path Sharp will accept: non-empty, `/`-separated, with no empty,
+/// `.`, `..` or `.git` component. Checked before any object is written.
+pub fn validate_path(path: &str) -> Result<(), SharpError> {
+    if path.is_empty() {
+        return Err(SharpError::Usage("a file has an empty path".into()));
+    }
+    for comp in path.split('/') {
+        let bad = match comp {
+            "" => "an empty component",
+            "." | ".." => "a '.' or '..' component",
+            c if c.eq_ignore_ascii_case(".git") => "a '.git' component",
+            _ => continue,
+        };
+        return Err(SharpError::Usage(format!("path {path:?} has {bad}")));
+    }
+    Ok(())
+}
+
+/// Split `PATH=FILE`. The first `=` whose right side names an existing file
+/// wins, so either side may itself contain `=`.
+fn split_add_spec(spec: &str) -> Result<(&str, &str), SharpError> {
+    let mut first = None;
+    for (i, _) in spec.match_indices('=') {
+        let (path, file) = (&spec[..i], &spec[i + 1..]);
+        if first.is_none() {
+            first = Some((path, file));
+        }
+        if std::path::Path::new(file).is_file() {
+            return Ok((path, file));
+        }
+    }
+    first.ok_or_else(|| SharpError::Usage(format!("--add wants PATH=FILE, got {spec:?}")))
 }
 
 fn is_executable(path: &str) -> bool {
@@ -505,6 +540,25 @@ mod tests {
         assert_eq!(rules[0].0, "schema");
         assert_eq!(rules[0].1, vec!["db/schema.sql", "migrations/*"]);
         assert_eq!(rules[1].1, vec!["**/*.proto"]);
+    }
+
+    #[test]
+    fn paths_and_add_specs() {
+        assert!(validate_path("a/b c/d.txt").is_ok());
+        assert!(validate_path("").is_err());
+        assert!(validate_path("a//b").is_err());
+        assert!(validate_path("../x").is_err());
+        assert!(validate_path("a/./b").is_err());
+        assert!(validate_path(".GIT/config").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f=1");
+        std::fs::write(&file, b"x").unwrap();
+        let spec = format!("k=v.txt={}", file.display());
+        let (p, f) = split_add_spec(&spec).unwrap();
+        assert_eq!(p, "k=v.txt");
+        assert_eq!(f, file.to_str().unwrap());
+        assert_eq!(split_add_spec("a=/no/such").unwrap(), ("a", "/no/such"));
+        assert!(split_add_spec("nope").is_err());
     }
 
     #[test]
