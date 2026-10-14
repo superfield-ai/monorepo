@@ -292,6 +292,7 @@ pub(super) fn execute(
             }
             forge_git::git_worktree_prune();
             println!("Cleaned {} worktrees", cleaned);
+            super::completion::sweep_worktree_targets();
             CommandOutcome::ok()
         }
 

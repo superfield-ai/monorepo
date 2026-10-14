@@ -1430,6 +1430,17 @@ pub enum CiCommands {
         #[arg(long, value_name = "SECS")]
         idle_secs: Option<u64>,
     },
+    /// Delete the target/ of every superfield worktree whose branch is merged
+    /// or whose worktree is removed, and the CI cache partitions of such
+    /// checkouts. A live, unmerged worktree is never touched.
+    BuildCleanup {
+        /// List exactly what would be deleted, and delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Worktrees root to sweep (default ~/tmp/superfield-worktrees).
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.

@@ -1749,6 +1749,10 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
 
         CiCommands::Prune { dry_run, idle_secs } => run_ci_prune(db, &root, dry_run, idle_secs, now),
 
+        CiCommands::BuildCleanup { dry_run, root: sweep_root } => {
+            run_build_cleanup(db, sweep_root, dry_run, now)
+        }
+
         CiCommands::Capacity { json } => run_ci_capacity(db, json, now),
 
         CiCommands::Lint { file, json } => {

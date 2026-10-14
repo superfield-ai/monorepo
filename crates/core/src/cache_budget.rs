@@ -271,7 +271,7 @@ fn remove_tree(p: &Path) -> std::io::Result<()> {
 }
 
 /// `ci-cache-auto-reclaim`: remove every per-checkout partition whose checkout
-/// no longer exists, without waiting for the budget to be exceeded. A partition
+/// no longer exists or whose branch is merged into trunk, without waiting for the budget to be exceeded. A partition
 /// used within `guard_secs` is left (a run for a checkout deleted under it may
 /// still be live) unless it serves `released`, the checkout the caller has just
 /// finished with and removed. A partition without a marker is never listed
@@ -284,7 +284,9 @@ pub fn reclaim_dead(
 ) -> (Vec<Evicted>, Vec<String>) {
     let (mut gone, mut failed) = (Vec::new(), Vec::new());
     for part in checkout_partitions(cache_root, now) {
-        if part.checkout_exists {
+        // `superfield-build-cleanup`: a checkout whose branch is merged is
+        // finished work as much as a removed one.
+        if !crate::cache::partition_is_dead(&part) {
             continue;
         }
         let just_released = released.is_some_and(|r| same_checkout(r, &part.checkout));
