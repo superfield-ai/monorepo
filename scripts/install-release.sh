@@ -51,6 +51,9 @@ for bin in forgectl workctl flowd forge-rustc-cache; do
   mv -f "$tmp" "$dest/$bin"
   echo "installed $dest/$bin: $("$dest/$bin" --version | head -n1)"
 done
+# The host compile cache is never enabled here: the worktree root holds
+# other people's projects. Enable it per repo with `forgectl cache enable`
+# (docs/technical/rustc-cache.md).
 case ":$PATH:" in
   *":$dest:"*) ;;
   *) echo "note: $dest is not on PATH in this shell" >&2 ;;

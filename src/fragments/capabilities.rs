@@ -364,6 +364,8 @@ capability_families! {
         // is exactly the "recording what actually happened to the disk" case
         // the ungated set is for.
         Ci,
+        // The host compile store: this node's own cache, never the plan.
+        Cache,
         // Generating this node's own key and printing it: neither reshapes the
         // plan, and `node init` is the one command a caller holding no grant
         // at all has to be able to run — it is what gives that caller an
