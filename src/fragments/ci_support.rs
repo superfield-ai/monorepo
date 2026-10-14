@@ -722,6 +722,17 @@ fn run_peer_status(config: &forge_core::config::Config, now: u64) -> CommandOutc
         capacity.free.memory_bytes,
         capacity.free.disk_bytes,
     );
+    // `flowd-orphaned-steps-counted`: steps flowd still runs for a client
+    // that has gone. Counted in the slots above; listed here so an operator
+    // can see and stop them.
+    let slot_dir = forge_ci::log::node_root(config).join("slots");
+    let orphans = forge_core::slot_custody::orphaned(&slot_dir);
+    if !orphans.is_empty() {
+        println!("Orphaned steps (client gone, container still running):");
+        for orphan in &orphans {
+            println!("  {}", forge_core::slot_custody::describe_orphan(orphan, now));
+        }
+    }
     CommandOutcome::ok()
 }
 

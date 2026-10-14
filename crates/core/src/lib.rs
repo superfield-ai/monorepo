@@ -34,6 +34,7 @@ pub mod rank;
 pub mod revocation;
 pub mod revocation_net;
 pub mod roster;
+pub mod slot_custody;
 pub mod step;
 mod types;
 

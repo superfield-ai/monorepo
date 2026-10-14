@@ -1163,3 +1163,135 @@ fn walkdir(root: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+/// Poll until `ready` holds, panicking with `what` after a generous deadline.
+/// The wait is on a named event (a file appearing or going), never a fixed
+/// sleep standing in for one.
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `flowd-orphaned-steps-counted`: kill the client of a running step and the
+/// step keeps its slot and reservation — counted and listed as orphaned, by
+/// run id and sha — until its container exits. While the orphan holds the
+/// node's only slot, a new run is answered busy rather than started; once
+/// the container exits and its ledger line is written, the slot comes back.
+#[test]
+fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
+    if skip_without_docker() {
+        return;
+    }
+    let node = Node::new("orphan");
+    let head = node.head();
+    let slot_dir = node.root.join("slots");
+    let work_root = node.root.join("work");
+    // The container says it started, then runs until the test releases it.
+    let definition = "name: ci\nsteps:\n  - id: gates\n    run: touch started && while [ ! -e release ]; do sleep 0.05; done\n";
+    let mut client = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        .arg("ci-exec")
+        .args([
+            "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
+        ])
+        .args(node.roots())
+        .current_dir(node.repo())
+        .env_remove("FORGECTL_AGENT")
+        .env_remove("FORGECTL_CAPS")
+        .env("XDG_CONFIG_HOME", &node.xdg_config_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the forgectl binary must be runnable");
+    client
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(definition.as_bytes())
+        .unwrap();
+    drop(client.stdin.take());
+
+    let started = || {
+        walkdir(&work_root)
+            .into_iter()
+            .find(|p| p.file_name().is_some_and(|n| n == "started"))
+    };
+    wait_for("the container to start", || started().is_some());
+    wait_for("flowd to take custody of the slot", || {
+        !forge_core::slot_custody::live(&slot_dir).is_empty()
+    });
+    let worktree = started().unwrap().parent().unwrap().to_path_buf();
+
+    // The client dies; the kernel releases its slot file's lock with it.
+    client.kill().unwrap();
+    client.wait().unwrap();
+    assert!(
+        !forge_core::slot_custody::slot_file_locked(&slot_dir, 0),
+        "the dead client's slot file lock must be gone"
+    );
+
+    // Still counted, and listed as orphaned by run id and sha.
+    assert_eq!(forge_ci::capacity::held_slot_count(&slot_dir, 1), 1);
+    let orphans = forge_core::slot_custody::orphaned(&slot_dir);
+    assert_eq!(orphans.len(), 1, "{orphans:?}");
+    assert_eq!(orphans[0].sha, head);
+    assert!(!orphans[0].run_id.is_empty());
+    let running = forge_ci::slots::held_slot_descriptions(&slot_dir, 1);
+    assert!(
+        running.iter().any(|l| l.contains("orphaned")
+            && l.contains(&orphans[0].run_id)
+            && l.contains(&head[..12])),
+        "{running:?}"
+    );
+    let reserved = forge_ci::capacity::current_reserved(&slot_dir, &node.root.join("no-disk"));
+    assert!(
+        reserved.cpu_millicores > 0,
+        "the orphan keeps its reservation: {reserved:?}"
+    );
+
+    // All slots held by an orphan: a new run is not started.
+    match forge_ci::slots::acquire(&slot_dir, 1).unwrap() {
+        forge_ci::slots::Acquired::Busy { total } => assert_eq!(total, 1),
+        forge_ci::slots::Acquired::Slot(s) => {
+            panic!("slot-{} handed out while an orphan runs on it", s.index())
+        }
+    }
+    let busy = node.ci_exec(
+        "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n",
+        &[
+            "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
+        ],
+    );
+    assert_eq!(
+        busy.status.code(),
+        Some(REFUSED),
+        "stdout={} stderr={}",
+        stdout(&busy),
+        stderr(&busy)
+    );
+
+    // The container exits; only then does the slot come back.
+    std::fs::write(worktree.join("release"), "").unwrap();
+    wait_for("the orphan's container to exit and custody to end", || {
+        forge_core::slot_custody::live(&slot_dir).is_empty()
+    });
+    assert_eq!(forge_ci::capacity::held_slot_count(&slot_dir, 1), 0);
+    let out = node.ci_exec(
+        "name: ci\nsteps:\n  - id: gates\n    run: echo ok\n",
+        &[
+            "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr(&out));
+    assert!(
+        stdout(&out).contains("conclusion=success"),
+        "{}",
+        stdout(&out)
+    );
+}

@@ -91,6 +91,10 @@ pub fn acquire_with_reservation(
         return Err("slot count is 0: this node is configured to run nothing".to_string());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let custody: std::collections::BTreeSet<usize> = forge_core::slot_custody::live(dir)
+        .into_iter()
+        .map(|r| r.slot)
+        .collect();
     for index in 0..total {
         let path = dir.join(format!("slot-{}", index));
         let file = OpenOptions::new()
@@ -101,6 +105,13 @@ pub fn acquire_with_reservation(
             .open(&path)
             .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
         match file.try_lock() {
+            Ok(()) if custody.contains(&index) => {
+                // The client that held this slot is gone, but flowd still
+                // runs its step: the slot is not free until that container
+                // exits (`flowd-orphaned-steps-counted`).
+                let _ = file.unlock();
+                continue;
+            }
             Ok(()) => {
                 let mut slot = Slot { index, path, file };
                 // Best effort, and after the lock: the pid is for a human
@@ -137,6 +148,15 @@ pub fn held_slot_descriptions(dir: &Path, total: usize) -> Vec<String> {
                 format!("{}: {}", slot_name(index), detail)
             });
         }
+    }
+    // Steps whose client has gone, by run id, sha and age: their slot files
+    // are unlocked, so only the custody record says they are running.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for orphan in forge_core::slot_custody::orphaned(dir) {
+        held.push(forge_core::slot_custody::describe_orphan(&orphan, now));
     }
     held
 }
