@@ -1255,6 +1255,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `ci-registry-src-shared-rm-race`: two concurrent runs share the
+    /// registry partition but each unpacks into its own `src` directory,
+    /// mounted after (over) the shared one, so neither can delete the
+    /// other's sources.
+    #[test]
+    fn concurrent_runs_share_the_registry_but_not_its_unpacked_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-cache-registry-src-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("wt");
+        std::fs::create_dir_all(&work).unwrap();
+        let cache_root = root.join("cache");
+        let mounts = vec![
+            mount("cargo-registry", "", &["/usr/local/cargo/registry"]),
+            eph("cargo-registry-src", &["/usr/local/cargo/registry/src"]),
+        ];
+        let a = prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace").unwrap();
+        let b = prepare_mounts_in(&cache_root, "ci", &mounts, &work, "/workspace").unwrap();
+        let host_for = |p: &PreparedMounts, container: &str| -> String {
+            p.docker_args
+                .iter()
+                .find(|arg| arg.ends_with(&format!(":{container}")))
+                .unwrap_or_else(|| panic!("no mount for {container}: {:?}", p.docker_args))
+                .clone()
+        };
+        let registry = "/usr/local/cargo/registry";
+        let src = "/usr/local/cargo/registry/src";
+        assert_eq!(host_for(&a, registry), host_for(&b, registry));
+        assert_ne!(host_for(&a, src), host_for(&b, src));
+        let at = |p: &PreparedMounts, container: &str| {
+            p.docker_args
+                .iter()
+                .position(|arg| arg.ends_with(&format!(":{container}")))
+                .unwrap()
+        };
+        assert!(at(&a, registry) < at(&a, src), "{:?}", a.docker_args);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `ci-scratch-mount-world-writable`: a mount over `/tmp` keeps the sticky
     /// world-writable mode of a temp directory, so a process that dropped to
     /// another uid can still write there; other mounts keep their own mode.
