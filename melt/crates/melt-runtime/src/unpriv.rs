@@ -30,7 +30,7 @@ use crate::cgroup::Cgroup;
 use crate::error::{Error, Result};
 use crate::health::Probe;
 use crate::landlock::{self, Policy};
-use crate::launch::{Container, Network};
+use crate::launch::{command_line, Container, Network};
 use crate::plain;
 use crate::seccomp;
 use crate::service::ServiceSpec;
@@ -328,6 +328,23 @@ pub(crate) fn policy_for(spec: &ServiceSpec, l: &Layout) -> Policy {
         };
         p.paths.push((m.source.clone(), rights));
     }
+    for h in &spec.host_read {
+        p.paths
+            .push((h.clone(), landlock::FS_READ & !landlock::FS_EXECUTE));
+    }
+    // The user and group databases, which any program that looks up its own user reads (`getpwuid`). They are
+    // world-readable on the host. A uid with no entry is served by the image's nss wrapper instead.
+    for f in ["/etc/passwd", "/etc/group", "/etc/nsswitch.conf"] {
+        // Files take file rights only: a directory right on a file is refused.
+        p.optional.push((PathBuf::from(f), landlock::FS_READ_FILE));
+    }
+    if !spec.wrap.is_empty() {
+        // A wrapped program starts through the host's `/bin/sh` and its loader, so the host's system directories
+        // must be readable and runnable. This widens what the service may read, and is the price of wrapping.
+        for d in ["/bin", "/usr", "/lib", "/lib64"] {
+            p.optional.push((PathBuf::from(d), landlock::FS_READ));
+        }
+    }
     p.paths.push((
         PathBuf::from("/proc"),
         landlock::FS_READ & !landlock::FS_EXECUTE,
@@ -403,6 +420,47 @@ fn needs_loader(bin: &Path) -> bool {
         Ok(false)
     };
     probe().unwrap_or(false)
+}
+
+/// In-container directories and the host directories that back them: the mounts (the spec's), then the image's
+/// volumes inside the merged tree. A mount wins over a volume of the same path.
+fn path_targets(spec: &ServiceSpec, root: &Path, volumes: &[String]) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = spec
+        .mounts
+        .iter()
+        .map(|m| (m.target.trim_end_matches('/').to_string(), m.source.clone()))
+        .collect();
+    for v in volumes {
+        let t = format!("/{v}");
+        if !out.iter().any(|(o, _)| *o == t) {
+            out.push((t, root.join(v)));
+        }
+    }
+    out
+}
+
+/// Rewrite `text` when it is a path at or under a target, or `name=<such a path>`. The longest target wins.
+pub(crate) fn rewrite_paths(text: &str, targets: &[(String, PathBuf)]) -> String {
+    let one = |t: &str| -> Option<String> {
+        targets
+            .iter()
+            .filter(|(target, _)| {
+                !target.is_empty()
+                    && t.starts_with(target.as_str())
+                    && (t.len() == target.len() || t.as_bytes()[target.len()] == b'/')
+            })
+            .max_by_key(|(target, _)| target.len())
+            .map(|(target, host)| format!("{}{}", host.display(), &t[target.len()..]))
+    };
+    if let Some(r) = one(text) {
+        return r;
+    }
+    if let Some((k, v)) = text.split_once('=') {
+        if let Some(r) = one(v) {
+            return format!("{k}={r}");
+        }
+    }
+    text.to_string()
 }
 
 fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
@@ -496,13 +554,11 @@ fn start(
     let root = &layout.root;
 
     // The command line: the image's entrypoint and command, or the spec's arguments in place of the command.
-    let mut argv: Vec<String> = process
-        .and_then(|p| p.entrypoint().clone())
-        .unwrap_or_default();
-    match &l.spec.args {
-        Some(a) => argv.extend(a.iter().cloned()),
-        None => argv.extend(process.and_then(|p| p.cmd().clone()).unwrap_or_default()),
-    }
+    let mut argv = command_line(
+        process,
+        l.spec.entrypoint.as_deref(),
+        l.spec.args.as_deref(),
+    );
     if argv.is_empty() {
         return Err(Error::Invalid(format!(
             "image {} has no entrypoint or cmd, and no arguments were given",
@@ -547,6 +603,15 @@ fn start(
     set_env(&mut env, "MELT_TIER", Tier::Unprivileged.as_str());
     set_env(&mut env, "MELT_ROOT", &root.to_string_lossy());
     set_env(&mut env, "MELT_DATA", &layout.data.to_string_lossy());
+    // There is no mount namespace, so a path the spec or the image writes for a mount target or an image volume
+    // would name the host's own path. It is rewritten to the directory that backs it.
+    let targets = path_targets(l.spec, &layout.root, volumes);
+    for a in argv.iter_mut().skip(1) {
+        *a = rewrite_paths(a, &targets);
+    }
+    for (_, v) in env.iter_mut() {
+        *v = rewrite_paths(v, &targets);
+    }
     for m in &l.spec.mounts {
         set_env(&mut env, &mount_var(&m.target), &m.source.to_string_lossy());
     }
@@ -567,18 +632,28 @@ fn start(
             argv[0], l.image.digest
         ))
     })?;
+    // Programs that another program of the image starts through a shell get a script that runs them under the
+    // image's loader. The tree is ours alone, and a rename replaces the entry without touching the shared inode.
+    let image = plain::Image::at(root);
+    if !l.spec.wrap.is_empty() {
+        let image = image.as_ref().map_err(|e| Error::Invalid(e.clone()))?;
+        for w in &l.spec.wrap {
+            image.wrap(w).map_err(Error::Invalid)?;
+        }
+    }
     let mut cmd = if needs_loader(&entry) {
-        let loader = plain::find_loader(root).map_err(Error::Invalid)?;
-        let mut c = Command::new(loader);
-        c.arg("--library-path")
-            .arg(plain::library_path(root))
-            .arg(&entry);
-        c
+        let image = image.map_err(Error::Invalid)?;
+        // A uid with no passwd entry gets one from the image's libnss_wrapper, for the entry and, through the
+        // environment, for every wrapped program it starts.
+        let identity = image.identity(&layout.data).map_err(Error::Invalid)?;
+        image.command_for(&entry, identity.as_ref())
     } else {
-        Command::new(&entry)
+        let mut c = Command::new(&entry);
+        c.env_clear();
+        c
     };
     cmd.args(&argv[1..]);
-    cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
+    cmd.envs(env.iter().map(|(k, v)| (k, v)));
     let workdir = process
         .and_then(|p| p.working_dir().clone())
         .filter(|w| w.starts_with('/') && w != "/")
@@ -685,6 +760,40 @@ mod tests {
     use crate::launch::Mount;
     use crate::reference::Digest;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_path_under_a_target_is_rewritten_to_its_host_directory() {
+        let t = vec![
+            ("/data/pg".to_string(), PathBuf::from("/h/vol")),
+            ("/data/pg/sub".to_string(), PathBuf::from("/h/sub")),
+            ("/run/secrets".to_string(), PathBuf::from("/h/sec")),
+        ];
+        assert_eq!(rewrite_paths("/data/pg", &t), "/h/vol");
+        assert_eq!(
+            rewrite_paths("/data/pg/PG_VERSION", &t),
+            "/h/vol/PG_VERSION"
+        );
+        assert_eq!(rewrite_paths("/data/pg/sub/x", &t), "/h/sub/x");
+        assert_eq!(
+            rewrite_paths("--pwfile=/run/secrets/pw", &t),
+            "--pwfile=/h/sec/pw"
+        );
+        // A longer name that only shares a prefix is not under the target.
+        assert_eq!(rewrite_paths("/data/pgx", &t), "/data/pgx");
+        assert_eq!(rewrite_paths("-D", &t), "-D");
+    }
+
+    #[test]
+    fn an_entrypoint_override_drops_the_image_command() {
+        let e = vec!["/bin/initdb".to_string()];
+        let a = vec!["-D".to_string(), "/d".to_string()];
+        assert_eq!(command_line(None, Some(&e), None), e);
+        assert_eq!(
+            command_line(None, Some(&e), Some(&a)),
+            ["/bin/initdb", "-D", "/d"]
+        );
+        assert_eq!(command_line(None, None, Some(&a)), a);
+    }
 
     fn ok() -> std::result::Result<(), String> {
         Ok(())
@@ -815,7 +924,28 @@ mod tests {
         }
         assert_eq!(p.rights_at(Path::new("/host/secrets/k")) & write, 0);
         assert_eq!(p.rights_at(Path::new("/home/user/.ssh/id")), 0);
-        assert_eq!(p.rights_at(Path::new("/etc/passwd")), 0);
+        // The user database is readable (a program looks up its own user), and nothing else of the host's etc.
+        assert_eq!(
+            p.rights_at(Path::new("/etc/passwd")),
+            landlock::FS_READ_FILE
+        );
+        assert_eq!(p.rights_at(Path::new("/etc/shadow")), 0);
+        // System directories open only for a service that wraps programs, and a host path only when named.
+        assert_eq!(p.rights_at(Path::new("/usr/bin/sh")), 0);
+        assert_eq!(p.rights_at(Path::new("/usr/share/zoneinfo/UTC")), 0);
+        let mut w = spec();
+        w.wrap = vec!["/bin/postgres".into()];
+        w.host_read = vec![PathBuf::from("/usr/share/zoneinfo")];
+        let p = policy_for(&w, &layout());
+        assert_ne!(
+            p.rights_at(Path::new("/usr/bin/sh")) & landlock::FS_EXECUTE,
+            0
+        );
+        assert_eq!(p.rights_at(Path::new("/usr/bin/sh")) & write, 0);
+        assert_ne!(
+            p.rights_at(Path::new("/usr/share/zoneinfo/UTC")) & landlock::FS_READ_FILE,
+            0
+        );
     }
 
     #[test]

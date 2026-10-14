@@ -362,6 +362,17 @@ pub(crate) fn library_path(root: &Path) -> String {
 }
 
 impl Image {
+    /// An image already unpacked or merged at `root`: its loader and library path are found inside it. The
+    /// unprivileged service launcher uses this for its merged tree, so it shares the loader, the library path, the
+    /// wrapping, and the identity handling with `testpg`.
+    pub(crate) fn at(root: &Path) -> std::result::Result<Image, String> {
+        Ok(Image {
+            root: root.to_path_buf(),
+            loader: find_loader(root)?,
+            libs: library_path(root),
+        })
+    }
+
     /// A command that runs `binary` (a path inside the image, like `/usr/lib/postgresql/16/bin/initdb`) with the
     /// image's own loader and libraries, and nothing of the host's libc.
     pub fn command(&self, binary: &str) -> std::result::Result<Command, String> {
@@ -376,6 +387,11 @@ impl Image {
     ) -> std::result::Result<Command, String> {
         let bin = resolve_in(&self.root, binary)
             .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
+        Ok(self.command_for(&bin, identity))
+    }
+
+    /// Like [`Image::command_as`] for a program already resolved to its real path inside the image.
+    pub(crate) fn command_for(&self, bin: &Path, identity: Option<&Identity>) -> Command {
         let mut c = Command::new(&self.loader);
         c.arg("--library-path").arg(&self.libs);
         if let Some(id) = identity {
@@ -387,7 +403,7 @@ impl Image {
         if let Some(id) = identity {
             id.apply(&mut c);
         }
-        Ok(c)
+        c
     }
 
     /// The identity to run under: `None` when the invoking uid has a passwd entry (the old path, unchanged).

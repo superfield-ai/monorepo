@@ -82,6 +82,12 @@ pub(crate) struct SpecRecord {
     pub tcp_ports: Vec<u16>,
     #[serde(default)]
     pub weak_isolation_ok: bool,
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
+    #[serde(default)]
+    pub wrap: Vec<String>,
+    #[serde(default)]
+    pub host_read: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -131,6 +137,13 @@ impl From<&ServiceSpec> for SpecRecord {
                 .collect(),
             tcp_ports: s.tcp_ports.clone(),
             weak_isolation_ok: s.weak_isolation_ok,
+            entrypoint: s.entrypoint.clone(),
+            wrap: s.wrap.clone(),
+            host_read: s
+                .host_read
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
         }
     }
 }
@@ -141,6 +154,7 @@ impl SpecRecord {
             name: self.name.clone(),
             image: Digest::parse(&self.image)?,
             args: self.args.clone(),
+            entrypoint: self.entrypoint.clone(),
             env: self.env.clone(),
             limits: Limits {
                 memory_bytes: self.memory_bytes,
@@ -174,6 +188,8 @@ impl SpecRecord {
                 .collect(),
             tcp_ports: self.tcp_ports.clone(),
             weak_isolation_ok: self.weak_isolation_ok,
+            wrap: self.wrap.clone(),
+            host_read: self.host_read.iter().map(PathBuf::from).collect(),
         })
     }
 }

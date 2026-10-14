@@ -37,6 +37,9 @@ pub struct ServiceSpec {
     pub image: Digest,
     /// Replaces the image's `Cmd` when set. The image's `Entrypoint` is kept.
     pub args: Option<Vec<String>>,
+    /// Replaces the image's `Entrypoint` when set, and the image's `Cmd` is dropped unless `args` is also set (the
+    /// way `docker run --entrypoint` works). The program runs with the image's own loader on the unprivileged tier.
+    pub entrypoint: Option<Vec<String>>,
     /// Added to the image's environment, replacing a variable of the same name.
     pub env: Vec<(String, String)>,
     pub limits: Limits,
@@ -56,6 +59,14 @@ pub struct ServiceSpec {
     /// Accept weak isolation. The unprivileged tier has no network, user, or PID namespace, so it refuses a spec
     /// that asks for a private network or another user unless this is set. The other tiers ignore it.
     pub weak_isolation_ok: bool,
+    /// Programs of the image (paths inside it) that another program of the image starts through a shell, like
+    /// `postgres` under `initdb`. The unprivileged tier replaces each with a script that runs it under the image's
+    /// loader, and lets the shell and the host loader run. The other tiers ignore it.
+    pub wrap: Vec<String>,
+    /// Host paths the service may read. With no mount namespace, a program that opens a fixed absolute path (the
+    /// time zone database at `/usr/share/zoneinfo`) reads the host's. The unprivileged tier lets the service read
+    /// exactly these and nothing else of the host. The other tiers ignore it.
+    pub host_read: Vec<PathBuf>,
 }
 
 impl ServiceSpec {
@@ -64,6 +75,7 @@ impl ServiceSpec {
             name: name.to_string(),
             image,
             args: None,
+            entrypoint: None,
             env: Vec::new(),
             limits: Limits::default(),
             network: Network::Private,
@@ -74,6 +86,8 @@ impl ServiceSpec {
             mounts: Vec::new(),
             tcp_ports: Vec::new(),
             weak_isolation_ok: false,
+            wrap: Vec::new(),
+            host_read: Vec::new(),
         }
     }
 }
@@ -374,6 +388,11 @@ impl Runtime {
             if Some(id.as_str()) == keep || !belongs(name, &id) || !e.path().is_dir() {
                 continue;
             }
+            // The unprivileged tier's cgroups are children of the user's one delegated cgroup, which every
+            // runtime root of the user shares. Another root's service of the same name and image is not ours.
+            if self.tier == Tier::Unprivileged && !self.root.join("containers").join(&id).is_dir() {
+                continue;
+            }
             let cg = Cgroup::existing(e.path());
             cg.kill();
             let _ = cg.remove();
@@ -424,6 +443,7 @@ impl Runtime {
                 hostname: spec.name.clone(),
                 image: &image,
                 args: spec.args.clone(),
+                entrypoint: spec.entrypoint.clone(),
                 env: spec.env.clone(),
                 limits: spec.limits,
                 network: spec.network,

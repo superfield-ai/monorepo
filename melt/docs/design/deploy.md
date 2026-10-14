@@ -51,6 +51,45 @@ services: # rolled out in order
 - A variable whose name ends in `PASSWORD`, `PASSWD`, `TOKEN`, `SECRET`, `PRIVATE_KEY`, `API_KEY`, or `MASTER_KEY` is refused in `env`. A secret never travels in an environment variable. A `_FILE` variable names the path of a mounted secret, and the program reads it. Platform reads `PLATFORM_TOKEN_FILE` and `PLATFORM_DB_PASSWORD_FILE`. Postgres reads `POSTGRES_PASSWORD_FILE`.
 - A volume is a host directory at `<root>/volumes/<service>/<name>`, read-write, mode 0700, owned by the service's user. It survives every release.
 
+## Running a program of the image: Postgres as a plain process
+
+Built by `melt-deploy-postgres-workload`. Tests: `crates/melt-cli/tests/deploy_postgres.rs`, with the pinned `testpg` image, as an ordinary user.
+
+- `entrypoint: [program, ..]` replaces the image's entrypoint (the Docker `--entrypoint`). The image's own command is dropped unless `args` is given. On the unprivileged tier the program runs with the image's own loader.
+- `wrap: [path, ..]` names programs of the image that another program of the image starts through a shell, like `postgres` under `initdb`. The unprivileged tier replaces each with a script that runs it under the image's loader (the code `testpg` uses, `plain::Image::wrap`). The service may then run the host's `/bin/sh` and read `/bin`, `/usr`, `/lib`, `/lib64`.
+- `host_read: [path, ..]` names host paths the workload may read on the unprivileged tier, for a program that opens a fixed absolute path. Postgres needs `/usr/share/zoneinfo`. Nothing else of the host is readable except `/etc/passwd`, `/etc/group`, and `/etc/nsswitch.conf`, which a program reads to look up its own user. A uid with no passwd entry is served by the image's `libnss_wrapper.so` (preloaded, with the entry and the wrapped programs), the same way `testpg` does it.
+- Jobs only: `volumes_of: <service>` puts the job's volumes in that service's volume directory, so a job and a service share one. `skip_if_exists: <path>` names a file inside one of the job's volumes. The job is skipped when the file exists, which makes a one-shot setup run once: `melt deploy` prints `job initdb: skipped, <host path> exists`.
+- There is no mount namespace on the unprivileged tier, so a mount target is not a real path. Every argument and environment value that is a mount target or an image volume path, or `name=<such a path>`, is rewritten to the host directory that backs it (`-D /var/lib/postgresql/data`, `--pwfile=/run/secrets/pw`). Other tiers have the real path and do not rewrite.
+- A run that changes `entrypoint`, `wrap`, or `host_read` changes the service's fingerprint. A spec without them keeps its old fingerprint.
+
+```yaml
+release: db-1
+runtime: { root: /home/me/melt, cgroup: /sys/fs/cgroup/melt }
+jobs:
+  - name: initdb
+    image: registry-1.docker.io/library/postgres:16@sha256:<64 hex>
+    entrypoint: [/usr/lib/postgresql/16/bin/initdb]
+    args: [-D, /var/lib/postgresql/data, -U, postgres, --auth=scram-sha-256, -E, UTF8, --locale=C, '--pwfile=/run/secrets/pgpass']
+    wrap: [/usr/lib/postgresql/16/bin/postgres]
+    host_read: [/usr/share/zoneinfo]
+    network: host
+    volumes_of: postgres
+    volumes: { data: /var/lib/postgresql/data }
+    skip_if_exists: /var/lib/postgresql/data/PG_VERSION
+    secrets: { pgpass: /home/me/melt-secrets/pgpass }
+services:
+  - name: postgres
+    image: registry-1.docker.io/library/postgres:16@sha256:<64 hex>
+    entrypoint: [/usr/lib/postgresql/16/bin/postgres]
+    args: [-D, /var/lib/postgresql/data, -c, listen_addresses=127.0.0.1, -p, '5432', -c, unix_socket_directories=, -c, dynamic_shared_memory_type=mmap]
+    host_read: [/usr/share/zoneinfo]
+    network: host
+    volumes: { data: /var/lib/postgresql/data }
+    health: { kind: tcp, port: 5432, deadline_secs: 120 }
+```
+
+Limits found by the test. The TCP probe is healthy when the port accepts, a moment before the server accepts queries (`57P03`), so a client retries. `dynamic_shared_memory_type=mmap` and `unix_socket_directories=` keep Postgres off `/dev/shm` and a socket directory that Landlock does not allow. The job runs again whenever any service changed, so `skip_if_exists` is what keeps `initdb` from running twice.
+
 ## One run
 
 1. Parse and check the spec. Open the runtime. Make sure every image is in its store, verified by digest: imported from its `layout`, or pulled from its registry over TLS that trusts the host's CA bundle (`SSL_CERT_FILE` or the usual paths).
