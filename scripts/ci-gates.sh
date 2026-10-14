@@ -143,9 +143,10 @@ if [ "$mode" != "docs" ]; then
   # A test that runs `cargo build -p NAME` depends on NAME without a Cargo edge. The package declares it under
   # [package.metadata.ci] builds, and the affected-packages choice (ci/select-packages.sh) reads that.
   python3 ci/affected-packages.py --selftest
-  cargo metadata --format-version 1 >"${TMPDIR:-$HOME/tmp}/ci-metadata.json"
-  python3 ci/affected-packages.py --metadata "${TMPDIR:-$HOME/tmp}/ci-metadata.json" --check-builds
-  rm -f "${TMPDIR:-$HOME/tmp}/ci-metadata.json"
+  edges_meta=$(mktemp)
+  cargo metadata --format-version 1 >"$edges_meta"
+  python3 ci/affected-packages.py --metadata "$edges_meta" --check-builds
+  rm -f "$edges_meta"
 fi
 
 step "seccomp profile"
