@@ -1933,13 +1933,16 @@ fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
     let (mut client, server_side) = UnixStream::pair().unwrap();
     let roots_for_server = scratch_roots("disconnect-v1");
     let roots_for_assert = roots_for_server.clone();
-    let handle = std::thread::spawn(move || {
-        handle_connection(
+    // The handler reports its return over a channel: the event waited for.
+    let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = handle_connection(
             server_side,
             &node_grants(vec![]),
             &roots_for_server,
             &GateContext::default(),
-        )
+        );
+        let _ = returned_tx.send(result);
     });
 
     let run_id = format!("disconnect-run-{}", std::process::id());
@@ -1960,30 +1963,28 @@ fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
     // is in, while the server is still running `sleep 2` in the container.
     drop(client);
 
-    // The run must still reach completion: the ledger records exit 0 for the
-    // full command, well after the disconnect happened.
+    // Event awaited: `handle_connection` returning. It records the ledger
+    // line before it writes the response, so once it has returned the
+    // ledger is final. The 600 s cap only keeps a wedged handler from
+    // hanging the suite; nothing here asserts how fast a container runs.
+    let server_result = returned_rx.recv_timeout(Duration::from_secs(600)).expect(
+        "timed out after 600s waiting for handle_connection to return after the disconnected run",
+    );
+
+    // The run completed: the ledger records exit 0 after the disconnect.
     let ledger_path = roots_for_assert.log_root.join("runs.jsonl");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(&ledger_path) {
-            if text.contains(&run_id) {
-                assert!(
-                    text.contains("\"exit_code\":0"),
-                    "the disconnected run must complete successfully in v1 (amended contract): {text}"
-                );
-                break;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the disconnected run never reached the ledger"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let text = std::fs::read_to_string(&ledger_path).unwrap_or_default();
+    let line = text
+        .lines()
+        .find(|l| l.contains(&run_id))
+        .unwrap_or_else(|| panic!("the disconnected run never reached the ledger: {text}"));
+    assert!(
+        line.contains("\"exit_code\":0"),
+        "the disconnected run must complete successfully in v1 (amended contract): {line}"
+    );
 
     // The server's own side: the response write to the dead caller fails —
     // discovered only after the run finished and was recorded.
-    let server_result = handle.join().unwrap();
     let err = server_result.unwrap_err();
     assert!(
         matches!(
