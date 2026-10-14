@@ -6,11 +6,12 @@
 //! current tips and recomputes it otherwise, then prints every term with its
 //! three sides decoded (UTF-8, or base64 when the blob is not text).
 //!
-//! `resolve` writes the resolved file as a blob, records it under
-//! `refs/notes/sharp/resolutions` for the term id, appends a resolution
+//! `resolve` writes the resolved file as a blob, appends a resolution
 //! changeset (`resolve <term>`) to the branch through `changeset.rs`, moves
-//! the branch by compare-and-swap, logs the move, recomputes the projection
-//! and prints the new status. The term is found by scanning the stored
+//! the branch by compare-and-swap, logs the move, then records the blob under
+//! `refs/notes/sharp/resolutions` for the term id, recomputes the projection
+//! and prints the new status. The memo follows the branch move so a lost
+//! compare-and-swap (exit 3) leaves no memo that no changeset backs. The term is found by scanning the stored
 //! projections; `--branch` picks one when several hold the same term.
 
 use clap::{Arg, ArgMatches, Command};
@@ -130,9 +131,11 @@ pub fn resolve_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpErro
         .or_else(|| term.theirs_mode.clone())
         .unwrap_or_else(|| "100644".into());
 
-    // 1. the resolved blob and its memo
+    // 1. the resolved blob. Its memo is written only after the resolution
+    //    changeset is on the branch (step 3): a memo must be rebuildable from
+    //    the resolution changesets (§6.1), so a `resolve` that loses the
+    //    branch compare-and-swap leaves no memo behind.
     let blob = gitlib::write_blob(repo, &bytes)?;
-    projection::memo_set(repo, &term.term, blob, &mode)?;
 
     // 2. the resolution changeset on the branch
     let branch_ref = projection::full_ref(&branch);
@@ -173,8 +176,11 @@ pub fn resolve_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpErro
         Err(e) => return Err(e),
     };
 
-    // 3. the branch now carries the resolution on its side: memo that term too,
-    //    so the recompute meets it as resolved rather than as a new dilemma.
+    // 3. the branch carries the resolution: memo the term, so every later
+    //    projection meeting the same three blobs applies it (§6.1). The branch
+    //    now holds the resolved blob on its side: memo that term too, so the
+    //    recompute meets it as resolved rather than as a new dilemma.
+    projection::memo_set(repo, &term.term, blob, &mode)?;
     let own_term = projection::term_id(term.base, Some(blob), term.theirs);
     if own_term != term.term {
         projection::memo_set(repo, &own_term, blob, &mode)?;
