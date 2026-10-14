@@ -523,6 +523,61 @@ pub fn delete_ref_cas(repo: &Repo, refname: &str, expected: ObjectId) -> Result<
     }
 }
 
+/// One ref change inside a multi-ref transaction (§8.1 `undo`). `expected`
+/// of `None` requires the ref to be absent; `new` of `None` deletes it.
+#[derive(Debug, Clone)]
+pub struct RefChange {
+    pub name: String,
+    pub expected: Option<ObjectId>,
+    pub new: Option<ObjectId>,
+}
+
+/// Apply every change in one ref transaction: each ref is locked and checked
+/// against its expected value, then all are written, or none is. A ref may
+/// appear once. On a mismatch returns [`SharpError::RefCasFailed`] naming the
+/// first ref whose current value differs from what was expected.
+pub fn update_refs_cas(repo: &Repo, changes: &[RefChange], log: &str) -> Result<(), SharpError> {
+    let mut edits = Vec::with_capacity(changes.len());
+    for c in changes {
+        let expected = match c.expected {
+            Some(id) => PreviousValue::MustExistAndMatch(Target::Object(id.0)),
+            None => PreviousValue::MustNotExist,
+        };
+        let change = match c.new {
+            Some(id) => Change::Update {
+                log: LogChange {
+                    mode: RefLog::AndReference,
+                    force_create_reflog: true,
+                    message: BString::from(format!("sharp: {log}")),
+                },
+                expected,
+                new: Target::Object(id.0),
+            },
+            None => Change::Delete {
+                expected,
+                log: RefLog::AndReference,
+            },
+        };
+        edits.push(RefEdit {
+            change,
+            name: full_name(&c.name)?,
+            deref: false,
+        });
+    }
+    match repo.inner.edit_references(edits) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            for c in changes {
+                let observed = ref_target(repo, &c.name).ok().flatten();
+                if observed != c.expected {
+                    return Err(cas_error(repo, &c.name, c.expected, &e));
+                }
+            }
+            Err(g(e))
+        }
+    }
+}
+
 fn cas_error<E: std::fmt::Display>(
     repo: &Repo,
     refname: &str,
