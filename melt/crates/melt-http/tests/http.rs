@@ -375,3 +375,82 @@ fn bad_pem_is_rejected() {
     assert!(TlsConfig::from_pem(b"not pem", b"not pem").is_err());
     let _ = full("unused");
 }
+
+#[tokio::test]
+async fn wrong_role_gets_403_and_the_handler_never_runs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let router = Router::new()
+        .post("/policy", move |_| {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                text(StatusCode::OK, "changed")
+            }
+        })
+        .require("policy:edit")
+        .get("/open", |_| async { text(StatusCode::OK, "open") });
+    let srv = start(Server::new(router).layer(melt_http::cookie_roles("roles"))).await;
+    let post = |extra: &'static str| async move {
+        let s = TcpStream::connect(srv.addr).await.unwrap();
+        let req = format!(
+            "POST /policy HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 0\r\n{extra}\r\n"
+        );
+        exchange(s, req.as_bytes()).await
+    };
+    assert_eq!(post("").await.status, 403);
+    assert_eq!(post("Cookie: roles=viewer,auditor\r\n").await.status, 403);
+    assert_eq!(post("Cookie: other=policy:edit\r\n").await.status, 403);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let ok = post("Cookie: x=1; roles=viewer,policy:edit\r\n").await;
+    assert_eq!(
+        (ok.status, ok.body.as_slice()),
+        (200, b"changed".as_slice())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(get(srv.addr, "/open", "").await.status, 200);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn set_cookie_is_hardened_and_round_trips_over_the_wire() {
+    use melt_http::{parse_cookies, SetCookie};
+    let router = Router::new()
+        .get("/switch/:role", |req| async move {
+            let mut res = text(StatusCode::OK, "switched");
+            SetCookie::new("roles", req.param("role").unwrap())
+                .unwrap()
+                .apply(&mut res);
+            res
+        })
+        .get("/whoami", |req| async move {
+            text(StatusCode::OK, &req.cookie("roles").unwrap_or_default())
+        });
+    let srv = start(Server::new(router)).await;
+    let r = get(srv.addr, "/switch/editor", "").await;
+    let sc = r.header("set-cookie").expect("set-cookie");
+    assert_eq!(
+        sc,
+        "roles=editor; Path=/; HttpOnly; Secure; SameSite=Strict"
+    );
+    let pair = sc.split(';').next().unwrap();
+    let r = get(srv.addr, "/whoami", &format!("Cookie: a=b; {pair}\r\n")).await;
+    assert_eq!(r.body, b"editor");
+
+    assert_eq!(
+        parse_cookies("a=1; b=\"two\"; junk; =x; c=3=4"),
+        vec![
+            ("a".into(), "1".into()),
+            ("b".into(), "two".into()),
+            ("c".into(), "3=4".into())
+        ]
+    );
+    assert!(SetCookie::new("r", "x; Domain=evil").is_none());
+    assert!(SetCookie::new("r", "a\r\nSet-Cookie: b=c").is_none());
+    assert!(SetCookie::new("a=b", "x").is_none());
+    assert!(SetCookie::clear("roles")
+        .unwrap()
+        .to_header_value()
+        .ends_with("Max-Age=0"));
+    srv.stop().await;
+}

@@ -9,6 +9,7 @@
 //! response, as git smart HTTP needs.
 
 mod client;
+mod cookie;
 mod middleware;
 mod router;
 mod server;
@@ -24,6 +25,7 @@ pub use http::{header, Method, StatusCode};
 pub use hyper::body::Incoming;
 
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
+pub use cookie::{cookie_roles, parse_cookies, SetCookie};
 pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
 pub use router::Router;
 pub use server::{
@@ -72,6 +74,9 @@ pub struct Ctx {
     pub peer: Option<SocketAddr>,
     /// Set by `bearer_auth` after the token verifies.
     pub claims: Option<melt_auth::token::Claims>,
+    /// Roles of the caller. Filled by `cookie_roles`, empty otherwise. Routes tagged with
+    /// `Router::require` need their permission here.
+    pub roles: Vec<String>,
     pub params: Vec<(String, String)>,
 }
 
