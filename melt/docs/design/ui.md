@@ -20,7 +20,7 @@ Each node names its kind in the `kind` field. Containers hold `children`.
 | `section` | `title`, `children` |
 | `table` | `id`, `columns` (`id`, `label`, `sortable`, `filterable`), `rows` (`id`, `cells`), optional `sort` (`column`, `dir`), `filters` (`column`, `value`) |
 | `list` | `items` (`id`, `text`) |
-| `timeline_entry` | `at`, `actor`, `title`, optional `detail` |
+| `timeline_entry` | `id`, `at`, `actor`, `title`, optional `detail` |
 | `key_value` | `entries` (`label`, `value`) |
 | `banner` | `tone` (`info`, `warning`, `error`), `text` |
 | `form` | `id`, `fields` (`id`, `label`, `kind`, `required`, `value`), `submit_label` |
@@ -32,6 +32,8 @@ Each node names its kind in the `kind` field. Containers hold `children`.
 A field `kind` is an object with a `type`: `{"type":"text"}`, `{"type":"select","options":[...]}` or `{"type":"date"}`. An absent `kind` means `text`, and a text kind is not written. A date value is `YYYY-MM-DD` or empty. A select value is empty or one of its options. A reader refuses an unknown field type, a select with no options or a value outside them, and a tabs node whose `selected` is not a tab.
 
 Every table row and every list item carries a stable `id`. The id names the row or item whatever the sort, filter, or display order, so a client opens a case by id. A reader refuses a row or item without an id, with an empty id, or with an id repeated inside its table or list. The old shapes (`rows` as arrays of strings, `items` as strings) are refused.
+
+Every `timeline_entry` carries a stable `id` too. A timeline is the `timeline_entry` siblings of one parent `screen` or `section`. Ids must be non-empty and unique among those siblings. The same id under a different parent is allowed. A reader refuses a missing, empty, or repeated id. This stays within wire version 2 because version 2 has not shipped.
 
 A view has exactly one primary action. `validate_primary_action` in `melt-ui` refuses a tree with none or with more than one `action_button` whose `primary` is true. The server runs it before it sends a screen. Reading a message does not run it, since a fragment may carry no primary action.
 

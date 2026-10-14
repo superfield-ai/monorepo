@@ -100,6 +100,7 @@ fn case_detail() -> Node {
             Node::Section {
                 title: s("History"),
                 children: vec![Node::TimelineEntry {
+                    id: s("evt-1"),
                     at: s("2026-10-13"),
                     actor: s("system"),
                     title: s("Case opened"),
@@ -375,4 +376,59 @@ fn rows_and_items_without_a_usable_id_are_refused() {
     refused("{\"kind\":\"list\",\"items\":[\"x\"]}");
     refused("{\"kind\":\"list\",\"items\":[{\"id\":\"\",\"text\":\"x\"}]}");
     refused("{\"kind\":\"list\",\"items\":[{\"id\":\"a\",\"text\":\"x\"},{\"id\":\"a\",\"text\":\"y\"}]}");
+}
+
+fn entry(id: &str, title: &str) -> Node {
+    Node::TimelineEntry {
+        id: s(id),
+        at: s("2026-10-13"),
+        actor: s("system"),
+        title: s(title),
+        detail: s(""),
+    }
+}
+
+#[test]
+fn timeline_ids_round_trip_and_follow_their_entry_on_reorder() {
+    let a = screen(vec![entry("e1", "first"), entry("e2", "second")]);
+    let b = screen(vec![entry("e2", "second"), entry("e1", "first")]);
+    for node in [&a, &b] {
+        let json = WireMessage::new(node.clone()).to_json();
+        assert_eq!(&WireMessage::from_json(&json).unwrap().root, node);
+    }
+    let Node::Screen { children, .. } = WireMessage::from_json(&WireMessage::new(b).to_json())
+        .unwrap()
+        .root
+    else {
+        panic!("not a screen")
+    };
+    assert!(
+        matches!(&children[0], Node::TimelineEntry { id, title, .. } if id == "e2" && title == "second")
+    );
+}
+
+#[test]
+fn timeline_entries_without_a_usable_id_are_refused() {
+    let e = |id: &str| {
+        format!("{{\"kind\":\"timeline_entry\",{id}\"at\":\"a\",\"actor\":\"b\",\"title\":\"c\"}}")
+    };
+    let screen =
+        |kids: &str| format!("{{\"kind\":\"screen\",\"title\":\"t\",\"children\":[{kids}]}}");
+    refused(&screen(&e("")));
+    refused(&screen(&e("\"id\":\"\",")));
+    refused(&screen(&format!(
+        "{},{}",
+        e("\"id\":\"x\","),
+        e("\"id\":\"x\",")
+    )));
+    // The same id under different parents is allowed.
+    let ok = format!(
+        "{{\"version\":{WIRE_VERSION},\"root\":{}}}",
+        screen(&format!(
+            "{{\"kind\":\"section\",\"title\":\"s\",\"children\":[{}]}},{}",
+            e("\"id\":\"x\","),
+            e("\"id\":\"x\",")
+        ))
+    );
+    assert!(WireMessage::from_json(&ok).is_ok());
 }

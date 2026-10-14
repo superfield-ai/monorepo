@@ -140,6 +140,7 @@ pub enum Node {
         items: Vec<ListItem>,
     },
     TimelineEntry {
+        id: String,
         at: String,
         actor: String,
         title: String,
@@ -248,10 +249,18 @@ fn check_ids<'a>(what: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), S
 
 impl Node {
     /// Checks the rules serde cannot: a tabs node has a selected tab, a select has options, row and item ids are
-    /// non-empty and unique within their table or list.
+    /// non-empty and unique within their table or list, and timeline entry ids are
+    /// non-empty and unique among the timeline entries of one parent container.
     fn check_shape(&self) -> Result<(), String> {
         match self {
             Node::Screen { children, .. } | Node::Section { children, .. } => {
+                check_ids(
+                    "timeline entry",
+                    children.iter().filter_map(|c| match c {
+                        Node::TimelineEntry { id, .. } => Some(id.as_str()),
+                        _ => None,
+                    }),
+                )?;
                 children.iter().try_for_each(Node::check_shape)
             }
             Node::Table { id, rows, .. } => check_ids(
