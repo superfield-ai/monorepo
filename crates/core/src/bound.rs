@@ -148,6 +148,8 @@ pub struct RanStep {
     pub failed_command: Option<String>,
     /// The cache partitions flowd served this step from, `<name>=<dir>`.
     pub cache_partitions: Vec<String>,
+    /// The backend and job uid/gid flowd reported; `None` from an older flowd.
+    pub sandbox: Option<crate::ci_backend::SandboxRecord>,
 }
 
 /// A policy refusal — `docs/technical/daemon.md` §4's `refused` response.
@@ -302,6 +304,10 @@ pub mod wire {
             /// (relative to the cache root) the step was served from.
             #[serde(default)]
             cache_partitions: Vec<String>,
+            /// `flowd-ci-sandbox-without-docker`: the backend and job uid/gid
+            /// the step ran under. Absent from an older flowd.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            sandbox: Option<crate::ci_backend::SandboxRecord>,
         },
         /// §4, unchanged.
         Error { error_kind: String, message: String },
@@ -785,6 +791,7 @@ pub fn run_step(
             container_bytes,
             failed_command,
             cache_partitions,
+            sandbox,
         } => Ok(RanStep {
             exit_code,
             stdout,
@@ -793,6 +800,7 @@ pub fn run_step(
             container_bytes,
             failed_command,
             cache_partitions,
+            sandbox,
         }),
         wire::RunStepResponse::WouldRun { .. } => Err(BoundError::Protocol(
             "flowd answered would_run to a request that did not set dry_run".to_string(),
@@ -1183,6 +1191,11 @@ mod tests {
                 container_bytes: Some(1024),
                 failed_command: None,
                 cache_partitions: Vec::new(),
+                sandbox: Some(crate::ci_backend::SandboxRecord {
+                    backend: "docker".to_string(),
+                    uid: 1003,
+                    gid: 1003,
+                }),
             }
         });
         let sandbox = SandboxConfig {
@@ -1201,6 +1214,11 @@ mod tests {
         assert_eq!(ran.stdout, "hi");
         assert_eq!(ran.duration_ms, 42);
         assert_eq!(ran.container_bytes, Some(1024));
+        let tier = ran.sandbox.expect("flowd's tier reaches the caller");
+        assert_eq!(
+            (tier.backend.as_str(), tier.uid, tier.gid),
+            ("docker", 1003, 1003)
+        );
         handle.join().unwrap();
     }
 
@@ -1368,6 +1386,7 @@ mod tests {
             container_bytes: None,
             failed_command: None,
             cache_partitions: Vec::new(),
+            sandbox: None,
         });
         let sandbox = SandboxConfig {
             image: "ci:1".to_string(),

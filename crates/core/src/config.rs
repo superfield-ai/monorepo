@@ -385,6 +385,23 @@ impl ProjectConfig {
                 crate::ci_backend::refuse_nested(&step.capabilities).map_err(at)?;
             }
             crate::ci_backend::refuse_privileged_args(&self.ci.docker_args).map_err(at)?;
+            // A registry image is pinned in this file or refused here; a
+            // `dockerfile:` spec's FROM lines are checked when a run reads it.
+            let image = if self.ci.image.is_empty() {
+                &self.sandbox.image
+            } else {
+                &self.ci.image
+            };
+            if !image.starts_with("dockerfile:") {
+                crate::ci_backend::refuse_unpinned_image(image, |_| None).map_err(at)?;
+            }
+        } else if let Some(warning) = crate::ci_backend::undeclared_privilege_warning(
+            file,
+            std::iter::once(self.ci.capabilities.as_slice())
+                .chain(self.ci.workflow.iter().map(|s| s.capabilities.as_slice())),
+            &self.ci.docker_args,
+        ) {
+            eprintln!("{warning}");
         }
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;

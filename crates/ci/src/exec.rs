@@ -769,11 +769,19 @@ fn run_confined(
         Err(_) => cache::EphemeralDirs::default(),
     };
     let cfg = &cfg;
-    let (confined, tier) =
-        match confine_for_backend(cfg, &workdir, &mount, &git_mounts, &run_label, &args) {
-            Ok((wrapped, tier)) => (Ok(wrapped), Some(tier)),
-            Err(why) => (Err(why), None),
-        };
+    let (confined, tier) = match forge_sandbox::backend::confine_ci(
+        cfg,
+        &workdir,
+        &mount,
+        &git_mounts,
+        &run_label,
+        "sh",
+        &args,
+        backend_probe(),
+    ) {
+        Ok((wrapped, tier)) => (Ok(wrapped), Some(tier)),
+        Err(why) => (Err(why), None),
+    };
     match confined {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -830,58 +838,24 @@ fn run_confined(
     }
 }
 
-/// The confined `sh` invocation for one CI command, and the tier it runs as.
-///
-/// A project that declared `ci.sandbox`/`ci.require` goes through
-/// `forge_sandbox::backend` (`flowd-ci-sandbox-without-docker`): the one
-/// declared backend is probed, never a later one, and the argv is the
-/// unprivileged read-only one. A project that declared neither keeps the
-/// pre-backend argv, and records docker with the uid it starts as: the
-/// mounted directory's owner, or 0 for a `nested_containers` run, whose
-/// image starts as root.
-fn confine_for_backend(
-    cfg: &SandboxConfig,
-    workdir: &Path,
-    mount: &forge_sandbox::StableMount,
-    git_mounts: &[String],
-    run_label: &str,
-    args: &[String],
-) -> Result<((String, Vec<String>), forge_sandbox::backend::SandboxTier), String> {
-    use forge_sandbox::backend::{self, CiBackend, SandboxTier};
-    if forge_core::ci_backend::is_declared(&cfg.ci_sandbox, &cfg.ci_require) {
-        let backend = backend::select_backend(&cfg.ci_sandbox, &cfg.ci_require, backend_probe())?;
-        if backend != CiBackend::Docker {
-            return Err(backend::missing_message(backend));
-        }
-        let mut volumes = vec![mount.volume.clone()];
-        volumes.extend(git_mounts.iter().cloned());
-        let (wrapper, tier) = backend::ci_docker_argv(
-            cfg,
-            workdir,
-            &mount.container_dir,
-            &volumes,
-            Some(run_label),
-        )?;
-        return Ok((forge_sandbox::apply_sandbox(&wrapper, "sh", args)?, tier));
+/// `ci.sandbox` and `ci.require` as `.forgectl.yaml` states them at `sha`.
+/// No file at that commit is an undeclared project. A file that does not
+/// parse is refused: its declaration cannot be known.
+pub(crate) fn committed_ci_sandbox(repo: &str, sha: &str) -> Result<(Vec<String>, String), String> {
+    let shown = forge_git::run_in(
+        "git",
+        &["show", &format!("{sha}:.forgectl.yaml")],
+        Some(repo),
+    );
+    if !shown.exit_ok {
+        return Ok((Vec::new(), String::new()));
     }
-    let wrapped =
-        forge_sandbox::confine_retained_in(cfg, workdir, mount, git_mounts, run_label, "sh", args)?;
-    let (uid, gid) = if cfg.nested_containers {
-        (0, 0)
-    } else {
-        forge_sandbox::owner_of_path(workdir)?
-    };
-    Ok((
-        wrapped,
-        SandboxTier {
-            backend: CiBackend::Docker,
-            uid,
-            gid,
-        },
-    ))
+    let project = forge_core::config::ProjectConfig::parse(&shown.stdout)
+        .map_err(|why| format!(".forgectl.yaml at {sha}: {why}"))?;
+    Ok((project.ci.sandbox, project.ci.require))
 }
 
-/// The backend probe [`confine_for_backend`] uses. Tests swap it so a
+/// The backend probe [`run_confined`] hands `forge_sandbox::backend::confine_ci`. Tests swap it so a
 /// refusal can be proven without uninstalling docker.
 #[cfg(not(test))]
 fn backend_probe() -> fn(forge_sandbox::backend::CiBackend) -> bool {
@@ -1153,6 +1127,7 @@ impl RunExecutor {
                     container_disk_bytes: ran.container_bytes,
                     disk_bytes: ran.container_bytes,
                     cache_partitions: ran.cache_partitions,
+                    sandbox: ran.sandbox,
                     ..RunCost::default()
                 },
                 failed_command: ran.failed_command,
@@ -1775,9 +1750,27 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         docker_args.push("-e".to_string());
         docker_args.push(format!("FORGE_GIT_COMMIT_OVERRIDE={}", sha));
     }
+    // `flowd-ci-sandbox-without-docker`: the backend declaration is the
+    // one committed at `request.sha`, read before any worktree or log exists
+    // so a missing backend is refused first. flowd probes it again when it
+    // spawns.
+    let (ci_sandbox, ci_require) = committed_ci_sandbox(repo, request.sha)?;
+    if forge_core::ci_backend::is_declared(&ci_sandbox, &ci_require) {
+        forge_sandbox::backend::select_backend(&ci_sandbox, &ci_require, backend_probe())?;
+        forge_core::ci_backend::refuse_unpinned_image(&image, |path| {
+            let shown = forge_git::run_in(
+                "git",
+                &["show", &format!("{}:{path}", request.sha)],
+                Some(repo),
+            );
+            shown.exit_ok.then_some(shown.stdout)
+        })?;
+    }
     let sandbox = SandboxConfig {
         image: image.clone(),
         docker_args,
+        ci_sandbox,
+        ci_require,
         ..SandboxConfig::default()
     };
 

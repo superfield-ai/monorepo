@@ -60,6 +60,9 @@ pub struct SpawnResult {
     pub duration_ms: u64,
     pub container_bytes: Option<u64>,
     pub failed_command: Option<String>,
+    /// The CI backend and the job uid/gid (`flowd-ci-sandbox-without-docker`),
+    /// from `forge_sandbox::backend::confine_ci`.
+    pub sandbox: Option<forge_core::ci_backend::SandboxRecord>,
     /// Retained output reached `max_output_bytes`: the container was
     /// stopped (`execution-profiles-limits`: output exhaustion stops
     /// execution) and whatever it would have printed next was never read.
@@ -118,6 +121,7 @@ pub fn run_step_commands(
     let mut stdout = String::new();
     let mut stderr = String::new();
     let mut container_bytes: Option<u64> = None;
+    let mut tier: Option<forge_core::ci_backend::SandboxRecord> = None;
 
     if request.commands.is_empty() {
         return Ok(SpawnResult {
@@ -127,6 +131,7 @@ pub fn run_step_commands(
             duration_ms: 0,
             container_bytes: None,
             failed_command: None,
+            sandbox: None,
             output_exhausted: false,
         });
     }
@@ -140,7 +145,7 @@ pub fn run_step_commands(
         sandbox_with_env
             .docker_args
             .push(crate::reconcile::instance_label());
-        let (program, argv) = forge_sandbox::confine_retained_in(
+        let ((program, argv), ran_as) = forge_sandbox::backend::confine_ci(
             &sandbox_with_env,
             workdir,
             &mount,
@@ -148,7 +153,9 @@ pub fn run_step_commands(
             label,
             "sh",
             &["-c".to_string(), command.clone()],
+            forge_sandbox::backend::backend_available,
         )?;
+        tier = Some(ran_as.record());
 
         let mut child = Command::new(&program)
             .args(&argv)
@@ -225,6 +232,7 @@ pub fn run_step_commands(
                 duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 container_bytes,
                 failed_command: Some(command.clone()),
+                sandbox: tier,
                 output_exhausted,
             });
         }
@@ -237,6 +245,7 @@ pub fn run_step_commands(
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         container_bytes,
         failed_command: None,
+        sandbox: tier,
         output_exhausted: false,
     })
 }
@@ -810,5 +819,79 @@ mod tests {
             ])
             .output();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `flowd-ci-sandbox-without-docker`: a run flowd executes itself goes
+    /// through `confine_ci` and reports its tier — backend docker and the
+    /// workspace owner's non-zero uid — and a declared project's root is
+    /// read-only inside flowd's container too.
+    #[test]
+    fn a_flowd_run_reports_its_backend_and_uid() {
+        if !docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let wt = std::env::temp_dir().join(format!("flowd-tier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wt);
+        std::fs::create_dir_all(&wt).unwrap();
+        let sandbox = forge_core::SandboxConfig {
+            image: "alpine:3".to_string(),
+            ci_sandbox: vec!["docker".to_string()],
+            ..forge_core::SandboxConfig::default()
+        };
+        let request = |commands: Vec<String>| RunStepRequest {
+            protocol: 1,
+            kind: "run_step".to_string(),
+            step_id: "tier".to_string(),
+            capabilities: Vec::new(),
+            secrets: Vec::new(),
+            sandbox: Some(sandbox.clone()),
+            commands,
+            workdir: wt.display().to_string(),
+            env: Vec::new(),
+            cache: Vec::new(),
+            cache_root: None,
+            run_id: "tier".to_string(),
+            project: String::new(),
+            sha: String::new(),
+            workflow_hash: String::new(),
+            workflow_source: String::new(),
+            group: String::new(),
+            dry_run: false,
+            session_token: None,
+        };
+        let ok = run_step_commands(
+            &request(vec!["id -u > uid.txt".to_string()]),
+            &sandbox,
+            &wt,
+            "flowd.run=tier",
+            1 << 20,
+        )
+        .expect("spawn");
+        assert_eq!(ok.exit_code, Some(0), "{}", ok.stderr);
+        let tier = ok.sandbox.expect("flowd names the tier it ran");
+        assert_eq!(tier.backend, "docker");
+        assert_ne!(tier.uid, 0);
+        let inside = std::fs::read_to_string(wt.join("uid.txt")).unwrap();
+        assert_eq!(inside.trim(), tier.uid.to_string());
+        let blocked = run_step_commands(
+            &request(vec!["touch /opt/outside".to_string()]),
+            &sandbox,
+            &wt,
+            "flowd.run=tier",
+            1 << 20,
+        )
+        .expect("spawn");
+        assert_ne!(blocked.exit_code, Some(0), "the root must be read-only");
+        let _ = Command::new("docker")
+            .args([
+                "container",
+                "prune",
+                "--force",
+                "--filter",
+                "label=flowd.run=tier",
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(&wt);
     }
 }

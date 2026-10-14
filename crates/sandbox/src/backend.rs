@@ -163,6 +163,63 @@ pub fn ci_docker_argv(
     ))
 }
 
+/// The confined invocation of `program args` for one CI command, and the
+/// tier it runs as. The one entry point both the forgectl executor
+/// (`forge_ci::exec::run_confined`) and flowd's spawn
+/// (`forge_flowd::spawn`) use, so a run flowd executes and a run forgectl
+/// executes record the same fact by the same rule.
+///
+/// A project that declared `ci.sandbox`/`ci.require` (carried on
+/// [`SandboxConfig::ci_sandbox`]/[`SandboxConfig::ci_require`]) gets the one
+/// declared backend, probed by `available` and never a later one, and the
+/// unprivileged read-only argv. A project that declared neither keeps the
+/// pre-backend argv and records docker with the uid it starts as: the
+/// mounted directory's owner, or 0 for a `nested_containers` run, whose
+/// image starts as root.
+#[allow(clippy::too_many_arguments)]
+pub fn confine_ci(
+    cfg: &SandboxConfig,
+    workdir: &Path,
+    mount: &crate::StableMount,
+    extra_volumes: &[String],
+    run_label: &str,
+    program: &str,
+    args: &[String],
+    available: impl Fn(CiBackend) -> bool,
+) -> Result<((String, Vec<String>), SandboxTier), String> {
+    if forge_core::ci_backend::is_declared(&cfg.ci_sandbox, &cfg.ci_require) {
+        let backend = select_backend(&cfg.ci_sandbox, &cfg.ci_require, available)?;
+        if backend != CiBackend::Docker {
+            return Err(missing_message(backend));
+        }
+        let mut volumes = vec![mount.volume.clone()];
+        volumes.extend(extra_volumes.iter().cloned());
+        let (wrapper, tier) = ci_docker_argv(
+            cfg,
+            workdir,
+            &mount.container_dir,
+            &volumes,
+            Some(run_label),
+        )?;
+        return Ok((crate::apply_sandbox(&wrapper, program, args)?, tier));
+    }
+    let wrapped =
+        crate::confine_retained_in(cfg, workdir, mount, extra_volumes, run_label, program, args)?;
+    let (uid, gid) = if cfg.nested_containers {
+        (0, 0)
+    } else {
+        crate::owner_of_path(workdir)?
+    };
+    Ok((
+        wrapped,
+        SandboxTier {
+            backend: CiBackend::Docker,
+            uid,
+            gid,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

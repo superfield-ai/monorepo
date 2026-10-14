@@ -694,7 +694,7 @@ pub(super) fn execute(
                         None => println!("  Branch: {} (not linked)", f.branch_name),
                     }
                     println!(
-                        "  CI: green={}{} collected={} executed={} (sha={}) profile={}",
+                        "  CI: green={}{} collected={} executed={} (sha={}) profile={} {}",
                         f.ci_checks_green,
                         if f.ci_interrupted {
                             " interrupted=true"
@@ -705,7 +705,8 @@ pub(super) fn execute(
                         f.ci_tests_executed,
                         f.ci_head_sha.as_deref().unwrap_or("none"),
                         forge_workflow::recorded_ci_profile(db, &id)
-                            .unwrap_or_else(|| "full".to_string())
+                            .unwrap_or_else(|| "full".to_string()),
+                        forge_workflow::recorded_ci_sandbox_label(db, &id)
                     );
                     if let Some(out) = forge_core::adopt::evidence_line(f) {
                         println!("  CI evidence: {}", out);

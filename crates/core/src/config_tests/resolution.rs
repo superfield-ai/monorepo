@@ -1390,6 +1390,8 @@ fn a_declared_ci_sandbox_refuses_privilege_at_load() {
         ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--privileged']\n", "--privileged"),
         ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--cap-add=SYS_ADMIN']\n", "--cap-add"),
         ("ci:\n  command: 'true'\n  sandbox: [podman]\n", "podman"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  image: 'alpine:3'\n", "pins its CI image by digest"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\nsandbox:\n  image: 'alpine'\n", "pins its CI image by digest"),
         ("ci:\n  command: 'true'\n  sandbox: [docker]\n  require: fastenv\n", "does not list"),
     ] {
         let err = ProjectConfig::parse(yaml).expect_err(yaml);

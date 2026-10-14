@@ -143,6 +143,99 @@ pub struct SandboxRecord {
     pub gid: u32,
 }
 
+/// The feature that makes the privilege refusal unconditional.
+pub const UNCONDITIONAL_FEATURE: &str = "ci-docker-test-lane";
+
+/// The load-time warning for a project that asks for privilege without
+/// declaring `ci.sandbox`/`ci.require`: the refusal is opt-in for now, so
+/// the request still runs, loudly. `None` when nothing privileged is asked.
+pub fn undeclared_privilege_warning<'a>(
+    file: &str,
+    capability_lists: impl IntoIterator<Item = &'a [String]>,
+    docker_args: &[String],
+) -> Option<String> {
+    let why = capability_lists
+        .into_iter()
+        .find_map(|caps| refuse_nested(caps).err())
+        .or_else(|| refuse_privileged_args(docker_args).err())?;
+    Some(format!(
+        "warning: {file} asks for CI privilege without declaring ci.sandbox, which blueprint \
+         ARCH-P-006 forbids: {why} It still runs today because the refusal is opt-in. It \
+         becomes unconditional when feature {UNCONDITIONAL_FEATURE} lands. Declare \
+         `ci.sandbox: [docker]` and drop the privilege to clear this warning."
+    ))
+}
+
+/// Whether `reference` names an image by content: `name@sha256:<64 hex>`.
+pub fn is_digest_pinned(reference: &str) -> bool {
+    match reference.rsplit_once("@sha256:") {
+        Some((name, hex)) => {
+            !name.is_empty() && hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
+fn unpinned(what: &str) -> String {
+    format!(
+        "CI sandbox refuses the image '{what}': a project that declares ci.sandbox pins its CI \
+         image by digest (name@sha256:<digest>), so the image a verdict names cannot move under \
+         it ({DESIGN_DOC})."
+    )
+}
+
+/// Refuse a declared project's CI image unless it is pinned by digest.
+///
+/// A registry reference must carry `@sha256:`. A `dockerfile:<path>[:ctx]`
+/// spec is built from committed source, so its own bytes are pinned by the
+/// commit; every base image its `FROM` lines pull must then be pinned by
+/// digest too. `read_dockerfile` returns the Dockerfile's text for a path.
+/// An empty spec is left to the "no CI image configured" refusal.
+pub fn refuse_unpinned_image(
+    spec: &str,
+    read_dockerfile: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    if spec.is_empty() {
+        return Ok(());
+    }
+    let Some(rest) = spec.strip_prefix("dockerfile:") else {
+        return if is_digest_pinned(spec) {
+            Ok(())
+        } else {
+            Err(unpinned(spec))
+        };
+    };
+    let path = rest.split_once(':').map(|(p, _)| p).unwrap_or(rest);
+    let text = read_dockerfile(path)
+        .ok_or_else(|| format!("CI sandbox cannot read the Dockerfile {path} to check its pins"))?;
+    let mut stages: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if !words
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("FROM"))
+        {
+            continue;
+        }
+        let image = words
+            .iter()
+            .skip(1)
+            .find(|w| !w.starts_with("--"))
+            .copied()
+            .unwrap_or("");
+        let is_stage = stages.iter().any(|s| *s == image.to_ascii_lowercase());
+        if !(image == "scratch" || is_stage || is_digest_pinned(image)) {
+            return Err(format!("{} (FROM in {path})", unpinned(image)));
+        }
+        if let Some(pos) = words.iter().position(|w| w.eq_ignore_ascii_case("AS")) {
+            if let Some(alias) = words.get(pos + 1) {
+                stages.push(alias.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +295,62 @@ mod tests {
         );
         assert!(refuse_nested(&s(&["network", "nested_containers"])).is_err());
         assert!(refuse_nested(&s(&["network"])).is_ok());
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_registry_image_must_be_pinned_by_digest() {
+        let pinned = format!("alpine@sha256:{DIGEST}");
+        assert!(refuse_unpinned_image(&pinned, |_| None).is_ok());
+        for bad in [
+            "alpine:3",
+            "alpine",
+            "ghcr.io/x/ci:latest",
+            "alpine@sha256:abc",
+        ] {
+            let err = refuse_unpinned_image(bad, |_| None).expect_err(bad);
+            assert!(err.contains("pins its CI image by digest"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_dockerfile_image_needs_every_base_pinned_by_digest() {
+        let good = format!(
+            "FROM rust@sha256:{DIGEST} AS build\nRUN true\nFROM build\nFROM scratch\n\
+             FROM --platform=linux/amd64 debian@sha256:{DIGEST}\n"
+        );
+        let read = |text: String| move |p: &str| (p == "ci/Dockerfile").then(|| text.clone());
+        assert!(refuse_unpinned_image("dockerfile:ci/Dockerfile:.", read(good)).is_ok());
+        let bad = format!("FROM rust@sha256:{DIGEST} AS build\nFROM debian:13\n");
+        let err = refuse_unpinned_image("dockerfile:ci/Dockerfile:.", read(bad)).unwrap_err();
+        assert!(
+            err.contains("debian:13") && err.contains("ci/Dockerfile"),
+            "{err}"
+        );
+        assert!(refuse_unpinned_image("dockerfile:ci/Dockerfile", |_| None).is_err());
+    }
+
+    #[test]
+    fn the_undeclared_warning_names_the_rule_and_the_feature_not_a_date() {
+        let w = undeclared_privilege_warning(
+            ".forgectl.yaml",
+            [s(&["network", "nested_containers"]).as_slice()],
+            &[],
+        )
+        .expect("nested_containers warns");
+        assert!(w.contains("ARCH-P-006"), "{w}");
+        assert!(w.contains("feature ci-docker-test-lane"), "{w}");
+        assert!(!w.contains("202"), "no date is set, so none is named: {w}");
+        assert!(undeclared_privilege_warning(
+            "f",
+            [s(&["network"]).as_slice()],
+            &s(&["--cap-add=NET_ADMIN"])
+        )
+        .is_some_and(|w| w.contains("--cap-add")));
+        assert!(
+            undeclared_privilege_warning("f", [s(&["network"]).as_slice()], &s(&["--cpus=4"]))
+                .is_none()
+        );
     }
 }

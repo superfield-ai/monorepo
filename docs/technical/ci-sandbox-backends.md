@@ -123,11 +123,21 @@ sandbox:
   gid: 1003
 ```
 
-The value travels as `RunCost::sandbox` (`crates/ci/src/exec.rs`), set by
-`confine_for_backend` for each confined command, and is copied into the
-record by `run_ci` (`crates/workflow/src/lib.rs`) and the CI worker
-(`crates/ci/src/worker.rs`). A run flowd executes itself does not fill it
-yet. Printing it in `show-feature` is follow-up work. A result
+One function decides the argv and the tier for both executors:
+`forge_sandbox::backend::confine_ci`. forgectl's own executor
+(`run_confined`, `crates/ci/src/exec.rs`) and flowd's spawn
+(`crates/flowd/src/spawn.rs`) both call it. flowd returns the tier in its
+`ran` response (`RunStepResponse::Ran::sandbox`, `crates/core/src/bound.rs`),
+so a run flowd executes records the same fact as one forgectl executes. The
+value travels as `RunCost::sandbox` into the record written by `run_ci`
+(`crates/workflow/src/lib.rs`) and the CI worker (`crates/ci/src/worker.rs`).
+For `ci-exec`, the declaration is read from `.forgectl.yaml` at the run's
+commit (`committed_ci_sandbox`), before any worktree exists.
+
+`show-feature` prints it on the CI line after `profile=`:
+`sandbox=docker uid=1003 gid=1003`, or `sandbox=unrecorded`
+(`forge_workflow::recorded_ci_sandbox_label`). An older flowd sends no tier,
+which reads as unrecorded. A result
 with no `sandbox` field predates this feature. It is not evidence of an
 unprivileged run.
 
@@ -260,15 +270,30 @@ this repo: `docs/technical/universal-isolation.md` "Nested containers"
 (`:343`) and "Root inside a CI container" (`:730-746`) describe the opt-in
 this feature removes. They are rewritten when the code lands.
 
-## Acceptance criteria this does not meet yet
+## The CI image is pinned by digest
 
-- "The toolchain is a pinned, verified download cached per run": with the
-  docker backend the toolchain is the pinned CI image, built from a
-  committed Dockerfile and content-tagged (`lib.rs:398-400`). That is
-  pinned, not downloaded per run. Separate work.
-- The spec's test plan ("docker absent from PATH", "drop the Landlock
-  ruleset") describes the retired Landlock design. It is replaced by tests
-  of the refusals and the argv invariants.
+A declared project's CI image is refused unless pinned. It is not resolved
+and recorded. The criterion says the image "is pinned", which is a property
+of what the project commits. Resolving a tag at run time would let the
+committed file keep naming an image that can move.
+(`forge_core::ci_backend::refuse_unpinned_image`.)
+
+- A registry image (`ci.image`, else `sandbox.image`) must be
+  `name@sha256:<64 hex>`. A tag is refused at config load.
+- A `dockerfile:<path>[:ctx]` spec is committed source, so the commit pins
+  its bytes. Every `FROM` base it pulls must be pinned by digest. `scratch`
+  and earlier build stages are exempt. `run_ci` checks this against the
+  worktree. `ci-exec` checks it against the file at the run's commit. Both
+  check before the image is built.
+
+## While the refusal is opt-in
+
+A project that declares neither key and still asks for privilege
+(`nested_containers` in any capability list, or a privileged
+`ci.docker_args` value) gets a warning on stderr at every config load. The
+warning names ARCH-P-006 and says the refusal becomes unconditional when
+feature `ci-docker-test-lane` lands. No date is set, so none is named.
+ctl's own `.forgectl.yaml` warns until that feature moves it.
 
 ## Decisions
 
@@ -279,5 +304,6 @@ Decided on 2026-10-14:
 2. ctl's lost coverage is accepted. `ci-docker-test-lane` moves ctl's own
    CI and handles the docker-gated tests.
 3. A read-only root plus a writable scratch tmpfs is the default.
-4. "Pinned toolchain per run" became "CI image pinned by digest". That is
-   not built here.
+4. "Pinned toolchain per run" became "CI image pinned by digest", built as
+   a refusal (above).
+5. The refusal is opt-in until `ci-docker-test-lane`, and loud meanwhile.

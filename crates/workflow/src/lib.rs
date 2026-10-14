@@ -3,7 +3,9 @@ use forge_core::{recompute_status, Database, FeatureStatus};
 mod ledger_adopt;
 mod scope;
 pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, Adoption};
-pub use scope::{expected_selection, recorded_ci_profile, verify_recorded_selection};
+pub use scope::{
+    expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
+};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.
@@ -378,6 +380,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             db.ci_require(),
             forge_sandbox::backend::backend_available,
         )?;
+        let base = worktree.clone().unwrap_or_else(|| ".".to_string());
+        forge_core::ci_backend::refuse_unpinned_image(&image_spec, |path| {
+            std::fs::read_to_string(std::path::Path::new(&base).join(path)).ok()
+        })?;
     }
     forge_sandbox::refuse_without_docker()?;
     let resolved_image =
