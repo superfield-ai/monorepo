@@ -791,24 +791,23 @@ rules:
     name: automated-ci-rollouts-to-non-production
     type: design_pattern
     description: >
-      CI workflows may automatically trigger rollouts to demo and stage based
-      on branch name or tag name patterns. Demo receives a rollout on push to
-      any active development branch. Stage receives a rollout when a
-      release-candidate tag is pushed. Production never receives an automated
-      rollout — the CI workflow must explicitly exclude production as a valid
-      target. This pattern provides continuous environment feedback without
-      removing the mandatory human gate before production. Trade-off: demo
-      and stage are noisier and may be temporarily broken; this is by design.
+      CI pipelines may automatically trigger rollouts to demo and stage based on branch name
+      or tag name patterns. Demo receives a rollout on push to any active development branch.
+      Stage receives a rollout when a release-candidate tag is pushed. Production never
+      receives an automated rollout — the CI pipeline must explicitly exclude production as a
+      valid target. This pattern provides continuous environment feedback without removing the
+      mandatory human gate before production. Trade-off: demo and stage are noisier and may be
+      temporarily broken; this is by design.
     problem: |
       Development feedback loops require that recent code is visible in a running
       environment quickly. Requiring a manual deployment step for every branch
       push creates friction and delays defect discovery.
     solution: |
-      Define two CI trigger patterns: one that deploys to demo on any development
-      branch push, and one that deploys to stage on release-candidate tag push.
-      Both use the same CI pipeline as production but target different environment
-      namespaces. The CI credential for these workflows is scoped to demo and
-      stage namespaces only — it cannot reach the production namespace.
+      Define two CI trigger patterns: one that deploys to demo on any development branch push,
+      and one that deploys to stage on release-candidate tag push. Both use the same CI
+      pipeline as production but target different environment namespaces. The CI credential
+      for these pipelines is scoped to demo and stage namespaces only — it cannot reach the
+      production namespace.
     tradeoffs: |
       Demo may be deployed to frequently and may be unstable; this is acceptable
       because demo exists for verification, not reliability. Stage is more
@@ -1219,7 +1218,7 @@ rules:
     name: ci-deploy-workflow-gated
     type: checklist
     description: >
-      CI deploy workflow created; deploys only after all test suites pass.
+      CI deploy pipeline created; deploys only after all test suites pass.
     links:
       - {target: f7384a169540, rel: verifies}
       - {target: 9f4aeb9be1e8, rel: verifies}
@@ -1393,10 +1392,9 @@ rules:
     name: prod-deployment-requires-human-action
     type: checklist
     description: >
-      Verified that no CI workflow or automated system can trigger a production
-      rollout. Production deployment requires a human to issue an authenticated
-      patch to the orchestration control API. CI credentials are scoped to
-      demo and stage namespaces only.
+      Verified that no CI pipeline or automated system can trigger a production rollout.
+      Production deployment requires a human to issue an authenticated patch to the
+      orchestration control API. CI credentials are scoped to demo and stage namespaces only.
     links:
       - {target: d4e5f6a1b2c3, rel: verifies}
       - {target: 4ec05df1d55d, rel: verifies}

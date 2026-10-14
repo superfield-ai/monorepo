@@ -177,9 +177,9 @@ rules:
     name: scaffold-checklist
     type: implementation
     description: >
-      Stage 0 scaffold checklist: git init + gh repo create, create
-      .github/workflows/ with CI jobs (cargo test, cargo clippy, cargo fmt,
-      cargo audit), stub all test suites, verify all tests run and fail, write
+      Stage 0 scaffold checklist: git init + create the remote repository, write
+      the CI definition with CI checks (cargo test, cargo clippy, cargo fmt,
+      cargo audit), each runnable locally, stub all test suites, verify all tests run and fail, write
       initial implementation plan and next-prompt. Cargo workspace initialized
       with all crate members.
     links:

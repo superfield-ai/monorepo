@@ -476,3 +476,46 @@ entries:
     - ENV-C-029
     - ENV-D-003
     - IMPL-ENV-RS-015
+- version: 28
+  date: '2026-10-14'
+  changes:
+  - action: modified
+    summary: 37 rules modified
+    rules:
+    - DEPLOY-C-013
+    - DEPLOY-C-027
+    - DEPLOY-D-005
+    - IMPL-DEPLOY-RS-027
+    - IMPL-ENV-RS-015
+    - IMPL-PROCESS-019
+    - IMPL-PROCESS-RS-013
+    - IMPL-SCAFFOLD-RS-004
+    - IMPL-SCAFFOLD-RS-005
+    - IMPL-SCAFFOLD-RS-006
+    - IMPL-TEST-RS-007
+    - IMPL-TEST-RS-008
+    - PROCESS-C-020
+    - PROCESS-C-021
+    - PROCESS-C-022
+    - PROCESS-C-023
+    - PROCESS-C-024
+    - PROCESS-C-028
+    - PROCESS-C-029
+    - PROCESS-C-030
+    - PROCESS-C-031
+    - PROCESS-D-010
+    - PROCESS-D-011
+    - PROCESS-D-012
+    - PROCESS-D-013
+    - PROCESS-D-014
+    - PROCESS-D-015
+    - PROCESS-D-016
+    - PROCESS-P-009
+    - PROCESS-T-012
+    - PROCESS-X-009
+    - TEST-C-007
+    - TEST-C-010
+    - TEST-C-011
+    - TEST-C-012
+    - TEST-D-002
+    - TEST-X-004

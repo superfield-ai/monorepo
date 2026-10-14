@@ -48,6 +48,19 @@ class RetiredTermsTest(unittest.TestCase):
             found = retired_terms.find_violations(tmp, os.path.join(REPO, "retired_terms.yaml"))
             self.assertIn(("rules/implementations/rs/arch-rs.yaml", data["rules"][0]["number"], "description", "Leptos"), found)
 
+    def test_defeat_run_github_actions_and_ruleset_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(os.path.join(REPO, "rules"), os.path.join(tmp, "rules"))
+            path = os.path.join(tmp, "rules", "blueprints", "process.yaml")
+            with open(path) as fh:
+                data = yaml.safe_load(fh)
+            data["rules"][0]["description"] += " A GitHub Actions workflow applies the ruleset."
+            with open(path, "w") as fh:
+                yaml.safe_dump(data, fh)
+            found = retired_terms.find_violations(tmp, os.path.join(REPO, "retired_terms.yaml"))
+            terms = {t.lower() for rel, _, _, t in found if rel == "rules/blueprints/process.yaml"}
+            self.assertEqual(terms, {"github actions", "ruleset"})
+
     def test_non_normative_example_and_deprecated_rules_are_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "rules", "implementations", "rs"))

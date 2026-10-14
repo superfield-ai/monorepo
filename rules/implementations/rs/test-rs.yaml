@@ -93,13 +93,13 @@ rules:
 
   - number: IMPL-TEST-RS-007
     hash: 8af7163e8d4a
-    name: per-suite-ci-workflows
+    name: per-suite-ci-checks
     type: implementation
     description: >
-      Separate CI workflow files: test-unit.yml (cargo test --lib --bins),
-      test-integration.yml (cargo test --test integration with PostgreSQL),
-      test-e2e.yml (Playwright against deployed container), test-property.yml
-      (cargo test --test proptest). Each reports pass/fail independently.
+      Separate CI checks per suite: unit (cargo test --lib --bins), integration (cargo test
+      --test integration with PostgreSQL), e2e (browser tests under cargo test against the
+      deployed container), and property (cargo test --test proptest). Each reports pass/fail
+      independently and runs locally with the same command.
     links:
       - {target: fab7da1aaf57, rel: implements}   # TEST-D-002 suite-per-workflow-ci
       - {target: fb899ca2312e, rel: implements}   # TEST-C-007 four-ci-workflows
@@ -107,11 +107,11 @@ rules:
 
   - number: IMPL-TEST-RS-008
     hash: fba95ae76283
-    name: quality-gate-workflow
+    name: quality-gate-check
     type: implementation
     description: >
-      quality-gate.yml runs cargo clippy -- -D warnings, cargo fmt -- --check,
-      cargo build --release, and cargo audit. Separate from test workflows.
+      The quality-gate check runs cargo clippy -- -D warnings, cargo fmt -- --check, cargo
+      build --release, and cargo audit. It is separate from the test checks.
     links:
       - {target: e89af6c2f0d3, rel: implements}   # TEST-D-005 separate-quality-gate
       - {target: 34c0790ac993, rel: implements}   # TEST-C-010 quality-gate-workflow
