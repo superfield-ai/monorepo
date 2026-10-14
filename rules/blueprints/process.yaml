@@ -178,10 +178,9 @@ rules:
     name: merge-without-required-checks
     type: threat
     description: >
-      A PR is merged to main before all required CI checks pass. Without
-      enforced branch protection rulesets, no bypass actor restriction, and
-      a PR checklist gate, broken or incomplete code can enter the main
-      branch and be deployed.
+      A change is merged to main before all required CI checks pass. Without an enforced merge
+      gate, no bypass actor restriction, and a change checklist gate, broken or incomplete
+      code can enter the main branch and be deployed.
     links:
       - {target: 7d2a9f1e50c3, rel: depends_on}
       - {target: 501fa0288e4a, rel: depends_on}
@@ -317,12 +316,11 @@ rules:
     name: main-is-always-deployable
     type: principle
     description: >
-      Every commit on main has passed all nine required CI checks: build,
-      lint, format, unit, integration, e2e, coverage (≥99% line threshold on the declared decision-logic scope),
-      checklist, and depends-on. No bypass actors are permitted — not even admins. The
-      branch protection ruleset is applied to the repository immediately after
-      first push and is never relaxed. Violations are not corrected after the
-      fact; they are prevented at the gate.
+      Every commit on main has passed all nine required CI checks: build, lint, format, unit,
+      integration, e2e, coverage (≥99% line threshold on the declared decision-logic scope),
+      checklist, and depends-on. No bypass actors are permitted — not even admins. The merge
+      gate is applied to the repository immediately after first push and is never relaxed.
+      Violations are not corrected after the fact; they are prevented at the gate.
     links:
       - {target: a1f3c8e24b91, rel: mitigates}
       - {target: 6fab3fb9c823, rel: refines}
@@ -630,9 +628,9 @@ rules:
     name: pr-depends-on-enforcement
     type: design_pattern
     description: >
-      Declare explicit merge-order dependencies between PRs using a
-      `Depends-on: #N` line in the PR body, enforced by a GitHub Actions
-      workflow that fails until PR #N is merged.
+      Declare explicit merge-order dependencies between changes with a `Depends-on: #N` line
+      in the change description, enforced by an automated gate check that fails until change
+      #N is merged.
     problem: |
       When multiple PRs must land in a specific order (e.g. foundational
       infrastructure before features, schema migrations before application
@@ -641,14 +639,11 @@ rules:
       or by an agent that lacks session context about which PR was opened
       first. The result is a broken main branch or a revert.
     solution: |
-      Add `.github/workflows/pr-depends-on.yml` (see examples/). When a PR
-      body contains the line `Depends-on: #N` (case-insensitive, leading
-      whitespace tolerant), the workflow fetches PR #N and fails the
-      `depends-on` status check until that PR is merged. The PR template
-      (`.github/PULL_REQUEST_TEMPLATE.md`) includes a reminder comment
-      showing the syntax. Pair with branch protection to make `depends-on`
-      a required status check so merge is physically blocked, not merely
-      advisory.
+      Add a check named `depends-on` to the merge gate (see examples/). When a change
+      description contains the line `Depends-on: #N` (case-insensitive, leading whitespace
+      tolerant), the check looks up change #N and fails until that change is merged. The
+      change template includes a reminder comment showing the syntax. Make `depends-on` a
+      required check of the merge gate so merge is physically blocked, not merely advisory.
     tradeoffs: |
       Only one dependency level is enforced per PR. Chains require each PR
       in the chain to declare its immediate predecessor. The check re-runs
@@ -662,48 +657,35 @@ rules:
 
   - number: PROCESS-D-011
     hash: "b4e71d903a28"
-    name: github-branch-protection-ruleset
+    name: merge-gate-no-bypass
     type: design_pattern
     description: >
-      Apply a GitHub repository ruleset immediately after the first push.
-      The ruleset targets ~DEFAULT_BRANCH, sets bypass_actors to [], and
-      requires twelve named status checks before merge: build, lint, format,
-      unit, integration, e2e, coverage, checklist, depends-on,
-      issue-checklist, conflicts, and single-issue. The pr-checklist.yml
-      workflow enforces all PR task items are checked; pr-depends-on.yml
-      blocks merge until any declared `Depends-on: #N` predecessor PR is
-      merged; pr-issue-checklist.yml blocks merge if the linked issue has
-      unchecked tasks; pr-conflicts.yml fails when the branch has merge
-      conflicts; pr-single-issue.yml enforces exactly one closing issue
-      reference. Because these checks only appear as known check names after
-      the first PR that triggers them, a dummy PR or workflow_dispatch run
-      must be used to pre-register each check name immediately after setup.
+      Apply the merge gate from the first commit. The gate targets the default branch, allows
+      no bypass actors, and requires twelve named checks before merge: build, lint, format,
+      unit, integration, e2e, coverage, checklist, depends-on, issue-checklist, conflicts, and
+      single-issue. The checklist check enforces that all change task items are checked;
+      depends-on blocks merge until any declared predecessor change is merged; issue-checklist
+      blocks merge if the linked issue has unchecked tasks; conflicts fails when the branch
+      has merge conflicts; single-issue enforces exactly one closing issue reference. A gate
+      can require a check by name only after the check has run once, so run each check once at
+      setup (a dummy change or a manual trigger).
     problem: |
       Without enforced branch protection, any actor — including admins — can
       merge a PR with failing tests, incomplete checklist items, or no CI run
       at all. This is a single point of failure that bypasses every other
       process guarantee the project depends on.
     solution: |
-      Use the GitHub Rulesets API to create a ruleset with enforcement: active,
-      bypass_actors: [], and a required_status_checks rule listing all nine
-      check names. Store the ruleset JSON template in
-      examples/github-workflows/ruleset.json and apply it with:
-
-        gh api --method POST repos/{owner}/{repo}/rulesets \
-          --input ruleset.json
-
-      Add .github/workflows/pr-checklist.yml (from
-      examples/github-workflows/pr-checklist.yml) to the repository before
-      the first PR. After applying the ruleset, open and close a dummy PR or
-      trigger the workflow via workflow_dispatch so GitHub registers the
-      checklist check name as a known status check that the ruleset can
-      validate against.
+      Declare the gate in a file committed to the repository, so it is reproducible and an
+      agent can apply it, and apply it through the CI provider's own mechanism. The
+      declaration sets enforcement active, no bypass actors, and the required check names. Add
+      the checklist check before the first change. After applying the gate, run each check
+      once so the gate knows its name. Example (non-normative): on GitHub the declaration is a
+      ruleset JSON applied through the Rulesets API. Under forgectl the declaration is
+      .forgectl.yaml on trunk and the required checks are the gate's own.
     tradeoffs: |
-      The checklist check requires at least one PR to have been opened before
-      it appears as a selectable required check in the GitHub UI. The ruleset
-      JSON must list the exact check name (checklist) that the workflow job
-      uses. Keeping the ruleset JSON in the repository makes it reproducible
-      and agent-applicable; it is not sensitive data.
+      A check may need to run once before the gate can require it by name. The declared name
+      must match the name the check reports. Keeping the declaration in the repository makes
+      it reproducible; it is not sensitive data.
     links:
       - {target: 7d2a9f1e50c3, rel: refines}
       - {target: a1f3c8e24b91, rel: mitigates}
@@ -715,13 +697,12 @@ rules:
     name: fused-gate-architecture
     type: design_pattern
     description: >
-      Two-tier gate model separating local dev gates (git hooks run by the
-      developer or agent) from project gates (GitHub Actions CI). The CLI
-      maintains a fused view: a unified model of declared gates versus actual
-      enforcement. Hook scripts and workflow files are the ground truth; YAML
-      declares intent but does not enforce. Doctor checks
-      (required-git-hooks-installed, required-workflows-present) detect drift
-      between declared and actual gate state.
+      Two-tier gate model separating local dev gates (git hooks run by the developer or agent)
+      from project gates (the automated merge gate in CI). The CLI maintains a fused view: a
+      unified model of declared gates versus actual enforcement. Hook scripts and CI
+      definition files are the ground truth; YAML declares intent but does not enforce. Doctor
+      checks (required-git-hooks-installed, required-workflows-present) detect drift between
+      declared and actual gate state.
     links:
       - {target: 6fab3fb9c823, rel: refines}   # PROCESS-P-008
       - {target: 309a8b908fc1, rel: refines}   # PROCESS-D-006
@@ -733,8 +714,8 @@ rules:
     name: pr-issue-completeness-gate
     type: design_pattern
     description: >
-      Block PR merge if the linked GitHub issue has any unchecked task items,
-      enforced by a GitHub Actions workflow that parses the issue body.
+      Block change merge if the linked issue has any unchecked task items, enforced by an
+      automated gate check that parses the issue body.
     problem: |
       A PR can be merged while its acceptance criteria or test plan items are
       still unchecked on the linked issue. The issue-level checklist is the
@@ -742,12 +723,11 @@ rules:
       it is complete silently ignores unfinished work and makes the issue
       unreliable as a record of completion.
     solution: |
-      Add `.github/workflows/pr-issue-checklist.yml` (see examples/). The
-      workflow parses all `Closes/Fixes/Resolves #N` references from the PR
-      body, fetches each linked issue via the GitHub REST API, and fails the
-      `issue-checklist` status check if any `- [ ]` items remain in the issue
-      body. Register `issue-checklist` as a required status check in the
-      branch protection ruleset so merge is physically blocked.
+      Add a check named `issue-checklist` to the merge gate (see examples/). It parses all
+      `Closes/Fixes/Resolves #N` references from the change description, fetches each linked
+      issue through the tracker API, and fails if any `- [ ]` items remain in the issue body.
+      Make `issue-checklist` a required check of the merge gate so merge is physically
+      blocked.
     tradeoffs: |
       Requires the PR body to use closing keywords at the start of a line
       (`Closes #N`) for GitHub's auto-close to work and for the check to find
@@ -762,22 +742,20 @@ rules:
     name: pr-conflict-visibility-gate
     type: design_pattern
     description: >
-      Surface merge conflicts as an explicit CI failure on the PR, with
-      actionable rebase instructions, rather than relying on GitHub's passive
-      merge-conflict banner which agents routinely overlook.
+      Surface merge conflicts as an explicit CI failure on the change, with actionable rebase
+      instructions, rather than relying on the tracker's passive merge-conflict banner that
+      agents routinely overlook.
     problem: |
       GitHub marks conflicted PRs with a UI banner but does not fail any
       required status check. Agents working headlessly or scanning CI output
       do not see the banner and proceed as if the PR is ready to merge,
       leading to repeated rebase loops that are only discovered at merge time.
     solution: |
-      Add `.github/workflows/pr-conflicts.yml` (see examples/). The workflow
-      fetches the PR's `mergeable` field from the GitHub API on every push and
-      fails the `conflicts` status check with explicit `git rebase` fix
-      instructions when conflicts are detected. A 30-minute cron also scans
-      all open non-draft PRs so conflicts are surfaced even when main moves
-      after a PR was last pushed. Register `conflicts` as a required status
-      check in the branch protection ruleset.
+      Add a check named `conflicts` to the merge gate (see examples/). On every push it reads
+      the change's `mergeable` state from the tracker and fails with explicit `git rebase` fix
+      instructions when conflicts are detected. A 30-minute scheduled scan covers all open
+      non-draft changes so conflicts are surfaced even when main moves after a change was last
+      pushed. Make `conflicts` a required check of the merge gate.
     tradeoffs: |
       GitHub computes `mergeable` asynchronously; the workflow polls once
       after a short delay. Conflicts introduced by main moving are only
@@ -792,9 +770,8 @@ rules:
     name: pr-single-issue-invariant
     type: design_pattern
     description: >
-      Enforce the 1:1:1 invariant at the PR level: each PR must close exactly
-      one issue using a GitHub closing keyword, and must not reference any
-      other issues.
+      Enforce the 1:1:1 invariant at the change level: each change must close exactly one
+      issue using a closing keyword, and must not reference any other issues.
     problem: |
       Without machine enforcement, PRs accumulate scope and close multiple
       issues, or reference issues without closing them, breaking the
@@ -802,12 +779,11 @@ rules:
       causes issues to auto-close unexpectedly, and makes dependency ordering
       ambiguous.
     solution: |
-      Add `.github/workflows/pr-single-issue.yml` (see examples/). The
-      workflow scans the PR body for `Closes/Fixes/Resolves #N` patterns and
-      fails the `single-issue` status check if: (a) no closing reference is
-      found, (b) more than one closing reference is found, or (c) any bare
-      `#N` reference that is not a closing keyword is found. Register
-      `single-issue` as a required status check.
+      Add a check named `single-issue` to the merge gate (see examples/). It scans the change
+      description for `Closes/Fixes/Resolves #N` patterns and fails if: (a) no closing
+      reference is found, (b) more than one closing reference is found, or (c) any bare `#N`
+      reference that is not a closing keyword is found. Make `single-issue` a required check
+      of the merge gate.
     tradeoffs: |
       Closing keywords must appear at the start of a line (GitHub requirement
       for auto-close). PRs that intentionally reference related issues without
@@ -821,32 +797,27 @@ rules:
 
   - number: PROCESS-D-016
     hash: "f3a9c2e17b05"
-    name: merge-queue-ruleset-scaffold
+    name: merge-queue-scaffold
     type: design_pattern
     description: >
-      Apply the GitHub merge queue branch ruleset during the init scaffold step
-      so the merge agent can sequence concurrent PRs atomically. The ruleset
-      uses HEADGREEN grouping: each PR merges independently as soon as its own
-      checks pass, rather than waiting for every queued PR to be green.
+      Apply a merge queue to the default branch during the init scaffold step so the merge
+      agent can sequence concurrent changes atomically. The queue uses head-green grouping:
+      each change merges independently as soon as its own checks pass, rather than waiting for
+      every queued change to be green.
     problem: |
-      Without a GitHub merge queue ruleset the merge agent has no atomic
-      mechanism for sequencing multiple ready PRs. Ad-hoc ordering creates race
-      conditions: two agents can merge conflicting PRs concurrently, or a slow
-      CI job on one PR blocks all other ready PRs from landing.
+      Without a merge queue the merge agent has no atomic mechanism for sequencing multiple
+      ready changes. Ad-hoc ordering creates race conditions: two agents can merge conflicting
+      changes concurrently, or a slow CI job on one change blocks all other ready changes from
+      landing.
     solution: |
-      Add a scaffold-merge-queue step to the init state machine, after
-      scaffold-github-actions. The step applies
-      examples/github-workflows/ruleset.json via:
-
-        gh api --method POST repos/{owner}/{repo}/rulesets \
-          --input examples/github-workflows/ruleset.json
-
-      The ruleset includes a merge_queue rule with grouping_strategy: HEADGREEN
-      and min_entries_to_merge: 1 so single PRs are not held waiting for a
-      batch. If a ruleset already exists the step is skipped. If the gh CLI
-      lacks permissions the step transitions to blocked with a clear error.
-      After scaffolding, the merge agent submits PRs via `gh pr merge --merge`,
-      which enqueues them when the ruleset is active.
+      Add a scaffold-merge-queue step to the init state machine, after the CI scaffold step.
+      The step applies the provider's merge queue declaration with head-green grouping and a
+      minimum of one entry to merge, so single changes are not held waiting for a batch. If a
+      queue already exists the step is skipped. If the CLI lacks permissions the step
+      transitions to blocked with a clear error. After scaffolding, the merge agent submits
+      changes through the queue. Example (non-normative): on GitHub the declaration is the
+      merge_queue rule of a ruleset applied with gh api, and changes are enqueued with gh pr
+      merge --merge.
     tradeoffs: |
       HEADGREEN merges each PR on its own schedule, maximising throughput.
       PRs that touch shared files and must land in order must declare explicit
@@ -1214,12 +1185,12 @@ rules:
 
   - number: PROCESS-C-020
     hash: "f9b2c5a7e16d"
-    name: branch-protection-ruleset-applied
+    name: merge-gate-applied
     type: checklist
     description: >
-      GitHub repository ruleset applied targeting ~DEFAULT_BRANCH with all
-      nine required status checks (build, lint, format, unit, integration,
-      e2e, coverage, checklist, depends-on) and bypass_actors set to [].
+      The merge gate is applied to the default branch with all nine required checks (build,
+      lint, format, unit, integration, e2e, coverage, checklist, depends-on) and no bypass
+      actors.
     links:
       - {target: 7d2a9f1e50c3, rel: verifies}
       - {target: b4e71d903a28, rel: verifies}
@@ -1227,12 +1198,12 @@ rules:
 
   - number: PROCESS-C-021
     hash: "c3e8d4b0f925"
-    name: pr-checklist-workflow-deployed
+    name: pr-checklist-check-deployed
     type: checklist
     description: >
-      .github/workflows/pr-checklist.yml present in the repository and
-      confirmed to run on pull_request events, failing when unchecked task
-      items (- [ ]) exist in the PR body.
+      The checklist check is present in the repository's CI definition, confirmed to run on
+      every change, and fails when unchecked task items (- [ ]) exist in the change
+      description.
     links:
       - {target: b4e71d903a28, rel: verifies}
       - {target: 7d2a9f1e50c3, rel: verifies}
@@ -1240,25 +1211,23 @@ rules:
 
   - number: PROCESS-C-022
     hash: "d7a1f6e39b04"
-    name: checklist-check-name-registered
+    name: checklist-check-name-known
     type: checklist
     description: >
-      The checklist status check name is registered in GitHub (appears as a
-      known check) via a dummy PR or workflow_dispatch run, so the branch
-      protection ruleset can validate it on future PRs.
+      The checklist check name is known to the merge gate: the check has run at least once (a
+      dummy change or a manual trigger), so the gate can validate it on future changes.
     links:
       - {target: b4e71d903a28, rel: verifies}
     deprecated: false
 
   - number: PROCESS-C-023
     hash: "7f3b1d9e2c56"
-    name: pr-depends-on-workflow-deployed
+    name: pr-depends-on-check-deployed
     type: checklist
     description: >
-      `.github/workflows/pr-depends-on.yml` is present in the repository,
-      the `depends-on` check name is registered as a required status check
-      in the branch protection ruleset, and `.github/PULL_REQUEST_TEMPLATE.md`
-      includes the `Depends-on` usage comment.
+      The depends-on check is present in the repository's CI definition, its name is a
+      required check of the merge gate, and the change template includes the `Depends-on`
+      usage comment.
     links:
       - {target: 4a9c2e7d1b83, rel: verifies}
       - {target: b4e71d903a28, rel: verifies}
@@ -1377,12 +1346,11 @@ rules:
     name: admin-bypass-on-main
     type: antipattern
     description: >
-      Configuring branch protection with admin bypass actors or leaving the
-      ruleset in evaluate or disabled enforcement mode. Any bypass actor
-      creates a path for unreviewed, untested code to reach main. The
-      temptation to add bypass actors for "hotfixes" is the canonical failure
-      mode; the correct response is a fast, automated fix PR through the
-      normal pipeline.
+      Configuring the merge gate with admin bypass actors or leaving it in evaluate or
+      disabled enforcement mode. Any bypass actor creates a path for unreviewed, untested code
+      to reach main. The temptation to add bypass actors for "hotfixes" is the canonical
+      failure mode; the correct response is a fast, automated fix change through the normal
+      pipeline.
     links:
       - {target: 7d2a9f1e50c3, rel: contradicts}
       - {target: b4e71d903a28, rel: contradicts}
@@ -1406,14 +1374,13 @@ rules:
 
   - number: PROCESS-C-024
     hash: "a8f2b4c1e703"
-    name: all-check-names-pre-registered
+    name: all-check-names-known
     type: checklist
     description: >
-      All 9 required CI check names (build, lint, format, unit, integration,
-      e2e, coverage, checklist, depends-on) are pre-registered with GitHub by
-      running each workflow at least once before the branch protection ruleset
-      is enabled. GitHub only recognizes a required status check by name after
-      the workflow that produces it has run at least once.
+      All 9 required CI check names (build, lint, format, unit, integration, e2e, coverage,
+      checklist, depends-on) are known to the merge gate: each check has run at least once
+      before the gate is enabled. A gate can require a check by name only after the check has
+      run at least once.
     links:
       - {target: b4e71d903a28, rel: verifies}
       - {target: 7d2a9f1e50c3, rel: verifies}
@@ -1464,12 +1431,11 @@ rules:
 
   - number: PROCESS-C-028
     hash: "f4b1d9e20c73"
-    name: pr-issue-checklist-workflow-deployed
+    name: pr-issue-checklist-check-deployed
     type: checklist
     description: >
-      `.github/workflows/pr-issue-checklist.yml` is present in the repository,
-      runs on pull_request events, and the `issue-checklist` status check is
-      registered as a required check in the branch protection ruleset.
+      The issue-checklist check is present in the repository's CI definition, runs on every
+      change, and its name is a required check of the merge gate.
     links:
       - {target: e3a7f1c09b24, rel: verifies}   # PROCESS-D-013
       - {target: b4e71d903a28, rel: verifies}   # PROCESS-D-011
@@ -1477,13 +1443,11 @@ rules:
 
   - number: PROCESS-C-029
     hash: "b7e3a0f18d52"
-    name: pr-conflicts-workflow-deployed
+    name: pr-conflicts-check-deployed
     type: checklist
     description: >
-      `.github/workflows/pr-conflicts.yml` is present in the repository, runs
-      on pull_request events and on a 30-minute schedule, and the `conflicts`
-      status check is registered as a required check in the branch protection
-      ruleset.
+      The conflicts check is present in the repository's CI definition, runs on every change
+      and on a 30-minute schedule, and its name is a required check of the merge gate.
     links:
       - {target: a2d8e5f3c107, rel: verifies}   # PROCESS-D-014
       - {target: b4e71d903a28, rel: verifies}   # PROCESS-D-011
@@ -1491,12 +1455,11 @@ rules:
 
   - number: PROCESS-C-030
     hash: "d5c2e9a14f86"
-    name: pr-single-issue-workflow-deployed
+    name: pr-single-issue-check-deployed
     type: checklist
     description: >
-      `.github/workflows/pr-single-issue.yml` is present in the repository,
-      runs on pull_request events, and the `single-issue` status check is
-      registered as a required check in the branch protection ruleset.
+      The single-issue check is present in the repository's CI definition, runs on every
+      change, and its name is a required check of the merge gate.
     links:
       - {target: c9b4f2e70a31, rel: verifies}   # PROCESS-D-015
       - {target: b4e71d903a28, rel: verifies}   # PROCESS-D-011
@@ -1504,13 +1467,11 @@ rules:
 
   - number: PROCESS-C-031
     hash: "a8d4f1e903b6"
-    name: merge-queue-ruleset-applied
+    name: merge-queue-applied
     type: checklist
     description: >
-      The merge queue ruleset (examples/github-workflows/ruleset.json) has been
-      applied to the repository via the GitHub Rulesets API with
-      grouping_strategy: HEADGREEN, and the merge agent submits PRs via
-      `gh pr merge --merge` to enqueue them.
+      The merge queue (head-green grouping) is applied to the default branch, and the merge
+      agent submits changes through it.
     links:
       - {target: f3a9c2e17b05, rel: verifies}   # PROCESS-D-016
       - {target: b4e71d903a28, rel: verifies}   # PROCESS-D-011

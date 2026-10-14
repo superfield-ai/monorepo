@@ -321,28 +321,27 @@ rules:
 
   - number: TEST-D-002
     hash: fab7da1aaf57
-    name: suite-per-workflow-ci
+    name: suite-per-check-ci
     type: design_pattern
     description: >
-      Create one CI workflow file per test suite. Each workflow is
-      self-contained with its own dependency installation, environment setup,
-      suite execution, and result reporting. The merge gate requires all
-      workflows to pass. A red check immediately identifies the broken suite.
-      Setup duplication across workflows is acceptable to guarantee
-      independence.
+      Create one CI check per test suite, each defined as its own self-contained job with its
+      own dependency installation, environment setup, suite execution, and result reporting.
+      The merge gate requires all checks to pass. A red check immediately identifies the
+      broken suite. Each check runs locally with the same command (local parity). Setup
+      duplication across checks is acceptable to guarantee independence.
     problem: |
-      A monolithic CI workflow that runs all tests in sequence provides a single pass/fail signal.
-      When it fails, the developer must read logs to determine which suite broke. Parallelism within
-      the workflow is complex and fragile.
+      A monolithic CI job that runs all tests in sequence provides a single pass/fail signal.
+      When it fails, the developer must read logs to determine which suite broke. Parallelism
+      within the job is complex and fragile.
     solution: |
-      Create one CI workflow file per test suite. Each workflow is self-contained: it installs
-      dependencies, sets up the environment, runs its suite, and reports results. The merge gate
-      requires all workflows to pass. A red check on "Component Tests" immediately tells the
+      Create one CI check per test suite. Each check is self-contained: it installs
+      dependencies, sets up the environment, runs its suite, and reports results. The merge
+      gate requires all checks to pass. A red check on "Component Tests" immediately tells the
       developer where to look.
     tradeoffs: |
-      More workflow files to maintain. Shared setup steps are duplicated across workflows. The
-      duplication is acceptable because it guarantees independence — a change to component test
-      setup cannot break the unit test workflow.
+      More job definitions to maintain. Shared setup steps are duplicated across checks. The
+      duplication is acceptable because it guarantees independence — a change to component
+      test setup cannot break the unit test check.
     links:
       - {target: 217845b40c8f, rel: refines}
       - {target: 37d0664a0b4b, rel: refines}
@@ -716,10 +715,10 @@ rules:
 
   - number: TEST-C-007
     hash: fb899ca2312e
-    name: four-ci-workflows
+    name: four-ci-checks
     type: checklist
     description: >
-      All four CI workflows created (unit, integration, component, E2E).
+      All four CI suites exist as separate checks (unit, integration, component, E2E).
     links:
       - {target: fab7da1aaf57, rel: verifies}
     deprecated: false
@@ -749,22 +748,21 @@ rules:
 
   - number: TEST-C-010
     hash: 34c0790ac993
-    name: quality-gate-workflow
+    name: quality-gate-check
     type: checklist
     description: >
-      Dedicated CI quality-gate workflow exists and runs lint, format check,
-      and build verification.
+      A dedicated CI quality-gate check exists and runs lint, format check, and build
+      verification.
     links:
       - {target: e89af6c2f0d3, rel: verifies}
     deprecated: false
 
   - number: TEST-C-011
     hash: 9673d6a79b8a
-    name: suite-workflows-tests-only
+    name: suite-checks-tests-only
     type: checklist
     description: >
-      Test-suite CI workflows execute tests only with no duplicated quality
-      checks.
+      Test-suite CI checks execute tests only, with no duplicated quality checks.
     links:
       - {target: e89af6c2f0d3, rel: verifies}
       - {target: ff3651f8db7d, rel: verifies}
@@ -775,7 +773,7 @@ rules:
     name: merge-gate-configured
     type: checklist
     description: >
-      Merge gate configured: all workflows must pass before merge.
+      Merge gate configured: all required checks must pass before merge.
     links:
       - {target: 3450e2a1cbdb, rel: verifies}
       - {target: 13e1b783765f, rel: verifies}
@@ -1016,12 +1014,12 @@ rules:
 
   - number: TEST-X-004
     hash: a12043dd7788
-    name: monolithic-ci-workflow
+    name: monolithic-ci-job
     type: antipattern
     description: >
-      Running all test suites in a single workflow and scanning logs to find
-      which suite failed. A failed unit test and a failed E2E test produce the
-      same red check, requiring manual log inspection.
+      Running all test suites in a single CI job and scanning logs to find which suite failed.
+      A failed unit test and a failed E2E test produce the same red check, requiring manual
+      log inspection.
     links:
       - {target: fab7da1aaf57, rel: contradicts}
       - {target: 37d0664a0b4b, rel: contradicts}

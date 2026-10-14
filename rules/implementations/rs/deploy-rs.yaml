@@ -397,8 +397,8 @@ rules:
     type: implementation
     description: >
       Container images signed at build time using cosign (Sigstore).
-      The signing key (COSIGN_PRIVATE_KEY) is stored in GitHub Actions
-      secrets. The verification key (cosign.pub) is committed to the
+      The signing key (COSIGN_PRIVATE_KEY) is stored in the CI provider's
+      secret store. The verification key (cosign.pub) is committed to the
       repository and provisioned into the Kubernetes cluster as a
       ConfigMap during initialization. An admission controller (or
       Kyverno policy) rejects pods whose image signature does not verify

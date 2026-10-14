@@ -12,3 +12,8 @@ scopes:
     files:
       - rules/blueprints/*.yaml
     terms: [Playwright]
+  - name: ci-provider-neutral
+    files:
+      - rules/blueprints/*.yaml
+      - rules/implementations/*/*.yaml
+    terms: ["GitHub Actions", "ruleset", "rulesets"]
