@@ -67,6 +67,7 @@ pub mod projection_git;
 pub mod readverbs;
 pub mod show;
 pub mod task;
+pub mod textmerge;
 pub mod transport;
 pub mod watch;
 

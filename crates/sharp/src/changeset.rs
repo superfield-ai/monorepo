@@ -447,12 +447,23 @@ pub fn parse_json_spec(text: &str) -> Result<(Vec<FileInput>, Vec<String>), Shar
     Ok((files, deletes))
 }
 
-/// A tiny TOML subset for `.sharp/resources.toml`: under `[resources]` (or at
-/// the top level), `name = "glob"` or `name = ["glob", ...]`. Comments and
-/// other tables are ignored.
+/// A tiny TOML subset for `.sharp/resources.toml`. The schema of
+/// `docs/git-backed-design.md` §6.2 item 7 is a list of `[[resource]]` tables
+/// with `name = "<string>"` and `paths = ["<glob>", ...]`. The older shape,
+/// `name = "glob"` or `name = ["glob", ...]` under `[resources]` or at the
+/// top level, still reads. Comments and other tables are ignored.
 pub fn parse_resources_toml(text: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     let mut in_resources = true;
+    let mut in_resource_table = false;
+    let mut pending: Option<(Option<String>, Vec<String>)> = None;
+    let flush = |pending: &mut Option<(Option<String>, Vec<String>)>, out: &mut Vec<(String, Vec<String>)>| {
+        if let Some((Some(name), paths)) = pending.take() {
+            if !paths.is_empty() {
+                out.push((name, paths));
+            }
+        }
+    };
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -460,10 +471,15 @@ pub fn parse_resources_toml(text: &str) -> Vec<(String, Vec<String>)> {
         }
         if line.starts_with('[') {
             let table = line.trim_matches(|c| c == '[' || c == ']').trim();
+            flush(&mut pending, &mut out);
+            in_resource_table = line.starts_with("[[") && table == "resource";
+            if in_resource_table {
+                pending = Some((None, Vec::new()));
+            }
             in_resources = table == "resources";
             continue;
         }
-        if !in_resources {
+        if !in_resources && !in_resource_table {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -481,10 +497,21 @@ pub fn parse_resources_toml(text: &str) -> Vec<(String, Vec<String>)> {
             } else {
                 vec![value.trim_matches(|c| c == '"' || c == '\'').to_string()]
             };
+        if in_resource_table {
+            if let Some(p) = pending.as_mut() {
+                match key.as_str() {
+                    "name" => p.0 = patterns.first().cloned(),
+                    "paths" => p.1 = patterns,
+                    _ => {}
+                }
+            }
+            continue;
+        }
         if !key.is_empty() && !patterns.is_empty() {
             out.push((key, patterns));
         }
     }
+    flush(&mut pending, &mut out);
     out
 }
 
@@ -540,6 +567,17 @@ mod tests {
         assert_eq!(rules[0].0, "schema");
         assert_eq!(rules[0].1, vec!["db/schema.sql", "migrations/*"]);
         assert_eq!(rules[1].1, vec!["**/*.proto"]);
+    }
+
+    #[test]
+    fn resources_toml_resource_tables() {
+        // The §6.2 item 7 schema: `[[resource]]` with `name` and `paths`.
+        let text = "[[resource]]\nname = \"schema\"\npaths = [\"migrations/*.sql\"]\n\n[[resource]]\nname = \"proto\"\npaths = [\"**/*.proto\", \"api/*.json\"]\n";
+        let rules = parse_resources_toml(text);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0], ("schema".to_string(), vec!["migrations/*.sql".to_string()]));
+        assert_eq!(rules[1].0, "proto");
+        assert_eq!(rules[1].1, vec!["**/*.proto", "api/*.json"]);
     }
 
     #[test]

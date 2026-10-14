@@ -38,6 +38,11 @@ if [ -n "$SHARP" ] && [ ! -x "$SHARP" ]; then
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/sharp-confound.XXXXXX")
+# A git shim that fails loudly, put first on PATH for every sharp run (§13).
+shim="$work/noshim"
+mkdir -p "$shim"
+printf '#!/bin/sh\necho "git binary invoked: $*" >&2\nexit 97\n' > "$shim/git"
+chmod +x "$shim/git"
 export CARGO_TARGET_DIR="$work/target"
 export CARGO_NET_OFFLINE=true
 cleanup() {
@@ -145,7 +150,9 @@ for name in "${cases[@]}"; do
   fi
 
   # Sharp. The projection of branch b onto target a, per git-backed-design §5.
-  sh_out=$(cd "$repo" && "$SHARP" projection b --target a 2>"$work/$name.sharp.err")
+  # The git binary is shadowed for the sharp run (§13): a Sharp that shells
+  # out to git fails the case.
+  sh_out=$(cd "$repo" && PATH="$shim:$PATH" "$SHARP" projection b --target a 2>"$work/$name.sharp.err")
   sh_rc=$?
   printf '%s\n' "$sh_out" >"$work/$name.sharp.out"
   status=$(sharp_status "$sh_out")

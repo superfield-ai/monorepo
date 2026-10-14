@@ -65,6 +65,10 @@ pub struct Term {
     /// The blob the library left at `path` in the merged tree (markers), if any.
     #[serde(default)]
     pub merged: Option<ObjectId>,
+    /// Why the ladder stopped here, for the `gate`, `resource:<name>` and
+    /// rename classifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// The conflict note on a projection commit (§6.1).
@@ -300,6 +304,17 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
         tree = gitlib::edit_tree(repo, Some(tree), &inherited, &[])?;
     }
 
+    // The honesty rule (§6.2 item 8): a tree the gate refuses is a dilemma.
+    let mut gated_at = None;
+    if terms.is_empty() {
+        if let Some(bt) = base_tree {
+            let sides = Sides::compute(repo, bt, ours_tree, theirs_tree)?;
+            let (extra, gated) = honesty_terms(repo, tree, ours_tree, theirs_tree, &sides, target_tip)?;
+            terms.extend(extra);
+            gated_at = gated;
+        }
+    }
+
     // 5. commit, ref, note
     let status = if terms.is_empty() { "clean" } else { "dilemma" };
     let message = format!(
@@ -330,7 +345,7 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
     }
     let note = ConflictNote {
         status: status.to_string(),
-        gated_at: None,
+        gated_at,
         target: short_ref(&target_ref),
         branch: short_ref(&branch_ref),
         target_tip,
@@ -361,10 +376,30 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
     })
 }
 
+/// What each side changed against the base, for the rungs that look past
+/// the conflicted paths (§6.2 items 4, 7 and 8).
+pub struct Sides {
+    pub base: ObjectId,
+    pub ours: Vec<gitlib::DiffChange>,
+    pub theirs: Vec<gitlib::DiffChange>,
+}
+
+impl Sides {
+    pub fn compute(repo: &Repo, base: ObjectId, ours: ObjectId, theirs: ObjectId) -> Result<Sides, SharpError> {
+        Ok(Sides {
+            base,
+            ours: gitlib::diff_trees(repo, base, ours)?,
+            theirs: gitlib::diff_trees(repo, base, theirs)?,
+        })
+    }
+}
+
 /// Steps 2 to 4 of §6 without a ref: the library's tree merge of `ours` and
 /// `theirs` over `base`, the Tier-1 ladder on every conflicted path, then the
-/// memoized resolutions. Returns the final tree and the terms still open.
-/// `land --fission` (§12) runs it per changeset.
+/// memoized resolutions, then the rungs that work on the whole tree:
+/// symbol-rename propagation on both sides (§6.2 item 4) and resource
+/// interference (§6.2 item 7). Returns the final tree and the terms still
+/// open. `land --fission` (§12) runs it per changeset.
 pub fn merge_with_ladder(
     repo: &Repo,
     base_tree: Option<ObjectId>,
@@ -372,16 +407,18 @@ pub fn merge_with_ladder(
     theirs_tree: ObjectId,
 ) -> Result<(ObjectId, Vec<Term>), SharpError> {
     let merged = gitlib::merge_trees(repo, base_tree, ours_tree, theirs_tree)?;
+    let sides = match base_tree {
+        Some(b) => Some(Sides::compute(repo, b, ours_tree, theirs_tree)?),
+        None => None,
+    };
     let mut upserts: Vec<(String, String, ObjectId)> = Vec::new();
     let mut deletes: Vec<String> = Vec::new();
     let mut terms: Vec<Term> = Vec::new();
     for c in &merged.conflicts {
-        match resolve_conflict(repo, c)? {
-            Resolved::Blob { mode, id } => {
-                upserts.push((c.path.clone(), mode, id));
-                if c.theirs_path != c.path {
-                    deletes.push(c.theirs_path.clone());
-                }
+        match resolve_conflict(repo, c, sides.as_ref())? {
+            Resolved::Blob { path, mode, id, remove } => {
+                upserts.push((path, mode, id));
+                deletes.extend(remove);
             }
             Resolved::Term(term) => {
                 let mut term = *term;
@@ -398,12 +435,290 @@ pub fn merge_with_ladder(
             }
         }
     }
-    let tree = if upserts.is_empty() && deletes.is_empty() {
+    let mut tree = if upserts.is_empty() && deletes.is_empty() {
         merged.tree
     } else {
         gitlib::edit_tree(repo, Some(merged.tree), &upserts, &deletes)?
     };
+    if let Some(s) = &sides {
+        // Symbol-rename propagation, both directions (§6.2 item 4): a symbol
+        // one side renamed everywhere is renamed in the files the other side
+        // touched, so a stale caller added beside the rename follows it.
+        let mut ups: Vec<(String, String, ObjectId)> = Vec::new();
+        let ren_ours = side_renames(repo, &s.ours)?;
+        let ren_theirs = side_renames(repo, &s.theirs)?;
+        propagate_renames(repo, tree, &ren_ours, &s.theirs, &terms, &mut ups)?;
+        propagate_renames(repo, tree, &ren_theirs, &s.ours, &terms, &mut ups)?;
+        if !ups.is_empty() {
+            tree = gitlib::edit_tree(repo, Some(tree), &ups, &[])?;
+        }
+        // A `use` line both sides added to one Rust file (taxonomy B13): the
+        // library merges it clean with the line twice, so the ladder never
+        // saw it. Keep one.
+        let mut ups: Vec<(String, String, ObjectId)> = Vec::new();
+        let theirs_touched: std::collections::BTreeSet<&str> =
+            touched_paths(&s.theirs).iter().map(|c| c.path.as_str()).collect();
+        for c in touched_paths(&s.ours) {
+            if !is_rust(&c.path) || !theirs_touched.contains(c.path.as_str()) || terms.iter().any(|t| t.path == c.path) {
+                continue;
+            }
+            let Some(entry) = gitlib::tree_lookup(repo, tree, &c.path)? else {
+                continue;
+            };
+            if entry.mode == "040000" || entry.mode == "160000" {
+                continue;
+            }
+            let Some(text) = read_text(repo, entry.id)? else {
+                continue;
+            };
+            if let Some(fixed) = crate::textmerge::dedup_use_lines(&text) {
+                let id = gitlib::write_blob(repo, fixed.as_bytes())?;
+                ups.push((c.path.clone(), entry.mode.clone(), id));
+            }
+        }
+        if !ups.is_empty() {
+            tree = gitlib::edit_tree(repo, Some(tree), &ups, &[])?;
+        }
+        // Resource interference (§6.2 item 7).
+        let extra = resource_terms(repo, tree, ours_tree, theirs_tree, s, &terms)?;
+        terms.extend(extra);
+    }
     Ok((tree, terms))
+}
+
+/// The paths a side added, modified or renamed to.
+fn touched_paths(changes: &[gitlib::DiffChange]) -> Vec<&gitlib::DiffChange> {
+    changes
+        .iter()
+        .filter(|c| !matches!(c.kind, gitlib::ChangeKind::Deleted))
+        .collect()
+}
+
+fn is_rust(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e == "rs")
+}
+
+/// The symbol renames a side made across the Rust files it modified.
+fn side_renames(repo: &Repo, changes: &[gitlib::DiffChange]) -> Result<Vec<(String, String)>, SharpError> {
+    let mut pairs = Vec::new();
+    for c in changes {
+        let (Some(old), Some(new)) = (c.old_id, c.new_id) else {
+            continue;
+        };
+        if !is_rust(&c.path) {
+            continue;
+        }
+        let ob = gitlib::read_blob(repo, old)?;
+        let nb = gitlib::read_blob(repo, new)?;
+        if gitlib::is_binary(&ob) || gitlib::is_binary(&nb) {
+            continue;
+        }
+        if let (Ok(o), Ok(n)) = (String::from_utf8(ob), String::from_utf8(nb)) {
+            pairs.push((o, n));
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(crate::textmerge::detect_renames(&pairs))
+}
+
+/// Apply `renames` to every Rust file in `tree` that `other` touched and
+/// that is not an open term.
+fn propagate_renames(
+    repo: &Repo,
+    tree: ObjectId,
+    renames: &[(String, String)],
+    other: &[gitlib::DiffChange],
+    terms: &[Term],
+    ups: &mut Vec<(String, String, ObjectId)>,
+) -> Result<(), SharpError> {
+    if renames.is_empty() {
+        return Ok(());
+    }
+    for c in touched_paths(other) {
+        if !is_rust(&c.path) || terms.iter().any(|t| t.path == c.path) {
+            continue;
+        }
+        let Some(entry) = gitlib::tree_lookup(repo, tree, &c.path)? else {
+            continue;
+        };
+        if entry.mode == "040000" || entry.mode == "160000" {
+            continue;
+        }
+        let bytes = gitlib::read_blob(repo, entry.id)?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if let Some(renamed) = crate::textmerge::rename_identifiers(&text, renames) {
+            if renamed != text {
+                let id = gitlib::write_blob(repo, renamed.as_bytes())?;
+                ups.push((c.path.clone(), entry.mode.clone(), id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `[[resource]]` rules of `.sharp/resources.toml` in `tree`.
+fn resource_rules(repo: &Repo, tree: ObjectId) -> Result<Vec<(String, Vec<String>)>, SharpError> {
+    match gitlib::tree_lookup(repo, tree, ".sharp/resources.toml")? {
+        Some(e) if e.mode != "040000" => Ok(crate::changeset::parse_resources_toml(
+            &String::from_utf8_lossy(&gitlib::read_blob(repo, e.id)?),
+        )),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Two sides that add or modify different paths under one resource
+/// interfere (§6.2 item 7): one term per path on our side, classified
+/// `resource:<name>`.
+fn resource_terms(
+    repo: &Repo,
+    tree: ObjectId,
+    ours_tree: ObjectId,
+    theirs_tree: ObjectId,
+    s: &Sides,
+    open: &[Term],
+) -> Result<Vec<Term>, SharpError> {
+    let rules = resource_rules(repo, tree)?;
+    let mut out = Vec::new();
+    for (name, globs) in rules {
+        let hit = |c: &&gitlib::DiffChange| globs.iter().any(|g| crate::changeset::glob_match(g, &c.path));
+        let ours: Vec<&gitlib::DiffChange> = touched_paths(&s.ours).into_iter().filter(hit).collect();
+        let theirs: Vec<&gitlib::DiffChange> = touched_paths(&s.theirs).into_iter().filter(hit).collect();
+        if ours.is_empty() || theirs.is_empty() {
+            continue;
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            ours.iter().chain(theirs.iter()).map(|c| c.path.as_str()).collect();
+        if distinct.len() < 2 {
+            continue;
+        }
+        let list = |v: &[&gitlib::DiffChange]| v.iter().map(|c| c.path.as_str()).collect::<Vec<_>>().join(", ");
+        let detail = format!(
+            "resource {name}: branch touched [{}], target touched [{}]",
+            list(&ours),
+            list(&theirs)
+        );
+        for c in &ours {
+            if open.iter().any(|t| t.path == c.path) || out.iter().any(|t: &Term| t.path == c.path) {
+                continue;
+            }
+            let mut t = path_term(repo, &c.path, s.base, ours_tree, theirs_tree, &format!("resource:{name}"))?;
+            t.detail = Some(detail.clone());
+            t.merged = gitlib::tree_lookup(repo, tree, &c.path)?.map(|e| e.id);
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+/// A term for `path` from the three trees.
+fn path_term(
+    repo: &Repo,
+    path: &str,
+    base_tree: ObjectId,
+    ours_tree: ObjectId,
+    theirs_tree: ObjectId,
+    classification: &str,
+) -> Result<Term, SharpError> {
+    let look = |t: ObjectId| -> Result<Option<gitlib::TreeEntry>, SharpError> {
+        Ok(gitlib::tree_lookup(repo, t, path)?.filter(|e| e.mode != "040000"))
+    };
+    let (b, o, t) = (look(base_tree)?, look(ours_tree)?, look(theirs_tree)?);
+    let id = |e: &Option<gitlib::TreeEntry>| e.as_ref().map(|e| e.id);
+    let mode = |e: &Option<gitlib::TreeEntry>| e.as_ref().map(|e| e.mode.clone());
+    Ok(Term {
+        path: path.to_string(),
+        term: term_id(id(&b), id(&o), id(&t)),
+        base: id(&b),
+        ours: id(&o),
+        theirs: id(&t),
+        base_mode: mode(&b),
+        ours_mode: mode(&o),
+        theirs_mode: mode(&t),
+        classification: classification.to_string(),
+        merged: None,
+        detail: None,
+    })
+}
+
+/// The honesty rule (§6.2 item 8): a merged tree the gate refuses, when the
+/// branch alone passes it, is a dilemma, never clean. Runs only when both
+/// sides changed something and the tree declares a gate (§7). Returns the
+/// terms and, when the gate passed, the trunk commit it stands for so `land`
+/// does not run it again.
+fn honesty_terms(
+    repo: &Repo,
+    tree: ObjectId,
+    ours_tree: ObjectId,
+    theirs_tree: ObjectId,
+    s: &Sides,
+    trunk: ObjectId,
+) -> Result<(Vec<Term>, Option<ObjectId>), SharpError> {
+    if s.ours.is_empty() || s.theirs.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let policy = crate::land::load_policy(repo, tree)?;
+    if crate::land::detect_gate(repo, tree, &policy)?.is_none() {
+        return Ok((Vec::new(), None));
+    }
+    let report = crate::land::gate(repo, tree, trunk)?;
+    if report.passed() {
+        return Ok((Vec::new(), Some(trunk)));
+    }
+    if report.status != "failed" {
+        // A timeout or a hook veto is not a merge dilemma; land reports it.
+        return Ok((Vec::new(), None));
+    }
+    // The branch alone must pass, or the breakage is its own.
+    let alone = crate::land::gate(repo, ours_tree, trunk)?;
+    if !alone.passed() {
+        return Ok((Vec::new(), None));
+    }
+    let output = format!(
+        "{}\n{}",
+        report.stdout.as_deref().unwrap_or(""),
+        report.stderr.as_deref().unwrap_or("")
+    );
+    let mut paths: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("--> ") {
+            let p = rest.split(':').next().unwrap_or("").trim();
+            if !p.is_empty() && !paths.iter().any(|x| x == p) && gitlib::tree_lookup(repo, tree, p)?.is_some() {
+                paths.push(p.to_string());
+            }
+        } else if t.starts_with("error") && errors.len() < 20 {
+            errors.push(t.to_string());
+        }
+    }
+    if paths.is_empty() {
+        let ours: std::collections::BTreeSet<&str> = touched_paths(&s.ours).iter().map(|c| c.path.as_str()).collect();
+        let theirs: std::collections::BTreeSet<&str> = touched_paths(&s.theirs).iter().map(|c| c.path.as_str()).collect();
+        paths = ours.intersection(&theirs).map(|p| p.to_string()).collect();
+        if paths.is_empty() {
+            paths = ours.into_iter().map(str::to_string).collect();
+        }
+    }
+    let detail = format!(
+        "gate {} refused the merged tree; the branch alone passes\n{}",
+        report.command.as_ref().map(|c| c.join(" ")).unwrap_or_default(),
+        errors.join("\n")
+    );
+    let mut out = Vec::new();
+    for p in paths {
+        let mut t = path_term(repo, &p, s.base, ours_tree, theirs_tree, "gate")?;
+        t.detail = Some(detail.clone());
+        t.merged = gitlib::tree_lookup(repo, tree, &p)?.map(|e| e.id);
+        out.push(t);
+    }
+    Ok((out, None))
 }
 
 /// Rewrite the conflict note of a projection commit with `gated_at` set:
@@ -483,7 +798,14 @@ pub fn list(repo: &Repo) -> Result<Vec<(String, ObjectId, ConflictNote)>, SharpE
 // ── The per-path ladder ─────────────────────────────────────────────────────
 
 enum Resolved {
-    Blob { mode: String, id: ObjectId },
+    /// `id` goes to `path` with `mode`; `remove` names paths to drop (the
+    /// source of a rename).
+    Blob {
+        path: String,
+        mode: String,
+        id: ObjectId,
+        remove: Vec<String>,
+    },
     Term(Box<Term>),
 }
 
@@ -507,13 +829,87 @@ fn term_of(c: &Conflict, classification: &str) -> Term {
         theirs_mode: c.theirs_mode.clone(),
         classification: classification.to_string(),
         merged: None,
+        detail: None,
     }
 }
 
-/// Run the Tier-1 ladder of `tier1.rs` on one conflicted path. Symbol-rename
-/// propagation needs a language server and is not run here; file renames were
-/// already followed by the tree merge.
-fn resolve_conflict(repo: &Repo, c: &Conflict) -> Result<Resolved, SharpError> {
+/// A blob as text, `None` when binary or not UTF-8.
+fn read_text(repo: &Repo, id: ObjectId) -> Result<Option<String>, SharpError> {
+    let bytes = gitlib::read_blob(repo, id)?;
+    if gitlib::is_binary(&bytes) {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+/// The content rungs of the ladder on one path: the structural merge
+/// (lines, then Rust tokens), whitespace equivalence, concat additions.
+fn merge_text(path: &str, base: &str, ours: &str, theirs: &str) -> Result<Option<String>, SharpError> {
+    if let Some(text) = tier1::try_structural_merge(path, base, ours, theirs) {
+        return Ok(Some(text));
+    }
+    if let Some(text) = tier1::try_whitespace_equivalent(path, base, ours, theirs)? {
+        return Ok(Some(text));
+    }
+    Ok(tier1::try_concat_additions(base, ours, theirs))
+}
+
+/// Token-set (Rust) or line-set similarity of two blobs, 0 to 1.
+fn similarity(path: &str, a: &str, b: &str) -> f64 {
+    use crate::file_rename::{jaccard, line_set};
+    use std::collections::HashSet;
+    if is_rust(path) {
+        if let (Some(ta), Some(tb)) = (crate::textmerge::rust_tokens(a), crate::textmerge::rust_tokens(b)) {
+            let sa: HashSet<String> = ta.into_iter().map(|t| t.key).collect();
+            let sb: HashSet<String> = tb.into_iter().map(|t| t.key).collect();
+            return jaccard(&sa, &sb);
+        }
+    }
+    jaccard(&line_set(a), &line_set(b))
+}
+
+/// For a modify/delete, the path the deleting side moved the file to, if any:
+/// a file it added whose content is at least half similar to the base blob.
+/// This is the file-rename redirection rung the tree merge missed (a rename
+/// plus a reformat drops below the library's similarity floor).
+fn rename_destination(
+    repo: &Repo,
+    c: &Conflict,
+    base_text: &str,
+    deleter: &[gitlib::DiffChange],
+    other_tree_paths: &[Term],
+) -> Result<Option<(String, String, ObjectId)>, SharpError> {
+    let ext = std::path::Path::new(&c.path).extension().map(|e| e.to_os_string());
+    let mut best: Option<(f64, String, ObjectId)> = None;
+    for d in deleter {
+        let is_candidate = match &d.kind {
+            gitlib::ChangeKind::Added => true,
+            gitlib::ChangeKind::Renamed { from } => from == &c.path,
+            _ => false,
+        };
+        if !is_candidate || d.path == c.path {
+            continue;
+        }
+        if std::path::Path::new(&d.path).extension().map(|e| e.to_os_string()) != ext {
+            continue;
+        }
+        if other_tree_paths.iter().any(|t| t.path == d.path) {
+            continue;
+        }
+        let Some(id) = d.new_id else { continue };
+        let Some(text) = read_text(repo, id)? else { continue };
+        let score = similarity(&c.path, base_text, &text);
+        if score >= 0.5 && best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, d.path.clone(), id));
+        }
+    }
+    Ok(best.map(|(_, p, id)| (p, "100644".to_string(), id)))
+}
+
+/// Run the Tier-1 ladder of `tier1.rs` on one conflicted path: file-rename
+/// redirection (both sides), then the content rungs at the surviving path.
+/// Symbol-rename propagation runs over the whole tree afterwards.
+fn resolve_conflict(repo: &Repo, c: &Conflict, sides: Option<&Sides>) -> Result<Resolved, SharpError> {
     let is_blob = |m: &Option<String>| {
         m.as_deref()
             .map(|m| matches!(m.trim_start_matches('0'), "100644" | "100755"))
@@ -525,47 +921,92 @@ fn resolve_conflict(repo: &Repo, c: &Conflict) -> Result<Resolved, SharpError> {
     if !(is_blob(&c.base_mode) && is_blob(&c.ours_mode) && is_blob(&c.theirs_mode)) {
         return Ok(Resolved::Term(Box::new(term_of(c, &c.kind))));
     }
-    let (Some(ours), Some(theirs)) = (c.ours_id, c.theirs_id) else {
-        // modify/delete: Tier-3 escalation (tier1.rs `ADeletedBEdited`).
-        return Ok(Resolved::Term(Box::new(term_of(c, "modify-delete"))));
+    let mode = entry_mode(c);
+    let (ours, theirs) = match (c.ours_id, c.theirs_id) {
+        (Some(o), Some(t)) => (o, t),
+        (o, t) => {
+            // modify/delete. The deleting side may have moved the file: then
+            // the modifying side's edit is merged at the new path (§6.2 item 5).
+            let (Some(base), Some(s)) = (c.base_id, sides) else {
+                return Ok(Resolved::Term(Box::new(term_of(c, "modify-delete"))));
+            };
+            let Some(base_c) = read_text(repo, base)? else {
+                return Ok(Resolved::Term(Box::new(term_of(c, "modify-delete"))));
+            };
+            let (kept, deleter) = match (o, t) {
+                (Some(o), None) => (o, &s.theirs),
+                (None, Some(t)) => (t, &s.ours),
+                _ => return Ok(Resolved::Term(Box::new(term_of(c, "modify-delete")))),
+            };
+            let Some((dest, dest_mode, dest_id)) = rename_destination(repo, c, &base_c, deleter, &[])? else {
+                return Ok(Resolved::Term(Box::new(term_of(c, "modify-delete"))));
+            };
+            let (Some(kept_c), Some(dest_c)) = (read_text(repo, kept)?, read_text(repo, dest_id)?) else {
+                return Ok(Resolved::Term(Box::new(term_of(c, "modify-delete"))));
+            };
+            // Sides at the destination: ours stays ours.
+            let (o_c, t_c) = if o.is_some() { (kept_c, dest_c) } else { (dest_c, kept_c) };
+            let Some(text) = merge_text(&dest, &base_c, &o_c, &t_c)? else {
+                let mut term = term_of(c, "rename-related");
+                term.detail = Some(format!("{} was renamed to {dest} on the other side", c.path));
+                return Ok(Resolved::Term(Box::new(term)));
+            };
+            return Ok(Resolved::Blob {
+                path: dest,
+                mode: dest_mode,
+                id: gitlib::write_blob(repo, text.as_bytes())?,
+                remove: vec![c.path.clone()],
+            });
+        }
     };
+    // The sides disagree on the path: the one absent from the base is the
+    // rename destination. Both absent is a rename/rename dilemma.
+    let mut dest = c.path.clone();
+    let mut remove = Vec::new();
+    if c.theirs_path != c.path {
+        let Some(s) = sides else {
+            return Ok(Resolved::Term(Box::new(term_of(c, "rename-related"))));
+        };
+        let in_base = |p: &str| -> Result<bool, SharpError> { Ok(gitlib::tree_lookup(repo, s.base, p)?.is_some()) };
+        match (in_base(&c.path)?, in_base(&c.theirs_path)?) {
+            (true, false) => {
+                dest = c.theirs_path.clone();
+                remove.push(c.path.clone());
+            }
+            (false, true) => remove.push(c.theirs_path.clone()),
+            _ => {
+                let mut term = term_of(c, "rename-related");
+                term.detail = Some(format!("both sides renamed: {} and {}", c.path, c.theirs_path));
+                return Ok(Resolved::Term(Box::new(term)));
+            }
+        }
+    }
     if ours == theirs {
         if c.ours_mode != c.theirs_mode && c.ours_mode.is_some() && c.theirs_mode.is_some() {
             return Ok(Resolved::Term(Box::new(term_of(c, "mode"))));
         }
         return Ok(Resolved::Blob {
-            mode: entry_mode(c),
+            path: dest,
+            mode,
             id: ours,
+            remove,
         });
     }
     let Some(base) = c.base_id else {
         // add/add with different content: tier1.rs `AAddedBAddedDiff` is unhandled.
         return Ok(Resolved::Term(Box::new(term_of(c, "add-add"))));
     };
-    let read = |id: ObjectId| -> Result<Option<String>, SharpError> {
-        let bytes = gitlib::read_blob(repo, id)?;
-        if gitlib::is_binary(&bytes) {
-            return Ok(None);
-        }
-        Ok(String::from_utf8(bytes).ok())
-    };
-    let (Some(base_c), Some(ours_c), Some(theirs_c)) = (read(base)?, read(ours)?, read(theirs)?)
+    let (Some(base_c), Some(ours_c), Some(theirs_c)) =
+        (read_text(repo, base)?, read_text(repo, ours)?, read_text(repo, theirs)?)
     else {
         return Ok(Resolved::Term(Box::new(term_of(c, "binary"))));
     };
-    let mode = entry_mode(c);
-    // Whitespace equivalence: a pure reformat yields to the semantic side.
-    if let Some(text) = tier1::try_whitespace_equivalent(&c.path, &base_c, &ours_c, &theirs_c)? {
+    if let Some(text) = merge_text(&dest, &base_c, &ours_c, &theirs_c)? {
         return Ok(Resolved::Blob {
+            path: dest,
             mode,
             id: gitlib::write_blob(repo, text.as_bytes())?,
-        });
-    }
-    // Concat additions: both sides only added lines.
-    if let Some(text) = tier1::try_concat_additions(&base_c, &ours_c, &theirs_c) {
-        return Ok(Resolved::Blob {
-            mode,
-            id: gitlib::write_blob(repo, text.as_bytes())?,
+            remove,
         });
     }
     let classification = match c.kind.as_str() {
