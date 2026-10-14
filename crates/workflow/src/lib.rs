@@ -970,4 +970,5 @@ mod tests {
     include!("tests/ci_command_worktree.rs");
     include!("tests/scope.rs");
     include!("tests/receipt.rs");
+    include!("tests/adopted_evidence.rs");
 }

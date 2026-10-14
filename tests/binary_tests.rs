@@ -11,6 +11,8 @@ mod multinode;
 #[allow(dead_code)]
 mod support;
 
+#[path = "adopt_merged_command.rs"]
+mod adopt_merged_command;
 #[path = "auto_loop.rs"]
 mod auto_loop;
 #[path = "backup.rs"]

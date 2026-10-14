@@ -902,6 +902,20 @@ impl forge_flowd_protocol::GateBackend for GateEngine {
                 args: args.clone(),
                 session_token: None,
             },
+            GateAction::AdoptMerged { feature_id, args } => GateRequest {
+                protocol: 1,
+                kind: "gate".to_string(),
+                command: "adopt-merged".to_string(),
+                project: args
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ctl")
+                    .to_string(),
+                feature_id: feature_id.clone(),
+                repo: "".to_string(),
+                args: args.clone(),
+                session_token: None,
+            },
             GateAction::Import { data } => GateRequest {
                 protocol: 1,
                 kind: "gate".to_string(),

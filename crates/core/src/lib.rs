@@ -1,4 +1,5 @@
 pub mod access;
+pub mod adopt;
 pub mod barrier;
 pub mod bound;
 pub mod cache;

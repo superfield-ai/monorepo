@@ -311,6 +311,9 @@ capability_families! {
         SetCi,
         SetReview,
         MergeFeature,
+        // Declares a feature merged, the claim `merge-feature` makes, so
+        // flowd's policy decides it the same way.
+        AdoptMerged,
         ReleaseTag,
         SetDefaultBranch,
         Import,

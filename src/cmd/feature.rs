@@ -5,6 +5,7 @@ pub(super) fn supports(command: &Commands) -> bool {
         command,
         Commands::AddFeature { .. }
             | Commands::SetStatus { .. }
+            | Commands::AdoptMerged { .. }
             | Commands::Reopen { .. }
             | Commands::RemoveFeature { .. }
             | Commands::SetBranch { .. }
@@ -124,6 +125,7 @@ pub(super) fn execute(
                 review_head_sha: None,
                 spec_quality: None,
                 ci_output: None,
+                adopted_ci_evidence: None,
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
@@ -157,6 +159,81 @@ pub(super) fn execute(
                 }
                 None => {
                     println!("Feature {} not found", id);
+                    CommandOutcome::refused()
+                }
+            }
+        }
+
+        Commands::AdoptMerged {
+            id,
+            commit,
+            ci_exit,
+        } => {
+            let trunk = db.effective_default_branch().to_string();
+            let spec = format!("{}^{{commit}}", commit);
+            let resolved = forge_git::run("git", &["rev-parse", "--verify", "--quiet", &spec]);
+            if !resolved.exit_ok {
+                println!(
+                    "adopt-merged refused (unknown-commit): {} does not name a commit in this \
+                     repository. Fetch it first, then rerun. Nothing changed.",
+                    commit
+                );
+                return CommandOutcome::refused();
+            }
+            let sha = resolved.stdout.trim().to_string();
+            // Gate-family, like `merge-feature`: flowd's policy decides, with
+            // the resolved commit in the request so the audit line names it.
+            if let Err(failure) = send_gate(
+                db.config(),
+                "adopt-merged",
+                &id,
+                serde_json::json!({
+                    "project": gate_project_name(db.config()),
+                    "commit": sha,
+                    "ci_exit": ci_exit,
+                }),
+            ) {
+                eprintln!("{}", failure.message());
+                return CommandOutcome::with_code(failure.exit_code());
+            }
+            let on_trunk = forge_git::git_is_ancestor(&sha, &trunk);
+            match forge_core::adopt::adopt_merged(db, &id, &sha, on_trunk, ci_exit, now) {
+                Ok(forge_core::adopt::Adopted::Recorded) => {
+                    println!("Adopted {} as merged at {} (on {}).", id, sha, trunk);
+                    if let Some(code) = ci_exit.filter(|c| *c != 0) {
+                        println!(
+                            "  advisory: external CI exited {}; recorded as evidence, not a block.",
+                            code
+                        );
+                    }
+                    CommandOutcome::changed()
+                }
+                Ok(forge_core::adopt::Adopted::Unchanged) => {
+                    println!("{} is already adopted at {}. Nothing changed.", id, sha);
+                    CommandOutcome::ok()
+                }
+                Err(why) => {
+                    use forge_core::adopt::AdoptRefusal;
+                    let detail = match &why {
+                        AdoptRefusal::UnknownFeature => format!("feature {} not found", id),
+                        AdoptRefusal::Wontfix => {
+                            format!("{} is wontfix; reopen it first if the work did land", id)
+                        }
+                        AdoptRefusal::AlreadyDone { merge_commit } => format!(
+                            "{} is already done (merge commit {})",
+                            id,
+                            merge_commit.as_deref().unwrap_or("none recorded")
+                        ),
+                        AdoptRefusal::NotOnTrunk => format!(
+                            "{} is not reachable from trunk '{}'; merge it there first",
+                            sha, trunk
+                        ),
+                    };
+                    println!(
+                        "adopt-merged refused ({}): {}. Nothing changed.",
+                        why.reason(),
+                        detail
+                    );
                     CommandOutcome::refused()
                 }
             }
@@ -630,6 +707,9 @@ pub(super) fn execute(
                         forge_workflow::recorded_ci_profile(db, &id)
                             .unwrap_or_else(|| "full".to_string())
                     );
+                    if let Some(out) = forge_core::adopt::evidence_line(f) {
+                        println!("  CI evidence: {}", out);
+                    }
                     println!(
                         "  Review: {} (sha={})",
                         f.review_verdict,

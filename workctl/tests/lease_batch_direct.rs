@@ -55,6 +55,7 @@ fn make_feature(id: &str) -> Feature {
         review_head_sha: None,
         spec_quality: None,
         ci_output: None,
+        adopted_ci_evidence: None,
     }
 }
 
