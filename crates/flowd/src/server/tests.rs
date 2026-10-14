@@ -78,7 +78,7 @@ fn lock_against_concurrent_reconcile_sweeps() -> std::fs::File {
 /// cannot race or prematurely delete anything a test in *this* process
 /// is still using, only debris left by a process that has since exited
 /// (a crashed test binary, or an earlier `cargo test` invocation).
-fn scratch_roots(name: &str) -> ServerRoots {
+pub(super) fn scratch_roots(name: &str) -> ServerRoots {
     sweep_dead_scratch_dirs();
     let dir = {
         sweep_dead_scratch_dirs_f6ca1a06();
@@ -133,7 +133,7 @@ fn sweep_dead_scratch_dirs() {
 /// every pre-`flowd-network-egress` test in this module wants: no
 /// network grants at all, a harmless non-empty `egress_network` in case
 /// some future change reads it even when unused.
-fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
+pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
     NodeGrants {
         capability_grants,
         network_grants: vec![],
@@ -169,7 +169,7 @@ fn node_grants_with_network(
     }
 }
 
-fn base_request(
+pub(super) fn base_request(
     step_id: &str,
     capabilities: Vec<String>,
     sandbox: Option<SandboxConfig>,
@@ -188,7 +188,7 @@ fn base_request(
         cache_root: None,
         run_id: format!("test-run-{}", std::process::id()),
         project: String::new(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
         group: String::new(),

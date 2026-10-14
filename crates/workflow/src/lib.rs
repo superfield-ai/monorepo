@@ -299,6 +299,25 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         ));
     }
 
+    // `ci-run-records-empty-sha`: only sync-branch records `branch_sha`, so a
+    // run-ci with none used to start, submit and record its run under an
+    // empty sha. Resolve the head from git as sync-branch does, record it on
+    // the feature, and refuse by name before any worktree, log or flowd
+    // request exists when git cannot name it.
+    let branch_sha: Option<String> = match branch_sha {
+        Some(sha) if !sha.is_empty() => Some(sha),
+        _ => {
+            let sha = forge_git::git_head_sha(&branch).filter(|s| !s.is_empty()).ok_or_else(|| {
+                format!(
+                    "{}: refused: could not resolve the head sha of branch '{}' (run sync-branch {})",
+                    feature_id, branch, feature_id
+                )
+            })?;
+            db.features.get_mut(feature_id).unwrap().branch_sha = Some(sha.clone());
+            Some(sha)
+        }
+    };
+
     // Empty `selection` means the run is not scoped: one command, as ever.
     let selection: Vec<forge_core::ci_queue::CiSelection> = if group_commands.is_empty() {
         Vec::new()
@@ -968,4 +987,5 @@ mod tests {
     include!("tests/scope.rs");
     include!("tests/receipt.rs");
     include!("tests/adopted_evidence.rs");
+    include!("tests/empty_sha.rs");
 }

@@ -90,7 +90,7 @@ fn request(step: &str, dry_run: bool) -> RunStepRequest {
         cache_root: None,
         run_id: format!("egress-wiring-{step}"),
         project: "ctl".to_string(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
         group: String::new(),

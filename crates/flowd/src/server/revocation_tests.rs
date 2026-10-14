@@ -48,7 +48,7 @@ fn request() -> RunStepRequest {
         cache_root: None,
         run_id: "rev-run".to_string(),
         project: "ctl".to_string(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
         group: String::new(),
