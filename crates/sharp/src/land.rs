@@ -1012,7 +1012,6 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
                 theirs_mode: th.as_ref().map(|e| e.mode.clone()),
                 classification: "inherited".into(),
                 merged: gitlib::tree_lookup(repo, tree, p)?.map(|e| e.id),
-                detail: None,
             });
         }
         for t in &terms {
