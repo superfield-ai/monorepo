@@ -1933,9 +1933,7 @@ fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
     let (mut client, server_side) = UnixStream::pair().unwrap();
     let roots_for_server = scratch_roots("disconnect-v1");
     let roots_for_assert = roots_for_server.clone();
-    // The handler reports its return over a channel so the test can wait
-    // for that event with a bound that names it, rather than polling the
-    // ledger against a wall-clock deadline the container start can outrun.
+    // The handler reports its return over a channel: the event waited for.
     let (returned_tx, returned_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = handle_connection(
@@ -1973,8 +1971,7 @@ fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
         "timed out after 600s waiting for handle_connection to return after the disconnected run",
     );
 
-    // The run reached completion: the ledger records exit 0 for the full
-    // command, well after the disconnect happened.
+    // The run completed: the ledger records exit 0 after the disconnect.
     let ledger_path = roots_for_assert.log_root.join("runs.jsonl");
     let text = std::fs::read_to_string(&ledger_path).unwrap_or_default();
     let line = text
