@@ -143,6 +143,41 @@ pub struct SandboxRecord {
     pub gid: u32,
 }
 
+/// Config-load check of a project's `ci:` section. A declared project is
+/// refused for privilege or an unpinned registry image; an undeclared one
+/// asking for privilege is warned on stderr. A `dockerfile:` spec's FROM
+/// lines are checked when a run reads the file.
+pub fn validate_ci(
+    ci: &crate::config::CiSection,
+    sandbox_image: &str,
+    file: &str,
+) -> Result<(), String> {
+    let capability_lists = std::iter::once(ci.capabilities.as_slice())
+        .chain(ci.workflow.iter().map(|s| s.capabilities.as_slice()));
+    if !is_declared(&ci.sandbox, &ci.require) {
+        if let Some(warning) = undeclared_privilege_warning(file, capability_lists, &ci.docker_args)
+        {
+            eprintln!("{warning}");
+        }
+        return Ok(());
+    }
+    let at = |why: String| format!("{file} {why}");
+    declared_backend(&ci.sandbox, &ci.require).map_err(at)?;
+    for caps in capability_lists {
+        refuse_nested(caps).map_err(at)?;
+    }
+    refuse_privileged_args(&ci.docker_args).map_err(at)?;
+    let image = if ci.image.is_empty() {
+        sandbox_image
+    } else {
+        &ci.image
+    };
+    if !image.starts_with("dockerfile:") {
+        refuse_unpinned_image(image, |_| None).map_err(at)?;
+    }
+    Ok(())
+}
+
 /// The feature that makes the privilege refusal unconditional.
 pub const UNCONDITIONAL_FEATURE: &str = "ci-docker-test-lane";
 

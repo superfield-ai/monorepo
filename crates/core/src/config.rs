@@ -377,32 +377,7 @@ impl ProjectConfig {
             ));
         }
         capability_names::validate_names(&self.ci.capabilities, file, None)?;
-        if crate::ci_backend::is_declared(&self.ci.sandbox, &self.ci.require) {
-            let at = |why: String| format!("{} {}", file, why);
-            crate::ci_backend::declared_backend(&self.ci.sandbox, &self.ci.require).map_err(at)?;
-            crate::ci_backend::refuse_nested(&self.ci.capabilities).map_err(at)?;
-            for step in &self.ci.workflow {
-                crate::ci_backend::refuse_nested(&step.capabilities).map_err(at)?;
-            }
-            crate::ci_backend::refuse_privileged_args(&self.ci.docker_args).map_err(at)?;
-            // A registry image is pinned in this file or refused here; a
-            // `dockerfile:` spec's FROM lines are checked when a run reads it.
-            let image = if self.ci.image.is_empty() {
-                &self.sandbox.image
-            } else {
-                &self.ci.image
-            };
-            if !image.starts_with("dockerfile:") {
-                crate::ci_backend::refuse_unpinned_image(image, |_| None).map_err(at)?;
-            }
-        } else if let Some(warning) = crate::ci_backend::undeclared_privilege_warning(
-            file,
-            std::iter::once(self.ci.capabilities.as_slice())
-                .chain(self.ci.workflow.iter().map(|s| s.capabilities.as_slice())),
-            &self.ci.docker_args,
-        ) {
-            eprintln!("{warning}");
-        }
+        crate::ci_backend::validate_ci(&self.ci, &self.sandbox.image, file)?;
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {

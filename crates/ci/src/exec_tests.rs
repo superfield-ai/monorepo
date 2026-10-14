@@ -608,7 +608,7 @@ use forge_core::FlowExpect;
     #[test]
     fn a_missing_declared_backend_is_refused_and_never_falls_back() {
         use forge_sandbox::backend::CiBackend;
-        crate::exec::test_probe::set(|b| b == CiBackend::Fastenv);
+        crate::ci_sandbox::test_probe::set(|b| b == CiBackend::Fastenv);
         let dir = scratch("ci-backend-missing");
         let sandbox = SandboxConfig {
             image: "alpine:3".to_string(),
@@ -616,7 +616,7 @@ use forge_core::FlowExpect;
             ..Default::default()
         };
         let (result, cost) = run_confined(&sandbox, Some(&dir), "true", &[]);
-        crate::exec::test_probe::set(forge_sandbox::backend::backend_available);
+        crate::ci_sandbox::test_probe::set(forge_sandbox::backend::backend_available);
         assert!(!result.exit_ok);
         assert!(
             result.stderr.contains("'docker' is required"),
