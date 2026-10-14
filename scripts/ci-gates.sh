@@ -235,9 +235,14 @@ if [ "$mode" = "ci" ]; then
   pkg_args=()
   for p in "${selected[@]}"; do pkg_args+=(-p "$p"); done
   if [ "${#selected[@]}" -gt 0 ]; then
-    cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+    # A failing test must not hide the timings, so the status is kept and returned after they print.
+    test_status=0
+    cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log" || test_status=$?
     printf '\ntest time per binary (longest first):\n'
     test_times "$test_log"
+    if [ "$test_status" -ne 0 ]; then
+      exit "$test_status"
+    fi
   fi
 
   if [ "$run_nexum" = 1 ]; then
