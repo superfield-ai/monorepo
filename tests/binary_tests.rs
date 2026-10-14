@@ -115,6 +115,8 @@ mod set_criteria_checklist;
 mod set_group_field_commands;
 #[path = "set_problem_command.rs"]
 mod set_problem_command;
+#[path = "show_feature_sandbox.rs"]
+mod show_feature_sandbox;
 #[path = "source_layout.rs"]
 mod source_layout;
 #[path = "unclaimed_worktree_hook.rs"]
