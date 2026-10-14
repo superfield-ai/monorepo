@@ -1,5 +1,6 @@
 use melt_runtime::testpg::{running, sweep_orphans};
 use std::net::TcpStream;
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Mutex, MutexGuard};
 
 /// The tests share one runtime, and `running()` counts every container in it. They take turns, so one test's
@@ -63,4 +64,19 @@ fn mail_server_runs_on_the_launcher_too() {
     let mail = melt_runtime::testmail::start();
     mail.send("launcher", "hello").unwrap();
     assert_ne!(mail.imap_port, mail.smtp_port);
+}
+
+/// The tier is reported by the instance, not guessed from the uid: a plain process for any non-root user,
+/// a container for root.
+#[test]
+fn reports_its_tier() {
+    let _alone = alone();
+    let pg = melt_runtime::testpg::start();
+    let root = std::fs::metadata("/proc/self").unwrap().uid() == 0;
+    let want = if root {
+        melt_runtime::testpg::TestTier::Container
+    } else {
+        melt_runtime::testpg::TestTier::PlainProcess
+    };
+    assert_eq!(pg.tier(), want);
 }

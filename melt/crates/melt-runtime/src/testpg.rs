@@ -68,6 +68,24 @@ enum Backend {
     Plain(plain::Proc),
 }
 
+/// How a [`TestPg`] is running. The demo and other callers report this instead of guessing from the uid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestTier {
+    /// A container started by the root launcher.
+    Container,
+    /// A plain process of the invoking user, from the unpacked image layers.
+    PlainProcess,
+}
+
+impl std::fmt::Display for TestTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TestTier::Container => "container",
+            TestTier::PlainProcess => "plain process",
+        })
+    }
+}
+
 pub struct TestPg {
     backend: Backend,
     pub host: &'static str,
@@ -83,6 +101,14 @@ pub(crate) fn random_password() -> std::io::Result<String> {
 }
 
 impl TestPg {
+    /// The tier this instance runs on.
+    pub fn tier(&self) -> TestTier {
+        match self.backend {
+            Backend::Plain(_) => TestTier::PlainProcess,
+            _ => TestTier::Container,
+        }
+    }
+
     pub fn start() -> Result<TestPg, StartError> {
         // One container initialises at a time per test binary. Parallel tests would otherwise start a
         // dozen Postgres instances at once and starve each other on a busy host.
