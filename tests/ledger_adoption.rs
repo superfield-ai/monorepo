@@ -173,6 +173,10 @@ fn a_passing_ledger_line_is_adopted_and_nothing_else_is() {
     );
     assert!(!text.contains("checks-not-green"), "{text}");
     assert!(ci_green(&repo, &xdg), "the adoption must be saved");
+    // The line carries no profile mark: the label says unknown, never full.
+    assert!(text.contains("profile=unknown"), "{text}");
+    assert!(text.contains("(ci profile: unknown)"), "{text}");
+    assert!(!text.contains("full"), "{text}");
 
     // The adopted record names the branch head it is about.
     let shown = both(&forgectl(&repo, &xdg, &["show-feature", "auth"]));

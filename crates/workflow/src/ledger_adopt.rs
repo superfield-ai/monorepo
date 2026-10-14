@@ -57,6 +57,9 @@ pub(crate) fn ledger_project(db: &Database) -> String {
 /// light CI profile ran in place of the full command.
 const PROFILE_MARK: &str = " ci-profile=";
 
+/// The profile label of an adopted line that carries no mark.
+const UNKNOWN_PROFILE: &str = "unknown";
+
 /// `source` with the profile mark appended when `profile` is set.
 pub(crate) fn with_profile_mark(source: String, profile: Option<&str>) -> String {
     match profile {
@@ -222,15 +225,13 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
         }
     }
 
+    // An unmarked line says nothing about which command ran: it may predate
+    // the mark. The label never claims more than the ledger recorded.
+    let label = profile.as_deref().unwrap_or(UNKNOWN_PROFILE).to_string();
     let provenance = format!(
         "adopted from flowd ledger: run_id={} ts={} step={} sha={} workflow_hash={} exit=0 \
          profile={}",
-        line.run_id,
-        line.ts,
-        line.step_id,
-        sha,
-        workflow_hash,
-        profile.as_deref().unwrap_or("full")
+        line.run_id, line.ts, line.step_id, sha, workflow_hash, label
     );
     // The config-keyed result too, so a project on `required_checks` sees
     // the same evidence. No receipt: this node did not watch the run.
@@ -248,7 +249,7 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             recorded_at: line.ts.parse().unwrap_or(0),
             receipt: None,
             selection: Vec::new(),
-            profile: profile.clone(),
+            profile: Some(label.clone()),
             job_evidence: None,
         };
         let _ = forge_core::plan::results::write_step_result(&store, &record);
