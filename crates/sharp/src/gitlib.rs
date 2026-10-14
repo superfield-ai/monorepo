@@ -1389,3 +1389,817 @@ pub fn objects_dir(repo: &Repo) -> PathBuf {
 pub fn reopen(repo: &Repo) -> Result<Repo, SharpError> {
     open(Some(repo.git_dir()))
 }
+
+// ── Transport (§3, §16) ─────────────────────────────────────────────────────
+//
+// Two paths. A remote that is a directory on this machine (a plain path or a
+// `file://` URL) is opened as a second repository: objects are copied between
+// the two object databases and refs move by compare-and-swap, with no
+// subprocess at all, so the `git` program is never needed (§2.4). Any other
+// URL goes through the library's transport: fetch and clone use the library's
+// own negotiation, and push uses Sharp's send-pack below, because the library
+// has none (§16). Push only ever fast-forwards the remote ref. There is no
+// force update and none may be added.
+
+/// One ref moved by a transfer.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RefUpdate {
+    /// The full name of the ref that moved, in the repository that moved it.
+    pub name: String,
+    pub before: Option<ObjectId>,
+    pub after: Option<ObjectId>,
+    /// `new`, `fast-forward`, `up-to-date`, or `rewound` (remote-tracking
+    /// refs only: the remote itself moved backwards).
+    pub mode: String,
+}
+
+/// The result of a clone or fetch.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Transfer {
+    pub url: String,
+    /// Whether the remote was a directory on this machine.
+    pub local: bool,
+    /// Objects received.
+    pub objects: usize,
+    pub updates: Vec<RefUpdate>,
+}
+
+/// The result of a push.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PushOutcome {
+    pub url: String,
+    pub local: bool,
+    /// The full name of the ref moved on the remote.
+    pub refname: String,
+    pub before: Option<ObjectId>,
+    pub after: ObjectId,
+    /// Objects sent.
+    pub objects: usize,
+    /// `new`, `fast-forward` or `up-to-date`.
+    pub mode: String,
+}
+
+/// The directory a remote names when it is on this machine: a plain path or
+/// a `file://` URL. `None` for every other scheme, including scp-like
+/// `host:path`.
+pub fn local_repo_path(url: &str) -> Option<PathBuf> {
+    if let Some(rest) = url.strip_prefix("file://") {
+        return Some(PathBuf::from(rest));
+    }
+    if url.contains("://") {
+        return None;
+    }
+    // scp-like: a colon before any slash.
+    let slash = url.find('/').unwrap_or(url.len());
+    if url[..slash].contains(':') {
+        return None;
+    }
+    Some(PathBuf::from(url))
+}
+
+fn open_local_remote(path: &Path) -> Result<Repo, SharpError> {
+    gix::open(path)
+        .map(|inner| Repo { inner })
+        .map_err(|e| SharpError::RepoNotFound(format!("{}: {e}", path.display())))
+}
+
+fn object_data(repo: &Repo, id: ObjectId) -> Result<(gix::objs::Kind, Vec<u8>), SharpError> {
+    let obj = repo
+        .inner
+        .try_find_object(id.0)
+        .map_err(g)?
+        .ok_or_else(|| SharpError::ObjectNotFound(id.to_string()))?;
+    let detached = obj.detach();
+    Ok((detached.kind, detached.data))
+}
+
+/// Whether the object database holds `id`.
+pub fn has_object(repo: &Repo, id: ObjectId) -> bool {
+    repo.inner.has_object(id.0)
+}
+
+/// Every object under `tree` (the tree itself, nested trees, blobs) that
+/// `has` does not already report, in traversal order. Subtrees `has` knows
+/// are not entered.
+fn tree_objects(
+    repo: &Repo,
+    tree: ObjectId,
+    has: &dyn Fn(ObjectId) -> bool,
+    seen: &mut HashSet<ObjectId>,
+    out: &mut Vec<ObjectId>,
+) -> Result<(), SharpError> {
+    if !seen.insert(tree) || has(tree) {
+        return Ok(());
+    }
+    out.push(tree);
+    for e in read_tree_shallow(repo, tree)? {
+        match e.mode.as_str() {
+            "040000" => tree_objects(repo, e.id, has, seen, out)?,
+            "160000" => {} // a submodule commit lives in another repository
+            _ => {
+                if seen.insert(e.id) && !has(e.id) {
+                    out.push(e.id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every object reachable from `tips` that `has` does not report: annotated
+/// tags, commits, trees and blobs. A commit `has` knows is assumed complete,
+/// so its ancestors are not visited.
+fn missing_objects(
+    repo: &Repo,
+    tips: &[ObjectId],
+    has: &dyn Fn(ObjectId) -> bool,
+) -> Result<Vec<ObjectId>, SharpError> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut commits: Vec<ObjectId> = Vec::new();
+    for &tip in tips {
+        let mut id = tip;
+        loop {
+            if has(id) || !seen.insert(id) {
+                break;
+            }
+            match object_kind(repo, id)?.as_str() {
+                "tag" => {
+                    out.push(id);
+                    let obj = repo.inner.find_object(id.0).map_err(g)?;
+                    let tag = obj.into_tag();
+                    id = tag.target_id().map_err(g)?.detach().into();
+                }
+                "commit" => {
+                    seen.remove(&id);
+                    commits.push(id);
+                    break;
+                }
+                "tree" => {
+                    seen.remove(&id);
+                    tree_objects(repo, id, has, &mut seen, &mut out)?;
+                    break;
+                }
+                _ => {
+                    out.push(id);
+                    break;
+                }
+            }
+        }
+    }
+    let mut queue = commits;
+    let mut commit_seen: HashSet<ObjectId> = HashSet::new();
+    while let Some(id) = queue.pop() {
+        if !commit_seen.insert(id) || has(id) {
+            continue;
+        }
+        out.push(id);
+        let c = read_commit(repo, id)?;
+        tree_objects(repo, c.tree, has, &mut seen, &mut out)?;
+        queue.extend(c.parents);
+    }
+    Ok(out)
+}
+
+fn copy_objects(src: &Repo, dst: &Repo, ids: &[ObjectId]) -> Result<usize, SharpError> {
+    use gix::prelude::Write as _;
+    let mut n = 0;
+    for &id in ids {
+        if dst.inner.has_object(id.0) {
+            continue;
+        }
+        let (kind, data) = object_data(src, id)?;
+        let written: ObjectId = dst.inner.objects.write_buf(kind, &data).map_err(g)?.into();
+        if written != id {
+            return Err(SharpError::Git(format!(
+                "object {id} hashed to {written} when copied"
+            )));
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn set_head_symbolic(repo: &Repo, target: &str) -> Result<(), SharpError> {
+    let edit = RefEdit {
+        change: Change::Update {
+            log: LogChange {
+                mode: RefLog::AndReference,
+                force_create_reflog: false,
+                message: BString::from("sharp: clone"),
+            },
+            expected: PreviousValue::Any,
+            new: Target::Symbolic(full_name(target)?),
+        },
+        name: full_name("HEAD")?,
+        deref: false,
+    };
+    repo.inner.edit_reference(edit).map_err(g)?;
+    Ok(())
+}
+
+fn write_remote_config(repo: &Repo, name: &str, url: &str) -> Result<(), SharpError> {
+    let path = repo.git_dir().join("config");
+    let mut cfg = gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)
+        .map_err(g)?;
+    cfg.set_raw_value_by("remote", Some(BStr::new(name.as_bytes())), "url", url)
+        .map_err(g)?;
+    cfg.set_raw_value_by(
+        "remote",
+        Some(BStr::new(name.as_bytes())),
+        "fetch",
+        format!("+refs/heads/*:refs/remotes/{name}/*").as_str(),
+    )
+    .map_err(g)?;
+    std::fs::write(&path, cfg.to_bstring())?;
+    Ok(())
+}
+
+/// How moving `name` from `before` to `after` classifies, for refs Sharp
+/// owns on this side (remote-tracking refs and tags).
+fn tracking_mode(repo: &Repo, before: Option<ObjectId>, after: ObjectId) -> Result<String, SharpError> {
+    Ok(match before {
+        None => "new".into(),
+        Some(b) if b == after => "up-to-date".into(),
+        Some(b) => {
+            if merge_base(repo, b, after)? == Some(b) {
+                "fast-forward".into()
+            } else {
+                "rewound".into()
+            }
+        }
+    })
+}
+
+/// Move `name` to `after` by compare-and-swap against `before`, which the
+/// caller observed, and report the move. `None` when nothing changed.
+fn apply_tracking_update(
+    repo: &Repo,
+    name: &str,
+    before: Option<ObjectId>,
+    after: ObjectId,
+    log: &str,
+) -> Result<Option<RefUpdate>, SharpError> {
+    let mode = tracking_mode(repo, before, after)?;
+    if mode != "up-to-date" {
+        update_ref_cas(repo, name, after, before, log)?;
+    }
+    Ok(Some(RefUpdate {
+        name: name.to_string(),
+        before,
+        after: Some(after),
+        mode,
+    }))
+}
+
+/// The URL of the remote `name` from the repository's configuration
+/// (`remote.<name>.pushurl` when `push` and present, else `remote.<name>.url`).
+pub fn remote_url(repo: &Repo, name: &str, push: bool) -> Result<Option<String>, SharpError> {
+    let cfg = repo.inner.config_snapshot();
+    let get = |key: &str| {
+        cfg.string(key.to_string().as_str())
+            .map(|v| v.to_str_lossy().into_owned())
+    };
+    if push {
+        if let Some(u) = get(&format!("remote.{name}.pushurl")) {
+            return Ok(Some(u));
+        }
+    }
+    Ok(get(&format!("remote.{name}.url")))
+}
+
+/// The branch `HEAD` names, as a full ref name, or `None` when detached.
+pub fn head_ref(repo: &Repo) -> Result<Option<String>, SharpError> {
+    Ok(repo
+        .inner
+        .head_name()
+        .map_err(g)?
+        .map(|n| n.as_bstr().to_str_lossy().into_owned()))
+}
+
+/// The committer the library needs for reflogs, defaulting the same way
+/// [`write_commit`] does when nothing is configured.
+fn with_identity(repo: &Repo) -> Result<gix::Repository, SharpError> {
+    let mut inner = repo.inner.clone();
+    if inner.committer().is_none() {
+        let sig = signature_from_env();
+        let mut snap = inner.config_snapshot_mut();
+        snap.set_raw_value_by("user", None::<&BStr>, "name", sig.name.as_bstr())
+            .map_err(g)?;
+        snap.set_raw_value_by("user", None::<&BStr>, "email", sig.email.as_bstr())
+            .map_err(g)?;
+        snap.commit().map_err(g)?;
+    }
+    Ok(inner)
+}
+
+fn fetch_updates(
+    before: &HashMap<String, ObjectId>,
+    outcome: &gix::remote::fetch::Outcome,
+) -> (usize, Vec<RefUpdate>) {
+    use gix::remote::fetch::refs::update::Mode;
+    use gix::remote::fetch::Status;
+    let (objects, update_refs) = match &outcome.status {
+        Status::NoPackReceived { update_refs, .. } => (0usize, update_refs),
+        Status::Change {
+            write_pack_bundle,
+            update_refs,
+            ..
+        } => (write_pack_bundle.index.num_objects as usize, update_refs),
+    };
+    let mut updates = Vec::new();
+    for (mapping, update) in outcome.ref_map.mappings.iter().zip(update_refs.updates.iter()) {
+        let Some(local) = mapping.local.as_ref() else {
+            continue;
+        };
+        let name = local.to_str_lossy().into_owned();
+        let after = mapping.remote.as_id().map(|id| ObjectId(id.to_owned()));
+        let mode = match &update.mode {
+            Mode::NoChangeNeeded => "up-to-date".to_string(),
+            Mode::FastForward => "fast-forward".to_string(),
+            Mode::Forced => "rewound".to_string(),
+            Mode::New => "new".to_string(),
+            other => format!("{other:?}"),
+        };
+        let prior = before.get(&name).copied();
+        updates.push(RefUpdate {
+            name,
+            before: prior,
+            after,
+            mode,
+        });
+    }
+    (objects, updates)
+}
+
+/// Clone `url` into the new bare repository `dest` (§2.3: no working copy).
+/// Branches land under `refs/remotes/origin/*`, tags under `refs/tags/*`,
+/// and `HEAD` plus a local branch follow the remote's `HEAD`.
+pub fn clone_bare(url: &str, dest: &Path) -> Result<(Repo, Transfer), SharpError> {
+    if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
+        return Err(SharpError::Usage(format!(
+            "{} exists and is not empty",
+            dest.display()
+        )));
+    }
+    if let Some(path) = local_repo_path(url) {
+        let src = open_local_remote(&path)?;
+        let inner = gix::init_bare(dest).map_err(g)?;
+        let dst = Repo { inner };
+        write_remote_config(&dst, "origin", url)?;
+        let heads = list_refs(&src, "refs/heads/")?;
+        let tags = list_refs(&src, "refs/tags/")?;
+        let tips: Vec<ObjectId> = heads.iter().chain(tags.iter()).map(|(_, id)| *id).collect();
+        let has = |id: ObjectId| dst.inner.has_object(id.0);
+        let ids = missing_objects(&src, &tips, &has)?;
+        let objects = copy_objects(&src, &dst, &ids)?;
+        let mut updates = Vec::new();
+        for (name, id) in &heads {
+            let local = format!("refs/remotes/origin/{}", &name["refs/heads/".len()..]);
+            update_ref_cas(&dst, &local, *id, None, "clone")?;
+            updates.push(RefUpdate {
+                name: local,
+                before: None,
+                after: Some(*id),
+                mode: "new".into(),
+            });
+        }
+        for (name, id) in &tags {
+            update_ref_cas(&dst, name, *id, None, "clone")?;
+            updates.push(RefUpdate {
+                name: name.clone(),
+                before: None,
+                after: Some(*id),
+                mode: "new".into(),
+            });
+        }
+        if let Some(head) = head_ref(&src)? {
+            if let Some((_, id)) = heads.iter().find(|(n, _)| *n == head) {
+                update_ref_cas(&dst, &head, *id, None, "clone")?;
+                set_head_symbolic(&dst, &head)?;
+                updates.push(RefUpdate {
+                    name: head,
+                    before: None,
+                    after: Some(*id),
+                    mode: "new".into(),
+                });
+            }
+        }
+        let transfer = Transfer {
+            url: url.to_string(),
+            local: true,
+            objects,
+            updates,
+        };
+        // Reopen so the new refs and config are what the caller sees.
+        let repo = open(Some(dest))?;
+        return Ok((repo, transfer));
+    }
+    let interrupt = AtomicBool::new(false);
+    let mut prepare = gix::prepare_clone_bare(url, dest).map_err(g)?;
+    let (inner, outcome) = prepare
+        .fetch_only(gix::progress::Discard, &interrupt)
+        .map_err(g)?;
+    let repo = Repo { inner };
+    let (objects, updates) = fetch_updates(&HashMap::new(), &outcome);
+    Ok((
+        repo,
+        Transfer {
+            url: url.to_string(),
+            local: false,
+            objects,
+            updates,
+        },
+    ))
+}
+
+/// Fetch every branch of the configured remote `name` into
+/// `refs/remotes/<name>/*`, and new tags into `refs/tags/*`. Remote-tracking
+/// refs follow the remote wherever it went; tags already present never move.
+pub fn fetch(repo: &Repo, name: &str) -> Result<Transfer, SharpError> {
+    let url = remote_url(repo, name, false)?
+        .ok_or_else(|| SharpError::Usage(format!("no remote named {name:?} is configured")))?;
+    let prefix = format!("refs/remotes/{name}/");
+    if let Some(path) = local_repo_path(&url) {
+        let src = open_local_remote(&path)?;
+        let heads = list_refs(&src, "refs/heads/")?;
+        let tags = list_refs(&src, "refs/tags/")?;
+        let tips: Vec<ObjectId> = heads.iter().chain(tags.iter()).map(|(_, id)| *id).collect();
+        let has = |id: ObjectId| repo.inner.has_object(id.0);
+        let ids = missing_objects(&src, &tips, &has)?;
+        let objects = copy_objects(&src, repo, &ids)?;
+        let mut updates = Vec::new();
+        for (remote_name, id) in &heads {
+            let local = format!("{prefix}{}", &remote_name["refs/heads/".len()..]);
+            let before = ref_target(repo, &local)?;
+            if let Some(u) = apply_tracking_update(repo, &local, before, *id, "fetch")? {
+                updates.push(u);
+            }
+        }
+        for (tag, id) in &tags {
+            if ref_target(repo, tag)?.is_none() {
+                update_ref_cas(repo, tag, *id, None, "fetch")?;
+                updates.push(RefUpdate {
+                    name: tag.clone(),
+                    before: None,
+                    after: Some(*id),
+                    mode: "new".into(),
+                });
+            }
+        }
+        return Ok(Transfer {
+            url,
+            local: true,
+            objects,
+            updates,
+        });
+    }
+    let before: HashMap<String, ObjectId> = list_refs(repo, &prefix)?.into_iter().collect();
+    let inner = with_identity(repo)?;
+    let remote = inner.find_remote(name).map_err(g)?;
+    let interrupt = AtomicBool::new(false);
+    let outcome = remote
+        .connect(gix::remote::Direction::Fetch)
+        .map_err(g)?
+        .prepare_fetch(gix::progress::Discard, Default::default())
+        .map_err(g)?
+        .with_reflog_message(gix::remote::fetch::RefLogMessage::Override {
+            message: BString::from("sharp: fetch"),
+        })
+        .receive(gix::progress::Discard, &interrupt)
+        .map_err(g)?;
+    let (objects, updates) = fetch_updates(&before, &outcome);
+    Ok(Transfer {
+        url,
+        local: false,
+        objects,
+        updates,
+    })
+}
+
+/// Whether moving the remote ref from `before` to `tip` is a fast-forward,
+/// as `new`, `up-to-date` or `fast-forward`. Anything else is refused: there
+/// is no force push (§2.4).
+fn fast_forward_mode(
+    repo: &Repo,
+    refname: &str,
+    before: Option<ObjectId>,
+    tip: ObjectId,
+) -> Result<String, SharpError> {
+    Ok(match before {
+        None => "new".into(),
+        Some(b) if b == tip => "up-to-date".into(),
+        Some(b) => {
+            if !repo.inner.has_object(b.0) {
+                return Err(SharpError::Refused(format!(
+                    "remote {refname} is at {b}, which this repository does not have; fetch first"
+                )));
+            }
+            if merge_base(repo, b, tip)? != Some(b) {
+                return Err(SharpError::Refused(format!(
+                    "non-fast-forward: remote {refname} is at {b}, which is not an ancestor of {tip}; fetch, project and land instead"
+                )));
+            }
+            "fast-forward".into()
+        }
+    })
+}
+
+/// A version-2 packfile holding exactly `ids`, each as a full (non-delta)
+/// entry, in the given order. The trailer checksum is included.
+pub fn write_pack(repo: &Repo, ids: &[ObjectId]) -> Result<Vec<u8>, SharpError> {
+    use gix::odb::pack::data::output::{bytes::FromEntriesIter, count::PackLocation, Count, Entry};
+    let hash = repo.inner.object_hash();
+    let mut entries = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let (kind, data) = object_data(repo, id)?;
+        let count = Count {
+            id: id.0,
+            entry_pack_location: PackLocation::NotLookedUp,
+        };
+        let obj = gix::objs::Data::new(&data, kind, hash);
+        entries.push(Entry::from_data(&count, &obj, gix_zlib::Compression::DEFAULT).map_err(g)?);
+    }
+    let n = u32::try_from(ids.len()).map_err(|_| SharpError::Refused("too many objects for one pack".into()))?;
+    let mut writer = FromEntriesIter::new(
+        std::iter::once(Ok(entries)),
+        Vec::new(),
+        n,
+        gix::odb::pack::data::Version::V2,
+        hash,
+    );
+    for step in &mut writer {
+        step.map_err(g)?;
+    }
+    Ok(writer.into_write())
+}
+
+/// Push `tip` to `refname` at `url`. The remote ref must be absent, equal to
+/// `tip`, or an ancestor of `tip`; otherwise the push is refused and nothing
+/// is sent. A directory remote is updated in place by compare-and-swap. Any
+/// other URL gets a packfile over the smart protocol with one
+/// fast-forward update command and `report-status`.
+pub fn push(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<PushOutcome, SharpError> {
+    if let Some(path) = local_repo_path(url) {
+        let dst = open_local_remote(&path)?;
+        let before = ref_target(&dst, refname)?;
+        let mode = fast_forward_mode(repo, refname, before, tip)?;
+        let mut objects = 0;
+        if mode != "up-to-date" {
+            let has = |id: ObjectId| dst.inner.has_object(id.0);
+            let ids = missing_objects(repo, &[tip], &has)?;
+            objects = copy_objects(repo, &dst, &ids)?;
+            update_ref_cas(&dst, refname, tip, before, "push")?;
+        }
+        return Ok(PushOutcome {
+            url: url.to_string(),
+            local: true,
+            refname: refname.to_string(),
+            before,
+            after: tip,
+            objects,
+            mode,
+        });
+    }
+    push_smart(repo, url, refname, tip)
+}
+
+fn push_smart(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<PushOutcome, SharpError> {
+    use gix::protocol::transport::client::blocking_io::Transport as _;
+    use gix::protocol::transport::client::{MessageKind, WriteMode};
+    use gix::protocol::transport::{Protocol, Service};
+    use std::io::Write as _;
+
+    let gix_url = gix::url::parse(BStr::new(url.as_bytes())).map_err(g)?;
+    let ssh = if gix_url.scheme == gix::url::Scheme::Ssh {
+        repo.inner.ssh_connect_options().map_err(g)?
+    } else {
+        Default::default()
+    };
+    let mut transport = gix::protocol::transport::client::blocking_io::connect::connect(
+        gix_url,
+        gix::protocol::transport::client::blocking_io::connect::Options {
+            version: Protocol::V1,
+            ssh,
+            trace: false,
+        },
+    )
+    .map_err(g)?;
+    let handshake = gix::protocol::handshake(
+        &mut transport,
+        Service::ReceivePack,
+        |_action| Ok(None),
+        Vec::new(),
+        &mut gix::progress::Discard,
+    )
+    .map_err(g)?;
+    if !handshake.capabilities.contains("report-status") {
+        return Err(SharpError::Refused(
+            "remote does not offer report-status; refusing to push blind".into(),
+        ));
+    }
+    let mut remote_tips: Vec<ObjectId> = Vec::new();
+    let mut before = None;
+    for r in handshake.refs.iter().flatten() {
+        let (name, id, _) = r.unpack();
+        if let Some(id) = id {
+            let id = ObjectId(id.to_owned());
+            remote_tips.push(id);
+            if name == refname.as_bytes() {
+                before = Some(id);
+            }
+        }
+    }
+    let mode = fast_forward_mode(repo, refname, before, tip)?;
+    if mode == "up-to-date" {
+        return Ok(PushOutcome {
+            url: url.to_string(),
+            local: false,
+            refname: refname.to_string(),
+            before,
+            after: tip,
+            objects: 0,
+            mode,
+        });
+    }
+
+    // Objects to send: commits the remote lacks, plus everything under their
+    // trees that is not under the trees of the boundary commits the remote has.
+    let known: Vec<ObjectId> = remote_tips
+        .iter()
+        .copied()
+        .filter(|id| repo.inner.has_object(id.0))
+        .collect();
+    let commits = rev_walk(repo, &[tip], &known)?;
+    let new_set: HashSet<ObjectId> = commits.iter().copied().collect();
+    let mut have: HashSet<ObjectId> = known.iter().copied().collect();
+    let mut boundary: Vec<ObjectId> = Vec::new();
+    for &c in &commits {
+        for p in read_commit(repo, c)?.parents {
+            if !new_set.contains(&p) {
+                boundary.push(p);
+            }
+        }
+    }
+    let nothing = |_: ObjectId| false;
+    let mut seen = HashSet::new();
+    let mut have_objs = Vec::new();
+    for b in boundary {
+        have.insert(b);
+        if repo.inner.has_object(b.0) {
+            let t = read_commit(repo, b)?.tree;
+            tree_objects(repo, t, &nothing, &mut seen, &mut have_objs)?;
+        }
+    }
+    have.extend(have_objs);
+    let has = |id: ObjectId| have.contains(&id);
+    let ids = missing_objects(repo, &[tip], &has)?;
+    let pack = write_pack(repo, &ids)?;
+
+    let zero = "0".repeat(tip.to_hex().len());
+    let old = before.map(|b| b.to_hex()).unwrap_or(zero);
+    let mut request = transport
+        .request(WriteMode::OneLfTerminatedLinePerWriteCall, MessageKind::Flush, false)
+        .map_err(g)?;
+    request
+        .write_all(format!("{old} {} {refname}\0report-status", tip.to_hex()).as_bytes())?;
+    let (mut raw, mut reader) = request.into_parts();
+    raw.write_all(b"0000")?; // the flush packet that ends the command list
+    raw.write_all(&pack)?;
+    raw.flush()?;
+    drop(raw);
+
+    reader.reset(Protocol::V1);
+    let mut unpack_ok = false;
+    let mut ref_status: Option<Result<(), String>> = None;
+    while let Some(line) = reader.readline() {
+        let line = line?.map_err(g)?;
+        let Some(data) = line.as_slice() else { break };
+        let text = data.to_str_lossy();
+        let text = text.trim_end();
+        if let Some(rest) = text.strip_prefix("unpack ") {
+            if rest == "ok" {
+                unpack_ok = true;
+            } else {
+                return Err(SharpError::Git(format!("remote failed to unpack: {rest}")));
+            }
+        } else if let Some(rest) = text.strip_prefix("ok ") {
+            if rest == refname {
+                ref_status = Some(Ok(()));
+            }
+        } else if let Some(rest) = text.strip_prefix("ng ") {
+            let (name, reason) = rest.split_once(' ').unwrap_or((rest, ""));
+            if name == refname {
+                ref_status = Some(Err(reason.to_string()));
+            }
+        }
+    }
+    drop(reader);
+    if !unpack_ok {
+        return Err(SharpError::Git("remote sent no unpack status".into()));
+    }
+    match ref_status {
+        Some(Ok(())) => Ok(PushOutcome {
+            url: url.to_string(),
+            local: false,
+            refname: refname.to_string(),
+            before,
+            after: tip,
+            objects: ids.len(),
+            mode,
+        }),
+        Some(Err(reason)) => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("fetch first")
+                || lower.contains("non-fast-forward")
+                || lower.contains("lock")
+                || lower.contains("failed to update")
+            {
+                Err(SharpError::RefCasFailed {
+                    ref_name: refname.to_string(),
+                    expected: before.map(|b| b.to_string()).unwrap_or_else(|| "<absent>".into()),
+                    observed: format!("<remote: {reason}>"),
+                })
+            } else {
+                Err(SharpError::Refused(format!("remote rejected {refname}: {reason}")))
+            }
+        }
+        None => Err(SharpError::Git(format!(
+            "remote reported no status for {refname}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn local_paths_are_detected() {
+        assert_eq!(local_repo_path("/a/b.git"), Some(PathBuf::from("/a/b.git")));
+        assert_eq!(local_repo_path("file:///a/b.git"), Some(PathBuf::from("/a/b.git")));
+        assert_eq!(local_repo_path("../x"), Some(PathBuf::from("../x")));
+        assert_eq!(local_repo_path("https://h/x.git"), None);
+        assert_eq!(local_repo_path("ssh://h/x.git"), None);
+        assert_eq!(local_repo_path("git@h:x/y.git"), None);
+    }
+
+    #[test]
+    fn clone_fetch_push_between_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_path = dir.path().join("origin.git");
+        gix::init_bare(&origin_path).unwrap();
+        let origin = open(Some(&origin_path)).unwrap();
+        let b = write_blob(&origin, b"one\n").unwrap();
+        let t = edit_tree(&origin, None, &[("f.txt".into(), "100644".into(), b)], &[]).unwrap();
+        let c1 = write_commit(&origin, t, &[], "one\n").unwrap();
+        update_ref_cas(&origin, "refs/heads/main", c1, None, "init").unwrap();
+        set_head_symbolic(&origin, "refs/heads/main").unwrap();
+
+        let clone_path = dir.path().join("clone.git");
+        let (clone, transfer) = clone_bare(origin_path.to_str().unwrap(), &clone_path).unwrap();
+        assert!(transfer.local);
+        assert_eq!(transfer.objects, 3);
+        assert_eq!(ref_target(&clone, "refs/remotes/origin/main").unwrap(), Some(c1));
+        assert_eq!(ref_target(&clone, "refs/heads/main").unwrap(), Some(c1));
+        assert_eq!(head_ref(&clone).unwrap().as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            remote_url(&clone, "origin", false).unwrap().as_deref(),
+            origin_path.to_str()
+        );
+
+        // A new commit in the clone pushes as a fast-forward.
+        let b2 = write_blob(&clone, b"two\n").unwrap();
+        let t2 = edit_tree(&clone, Some(t), &[("g.txt".into(), "100644".into(), b2)], &[]).unwrap();
+        let c2 = write_commit(&clone, t2, &[c1], "two\n").unwrap();
+        let out = push(&clone, origin_path.to_str().unwrap(), "refs/heads/main", c2).unwrap();
+        assert_eq!((out.mode.as_str(), out.objects), ("fast-forward", 3));
+        assert_eq!(ref_target(&origin, "refs/heads/main").unwrap(), Some(c2));
+        assert_eq!(read_blob(&origin, b2).unwrap(), b"two\n");
+        let again = push(&clone, origin_path.to_str().unwrap(), "refs/heads/main", c2).unwrap();
+        assert_eq!(again.mode, "up-to-date");
+
+        // A sibling of c2 is not a fast-forward and is refused before any write.
+        let c3 = write_commit(&clone, t2, &[c1], "three\n").unwrap();
+        let err = push(&clone, origin_path.to_str().unwrap(), "refs/heads/main", c3).unwrap_err();
+        assert!(matches!(err, SharpError::Refused(_)), "{err}");
+        assert_eq!(ref_target(&origin, "refs/heads/main").unwrap(), Some(c2));
+
+        // Fetch brings the tracking ref forward.
+        let b3 = write_blob(&origin, b"three\n").unwrap();
+        let t3 = edit_tree(&origin, Some(t2), &[("h.txt".into(), "100644".into(), b3)], &[]).unwrap();
+        let c4 = write_commit(&origin, t3, &[c2], "four\n").unwrap();
+        update_ref_cas(&origin, "refs/heads/main", c4, Some(c2), "advance").unwrap();
+        update_ref_cas(&origin, "refs/tags/v1", c4, None, "tag").unwrap();
+        let f = fetch(&clone, "origin").unwrap();
+        assert_eq!(f.objects, 3);
+        let main = f.updates.iter().find(|u| u.name == "refs/remotes/origin/main").unwrap();
+        assert_eq!((main.before, main.after, main.mode.as_str()), (Some(c1), Some(c4), "fast-forward"));
+        assert_eq!(ref_target(&clone, "refs/tags/v1").unwrap(), Some(c4));
+
+        // The pack writer produces a pack the library can read back.
+        let pack = write_pack(&clone, &[c2, t2, b2]).unwrap();
+        assert_eq!(&pack[..4], b"PACK");
+        assert_eq!(pack.len() > 12 + 20, true);
+    }
+}

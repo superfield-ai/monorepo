@@ -185,7 +185,13 @@ pub fn main() -> i32 {
 
     if REPO_FREE.contains(&name) {
         // Transport verbs that create a repository do not open one first.
-        return print_error(&SharpError::NotImplemented(name.to_string()));
+        return match transport::clone_run(sub) {
+            Ok(value) => {
+                println!("{value}");
+                0
+            }
+            Err(e) => print_error(&e),
+        };
     }
 
     let repo = match crate::gitlib::open(matches.get_one::<String>("repo").map(Path::new)) {
