@@ -184,3 +184,130 @@ async fn a_client_that_half_closes_after_its_upload_still_gets_the_typed_413() {
     }
     srv.stop().await;
 }
+
+// The same two paths over TLS. The shared io wraps the rustls stream, so the half-close and the
+// linger run on the TLS session.
+
+fn connector(ca_pem: &[u8]) -> tokio_rustls::TlsConnector {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for c in rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg))
+}
+
+async fn tls_connect(
+    addr: std::net::SocketAddr,
+    ca: &[u8],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    connector(ca).connect(name, tcp).await.expect("handshake")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_tls_a_client_that_half_closes_after_its_upload_still_gets_the_typed_413() {
+    let (_dir, leaf, key, ca) = common::make_certs();
+    let app = Router::new().post("/upload", |req| async move {
+        let _ = http_body_util::BodyExt::collect(req.body).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        text(StatusCode::PAYLOAD_TOO_LARGE, "body too large")
+    });
+    let srv =
+        start(Server::new(app).tls(melt_http::TlsConfig::from_pem(&leaf, &key).unwrap())).await;
+    for i in 0..20 {
+        let len = 2 * 1024 * 1024;
+        let mut s = tls_connect(srv.addr, &ca).await;
+        s.write_all(head(len).as_bytes()).await.unwrap();
+        s.write_all(&vec![b'x'; len]).await.unwrap();
+        s.shutdown().await.unwrap(); // close_notify
+        let mut raw = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut raw)).await;
+        let r = String::from_utf8_lossy(&raw).into_owned();
+        assert!(
+            r.starts_with("HTTP/1.1 413") && r.ends_with("body too large"),
+            "iteration {i}: {r:?}"
+        );
+    }
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_tls_a_client_that_keeps_sending_after_the_refusal_reads_the_413_and_is_cut_off() {
+    let (_dir, leaf, key, ca) = common::make_certs();
+    let srv = start(
+        Server::new(app())
+            .tls(melt_http::TlsConfig::from_pem(&leaf, &key).unwrap())
+            .linger(1024 * 1024, Duration::from_secs(30)),
+    )
+    .await;
+    let s = tls_connect(srv.addr, &ca).await;
+    let (mut rd, mut wr) = tokio::io::split(s);
+    let reader = tokio::spawn(async move {
+        let mut raw = Vec::new();
+        let _ = rd.read_to_end(&mut raw).await;
+        String::from_utf8_lossy(&raw).into_owned()
+    });
+    wr.write_all(head(1 << 40).as_bytes()).await.unwrap();
+    let chunk = vec![b'x'; 64 * 1024];
+    let t = Instant::now();
+    let mut sent: u64 = 0;
+    let cut = loop {
+        match tokio::time::timeout(Duration::from_secs(10), wr.write_all(&chunk)).await {
+            Ok(Ok(())) => sent += chunk.len() as u64,
+            Ok(Err(_)) => break true,
+            Err(_) => break false,
+        }
+        assert!(sent < 512 * 1024 * 1024, "never cut off");
+    };
+    assert!(
+        cut,
+        "the server held the TLS connection open past the byte bound"
+    );
+    assert!(t.elapsed() < Duration::from_secs(10));
+    let r = tokio::time::timeout(Duration::from_secs(5), reader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        r.starts_with("HTTP/1.1 413") && r.ends_with("body too large"),
+        "{r:?}"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_tls_a_slow_16_mib_body_gets_the_typed_413_without_a_reset() {
+    let (_dir, leaf, key, ca) = common::make_certs();
+    let srv =
+        start(Server::new(app()).tls(melt_http::TlsConfig::from_pem(&leaf, &key).unwrap())).await;
+    for i in 0..10 {
+        let mut s = tls_connect(srv.addr, &ca).await;
+        let sent = async {
+            s.write_all(head(BODY).as_bytes()).await?;
+            let chunk = vec![b'x'; 256 * 1024];
+            for n in 0..BODY / chunk.len() {
+                s.write_all(&chunk).await?;
+                if n % 8 == 7 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).await?;
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&raw).into_owned())
+        };
+        match tokio::time::timeout(Duration::from_secs(20), sent).await {
+            Ok(Ok(r)) if r.starts_with("HTTP/1.1 413") && r.ends_with("body too large") => {}
+            other => panic!("iteration {i}: {other:?}"),
+        }
+    }
+    srv.stop().await;
+}
