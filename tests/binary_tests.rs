@@ -126,6 +126,8 @@ mod worktree_status;
 
 #[path = "rust_footprint_budget.rs"]
 mod rust_footprint_budget;
+#[path = "rustc_cache_host.rs"]
+mod rustc_cache_host;
 
 #[path = "ci_footprint_config.rs"]
 mod ci_footprint_config;

@@ -124,7 +124,8 @@ pub fn enable(
             }
         }
     }
-    std::fs::create_dir_all(store).map_err(|e| format!("cannot create {}: {e}", store.display()))?;
+    std::fs::create_dir_all(store)
+        .map_err(|e| format!("cannot create {}: {e}", store.display()))?;
     let text = render(wrapper, store);
     let mut done = Vec::new();
     for root in roots {
@@ -134,7 +135,8 @@ pub fn enable(
             continue;
         }
         let dir = path.parent().expect("config has a parent");
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let tmp = dir.join(format!(".config.toml.{}", std::process::id()));
         std::fs::write(&tmp, &text)
             .and_then(|()| std::fs::rename(&tmp, &path))
@@ -239,7 +241,10 @@ mod tests {
     #[test]
     fn xdg_cache_home_wins_when_absolute() {
         let home = Path::new("/h");
-        assert_eq!(default_store(home, None), PathBuf::from("/h/.cache/forge-rustc-cache"));
+        assert_eq!(
+            default_store(home, None),
+            PathBuf::from("/h/.cache/forge-rustc-cache")
+        );
         assert_eq!(
             default_store(home, Some("/x".as_ref())),
             PathBuf::from("/x/forge-rustc-cache")
@@ -254,7 +259,7 @@ mod tests {
     fn enable_refuses_a_missing_wrapper_and_a_foreign_config_writing_nothing() {
         let home = scratch("refuse");
         let (store, a, b) = (home.join("c/s"), home.join("a"), home.join("b"));
-        let err = enable(&home, &home.join("nope"), &store, &[a.clone()]).unwrap_err();
+        let err = enable(&home, &home.join("nope"), &store, std::slice::from_ref(&a)).unwrap_err();
         assert!(err.contains("no forge-rustc-cache at"), "{err}");
         assert!(!config_path(&a).exists());
 
@@ -265,9 +270,18 @@ mod tests {
         let err = enable(&home, &w, &store, &[a.clone(), b.clone()]).unwrap_err();
         assert!(err.contains("was not written by"), "{err}");
         assert!(!config_path(&a).exists(), "a refusal writes no root");
-        assert_eq!(std::fs::read_to_string(config_path(&b)).unwrap(), "[build]\njobs = 2\n");
+        assert_eq!(
+            std::fs::read_to_string(config_path(&b)).unwrap(),
+            "[build]\njobs = 2\n"
+        );
 
-        let err = enable(&home, &w, Path::new("/elsewhere/s"), &[a.clone()]).unwrap_err();
+        let err = enable(
+            &home,
+            &w,
+            Path::new("/elsewhere/s"),
+            std::slice::from_ref(&a),
+        )
+        .unwrap_err();
         assert!(err.contains("inside $HOME"), "{err}");
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -278,15 +292,15 @@ mod tests {
         let (store, a) = (home.join("c/s"), home.join("a"));
         let w = home.join("w");
         exe(&w);
-        let r = enable(&home, &w, &store, &[a.clone()]).unwrap();
+        let r = enable(&home, &w, &store, std::slice::from_ref(&a)).unwrap();
         assert_eq!(r, vec![Outcome::Written(config_path(&a))]);
         assert_eq!(configured_wrapper(&a), Some(w.clone()));
-        let r = enable(&home, &w, &store, &[a.clone()]).unwrap();
+        let r = enable(&home, &w, &store, std::slice::from_ref(&a)).unwrap();
         assert_eq!(r, vec![Outcome::Unchanged(config_path(&a))]);
-        assert!(status(&store, &[a.clone()], 5).contains("enabled wrapper="));
+        assert!(status(&store, std::slice::from_ref(&a), 5).contains("enabled wrapper="));
         std::fs::remove_file(&w).unwrap();
-        assert!(status(&store, &[a.clone()], 5).contains("BROKEN"));
-        let (removed, foreign) = disable(&[a.clone()]);
+        assert!(status(&store, std::slice::from_ref(&a), 5).contains("BROKEN"));
+        let (removed, foreign) = disable(std::slice::from_ref(&a));
         assert_eq!((removed.len(), foreign.len()), (1, 0));
         assert!(!config_path(&a).exists());
         let _ = std::fs::remove_dir_all(&home);

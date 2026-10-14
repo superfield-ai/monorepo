@@ -30,7 +30,10 @@ pub const EVENTS_ROTATE_BYTES: u64 = 8 << 20;
 /// `40G`, `512M`, `1T`, `100K` or plain bytes. Powers of 1024.
 pub fn parse_size(text: &str) -> Option<u64> {
     let t = text.trim().to_ascii_uppercase();
-    let t = t.strip_suffix("IB").or_else(|| t.strip_suffix('B')).unwrap_or(&t);
+    let t = t
+        .strip_suffix("IB")
+        .or_else(|| t.strip_suffix('B'))
+        .unwrap_or(&t);
     let (num, mult) = match t.chars().last()? {
         'K' => (&t[..t.len() - 1], 1u64 << 10),
         'M' => (&t[..t.len() - 1], 1 << 20),
@@ -239,7 +242,9 @@ mod tests {
         let keys = ["aa11", "bb22", "cc33"];
         for (i, k) in keys.iter().enumerate() {
             put(&store, &format!("{k}000000"), &vec![b'x'; 1000], &d);
-            let meta = store.entry_dir(&format!("{k}000000")).join(crate::store::META);
+            let meta = store
+                .entry_dir(&format!("{k}000000"))
+                .join(crate::store::META);
             let t = SystemTime::now() - Duration::from_secs(1000 - i as u64 * 100);
             std::fs::File::open(meta).unwrap().set_modified(t).unwrap();
         }
@@ -270,7 +275,10 @@ mod tests {
         let r = maybe_evict(store.root()).expect("a stale lock is taken over");
         assert_eq!(r.removed, 1);
         assert!(!store.root().join(LOCK_FILE).exists());
-        assert!(maybe_evict(store.root()).is_none(), "throttled by the stamp");
+        assert!(
+            maybe_evict(store.root()).is_none(),
+            "throttled by the stamp"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -297,7 +305,7 @@ mod tests {
                     let mut ok = 0;
                     for n in 0..150 {
                         let key = format!("{:02x}{t}{n:07}", n % 4);
-                        let body = format!("{key}").repeat(3000);
+                        let body = key.clone().repeat(3000);
                         let w = d.join(format!("w{t}"));
                         put(&store, &key, body.as_bytes(), &w);
                         if let Some((meta, entry)) = store.lookup(&key) {

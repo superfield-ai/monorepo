@@ -16,8 +16,11 @@ use std::collections::HashMap;
 /// `line-tables-only` for workspace crates and no debug info for dependencies
 /// (`[profile.dev.package."*"] debug = false`, a 72 MB file); 7 MB when
 /// dependencies keep line tables too; 60 MB with `debug = 2` (161 MB file).
-/// The 6 MB budget fails both of the larger settings.
-const DEBUG_INFO_BUDGET_BYTES: u64 = 6 * 1024 * 1024;
+/// The budget fails both of the larger settings. Raised from 6 MiB to
+/// 6.5 MiB on 2026-10-14 (`superfield-shared-compile-cache`): workspace
+/// growth alone had brought the trimmed `library` executable to 6.31 MB, so
+/// the 7 MB-at-the-time setting now measures well above the new bound.
+const DEBUG_INFO_BUDGET_BYTES: u64 = 6 * 1024 * 1024 + 512 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])

@@ -93,7 +93,7 @@ fn fixture(name: &str) -> Fixture {
     let root = home.join("tmp/superfield-worktrees");
     let vendor_dir = home.join("vendor");
     vendor(&vendor_dir, 7);
-    host::enable(&home, &wrapper(), &store, &[root.clone()]).expect("enable");
+    host::enable(&home, &wrapper(), &store, std::slice::from_ref(&root)).expect("enable");
     Fixture {
         dir,
         home,
@@ -194,11 +194,18 @@ fn a_changed_dependency_input_is_rebuilt_not_reused() {
     let (a, b) = (f.root.join("repo/wt-a"), f.root.join("repo/wt-b"));
     worktree(&a, &f.vendor, 1);
     worktree(&b, &f.vendor, 1);
-    assert_eq!(build(&a, &f.dir.join("ta"), &f.dir.join("ea")).output, "1 7");
+    assert_eq!(
+        build(&a, &f.dir.join("ta"), &f.dir.join("ea")).output,
+        "1 7"
+    );
     // Same name, version, path and flags; only the source content differs.
     vendor(&f.vendor, 8);
     let rb = build(&b, &f.dir.join("tb"), &f.dir.join("eb"));
-    assert!(rb.misses.contains(&"vdep".to_string()), "hits {:?}", rb.hits);
+    assert!(
+        rb.misses.contains(&"vdep".to_string()),
+        "hits {:?}",
+        rb.hits
+    );
     assert_eq!(rb.output, "1 8", "a stale vdep was restored");
     let _ = std::fs::remove_dir_all(&f.dir);
 }
@@ -216,8 +223,15 @@ fn regression_20261010t021849z_a_branch_never_gets_mains_runtime() {
     assert_eq!(main.output, "1 7");
     set_runtime(&wt, 2);
     let branch = build(&wt, &f.dir.join("t-branch"), &f.dir.join("e-branch"));
-    assert_eq!(branch.output, "2 7", "the branch was built against main's runtime");
-    assert!(branch.misses.contains(&"runtime".to_string()), "{:?}", branch.hits);
+    assert_eq!(
+        branch.output, "2 7",
+        "the branch was built against main's runtime"
+    );
+    assert!(
+        branch.misses.contains(&"runtime".to_string()),
+        "{:?}",
+        branch.hits
+    );
     assert_eq!(branch.hits, vec!["vdep"]);
     let _ = std::fs::remove_dir_all(&f.dir);
 }

@@ -689,6 +689,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: CiCommands,
     },
+    /// The host compile store every superfield build shares
+    /// (`superfield-shared-compile-cache`, docs/technical/rustc-cache.md).
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
     /// This node's identity: the Ed25519 key whose fingerprint is the node id.
     ///
     /// A group for the same reason `ci` is one, and because §9 of the
@@ -1645,6 +1651,41 @@ pub enum RevokeAction {
 }
 
 /// The `forgectl node` group: this node's key, and what is built on it.
+/// `forgectl cache`: route host cargo builds through forge-rustc-cache and
+/// report on the store in `$XDG_CACHE_HOME/forge-rustc-cache`.
+#[derive(Subcommand, Debug)]
+pub enum CacheCommands {
+    /// Write the managed `.cargo/config.toml` at each superfield root, so
+    /// every cargo build below it compiles through the shared store.
+    Enable {
+        /// A root to cover (repeatable). Default: `$HOME/tmp/superfield-worktrees`
+        /// and the directory holding this repo.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// The wrapper to name. Default: forge-rustc-cache next to forgectl.
+        #[arg(long)]
+        wrapper: Option<PathBuf>,
+    },
+    /// Remove the managed config at each root (a file forgectl did not write
+    /// is left alone).
+    Disable {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+    },
+    /// The store's size, budget, hits and misses, and the recent builds.
+    Status {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// How many recent builds to list.
+        #[arg(long, default_value_t = 10)]
+        builds: usize,
+    },
+    /// Set the store's size budget (`40G`, `512M`, bytes).
+    Budget { size: String },
+    /// Evict least recently used entries until the store fits its budget.
+    Evict,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum NodeCommands {
     /// Generate this node's Ed25519 key if it does not have one, and print it.
@@ -1902,6 +1943,7 @@ pub fn execute_command(
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
 include!("fragments/ci_capacity_cli.rs");
+include!("fragments/rustc_cache_cli.rs");
 include!("fragments/job_evidence_cli.rs");
 include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");

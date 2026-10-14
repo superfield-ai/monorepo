@@ -169,6 +169,7 @@ pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
         Commands::Ci { .. }
+            | Commands::Cache { .. }
             | Commands::Node { .. }
             | Commands::PeerStatus
             | Commands::Peers { .. }
@@ -192,6 +193,8 @@ pub(super) fn execute(
 ) -> CommandOutcome {
     match command {
         Commands::Ci { command } => run_ci_command(db, command, now),
+
+        Commands::Cache { command } => run_cache_command(command),
 
         Commands::Node { command } => run_node_command(db.config(), command, now),
 
