@@ -311,6 +311,8 @@ pub struct Ui {
     pub dropdown_open: Option<u64>,
     /// Index of the currently highlighted option in an open dropdown.
     pub dropdown_highlighted: usize,
+    /// Index of the first option shown in an open dropdown with more than `DROPDOWN_MAX_VISIBLE` options.
+    pub dropdown_scroll: usize,
     /// Deferred dropdown panel rendering data (rendered in end_frame for z-order).
     dropdown_panel: Option<DropdownPanel>,
     /// When a dropdown option was clicked last frame, stores (select_id, selected_index).
@@ -365,7 +367,24 @@ struct DropdownPanel {
     panel_rect: Rect,
     options: Vec<String>,
     highlighted: usize,
+    /// Index of the first option shown.
+    scroll: usize,
+    /// Left-button releases inside the panel this frame. The panel takes them, so no widget under it sees them.
+    clicks: Vec<Vec2>,
     _current_value: String,
+}
+
+/// The first option to show so that `highlighted` is inside the window of `DROPDOWN_MAX_VISIBLE` options that
+/// starts at `scroll`.
+fn dropdown_window_start(scroll: usize, highlighted: usize, len: usize) -> usize {
+    let max_start = len.saturating_sub(DROPDOWN_MAX_VISIBLE);
+    let mut start = scroll.min(max_start);
+    if highlighted < start {
+        start = highlighted;
+    } else if highlighted >= start + DROPDOWN_MAX_VISIBLE {
+        start = highlighted + 1 - DROPDOWN_MAX_VISIBLE;
+    }
+    start.min(max_start)
 }
 
 impl Ui {
@@ -397,6 +416,7 @@ impl Ui {
             active_clip: None,
             last_time_ms: 0.0,
             dropdown_open: None,
+            dropdown_scroll: 0,
             dropdown_highlighted: 0,
             dropdown_panel: None,
             dropdown_selection: None,
@@ -852,6 +872,9 @@ impl Ui {
             None => return,
         };
 
+        // Everything the panel draws goes above the text of every widget.
+        self.batch.begin_overlay();
+
         // Panel background
         self.batch.push_quad(
             Quad {
@@ -868,10 +891,15 @@ impl Ui {
         let font_size = 15.0 * self.theme.font_scale * self.scale;
         let visible = panel.options.len().min(DROPDOWN_MAX_VISIBLE);
 
-        for (i, option) in panel.options.iter().enumerate().take(visible) {
+        for (row, option) in panel.options[panel.scroll..]
+            .iter()
+            .enumerate()
+            .take(visible)
+        {
+            let i = panel.scroll + row;
             let item_rect = Rect::new(
                 panel.panel_rect.x,
-                panel.panel_rect.y + i as f32 * item_h,
+                panel.panel_rect.y + row as f32 * item_h,
                 panel.panel_rect.w,
                 item_h,
             );
@@ -910,13 +938,9 @@ impl Ui {
             });
 
             // Handle click on option item — store selection for next frame
-            for event in &self.events.clone() {
-                if let InputEvent::PointerUp(ev) = event {
-                    if item_rect.contains(ev.pos) && ev.button == Some(PointerButton::Left) {
-                        self.dropdown_selection = Some((panel.id, i));
-                        self.dropdown_open = None;
-                    }
-                }
+            if panel.clicks.iter().any(|pos| item_rect.contains(*pos)) {
+                self.dropdown_selection = Some((panel.id, i));
+                self.dropdown_open = None;
             }
 
             // Register hit-test entry for the option
@@ -1239,6 +1263,8 @@ impl Ui {
             } else {
                 self.dropdown_open = Some(id);
                 self.dropdown_highlighted = options.iter().position(|o| o == value).unwrap_or(0);
+                self.dropdown_scroll =
+                    dropdown_window_start(0, self.dropdown_highlighted, options.len());
             }
         }
         let is_open = self.dropdown_open == Some(id);
@@ -1255,6 +1281,7 @@ impl Ui {
         }
 
         // --- Keyboard & type-ahead when open and focused ---
+        let highlighted_before = self.dropdown_highlighted;
         if is_open && self.focused == Some(id) {
             for event in &self.events.clone() {
                 match event {
@@ -1294,6 +1321,14 @@ impl Ui {
                     _ => {}
                 }
             }
+        }
+
+        if is_open && self.dropdown_highlighted != highlighted_before {
+            self.dropdown_scroll = dropdown_window_start(
+                self.dropdown_scroll,
+                self.dropdown_highlighted,
+                options.len(),
+            );
         }
 
         // --- Render the select trigger ---
@@ -1348,12 +1383,50 @@ impl Ui {
             let visible = options.len().min(DROPDOWN_MAX_VISIBLE);
             let panel_h = visible as f32 * DROPDOWN_ITEM_HEIGHT * self.scale;
             let panel_rect = Rect::new(rect.x, rect.y + rect.h, rect.w, panel_h);
+            // The wheel over the panel scrolls the list.
+            let max_start = options.len().saturating_sub(DROPDOWN_MAX_VISIBLE);
+            let mut scroll = self.dropdown_scroll.min(max_start);
+            let mut clicks = Vec::new();
+            for event in &self.events {
+                match event {
+                    InputEvent::PointerWheel { pos, delta, .. } if panel_rect.contains(*pos) => {
+                        let rows = (delta.y.abs() / (DROPDOWN_ITEM_HEIGHT * self.scale))
+                            .ceil()
+                            .max(1.0) as usize;
+                        scroll = if delta.y > 0.0 {
+                            (scroll + rows).min(max_start)
+                        } else if delta.y < 0.0 {
+                            scroll.saturating_sub(rows)
+                        } else {
+                            scroll
+                        };
+                    }
+                    InputEvent::PointerUp(ev)
+                        if ev.button == Some(PointerButton::Left)
+                            && panel_rect.contains(ev.pos) =>
+                    {
+                        clicks.push(ev.pos);
+                    }
+                    _ => {}
+                }
+            }
+            self.dropdown_scroll = scroll;
+            // The panel draws above the widgets after it, so it takes the pointer events over it.
+            self.events.retain(|event| match event {
+                InputEvent::PointerDown(ev) | InputEvent::PointerUp(ev) => {
+                    !panel_rect.contains(ev.pos)
+                }
+                InputEvent::PointerWheel { pos, .. } => !panel_rect.contains(*pos),
+                _ => true,
+            });
             self.dropdown_panel = Some(DropdownPanel {
                 id,
                 trigger_rect: rect,
                 panel_rect,
                 options: options.to_vec(),
                 highlighted: self.dropdown_highlighted,
+                scroll,
+                clicks,
                 _current_value: value.clone(),
             });
         }
@@ -3497,6 +3570,175 @@ mod tests {
         ui.end_frame();
         // end_frame should have rendered the panel (background + highlighted item)
         assert!(ui.batch.vertices.len() > verts_before);
+    }
+
+    fn eight_options() -> Vec<String> {
+        (1..=8).map(|n| format!("Option {n}")).collect()
+    }
+
+    fn key(code: KeyCode) -> InputEvent {
+        InputEvent::KeyDown {
+            code,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    /// What one frame of a select over a button produced.
+    struct SelectFrame {
+        texts: Vec<String>,
+        button_clicked: bool,
+        panel: Rect,
+    }
+
+    /// One frame with a select over a button.
+    fn open_select_frame(
+        ui: &mut Ui,
+        events: Vec<InputEvent>,
+        options: &[String],
+        value: &mut String,
+    ) -> SelectFrame {
+        ui.begin_frame(events, 800.0, 600.0, 1.0, 0.0);
+        ui.select("Fruit", options, value);
+        let panel = ui
+            .dropdown_panel
+            .as_ref()
+            .map(|p| p.panel_rect)
+            .unwrap_or_default();
+        let button_clicked = ui.button("Below");
+        ui.end_frame();
+        let texts = ui.batch.text_runs.iter().map(|t| t.text.clone()).collect();
+        SelectFrame {
+            texts,
+            button_clicked,
+            panel,
+        }
+    }
+
+    #[test]
+    fn select_with_eight_options_reaches_every_option_by_keyboard() {
+        let mut ui = test_ui();
+        let options = eight_options();
+        let mut value = "Option 1".to_string();
+        let id = ui.hash_id("Fruit");
+        ui.dropdown_open = Some(id);
+        ui.focused = Some(id);
+        ui.dropdown_highlighted = 0;
+        let texts = open_select_frame(&mut ui, vec![], &options, &mut value).texts;
+        assert!(texts.contains(&"Option 1".to_string()));
+        assert!(
+            !texts.contains(&"Option 8".to_string()),
+            "only the window shows"
+        );
+        for _ in 0..7 {
+            open_select_frame(&mut ui, vec![key(KeyCode::ArrowDown)], &options, &mut value);
+        }
+        let texts = open_select_frame(&mut ui, vec![], &options, &mut value).texts;
+        assert_eq!(ui.dropdown_highlighted, 7);
+        assert!(texts.contains(&"Option 8".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"Option 1".to_string()), "{texts:?}");
+        open_select_frame(&mut ui, vec![key(KeyCode::Enter)], &options, &mut value);
+        assert_eq!(value, "Option 8");
+    }
+
+    #[test]
+    fn select_list_scrolls_with_the_wheel() {
+        let mut ui = test_ui();
+        let options = eight_options();
+        let mut value = "Option 1".to_string();
+        let id = ui.hash_id("Fruit");
+        ui.dropdown_open = Some(id);
+        ui.focused = Some(id);
+        let panel = open_select_frame(&mut ui, vec![], &options, &mut value).panel;
+        let wheel = InputEvent::PointerWheel {
+            pos: panel.center(),
+            delta: Vec2::new(0.0, 200.0),
+            modifiers: Modifiers::default(),
+        };
+        open_select_frame(&mut ui, vec![wheel], &options, &mut value);
+        let texts = open_select_frame(&mut ui, vec![], &options, &mut value).texts;
+        assert!(texts.contains(&"Option 8".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn open_panel_draws_above_the_text_of_later_widgets() {
+        let mut ui = test_ui();
+        let options = eight_options();
+        let mut value = "Option 1".to_string();
+        let id = ui.hash_id("Fruit");
+        ui.dropdown_open = Some(id);
+        ui.focused = Some(id);
+        let panel = open_select_frame(&mut ui, vec![], &options, &mut value).panel;
+        // The batch from the last frame still holds its text runs. Turn them into one quad each: the button's
+        // label at x = 1, every other run at x = 2.
+        let mut batch = ui.batch.clone();
+        batch.emit_text_runs(|run| {
+            let x = if run.text == "Below" { 1.0 } else { 2.0 };
+            vec![(
+                Quad {
+                    rect: Rect::new(x, 0.0, 1.0, 1.0),
+                    uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+                    flags: 1,
+                },
+                Material::TextAtlas,
+                None,
+            )]
+        });
+        // (command number, material, x, y) of every quad, in draw order.
+        let mut order: Vec<(usize, Material, f32, f32)> = Vec::new();
+        for (n, c) in batch.commands.iter().enumerate() {
+            for quad in batch.indices[c.start as usize..(c.start + c.count) as usize].chunks(6) {
+                let v = &batch.vertices[quad[0] as usize];
+                order.push((n, c.material.clone(), v.pos.x, v.pos.y));
+            }
+        }
+        let below_text = order
+            .iter()
+            .find(|(_, m, x, _)| *m == Material::TextAtlas && *x == 1.0)
+            .expect("the button label is drawn")
+            .0;
+        let panel_bg = order
+            .iter()
+            .find(|(_, m, x, y)| *m == Material::Solid && *x == panel.x && *y == panel.y)
+            .expect("the panel background is drawn")
+            .0;
+        assert!(
+            below_text < panel_bg,
+            "the next widget's text must draw before the panel: {order:?}"
+        );
+    }
+
+    #[test]
+    fn a_click_on_an_option_does_not_reach_the_widget_under_the_panel() {
+        let mut ui = test_ui();
+        let options = eight_options();
+        let mut value = "Option 1".to_string();
+        let id = ui.hash_id("Fruit");
+        ui.dropdown_open = Some(id);
+        ui.focused = Some(id);
+        let panel = open_select_frame(&mut ui, vec![], &options, &mut value).panel;
+        let at = Vec2::new(panel.x + 10.0, panel.y + 40.0); // the second option
+        let click = |pos| {
+            vec![
+                InputEvent::PointerDown(PointerEvent {
+                    pos,
+                    button: Some(PointerButton::Left),
+                    modifiers: Modifiers::default(),
+                }),
+                InputEvent::PointerUp(PointerEvent {
+                    pos,
+                    button: Some(PointerButton::Left),
+                    modifiers: Modifiers::default(),
+                }),
+            ]
+        };
+        let clicked = open_select_frame(&mut ui, click(at), &options, &mut value).button_clicked;
+        assert!(
+            !clicked,
+            "the button under the panel must not see the click"
+        );
+        open_select_frame(&mut ui, vec![], &options, &mut value);
+        assert_eq!(value, "Option 2", "the click chose the option");
     }
 
     // -----------------------------------------------------------------------

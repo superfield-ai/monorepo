@@ -155,6 +155,15 @@ pub struct Batch {
     widget_ranges: HashMap<WidgetId, WidgetRange>,
     /// The vertex/index cursor at which the current widget began.
     current_widget_start: Option<(WidgetId, usize, usize)>,
+    /// Where the overlay layer starts, if one was begun this frame.
+    overlay: Option<OverlayMark>,
+}
+
+/// The first draw command and the first text run of the overlay layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlayMark {
+    command_start: usize,
+    text_run_start: usize,
 }
 
 impl Batch {
@@ -165,6 +174,51 @@ impl Batch {
         self.text_runs.clear();
         self.widget_ranges.clear();
         self.current_widget_start = None;
+        self.overlay = None;
+    }
+
+    /// Start the overlay layer. Everything pushed after this call, quads and text runs alike, draws above everything
+    /// pushed before it, text included. Text runs are turned into quads late, after every other quad, so without this
+    /// the text of a later widget would draw over an open dropdown panel. A second call keeps the first mark.
+    pub fn begin_overlay(&mut self) {
+        if self.overlay.is_none() {
+            self.overlay = Some(OverlayMark {
+                command_start: self.commands.len(),
+                text_run_start: self.text_runs.len(),
+            });
+        }
+    }
+
+    /// Turn the text runs into quads with `quads`, in draw order: the base text, then the overlay quads, then the
+    /// overlay text. Empties `text_runs`.
+    pub fn emit_text_runs(
+        &mut self,
+        mut quads: impl FnMut(&TextRun) -> Vec<(Quad, Material, Option<Rect>)>,
+    ) {
+        let mut runs = std::mem::take(&mut self.text_runs);
+        let Some(mark) = self.overlay else {
+            for run in &runs {
+                for (q, m, c) in quads(run) {
+                    self.push_quad(q, m, c);
+                }
+            }
+            return;
+        };
+        let overlay_runs = runs.split_off(mark.text_run_start.min(runs.len()));
+        let overlay_cmds = self
+            .commands
+            .split_off(mark.command_start.min(self.commands.len()));
+        for run in &runs {
+            for (q, m, c) in quads(run) {
+                self.push_quad(q, m, c);
+            }
+        }
+        self.commands.extend(overlay_cmds);
+        for run in &overlay_runs {
+            for (q, m, c) in quads(run) {
+                self.push_quad(q, m, c);
+            }
+        }
     }
 
     /// Returns the per-widget ranges recorded during this frame.
@@ -273,7 +327,11 @@ impl Batch {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 
         let count = 6;
-        if let Some(last) = self.commands.last_mut() {
+        // The first command of the overlay layer never joins the command before it.
+        let joins = self
+            .overlay
+            .is_none_or(|m| self.commands.len() > m.command_start);
+        if let Some(last) = self.commands.last_mut().filter(|_| joins) {
             if last.material == material && last.clip == clip {
                 last.count += count;
                 return;
@@ -674,5 +732,83 @@ mod tests {
                 id
             );
         }
+    }
+
+    /// One quad per text run, tagged by the run's text so a test can read the draw order.
+    fn tagged(run: &TextRun) -> Vec<(Quad, Material, Option<Rect>)> {
+        let tag = run.text.len() as f32;
+        vec![(solid_quad(tag, 0.0, 1.0, 1.0), Material::TextAtlas, None)]
+    }
+
+    fn text_run(text: &str) -> TextRun {
+        TextRun {
+            rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            text: text.to_string(),
+            color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+            font_size: 12.0,
+            clip: None,
+        }
+    }
+
+    /// The x of the first vertex of each command's first quad, in draw order.
+    fn draw_order(batch: &Batch) -> Vec<(Material, f32)> {
+        batch
+            .commands
+            .iter()
+            .map(|c| {
+                (
+                    c.material.clone(),
+                    batch.vertices[batch.indices[c.start as usize] as usize]
+                        .pos
+                        .x,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overlay_quads_and_text_draw_after_the_base_text() {
+        let mut batch = Batch::default();
+        batch.push_quad(solid_quad(10.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.text_runs.push(text_run("a")); // base text, tag 1
+        batch.begin_overlay();
+        batch.push_quad(solid_quad(20.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.text_runs.push(text_run("bbb")); // overlay text, tag 3
+        batch.emit_text_runs(tagged);
+        assert_eq!(
+            draw_order(&batch),
+            vec![
+                (Material::Solid, 10.0),
+                (Material::TextAtlas, 1.0),
+                (Material::Solid, 20.0),
+                (Material::TextAtlas, 3.0),
+            ]
+        );
+        assert!(batch.text_runs.is_empty());
+    }
+
+    #[test]
+    fn without_an_overlay_text_follows_every_quad() {
+        let mut batch = Batch::default();
+        batch.push_quad(solid_quad(10.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.text_runs.push(text_run("a"));
+        batch.push_quad(solid_quad(20.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.emit_text_runs(tagged);
+        assert_eq!(
+            draw_order(&batch)
+                .iter()
+                .map(|(m, _)| m.clone())
+                .collect::<Vec<_>>(),
+            vec![Material::Solid, Material::TextAtlas]
+        );
+    }
+
+    #[test]
+    fn the_first_overlay_quad_does_not_join_the_command_before_it() {
+        let mut batch = Batch::default();
+        batch.push_quad(solid_quad(10.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        batch.begin_overlay();
+        batch.push_quad(solid_quad(20.0, 0.0, 1.0, 1.0), Material::Solid, None);
+        assert_eq!(batch.commands.len(), 2);
     }
 }
