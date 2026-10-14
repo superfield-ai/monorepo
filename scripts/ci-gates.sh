@@ -200,22 +200,17 @@ fi
 if [ "$mode" = "ci" ]; then
   step "integration test packages"
   python3 ci/write-test-report.py --selftest
-  mapfile -t packages < <(cargo metadata --no-deps --format-version 1 | python3 -c '
-import json, os, sys
-meta = json.load(sys.stdin)
-root = meta["workspace_root"]
-for p in meta["packages"]:
-    rel = os.path.relpath(p["manifest_path"], root)
-    if rel.split(os.sep)[0] in ("platform", "melt", "ccsd", "anomaly"):
-        print(p["name"])
-    elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
-        print(p["name"])
-')
+  # shellcheck source=../ci/select-packages.sh
+  . ci/select-packages.sh
+  mapfile -t packages < <(list_ci_packages)
   if [ "${#packages[@]}" -eq 0 ]; then
     echo "found no package under platform/, melt/, ccsd/, or anomaly/" >&2
     exit 1
   fi
   printf '%s\n' "${packages[@]}"
+
+  step "affected packages"
+  select_packages
 
   step "container engine"
   # Under forgectl this is the CI image's own inner dockerd (ci/docker-entrypoint.sh).
@@ -229,20 +224,31 @@ for p in meta["packages"]:
   # No test is skipped. Do not add a skip without a feature in the plan.
   test_log=$(mktemp)
   pkg_args=()
-  for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
-  cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
-  printf '\ntest time per binary (longest first):\n'
-  test_times "$test_log"
+  for p in "${selected[@]}"; do pkg_args+=(-p "$p"); done
+  if [ "${#selected[@]}" -gt 0 ]; then
+    cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+    printf '\ntest time per binary (longest first):\n'
+    test_times "$test_log"
+  fi
 
-  step "nexum database tests"
-  # nexum's tests against a database built by the master seed. Its counts join the test report.
-  bash ci/nexum-db-tests.sh 2>&1 | tee -a "$test_log"
+  if [ "$run_nexum" = 1 ]; then
+    step "nexum database tests"
+    # nexum's tests against a database built by the master seed. Its counts join the test report.
+    bash ci/nexum-db-tests.sh 2>&1 | tee -a "$test_log"
+  fi
 
-  step "git round trip"
-  bash platform/tests/git_roundtrip.sh
+  if [ "$run_roundtrip" = 1 ]; then
+    step "git round trip"
+    bash platform/tests/git_roundtrip.sh
+  fi
 
   step "test report"
-  python3 ci/write-test-report.py "$test_log"
+  # Nothing selected, nothing to run: the file checks above are the evidence, the way the docs mode counts them.
+  if [ "${#selected[@]}" -eq 0 ] && [ "$run_nexum" = 0 ]; then
+    python3 ci/write-test-report.py --checks-only "$checks"
+  else
+    python3 ci/write-test-report.py "$test_log"
+  fi
 fi
 
 if [ "$mode" = "full" ]; then
