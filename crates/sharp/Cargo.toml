@@ -45,6 +45,8 @@ tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 # Temporary worktrees / scratch dirs for merge and cargo-check gating.
 tempfile = { workspace = true }
+# The gate runs in its own process group so a timeout kills what it spawned.
+libc = { workspace = true }
 # The Git codec is bought, not hand-written (docs/git-interop.md, "The Git codec").
 # gix-hash computes object ids with collision-detecting SHA-1 (sha1dc).
 # gix-object encodes and decodes objects. gix-pack reads packs, indexes, and deltas.

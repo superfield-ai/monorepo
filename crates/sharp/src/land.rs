@@ -259,12 +259,50 @@ pub fn gate(repo: &Repo, tree: ObjectId, trunk: ObjectId) -> Result<GateReport, 
     let scratch = tempfile::Builder::new().prefix("sharp-gate-").tempdir()?;
     let dir = scratch.path().to_path_buf();
     let result = gate_in(repo, tree, trunk, &dir, detected, timeout_secs);
-    // The directory goes whichever way the gate went (§7).
-    let removed = scratch.close();
+    // The directory goes whichever way the gate went (§7), even when the gate
+    // left a read-only directory behind that a plain removal cannot enter.
+    let removed = scratch.close().or_else(|_| {
+        make_writable(&dir);
+        std::fs::remove_dir_all(&dir)
+    });
     let mut report = result?;
     removed?;
     report.duration_ms = started.elapsed().as_millis();
     Ok(report)
+}
+
+/// Give every directory under `dir` (and `dir` itself) owner read, write and
+/// search permission, so `remove_dir_all` can unlink what a gate left behind.
+/// Symlinks are not followed.
+fn make_writable(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            make_writable(&entry.path());
+        }
+    }
+}
+
+/// Kill every process in the gate's process group: the gate command and
+/// whatever it spawned, so a timed-out gate leaves no orphan compiling into
+/// a directory that is about to be deleted.
+fn kill_process_group(pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        // SAFETY: a plain syscall on a process group id this process created.
+        unsafe {
+            libc::kill(-(pgid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
 }
 
 fn gate_in(
@@ -294,7 +332,10 @@ fn gate_in(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let gate_target = repo.sharp_dir().join("gate-target");
+    // The gate runs with the scratch directory as its working directory, so
+    // the cache path must be absolute: a repository discovered from the
+    // current directory has a relative git dir.
+    let gate_target = std::path::absolute(repo.sharp_dir().join("gate-target"))?;
     rt.block_on(async {
         if let Some((argv, from)) = detected {
             report.command = Some(argv.clone());
@@ -307,6 +348,8 @@ fn gate_in(
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
             // A cargo gate keeps its build cache under the runtime state
             // directory, so the second landing does not rebuild the world.
             if argv[0] == "cargo" && std::env::var_os("CARGO_TARGET_DIR").is_none() {
@@ -321,6 +364,7 @@ fn gate_in(
                     return Ok::<(), SharpError>(());
                 }
             };
+            let pgid = child.id();
             match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
                 Ok(Ok(out)) => {
                     report.exit = out.status.code();
@@ -338,6 +382,9 @@ fn gate_in(
                     report.stderr = Some(format!("gate wait error: {e}"));
                 }
                 Err(_) => {
+                    // The drop above killed the gate command; its children
+                    // go with the group.
+                    kill_process_group(pgid);
                     report.status = "timed out".into();
                     report.exit = Some(137);
                     report.stderr = Some(format!("gate exceeded {timeout_secs}s"));
@@ -476,6 +523,41 @@ fn regate_decision(
     }
 }
 
+/// How far back in the operation log `remembered_gate` looks for a projection
+/// commit of the branch.
+const GATE_LOOKBACK_OPS: usize = 256;
+
+/// The trunk commit the gate last ran against for `branch_tip` (§7): from the
+/// note of the live projection, else from the newest projection commit the
+/// operation log names for `projection_ref`. The ref itself goes when trunk
+/// moves (§6), but the note stays on the commit, so a dry run or a landing
+/// another process overtook still spares the gate on a disjoint trunk delta.
+fn remembered_gate(
+    repo: &Repo,
+    projection_ref: &str,
+    branch_tip: ObjectId,
+) -> Result<Option<ObjectId>, SharpError> {
+    let gate_of = |commit: ObjectId| -> Result<Option<ObjectId>, SharpError> {
+        Ok(projection_git::load_note(repo, commit)?
+            .filter(|n| n.branch_tip == branch_tip)
+            .and_then(|n| n.gated_at))
+    };
+    if let Some(commit) = gitlib::ref_target(repo, projection_ref)? {
+        if let Some(g) = gate_of(commit)? {
+            return Ok(Some(g));
+        }
+    }
+    for logged in ops::history(repo, Some(GATE_LOOKBACK_OPS))? {
+        for m in logged.op.moves.iter().filter(|m| m.name == projection_ref) {
+            let Some(after) = m.after else { continue };
+            if let Some(g) = gate_of(after)? {
+                return Ok(Some(g));
+            }
+        }
+    }
+    Ok(None)
+}
+
 // ── The plain path (§8) ─────────────────────────────────────────────────────
 
 fn open_episode(repo: &Repo) -> Result<Option<String>, SharpError> {
@@ -514,14 +596,10 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
     let episode = open_episode(repo)?;
 
     // A gate that already ran for this branch tip carries over (§7).
-    let mut gated_at: Option<ObjectId> = None;
-    if let Some(commit) = gitlib::ref_target(repo, &projection_git::projection_ref(&target_ref, &branch_ref))? {
-        if let Some(note) = projection_git::load_note(repo, commit)? {
-            if Some(note.branch_tip) == gitlib::ref_target(repo, &branch_ref)? {
-                gated_at = note.gated_at;
-            }
-        }
-    }
+    let mut gated_at: Option<ObjectId> = match gitlib::ref_target(repo, &branch_ref)? {
+        Some(tip) => remembered_gate(repo, &projection_git::projection_ref(&target_ref, &branch_ref), tip)?,
+        None => None,
+    };
 
     let mut attempts = Vec::new();
     let mut last_cas: Option<SharpError> = None;
@@ -1123,6 +1201,30 @@ mod tests {
             b"2\n"
         );
         assert!(gitlib::ref_target(&repo, &projection_git::projection_ref("main", "feat")).unwrap().is_none());
+    }
+
+    #[test]
+    fn remembered_gate_survives_projection_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gitlib::init_bare(&dir.path().join("r.git")).unwrap();
+        let base = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n")]), &[], "base\n").unwrap();
+        let feat = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "2\n")]), &[base], "feat\n").unwrap();
+        gitlib::update_ref_cas(&repo, "refs/heads/main", base, None, "t").unwrap();
+        gitlib::update_ref_cas(&repo, "refs/heads/feat", feat, None, "t").unwrap();
+        let pref = projection_git::projection_ref("main", "feat");
+
+        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), None);
+        let p = projection_git::compute(&repo, "feat", "main").unwrap();
+        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), None);
+        projection_git::set_gated_at(&repo, p.commit, base).unwrap();
+        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), Some(base));
+
+        // Trunk moved and the projection ref went with it (§6); the note on
+        // the projection commit is still found through the operation log.
+        assert_eq!(projection_git::invalidate(&repo, "main").unwrap(), vec![pref.clone()]);
+        assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), Some(base));
+        // A different branch tip does not inherit it.
+        assert_eq!(remembered_gate(&repo, &pref, base).unwrap(), None);
     }
 }
 

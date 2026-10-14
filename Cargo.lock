@@ -6128,6 +6128,7 @@ dependencies = [
  "gix-pack",
  "gix-zlib",
  "hex",
+ "libc",
  "serde",
  "serde-saphyr",
  "serde_json",
