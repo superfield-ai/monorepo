@@ -127,41 +127,70 @@ fn trunk_of(dir: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether the branch checked out at `checkout` has been merged into trunk.
-/// `false` whenever that cannot be shown: no such directory, not a worktree,
-/// detached head, the trunk itself, no trunk found, a head with commits trunk
-/// lacks, or a head on trunk's first-parent line (a fresh branch, or a
-/// fast-forward merge, which cannot be told apart).
-pub fn checkout_merged(checkout: &Path) -> bool {
-    if !checkout.is_dir() || !is_live_worktree(checkout) {
-        return false;
-    }
-    let Some(branch) = git(checkout, &["symbolic-ref", "-q", "--short", "HEAD"]) else {
-        return false; // detached
-    };
-    let Some(trunk) = trunk_of(checkout) else {
-        return false;
-    };
-    if branch == trunk {
-        return false;
-    }
-    let Some(head) = git(checkout, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) else {
-        return false;
-    };
-    if git(checkout, &["merge-base", "--is-ancestor", &head, &trunk]).is_none() {
-        return false; // trunk lacks some of this branch
-    }
-    let Some(first_parent) = git(checkout, &["rev-list", "--first-parent", &trunk]) else {
-        return false;
-    };
-    !first_parent.lines().any(|sha| sha == head)
+/// What git can show about the branch checked out at a checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeState {
+    /// Merged into trunk with a merge commit.
+    Merged,
+    /// Head reachable from trunk and on trunk's first-parent line: a fresh
+    /// branch, or a fast-forward merge. The two cannot be told apart, so it is
+    /// kept, and reported so a later pass can decide with evidence.
+    FirstParent { branch: String },
+    /// Anything else: unmerged work, trunk, detached, or unknown.
+    Live,
 }
 
-/// Every `target/` under `<root>/<repo>/<worktree>/` whose worktree is merged
-/// or removed, in path order. A live, unmerged worktree's target is never
-/// listed. Symlinked directories are not followed.
-pub fn stale_targets(root: &Path) -> Vec<StaleTarget> {
-    let mut out = Vec::new();
+/// Classify the branch checked out at `checkout` ([`MergeState`]).
+pub fn merge_state(checkout: &Path) -> MergeState {
+    if !checkout.is_dir() || !is_live_worktree(checkout) {
+        return MergeState::Live;
+    }
+    let Some(branch) = git(checkout, &["symbolic-ref", "-q", "--short", "HEAD"]) else {
+        return MergeState::Live; // detached
+    };
+    let Some(trunk) = trunk_of(checkout) else {
+        return MergeState::Live;
+    };
+    if branch == trunk {
+        return MergeState::Live;
+    }
+    let Some(head) = git(checkout, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) else {
+        return MergeState::Live;
+    };
+    if git(checkout, &["merge-base", "--is-ancestor", &head, &trunk]).is_none() {
+        return MergeState::Live; // trunk lacks some of this branch
+    }
+    let Some(first_parent) = git(checkout, &["rev-list", "--first-parent", &trunk]) else {
+        return MergeState::Live;
+    };
+    if first_parent.lines().any(|sha| sha == head) {
+        MergeState::FirstParent { branch }
+    } else {
+        MergeState::Merged
+    }
+}
+
+/// Whether the branch checked out at `checkout` has been merged into trunk
+/// with a merge commit. `false` whenever that cannot be shown.
+pub fn checkout_merged(checkout: &Path) -> bool {
+    merge_state(checkout) == MergeState::Merged
+}
+
+/// A target kept because its branch head is on trunk's first-parent line
+/// (possibly fast-forward merged).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct KeptTarget {
+    pub target: PathBuf,
+    pub worktree: PathBuf,
+    pub branch: String,
+    pub bytes: u64,
+}
+
+/// One pass over `<root>/<repo>/<worktree>/target`: what goes, and what is
+/// kept as possibly fast-forward merged. Live, unmerged targets are in
+/// neither. Symlinked directories are not followed. Both in path order.
+pub fn scan(root: &Path) -> (Vec<StaleTarget>, Vec<KeptTarget>) {
+    let (mut stale, mut kept) = (Vec::new(), Vec::new());
     let dirs = |p: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(p)
             .map(|rd| {
@@ -180,12 +209,22 @@ pub fn stale_targets(root: &Path) -> Vec<StaleTarget> {
             }
             let reason = if !is_live_worktree(&worktree) {
                 Reason::Removed
-            } else if checkout_merged(&worktree) {
-                Reason::Merged
             } else {
-                continue;
+                match merge_state(&worktree) {
+                    MergeState::Merged => Reason::Merged,
+                    MergeState::FirstParent { branch } => {
+                        kept.push(KeptTarget {
+                            bytes: crate::cache::dir_bytes(&target),
+                            target,
+                            worktree,
+                            branch,
+                        });
+                        continue;
+                    }
+                    MergeState::Live => continue,
+                }
             };
-            out.push(StaleTarget {
+            stale.push(StaleTarget {
                 bytes: crate::cache::dir_bytes(&target),
                 target,
                 worktree,
@@ -193,8 +232,14 @@ pub fn stale_targets(root: &Path) -> Vec<StaleTarget> {
             });
         }
     }
-    out.sort_by(|a, b| a.target.cmp(&b.target));
-    out
+    stale.sort_by(|a, b| a.target.cmp(&b.target));
+    kept.sort_by(|a, b| a.target.cmp(&b.target));
+    (stale, kept)
+}
+
+/// Every `target/` whose worktree is merged or removed ([`scan`]).
+pub fn stale_targets(root: &Path) -> Vec<StaleTarget> {
+    scan(root).0
 }
 
 /// Delete one stale target; `Ok(bytes)` is what it held.
@@ -210,7 +255,8 @@ pub fn sweep(root: &Path, dry_run: bool) -> (Vec<String>, bool) {
     let verb = if dry_run { "would remove" } else { "removed" };
     let mut lines = Vec::new();
     let (mut freed, mut count, mut ok) = (0u64, 0usize, true);
-    for t in stale_targets(root) {
+    let (stale, kept) = scan(root);
+    for t in stale {
         let bytes = if dry_run {
             Ok(t.bytes)
         } else {
@@ -236,6 +282,17 @@ pub fn sweep(root: &Path, dry_run: bool) -> (Vec<String>, bool) {
         "  {verb} {count} worktree target dir(s) under {}, {freed} bytes",
         root.display()
     ));
+    if !kept.is_empty() {
+        lines.push("  kept, possibly fast-forward merged:".to_string());
+        for k in &kept {
+            lines.push(format!(
+                "    {} (branch {}, {} bytes)",
+                k.target.display(),
+                k.branch,
+                k.bytes
+            ));
+        }
+    }
     (lines, ok)
 }
 
@@ -333,6 +390,20 @@ mod tests {
 
         let (lines, ok) = sweep(&root, true);
         assert!(ok);
+        // The fresh branch sits on trunk's first-parent line: kept, and
+        // listed with path, branch and size; the live branch is not listed.
+        let at = lines
+            .iter()
+            .position(|l| l.contains("kept, possibly fast-forward merged:"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let kept_lines = &lines[at + 1..];
+        assert_eq!(kept_lines.len(), 1, "{lines:?}");
+        let fresh_target = fresh.join("target").display().to_string();
+        assert!(
+            kept_lines[0].contains(&fresh_target) && kept_lines[0].contains("branch fresh, "),
+            "{lines:?}"
+        );
+        assert!(!kept_lines[0].contains(" 0 bytes"), "{lines:?}");
         let listed: Vec<_> = stale_targets(&root).into_iter().map(|t| t.target).collect();
         assert_eq!(
             listed,
@@ -357,8 +428,17 @@ mod tests {
             "fresh branch target kept"
         );
         assert!(merged.join("m").exists(), "only target/ goes, never source");
-        let total = lines.last().unwrap();
+        let total = lines
+            .iter()
+            .find(|l| l.contains("worktree target dir(s)"))
+            .unwrap();
         assert!(total.contains("removed 2 worktree target"), "{total}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("possibly fast-forward merged")),
+            "the normal run reports kept targets too: {lines:?}"
+        );
         assert!(
             !total.ends_with(", 0 bytes"),
             "bytes freed are reported: {total}"
