@@ -7,6 +7,7 @@ pub mod pb {
 }
 
 mod convert;
+pub use convert::UnknownGateAction;
 use convert::{execution_state_from_record, non_empty};
 pub use flowd_authority::budgets;
 pub use flowd_authority::budgets::{ControlPlaneBudgets, LimitExceeded};
@@ -946,7 +947,16 @@ impl Flowd for FlowdService {
         let action: GateAction = inner
             .action
             .ok_or_else(|| Status::invalid_argument("missing gate action"))?
-            .into();
+            .try_into()
+            .map_err(|e: convert::UnknownGateAction| {
+                let commit = &self.server_info.build_commit;
+                let build = if commit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (daemon build {commit})")
+                };
+                Status::invalid_argument(format!("{e}{build}"))
+            })?;
         let idempotency_key = inner.idempotency_key;
 
         let canonical_digest = {
@@ -1538,7 +1548,7 @@ mod tests {
         };
         let pb_action: pb::GateAction = action.clone().into();
         assert_eq!(pb_action.r#type, pb::GateActionType::MergeFeature as i32);
-        let back: GateAction = pb_action.into();
+        let back: GateAction = pb_action.try_into().unwrap();
         assert_eq!(back, action);
     }
 
