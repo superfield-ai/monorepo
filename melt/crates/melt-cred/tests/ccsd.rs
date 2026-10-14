@@ -149,6 +149,19 @@ fn peer_not_on_the_allow_list_is_refused() {
     ));
 }
 
+/// The daemon refuses a disallowed peer as soon as it accepts. A client that sends its first request later
+/// (a loaded host, a slow scheduler) must still read the typed refusal, never a broken pipe.
+#[test]
+fn late_request_from_a_refused_peer_still_gets_the_typed_refusal() {
+    let daemon = Daemon::start(own_uid().wrapping_add(1));
+    let mut client = daemon.client();
+    std::thread::sleep(Duration::from_millis(500));
+    match client.create_key() {
+        Err(CcsdError::Refused(Refusal::Unauthorized)) => {}
+        other => panic!("expected the typed Unauthorized refusal, got {other:?}"),
+    }
+}
+
 #[test]
 fn oversized_message_is_refused_before_sending() {
     let daemon = Daemon::start(own_uid());
