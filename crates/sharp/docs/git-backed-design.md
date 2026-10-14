@@ -17,6 +17,8 @@ The decision rests on four findings from the 2026-10-13 review and the Scion com
 
 Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids, the JSON commit records, [`postgres-storage-plugin.md`](./postgres-storage-plugin.md), and the "single queryable substrate" argument in [`storage-substrate.md`](./storage-substrate.md). The semantic-merge thesis of the whitepaper is unchanged. The merge still happens at symbol altitude. Only the floor under it changes. §12 shows how every whitepaper promise is delivered on this floor.
 
+Owner decision, 2026-10-14, revising this section for organisations only: agents across many repositories share a **workspace**, the monorepo projection plus a messaging layer for early conflict avoidance. Its correct backend is Postgres. A git repository on a dumb remote is the poor man's backend. The two are swappable behind one contract. Source code stays in git under both. A single repository needs no workspace, so "no database" still holds for it. [`workspace-backend.md`](./workspace-backend.md) is the design.
+
 ## 2. Principles
 
 ### 2.1 Git's formats, not git's commands
@@ -253,6 +255,8 @@ A task that needs tests runs them in the same scratch directory as the gate, fro
 
 ## 11. The monorepo projection
 
+> **Extended by [`workspace-backend.md`](./workspace-backend.md), owner decision 2026-10-14.** The manifest moves into a workspace backend, git or Postgres. Its "Writing" paragraph below is replaced: a cross-member change lands at one commit point, the manifest compare-and-swap, and members catch up afterwards. A refused member no longer leaves a change half landed.
+
 Owner decision, 2026-10-14: an organisation with many repositories gets one view of all of them, the way Scion's monorepo gives Anthropic one view, without merging any history. The view is a projection: derived, rebuildable, and read through the same verbs as any repository.
 
 **Building the view.** A projection repository lists its members in `.sharp/mono.toml`: a name, a source (local path or remote URL, fetched into a bare clone under `<git-dir>/sharp/mono/`), and a ref. Its object database reaches every member's objects through `objects/info/alternates`, so nothing is copied. `sharp mono build` opens an empty tree in the editor, inserts each member's tip tree under its name as a subtree, writes the root tree, writes a commit with the previous view as parent and a message listing each member's ref and commit, and moves `refs/sharp/mono/main` by compare-and-swap. Only the root tree is new. Every member subtree is shared by id with the member repository. A rebuild after a member ref moves costs one subtree insertion per member.
@@ -411,7 +415,7 @@ Every verb was exercised with `git` absent, and `git fsck --strict` was clean af
 
 1. Whether the appliance customer gets one consolidated repository by default or the projection of §11. Default: the projection, since the owner asked for a Scion-style view. The consolidated repository is the simpler answer where it is possible.
 2. Whether a member of the monorepo projection may itself be a projection. Default: no, until a need appears.
-3. How a partial cross-member landing is retried or reverted. Default: the episode records which members landed, and the agent retries the remainder from the same change id.
+3. How a partial cross-member landing is retried or reverted. Settled by [`workspace-backend.md`](./workspace-backend.md) §3.4: the manifest is the commit point and members catch up, so no landing is partial.
 4. How the scratch directory of §7 is provisioned. Default: a temporary directory under `TMPDIR`. The appliance uses its per-project microVM from `docs/architecture.md`.
 5. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
 6. Which Sharp refs transport carries (16.2 item 7), and whether the honesty gate's cost inside `projection` (16.3 item 4) is acceptable on the monorepo.
