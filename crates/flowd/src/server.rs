@@ -1276,6 +1276,8 @@ mod release_tests;
 #[cfg(test)]
 mod revocation_tests;
 #[cfg(test)]
+mod scratch_proxy_tests;
+#[cfg(test)]
 mod secret_network_tests;
 #[cfg(test)]
 mod session_binding_tests;
