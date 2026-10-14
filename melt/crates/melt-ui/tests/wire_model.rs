@@ -1,8 +1,8 @@
 //! Wire model proof: every node kind round-trips, and the PO-1042-1 cockpit screens use these nodes only.
 
 use melt_ui::{
-    validate_primary_action, Column, Entry, Field, FieldKind, Filter, Node, PrimaryActionError,
-    Sort, SortDir, StatusTone, Tone, WireError, WireMessage, WIRE_VERSION,
+    validate_primary_action, Column, Entry, Field, FieldKind, Filter, ListItem, Node,
+    PrimaryActionError, Row, Sort, SortDir, StatusTone, Tone, WireError, WireMessage, WIRE_VERSION,
 };
 
 fn s(x: &str) -> String {
@@ -36,13 +36,16 @@ fn queue() -> Node {
                     col("status", "Status"),
                     col("reason", "Priority reason"),
                 ],
-                rows: vec![vec![
-                    s("PO-1042-1"),
-                    s("quantity discrepancy"),
-                    s("unowned"),
-                    s("Open"),
-                    s("Overdue delivery commitment: 40 motors, due 9 October"),
-                ]],
+                rows: vec![Row {
+                    id: s("case-PO-1042-1"),
+                    cells: vec![
+                        s("PO-1042-1"),
+                        s("quantity discrepancy"),
+                        s("unowned"),
+                        s("Open"),
+                        s("Overdue delivery commitment: 40 motors, due 9 October"),
+                    ],
+                }],
                 sort: Some(Sort {
                     column: s("reason"),
                     dir: SortDir::Asc,
@@ -87,7 +90,10 @@ fn case_detail() -> Node {
                         ],
                     },
                     Node::List {
-                        items: vec![s("Receipt R-7 (60 units)")],
+                        items: vec![ListItem {
+                            id: s("receipt-R-7"),
+                            text: s("Receipt R-7 (60 units)"),
+                        }],
                     },
                 ],
             },
@@ -218,7 +224,7 @@ fn readers_refuse_other_versions_and_unknown_kinds() {
         WireMessage::from_json(&bad_version),
         Err(WireError::UnsupportedVersion(WIRE_VERSION + 1))
     );
-    let unknown = "{\"version\":1,\"root\":{\"kind\":\"carousel\"}}";
+    let unknown = "{\"version\":2,\"root\":{\"kind\":\"carousel\"}}";
     assert!(matches!(
         WireMessage::from_json(unknown),
         Err(WireError::Malformed(_))
@@ -226,7 +232,7 @@ fn readers_refuse_other_versions_and_unknown_kinds() {
 }
 
 fn refused(root: &str) {
-    let text = format!("{{\"version\":1,\"root\":{root}}}");
+    let text = format!("{{\"version\":2,\"root\":{root}}}");
     assert!(
         matches!(WireMessage::from_json(&text), Err(WireError::Malformed(_))),
         "accepted: {root}"
@@ -251,7 +257,7 @@ fn malformed_new_shapes_are_refused() {
 
 #[test]
 fn text_field_without_kind_still_reads() {
-    let old = "{\"version\":1,\"root\":{\"kind\":\"form\",\"id\":\"f\",\"submit_label\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\"}]}}";
+    let old = "{\"version\":2,\"root\":{\"kind\":\"form\",\"id\":\"f\",\"submit_label\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\"}]}}";
     let msg = WireMessage::from_json(old).unwrap();
     assert!(matches!(&msg.root, Node::Form { fields, .. } if fields[0].kind == FieldKind::Text));
 }
@@ -278,7 +284,7 @@ fn primary_flag_round_trips_and_defaults_false() {
     assert_eq!(json.matches("\"primary\":true").count(), 1);
     assert!(!json.contains("\"primary\":false"));
     assert_eq!(WireMessage::from_json(&json).unwrap().root, root);
-    let bare = "{\"version\":1,\"root\":{\"kind\":\"action_button\",\"id\":\"x\",\"label\":\"X\"}}";
+    let bare = "{\"version\":2,\"root\":{\"kind\":\"action_button\",\"id\":\"x\",\"label\":\"X\"}}";
     assert_eq!(
         WireMessage::from_json(bare).unwrap().root,
         Node::ActionButton {
@@ -307,4 +313,66 @@ fn exactly_one_primary_action_per_view() {
         validate_primary_action(&two),
         Err(PrimaryActionError::Many(vec![s("a"), s("b")]))
     );
+}
+
+fn row(id: &str, cell: &str) -> Row {
+    Row {
+        id: s(id),
+        cells: vec![s(cell)],
+    }
+}
+
+fn table(rows: Vec<Row>) -> Node {
+    Node::Table {
+        id: s("t"),
+        columns: vec![col("c", "C")],
+        rows,
+        sort: None,
+        filters: vec![],
+    }
+}
+
+#[test]
+fn row_and_item_ids_round_trip_and_follow_their_row_on_reorder() {
+    let a = table(vec![row("r1", "x"), row("r2", "y")]);
+    let b = table(vec![row("r2", "y"), row("r1", "x")]);
+    for node in [&a, &b] {
+        let json = WireMessage::new(node.clone()).to_json();
+        assert_eq!(&WireMessage::from_json(&json).unwrap().root, node);
+    }
+    let Node::Table { rows, .. } = WireMessage::from_json(&WireMessage::new(b).to_json())
+        .unwrap()
+        .root
+    else {
+        panic!("not a table")
+    };
+    assert_eq!(
+        (rows[0].id.as_str(), rows[0].cells[0].as_str()),
+        ("r2", "y")
+    );
+    assert_eq!(
+        (rows[1].id.as_str(), rows[1].cells[0].as_str()),
+        ("r1", "x")
+    );
+
+    let item = |id: &str, text: &str| ListItem {
+        id: s(id),
+        text: s(text),
+    };
+    let list = Node::List {
+        items: vec![item("i2", "two"), item("i1", "one")],
+    };
+    let json = WireMessage::new(list.clone()).to_json();
+    assert!(json.contains("\"id\":\"i2\""));
+    assert_eq!(WireMessage::from_json(&json).unwrap().root, list);
+}
+
+#[test]
+fn rows_and_items_without_a_usable_id_are_refused() {
+    refused("{\"kind\":\"table\",\"id\":\"t\",\"columns\":[],\"rows\":[{\"cells\":[\"x\"]}]}");
+    refused("{\"kind\":\"table\",\"id\":\"t\",\"columns\":[],\"rows\":[[\"x\"]]}");
+    refused("{\"kind\":\"list\",\"items\":[{\"text\":\"x\"}]}");
+    refused("{\"kind\":\"list\",\"items\":[\"x\"]}");
+    refused("{\"kind\":\"list\",\"items\":[{\"id\":\"\",\"text\":\"x\"}]}");
+    refused("{\"kind\":\"list\",\"items\":[{\"id\":\"a\",\"text\":\"x\"},{\"id\":\"a\",\"text\":\"y\"}]}");
 }
