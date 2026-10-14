@@ -354,6 +354,54 @@ pub mod wire {
         pub build_commit: String,
     }
 
+    /// `ci-run-outlives-submitter`: the request kind that asks flowd for the
+    /// newest run-ledger line it holds for one project and commit. Read-only:
+    /// it runs nothing and records nothing. Its own kind on this socket, not
+    /// a `gate` command, so it can never be mistaken for one.
+    pub const LEDGER_VERDICT_KIND: &str = "ledger_verdict";
+
+    /// `{"protocol": 1, "kind": "ledger_verdict", "project", "sha",
+    /// "workflow_hash"}`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct LedgerVerdictRequest {
+        pub protocol: u32,
+        /// Always [`LEDGER_VERDICT_KIND`].
+        pub kind: String,
+        pub project: String,
+        pub sha: String,
+        pub workflow_hash: String,
+    }
+
+    /// One run-ledger line, as much of it as a caller adopting a verdict
+    /// needs to name its source.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LedgerVerdictLine {
+        pub ts: String,
+        pub run_id: String,
+        pub step_id: String,
+        pub workflow_hash: String,
+        pub exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stopped_by: Option<String>,
+        /// Where the hash came from, and for a light CI profile which one ran
+        /// (`ci-profile=<name>` suffix).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workflow_source: Option<String>,
+    }
+
+    /// flowd's answer. `matched` is the newest line for the exact
+    /// (project, sha, workflow_hash); `newest_for_sha` is the newest line for
+    /// (project, sha) under any hash, so a caller can say "hash mismatch"
+    /// rather than "nothing ran".
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LedgerVerdictResponse {
+        /// Always [`LEDGER_VERDICT_KIND`]; tells this answer apart from a
+        /// `RunStepResponse::Error`.
+        pub kind: String,
+        pub matched: Option<LedgerVerdictLine>,
+        pub newest_for_sha: Option<LedgerVerdictLine>,
+    }
+
     /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
     /// One request per gate-family command (`set-ci`, `set-review`,
     /// `merge-feature`, `set-default-branch`, `import`); `args` carries
@@ -600,6 +648,10 @@ pub enum ClaimError {
 #[path = "bound_binary.rs"]
 mod binary;
 pub use binary::resolve_flowd_binary;
+
+#[path = "bound_ledger.rs"]
+mod ledger;
+pub use ledger::ledger_verdict;
 
 /// How to start flowd with no systemd unit: the per-user development daemon
 /// (`docs/technical/daemon.md` §9.2, `lazy-spawn.md` §8). Appended to every

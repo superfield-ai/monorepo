@@ -195,6 +195,12 @@ pub(super) fn execute(
             // neither of which reads stdout for a verdict. A refusal that
             // arrived as exit 0 with the reason on stdout is precisely how a
             // correct "not ready" was being read downstream as a merge.
+            //
+            // `ci-run-outlives-submitter`: a passing verdict flowd recorded
+            // for the branch head after its submitter died is adopted first.
+            if let Some(note) = forge_workflow::adopt_ledger_verdict(db, &id).message {
+                eprintln!("{}", note);
+            }
             let reasons = db.check_merge_ready(&id);
             if !reasons.is_empty() {
                 eprintln!("{}: NOT ready — {}", id, reasons.join(", "));
