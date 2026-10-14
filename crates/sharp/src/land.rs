@@ -30,7 +30,7 @@
 //! The gate command and the hooks are the only subprocesses the product
 //! starts (§2.4, §7).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -881,6 +881,8 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
     // changesets carrying Supersedes: (§12).
     let mut deferred: Vec<Deferred> = Vec::new();
     let mut chain_tip = trunk;
+    // Paths the chain still holds open, with the term that opened them.
+    let mut chain_open: BTreeMap<String, Term> = BTreeMap::new();
     for (old, reason, terms) in pending {
         let commit = gitlib::read_commit(repo, old)?;
         let base_tree = match commit.parents.first() {
@@ -900,13 +902,56 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
         }
         message.push_str(&format!("Supersedes: {old}\n"));
         let new = gitlib::write_commit(repo, tree, &[chain_tip], &message)?;
+        let mut writes = changeset::changed_paths(repo, ours_tree, tree)?;
+        let mut terms = if open_terms.is_empty() { terms } else { open_terms };
+        // A path this changeset wrote while the chain held it open merged
+        // over a conflicted parent, so a clean result there is not a
+        // resolution. It stays a term, with this changeset's own three sides,
+        // until a resolution changeset rewrites the path (§6.1, §6.2 item 8).
+        for p in &writes {
+            if terms.iter().any(|t| &t.path == p) || !chain_open.contains_key(p) {
+                continue;
+            }
+            let side = |t: Option<ObjectId>| -> Result<Option<gitlib::TreeEntry>, SharpError> {
+                match t {
+                    Some(t) => gitlib::tree_lookup(repo, t, p),
+                    None => Ok(None),
+                }
+            };
+            let (b, o, th) = (side(base_tree)?, side(Some(ours_tree))?, side(Some(commit.tree))?);
+            terms.push(Term {
+                path: p.clone(),
+                term: projection_git::term_id(
+                    b.as_ref().map(|e| e.id),
+                    o.as_ref().map(|e| e.id),
+                    th.as_ref().map(|e| e.id),
+                ),
+                base: b.as_ref().map(|e| e.id),
+                ours: o.as_ref().map(|e| e.id),
+                theirs: th.as_ref().map(|e| e.id),
+                base_mode: b.as_ref().map(|e| e.mode.clone()),
+                ours_mode: o.as_ref().map(|e| e.mode.clone()),
+                theirs_mode: th.as_ref().map(|e| e.mode.clone()),
+                classification: "inherited".into(),
+                merged: gitlib::tree_lookup(repo, tree, p)?.map(|e| e.id),
+                detail: None,
+            });
+        }
+        for t in &terms {
+            chain_open.insert(t.path.clone(), t.clone());
+        }
+        // A term's path is in flight even when the library kept the parent's
+        // blob there (a binary conflict keeps ours), so `admit` must see it.
+        writes.extend(terms.iter().map(|t| t.path.clone()));
+        writes.sort();
+        writes.dedup();
+        let old_fp = changeset::footprint_of(repo, old)?;
         let footprint = Footprint {
-            writes: changeset::changed_paths(repo, ours_tree, tree)?,
-            reads: changeset::footprint_of(repo, old)?.reads,
-            resources: changeset::footprint_of(repo, old)?.resources,
+            writes,
+            reads: old_fp.reads,
+            resources: old_fp.resources,
         };
         gitlib::notes_set(repo, FOOTPRINT_NOTES, new, &serde_json::to_vec(&footprint)?)?;
-        let terms = if open_terms.is_empty() { terms } else { open_terms };
         if !terms.is_empty() {
             // The deferred changeset is a conflicted commit (§6.1): its note
             // carries the terms so `dilemma`-style inspection can find them.
@@ -977,10 +1022,11 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
         }
     }
 
-    Ok(json!({
+    let nothing_landed = landed.is_empty();
+    let out = json!({
         "verb": "land",
         "mode": "fission",
-        "status": if landed.is_empty() { "nothing-landed" } else { "landed" },
+        "status": if nothing_landed { "nothing-landed" } else { "landed" },
         "branch": projection_git::short_ref(&branch_ref),
         "target": projection_git::short_ref(&target_ref),
         "tip": trunk,
@@ -990,7 +1036,18 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
         "moves": moves,
         "push": push_json,
         "episode": episode,
-    }))
+    });
+    if nothing_landed {
+        // Every changeset was deferred: a dilemma by the §10 contract. The
+        // object goes to stdout, the error to stderr, exit 2.
+        println!("{out}");
+        return Err(SharpError::Dilemma(format!(
+            "nothing landed: every changeset of {} was deferred on {}",
+            projection_git::short_ref(&branch_ref),
+            deferred_ref
+        )));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1066,5 +1123,50 @@ mod tests {
             b"2\n"
         );
         assert!(gitlib::ref_target(&repo, &projection_git::projection_ref("main", "feat")).unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod fission_tests {
+    use super::*;
+
+    fn tree_of(repo: &Repo, files: &[(&str, &str)]) -> ObjectId {
+        let ups: Vec<(String, String, ObjectId)> = files
+            .iter()
+            .map(|(p, c)| (p.to_string(), "100644".to_string(), gitlib::write_blob(repo, c.as_bytes()).unwrap()))
+            .collect();
+        gitlib::edit_tree(repo, None, &ups, &[]).unwrap()
+    }
+
+    /// A changeset that follows a deferred conflict on the same path merges
+    /// over a conflicted parent: it must stay a term on the deferred chain,
+    /// its path must be in its footprint, and a fission that lands nothing
+    /// is a dilemma (exit 2), with the target left where it was.
+    #[test]
+    fn followed_conflict_stays_open_and_nothing_landed_is_a_dilemma() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gitlib::init_bare(&dir.path().join("r.git")).unwrap();
+        let base = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n2\n3\n")]), &[], "base\n").unwrap();
+        let main = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\nM\n3\n")]), &[base], "main\n").unwrap();
+        let c1 = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\nF\n3\n")]), &[base], "c1\n").unwrap();
+        let c2 = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\nF\n3\nmore\n")]), &[c1], "c2\n").unwrap();
+        gitlib::update_ref_cas(&repo, "refs/heads/main", main, None, "t").unwrap();
+        gitlib::update_ref_cas(&repo, "refs/heads/feat", c2, None, "t").unwrap();
+
+        let err = fission(&repo, "feat", "main", &Options { no_push: true, dry_run: false }).unwrap_err();
+        assert!(matches!(err, SharpError::Dilemma(_)), "{err}");
+        assert_eq!(gitlib::ref_target(&repo, "refs/heads/main").unwrap(), Some(main));
+
+        let tip = gitlib::ref_target(&repo, "refs/heads/feat-deferred").unwrap().expect("deferred ref");
+        let chain = gitlib::rev_walk(&repo, &[tip], &[main]).unwrap();
+        assert_eq!(chain.len(), 2);
+        for c in chain {
+            let note = projection_git::load_note(&repo, c).unwrap().expect("conflict note on every deferred commit");
+            assert_eq!(note.status, "deferred");
+            assert_eq!(note.terms.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(), vec!["a"]);
+            assert!(changeset::footprint_of(&repo, c).unwrap().writes.contains(&"a".to_string()));
+        }
+        let p = projection_git::compute(&repo, "feat-deferred", "main").unwrap();
+        assert!(!p.is_clean(), "the deferred chain must not project clean");
     }
 }

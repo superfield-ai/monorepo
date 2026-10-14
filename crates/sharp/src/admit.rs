@@ -158,6 +158,15 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let mut overlaps: Vec<Value> = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     for c in &in_flight {
+        // A projection commit (§6) is the merge of its branch over the
+        // target, not a changeset: its diff against its parent, the branch
+        // tip, is the target's own change set. Only a deferred changeset
+        // (§12) carries a conflict note and still counts.
+        if let Some(note) = projection_git::load_note(repo, *c)? {
+            if note.status != "deferred" {
+                continue;
+            }
+        }
         let fp = changeset::footprint_of(repo, *c)?;
         let commit = gitlib::read_commit(repo, *c)?;
         let refs: Vec<&str> = tips
