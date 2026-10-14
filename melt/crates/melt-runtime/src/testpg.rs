@@ -187,12 +187,18 @@ impl TestPg {
             let pwfile = dir.0.join("pw");
             std::fs::write(&pwfile, &password)
                 .map_err(|e| StartError::Unavailable(e.to_string()))?;
+            // A uid with no passwd entry gets one from the image's libnss_wrapper. Caches made before this have a
+            // `postgres` script that ignores it, so the script is made again (atomic and safe to repeat).
+            let identity = img.identity(&dir.0).map_err(StartError::Unavailable)?;
+            if identity.is_some() {
+                img.wrap(POSTGRES_BIN).map_err(StartError::Unavailable)?;
+            }
             // Collation and ctype come from the image's own locale files, found through LOCPATH.
             let env = |c: &mut std::process::Command| {
                 c.env("LANG", "C.UTF-8").env("TZ", "UTC");
             };
             let mut init = img
-                .command(&format!("{BIN_DIR}/initdb"))
+                .command_as(&format!("{BIN_DIR}/initdb"), identity.as_ref())
                 .map_err(StartError::Unavailable)?;
             init.arg("-D").arg(&data).args([
                 "-U",
@@ -221,7 +227,7 @@ impl TestPg {
             let _ = std::fs::remove_file(&pwfile);
             let port = plain::free_port().map_err(StartError::Unavailable)?;
             let mut pg = img
-                .command(&format!("{BIN_DIR}/postgres.real"))
+                .command_as(&format!("{BIN_DIR}/postgres.real"), identity.as_ref())
                 .map_err(StartError::Unavailable)?;
             pg.arg("-D").arg(&data);
             for (k, v) in [

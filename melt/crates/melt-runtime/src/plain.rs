@@ -365,12 +365,73 @@ impl Image {
     /// A command that runs `binary` (a path inside the image, like `/usr/lib/postgresql/16/bin/initdb`) with the
     /// image's own loader and libraries, and nothing of the host's libc.
     pub fn command(&self, binary: &str) -> std::result::Result<Command, String> {
+        self.command_as(binary, None)
+    }
+
+    /// Like [`Image::command`], with a passwd and group view that holds the invoking uid when it has none.
+    pub fn command_as(
+        &self,
+        binary: &str,
+        identity: Option<&Identity>,
+    ) -> std::result::Result<Command, String> {
         let bin = resolve_in(&self.root, binary)
             .ok_or_else(|| format!("{binary} is not in the image at {}", self.root.display()))?;
         let mut c = Command::new(&self.loader);
-        c.arg("--library-path").arg(&self.libs).arg(bin);
+        c.arg("--library-path").arg(&self.libs);
+        if let Some(id) = identity {
+            // The loader's own option, so the host's `sh` and libc never see the image's library.
+            c.arg("--preload").arg(&id.preload);
+        }
+        c.arg(bin);
         c.env_clear().env("PATH", "/usr/bin:/bin");
+        if let Some(id) = identity {
+            id.apply(&mut c);
+        }
         Ok(c)
+    }
+
+    /// The identity to run under: `None` when the invoking uid has a passwd entry (the old path, unchanged).
+    /// Otherwise files in `dir` that name the uid, plus the image's `libnss_wrapper.so` to preload. Fails loud,
+    /// naming the missing piece, when the image has no such library.
+    pub fn identity(&self, dir: &Path) -> std::result::Result<Option<Identity>, String> {
+        self.identity_with(dir, force_identity())
+    }
+
+    fn identity_with(
+        &self,
+        dir: &Path,
+        force: bool,
+    ) -> std::result::Result<Option<Identity>, String> {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        if !force && uid_has_entry(uid) {
+            return Ok(None);
+        }
+        let lib = [
+            format!("/usr/lib/{TRIPLE}/libnss_wrapper.so"),
+            format!("/lib/{TRIPLE}/libnss_wrapper.so"),
+            "/usr/lib/libnss_wrapper.so".to_string(),
+        ]
+        .iter()
+        .find_map(|n| resolve_in(&self.root, n))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            format!(
+                "uid {uid} has no passwd entry and the image at {} has no libnss_wrapper.so to supply one",
+                self.root.display()
+            )
+        })?;
+        let passwd = dir.join("nss-passwd");
+        let group = dir.join("nss-group");
+        let home = dir.to_string_lossy();
+        fs::write(&passwd, passwd_line(uid, gid, &home))
+            .map_err(|e| format!("{}: {e}", passwd.display()))?;
+        fs::write(&group, group_line(gid)).map_err(|e| format!("{}: {e}", group.display()))?;
+        Ok(Some(Identity {
+            preload: lib,
+            passwd,
+            group,
+        }))
     }
 
     /// The same program as a shell word list, for `exec` through a wrapper.
@@ -401,7 +462,13 @@ impl Image {
             .iter()
             .map(|w| format!("'{}'", w.replace('\'', r"'\''")))
             .collect();
-        let script = format!("#!/bin/sh\nexec {} \"$@\"\n", quoted.join(" "));
+        // `MELT_PRELOAD` is set only for a uid with no passwd entry (see `Identity`). The loader's `--preload` keeps
+        // the library out of the host's `sh`, which runs this script first.
+        let head = quoted[..3].join(" ");
+        let script = format!(
+            "#!/bin/sh\nexec {head} ${{MELT_PRELOAD:+--preload \"$MELT_PRELOAD\"}} {} \"$@\"\n",
+            quoted[3]
+        );
         // Each step is atomic and the whole is safe to repeat, so a kill between steps leaves a state the next run
         // finishes: `.real` is a hard link made only while `binary` is still the original, and the script is
         // written to a temporary name and renamed over `binary` last.
@@ -428,6 +495,52 @@ impl Image {
             .map_err(|e| e.to_string())?;
         fs::rename(&tmp_script, &bin).map_err(|e| format!("{}: {e}", bin.display()))
     }
+}
+
+/// A passwd and group view that holds the invoking uid, for a process whose uid has no passwd entry. `initdb` and
+/// `postgres` call `getpwuid(geteuid())` and stop with "could not look up effective user ID" otherwise.
+/// The image's `libnss_wrapper.so` serves the files named here.
+#[derive(Debug)]
+pub(crate) struct Identity {
+    preload: PathBuf,
+    passwd: PathBuf,
+    group: PathBuf,
+}
+
+impl Identity {
+    /// The variables the wrapper and the `postgres` script read.
+    pub fn apply(&self, c: &mut Command) {
+        c.env("NSS_WRAPPER_PASSWD", &self.passwd)
+            .env("NSS_WRAPPER_GROUP", &self.group)
+            .env("MELT_PRELOAD", &self.preload);
+    }
+}
+
+/// Test hook: `MELT_TEST_FORCE_IDENTITY=1` supplies the identity even for a uid that has an entry, and
+/// `MELT_TEST_NO_IDENTITY=1` never supplies one (the defeat run).
+fn force_identity() -> bool {
+    std::env::var_os("MELT_TEST_FORCE_IDENTITY").is_some_and(|v| v == "1")
+}
+
+/// Whether this process's own libc finds a passwd entry for `uid`.
+pub(crate) fn uid_has_entry(uid: u32) -> bool {
+    if std::env::var_os("MELT_TEST_NO_IDENTITY").is_some_and(|v| v == "1") {
+        return true;
+    }
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let rc =
+        unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr().cast(), buf.len(), &mut found) };
+    rc == 0 && !found.is_null()
+}
+
+pub(crate) fn passwd_line(uid: u32, gid: u32, home: &str) -> String {
+    format!("melt-test:x:{uid}:{gid}:melt test user:{home}:/bin/sh\n")
+}
+
+pub(crate) fn group_line(gid: u32) -> String {
+    format!("melt-test:x:{gid}:\n")
 }
 
 /// A directory of one service's own, removed on drop unless it is handed on.
@@ -682,6 +795,84 @@ mod tests {
         );
         // Repeating is harmless.
         img.wrap("/usr/bin/prog").unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_a_uid_with_no_passwd_entry() {
+        assert!(uid_has_entry(0), "root has an entry on every host");
+        assert!(!uid_has_entry(3_999_999_999));
+    }
+
+    #[test]
+    fn generated_files_name_the_uid_and_gid() {
+        assert_eq!(
+            passwd_line(4242, 4243, "/home/x"),
+            "melt-test:x:4242:4243:melt test user:/home/x:/bin/sh\n"
+        );
+        assert_eq!(group_line(4243), "melt-test:x:4243:\n");
+    }
+
+    #[test]
+    fn the_command_preloads_only_with_an_identity() {
+        let root = scratch("identity");
+        let dir = scratch("identity-run");
+        let img = fake_image(&root);
+        let lib_dir = root.join(format!("usr/lib/{TRIPLE}"));
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(lib_dir.join("libnss_wrapper.so"), b"x").unwrap();
+        fs::write(root.join("prog"), b"x").unwrap();
+        // A mapped uid (this test's own, on a normal host) takes the old path: no identity at all.
+        if uid_has_entry(unsafe { libc::geteuid() }) {
+            assert!(img.identity_with(&dir, false).unwrap().is_none());
+        }
+        let id = Identity {
+            preload: lib_dir.join("libnss_wrapper.so"),
+            passwd: dir.join("p"),
+            group: dir.join("g"),
+        };
+        let cmd = img.command_as("/prog", Some(&id)).unwrap();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[2], "--preload");
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for k in ["NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP", "MELT_PRELOAD"] {
+            assert!(envs.contains(&k.to_string()), "{k} missing");
+        }
+        let old = img.command_as("/prog", None).unwrap();
+        assert!(old.get_args().all(|a| a != "--preload"));
+        assert!(old.get_envs().all(|(k, _)| k != "NSS_WRAPPER_PASSWD"));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_image_without_the_library_fails_loud_for_an_unmapped_uid() {
+        let root = scratch("nolib");
+        let dir = scratch("nolib-run");
+        let r = fake_image(&root).identity_with(&dir, true);
+        assert!(r.unwrap_err().contains("libnss_wrapper.so"));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wrapper_script_preloads_only_when_asked() {
+        let root = scratch("script");
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        fs::write(root.join("usr/bin/prog"), b"\x7fELFpayload").unwrap();
+        fake_image(&root).wrap("/usr/bin/prog").unwrap();
+        let t = fs::read_to_string(root.join("usr/bin/prog")).unwrap();
+        assert!(
+            t.contains("${MELT_PRELOAD:+--preload \"$MELT_PRELOAD\"}"),
+            "{t}"
+        );
+        assert!(t.contains("prog.real"));
         let _ = fs::remove_dir_all(&root);
     }
 

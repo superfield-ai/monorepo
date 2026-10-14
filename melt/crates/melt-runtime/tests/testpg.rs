@@ -31,6 +31,16 @@ fn starts_answers_and_cleans_up() {
 }
 
 #[test]
+fn answers_select_version() {
+    // Also the check run in a container as a uid with no passwd entry (docs/design/runtime.md, "Test services
+    // without root"): initdb and postgres must find the uid through the image's libnss_wrapper.
+    let _alone = alone();
+    let pg = melt_runtime::testpg::start();
+    let v = pg.psql("select version()").unwrap();
+    assert!(v.starts_with("PostgreSQL 16"), "{v}");
+}
+
+#[test]
 fn two_servers_run_at_once_and_stay_apart() {
     let _alone = alone();
     let a = melt_runtime::testpg::start();
