@@ -387,11 +387,39 @@ impl From<GateAction> for pb::GateAction {
     }
 }
 
-impl From<pb::GateAction> for GateAction {
-    fn from(a: pb::GateAction) -> Self {
-        match pb::GateActionType::try_from(a.r#type)
-            .unwrap_or(pb::GateActionType::GateActionUnspecified)
-        {
+/// A gate action value this build does not know. It is refused by name and
+/// never maps to another action: a newer client's action checked against an
+/// older daemon's policy for a different action is an authority substitution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownGateAction {
+    /// The raw wire value of `GateAction.type`.
+    pub value: i32,
+}
+
+impl std::fmt::Display for UnknownGateAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unknown gate action {} refused: this daemon (flowd {}) does not know it; \
+             the daemon is probably older than the client, so promote and restart flowd",
+            self.value,
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+}
+
+impl std::error::Error for UnknownGateAction {}
+
+impl TryFrom<pb::GateAction> for GateAction {
+    type Error = UnknownGateAction;
+
+    fn try_from(a: pb::GateAction) -> Result<Self, Self::Error> {
+        let unknown = UnknownGateAction { value: a.r#type };
+        let kind = match pb::GateActionType::try_from(a.r#type) {
+            Ok(pb::GateActionType::GateActionUnspecified) | Err(_) => return Err(unknown),
+            Ok(kind) => kind,
+        };
+        Ok(match kind {
             pb::GateActionType::SetCi => GateAction::SetCi {
                 feature_id: a.feature_id,
                 config: serde_json::from_str(&a.config_json).unwrap_or_default(),
@@ -418,10 +446,8 @@ impl From<pb::GateAction> for GateAction {
                 feature_id: a.feature_id,
                 args: serde_json::from_str(&a.data_json).unwrap_or_else(|_| serde_json::json!({})),
             },
-            _ => GateAction::Import {
-                data: serde_json::json!({}),
-            },
-        }
+            pb::GateActionType::GateActionUnspecified => return Err(unknown),
+        })
     }
 }
 
