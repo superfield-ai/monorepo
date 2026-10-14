@@ -15,11 +15,11 @@
 
 use std::time::Duration;
 use wham_core::batch::Batch;
-use wham_core::shape::{self, glsl, CornerRadii, Shape, SHAPE_ATTRIBS, SHAPE_FLOATS};
+use wham_core::shape::{self, glsl, CornerRadii, Polygon, Shape, SHAPE_ATTRIBS, SHAPE_FLOATS};
 use wham_core::types::{Color, Rect, Vec2};
 
 const W: usize = 230;
-const H: usize = 140;
+const H: usize = 190;
 
 struct Image {
     w: usize,
@@ -76,6 +76,21 @@ fn r(s: f32, x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::new(x * s, y * s, w * s, h * s)
 }
 
+/// Concave chevron step with a notched left edge, in device pixels.
+fn notched(s: f32) -> Vec<Vec2> {
+    [
+        (0.0, 0.0),
+        (46.0, 0.0),
+        (60.0, 20.0),
+        (46.0, 40.0),
+        (0.0, 40.0),
+        (14.0, 20.0),
+    ]
+    .iter()
+    .map(|&(x, y)| Vec2::new((10.3 + x) * s, (125.3 + y) * s))
+    .collect()
+}
+
 fn scene(s: f32) -> Scene {
     let mut b = Batch::default();
     // A: per-corner radii, square top-left.
@@ -127,6 +142,11 @@ fn scene(s: f32) -> Scene {
             WHITE,
         )
         .with_border(1.0 * s, col(0.8, 0.8, 0.8, 1.0)),
+        None,
+    );
+    // G: notched (concave) chevron.
+    b.push_shape(
+        &Shape::polygon(notched(s), BLACK).expect("notched chevron is a simple polygon"),
         None,
     );
     Scene { s, batch: b }
@@ -474,4 +494,127 @@ fn scene_is_one_draw_command() {
         assert_eq!(sc.batch.commands.len(), 1);
         assert!(sc.batch.vertices.is_empty());
     }
+}
+
+fn check_notched(s: f32, frag: &str) {
+    let img = render_scene(&scene(s), frag);
+    let pts = notched(s);
+    let poly = Polygon::new(pts.clone()).unwrap();
+    assert!(!poly.is_convex());
+    let px = |v: f32| (v * s) as usize;
+    // The notch is empty (a convex fan would fill it); the body is solid.
+    assert_eq!(
+        img.at(px(10.3 + 4.0), px(145.3)),
+        [255, 255, 255],
+        "notch is empty (s={s})"
+    );
+    assert_eq!(
+        img.at(px(10.3 + 30.0), px(145.3)),
+        [0, 0, 0],
+        "body is filled (s={s})"
+    );
+
+    // Compare every pixel with the CPU distance twin.
+    let (mut area, mut bad, mut worst) = (0.0f32, 0usize, 0.0f32);
+    for y in px(120.0)..px(172.0) {
+        for x in px(5.0)..px(80.0) {
+            let want = shape::coverage(
+                shape::sd_polygon(&poly, Vec2::new(x as f32 + 0.5, y as f32 + 0.5)),
+                1.0,
+            );
+            let got = img.ink(x, y);
+            area += got;
+            let d = (got - want).abs();
+            // Miter corners at the vertices differ from the round-corner twin.
+            let near_vertex = pts
+                .iter()
+                .any(|v| (v.x - x as f32 - 0.5).hypot(v.y - y as f32 - 0.5) < 3.0 * s);
+            if near_vertex {
+                continue;
+            }
+            worst = worst.max(d);
+            if d > 0.08 {
+                bad += 1;
+            }
+        }
+    }
+    assert!(
+        bad == 0,
+        "GPU differs from the CPU twin at {bad} pixels away from vertices, worst {worst} (s={s})"
+    );
+    assert!(
+        (area - poly.area()).abs() / poly.area() < 0.015,
+        "area {area} vs shoelace {} (s={s})",
+        poly.area()
+    );
+}
+
+fn check_notched_edges(s: f32, frag: &str) {
+    let img = render_scene(&scene(s), frag);
+    let px = |v: f32| (v * s) as usize;
+    let n = partial_pixels(&img, px(5.0)..px(80.0), px(120.0)..px(172.0));
+    assert!(
+        n > 40 * s as usize,
+        "notched polygon needs anti-aliased edge pixels: {n} (s={s})"
+    );
+}
+
+/// Sample along every triangulation diagonal: the fill must be fully opaque.
+fn check_notched_seam(s: f32, frag: &str) {
+    let img = render_scene(&scene(s), frag);
+    let pts = notched(s);
+    let poly = Polygon::new(pts.clone()).unwrap();
+    let n = pts.len();
+    let mut checked = 0;
+    for t in poly.triangulate() {
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            if (a + 1) % n == b || (b + 1) % n == a {
+                continue;
+            }
+            for k in 1..200 {
+                let f = k as f32 / 200.0;
+                let p = Vec2::new(
+                    pts[a].x + (pts[b].x - pts[a].x) * f,
+                    pts[a].y + (pts[b].y - pts[a].y) * f,
+                );
+                if shape::sd_polygon(&poly, p) > -2.0 * s {
+                    continue;
+                }
+                // Check the pixel under the point and its four neighbours.
+                for (dx, dy) in [(0i32, 0i32), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (x, y) = ((p.x as i32 + dx) as usize, (p.y as i32 + dy) as usize);
+                    assert!(
+                        img.ink(x, y) > 0.995,
+                        "seam pixel ({x},{y}) ink {} (s={s})",
+                        img.ink(x, y)
+                    );
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 100, "diagonal samples checked: {checked}");
+}
+
+#[test]
+fn notched_polygon_matches_cpu_twin_at_1x() {
+    check_notched(1.0, glsl::FRAG);
+}
+
+#[test]
+fn notched_polygon_matches_cpu_twin_at_2x() {
+    check_notched(2.0, glsl::FRAG);
+}
+
+#[test]
+fn notched_polygon_edges_are_antialiased_at_1x_and_2x() {
+    check_notched_edges(1.0, glsl::FRAG);
+    check_notched_edges(2.0, glsl::FRAG);
+}
+
+#[test]
+fn notched_polygon_has_no_seam_along_diagonals_at_1x_and_2x() {
+    check_notched_seam(1.0, glsl::FRAG);
+    check_notched_seam(2.0, glsl::FRAG);
 }

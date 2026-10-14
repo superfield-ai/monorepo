@@ -159,42 +159,144 @@ pub enum PolygonError {
     TooFewPoints,
     /// Zero area.
     Degenerate,
-    /// A turn in the opposite direction exists; the fan would draw outside the outline.
-    NotConvex,
+    /// Edges cross, touch, or fold back on each other.
+    SelfIntersecting,
 }
 
-/// A validated convex polygon.
+/// A validated simple polygon (convex or concave).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Polygon {
     points: Vec<Vec2>,
+    convex: bool,
 }
 
 impl Polygon {
-    /// Accepts points in either winding order. Collinear points are allowed.
+    /// A simple polygon (concave allowed) in either winding order. Collinear
+    /// points are allowed. Self-intersecting, self-touching, zero-area and
+    /// repeated-point outlines are refused.
     pub fn new(points: Vec<Vec2>) -> Result<Self, PolygonError> {
         if points.len() < 3 {
             return Err(PolygonError::TooFewPoints);
         }
         let n = points.len();
-        let mut sign = 0.0_f32;
         for i in 0..n {
-            let a = points[i];
-            let b = points[(i + 1) % n];
-            let c = points[(i + 2) % n];
-            let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-            if cross.abs() < 1e-6 {
-                continue;
-            }
-            if sign == 0.0 {
-                sign = cross.signum();
-            } else if cross.signum() != sign {
-                return Err(PolygonError::NotConvex);
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            if (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9 {
+                return Err(PolygonError::Degenerate);
             }
         }
-        if sign == 0.0 || signed_area(&points).abs() < 1e-6 {
+        // All points on one line.
+        let (p0, p1) = (points[0], points[1]);
+        if points
+            .iter()
+            .all(|q| ((p1.x - p0.x) * (q.y - p0.y) - (p1.y - p0.y) * (q.x - p0.x)).abs() < 1e-6)
+        {
             return Err(PolygonError::Degenerate);
         }
-        Ok(Self { points })
+        // Adjacent edges must not fold back onto each other.
+        for i in 0..n {
+            let (a, b, c) = (points[i], points[(i + 1) % n], points[(i + 2) % n]);
+            let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+            let dot = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y);
+            if cross.abs() < 1e-6 && dot < 0.0 {
+                return Err(PolygonError::SelfIntersecting);
+            }
+        }
+        // Non-adjacent edges must not meet at all.
+        for i in 0..n {
+            for j in i + 2..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                if segments_meet(
+                    points[i],
+                    points[(i + 1) % n],
+                    points[j],
+                    points[(j + 1) % n],
+                ) {
+                    return Err(PolygonError::SelfIntersecting);
+                }
+            }
+        }
+        if signed_area(&points).abs() < 1e-6 {
+            return Err(PolygonError::Degenerate);
+        }
+        let orient = signed_area(&points).signum();
+        let convex = (0..n).all(|i| {
+            let (a, b, c) = (points[i], points[(i + 1) % n], points[(i + 2) % n]);
+            ((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)) * orient >= -1e-6
+        });
+        Ok(Self { points, convex })
+    }
+
+    pub fn is_convex(&self) -> bool {
+        self.convex
+    }
+
+    /// Triangles (as point indices) that exactly tile the polygon. A convex
+    /// polygon is a fan. A concave one is ear-clipped. The diagonals are
+    /// internal: only the polygon outline gets an anti-aliasing feather.
+    pub fn triangulate(&self) -> Vec<[usize; 3]> {
+        let p = &self.points;
+        let n = p.len();
+        if self.convex {
+            return (1..n - 1).map(|i| [0, i, i + 1]).collect();
+        }
+        let orient = signed_area(p).signum();
+        let cross =
+            |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        let mut rem: Vec<usize> = (0..n).collect();
+        let mut tris = Vec::with_capacity(n - 2);
+        while rem.len() > 3 {
+            let m = rem.len();
+            let mut found = None;
+            for k in 0..m {
+                let (ia, ib, ic) = (rem[(k + m - 1) % m], rem[k], rem[(k + 1) % m]);
+                let (a, b, c) = (p[ia], p[ib], p[ic]);
+                if cross(a, b, c) * orient <= 1e-6 {
+                    continue;
+                }
+                let blocked = rem.iter().any(|&q| {
+                    if q == ia || q == ib || q == ic {
+                        return false;
+                    }
+                    let d = p[q];
+                    cross(a, b, d) * orient >= -1e-6
+                        && cross(b, c, d) * orient >= -1e-6
+                        && cross(c, a, d) * orient >= -1e-6
+                });
+                if !blocked {
+                    found = Some((k, [ia, ib, ic]));
+                    break;
+                }
+            }
+            match found {
+                Some((k, t)) => {
+                    tris.push(t);
+                    rem.remove(k);
+                }
+                None => {
+                    // Only collinear leftovers: drop one without a triangle.
+                    let k = (0..m).find(|&k| {
+                        let (a, b, c) = (p[rem[(k + m - 1) % m]], p[rem[k]], p[rem[(k + 1) % m]]);
+                        cross(a, b, c).abs() <= 1e-6
+                    });
+                    match k {
+                        Some(k) => {
+                            rem.remove(k);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if rem.len() == 3 {
+            let (a, b, c) = (p[rem[0]], p[rem[1]], p[rem[2]]);
+            if cross(a, b, c).abs() > 1e-6 {
+                tris.push([rem[0], rem[1], rem[2]]);
+            }
+        }
+        tris
     }
 
     pub fn points(&self) -> &[Vec2] {
@@ -204,6 +306,24 @@ impl Polygon {
     pub fn area(&self) -> f32 {
         signed_area(&self.points).abs()
     }
+}
+
+fn segments_meet(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    let o = |p: Vec2, q: Vec2, r: Vec2| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    let on = |p: Vec2, q: Vec2, r: Vec2| {
+        r.x >= p.x.min(q.x) - 1e-6
+            && r.x <= p.x.max(q.x) + 1e-6
+            && r.y >= p.y.min(q.y) - 1e-6
+            && r.y <= p.y.max(q.y) + 1e-6
+    };
+    let (o1, o2, o3, o4) = (o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b));
+    if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
+        return true;
+    }
+    (o1.abs() < 1e-6 && on(a, b, c))
+        || (o2.abs() < 1e-6 && on(a, b, d))
+        || (o3.abs() < 1e-6 && on(c, d, a))
+        || (o4.abs() < 1e-6 && on(c, d, b))
 }
 
 fn signed_area(p: &[Vec2]) -> f32 {
@@ -238,7 +358,7 @@ pub enum Shape {
         blur: f32,
         color: Color,
     },
-    /// Convex polygon with a one-pixel anti-aliased edge.
+    /// Simple polygon (concave allowed) with a one-pixel anti-aliased edge.
     Polygon { polygon: Polygon, fill: Color },
 }
 
@@ -448,9 +568,10 @@ fn tessellate_polygon(polygon: &Polygon, fill: Color) -> (Vec<ShapeVertex>, Vec<
         verts.push(mk(Vec2::new(p[i].x + offs[i].x, p[i].y + offs[i].y), 0.0));
     }
     let mut idx = Vec::with_capacity(3 * (n - 2) + 6 * n);
-    for i in 1..n - 1 {
-        idx.extend_from_slice(&[0, i as u32, i as u32 + 1]);
+    for t in polygon.triangulate() {
+        idx.extend_from_slice(&[t[0] as u32, t[1] as u32, t[2] as u32]);
     }
+    // Feather only along the outline, never along triangulation diagonals.
     for i in 0..n {
         let j = (i + 1) % n;
         let (ii, ij, oi, oj) = (i as u32, j as u32, (n + i) as u32, (n + j) as u32);
@@ -481,6 +602,30 @@ pub fn sd_round_box(p: Vec2, half: Vec2, radii: [f32; 4]) -> f32 {
     let qy = p.y.abs() - half.y + r;
     let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
     qx.max(qy).min(0.0) + outside - r
+}
+
+/// Signed distance from `p` to a simple polygon, negative inside. CPU twin
+/// for the polygon feather: its coverage is `coverage(sd_polygon(..), 1.0)`.
+pub fn sd_polygon(poly: &Polygon, p: Vec2) -> f32 {
+    let pts = poly.points();
+    let n = pts.len();
+    let mut best = f32::MAX;
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        let (ex, ey) = (b.x - a.x, b.y - a.y);
+        let t = (((p.x - a.x) * ex + (p.y - a.y) * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        let (dx, dy) = (p.x - (a.x + t * ex), p.y - (a.y + t * ey));
+        best = best.min((dx * dx + dy * dy).sqrt());
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * ex {
+            inside = !inside;
+        }
+    }
+    if inside {
+        -best
+    } else {
+        best
+    }
 }
 
 /// Pixel coverage for signed distance `d` when one pixel spans `px` distance
@@ -952,7 +1097,7 @@ mod tests {
             ]),
             Err(PolygonError::Degenerate)
         );
-        // Arrow notch is concave.
+        // Arrow notch is concave but simple: accepted.
         let concave = vec![
             Vec2::new(0., 0.),
             Vec2::new(10., 0.),
@@ -960,7 +1105,225 @@ mod tests {
             Vec2::new(10., 10.),
             Vec2::new(0., 10.),
         ];
-        assert_eq!(Polygon::new(concave), Err(PolygonError::NotConvex));
+        let p = Polygon::new(concave).unwrap();
+        assert!(!p.is_convex());
+        assert!(Polygon::new(square()).unwrap().is_convex());
+    }
+
+    fn v(x: f32, y: f32) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    /// Notched chevron: flat right end, point on the left cut in by `d`.
+    pub(super) fn notched() -> Vec<Vec2> {
+        vec![
+            v(0., 0.),
+            v(46., 0.),
+            v(60., 20.),
+            v(46., 40.),
+            v(0., 40.),
+            v(14., 20.),
+        ]
+    }
+
+    fn star() -> Vec<Vec2> {
+        (0..10)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::PI / 5.0;
+                let r = if i % 2 == 0 { 30.0 } else { 12.0 };
+                v(40.0 + r * a.sin(), 40.0 - r * a.cos())
+            })
+            .collect()
+    }
+
+    fn tri_area(p: &[Vec2], t: [usize; 3]) -> f32 {
+        let (a, b, c) = (p[t[0]], p[t[1]], p[t[2]]);
+        ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() * 0.5
+    }
+
+    fn check_triangulation(pts: Vec<Vec2>, expect_tris: usize) {
+        for rev in [false, true] {
+            let mut q = pts.clone();
+            if rev {
+                q.reverse();
+            }
+            let poly = Polygon::new(q.clone()).unwrap();
+            let tris = poly.triangulate();
+            assert_eq!(tris.len(), expect_tris, "rev={rev}");
+            let sum: f32 = tris.iter().map(|&t| tri_area(&q, t)).sum();
+            assert!(
+                (sum - poly.area()).abs() < 1e-3 * poly.area().max(1.0),
+                "triangle area {sum} vs shoelace {} rev={rev}",
+                poly.area()
+            );
+        }
+    }
+
+    #[test]
+    fn triangulation_area_equals_shoelace_for_notched_star_and_convex() {
+        check_triangulation(notched(), 4);
+        check_triangulation(star(), 8);
+        check_triangulation(square(), 2);
+    }
+
+    #[test]
+    fn triangulation_handles_collinear_points() {
+        // Square with extra collinear points on two sides, plus a notch.
+        let pts = vec![
+            v(0., 0.),
+            v(5., 0.),
+            v(10., 0.),
+            v(10., 10.),
+            v(10., 20.),
+            v(0., 20.),
+            v(0., 10.),
+            v(6., 10.),
+        ];
+        let poly = Polygon::new(pts.clone()).unwrap();
+        let tris = poly.triangulate();
+        let sum: f32 = tris.iter().map(|&t| tri_area(&pts, t)).sum();
+        assert!((sum - poly.area()).abs() < 1e-3, "{sum} vs {}", poly.area());
+        // Collinear points on a convex outline.
+        let sq = vec![v(0., 0.), v(5., 0.), v(10., 0.), v(10., 10.), v(0., 10.)];
+        let poly = Polygon::new(sq.clone()).unwrap();
+        let sum: f32 = poly.triangulate().iter().map(|&t| tri_area(&sq, t)).sum();
+        assert!((sum - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn notched_polygon_is_concave_and_stars_are_concave() {
+        assert!(!Polygon::new(notched()).unwrap().is_convex());
+        assert!(!Polygon::new(star()).unwrap().is_convex());
+    }
+
+    #[test]
+    fn self_intersecting_and_touching_outlines_are_refused() {
+        // Bow-tie.
+        assert_eq!(
+            Polygon::new(vec![v(0., 0.), v(10., 10.), v(10., 0.), v(0., 10.)]),
+            Err(PolygonError::SelfIntersecting)
+        );
+        // A vertex touching a non-adjacent edge.
+        assert_eq!(
+            Polygon::new(vec![
+                v(0., 0.),
+                v(10., 0.),
+                v(10., 10.),
+                v(5., 0.),
+                v(0., 10.)
+            ]),
+            Err(PolygonError::SelfIntersecting)
+        );
+        // A spike folding back on its own edge.
+        assert_eq!(
+            Polygon::new(vec![v(0., 0.), v(10., 0.), v(5., 0.), v(5., 10.)]),
+            Err(PolygonError::SelfIntersecting)
+        );
+        // Repeated point.
+        assert_eq!(
+            Polygon::new(vec![v(0., 0.), v(0., 0.), v(10., 0.), v(10., 10.)]),
+            Err(PolygonError::Degenerate)
+        );
+    }
+
+    #[test]
+    fn feather_ring_touches_only_outline_edges_never_diagonals() {
+        for pts in [notched(), star()] {
+            let n = pts.len();
+            let (verts, idx) = Shape::polygon(pts, c(0., 0., 0., 1.)).unwrap().tessellate();
+            assert_eq!(verts.len(), 2 * n);
+            // Triangles that use any outer (transparent) vertex.
+            let mut ring = 0;
+            for t in idx.chunks(3) {
+                let outer: Vec<usize> = t.iter().map(|&k| k as usize).filter(|&k| k >= n).collect();
+                if outer.is_empty() {
+                    continue;
+                }
+                ring += 1;
+                // All vertices of a ring triangle belong to one outline edge (i, i+1).
+                let ids: Vec<usize> = t.iter().map(|&k| k as usize % n).collect();
+                let i = *ids.iter().min().unwrap();
+                let j = *ids.iter().max().unwrap();
+                assert!(
+                    j - i == 1 || (i == 0 && j == n - 1),
+                    "ring triangle spans a diagonal: {ids:?}"
+                );
+            }
+            assert_eq!(ring, 2 * n);
+            // Fill triangles use only opaque vertices.
+            for t in idx.chunks(3) {
+                if t.iter().all(|&k| (k as usize) < n) {
+                    assert!(t.iter().all(|&k| verts[k as usize].color.a == 1.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concave_polygon_coverage_area_matches_shoelace_and_the_distance_twin() {
+        for pts in [notched(), star()] {
+            let poly = Polygon::new(pts.clone()).unwrap();
+            let (verts, idx) = Shape::polygon(pts, c(0., 0., 0., 1.)).unwrap().tessellate();
+            let (mut area_gpu, mut area_sd) = (0.0, 0.0);
+            let mut partial = 0;
+            for j in 0..90 {
+                for i in 0..90 {
+                    let (x, y) = (i as f32 + 0.5, j as f32 + 0.5);
+                    area_gpu += raster_alpha(&verts, &idx, x, y);
+                    let a = coverage(sd_polygon(&poly, v(x, y)), 1.0);
+                    area_sd += a;
+                    if a > 0.01 && a < 0.99 {
+                        partial += 1;
+                    }
+                }
+            }
+            let expect = poly.area();
+            assert!(
+                (area_gpu - expect).abs() / expect < 0.02,
+                "{area_gpu} vs {expect}"
+            );
+            assert!(
+                (area_sd - expect).abs() / expect < 0.01,
+                "{area_sd} vs {expect}"
+            );
+            assert!(partial > 40, "partial {partial}");
+        }
+    }
+
+    #[test]
+    fn no_seam_along_internal_diagonals() {
+        let pts = notched();
+        let poly = Polygon::new(pts.clone()).unwrap();
+        let (verts, idx) = Shape::polygon(pts.clone(), c(0., 0., 0., 1.))
+            .unwrap()
+            .tessellate();
+        let n = pts.len();
+        let mut checked = 0;
+        for t in poly.triangulate() {
+            for e in 0..3 {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                let boundary = (a + 1) % n == b || (b + 1) % n == a;
+                if boundary {
+                    continue;
+                }
+                for k in 1..40 {
+                    let f = k as f32 / 40.0;
+                    let (x, y) = (
+                        pts[a].x + (pts[b].x - pts[a].x) * f,
+                        pts[a].y + (pts[b].y - pts[a].y) * f,
+                    );
+                    if sd_polygon(&poly, v(x, y)) > -2.0 {
+                        continue;
+                    }
+                    assert!(
+                        raster_alpha(&verts, &idx, x, y) > 0.9999,
+                        "seam at ({x},{y})"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 20, "checked {checked}");
     }
 
     #[test]
