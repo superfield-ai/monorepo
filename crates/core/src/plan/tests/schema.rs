@@ -103,6 +103,7 @@
             review_verdict: GateVerdict::Pass,
             review_head_sha: Some("cafebabe".to_string()),
             ci_output: Some("test result: ok. 149 passed".to_string()),
+            adopted_ci_evidence: None,
         }
     }
 

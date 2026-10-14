@@ -1349,6 +1349,7 @@ steps:
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
         }
     }
 

@@ -311,6 +311,9 @@ capability_families! {
         SetCi,
         SetReview,
         MergeFeature,
+        // Declares a feature merged, the claim `merge-feature` makes, so
+        // flowd's policy decides it the same way.
+        AdoptMerged,
         ReleaseTag,
         SetDefaultBranch,
         Import,
@@ -329,10 +332,6 @@ capability_families! {
         WorkflowConvert,
         GhMap,
         SetStatus,
-        // Records a merge git already shows: it refuses unless the commit is
-        // reachable from trunk, so it states nothing git does not. It is a
-        // sync of an external fact, ungated for the reason `sync-*` is.
-        AdoptMerged,
         SetBranch,
         ListFeatures,
         ShowFeature,

@@ -1,0 +1,18 @@
+//! `adopt-merged-external-evidence`: `GateAction::AdoptMerged` crosses the
+//! gRPC boundary as its own enum value rather than decaying to another action.
+
+use forge_flowd_proto_grpc::pb;
+use forge_flowd_protocol::GateAction;
+
+#[test]
+fn adopt_merged_round_trips_through_the_proto_with_its_own_enum_value() {
+    let action = GateAction::AdoptMerged {
+        feature_id: "ext".to_string(),
+        args: serde_json::json!({"project": "ctl", "commit": "c28b560", "ci_exit": 1}),
+    };
+    let wire: pb::GateAction = action.clone().into();
+    assert_eq!(wire.r#type, pb::GateActionType::AdoptMerged as i32);
+    assert_eq!(pb::GateActionType::AdoptMerged as i32, 7);
+    let back: GateAction = wire.into();
+    assert_eq!(back, action);
+}

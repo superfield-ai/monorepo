@@ -125,6 +125,7 @@ pub(super) fn execute(
                 review_head_sha: None,
                 spec_quality: None,
                 ci_output: None,
+                adopted_ci_evidence: None,
             };
             db.add_feature(feature);
             println!("Added feature {}", id);
@@ -180,6 +181,21 @@ pub(super) fn execute(
                 return CommandOutcome::refused();
             }
             let sha = resolved.stdout.trim().to_string();
+            // Gate-family, like `merge-feature`: flowd's policy decides, with
+            // the resolved commit in the request so the audit line names it.
+            if let Err(failure) = send_gate(
+                db.config(),
+                "adopt-merged",
+                &id,
+                serde_json::json!({
+                    "project": gate_project_name(db.config()),
+                    "commit": sha,
+                    "ci_exit": ci_exit,
+                }),
+            ) {
+                eprintln!("{}", failure.message());
+                return CommandOutcome::with_code(failure.exit_code());
+            }
             let on_trunk = forge_git::git_is_ancestor(&sha, &trunk);
             match forge_core::adopt::adopt_merged(db, &id, &sha, on_trunk, ci_exit, now) {
                 Ok(forge_core::adopt::Adopted::Recorded) => {
@@ -691,11 +707,7 @@ pub(super) fn execute(
                         forge_workflow::recorded_ci_profile(db, &id)
                             .unwrap_or_else(|| "full".to_string())
                     );
-                    if let Some(out) = f
-                        .ci_output
-                        .as_deref()
-                        .filter(|o| o.starts_with(forge_core::adopt::ADOPTED_CI_PREFIX))
-                    {
+                    if let Some(out) = forge_core::adopt::evidence_line(f) {
                         println!("  CI evidence: {}", out);
                     }
                     println!(

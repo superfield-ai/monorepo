@@ -189,6 +189,7 @@ fn gate_command_name(command: &Commands) -> &'static str {
         Commands::SetReview { .. } => "set-review",
         Commands::MergeFeature { .. } => "merge-feature",
         Commands::ReleaseTag { .. } => "release-tag",
+        Commands::AdoptMerged { .. } => "adopt-merged",
         Commands::SetDefaultBranch { .. } => "set-default-branch",
         Commands::Import { .. } => "import",
         other => unreachable!(
@@ -208,6 +209,7 @@ fn gate_feature_id(command: &Commands) -> String {
         Commands::SetReview { id, .. } => id.clone(),
         Commands::MergeFeature { id, .. } => id.clone(),
         Commands::ReleaseTag { group, .. } => group.clone(),
+        Commands::AdoptMerged { id, .. } => id.clone(),
         Commands::SetDefaultBranch { .. } => String::new(),
         Commands::Import { .. } => String::new(),
         other => unreachable!(
@@ -377,6 +379,10 @@ pub fn send_gate_v2(
                 feature_id: feature_id.to_string(),
                 args: args.clone(),
             },
+            "adopt-merged" => GateAction::AdoptMerged {
+                feature_id: feature_id.to_string(),
+                args: args.clone(),
+            },
             other => {
                 return Err(GateFailure {
                     message: format!("unknown gate command: {other}"),
@@ -438,7 +444,7 @@ pub fn gate_precheck(
     // same way, for the same reason.
     if matches!(
         command,
-        Commands::MergeFeature { .. } | Commands::ReleaseTag { .. }
+        Commands::MergeFeature { .. } | Commands::ReleaseTag { .. } | Commands::AdoptMerged { .. }
     ) || matches!(
             command,
             Commands::Pr {

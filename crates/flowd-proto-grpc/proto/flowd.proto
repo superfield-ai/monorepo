@@ -264,6 +264,9 @@ enum GateActionType {
   // A peer that predates it maps an unknown value to a harmless no-op, so a
   // client must check the answer is a tag receipt before trusting it.
   RELEASE_TAG = 6;
+  // adopt-merged-external-evidence: policy plus audit only; carries
+  // feature_id and data_json. The caller performs the local write.
+  ADOPT_MERGED = 7;
 }
 
 message GateAction {

@@ -235,6 +235,11 @@ fn caps_gate_commands_are_never_granted_by_forgectl_caps() {
 
             no_push: false,
         },
+        Commands::AdoptMerged {
+            id: "a".into(),
+            commit: "c28b560".into(),
+            ci_exit: None,
+        },
         Commands::SetDefaultBranch {
             branch: "trunkish".into(),
         },

@@ -11,7 +11,14 @@
 //! (`git merge-base --is-ancestor <sha> <trunk>`) and passes in, so this
 //! module stays free of git and every refusal is testable on its own.
 
-use crate::{recompute_status, release_claim, Database, FeatureStatus};
+use crate::{recompute_status, release_claim, AdoptedCiEvidence, Database, Feature, FeatureStatus};
+
+/// The `show-feature` line for a feature's adopted CI evidence, if any.
+pub fn evidence_line(f: &Feature) -> Option<String> {
+    f.adopted_ci_evidence
+        .as_ref()
+        .map(|e| format!("{ADOPTED_CI_PREFIX}{} (advisory) at {}", e.exit_code, e.sha))
+}
 
 /// The prefix of the advisory CI line adoption leaves in `ci_output`.
 pub const ADOPTED_CI_PREFIX: &str = "adopted: external CI exit ";
@@ -74,9 +81,11 @@ pub fn adopt_merged(
     }
     let f = db.features.get_mut(id).expect("checked above");
     f.merge_commit = Some(sha.to_string());
-    if let Some(code) = ci_exit {
-        f.ci_head_sha = Some(sha.to_string());
-        f.ci_output = Some(format!("{ADOPTED_CI_PREFIX}{code} (advisory) at {sha}"));
+    if let Some(exit_code) = ci_exit {
+        f.adopted_ci_evidence = Some(AdoptedCiEvidence {
+            exit_code,
+            sha: sha.to_string(),
+        });
     }
     release_claim(f);
     recompute_status(f, now);
@@ -86,7 +95,7 @@ pub fn adopt_merged(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{feature_deps_closed, Feature};
+    use crate::feature_deps_closed;
 
     const SHA: &str = "c28b560c28b560c28b560c28b560c28b560c28b5";
 
@@ -124,8 +133,8 @@ mod tests {
         let f = &db.features["ext"];
         assert_eq!(f.status, FeatureStatus::Merged);
         assert_eq!(f.merge_commit.as_deref(), Some(SHA));
-        assert_eq!(f.ci_head_sha.as_deref(), Some(SHA));
-        let out = f.ci_output.as_deref().unwrap();
+        let out = evidence_line(f).unwrap();
+        assert!(f.ci_output.is_none() && f.ci_head_sha.is_none());
         assert!(out.starts_with("adopted: external CI exit 1"), "{out}");
         assert!(feature_deps_closed(&db.features, "dependent"));
         // Idempotent for the same sha.

@@ -179,6 +179,18 @@ pub struct Feature {
     /// text: the agent never learns that its last attempt failed, or why.
     #[serde(default)]
     pub ci_output: Option<String>,
+    /// The advisory CI exit `adopt-merged --ci-exit` recorded, with the sha it
+    /// was recorded for. Its own field so a later sync, which rewrites the
+    /// `ci_*` facts, cannot clear it.
+    #[serde(default)]
+    pub adopted_ci_evidence: Option<AdoptedCiEvidence>,
+}
+
+/// Advisory CI evidence for a feature merged outside forgectl.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedCiEvidence {
+    pub exit_code: i32,
+    pub sha: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +332,7 @@ impl Feature {
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
         }
     }
 

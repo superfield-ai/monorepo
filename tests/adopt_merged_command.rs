@@ -1,10 +1,15 @@
 //! `forgectl adopt-merged`, driven through the real binary against a real git
-//! repository: the trunk-ancestry check is a git question, so only a process
-//! running in a repo can show it refusing and accepting.
+//! repository and a real in-process flowd: the trunk-ancestry check is a git
+//! question, and the grant is flowd's policy, the same as `merge-feature`'s
+//! (`gate_authority.rs` stands flowd up the same way).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use crate::support;
+use support::lib_helpers::{start_scratch_flowd_granting, xdg_config_home_for};
+
+const EXIT_CAPABILITY: i32 = 3;
 const EXIT_REFUSED: i32 = 6;
 
 fn scratch(name: &str) -> PathBuf {
@@ -29,7 +34,15 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-fn forgectl(repo: &Path, store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
+/// Run forgectl against `store`. `xdg` names the global config that points it
+/// at a flowd; `None` leaves the node naming none.
+fn forgectl(
+    repo: &Path,
+    store: &Path,
+    caps: Option<&str>,
+    xdg: Option<&Path>,
+    args: &[&str],
+) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
     cmd.current_dir(repo)
         .arg("--db")
@@ -40,6 +53,10 @@ fn forgectl(repo: &Path, store: &Path, caps: Option<&str>, args: &[&str]) -> Out
     if let Some(c) = caps {
         cmd.env("FORGECTL_CAPS", c);
     }
+    match xdg {
+        Some(x) => cmd.env("XDG_CONFIG_HOME", x),
+        None => cmd.env_remove("XDG_CONFIG_HOME"),
+    };
     cmd.output().unwrap()
 }
 
@@ -77,6 +94,7 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf, String, String) {
             &repo,
             &store,
             Some("plan"),
+            None,
             &["add-feature", id, "work", branch],
         );
         assert!(o.status.success(), "add-feature: {}", out(&o));
@@ -85,6 +103,7 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf, String, String) {
         &repo,
         &store,
         Some("replan"),
+        None,
         &["add-dependency", "dependent", "--depends-on", "ext"],
     );
     assert!(o.status.success(), "add-dependency: {}", out(&o));
@@ -94,12 +113,16 @@ fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf, String, String) {
 #[test]
 fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     let (root, repo, store, on_trunk, off_trunk) = setup("flow");
+    let (socket, _log) = start_scratch_flowd_granting(&["adopt-merged"], None);
+    let xdg = xdg_config_home_for(&socket);
+    let x = Some(xdg.as_path());
     let before = feature_yaml(&store, "ext");
 
     let refused = forgectl(
         &repo,
         &store,
         None,
+        x,
         &["adopt-merged", "ext", "--commit", &off_trunk],
     );
     assert_eq!(
@@ -115,6 +138,7 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
         &repo,
         &store,
         None,
+        x,
         &["adopt-merged", "ghost", "--commit", &on_trunk],
     );
     assert_eq!(
@@ -133,6 +157,7 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
         &repo,
         &store,
         None,
+        x,
         &[
             "adopt-merged",
             "ext",
@@ -145,13 +170,37 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
     assert!(adopted.status.success(), "{}", out(&adopted));
     assert!(out(&adopted).contains("advisory"), "{}", out(&adopted));
 
-    let shown = out(&forgectl(&repo, &store, None, &["show-feature", "ext"]));
+    let evidence = format!("CI evidence: adopted: external CI exit 2 (advisory) at {on_trunk}");
+    let shown = out(&forgectl(
+        &repo,
+        &store,
+        None,
+        None,
+        &["show-feature", "ext"],
+    ));
     assert!(shown.contains("Status: merged"), "{shown}");
-    assert!(shown.contains("adopted: external CI exit 2"), "{shown}");
+    assert!(shown.contains(&evidence), "{shown}");
+
+    // A sync rewrites the feature's ci_* facts and saves; the adopted
+    // evidence lives in its own field and must survive it.
+    let synced = forgectl(&repo, &store, None, None, &["sync-branch", "ext"]);
+    let shown = out(&forgectl(
+        &repo,
+        &store,
+        None,
+        None,
+        &["show-feature", "ext"],
+    ));
+    assert!(
+        shown.contains(&evidence),
+        "sync-branch cleared the evidence:\n{}\n{shown}",
+        out(&synced)
+    );
 
     let ready = out(&forgectl(
         &repo,
         &store,
+        None,
         None,
         &["check-merge-ready", "ext"],
     ));
@@ -161,23 +210,67 @@ fn adopt_merged_refuses_an_off_trunk_sha_and_adopts_one_on_trunk() {
         &repo,
         &store,
         None,
+        x,
         &["adopt-merged", "ext", "--commit", &on_trunk],
     );
     assert!(again.status.success(), "idempotent: {}", out(&again));
 
-    let status = forgectl(&repo, &store, None, &["set-status", "ext", "merged"]);
+    let status = forgectl(&repo, &store, None, None, &["set-status", "ext", "merged"]);
     assert_eq!(status.status.code(), Some(EXIT_REFUSED), "{}", out(&status));
 
-    let dep = out(&forgectl(
+    let next = out(&forgectl(&repo, &store, None, None, &["select-next"]));
+    assert!(next.contains("dependent"), "dependent unblocks: {next}");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// No grant, no adoption: flowd's policy decides, `FORGECTL_CAPS=all` does
+/// not, and the refusal names the `policy.yaml` entry to add. The plan is
+/// untouched either way.
+#[test]
+fn adopt_merged_refuses_without_a_flowd_grant() {
+    let (root, repo, store, on_trunk, _) = setup("nogrant");
+    let (socket, _log) = start_scratch_flowd_granting(&["merge-feature"], None);
+    let xdg = xdg_config_home_for(&socket);
+    let before = feature_yaml(&store, "ext");
+
+    let refused = forgectl(
+        &repo,
+        &store,
+        Some("all"),
+        Some(&xdg),
+        &["adopt-merged", "ext", "--commit", &on_trunk],
+    );
+    let text = out(&refused);
+    assert_eq!(refused.status.code(), Some(EXIT_CAPABILITY), "{text}");
+    assert!(text.contains("adopt-merged"), "{text}");
+    assert!(text.contains("policy.yaml"), "{text}");
+    assert_eq!(before, feature_yaml(&store, "ext"));
+    let shown = out(&forgectl(
         &repo,
         &store,
         None,
-        &["show-feature", "dependent"],
+        None,
+        &["show-feature", "ext"],
     ));
-    let next = out(&forgectl(&repo, &store, None, &["select-next"]));
+    assert!(!shown.contains("Status: merged"), "{shown}");
+
+    let caps = out(&forgectl(&repo, &store, None, None, &["show-capabilities"]));
+    // Listed in the family marked [pol]: the header line, then its commands.
+    let lines: Vec<&str> = caps.lines().collect();
+    let header = lines
+        .iter()
+        .position(|l| l.contains("[pol] gate"))
+        .expect("a [pol] gate family");
+    let family = lines[header + 1..]
+        .iter()
+        .take_while(|l| l.starts_with("      "))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
-        next.contains("dependent"),
-        "dependent unblocks: {next}\n{dep}"
+        family.contains("adopt-merged"),
+        "show-capabilities:\n{caps}"
     );
 
     let _ = std::fs::remove_dir_all(root);
