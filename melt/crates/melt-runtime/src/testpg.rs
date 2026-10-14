@@ -110,6 +110,14 @@ impl TestPg {
         }
     }
 
+    /// The process id of the postmaster when it runs as a plain process, `None` in a container.
+    pub fn process_id(&self) -> Option<u32> {
+        match &self.backend {
+            Backend::Plain(p) => Some(p.pid()),
+            _ => None,
+        }
+    }
+
     /// The tier this instance runs on.
     pub fn tier(&self) -> TestTier {
         match self.backend {
@@ -236,6 +244,10 @@ impl TestPg {
                 ("fsync", "off"),
                 ("full_page_writes", "off"),
                 ("synchronous_commit", "off"),
+                // Dynamic shared memory from mmap, not /dev/shm: a loaded host with many clusters ran /dev/shm out
+                // ("No space left on device"). A small buffer pool keeps a test cluster light.
+                ("dynamic_shared_memory_type", "mmap"),
+                ("shared_buffers", "32MB"),
             ] {
                 pg.arg("-c").arg(format!("{k}={v}"));
             }

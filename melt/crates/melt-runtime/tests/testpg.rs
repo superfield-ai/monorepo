@@ -98,3 +98,41 @@ fn reports_its_tier() {
         assert_ne!(how, melt_runtime::testpg::Confinement::None);
     }
 }
+
+/// The System V shared memory segments that process `pid` created and that still exist on this host.
+fn sysv_segments_created_by(pid: u32) -> usize {
+    let text = std::fs::read_to_string("/proc/sysvipc/shm").unwrap_or_default();
+    // Columns: key shmid perms size cpid lpid nattch uid gid ...
+    text.lines()
+        .skip(1)
+        .filter(|l| {
+            l.split_whitespace()
+                .nth(4)
+                .and_then(|c| c.parse::<u32>().ok())
+                == Some(pid)
+        })
+        .count()
+}
+
+#[test]
+fn a_dropped_server_leaves_no_system_v_shared_memory_behind() {
+    let _alone = alone();
+    for _ in 0..2 {
+        let pg = melt_runtime::testpg::start();
+        assert_eq!(pg.psql("select 1").unwrap(), "1");
+        let Some(pid) = pg.process_id() else {
+            // A container has its own IPC namespace, which the kernel removes with the container.
+            return;
+        };
+        assert!(
+            sysv_segments_created_by(pid) > 0,
+            "the postmaster holds a segment while it runs"
+        );
+        drop(pg);
+        assert_eq!(
+            sysv_segments_created_by(pid),
+            0,
+            "a stopped postmaster must leave none of its segments behind"
+        );
+    }
+}

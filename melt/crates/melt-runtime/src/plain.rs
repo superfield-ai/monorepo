@@ -714,6 +714,11 @@ impl Proc {
         self.confinement
     }
 
+    /// The service's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
@@ -736,8 +741,22 @@ impl Proc {
     }
 }
 
+/// How long a service gets to shut down after `SIGINT` before it is killed.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
 impl Drop for Proc {
     fn drop(&mut self) {
+        // Ask first. `SIGINT` is Postgres's fast shutdown: it ends the sessions, flushes, and removes its System V
+        // shared memory segment. A `SIGKILL` leaves that segment behind, and about a hundred test runs fill the
+        // host's limit (4096) so that `initdb` fails. Greenmail's JVM runs its shutdown hooks on `SIGINT` too.
+        let _ = sys::kill(self.child.id() as i32, libc::SIGINT);
+        let deadline = std::time::Instant::now() + STOP_GRACE;
+        while std::time::Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         if let Some(cg) = &self.cgroup {
             if !cg.kill() {
                 let _ = sys::kill(self.child.id() as i32, libc::SIGKILL);
