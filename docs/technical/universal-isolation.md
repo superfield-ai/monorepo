@@ -786,6 +786,23 @@ Keys include the working directory and input paths, so two checkouts share
 entries only when built at the same path, which every confined CI run does
 (`/workspace`).
 
+A project gets the wrapper from forgectl rather than building it
+(`rustc-cache-provided-by-forgectl`): `ci.rustc_cache: true` in
+`.forgectl.yaml` makes `run-ci`/`sync-all` resolve `forge-rustc-cache` next
+to the forgectl executable (or, for a forgectl in `target/release`, in
+`target/x86_64-unknown-linux-gnu/release`), check it has no ELF interpreter,
+bind mount it read-only at `/opt/forge-rustc-cache/bin/forge-rustc-cache`, set
+`RUSTC_WRAPPER`, `FORGE_RUSTC_CACHE_DIR` and `FORGE_RUSTC_CACHE_EVENTS` (a
+per-run events directory mounted at `/opt/forge-rustc-cache/run`), and add the
+`rustc-store` cache mount unless the project declares one. A missing or
+dynamically linked wrapper refuses the run by name before a slot, a log or a
+container exists. After the run the `rustc_cache` record in the run log names
+the wrapper's version and build sha and the run's hits and misses. The wrapper
+is static glibc (`-C target-feature=+crt-static`, `cargo release-rustc-cache`),
+so one host build runs in a Debian image and in a musl one alike;
+`scripts/install-release.sh` installs it beside forgectl and refuses one that
+`ldd` does not report as statically linked.
+
 Measured on this repository (2026-10-11, host, 16 cores, `cargo test
 --workspace --no-run`, incremental off): without the wrapper a cold build
 takes 56.6 s. With it and an empty store the same build takes 33 s and stores

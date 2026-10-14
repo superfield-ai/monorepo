@@ -54,11 +54,18 @@ it, and you cannot run `/forgectl:next` or `/forgectl:done` to recover.
 ### When to rebuild the release binary
 
 - After merging a feature, once all three gates below are clean **and the tree
-  is clean**, build the whole promoted set (forgectl, workctl, flowd):
+  is clean**, build the whole promoted set (forgectl, workctl, flowd, and the
+  static forge-rustc-cache wrapper that `ci.rustc_cache: true` mounts):
   ```sh
   cargo release-all        # alias in .cargo/config.toml; plain `cargo build --release` is equivalent via default-members
+  cargo release-rustc-cache # the wrapper, static glibc, into target/x86_64-unknown-linux-gnu/release
   scripts/check-release.sh # names every release binary that differs from trunk
   ```
+- The wrapper is a second alias because it needs `--target` and
+  `+crt-static`, which cannot share one cargo invocation with the three
+  dynamic binaries. Static is what lets one host build run in any CI image
+  whatever its libc. A forgectl in `target/release` finds it in the
+  `--target` directory; an installed forgectl finds it beside itself.
 - This is a judgement call, not a ritual.
 - Too rare: the plugin misses commands you already merged. A stale release
   binary fails outright on command files using new subcommands (`capture`,
@@ -90,10 +97,11 @@ today and which still rely on you.
    bump on trunk as its own commit. The plugin manifests are separate:
    bump them only when `plugins/forgectl/` changed (the hazard below), and
    `cargo test --workspace` refuses a plugin change without a bump.
-2. **Promote.** `cargo release-all` from the clean tree at that commit,
-   then `scripts/check-release.sh`. The banner must read the new version
-   and the trunk sha, with no suffix. Then `scripts/install-release.sh`
-   copies the three binaries to `~/.local/bin` (never root, never outside
+2. **Promote.** `cargo release-all && cargo release-rustc-cache` from the
+   clean tree at that commit, then `scripts/check-release.sh`. The banner
+   must read the new version and the trunk sha, with no suffix. Then
+   `scripts/install-release.sh` copies the three binaries and the wrapper
+   to `~/.local/bin` (never root, never outside
    `$HOME`), so other sessions on `PATH` get the same build without pointing
    at `./target/release`.
 3. **Restart flowd** (`systemctl --user restart flowd`) unless a CI run is
@@ -170,7 +178,8 @@ The first release under this cycle was `v0.2.0` on 2026-10-10.
 - Promote after a merge that touched `workctl/`, `crates/flowd*`, or any crate
   they share (`crates/core`, `crates/flow`, `crates/ci`, `crates/agent`).
   `scripts/check-release.sh` is the question to ask: it exits 1 and prints
-  `STALE <name>` for each of the three that differs from trunk.
+  `STALE <name>` for each of the four (the three and forge-rustc-cache)
+  that differs from trunk.
 - `release-all` replaces the file on disk only. The running daemon keeps
   executing the old build until `systemctl --user restart flowd`, and
   nothing in the loop says so: on 2026-10-09 a flowd started seven hours

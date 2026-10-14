@@ -372,11 +372,24 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     forge_sandbox::refuse_without_docker()?;
     let resolved_image =
         forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
-    let sandbox = forge_core::SandboxConfig {
+    let mut sandbox = forge_core::SandboxConfig {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),
         docker_args: db.ci_docker_args().to_vec(),
         ..Default::default()
+    };
+    // `rustc-cache-provided-by-forgectl`: refused here, before a slot, a log
+    // or a container exists, when no static wrapper is installed.
+    let rustc_wrapper = if db.config().ci_rustc_cache.value {
+        let dir = db
+            .config()
+            .rustc_cache_bin_dir
+            .clone()
+            .or_else(forge_ci::rustc_cache::own_dir);
+        let dir = dir.ok_or("ci.rustc_cache is set but forgectl cannot name its own directory")?;
+        Some(forge_ci::rustc_cache::resolve(&dir)?)
+    } else {
+        None
     };
     let cost_workflow_hash = forge_ci::exec::cost_workflow_hash(
         &forge_ci::exec::ci_command_step(&ci_command, db.ci_capabilities(), db.ci_cache()),
@@ -542,7 +555,16 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
 
     let capabilities = db.ci_capabilities().to_vec();
     let flowd_socket = db.config().flowd_socket.value.clone();
-    let cache = db.ci_cache().to_vec();
+    let mut cache = db.ci_cache().to_vec();
+    let rustc_events = match &rustc_wrapper {
+        Some(w) => Some(forge_ci::rustc_cache::provision(
+            w,
+            &node_root.join("rustc-cache-events"),
+            &mut sandbox,
+            &mut cache,
+        )?),
+        None => None,
+    };
     let project = ledger_adopt::ledger_project(db);
     let ctx_sha = branch_sha.clone().unwrap_or_default();
     let workflow_hash = db.config().ci_cost_workflow_hash();
@@ -615,6 +637,16 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     if checked_out_here {
         let _ = forge_git::git_checkout(&trunk);
     }
+    let rustc_report = rustc_wrapper
+        .as_ref()
+        .zip(rustc_events.as_deref())
+        .map(|(w, dir)| forge_ci::rustc_cache::collect(w, dir));
+    if let Some(r) = &rustc_report {
+        ci.stdout.push_str(&format!(
+            "\nforge-rustc-cache {} ({}): {} hit(s), {} miss(es)\n",
+            r.version, r.sha, r.hits, r.misses
+        ));
+    }
     let ended_at = now_secs();
     // The slot — and with it the worktree share this run was admitted
     // against — goes back now: the container has exited. What the run still
@@ -641,6 +673,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         };
         note(log.output("stdout", ended_at, &ci.stdout));
         note(log.output("stderr", ended_at, &ci.stderr));
+        if let Some(r) = &rustc_report {
+            note(log.event(
+                "rustc_cache",
+                ended_at,
+                serde_json::to_value(r).unwrap_or_default(),
+            ));
+        }
         note(log.event(
             "run_end",
             ended_at,
@@ -988,4 +1027,5 @@ mod tests {
     include!("tests/receipt.rs");
     include!("tests/adopted_evidence.rs");
     include!("tests/empty_sha.rs");
+    include!("tests/rustc_cache.rs");
 }

@@ -202,6 +202,19 @@
         assert_eq!(set.ci_min_free_disk_bytes.layer, Layer::Project);
     }
 
+    /// `rustc-cache-provided-by-forgectl`: the key parses from YAML and
+    /// resolves at the project layer; absent, it is off.
+    #[test]
+    fn rustc_cache_resolves_from_the_project_file() {
+        let none = resolve(&Overrides::default(), &Env::default(), None, None, None).unwrap();
+        assert!(!none.ci_rustc_cache.value);
+        let project: ProjectConfig =
+            serde_saphyr::from_str("ci:\n  rustc_cache: true\n").unwrap();
+        let set = resolve(&Overrides::default(), &Env::default(), Some(&project), None, None).unwrap();
+        assert!(set.ci_rustc_cache.value);
+        assert_eq!(set.ci_rustc_cache.layer, Layer::Project);
+    }
+
     /// Test-plan item 4, at the layer that decides it: with no `ci.image` set,
     /// `run-ci`/`ci-exec` fall back to the agent's `sandbox.image`
     /// (`docs/technical/universal-isolation.md`: "defaults to the agent

@@ -86,6 +86,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "profiles",
             "require_test_evidence",
             "required_checks",
+            "rustc_cache",
             "workflow",
         ],
     ),
