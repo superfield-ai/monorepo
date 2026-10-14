@@ -27,7 +27,7 @@ Owner assumption, 2026-10-14: Sharp rides on the existing git rails until a bett
 
 Owner decision, 2026-10-14: Sharp ships as one standalone program that is useful on its own, with no other Superfield tool present. The rules that follow:
 
-- `cargo install sharp` or one static binary. Git is the only runtime dependency. Language servers are optional and detected at run time.
+- `cargo install sharp` or one static binary. Sharp has no runtime dependency, not even the `git` binary (§2.4). Language servers are optional and detected at run time.
 - `sharp` runs inside any clone with no configuration. `.sharp/` is optional and holds only policy: resources, size limits, the gate command, task declarations.
 - No verb imports forgectl, nexum, melt or sf-db. Anything a planner supplies, such as a task's declared paths, arrives as command-line input or a file under `.sharp/tasks/`. forgectl is one client among any.
 - Episodes do not need a harness. `sharp task start`, `sharp read`, `sharp task touch` and `sharp task finish` record a task from the command line. A harness that wants richer episodes writes the same refs through the library.
@@ -37,6 +37,18 @@ Owner decision, 2026-10-14: Sharp ships as one standalone program that is useful
 ### 2.3 No working copy for agents
 
 An agent never checks out. It reads objects by id, sends changed files, and receives commit ids. The only tree that touches disk is a scratch directory that Sharp creates for the gate and deletes afterwards. This is the property that removes checkouts, worktrees, dirty trees and stale copies from an agent's day, and it is the property Scion's write-up names first.
+
+### 2.4 No `git` on the box
+
+Owner decision, 2026-10-14: neither users nor agents run `git`. Every operation goes through `sharp`. The `git` binary may be uninstalled from the machine, and in the appliance sandbox it is absent, so an agent cannot route around Sharp's gate, its footprints or its operation log with git's own porcelain. Git gives an agent rope. Sharp gives it a handful of verbs.
+
+What follows from this:
+
+- Sharp embeds git's object model, refs, packfiles, diff, merge and transport through a library linked into the binary. It never shells out. The repository on disk stays a standard `.git` directory, so `git` can be reinstalled at any time and nothing is lost. The library choice is recorded in §14.
+- The verb set covers everything a day's work needs, so there is nothing to miss: `clone`, `fetch`, `push`, `log`, `diff`, `blame`, `show`, in addition to the verbs of §9. Each is a thin, read-mostly wrapper over the library with JSON output.
+- The scratch tree for the gate (§6) is extracted by Sharp from a tree id, not by `git archive`.
+- Riding git's rails (§2.1) means git's formats and remotes, not git's command line. GitHub and every remote still see an ordinary repository.
+- A harness that still has `git` on its PATH is a configuration error, not a Sharp failure. The appliance enforces absence; a standalone user chooses it.
 
 ## 3. What git provides for free
 
@@ -53,6 +65,8 @@ An agent never checks out. It reads objects by id, sends changed files, and rece
 | Import and export          | `git fetch`, `git push`                                        | `git_interop.rs`, `git_canonical.rs`         |
 | Multi-parent merge commits | `git commit-tree -p a -p b`                                    | single-parent JSON commits                   |
 | Hash                       | SHA-1 with collision detection, SHA-256 per git's transition   | the two SHA-256 schemes                      |
+
+The command names in this document name git's plumbing semantics. The binary performs each of them through the gitoxide (`gix`) library (§2.4, §14), never by running `git`.
 
 Notes are used throughout for anything Sharp derives from an object. A note is keyed by the object's id, lives under its own ref, and can be deleted and rebuilt without loss.
 
@@ -265,6 +279,7 @@ The appliance is one node with a handful of agents. Git's packfiles and commit-g
 3. Whether the appliance customer gets one consolidated repository by default or the projection of §10. Default: the projection, since the owner asked for a Scion-style view. The consolidated repository is the simpler answer where it is possible.
 4. Whether a member of the monorepo projection may itself be a projection, giving nested views. Default: no, until a need appears.
 5. How a partial cross-member landing is retried or reverted. Default: the episode records which members landed, and the agent retries the remainder from the same change id.
-6. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
+6. Decided 2026-10-14: the embedded git library is gitoxide (`gix`), pure Rust and already a dependency of the crate. Push is not implemented in gitoxide yet, so Sharp implements send-pack over `gix-transport` itself. libgit2 was declined for its C build, its static-binary cost, and because the loop cannot improve it.
+7. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
 
 In one sentence: Sharp becomes a standalone CLI over any git repository, with no server of its own, in which agents never hold a working copy, changesets are commits, projections are `merge-tree`, landing is `update-ref`, dilemmas are commits with memoized resolutions, bad runs are undone from an operation log, episodes and footprints are refs and notes, and every whitepaper promise is delivered through one footprint note and the verbs that read it.
