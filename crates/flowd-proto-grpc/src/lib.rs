@@ -1344,7 +1344,10 @@ impl Flowd for FlowdService {
                 .map_err(|e| Status::internal(format!("task join error: {}", e)))?
                 .map_err(Self::status_from_protocol_error)?;
             let result = match status {
-                forge_flowd_protocol::AttemptStatus::Cancelled => CancellationResult::Stopping,
+                // `RunningStep`: the running step was told to stop and its
+                // own submission ends the attempt as `Cancelled`.
+                forge_flowd_protocol::AttemptStatus::Cancelled
+                | forge_flowd_protocol::AttemptStatus::RunningStep => CancellationResult::Stopping,
                 forge_flowd_protocol::AttemptStatus::Succeeded
                 | forge_flowd_protocol::AttemptStatus::Failed
                 | forge_flowd_protocol::AttemptStatus::Abandoned => CancellationResult::Completed,
