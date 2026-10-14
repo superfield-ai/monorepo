@@ -351,7 +351,10 @@ fn every_no_flowd_refusal_names_both_the_systemd_and_the_per_user_path() {
     );
     for site in sites {
         let window = &site[..site.len().min(260)];
-        assert!(window.contains("status flowd"), "{window}");
+        // `flowd-refusal-names-real-policy-path`: the status hint is chosen
+        // at runtime (`systemctl --user` when a user unit exists), so the
+        // source names the function that picks it, not a literal.
+        assert!(window.contains("flowd_unit::status_command()"), "{window}");
         assert!(window.contains("DEV_DAEMON_HINT"), "{window}");
     }
 }
