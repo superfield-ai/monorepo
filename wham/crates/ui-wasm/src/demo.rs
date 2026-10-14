@@ -82,8 +82,8 @@ pub struct DemoApp {
 fn roles_table_model() -> TableModel {
     TableModel {
         columns: vec![
-            TableColumn::new("ref", "Reference", true),
-            TableColumn::new("owner", "Owner", true),
+            TableColumn::new("ref", "Reference", true).with_filterable(true),
+            TableColumn::new("owner", "Owner", true).with_filterable(true),
             TableColumn::new("age", "Age", false),
         ],
         rows: (0..1000)
@@ -388,12 +388,16 @@ impl DemoApp {
             TimelineEntry::new("2026-10-13T09:05:00Z", "ops-b", "Assigned", None),
         ]);
         ui.end_region();
-        ui.table(
+        let response = ui.table(
             "Exception queue",
             &self.roles_table,
             &mut self.roles_table_state,
             160.0,
         );
+        // Stand in for the server: echo the requested filters back.
+        if let Some(filters) = response.filter_request {
+            self.roles_table_state.set_echoed_filters(filters);
+        }
     }
 
     fn build_notifications(&mut self, ui: &mut Ui) {

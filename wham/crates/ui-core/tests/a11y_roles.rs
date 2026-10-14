@@ -200,3 +200,37 @@ fn flat_widget_list_keeps_only_real_widgets() {
         && w.role != Some(A11yRole::TabList)));
     assert!(ids.len() > ui.widgets().len() + 1);
 }
+
+#[test]
+fn filter_row_nests_textboxes_between_header_and_data_rows() {
+    let mut model = table_model(3);
+    model.columns[0] = TableColumn::new("ref", "Reference", true).with_filterable(true);
+    model.columns[1] = TableColumn::new("owner", "Owner", true).with_filterable(true);
+    let mut ui = Ui::new(800.0, 600.0, Theme::default_light());
+    let mut state = TableState::new();
+    ui.begin_frame(vec![], 800.0, 600.0, 1.0, 0.0);
+    ui.table("queue", &model, &mut state, 200.0);
+    let tree = ui.end_frame();
+    let table = all(&tree, A11yRole::Table)[0];
+    assert_eq!(table.state.row_count, Some(5));
+    let rows: Vec<_> = table.children.iter().collect();
+    let indexes: Vec<_> = rows.iter().map(|r| r.state.row_index).collect();
+    assert_eq!(indexes, [Some(1), Some(2), Some(3), Some(4), Some(5)]);
+    assert!(rows[0]
+        .children
+        .iter()
+        .all(|c| c.role == A11yRole::ColumnHeader));
+    let filter_row = rows[1];
+    assert!(filter_row.children.iter().all(|c| c.role == A11yRole::Cell));
+    let names: Vec<_> = filter_row
+        .children
+        .iter()
+        .flat_map(|c| c.children.iter())
+        .map(|t| {
+            assert_eq!(t.role, A11yRole::TextBox);
+            t.name.as_str()
+        })
+        .collect();
+    assert_eq!(names, ["Filter Reference", "Filter Owner"]);
+    assert_eq!(rows[2].children[0].name, "PO-0");
+}

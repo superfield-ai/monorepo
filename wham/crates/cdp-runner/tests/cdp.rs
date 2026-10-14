@@ -261,6 +261,8 @@ fn chromium_ax_tree_exposes_each_view_role() {
         ("listitem", "Opened"),
         ("table", "Exception queue"),
         ("columnheader", "Reference"),
+        ("textbox", "Filter Reference"),
+        ("textbox", "Filter Owner"),
         ("row", "PO-1000-1, ops-a, 0 days"),
         ("cell", "PO-1000-1"),
     ];
@@ -298,6 +300,17 @@ fn chromium_ax_tree_exposes_each_view_role() {
     assert_eq!(parent(row).map(|t| t.role.as_str()), Some("table"));
     let head = find_ax(&nodes, "columnheader", "Reference").unwrap();
     assert_eq!(parent(head).map(|r| r.role.as_str()), Some("row"));
+    // The filter row is its own row of cells, each holding a named textbox.
+    assert!(
+        find_ax(&nodes, "textbox", "Filter Age").is_none(),
+        "unfilterable column has no filter control"
+    );
+    let filter = find_ax(&nodes, "textbox", "Filter Owner").unwrap();
+    let filter_cell = parent(filter).expect("textbox has a parent");
+    assert_eq!(filter_cell.role, "cell");
+    let filter_row = parent(filter_cell).expect("cell has a parent");
+    assert_eq!(filter_row.role, "row");
+    assert_eq!(parent(filter_row).map(|t| t.role.as_str()), Some("table"));
     let tab = find_ax(&nodes, "tab", "History").unwrap();
     assert_eq!(parent(tab).map(|r| r.role.as_str()), Some("tablist"));
     let item = find_ax(&nodes, "listitem", "Owner").unwrap();
@@ -320,12 +333,21 @@ fn chromium_ax_tree_exposes_each_view_role() {
             ))
             .expect("eval")
     };
-    assert_eq!(attr(&mut session, "[role=table]", "aria-rowcount"), "1001");
+    assert_eq!(attr(&mut session, "[role=table]", "aria-rowcount"), "1002");
     assert_eq!(
         attr(&mut session, "[role=columnheader]", "aria-sort"),
         "none"
     );
     assert_eq!(attr(&mut session, "[role=row]", "aria-rowindex"), "1");
+    // Header row is 1, filter row is 2, data rows follow.
+    assert_eq!(
+        attr(
+            &mut session,
+            "[role=row]:has([role=textbox])",
+            "aria-rowindex"
+        ),
+        "2"
+    );
     assert_eq!(
         attr(
             &mut session,
