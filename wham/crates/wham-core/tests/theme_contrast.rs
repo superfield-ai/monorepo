@@ -8,21 +8,14 @@ use wham_core::types::Color;
 
 const AA_NORMAL_TEXT: f64 = 4.5;
 
-/// Muted (secondary) text tokens must reach 7:1 (WCAG AAA), not just AA.
+/// Muted (secondary) text tokens follow the same 4.5:1 rule as every other text.
 ///
-/// Why: the rasterizer renders small anti-aliased glyph strokes lighter than
-/// the token colour, so the effective on-screen contrast of a 14 px label is
-/// below the measured token ratio. Until the rasterizer renders full-weight
-/// strokes, the muted tokens carry extra margin. Lower this to AA_NORMAL_TEXT
-/// only when that rasterizer fix lands.
-const MUTED_TEXT: f64 = 7.0;
-
-fn required_ratio(label: &str) -> f64 {
-    if label.contains("text_muted") {
-        MUTED_TEXT
-    } else {
-        AA_NORMAL_TEXT
-    }
+/// The rasterizer once drew small glyph strokes lighter than the token, so
+/// muted tokens carried a 7:1 rule. The stroke-weight fix (coverage^0.6)
+/// removed that need. The rendered side is guarded by the median-ink test in
+/// the stroke-weight feature, not by this token rule.
+fn required_ratio(_label: &str) -> f64 {
+    AA_NORMAL_TEXT
 }
 
 fn linear(channel: f32) -> f64 {
