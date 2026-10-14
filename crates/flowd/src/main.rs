@@ -10,7 +10,12 @@ use forge_flowd::server::{self, ServerRoots};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
+/// With no `--config`, flowd reads the same-user config
+/// (`$XDG_CONFIG_HOME/flowd/config.yaml`, `flowd-xdg-default-paths`). The
+/// system config is reached only by naming it with `--config`.
+fn default_config_path() -> PathBuf {
+    forge_flowd::config::default_layout().config
+}
 
 fn main() -> ExitCode {
     let startup_start = std::time::Instant::now();
@@ -77,7 +82,10 @@ fn main() -> ExitCode {
         println!("       flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
         println!();
         println!("Options:");
-        println!("      --config <path>  Config file to load [default: {DEFAULT_CONFIG_PATH}]");
+        println!(
+            "      --config <path>  Config file to load [default: {}]",
+            default_config_path().display()
+        );
         println!("  -V, --version        Print version");
         println!("  -h, --help           Print help");
         return ExitCode::SUCCESS;
@@ -91,7 +99,7 @@ fn main() -> ExitCode {
     let policy_path = config_path
         .parent()
         .map(|dir| dir.join("policy.yaml"))
-        .unwrap_or_else(|| PathBuf::from("/etc/flowd/policy.yaml"));
+        .unwrap_or_else(|| forge_flowd::config::default_layout().policy);
 
     // The self-check's path table needs cache_root/log_root, which live in
     // config.yaml — so config.yaml must parse before the table can even be
@@ -125,7 +133,7 @@ fn main() -> ExitCode {
         .run_root
         .parent()
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/run/flowd"));
+        .unwrap_or_else(|| config.socket.with_file_name(""));
     forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
 
     let entries = match real_paths(
@@ -209,7 +217,7 @@ fn main() -> ExitCode {
     let durable_dir = config
         .durable_root
         .clone()
-        .unwrap_or_else(|| PathBuf::from("/var/lib/flowd/durable"));
+        .unwrap_or_else(|| forge_flowd::config::default_layout().durable_root);
 
     if durable_dir.starts_with(&config.run_root) || config.run_root.starts_with(&durable_dir) {
         eprintln!(
@@ -910,7 +918,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `flowd --config <path>`; defaults to `/etc/flowd/config.yaml`. No other
+/// `flowd --config <path>`; defaults to the same-user config
+/// (`$XDG_CONFIG_HOME/flowd/config.yaml`). No other
 /// flags — a socket-path override belongs to config.yaml, not the CLI
 /// (criterion 2's "configuration, not a constant" applies to flowd's own
 /// side too).
@@ -1030,7 +1039,7 @@ fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    PathBuf::from(DEFAULT_CONFIG_PATH)
+    default_config_path()
 }
 
 /// Opt-in revocation listener: nothing is opened unless `revocation_listen`
@@ -1095,9 +1104,13 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_the_standard_config_path() {
+    fn defaults_to_the_same_user_config_path() {
         let path = parse_config_path(std::iter::empty());
-        assert_eq!(path, PathBuf::from(DEFAULT_CONFIG_PATH));
+        assert_eq!(path, forge_flowd::config::default_layout().config);
+        if let Some(user) = forge_core::config::FlowdLayout::user_from_process() {
+            assert_eq!(path, user.config);
+            assert_ne!(path, forge_core::config::FlowdLayout::system().config);
+        }
     }
 
     #[test]
