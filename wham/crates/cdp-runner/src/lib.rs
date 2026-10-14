@@ -253,6 +253,13 @@ impl BrowserSession {
         self.click_submit_again_and_wait_for_rollback()
     }
 
+    /// Evaluate a JavaScript expression in the current page and return its
+    /// value as a string. Used by tests that drive WebGL directly.
+    pub fn eval_string(&mut self, expr: &str, timeout: Duration) -> Result<String, String> {
+        let mut cdp = CdpClient::new(&mut self.ws);
+        cdp.eval_str_timeout(expr, timeout)
+    }
+
     /// Take a screenshot and optionally run a visual regression check.
     /// Returns any regression errors via `regression_errors`.
     pub fn take_screenshot(
@@ -342,7 +349,7 @@ fn take_screenshot(
 }
 
 /// Minimal base64 decoder — no external dependencies.
-fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     const TABLE: &[u8; 128] = b"\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\
                                  \x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\
                                  \x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x40\x3e\x40\x40\x40\x3f\
@@ -953,6 +960,10 @@ impl<'a> CdpClient<'a> {
     }
 
     fn eval_str(&mut self, expr: &str) -> Result<String, String> {
+        self.eval_str_timeout(expr, Duration::from_secs(2))
+    }
+
+    fn eval_str_timeout(&mut self, expr: &str, timeout: Duration) -> Result<String, String> {
         let id = self.next_id;
         self.next_id += 1;
         let params = format!(
@@ -964,7 +975,7 @@ impl<'a> CdpClient<'a> {
             id, params
         );
         self.ws.send_text(&msg)?;
-        let resp = self.wait_for_id(id, Duration::from_secs(2))?;
+        let resp = self.wait_for_id(id, timeout)?;
         extract_eval_value(&resp)
     }
 

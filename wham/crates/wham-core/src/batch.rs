@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::shape::{Shape, ShapeVertex};
 use crate::types::{Color, Rect, Vec2};
 
 /// Stable widget identifier — a hash of the full ID-stack path.
@@ -35,6 +36,9 @@ pub enum Material {
     Solid,
     TextAtlas,
     IconAtlas,
+    /// Anti-aliased shapes from [`crate::shape`]. A command with this
+    /// material indexes [`Batch::shape_indices`], not [`Batch::indices`].
+    Shape,
 }
 
 /// The vertex + index range that a single widget occupies in the batch buffers.
@@ -151,6 +155,11 @@ pub struct Batch {
     pub indices: Vec<u32>,
     pub commands: Vec<DrawCmd>,
     pub text_runs: Vec<TextRun>,
+    /// Vertices of [`Material::Shape`] draws. Widget range tracking does not
+    /// cover them: re-emit shapes every frame.
+    pub shape_vertices: Vec<ShapeVertex>,
+    /// Indices into `shape_vertices` for [`Material::Shape`] commands.
+    pub shape_indices: Vec<u32>,
     /// Per-widget vertex/index ranges accumulated this frame.
     widget_ranges: HashMap<WidgetId, WidgetRange>,
     /// The vertex/index cursor at which the current widget began.
@@ -163,6 +172,8 @@ impl Batch {
         self.indices.clear();
         self.commands.clear();
         self.text_runs.clear();
+        self.shape_vertices.clear();
+        self.shape_indices.clear();
         self.widget_ranges.clear();
         self.current_widget_start = None;
     }
@@ -235,6 +246,32 @@ impl Batch {
                 index_end: self.indices.len(),
             },
         );
+    }
+
+    /// Append a shape. Consecutive shapes with the same clip extend the
+    /// previous [`DrawCmd`], so any number of rounded widgets is one draw call.
+    pub fn push_shape(&mut self, shape: &Shape, clip: Option<Rect>) {
+        let (verts, idx) = shape.tessellate();
+        if idx.is_empty() {
+            return;
+        }
+        let base = self.shape_vertices.len() as u32;
+        let start = self.shape_indices.len() as u32;
+        let count = idx.len() as u32;
+        self.shape_vertices.extend(verts);
+        self.shape_indices.extend(idx.into_iter().map(|i| i + base));
+        if let Some(last) = self.commands.last_mut() {
+            if last.material == Material::Shape && last.clip == clip {
+                last.count += count;
+                return;
+            }
+        }
+        self.commands.push(DrawCmd {
+            start,
+            count,
+            material: Material::Shape,
+            clip,
+        });
     }
 
     pub fn push_quad(&mut self, quad: Quad, material: Material, clip: Option<Rect>) {
@@ -674,5 +711,90 @@ mod tests {
                 id
             );
         }
+    }
+
+    // -- Shapes -------------------------------------------------------------
+
+    fn shape_rect(x: f32) -> Shape {
+        Shape::rounded_rect(
+            Rect::new(x, 0.0, 20.0, 20.0),
+            crate::shape::CornerRadii::uniform(4.0),
+            Color::rgba(0.0, 0.0, 0.0, 1.0),
+        )
+    }
+
+    #[test]
+    fn many_shapes_with_one_clip_are_one_draw_command() {
+        let mut batch = Batch::default();
+        for i in 0..50 {
+            batch.push_shape(&shape_rect(i as f32 * 25.0), None);
+        }
+        assert_eq!(batch.commands.len(), 1);
+        assert_eq!(batch.commands[0].material, Material::Shape);
+        assert_eq!(batch.commands[0].start, 0);
+        assert_eq!(batch.commands[0].count, 50 * 6);
+        assert_eq!(batch.shape_vertices.len(), 200);
+        // Indices of the last shape point at its own vertices.
+        assert_eq!(&batch.shape_indices[294..], &[196, 197, 198, 196, 198, 199]);
+        // Plain quad buffers are untouched.
+        assert!(batch.vertices.is_empty() && batch.indices.is_empty());
+    }
+
+    #[test]
+    fn shapes_pill_circle_border_share_one_command() {
+        let mut batch = Batch::default();
+        let black = Color::rgba(0.0, 0.0, 0.0, 1.0);
+        batch.push_shape(&Shape::pill(Rect::new(0.0, 0.0, 40.0, 16.0), black), None);
+        batch.push_shape(&Shape::circle(Vec2::new(60.0, 8.0), 8.0, black), None);
+        batch.push_shape(&shape_rect(80.0).with_border(1.0, black), None);
+        assert_eq!(batch.commands.len(), 1);
+        assert_eq!(batch.commands[0].count, 18);
+    }
+
+    #[test]
+    fn shapes_split_only_on_clip_or_material_change() {
+        let mut batch = Batch::default();
+        let clip = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
+        batch.push_shape(&shape_rect(0.0), None);
+        batch.push_shape(&shape_rect(30.0), None);
+        batch.push_shape(&shape_rect(60.0), clip);
+        batch.push_quad(solid_quad(0.0, 0.0, 5.0, 5.0), Material::Solid, clip);
+        batch.push_shape(&shape_rect(90.0), clip);
+        let m: Vec<_> = batch
+            .commands
+            .iter()
+            .map(|c| (c.material.clone(), c.count))
+            .collect();
+        assert_eq!(
+            m,
+            vec![
+                (Material::Shape, 12),
+                (Material::Shape, 6),
+                (Material::Solid, 6),
+                (Material::Shape, 6)
+            ]
+        );
+        // The last shape command starts after the first three shapes' indices.
+        assert_eq!(batch.commands[3].start, 18);
+        // The solid command indexes the plain buffer from zero.
+        assert_eq!(batch.commands[2].start, 0);
+    }
+
+    #[test]
+    fn empty_shape_adds_no_command_and_clear_resets_shape_buffers() {
+        let mut batch = Batch::default();
+        batch.push_shape(
+            &Shape::rounded_rect(
+                Rect::new(0.0, 0.0, 0.0, 0.0),
+                crate::shape::CornerRadii::ZERO,
+                Color::rgba(0.0, 0.0, 0.0, 1.0),
+            ),
+            None,
+        );
+        assert!(batch.commands.is_empty());
+        batch.push_shape(&shape_rect(0.0), None);
+        batch.clear();
+        assert!(batch.shape_vertices.is_empty() && batch.shape_indices.is_empty());
+        assert!(batch.commands.is_empty());
     }
 }

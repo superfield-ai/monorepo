@@ -81,3 +81,9 @@ For baselines to be meaningful, rendering must be deterministic:
 ## Notes
 - The test runner uses coordinate-based clicks based on the immediate-mode layout (1280x720).
 - No DOM form elements are used; all interactions are through GPU-rendered widgets.
+
+## Shape Pixel Tests
+
+`cargo test -p cdp-runner --test shapes` renders rounded rectangles with per-corner radii, a pill, a circle, a 1-pixel border, a chevron polygon and a soft shadow at 1x and 2x, in one draw call. It reads the pixels back from a real WebGL2 context in Chromium and compares them with the CPU twin of the shader in `wham-core/src/shape.rs`.
+
+The test page uses the same GLSL (`wham_core::shape::glsl`), vertex packing (`ShapeVertex::write_floats`) and attribute table (`SHAPE_ATTRIBS`) as `ui-wasm`'s renderer. It does not load the wasm module. A missing Chromium fails the test. Headless Chromium that cannot use its sandbox needs `--no-sandbox` in the binary named by `CDP_CHROME_BIN`.

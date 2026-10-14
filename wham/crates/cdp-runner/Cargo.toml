@@ -15,3 +15,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "cdp-runner"
 path = "src/main.rs"
+
+[dev-dependencies]
+wham-core = { path = "../wham-core" }
