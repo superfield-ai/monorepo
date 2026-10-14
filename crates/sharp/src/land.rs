@@ -97,7 +97,9 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     };
     if matches.get_flag("fission") {
         if opts.dry_run {
-            return Err(SharpError::Usage("--fission and --dry-run do not combine".into()));
+            return Err(SharpError::Usage(
+                "--fission and --dry-run do not combine".into(),
+            ));
         }
         return fission(repo, branch, &target, &opts);
     }
@@ -134,7 +136,10 @@ pub fn parse_policy_toml(text: &str) -> Policy {
             continue;
         }
         if line.starts_with('[') {
-            table = line.trim_matches(|c| c == '[' || c == ']').trim().to_string();
+            table = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -179,7 +184,11 @@ pub fn load_policy(repo: &Repo, tree: ObjectId) -> Result<Policy, SharpError> {
 // ── The gate (§7) ───────────────────────────────────────────────────────────
 
 /// The gate command a tree asks for: `(argv, what it was detected from)`.
-pub fn detect_gate(repo: &Repo, tree: ObjectId, policy: &Policy) -> Result<Option<(Vec<String>, String)>, SharpError> {
+pub fn detect_gate(
+    repo: &Repo,
+    tree: ObjectId,
+    policy: &Policy,
+) -> Result<Option<(Vec<String>, String)>, SharpError> {
     if let Some(cmd) = &policy.gate_command {
         return Ok(Some((cmd.clone(), ".sharp/policy.toml".into())));
     }
@@ -187,13 +196,22 @@ pub fn detect_gate(repo: &Repo, tree: ObjectId, policy: &Policy) -> Result<Optio
         Ok(gitlib::tree_lookup(repo, tree, p)?.is_some_and(|e| e.mode != "040000"))
     };
     if has("Cargo.toml")? {
-        return Ok(Some((vec!["cargo".into(), "check".into()], "Cargo.toml".into())));
+        return Ok(Some((
+            vec!["cargo".into(), "check".into()],
+            "Cargo.toml".into(),
+        )));
     }
     if has("tsconfig.json")? {
-        return Ok(Some((vec!["tsc".into(), "--noEmit".into()], "tsconfig.json".into())));
+        return Ok(Some((
+            vec!["tsc".into(), "--noEmit".into()],
+            "tsconfig.json".into(),
+        )));
     }
     if has("go.mod")? {
-        return Ok(Some((vec!["go".into(), "vet".into(), "./...".into()], "go.mod".into())));
+        return Ok(Some((
+            vec!["go".into(), "vet".into(), "./...".into()],
+            "go.mod".into(),
+        )));
     }
     Ok(None)
 }
@@ -273,8 +291,8 @@ pub fn gate(repo: &Repo, tree: ObjectId, trunk: ObjectId) -> Result<GateReport, 
 
 /// Give every directory under `dir` (and `dir` itself) owner read, write and
 /// search permission, so `remove_dir_all` can unlink what a gate left behind.
-/// Symlinks are not followed.
-fn make_writable(dir: &Path) {
+/// Symlinks are not followed. `semantic_merge` uses it on its own scratch.
+pub(crate) fn make_writable(dir: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -365,7 +383,9 @@ fn gate_in(
                 }
             };
             let pgid = child.id();
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+                .await
+            {
                 Ok(Ok(out)) => {
                     report.exit = out.status.code();
                     report.stdout = Some(tail(&out.stdout));
@@ -591,13 +611,19 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
-        return Err(SharpError::Usage(format!("{branch_ref} cannot land into itself")));
+        return Err(SharpError::Usage(format!(
+            "{branch_ref} cannot land into itself"
+        )));
     }
     let episode = open_episode(repo)?;
 
     // A gate that already ran for this branch tip carries over (§7).
     let mut gated_at: Option<ObjectId> = match gitlib::ref_target(repo, &branch_ref)? {
-        Some(tip) => remembered_gate(repo, &projection_git::projection_ref(&target_ref, &branch_ref), tip)?,
+        Some(tip) => remembered_gate(
+            repo,
+            &projection_git::projection_ref(&target_ref, &branch_ref),
+            tip,
+        )?,
         None => None,
     };
 
@@ -667,7 +693,13 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
         let commit = gitlib::write_commit(repo, p.tree, &[target_tip, branch_tip], &message)?;
 
         // 4. compare-and-swap
-        match gitlib::update_ref_cas(repo, &target_ref, commit, Some(target_tip), &format!("land {}", p.note.branch)) {
+        match gitlib::update_ref_cas(
+            repo,
+            &target_ref,
+            commit,
+            Some(target_tip),
+            &format!("land {}", p.note.branch),
+        ) {
             Ok(()) => {}
             Err(e @ SharpError::RefCasFailed { .. }) => {
                 attempts.push(json!({
@@ -707,7 +739,14 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
                     Err(SharpError::Refused(why)) | Err(SharpError::Git(why)) => {
                         // The same compare-and-swap one hop away (§8 step 6):
                         // bring the remote tip here, fast-forward onto it, retry.
-                        let remote_tip = recover_from_rejected_push(repo, &name, &target_ref, commit, episode.as_deref(), &why)?;
+                        let remote_tip = recover_from_rejected_push(
+                            repo,
+                            &name,
+                            &target_ref,
+                            commit,
+                            episode.as_deref(),
+                            &why,
+                        )?;
                         attempts.push(json!({
                             "attempt": attempt,
                             "lost": "remote",
@@ -752,7 +791,12 @@ pub fn land(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<V
 }
 
 /// After a push, the tracking ref follows the remote.
-fn track_remote(repo: &Repo, remote: &str, target_ref: &str, tip: ObjectId) -> Result<(), SharpError> {
+fn track_remote(
+    repo: &Repo,
+    remote: &str,
+    target_ref: &str,
+    tip: ObjectId,
+) -> Result<(), SharpError> {
     let Some(branch) = target_ref.strip_prefix("refs/heads/") else {
         return Ok(());
     };
@@ -778,19 +822,30 @@ fn recover_from_rejected_push(
     why: &str,
 ) -> Result<ObjectId, SharpError> {
     let Some(branch) = target_ref.strip_prefix("refs/heads/") else {
-        return Err(SharpError::Refused(format!("push of {target_ref} rejected: {why}")));
+        return Err(SharpError::Refused(format!(
+            "push of {target_ref} rejected: {why}"
+        )));
     };
     gitlib::fetch(repo, remote)?;
     let tracking = format!("refs/remotes/{remote}/{branch}");
-    let remote_tip = gitlib::ref_target(repo, &tracking)?
-        .ok_or_else(|| SharpError::Refused(format!("push rejected ({why}) and {tracking} is absent after fetch")))?;
+    let remote_tip = gitlib::ref_target(repo, &tracking)?.ok_or_else(|| {
+        SharpError::Refused(format!(
+            "push rejected ({why}) and {tracking} is absent after fetch"
+        ))
+    })?;
     let our_base = gitlib::read_commit(repo, ours)?.parents[0];
     if gitlib::merge_base(repo, remote_tip, our_base)? != Some(our_base) {
         return Err(SharpError::Refused(format!(
             "push rejected ({why}) and the remote {branch} at {remote_tip} does not descend from {our_base}"
         )));
     }
-    gitlib::update_ref_cas(repo, target_ref, remote_tip, Some(ours), "land: follow remote after rejected push")?;
+    gitlib::update_ref_cas(
+        repo,
+        target_ref,
+        remote_tip,
+        Some(ours),
+        "land: follow remote after rejected push",
+    )?;
     ops::record(
         repo,
         "land",
@@ -839,11 +894,18 @@ fn trailer<'a>(c: &'a gitlib::Commit, key: &str) -> Option<&'a str> {
 
 /// Land the landable changesets of `branch` one by one; defer the rest as
 /// superseding changesets on `<branch>-deferred` (§12).
-pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Result<Value, SharpError> {
+pub fn fission(
+    repo: &Repo,
+    branch: &str,
+    target: &str,
+    opts: &Options,
+) -> Result<Value, SharpError> {
     let branch_ref = projection_git::full_ref(branch);
     let target_ref = projection_git::full_ref(target);
     if branch_ref == target_ref {
-        return Err(SharpError::Usage(format!("{branch_ref} cannot land into itself")));
+        return Err(SharpError::Usage(format!(
+            "{branch_ref} cannot land into itself"
+        )));
     }
     let deferred_ref = format!("{branch_ref}-deferred");
     if gitlib::ref_target(repo, &deferred_ref)?.is_some() {
@@ -891,7 +953,8 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
         let mut deferral: Option<(String, Vec<Term>)> = None;
         for _ in 0..MAX_ATTEMPTS {
             let trunk_tree = gitlib::read_commit(repo, trunk)?.tree;
-            let (tree, terms) = projection_git::merge_with_ladder(repo, base_tree, commit.tree, trunk_tree)?;
+            let (tree, terms) =
+                projection_git::merge_with_ladder(repo, base_tree, commit.tree, trunk_tree)?;
             if !terms.is_empty() {
                 deferral = Some(("conflict".into(), terms));
                 break;
@@ -909,7 +972,13 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
                 trunk
             );
             let merge = gitlib::write_commit(repo, tree, &[trunk, c], &message)?;
-            match gitlib::update_ref_cas(repo, &target_ref, merge, Some(trunk), &format!("land --fission {c}")) {
+            match gitlib::update_ref_cas(
+                repo,
+                &target_ref,
+                merge,
+                Some(trunk),
+                &format!("land --fission {c}"),
+            ) {
                 Ok(()) => {
                     moves.push(RefMove {
                         name: target_ref.clone(),
@@ -968,7 +1037,8 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
             None => None,
         };
         let ours_tree = gitlib::read_commit(repo, chain_tip)?.tree;
-        let (tree, open_terms) = projection_git::merge_with_ladder(repo, base_tree, ours_tree, commit.tree)?;
+        let (tree, open_terms) =
+            projection_git::merge_with_ladder(repo, base_tree, ours_tree, commit.tree)?;
         let mut message = commit.message.trim_end().to_string();
         if commit.trailers.is_empty() {
             message.push_str("\n\n");
@@ -981,7 +1051,11 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
         message.push_str(&format!("Supersedes: {old}\n"));
         let new = gitlib::write_commit(repo, tree, &[chain_tip], &message)?;
         let mut writes = changeset::changed_paths(repo, ours_tree, tree)?;
-        let mut terms = if open_terms.is_empty() { terms } else { open_terms };
+        let mut terms = if open_terms.is_empty() {
+            terms
+        } else {
+            open_terms
+        };
         // A path this changeset wrote while the chain held it open merged
         // over a conflicted parent, so a clean result there is not a
         // resolution. It stays a term, with this changeset's own three sides,
@@ -996,7 +1070,11 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
                     None => Ok(None),
                 }
             };
-            let (b, o, th) = (side(base_tree)?, side(Some(ours_tree))?, side(Some(commit.tree))?);
+            let (b, o, th) = (
+                side(base_tree)?,
+                side(Some(ours_tree))?,
+                side(Some(commit.tree))?,
+            );
             terms.push(Term {
                 path: p.clone(),
                 term: projection_git::term_id(
@@ -1057,7 +1135,13 @@ pub fn fission(repo: &Repo, branch: &str, target: &str, opts: &Options) -> Resul
     }
     let mut deferred_json = Value::Null;
     if !deferred.is_empty() {
-        gitlib::update_ref_cas(repo, &deferred_ref, chain_tip, None, "land --fission: deferred")?;
+        gitlib::update_ref_cas(
+            repo,
+            &deferred_ref,
+            chain_tip,
+            None,
+            "land --fission: deferred",
+        )?;
         let m = RefMove {
             name: deferred_ref.clone(),
             before: None,
@@ -1173,15 +1257,35 @@ mod tests {
     fn regate_skips_disjoint_delta_and_lands_without_gate_command() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gitlib::init_bare(&dir.path().join("r.git")).unwrap();
-        let base = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n"), ("b", "1\n")]), &[], "base\n").unwrap();
-        let main2 = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n"), ("b", "2\n")]), &[base], "main\n").unwrap();
-        let feat = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "2\n"), ("b", "1\n")]), &[base], "feat\n").unwrap();
+        let base = gitlib::write_commit(
+            &repo,
+            tree_of(&repo, &[("a", "1\n"), ("b", "1\n")]),
+            &[],
+            "base\n",
+        )
+        .unwrap();
+        let main2 = gitlib::write_commit(
+            &repo,
+            tree_of(&repo, &[("a", "1\n"), ("b", "2\n")]),
+            &[base],
+            "main\n",
+        )
+        .unwrap();
+        let feat = gitlib::write_commit(
+            &repo,
+            tree_of(&repo, &[("a", "2\n"), ("b", "1\n")]),
+            &[base],
+            "feat\n",
+        )
+        .unwrap();
         gitlib::update_ref_cas(&repo, "refs/heads/main", main2, None, "t").unwrap();
         gitlib::update_ref_cas(&repo, "refs/heads/feat", feat, None, "t").unwrap();
 
         let fp: BTreeSet<String> = ["a".to_string()].into_iter().collect();
         assert!(regate_decision(&repo, None, main2, &fp).unwrap().is_err());
-        assert!(regate_decision(&repo, Some(base), main2, &fp).unwrap().is_ok());
+        assert!(regate_decision(&repo, Some(base), main2, &fp)
+            .unwrap()
+            .is_ok());
         let fp_b: BTreeSet<String> = ["b".to_string()].into_iter().collect();
         assert_eq!(
             regate_decision(&repo, Some(base), main2, &fp_b).unwrap(),
@@ -1190,25 +1294,46 @@ mod tests {
 
         // No Cargo.toml, tsconfig.json or go.mod: the gate is "none" and the
         // landing is a two-parent merge moved by compare-and-swap.
-        let out = land(&repo, "feat", "main", &Options { no_push: true, dry_run: false }).unwrap();
+        let out = land(
+            &repo,
+            "feat",
+            "main",
+            &Options {
+                no_push: true,
+                dry_run: false,
+            },
+        )
+        .unwrap();
         assert_eq!(out["status"], "landed");
         assert_eq!(out["gate"]["status"], "none");
-        let tip = gitlib::ref_target(&repo, "refs/heads/main").unwrap().unwrap();
+        let tip = gitlib::ref_target(&repo, "refs/heads/main")
+            .unwrap()
+            .unwrap();
         let c = gitlib::read_commit(&repo, tip).unwrap();
         assert_eq!(c.parents, vec![main2, feat]);
         assert_eq!(
-            gitlib::read_blob(&repo, gitlib::tree_lookup(&repo, c.tree, "a").unwrap().unwrap().id).unwrap(),
+            gitlib::read_blob(
+                &repo,
+                gitlib::tree_lookup(&repo, c.tree, "a").unwrap().unwrap().id
+            )
+            .unwrap(),
             b"2\n"
         );
-        assert!(gitlib::ref_target(&repo, &projection_git::projection_ref("main", "feat")).unwrap().is_none());
+        assert!(
+            gitlib::ref_target(&repo, &projection_git::projection_ref("main", "feat"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn remembered_gate_survives_projection_invalidation() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gitlib::init_bare(&dir.path().join("r.git")).unwrap();
-        let base = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n")]), &[], "base\n").unwrap();
-        let feat = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "2\n")]), &[base], "feat\n").unwrap();
+        let base =
+            gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n")]), &[], "base\n").unwrap();
+        let feat = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "2\n")]), &[base], "feat\n")
+            .unwrap();
         gitlib::update_ref_cas(&repo, "refs/heads/main", base, None, "t").unwrap();
         gitlib::update_ref_cas(&repo, "refs/heads/feat", feat, None, "t").unwrap();
         let pref = projection_git::projection_ref("main", "feat");
@@ -1221,7 +1346,10 @@ mod tests {
 
         // Trunk moved and the projection ref went with it (§6); the note on
         // the projection commit is still found through the operation log.
-        assert_eq!(projection_git::invalidate(&repo, "main").unwrap(), vec![pref.clone()]);
+        assert_eq!(
+            projection_git::invalidate(&repo, "main").unwrap(),
+            vec![pref.clone()]
+        );
         assert_eq!(remembered_gate(&repo, &pref, feat).unwrap(), Some(base));
         // A different branch tip does not inherit it.
         assert_eq!(remembered_gate(&repo, &pref, base).unwrap(), None);
@@ -1235,7 +1363,13 @@ mod fission_tests {
     fn tree_of(repo: &Repo, files: &[(&str, &str)]) -> ObjectId {
         let ups: Vec<(String, String, ObjectId)> = files
             .iter()
-            .map(|(p, c)| (p.to_string(), "100644".to_string(), gitlib::write_blob(repo, c.as_bytes()).unwrap()))
+            .map(|(p, c)| {
+                (
+                    p.to_string(),
+                    "100644".to_string(),
+                    gitlib::write_blob(repo, c.as_bytes()).unwrap(),
+                )
+            })
             .collect();
         gitlib::edit_tree(repo, None, &ups, &[]).unwrap()
     }
@@ -1248,25 +1382,70 @@ mod fission_tests {
     fn followed_conflict_stays_open_and_nothing_landed_is_a_dilemma() {
         let dir = tempfile::tempdir().unwrap();
         let repo = gitlib::init_bare(&dir.path().join("r.git")).unwrap();
-        let base = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n2\n3\n")]), &[], "base\n").unwrap();
-        let main = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\nM\n3\n")]), &[base], "main\n").unwrap();
-        let c1 = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\nF\n3\n")]), &[base], "c1\n").unwrap();
-        let c2 = gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\nF\n3\nmore\n")]), &[c1], "c2\n").unwrap();
+        let base =
+            gitlib::write_commit(&repo, tree_of(&repo, &[("a", "1\n2\n3\n")]), &[], "base\n")
+                .unwrap();
+        let main = gitlib::write_commit(
+            &repo,
+            tree_of(&repo, &[("a", "1\nM\n3\n")]),
+            &[base],
+            "main\n",
+        )
+        .unwrap();
+        let c1 = gitlib::write_commit(
+            &repo,
+            tree_of(&repo, &[("a", "1\nF\n3\n")]),
+            &[base],
+            "c1\n",
+        )
+        .unwrap();
+        let c2 = gitlib::write_commit(
+            &repo,
+            tree_of(&repo, &[("a", "1\nF\n3\nmore\n")]),
+            &[c1],
+            "c2\n",
+        )
+        .unwrap();
         gitlib::update_ref_cas(&repo, "refs/heads/main", main, None, "t").unwrap();
         gitlib::update_ref_cas(&repo, "refs/heads/feat", c2, None, "t").unwrap();
 
-        let err = fission(&repo, "feat", "main", &Options { no_push: true, dry_run: false }).unwrap_err();
+        let err = fission(
+            &repo,
+            "feat",
+            "main",
+            &Options {
+                no_push: true,
+                dry_run: false,
+            },
+        )
+        .unwrap_err();
         assert!(matches!(err, SharpError::Dilemma(_)), "{err}");
-        assert_eq!(gitlib::ref_target(&repo, "refs/heads/main").unwrap(), Some(main));
+        assert_eq!(
+            gitlib::ref_target(&repo, "refs/heads/main").unwrap(),
+            Some(main)
+        );
 
-        let tip = gitlib::ref_target(&repo, "refs/heads/feat-deferred").unwrap().expect("deferred ref");
+        let tip = gitlib::ref_target(&repo, "refs/heads/feat-deferred")
+            .unwrap()
+            .expect("deferred ref");
         let chain = gitlib::rev_walk(&repo, &[tip], &[main]).unwrap();
         assert_eq!(chain.len(), 2);
         for c in chain {
-            let note = projection_git::load_note(&repo, c).unwrap().expect("conflict note on every deferred commit");
+            let note = projection_git::load_note(&repo, c)
+                .unwrap()
+                .expect("conflict note on every deferred commit");
             assert_eq!(note.status, "deferred");
-            assert_eq!(note.terms.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(), vec!["a"]);
-            assert!(changeset::footprint_of(&repo, c).unwrap().writes.contains(&"a".to_string()));
+            assert_eq!(
+                note.terms
+                    .iter()
+                    .map(|t| t.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["a"]
+            );
+            assert!(changeset::footprint_of(&repo, c)
+                .unwrap()
+                .writes
+                .contains(&"a".to_string()));
         }
         let p = projection_git::compute(&repo, "feat-deferred", "main").unwrap();
         assert!(!p.is_clean(), "the deferred chain must not project clean");

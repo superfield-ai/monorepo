@@ -26,7 +26,11 @@ const ABOUT: &str = "Compare a task's declared paths with in-flight footprints (
 pub fn command() -> Command {
     Command::new("admit")
         .about(ABOUT)
-        .arg(Arg::new("task").required(true).help("Task id: an episode id or .sharp/tasks/<id>.toml"))
+        .arg(
+            Arg::new("task")
+                .required(true)
+                .help("Task id: an episode id or .sharp/tasks/<id>.toml"),
+        )
         .arg(
             Arg::new("paths")
                 .long("paths")
@@ -90,14 +94,23 @@ fn list_items(s: &str) -> Vec<String> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .split(',')
-        .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\'').trim_matches('/').to_string())
+        .map(|p| {
+            p.trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim_matches('/')
+                .to_string()
+        })
         .filter(|p| !p.is_empty())
         .collect()
 }
 
 /// Declared paths of `task` from `.sharp/tasks/<task>.toml` in `tree`, else
 /// in the working directory when there is one.
-fn declared_from_file(repo: &Repo, tree: ObjectId, task_id: &str) -> Result<Option<Vec<String>>, SharpError> {
+fn declared_from_file(
+    repo: &Repo,
+    tree: ObjectId,
+    task_id: &str,
+) -> Result<Option<Vec<String>>, SharpError> {
     let rel = format!(".sharp/tasks/{task_id}.toml");
     if let Some(e) = gitlib::tree_lookup(repo, tree, &rel)? {
         if e.mode != "040000" {
@@ -127,8 +140,13 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let target_tree = gitlib::read_commit(repo, target_tip)?.tree;
     let open = task::load_current(repo)?;
 
-    let (declared, source): (Vec<String>, &str) = if let Some(ps) = matches.get_many::<String>("paths") {
-        (ps.map(|p| p.trim_matches('/').to_string()).collect(), "args")
+    let (declared, source): (Vec<String>, &str) = if let Some(ps) =
+        matches.get_many::<String>("paths")
+    {
+        (
+            ps.map(|p| p.trim_matches('/').to_string()).collect(),
+            "args",
+        )
     } else if let Some(t) = open.as_ref().filter(|t| &t.episode == task_id) {
         (t.paths.clone(), "open task")
     } else if let Some(ps) = declared_from_file(repo, target_tree, task_id)? {
@@ -229,8 +247,14 @@ mod tests {
 
     #[test]
     fn task_toml_paths() {
-        assert_eq!(parse_task_toml("paths = [\"src/a.rs\", 'docs/']\n"), vec!["src/a.rs", "docs"]);
-        assert_eq!(parse_task_toml("[task]\nname = \"x\"\npaths = [\n  \"a\",\n  \"b\",\n]\n"), vec!["a", "b"]);
+        assert_eq!(
+            parse_task_toml("paths = [\"src/a.rs\", 'docs/']\n"),
+            vec!["src/a.rs", "docs"]
+        );
+        assert_eq!(
+            parse_task_toml("[task]\nname = \"x\"\npaths = [\n  \"a\",\n  \"b\",\n]\n"),
+            vec!["a", "b"]
+        );
         assert_eq!(parse_task_toml("paths = \"one\"\n"), vec!["one"]);
         assert!(parse_task_toml("other = 1\n").is_empty());
     }

@@ -1,6 +1,7 @@
-//! Error types for the Sharp crate — VCS core, semantic merge, and analysis.
+//! Error types for the Sharp crate: the git-backed verbs, the semantic merge,
+//! and the legacy Postgres modules behind the `postgres` feature.
 //!
-//! See `docs/architecture.md §Sharp — Tier-1 Rust Semantic Merge`.
+//! The exit-code mapping is `docs/git-backed-design.md` §10.
 
 use thiserror::Error;
 
@@ -8,7 +9,8 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum SharpError {
     // ── VCS core errors ───────────────────────────────────────────────────────
-    /// A database error from sqlx.
+    /// A database error from sqlx (legacy Postgres modules, `postgres` feature).
+    #[cfg(feature = "postgres")]
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 
@@ -136,6 +138,7 @@ impl SharpError {
     /// A short stable name for the error class, for the JSON error object.
     pub fn kind(&self) -> &'static str {
         match self {
+            #[cfg(feature = "postgres")]
             SharpError::Db(_) => "db",
             SharpError::RepoNotFound(_) => "repo_not_found",
             SharpError::RefNotFound(_) => "ref_not_found",

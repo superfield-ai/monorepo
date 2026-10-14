@@ -15,7 +15,7 @@ use clap::{Arg, ArgMatches, Command};
 use serde_json::{json, Value};
 
 use crate::error::SharpError;
-use crate::gitlib::{self, ObjectId, Repo, RefUpdate};
+use crate::gitlib::{self, ObjectId, RefUpdate, Repo};
 use crate::ops::{self, RefMove};
 use crate::task;
 
@@ -46,17 +46,17 @@ pub fn command() -> Command {
     Command::new("clone")
         .about("Clone a remote into a new bare repository (§3)")
         .arg(Arg::new("url").required(true))
-        .arg(Arg::new("dir").help("Destination; default: the last path segment of <url> without .git"))
+        .arg(
+            Arg::new("dir")
+                .help("Destination; default: the last path segment of <url> without .git"),
+        )
 }
 
 /// The directory `git clone` would pick: the last segment of the URL, with a
 /// trailing `.git` removed.
 pub fn default_clone_dir(url: &str) -> PathBuf {
     let trimmed = url.trim_end_matches('/');
-    let last = trimmed
-        .rsplit(|c| c == '/' || c == ':')
-        .next()
-        .unwrap_or(trimmed);
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
     let name = last.strip_suffix(".git").unwrap_or(last);
     PathBuf::from(if name.is_empty() { "repo" } else { name })
 }
@@ -145,9 +145,8 @@ pub fn push_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> 
         .unwrap_or("origin");
     let refname = match matches.get_one::<String>("ref") {
         Some(r) => full_branch_name(r),
-        None => gitlib::head_ref(repo)?.ok_or_else(|| {
-            SharpError::Usage("HEAD is detached; name the ref to push".into())
-        })?,
+        None => gitlib::head_ref(repo)?
+            .ok_or_else(|| SharpError::Usage("HEAD is detached; name the ref to push".into()))?,
     };
     // The ref's own object, so an annotated tag pushes its tag object.
     let tip: ObjectId = gitlib::ref_target_direct(repo, &refname)?
@@ -177,7 +176,11 @@ pub fn push_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> 
                 name: local,
                 before,
                 after: Some(tip),
-                mode: if before.is_none() { "new".into() } else { "fast-forward".into() },
+                mode: if before.is_none() {
+                    "new".into()
+                } else {
+                    "fast-forward".into()
+                },
             });
         }
     }
@@ -208,7 +211,10 @@ mod tests {
 
     #[test]
     fn clone_dir_follows_git() {
-        assert_eq!(default_clone_dir("https://h/o/repo.git"), PathBuf::from("repo"));
+        assert_eq!(
+            default_clone_dir("https://h/o/repo.git"),
+            PathBuf::from("repo")
+        );
         assert_eq!(default_clone_dir("/srv/git/x.git/"), PathBuf::from("x"));
         assert_eq!(default_clone_dir("git@h:o/y"), PathBuf::from("y"));
         assert_eq!(default_clone_dir("file:///tmp/z.git"), PathBuf::from("z"));

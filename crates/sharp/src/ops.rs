@@ -135,8 +135,12 @@ fn append(
         message.push_str(&format!(
             "\n{} {} -> {}",
             m.name,
-            m.before.map(|i| i.to_string()).unwrap_or_else(|| "<absent>".into()),
-            m.after.map(|i| i.to_string()).unwrap_or_else(|| "<absent>".into()),
+            m.before
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "<absent>".into()),
+            m.after
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "<absent>".into()),
         ));
     }
     message.push('\n');
@@ -258,8 +262,12 @@ fn refuse_if_moved(repo: &Repo, changes: &[RefChange]) -> Result<(), SharpError>
             moved.push(format!(
                 "{} is at {}, not {}",
                 c.name,
-                observed.map(|i| i.to_string()).unwrap_or_else(|| "<absent>".into()),
-                c.expected.map(|i| i.to_string()).unwrap_or_else(|| "<absent>".into()),
+                observed
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "<absent>".into()),
+                c.expected
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "<absent>".into()),
             ));
         }
     }
@@ -339,7 +347,10 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         [one] => format!("undo op {} ({})", one.op.seq, one.op.verb),
         many => format!(
             "undo ops {}",
-            many.iter().map(|t| t.op.seq.to_string()).collect::<Vec<_>>().join(",")
+            many.iter()
+                .map(|t| t.op.seq.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
         ),
     };
     gitlib::update_refs_cas(repo, &changes, &label)?;
@@ -389,7 +400,13 @@ mod tests {
         }
     }
 
-    fn logged(seq: u64, verb: &str, episode: Option<&str>, moves: Vec<RefMove>, undoes: Vec<u64>) -> LoggedOperation {
+    fn logged(
+        seq: u64,
+        verb: &str,
+        episode: Option<&str>,
+        moves: Vec<RefMove>,
+        undoes: Vec<u64>,
+    ) -> LoggedOperation {
         LoggedOperation {
             commit: id(seq as u8),
             op: Operation {
@@ -416,7 +433,10 @@ mod tests {
         let changes = collapse(&moves).unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].name, "refs/heads/main");
-        assert_eq!((changes[0].expected, changes[0].new), (Some(id(3)), Some(id(1))));
+        assert_eq!(
+            (changes[0].expected, changes[0].new),
+            (Some(id(3)), Some(id(1)))
+        );
 
         let gap = vec![
             mv("refs/heads/main", Some(id(3)), Some(id(2))),
@@ -442,9 +462,21 @@ mod tests {
 
     #[test]
     fn episode_record_ops_are_skipped() {
-        let rec = logged(1, "task start", Some("ep"), vec![mv("refs/sharp/episodes/ep", None, Some(id(1)))], vec![]);
+        let rec = logged(
+            1,
+            "task start",
+            Some("ep"),
+            vec![mv("refs/sharp/episodes/ep", None, Some(id(1)))],
+            vec![],
+        );
         assert!(is_episode_record(&rec.op));
-        let work = logged(2, "write-changeset", Some("ep"), vec![mv("refs/heads/main", Some(id(1)), Some(id(2)))], vec![]);
+        let work = logged(
+            2,
+            "write-changeset",
+            Some("ep"),
+            vec![mv("refs/heads/main", Some(id(1)), Some(id(2)))],
+            vec![],
+        );
         assert!(!is_episode_record(&work.op));
     }
 

@@ -71,8 +71,16 @@ fn term_json(repo: &Repo, t: &Term) -> Result<Value, SharpError> {
 pub fn resolve_command() -> Command {
     Command::new("resolve")
         .about("Record a resolved file for a term id and recompute the projection (§6.1)")
-        .arg(Arg::new("term").required(true).help("Term id from `sharp dilemma`"))
-        .arg(Arg::new("file").required(true).help("Local file holding the resolved content"))
+        .arg(
+            Arg::new("term")
+                .required(true)
+                .help("Term id from `sharp dilemma`"),
+        )
+        .arg(
+            Arg::new("file")
+                .required(true)
+                .help("Local file holding the resolved content"),
+        )
         .arg(
             Arg::new("branch")
                 .long("branch")
@@ -156,7 +164,15 @@ pub fn resolve_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpErro
         bytes,
     }];
     let message = format!("resolve {}", term.term);
-    let changeset_json = match changeset::write_changeset(repo, before, &files, &[], &message, &prov, reads) {
+    let changeset_json = match changeset::write_changeset(
+        repo,
+        before,
+        &files,
+        &[],
+        &message,
+        &prov,
+        reads,
+    ) {
         Ok(w) => {
             gitlib::update_ref_cas(repo, &branch_ref, w.commit, Some(before), &message)?;
             ops::record(

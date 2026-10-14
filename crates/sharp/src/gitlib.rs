@@ -223,6 +223,15 @@ pub fn open(path: Option<&Path>) -> Result<Repo, SharpError> {
     Ok(Repo { inner })
 }
 
+/// Discover the repository that contains `path`, walking up from it the way
+/// `open(None)` walks up from the current directory. A directory inside a
+/// work tree opens its repository; a path outside any repository is an error.
+pub fn discover(path: &Path) -> Result<Repo, SharpError> {
+    Ok(Repo {
+        inner: gix::discover(path).map_err(g)?,
+    })
+}
+
 impl Repo {
     /// The `.git` directory (or the bare repository directory).
     pub fn git_dir(&self) -> &Path {
@@ -710,7 +719,7 @@ fn note_lookup(
             let name = e.filename.to_str_lossy();
             if name == rest && e.mode.is_blob() {
                 leaf = Some(ObjectId(e.oid.to_owned()));
-            } else if rest.len() > 2 && name == &rest[..2] && e.mode.is_tree() {
+            } else if rest.len() > 2 && name == rest[..2] && e.mode.is_tree() {
                 sub = Some(e.oid.to_owned());
             }
         }
@@ -1052,7 +1061,9 @@ pub fn diff_blobs_unified(
     context: u32,
 ) -> Result<Option<String>, SharpError> {
     use gix::diff::blob::unified_diff::ContextSize;
-    use gix::diff::blob::{diff_with_slider_heuristics, sources::byte_lines, InternedInput, UnifiedDiff};
+    use gix::diff::blob::{
+        diff_with_slider_heuristics, sources::byte_lines, InternedInput, UnifiedDiff,
+    };
     let old_bytes = match old {
         Some(id) => read_blob(repo, id)?,
         None => Vec::new(),
@@ -1067,9 +1078,14 @@ pub fn diff_blobs_unified(
     let algorithm = repo.inner.diff_algorithm().map_err(g)?;
     let input = InternedInput::new(byte_lines(&old_bytes), byte_lines(&new_bytes));
     let diff = diff_with_slider_heuristics(algorithm, &input);
-    let out = UnifiedDiff::new(&diff, &input, GitHunks(String::new()), ContextSize::symmetrical(context))
-        .consume()
-        .map_err(g)?;
+    let out = UnifiedDiff::new(
+        &diff,
+        &input,
+        GitHunks(String::new()),
+        ContextSize::symmetrical(context),
+    )
+    .consume()
+    .map_err(g)?;
     Ok(Some(out))
 }
 
@@ -1195,9 +1211,9 @@ pub fn blame(repo: &Repo, commit: ObjectId, path: &str) -> Result<Vec<BlameLine>
     let mut out = Vec::new();
     for entry in &outcome.entries {
         let id: ObjectId = entry.commit_id.into();
-        if !authors.contains_key(&id) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = authors.entry(id) {
             let c = read_commit(repo, id)?;
-            authors.insert(id, (c.author.name, c.time));
+            slot.insert((c.author.name, c.time));
         }
         let (author, time) = &authors[&id];
         let source_path = entry
@@ -1362,15 +1378,27 @@ mod tests {
         let base = tree_of(&repo, &[("a.txt", "1\n2\n3\n4\n5\n"), ("keep.txt", "k\n")]);
 
         // Clean: ours edits line 1, theirs edits line 5.
-        let ours = tree_of(&repo, &[("a.txt", "one\n2\n3\n4\n5\n"), ("keep.txt", "k\n")]);
-        let theirs = tree_of(&repo, &[("a.txt", "1\n2\n3\n4\nfive\n"), ("keep.txt", "k\n")]);
+        let ours = tree_of(
+            &repo,
+            &[("a.txt", "one\n2\n3\n4\n5\n"), ("keep.txt", "k\n")],
+        );
+        let theirs = tree_of(
+            &repo,
+            &[("a.txt", "1\n2\n3\n4\nfive\n"), ("keep.txt", "k\n")],
+        );
         let out = merge_trees(&repo, Some(base), ours, theirs).unwrap();
         assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
         let merged = tree_lookup(&repo, out.tree, "a.txt").unwrap().unwrap();
-        assert_eq!(read_blob(&repo, merged.id).unwrap(), b"one\n2\n3\n4\nfive\n");
+        assert_eq!(
+            read_blob(&repo, merged.id).unwrap(),
+            b"one\n2\n3\n4\nfive\n"
+        );
 
         // Same-line conflict.
-        let theirs2 = tree_of(&repo, &[("a.txt", "uno\n2\n3\n4\n5\n"), ("keep.txt", "k\n")]);
+        let theirs2 = tree_of(
+            &repo,
+            &[("a.txt", "uno\n2\n3\n4\n5\n"), ("keep.txt", "k\n")],
+        );
         let out = merge_trees(&repo, Some(base), ours, theirs2).unwrap();
         assert_eq!(out.conflicts.len(), 1);
         let c = &out.conflicts[0];
@@ -1380,14 +1408,21 @@ mod tests {
         let merged = tree_lookup(&repo, out.tree, "a.txt").unwrap().unwrap();
         assert_eq!(Some(merged.id), c.merged_id);
         let body = read_blob(&repo, merged.id).unwrap();
-        assert!(body.starts_with(b"<<<<<<< ours\n"), "{}", String::from_utf8_lossy(&body));
+        assert!(
+            body.starts_with(b"<<<<<<< ours\n"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
 
         // Modify/delete: ours edits, theirs deletes. The edited side stays.
         let theirs3 = tree_of(&repo, &[("keep.txt", "k\n")]);
         let out = merge_trees(&repo, Some(base), ours, theirs3).unwrap();
         assert_eq!(out.conflicts.len(), 1);
         let c = &out.conflicts[0];
-        assert_eq!((c.path.as_str(), c.kind.as_str()), ("a.txt", "modify-delete"));
+        assert_eq!(
+            (c.path.as_str(), c.kind.as_str()),
+            ("a.txt", "modify-delete")
+        );
         assert!(c.theirs_id.is_none());
         assert!(tree_lookup(&repo, out.tree, "a.txt").unwrap().is_some());
 
@@ -1419,16 +1454,24 @@ mod tests {
 
         let old = tree_lookup(&repo, t1, "f.txt").unwrap().unwrap().id;
         let new = tree_lookup(&repo, t2, "f.txt").unwrap().unwrap().id;
-        let patch = diff_blobs_unified(&repo, Some(old), Some(new), 3).unwrap().unwrap();
+        let patch = diff_blobs_unified(&repo, Some(old), Some(new), 3)
+            .unwrap()
+            .unwrap();
         assert_eq!(patch, "@@ -1,3 +1,4 @@\n a\n-b\n+B\n c\n+d\n");
         let nl = write_blob(&repo, b"x").unwrap();
-        let patch = diff_blobs_unified(&repo, None, Some(nl), 3).unwrap().unwrap();
+        let patch = diff_blobs_unified(&repo, None, Some(nl), 3)
+            .unwrap()
+            .unwrap();
         assert_eq!(patch, "@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n");
         // No context: an empty old range names the line before it, as git does.
-        let patch = diff_blobs_unified(&repo, Some(old), Some(new), 0).unwrap().unwrap();
+        let patch = diff_blobs_unified(&repo, Some(old), Some(new), 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(patch, "@@ -2 +2 @@\n-b\n+B\n@@ -3,0 +4 @@\n+d\n");
         let bin = write_blob(&repo, b"\0\x01").unwrap();
-        assert!(diff_blobs_unified(&repo, Some(old), Some(bin), 3).unwrap().is_none());
+        assert!(diff_blobs_unified(&repo, Some(old), Some(bin), 3)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1733,8 +1776,9 @@ fn set_head_symbolic(repo: &Repo, target: &str) -> Result<(), SharpError> {
 
 fn write_remote_config(repo: &Repo, name: &str, url: &str) -> Result<(), SharpError> {
     let path = repo.git_dir().join("config");
-    let mut cfg = gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)
-        .map_err(g)?;
+    let mut cfg =
+        gix::config::File::from_path_no_includes(path.clone(), gix::config::Source::Local)
+            .map_err(g)?;
     cfg.set_raw_value_by("remote", Some(BStr::new(name.as_bytes())), "url", url)
         .map_err(g)?;
     cfg.set_raw_value_by(
@@ -1750,7 +1794,11 @@ fn write_remote_config(repo: &Repo, name: &str, url: &str) -> Result<(), SharpEr
 
 /// How moving `name` from `before` to `after` classifies, for refs Sharp
 /// owns on this side (remote-tracking refs and tags).
-fn tracking_mode(repo: &Repo, before: Option<ObjectId>, after: ObjectId) -> Result<String, SharpError> {
+fn tracking_mode(
+    repo: &Repo,
+    before: Option<ObjectId>,
+    after: ObjectId,
+) -> Result<String, SharpError> {
     Ok(match before {
         None => "new".into(),
         Some(b) if b == after => "up-to-date".into(),
@@ -1801,7 +1849,9 @@ fn apply_tracking_update(
         }
     }
     if before != Some(after) {
-        return Err(last.unwrap_or_else(|| SharpError::Git("tracking update: no attempt made".into())));
+        return Err(
+            last.unwrap_or_else(|| SharpError::Git("tracking update: no attempt made".into()))
+        );
     }
     Ok(Some(RefUpdate {
         name: name.to_string(),
@@ -1867,7 +1917,12 @@ fn fetch_updates(
         } => (write_pack_bundle.index.num_objects as usize, update_refs),
     };
     let mut updates = Vec::new();
-    for (mapping, update) in outcome.ref_map.mappings.iter().zip(update_refs.updates.iter()) {
+    for (mapping, update) in outcome
+        .ref_map
+        .mappings
+        .iter()
+        .zip(update_refs.updates.iter())
+    {
         let Some(local) = mapping.local.as_ref() else {
             continue;
         };
@@ -2099,7 +2154,8 @@ pub fn write_pack(repo: &Repo, ids: &[ObjectId]) -> Result<Vec<u8>, SharpError> 
         let obj = gix::objs::Data::new(&data, kind, hash);
         entries.push(Entry::from_data(&count, &obj, gix_zlib::Compression::DEFAULT).map_err(g)?);
     }
-    let n = u32::try_from(ids.len()).map_err(|_| SharpError::Refused("too many objects for one pack".into()))?;
+    let n = u32::try_from(ids.len())
+        .map_err(|_| SharpError::Refused("too many objects for one pack".into()))?;
     let mut writer = FromEntriesIter::new(
         std::iter::once(Ok(entries)),
         Vec::new(),
@@ -2118,7 +2174,12 @@ pub fn write_pack(repo: &Repo, ids: &[ObjectId]) -> Result<Vec<u8>, SharpError> 
 /// is sent. A directory remote is updated in place by compare-and-swap. Any
 /// other URL gets a packfile over the smart protocol with one
 /// fast-forward update command and `report-status`.
-pub fn push(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<PushOutcome, SharpError> {
+pub fn push(
+    repo: &Repo,
+    url: &str,
+    refname: &str,
+    tip: ObjectId,
+) -> Result<PushOutcome, SharpError> {
     if let Some(path) = local_repo_path(url) {
         let dst = open_local_remote(&path)?;
         let before = ref_target_direct(&dst, refname)?;
@@ -2143,7 +2204,12 @@ pub fn push(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<Push
     push_smart(repo, url, refname, tip)
 }
 
-fn push_smart(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<PushOutcome, SharpError> {
+fn push_smart(
+    repo: &Repo,
+    url: &str,
+    refname: &str,
+    tip: ObjectId,
+) -> Result<PushOutcome, SharpError> {
     use gix::protocol::transport::client::blocking_io::Transport as _;
     use gix::protocol::transport::client::{MessageKind, WriteMode};
     use gix::protocol::transport::{Protocol, Service};
@@ -2238,10 +2304,13 @@ fn push_smart(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<Pu
     let zero = "0".repeat(tip.to_hex().len());
     let old = before.map(|b| b.to_hex()).unwrap_or(zero);
     let mut request = transport
-        .request(WriteMode::OneLfTerminatedLinePerWriteCall, MessageKind::Flush, false)
+        .request(
+            WriteMode::OneLfTerminatedLinePerWriteCall,
+            MessageKind::Flush,
+            false,
+        )
         .map_err(g)?;
-    request
-        .write_all(format!("{old} {} {refname}\0report-status", tip.to_hex()).as_bytes())?;
+    request.write_all(format!("{old} {} {refname}\0report-status", tip.to_hex()).as_bytes())?;
     let (mut raw, mut reader) = request.into_parts();
     raw.write_all(b"0000")?; // the flush packet that ends the command list
     raw.write_all(&pack)?;
@@ -2296,11 +2365,15 @@ fn push_smart(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<Pu
             {
                 Err(SharpError::RefCasFailed {
                     ref_name: refname.to_string(),
-                    expected: before.map(|b| b.to_string()).unwrap_or_else(|| "<absent>".into()),
+                    expected: before
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|| "<absent>".into()),
                     observed: format!("<remote: {reason}>"),
                 })
             } else {
-                Err(SharpError::Refused(format!("remote rejected {refname}: {reason}")))
+                Err(SharpError::Refused(format!(
+                    "remote rejected {refname}: {reason}"
+                )))
             }
         }
         None => Err(SharpError::Git(format!(
@@ -2316,7 +2389,10 @@ mod transport_tests {
     #[test]
     fn local_paths_are_detected() {
         assert_eq!(local_repo_path("/a/b.git"), Some(PathBuf::from("/a/b.git")));
-        assert_eq!(local_repo_path("file:///a/b.git"), Some(PathBuf::from("/a/b.git")));
+        assert_eq!(
+            local_repo_path("file:///a/b.git"),
+            Some(PathBuf::from("/a/b.git"))
+        );
         assert_eq!(local_repo_path("../x"), Some(PathBuf::from("../x")));
         assert_eq!(local_repo_path("https://h/x.git"), None);
         assert_eq!(local_repo_path("ssh://h/x.git"), None);
@@ -2339,9 +2415,15 @@ mod transport_tests {
         let (clone, transfer) = clone_bare(origin_path.to_str().unwrap(), &clone_path).unwrap();
         assert!(transfer.local);
         assert_eq!(transfer.objects, 3);
-        assert_eq!(ref_target(&clone, "refs/remotes/origin/main").unwrap(), Some(c1));
+        assert_eq!(
+            ref_target(&clone, "refs/remotes/origin/main").unwrap(),
+            Some(c1)
+        );
         assert_eq!(ref_target(&clone, "refs/heads/main").unwrap(), Some(c1));
-        assert_eq!(head_ref(&clone).unwrap().as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            head_ref(&clone).unwrap().as_deref(),
+            Some("refs/heads/main")
+        );
         assert_eq!(
             remote_url(&clone, "origin", false).unwrap().as_deref(),
             origin_path.to_str()
@@ -2349,7 +2431,13 @@ mod transport_tests {
 
         // A new commit in the clone pushes as a fast-forward.
         let b2 = write_blob(&clone, b"two\n").unwrap();
-        let t2 = edit_tree(&clone, Some(t), &[("g.txt".into(), "100644".into(), b2)], &[]).unwrap();
+        let t2 = edit_tree(
+            &clone,
+            Some(t),
+            &[("g.txt".into(), "100644".into(), b2)],
+            &[],
+        )
+        .unwrap();
         let c2 = write_commit(&clone, t2, &[c1], "two\n").unwrap();
         let out = push(&clone, origin_path.to_str().unwrap(), "refs/heads/main", c2).unwrap();
         assert_eq!((out.mode.as_str(), out.objects), ("fast-forward", 3));
@@ -2366,20 +2454,33 @@ mod transport_tests {
 
         // Fetch brings the tracking ref forward.
         let b3 = write_blob(&origin, b"three\n").unwrap();
-        let t3 = edit_tree(&origin, Some(t2), &[("h.txt".into(), "100644".into(), b3)], &[]).unwrap();
+        let t3 = edit_tree(
+            &origin,
+            Some(t2),
+            &[("h.txt".into(), "100644".into(), b3)],
+            &[],
+        )
+        .unwrap();
         let c4 = write_commit(&origin, t3, &[c2], "four\n").unwrap();
         update_ref_cas(&origin, "refs/heads/main", c4, Some(c2), "advance").unwrap();
         update_ref_cas(&origin, "refs/tags/v1", c4, None, "tag").unwrap();
         let f = fetch(&clone, "origin").unwrap();
         assert_eq!(f.objects, 3);
-        let main = f.updates.iter().find(|u| u.name == "refs/remotes/origin/main").unwrap();
-        assert_eq!((main.before, main.after, main.mode.as_str()), (Some(c1), Some(c4), "fast-forward"));
+        let main = f
+            .updates
+            .iter()
+            .find(|u| u.name == "refs/remotes/origin/main")
+            .unwrap();
+        assert_eq!(
+            (main.before, main.after, main.mode.as_str()),
+            (Some(c1), Some(c4), "fast-forward")
+        );
         assert_eq!(ref_target(&clone, "refs/tags/v1").unwrap(), Some(c4));
 
         // The pack writer produces a pack the library can read back.
         let pack = write_pack(&clone, &[c2, t2, b2]).unwrap();
         assert_eq!(&pack[..4], b"PACK");
-        assert_eq!(pack.len() > 12 + 20, true);
+        assert!(pack.len() > 12 + 20);
 
         // An annotated tag travels as its tag object, and never moves once
         // the remote holds it.
@@ -2395,15 +2496,27 @@ mod transport_tests {
         update_ref_cas(&origin, "refs/tags/ann", tag_id, None, "tag").unwrap();
         let f = fetch(&clone, "origin").unwrap();
         assert_eq!(f.objects, 1);
-        assert_eq!(ref_target_direct(&clone, "refs/tags/ann").unwrap(), Some(tag_id));
+        assert_eq!(
+            ref_target_direct(&clone, "refs/tags/ann").unwrap(),
+            Some(tag_id)
+        );
         assert_eq!(ref_target(&clone, "refs/tags/ann").unwrap(), Some(c4));
         assert_eq!(object_kind(&clone, tag_id).unwrap(), "tag");
-        let again = push(&clone, origin_path.to_str().unwrap(), "refs/tags/ann", tag_id).unwrap();
+        let again = push(
+            &clone,
+            origin_path.to_str().unwrap(),
+            "refs/tags/ann",
+            tag_id,
+        )
+        .unwrap();
         assert_eq!(again.mode, "up-to-date");
         let err = push(&clone, origin_path.to_str().unwrap(), "refs/tags/ann", c4).unwrap_err();
         assert!(matches!(err, SharpError::Refused(_)), "{err}");
         let clone2_path = dir.path().join("clone2.git");
         let (clone2, _) = clone_bare(origin_path.to_str().unwrap(), &clone2_path).unwrap();
-        assert_eq!(ref_target_direct(&clone2, "refs/tags/ann").unwrap(), Some(tag_id));
+        assert_eq!(
+            ref_target_direct(&clone2, "refs/tags/ann").unwrap(),
+            Some(tag_id)
+        );
     }
 }

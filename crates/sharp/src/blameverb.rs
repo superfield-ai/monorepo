@@ -46,7 +46,9 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     }
     let bytes = gitlib::read_blob(repo, entry.id)?;
     if gitlib::is_binary(&bytes) {
-        return Err(SharpError::Refused(format!("{path} is binary; nothing to blame")));
+        return Err(SharpError::Refused(format!(
+            "{path} is binary; nothing to blame"
+        )));
     }
     let text = split_lines(&bytes);
     let lines = gitlib::blame(repo, commit, path)?;

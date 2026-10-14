@@ -110,9 +110,8 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         .unwrap_or_default();
     for spec in matches.get_many::<String>("add").into_iter().flatten() {
         let (path, file) = split_add_spec(spec)?;
-        let bytes = std::fs::read(file).map_err(|e| {
-            SharpError::Usage(format!("--add {spec:?}: cannot read {file:?}: {e}"))
-        })?;
+        let bytes = std::fs::read(file)
+            .map_err(|e| SharpError::Usage(format!("--add {spec:?}: cannot read {file:?}: {e}")))?;
         let mode = if is_executable(file) {
             "100755"
         } else {
@@ -226,7 +225,11 @@ pub fn write_changeset(
 
     // Refuse bad paths before any object is written, so a `..`, `.git` or
     // empty component never leaves dangling blobs and trees behind.
-    for path in files.iter().map(|f| f.path.as_str()).chain(deletes.iter().map(String::as_str)) {
+    for path in files
+        .iter()
+        .map(|f| f.path.as_str())
+        .chain(deletes.iter().map(String::as_str))
+    {
         validate_path(path)?;
     }
 
@@ -457,7 +460,8 @@ pub fn parse_resources_toml(text: &str) -> Vec<(String, Vec<String>)> {
     let mut in_resources = true;
     let mut in_resource_table = false;
     let mut pending: Option<(Option<String>, Vec<String>)> = None;
-    let flush = |pending: &mut Option<(Option<String>, Vec<String>)>, out: &mut Vec<(String, Vec<String>)>| {
+    let flush = |pending: &mut Option<(Option<String>, Vec<String>)>,
+                 out: &mut Vec<(String, Vec<String>)>| {
         if let Some((Some(name), paths)) = pending.take() {
             if !paths.is_empty() {
                 out.push((name, paths));
@@ -575,7 +579,10 @@ mod tests {
         let text = "[[resource]]\nname = \"schema\"\npaths = [\"migrations/*.sql\"]\n\n[[resource]]\nname = \"proto\"\npaths = [\"**/*.proto\", \"api/*.json\"]\n";
         let rules = parse_resources_toml(text);
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0], ("schema".to_string(), vec!["migrations/*.sql".to_string()]));
+        assert_eq!(
+            rules[0],
+            ("schema".to_string(), vec!["migrations/*.sql".to_string()])
+        );
         assert_eq!(rules[1].0, "proto");
         assert_eq!(rules[1].1, vec!["**/*.proto", "api/*.json"]);
     }

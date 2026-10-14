@@ -110,36 +110,36 @@ thing. Both are the failure the gate of §6 exists to prevent.
 
 ## Cases
 
-| case                              | taxonomy | git      | sharp   | shape                                                            |
-| --------------------------------- | -------- | -------- | ------- | ---------------------------------------------------------------- |
-| 01-adjacent-insert-one-fn         | A1       | conflict | clean   | both insert a statement after the same line of one function      |
-| 02-adjacent-fns-edit              | D1       | conflict | clean   | two one-line functions on adjacent lines, each side edits one    |
-| 03-rename-fn-stale-call           | B1       | wrong    | clean   | a renames a function, b adds a caller of the old name            |
-| 04-rename-file-vs-edit            | D4       | conflict | clean   | a renames and reformats a file, b edits the old path             |
-| 05-concat-impl-additions          | A2       | conflict | clean   | different methods appended to one impl block                     |
-| 06-concat-enum-variants           | A4       | conflict | clean   | different variants appended to one enum                          |
-| 07-whitespace-vs-edit             | A5       | conflict | clean   | rustfmt on one side, a value change on the other                 |
-| 08-modify-delete                  | C3       | conflict | dilemma | a deletes a module, b edits it                                   |
-| 09-import-reorder-vs-new-import   | A3       | conflict | clean   | a sorts the use block, b adds a use line                         |
-| 10-match-arms                     | A1       | conflict | clean   | different arms added before the wildcard                         |
-| 11-tests-same-module              | A2       | conflict | clean   | different tests appended to one test module                      |
-| 12-struct-field-vs-new-ctor       | D3       | wrong    | dilemma | a adds a field, b writes a struct literal of the old shape       |
-| 13-signature-change-new-caller    | B2       | wrong    | dilemma | a adds a parameter, b adds a caller with the old arity           |
-| 14-comment-vs-code                | A7       | conflict | clean   | a rewrites a comment, b edits the line under it                  |
-| 15-config-divergence              | C5       | conflict | dilemma | both set one TOML key to different values                        |
-| 16-rename-plus-edit-inside        | D4       | conflict | clean   | a renames the file and a parameter, b edits the expression       |
-| 17-identical-delete-adjacent-edit | A10      | conflict | clean   | both delete the same lines, a also edits the next line           |
-| 18-trait-method-stale-impl        | B7       | wrong    | dilemma | a adds a trait method, b adds an implementor without it          |
-| 19-enum-variant-vs-new-match      | B8       | wrong    | dilemma | a adds a variant, b adds an exhaustive match                     |
-| 20-same-symbol-both-add           | B11      | wrong    | dilemma | both add `fn clamp` with different bodies in different places    |
-| 21-schema-migrations              | C8       | wrong    | dilemma | both add migration 0002 with different names                     |
-| 22-delete-decl-new-caller         | B3       | wrong    | dilemma | a deletes a function, b adds a caller of it                      |
-| 23-reverse-rename-direction       | B1       | wrong    | clean   | case 03 with the rename on b and the stale caller on a           |
-| 24-wrap-reindent                  | A6       | conflict | clean   | a wraps the body in `if let`, b changes a value inside           |
-| 25-trailing-newline               | A9       | conflict | clean   | a adds a trailing newline, b edits the last line                 |
-| 26-crlf-vs-edit                   | A8       | conflict | clean   | a normalises CRLF to LF, b edits one value                       |
-| 27-duplicate-import               | B13      | wrong    | clean   | both add the same use line at different anchors                  |
-| 28-rename-rename                  | C6       | conflict | dilemma | both rename the same file to different names                     |
+| case                              | taxonomy | git      | sharp   | shape                                                         |
+| --------------------------------- | -------- | -------- | ------- | ------------------------------------------------------------- |
+| 01-adjacent-insert-one-fn         | A1       | conflict | clean   | both insert a statement after the same line of one function   |
+| 02-adjacent-fns-edit              | D1       | conflict | clean   | two one-line functions on adjacent lines, each side edits one |
+| 03-rename-fn-stale-call           | B1       | wrong    | clean   | a renames a function, b adds a caller of the old name         |
+| 04-rename-file-vs-edit            | D4       | conflict | clean   | a renames and reformats a file, b edits the old path          |
+| 05-concat-impl-additions          | A2       | conflict | clean   | different methods appended to one impl block                  |
+| 06-concat-enum-variants           | A4       | conflict | clean   | different variants appended to one enum                       |
+| 07-whitespace-vs-edit             | A5       | conflict | clean   | rustfmt on one side, a value change on the other              |
+| 08-modify-delete                  | C3       | conflict | dilemma | a deletes a module, b edits it                                |
+| 09-import-reorder-vs-new-import   | A3       | conflict | clean   | a sorts the use block, b adds a use line                      |
+| 10-match-arms                     | A1       | conflict | clean   | different arms added before the wildcard                      |
+| 11-tests-same-module              | A2       | conflict | clean   | different tests appended to one test module                   |
+| 12-struct-field-vs-new-ctor       | D3       | wrong    | dilemma | a adds a field, b writes a struct literal of the old shape    |
+| 13-signature-change-new-caller    | B2       | wrong    | dilemma | a adds a parameter, b adds a caller with the old arity        |
+| 14-comment-vs-code                | A7       | conflict | clean   | a rewrites a comment, b edits the line under it               |
+| 15-config-divergence              | C5       | conflict | dilemma | both set one TOML key to different values                     |
+| 16-rename-plus-edit-inside        | D4       | conflict | clean   | a renames the file and a parameter, b edits the expression    |
+| 17-identical-delete-adjacent-edit | A10      | conflict | clean   | both delete the same lines, a also edits the next line        |
+| 18-trait-method-stale-impl        | B7       | wrong    | dilemma | a adds a trait method, b adds an implementor without it       |
+| 19-enum-variant-vs-new-match      | B8       | wrong    | dilemma | a adds a variant, b adds an exhaustive match                  |
+| 20-same-symbol-both-add           | B11      | wrong    | dilemma | both add `fn clamp` with different bodies in different places |
+| 21-schema-migrations              | C8       | wrong    | dilemma | both add migration 0002 with different names                  |
+| 22-delete-decl-new-caller         | B3       | wrong    | dilemma | a deletes a function, b adds a caller of it                   |
+| 23-reverse-rename-direction       | B1       | wrong    | clean   | case 03 with the rename on b and the stale caller on a        |
+| 24-wrap-reindent                  | A6       | conflict | clean   | a wraps the body in `if let`, b changes a value inside        |
+| 25-trailing-newline               | A9       | conflict | clean   | a adds a trailing newline, b edits the last line              |
+| 26-crlf-vs-edit                   | A8       | conflict | clean   | a normalises CRLF to LF, b edits one value                    |
+| 27-duplicate-import               | B13      | wrong    | clean   | both add the same use line at different anchors               |
+| 28-rename-rename                  | C6       | conflict | dilemma | both rename the same file to different names                  |
 
 A file mode change against a content edit (A11) was tried and dropped:
 git's `ort` strategy merges it correctly, so it does not confound git.

@@ -79,7 +79,8 @@ pub fn change_json(
     v["old_mode"] = json!(old_mode);
     v["new_mode"] = json!(new_mode);
     if patch {
-        let submodule = old_mode.as_deref() == Some("160000") || new_mode.as_deref() == Some("160000");
+        let submodule =
+            old_mode.as_deref() == Some("160000") || new_mode.as_deref() == Some("160000");
         if submodule {
             v["patch"] = Value::Null;
             v["binary"] = Value::Bool(false);

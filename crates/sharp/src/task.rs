@@ -88,7 +88,16 @@ fn lock_task(repo: &Repo) -> Result<std::fs::File, SharpError> {
         .create(true)
         .truncate(false)
         .open(dir.join("lock"))?;
-    file.lock()?;
+    // `File::lock` needs Rust 1.89; the workspace MSRV is older, so the
+    // advisory lock is taken through libc's flock on the same descriptor.
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: a plain syscall on a descriptor this function owns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     Ok(file)
 }
 
@@ -256,7 +265,10 @@ fn append_episode(
             };
             ev.insert("seq".into(), json!(seq));
             let path = event_path(seq);
-            let blob = gitlib::write_blob(repo, &serde_json::to_vec_pretty(&Value::Object(ev.clone()))?)?;
+            let blob = gitlib::write_blob(
+                repo,
+                &serde_json::to_vec_pretty(&Value::Object(ev.clone()))?,
+            )?;
             upserts.push((path.clone(), "100644".to_string(), blob));
             event_name = Some(path);
         }
@@ -362,8 +374,16 @@ pub fn command() -> Command {
             Command::new("redact")
                 .about("Replace one episode event with a redaction record")
                 .arg(Arg::new("id").required(true))
-                .arg(Arg::new("event").required(true).help("Event number, e.g. 0002"))
-                .arg(Arg::new("reason").long("reason").help("Why the event is redacted")),
+                .arg(
+                    Arg::new("event")
+                        .required(true)
+                        .help("Event number, e.g. 0002"),
+                )
+                .arg(
+                    Arg::new("reason")
+                        .long("reason")
+                        .help("Why the event is redacted"),
+                ),
         )
 }
 
@@ -374,7 +394,9 @@ pub fn run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         Some(("finish", m)) => finish(m, repo),
         Some(("drift", m)) => drift(m, repo),
         Some(("redact", m)) => redact(m, repo),
-        Some((other, _)) => Err(SharpError::Usage(format!("unknown task subcommand {other}"))),
+        Some((other, _)) => Err(SharpError::Usage(format!(
+            "unknown task subcommand {other}"
+        ))),
         None => Err(SharpError::Usage("task wants a subcommand".into())),
     }
 }
@@ -469,9 +491,8 @@ fn start(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
 }
 
 fn require_open(repo: &Repo) -> Result<CurrentTask, SharpError> {
-    load_current(repo)?.ok_or_else(|| {
-        SharpError::Refused("no task is open; run `sharp task start` first".into())
-    })
+    load_current(repo)?
+        .ok_or_else(|| SharpError::Refused("no task is open; run `sharp task start` first".into()))
 }
 
 fn touch(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
@@ -720,10 +741,12 @@ fn redact(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
     let entry = gitlib::tree_lookup(repo, tree, &path)?
         .filter(|e| e.mode != "040000")
         .ok_or_else(|| SharpError::ObjectNotFound(format!("episode {id} has no {path}")))?;
-    let old: Value = serde_json::from_slice(&gitlib::read_blob(repo, entry.id)?)
-        .unwrap_or(Value::Null);
+    let old: Value =
+        serde_json::from_slice(&gitlib::read_blob(repo, entry.id)?).unwrap_or(Value::Null);
     if old.get("kind").and_then(Value::as_str) == Some("redaction") {
-        return Err(SharpError::Refused(format!("{path} is already a redaction")));
+        return Err(SharpError::Refused(format!(
+            "{path} is already a redaction"
+        )));
     }
     let record = json!({
         "seq": seq,

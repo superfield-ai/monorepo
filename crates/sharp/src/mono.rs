@@ -76,7 +76,11 @@ pub fn is_url(source: &str) -> bool {
 
 fn unquote(raw: &str) -> Result<String, SharpError> {
     let raw = raw.trim();
-    let bad = || SharpError::Usage(format!("{MONO_TOML}: expected a quoted string, got {raw:?}"));
+    let bad = || {
+        SharpError::Usage(format!(
+            "{MONO_TOML}: expected a quoted string, got {raw:?}"
+        ))
+    };
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
         let inner = &raw[1..raw.len() - 1];
         let mut out = String::with_capacity(inner.len());
@@ -121,9 +125,16 @@ pub fn parse_mono_toml(text: &str) -> Result<Vec<Member>, SharpError> {
         let source = p
             .source
             .ok_or_else(|| usage(line, format!("member {name:?} without a source")))?;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\')
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
         {
-            return Err(usage(line, format!("member name {name:?} is not one path component")));
+            return Err(usage(
+                line,
+                format!("member name {name:?} is not one path component"),
+            ));
         }
         Ok(Member {
             name,
@@ -230,7 +241,10 @@ fn base_dir(repo: &Repo) -> PathBuf {
 /// lands (§16): exit 64.
 pub fn open_member(repo: &Repo, member: &Member) -> Result<Repo, SharpError> {
     if member.is_url() {
-        let target = repo.sharp_dir().join("mono").join(format!("{}.git", member.name));
+        let target = repo
+            .sharp_dir()
+            .join("mono")
+            .join(format!("{}.git", member.name));
         return Err(SharpError::NotImplemented(format!(
             "mono: member {:?} has URL source {:?}; cloning it bare under {} needs `sharp clone`, which is not built yet (§16). Use a local path for now.",
             member.name,
@@ -264,9 +278,8 @@ pub struct MemberTip {
 /// Resolve a member's ref to its commit and tree.
 pub fn member_tip(repo: &Repo, member: &Member) -> Result<MemberTip, SharpError> {
     let mrepo = open_member(repo, member)?;
-    let commit = gitlib::resolve_commit(&mrepo, &member.refname).map_err(|e| {
-        SharpError::RefNotFound(format!("mono: member {:?}: {e}", member.name))
-    })?;
+    let commit = gitlib::resolve_commit(&mrepo, &member.refname)
+        .map_err(|e| SharpError::RefNotFound(format!("mono: member {:?}: {e}", member.name)))?;
     let tree = gitlib::read_commit(&mrepo, commit)?.tree;
     Ok(MemberTip {
         name: member.name.clone(),
@@ -299,7 +312,11 @@ pub fn add_alternates(repo: &Repo, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, Sha
         .iter()
         .map(|l| {
             let p = Path::new(l);
-            let p = if p.is_absolute() { p.to_path_buf() } else { own.join(p) };
+            let p = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                own.join(p)
+            };
             std::fs::canonicalize(&p).unwrap_or(p)
         })
         .collect();
@@ -352,7 +369,9 @@ fn view_message(tips: &[MemberTip]) -> String {
 pub fn build(repo: &Repo) -> Result<Built, SharpError> {
     let members = load_members(repo)?;
     if members.is_empty() {
-        return Err(SharpError::Usage(format!("{MONO_TOML} lists no [[member]]")));
+        return Err(SharpError::Usage(format!(
+            "{MONO_TOML} lists no [[member]]"
+        )));
     }
     let mut tips = Vec::with_capacity(members.len());
     for m in &members {
@@ -527,10 +546,15 @@ source = "git@github.com:org/beta.git"
     fn toml_subset_rejects_bad_input() {
         assert!(parse_mono_toml("[[member]]\nsource = \"x\"\n").is_err());
         assert!(parse_mono_toml("[[member]]\nname = \"a/b\"\nsource = \"x\"\n").is_err());
-        assert!(parse_mono_toml("[[member]]\nname = \"a\"\nsource = \"x\"\n[[member]]\nname = \"a\"\nsource = \"y\"\n").is_err());
+        assert!(parse_mono_toml(
+            "[[member]]\nname = \"a\"\nsource = \"x\"\n[[member]]\nname = \"a\"\nsource = \"y\"\n"
+        )
+        .is_err());
         assert!(parse_mono_toml("[other]\nname = \"a\"\n").is_err());
         assert!(parse_mono_toml("name = \"a\"\n").is_err());
-        assert!(parse_mono_toml("[[member]]\nname = \"a\"\nsource = \"x\"\ncolor = \"red\"\n").is_err());
+        assert!(
+            parse_mono_toml("[[member]]\nname = \"a\"\nsource = \"x\"\ncolor = \"red\"\n").is_err()
+        );
         assert!(parse_mono_toml("").unwrap().is_empty());
     }
 
@@ -555,7 +579,8 @@ source = "git@github.com:org/beta.git"
             gix::init_bare(&p).unwrap();
             let r = gitlib::open(Some(&p)).unwrap();
             let b = gitlib::write_blob(&r, body.as_bytes()).unwrap();
-            let t = gitlib::edit_tree(&r, None, &[("f.txt".into(), "100644".into(), b)], &[]).unwrap();
+            let t =
+                gitlib::edit_tree(&r, None, &[("f.txt".into(), "100644".into(), b)], &[]).unwrap();
             let c = gitlib::write_commit(&r, t, &[], "init\n").unwrap();
             gitlib::update_ref_cas(&r, "refs/heads/main", c, None, "init").unwrap();
             sources.push((name, p, t));
@@ -566,10 +591,16 @@ source = "git@github.com:org/beta.git"
         let view = gitlib::open(Some(&vp)).unwrap();
         let toml = sources
             .iter()
-            .map(|(n, p, _)| format!("[[member]]\nname = \"{n}\"\nsource = \"{}\"\nref = \"refs/heads/main\"\n", p.display()))
+            .map(|(n, p, _)| {
+                format!(
+                    "[[member]]\nname = \"{n}\"\nsource = \"{}\"\nref = \"refs/heads/main\"\n",
+                    p.display()
+                )
+            })
             .collect::<String>();
         let b = gitlib::write_blob(&view, toml.as_bytes()).unwrap();
-        let t = gitlib::edit_tree(&view, None, &[(MONO_TOML.into(), "100644".into(), b)], &[]).unwrap();
+        let t =
+            gitlib::edit_tree(&view, None, &[(MONO_TOML.into(), "100644".into(), b)], &[]).unwrap();
         let c = gitlib::write_commit(&view, t, &[], "members\n").unwrap();
         gitlib::update_ref_cas(&view, "refs/heads/main", c, None, "init").unwrap();
         gitlib::update_ref_cas(&view, "HEAD", c, None, "init").ok();
@@ -585,7 +616,9 @@ source = "git@github.com:org/beta.git"
         assert_eq!(top[0].id, sources[0].2);
         assert_eq!(top[1].id, sources[1].2);
         // A member blob is readable through alternates.
-        let leaf = gitlib::tree_lookup(&view, first.tree, "beta/f.txt").unwrap().unwrap();
+        let leaf = gitlib::tree_lookup(&view, first.tree, "beta/f.txt")
+            .unwrap()
+            .unwrap();
         assert_eq!(gitlib::read_blob(&view, leaf.id).unwrap(), b"B\n");
 
         // Rebuilding with no change writes nothing.
@@ -596,7 +629,13 @@ source = "git@github.com:org/beta.git"
         // Advance alpha; the rebuild has the first view as parent.
         let a = gitlib::open(Some(&sources[0].1)).unwrap();
         let b2 = gitlib::write_blob(&a, b"A2\n").unwrap();
-        let t2 = gitlib::edit_tree(&a, Some(sources[0].2), &[("g.txt".into(), "100644".into(), b2)], &[]).unwrap();
+        let t2 = gitlib::edit_tree(
+            &a,
+            Some(sources[0].2),
+            &[("g.txt".into(), "100644".into(), b2)],
+            &[],
+        )
+        .unwrap();
         let old = gitlib::ref_target(&a, "refs/heads/main").unwrap().unwrap();
         let c2 = gitlib::write_commit(&a, t2, &[old], "more\n").unwrap();
         gitlib::update_ref_cas(&a, "refs/heads/main", c2, Some(old), "advance").unwrap();
@@ -606,7 +645,10 @@ source = "git@github.com:org/beta.git"
         assert!(third.alternates_added.is_empty());
         let top = gitlib::read_tree_shallow(&view, third.tree).unwrap();
         assert_eq!(top[0].id, t2);
-        assert_eq!(gitlib::ref_target(&view, MONO_REF).unwrap(), Some(third.commit));
+        assert_eq!(
+            gitlib::ref_target(&view, MONO_REF).unwrap(),
+            Some(third.commit)
+        );
     }
 
     #[test]
@@ -627,7 +669,8 @@ source = "git@github.com:org/beta.git"
             mp.display()
         );
         let b = gitlib::write_blob(&view, toml.as_bytes()).unwrap();
-        let t = gitlib::edit_tree(&view, None, &[(MONO_TOML.into(), "100644".into(), b)], &[]).unwrap();
+        let t =
+            gitlib::edit_tree(&view, None, &[(MONO_TOML.into(), "100644".into(), b)], &[]).unwrap();
         let c = gitlib::write_commit(&view, t, &[], "members\n").unwrap();
         gitlib::update_ref_cas(&view, "refs/heads/main", c, None, "init").unwrap();
 
@@ -638,7 +681,9 @@ source = "git@github.com:org/beta.git"
         assert_eq!(top[0].id, et);
         // The empty tree is on disk in the view, so a diff over the view
         // (what `sharp log` does) can descend into the member.
-        assert!(vp.join("objects/4b/825dc642cb6eb9a060e54bf8d69288fbee4904").is_file());
+        assert!(vp
+            .join("objects/4b/825dc642cb6eb9a060e54bf8d69288fbee4904")
+            .is_file());
         let changes = gitlib::diff_trees(&view, gitlib::empty_tree(&view), built.tree).unwrap();
         assert!(changes.is_empty());
     }

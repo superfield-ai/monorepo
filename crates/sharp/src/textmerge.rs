@@ -175,7 +175,10 @@ pub fn detect_renames(pairs: &[(String, String)]) -> Vec<(String, String)> {
             if !is_ident_kind(&o.kind) || !is_ident_kind(&n.kind) {
                 continue;
             }
-            let (on, nn) = (old[o.span.clone()].to_string(), new[n.span.clone()].to_string());
+            let (on, nn) = (
+                old[o.span.clone()].to_string(),
+                new[n.span.clone()].to_string(),
+            );
             if on != nn {
                 cands.entry(on).or_default().insert(nn);
             }
@@ -315,9 +318,33 @@ pub fn merge(base: &str, a: &str, b: &str, level: Level) -> Option<String> {
         _ => pending_a >= pending_b,
     };
     let (host_src, host, host_edits, guest_src, guest, guest_edits, guest_is_a) = if a_hosts {
-        (a, &ai, &ea, b, &bbi, eb.iter().zip(&keep_b).filter(|(_, k)| **k).map(|(e, _)| e).collect::<Vec<_>>(), false)
+        (
+            a,
+            &ai,
+            &ea,
+            b,
+            &bbi,
+            eb.iter()
+                .zip(&keep_b)
+                .filter(|(_, k)| **k)
+                .map(|(e, _)| e)
+                .collect::<Vec<_>>(),
+            false,
+        )
     } else {
-        (b, &bbi, &eb, a, &ai, ea.iter().zip(&keep_a).filter(|(_, k)| **k).map(|(e, _)| e).collect::<Vec<_>>(), true)
+        (
+            b,
+            &bbi,
+            &eb,
+            a,
+            &ai,
+            ea.iter()
+                .zip(&keep_a)
+                .filter(|(_, k)| **k)
+                .map(|(e, _)| e)
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
     // Items the host inserted, used to drop a `use` line both sides added.
     let host_added: BTreeSet<&str> = if level == Level::Lines {
@@ -346,11 +373,15 @@ pub fn merge(base: &str, a: &str, b: &str, level: Level) -> Option<String> {
         }
         plan.push((ms, me, e.clone()));
     }
-    plan.sort_by(|x, y| (y.0, y.1).cmp(&(x.0, x.1)));
+    plan.sort_by_key(|x| std::cmp::Reverse((x.0, x.1)));
     for (ms, me, e) in plan {
         let kept: Vec<&Item> = guest[e.ds..e.de]
             .iter()
-            .filter(|it| !(level == Level::Lines && is_use_line(&it.key) && host_added.contains(it.key.trim())))
+            .filter(|it| {
+                !(level == Level::Lines
+                    && is_use_line(&it.key)
+                    && host_added.contains(it.key.trim()))
+            })
             .collect();
         let tokens: String = match level {
             Level::Lines => kept.iter().map(|it| it.text(guest_src)).collect(),
@@ -379,11 +410,15 @@ pub fn merge(base: &str, a: &str, b: &str, level: Level) -> Option<String> {
         }
         // Insertion before host[ms], or at the end.
         let lead = match (level, kept.first()) {
-            (Level::RustTokens, Some(f)) if e.ds > 0 => &guest_src[guest[e.ds - 1].span.end..f.span.start],
+            (Level::RustTokens, Some(f)) if e.ds > 0 => {
+                &guest_src[guest[e.ds - 1].span.end..f.span.start]
+            }
             _ => "",
         };
         let trail = match (level, kept.last()) {
-            (Level::RustTokens, Some(l)) if e.de < guest.len() => &guest_src[l.span.end..guest[e.de].span.start],
+            (Level::RustTokens, Some(l)) if e.de < guest.len() => {
+                &guest_src[l.span.end..guest[e.de].span.start]
+            }
             _ => "",
         };
         if ms == host.len() {
@@ -412,11 +447,9 @@ pub fn dedup_use_lines(text: &str) -> Option<String> {
     let mut dropped = false;
     for it in lines(text) {
         let line = &text[it.span.clone()];
-        if is_use_line(line) {
-            if !seen.insert(line.trim()) {
-                dropped = true;
-                continue;
-            }
+        if is_use_line(line) && !seen.insert(line.trim()) {
+            dropped = true;
+            continue;
         }
         out.push_str(line);
     }
@@ -499,8 +532,13 @@ fn subsumed(base: &[Item], del: &Edit, other: &Edit, other_repl: &[Item]) -> boo
     if !(other.bs <= del.bs && del.be <= other.be) {
         return false;
     }
-    let dropped: BTreeSet<&str> = base[del.bs..del.be].iter().map(|it| it.key.as_str()).collect();
-    !other_repl.iter().any(|it| dropped.contains(it.key.as_str()))
+    let dropped: BTreeSet<&str> = base[del.bs..del.be]
+        .iter()
+        .map(|it| it.key.as_str())
+        .collect();
+    !other_repl
+        .iter()
+        .any(|it| dropped.contains(it.key.as_str()))
 }
 
 /// What a mapped base position is for: a guest insertion point, or the
@@ -561,7 +599,10 @@ mod tests {
         let a = "fn tax(p: u32) -> u32 { p * 8 / 100 }\nfn tip(p: u32) -> u32 { p / 5 }\n";
         let b = "fn tax(p: u32) -> u32 { p / 10 }\nfn tip(p: u32) -> u32 { p * 18 / 100 }\n";
         let m = merge(base, a, b, Level::Lines).unwrap();
-        assert_eq!(m, "fn tax(p: u32) -> u32 { p * 8 / 100 }\nfn tip(p: u32) -> u32 { p * 18 / 100 }\n");
+        assert_eq!(
+            m,
+            "fn tax(p: u32) -> u32 { p * 8 / 100 }\nfn tip(p: u32) -> u32 { p * 18 / 100 }\n"
+        );
     }
 
     #[test]
@@ -612,8 +653,10 @@ mod tests {
     #[test]
     fn duplicate_use_line_kept_once() {
         let base = "use std::fmt::Write as _;\n\nfn r() {}\n";
-        let a = "use std::collections::HashMap;\nuse std::fmt::Write as _;\n\nfn r() {}\n\nfn c() {}\n";
-        let b = "use std::fmt::Write as _;\nuse std::collections::HashMap;\n\nfn f() {}\n\nfn r() {}\n";
+        let a =
+            "use std::collections::HashMap;\nuse std::fmt::Write as _;\n\nfn r() {}\n\nfn c() {}\n";
+        let b =
+            "use std::fmt::Write as _;\nuse std::collections::HashMap;\n\nfn f() {}\n\nfn r() {}\n";
         let m = merge(base, a, b, Level::Lines).unwrap();
         assert_eq!(m.matches("use std::collections::HashMap;").count(), 1);
         assert!(m.contains("fn c()") && m.contains("fn f()"));
@@ -624,7 +667,10 @@ mod tests {
         let base = "fn l() -> u32 {\n    10\n}";
         let a = "fn l() -> u32 {\n    10\n}\n";
         let b = "fn l() -> u32 {\n    20\n}";
-        assert_eq!(merge(base, a, b, Level::Lines).unwrap(), "fn l() -> u32 {\n    20\n}\n");
+        assert_eq!(
+            merge(base, a, b, Level::Lines).unwrap(),
+            "fn l() -> u32 {\n    20\n}\n"
+        );
     }
 
     #[test]
