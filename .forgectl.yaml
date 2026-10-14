@@ -29,7 +29,9 @@ ci:
       command: 'bash scripts/ci-gates.sh docs'
   # Both bounds were unset, so ctl's 20 GiB defaults applied: one CI run refused
   # to start on a disk with 12 GiB free. Set to what this machine can carry.
-  cache_budget_bytes: 68719476736
+  # Raised from 64 GiB to 128 GiB on 14 October 2026 by the owner: the cache held 62 GB and
+  # refused every CI run. A stopgap until superfield-build-cleanup and superfield-shared-compile-cache land in ctl.
+  cache_budget_bytes: 137438953472
   min_free_disk_bytes: 4294967296
   capabilities: ['network', 'nested_containers']
   cache:
