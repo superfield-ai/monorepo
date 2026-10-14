@@ -108,8 +108,14 @@ impl SortKey {
 /// View state for one table, owned by the application between frames.
 #[derive(Clone, Debug, Default)]
 pub struct TableState {
-    /// Sort keys, most significant first. Empty means model order.
+    /// Sort keys, most significant first. Empty means model order. In
+    /// [`server_sorted`](Self::server_sorted) mode these are the keys the server
+    /// echoed, set through [`set_echoed_sort`](Self::set_echoed_sort).
     pub sort: Vec<SortKey>,
+    /// The server orders the rows. The model order is the display order, the
+    /// header indicator shows the echoed sort and a header click only reports
+    /// a `sort_request`.
+    server_sorted: bool,
     /// Selected row as an index into [`TableModel::rows`].
     pub selected: Option<usize>,
     /// Display order: `order[i]` is the model row drawn at position `i`.
@@ -121,10 +127,36 @@ impl TableState {
         Self::default()
     }
 
+    /// A table whose rows are ordered by the server. Rows are never reordered
+    /// locally: the display order is the model order.
+    pub fn server_sorted() -> Self {
+        Self {
+            server_sorted: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the server orders the rows.
+    pub fn is_server_sorted(&self) -> bool {
+        self.server_sorted
+    }
+
+    /// Records the sort the server echoed on the wire. The header indicator
+    /// follows it, even when it differs from the last `sort_request`. Rows keep
+    /// model order.
+    pub fn set_echoed_sort(&mut self, keys: Vec<SortKey>) {
+        self.sort = keys;
+    }
+
     /// Recomputes the display order from the model and the current sort keys.
-    /// Call after the model rows change or after setting `sort` directly.
+    /// Call after the model rows change or after setting `sort` directly. In
+    /// server-sorted mode the order is always the model order.
     pub fn reorder(&mut self, model: &TableModel) {
-        self.order = sort_order(model, &self.sort);
+        self.order = if self.server_sorted {
+            (0..model.rows.len()).collect()
+        } else {
+            sort_order(model, &self.sort)
+        };
     }
 
     /// The current display order (model row indices).
@@ -143,7 +175,8 @@ impl TableState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableResponse {
     /// A sortable header was clicked: the new sort keys. Already applied to
-    /// the [`TableState`]; reported so the caller can persist or re-query.
+    /// the [`TableState`]; reported so the caller can persist or re-query. In
+    /// server-sorted mode nothing is applied: the keys are only a request.
     pub sort_request: Option<Vec<SortKey>>,
     /// The selection moved: the newly selected model row.
     pub selection_changed: Option<usize>,
@@ -599,8 +632,10 @@ impl Ui {
         }
         if let Some((c, extend)) = click {
             let keys = next_sort(&state.sort, &model.columns[c].id, extend);
-            state.sort = keys.clone();
-            state.reorder(model);
+            if !state.server_sorted {
+                state.sort = keys.clone();
+                state.reorder(model);
+            }
             response.sort_request = Some(keys);
         }
     }
@@ -759,6 +794,48 @@ mod tests {
         // Non-sortable third column does nothing.
         let r = frame(&mut u, click(700.0, 40.0), &m, &mut s);
         assert_eq!(r.sort_request, None);
+    }
+
+    #[test]
+    fn server_sorted_header_click_requests_without_reordering() {
+        let m = rows(5);
+        let mut s = TableState::server_sorted();
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        let r = frame(&mut u, click(40.0, 40.0), &m, &mut s);
+        assert_eq!(r.sort_request, Some(vec![asc("a")]));
+        assert_eq!(s.order(), &[0, 1, 2, 3, 4]);
+        assert!(s.sort.is_empty());
+    }
+
+    #[test]
+    fn server_sorted_indicator_follows_the_echo() {
+        let m = rows(5);
+        let mut s = TableState::server_sorted();
+        let mut u = ui();
+        frame(&mut u, vec![], &m, &mut s);
+        let indicator = |u: &Ui, col: &str| {
+            u.widgets()
+                .iter()
+                .find(|w| w.role == Some(A11yRole::ColumnHeader) && w.label == col)
+                .and_then(|w| w.value.clone())
+        };
+        assert_eq!(indicator(&u, "A"), None);
+        // The request is ascending on a, the server echoes descending on b.
+        let r = frame(&mut u, click(40.0, 40.0), &m, &mut s);
+        assert_eq!(r.sort_request, Some(vec![asc("a")]));
+        s.set_echoed_sort(vec![desc("b")]);
+        frame(&mut u, vec![], &m, &mut s);
+        assert_eq!(indicator(&u, "B").as_deref(), Some("descending"));
+        assert_eq!(indicator(&u, "A"), None);
+        // A repeat click on a asks for ascending: the echo has no sort on a.
+        let r = frame(&mut u, click(40.0, 40.0), &m, &mut s);
+        assert_eq!(r.sort_request, Some(vec![asc("a")]));
+        // Once the echo is ascending on a, a repeat click asks for descending.
+        s.set_echoed_sort(vec![asc("a")]);
+        let r = frame(&mut u, click(40.0, 40.0), &m, &mut s);
+        assert_eq!(r.sort_request, Some(vec![desc("a")]));
+        assert_eq!(s.order(), &[0, 1, 2, 3, 4]);
     }
 
     #[test]
