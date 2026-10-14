@@ -225,7 +225,7 @@ Rules that keep the loop honest:
 
 Decided by the owner on 9 October 2026: CI runs Docker in Docker. The forgectl CI command is `bash scripts/ci-gates.sh ci`, set by `ci-switch-to-ci-mode`. It landed in two steps, because forgectl reads the CI definition from trunk ("Config on trunk first" in section 5). `ci-runs-integration-tests` put the `nested_containers` capability, the `ci-images` cache, the Docker-in-Docker image, and the `ci` mode on trunk. `ci-switch-to-ci-mode` then switched the command from `fast` to `ci`.
 
-`scripts/ci-gates.sh fast` runs lints, doc checks, formatting, clippy, and `cargo check`. It also runs the self-tests of its own check scripts, and `tests/install-selftest.sh` for `install.sh`. It runs no cargo test. CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only, so they cover no test at all. Integration tests then ran only on the developer's host.
+`scripts/ci-gates.sh fast` runs lints, doc checks, formatting, and clippy. Clippy type-checks every target, so no separate `cargo check` runs. It also runs the self-tests of its own check scripts, and `tests/install-selftest.sh` for `install.sh`. It runs no cargo test. CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only, so they cover no test at all. Integration tests then ran only on the developer's host.
 
 The `ci` command runs everything `fast` runs, then:
 
@@ -275,7 +275,9 @@ The docs profile runs `bash scripts/ci-gates.sh docs`:
 - The tests whose code embeds a document with `include_str!`. `cargo test -p melt-cli` covers Melt's conformance ledger and its pull request template. Platform's vendor guard covers `platform/docs/billing.md`. The step fails when the set of Rust files that embed a document changes. A new reader must be added to the docs mode first.
 - A test report. `ci/write-test-report.py --checks N` adds the N checks the mode ran to the cargo test counts. Each check counts as collected and as executed. The first local run, on 10 October 2026, counted 18 checks and 70 tests. It reported 88 collected and 88 executed.
 
-The docs profile skips rustfmt, clippy, `cargo check`, and the integration tests. No Rust source changed on such a branch. Those steps would give the same answer as on trunk. `require_test_evidence` still holds. A docs run that writes no report is refused with `ci-report-missing`, the same as a full run.
+The docs profile skips rustfmt, clippy, and the integration tests. No Rust source changed on such a branch. Those steps would give the same answer as on trunk. `require_test_evidence` still holds. A docs run that writes no report is refused with `ci-report-missing`, the same as a full run.
+
+A feature run under `ci` tests the packages its change can reach, not every package. `ci/affected-packages.py` takes the changed packages and everything that depends on them, from `cargo metadata`, with no hand-written list. A test that builds another package itself with `cargo build -p` declares that package under `[package.metadata.ci] builds` in its `Cargo.toml`, and `fast` fails when a test names a package it did not declare. A change that sits in no package selects every package: the lock file, the workspace manifest, `ci/`, `scripts/`, the plan configuration, and any file outside a package that is not a document. A document outside a crate selects the packages that embed documents with `include_str!`. `CI_FULL=1 scripts/ci-gates.sh ci` runs every package. `bash ci/select-packages.sh` prints the choice for the current branch. A run that selects no test package reports its file checks as its evidence, with `write-test-report.py --checks-only`. Every run prints the elapsed seconds of each step and the time of each test binary, so a slow step shows up in the log.
 
 ### Roles
 

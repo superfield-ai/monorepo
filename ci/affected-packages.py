@@ -11,8 +11,18 @@ file outside every package. A document under a package's docs folder is the one 
 that embeds it with include_str!, so it selects the packages that hold those readers, which the `docs` mode of
 scripts/ci-gates.sh already lists.
 
+A test that builds another package itself, with `cargo build -p NAME`, depends on it without a Cargo edge. Such a
+package declares it next to the code, in its Cargo.toml:
+
+  [package.metadata.ci]
+  builds = ["ccsd-core"]
+
+and those names count as dependencies here. `--check-builds` fails when a test or source file names a package after
+`"-p",` that its package neither depends on nor declares, so an undeclared edge cannot hide.
+
 Usage:
   ci/affected-packages.py --metadata META.json --changed FILES.txt --scope NAME[,NAME...] [--readers FILE]
+  ci/affected-packages.py --metadata META.json --check-builds
   ci/affected-packages.py --selftest
 
 --metadata  the output of `cargo metadata --format-version 1` (with dependencies resolved)
@@ -27,7 +37,10 @@ Prints the reasons on stderr.
 import argparse
 import json
 import os
+import re
 import sys
+
+BUILDS_P = re.compile(r'"-p",\s*"([A-Za-z0-9_-]+)"')
 
 
 def owner(pkg_dirs, path):
@@ -55,9 +68,11 @@ def affected(meta, changed, scope, readers):
     # Reverse edges between workspace packages: who depends on whom.
     rdeps = {name: set() for name in pkg_dirs}
     for p in pkgs.values():
-        for dep in p["dependencies"]:
-            if dep["name"] in rdeps and dep["name"] != p["name"]:
-                rdeps[dep["name"]].add(p["name"])
+        edges = [d["name"] for d in p["dependencies"]]
+        edges += (p.get("metadata") or {}).get("ci", {}).get("builds", [])
+        for dep in edges:
+            if dep in rdeps and dep != p["name"]:
+                rdeps[dep].add(p["name"])
 
     reader_pkgs = set()
     for path in readers:
@@ -89,6 +104,33 @@ def affected(meta, changed, scope, readers):
     reasons.append(f"changed packages {sorted(seeds)}")
     reasons.append(f"with reverse dependencies: {len(closure)} packages")
     return sorted(closure & set(scope)), reasons
+
+
+def check_builds(meta):
+    """Packages named after `"-p",` in a package's own Rust files that it does not depend on or declare."""
+    root = meta["workspace_root"]
+    members = set(meta["workspace_members"])
+    bad = []
+    names = {p["name"] for p in meta["packages"] if p["id"] in members}
+    for p in meta["packages"]:
+        if p["id"] not in members:
+            continue
+        pdir = os.path.dirname(p["manifest_path"])
+        known = {d["name"] for d in p["dependencies"]} | set((p.get("metadata") or {}).get("ci", {}).get("builds", []))
+        known.add(p["name"])
+        for base, dirs, files in os.walk(pdir):
+            dirs[:] = [d for d in dirs if d not in ("target", "node_modules", ".git")]
+            if base != pdir and os.path.exists(os.path.join(base, "Cargo.toml")):
+                dirs[:] = []
+                continue
+            for f in files:
+                if not f.endswith(".rs"):
+                    continue
+                path = os.path.join(base, f)
+                for name in BUILDS_P.findall(open(path, encoding="utf-8", errors="replace").read()):
+                    if name in names and name not in known:
+                        bad.append(f"{os.path.relpath(path, root)} builds {name}, which {p['name']} does not declare")
+    return bad
 
 
 def selftest():
@@ -134,6 +176,11 @@ def selftest():
     assert run(["docs/engineering-strategy.md"]) == ["docsreader"]
     # A document under ci/ is not a harmless document.
     assert run(["ci/README.md"]) is None
+    # A package that builds another one in its tests, declared in its metadata, is reached by that package's changes.
+    meta2 = json.loads(json.dumps(meta))
+    meta2["packages"][3]["metadata"] = {"ci": {"builds": ["leaf"]}}
+    got, _ = affected(meta2, ["crates/leaf/src/lib.rs"], scope, readers)
+    assert got == ["mid", "other", "top"], got
     # Defeat: a leaf change must not be dropped because the changed package is outside the scope.
     assert run(["crates/leaf/src/lib.rs"]) != []
     print("affected-packages selftest: ok")
@@ -146,10 +193,16 @@ def main():
     ap.add_argument("--scope")
     ap.add_argument("--readers")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--check-builds", action="store_true")
     a = ap.parse_args()
     if a.selftest:
         selftest()
         return
+    if a.check_builds:
+        bad = check_builds(json.load(open(a.metadata)))
+        for b in bad:
+            print(b, file=sys.stderr)
+        sys.exit(1 if bad else 0)
     if not (a.metadata and a.changed and a.scope):
         ap.error("--metadata, --changed and --scope are required")
     meta = json.load(open(a.metadata))

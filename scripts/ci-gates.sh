@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
-#   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and cargo check, plus the tests that read documents
+#   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, melt check (default)
+#   scripts/ci-gates.sh docs   fast without rustfmt and clippy, plus the tests that read documents
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
 #
@@ -32,8 +32,8 @@
 #
 # `docs` is the command of the `docs` CI profile in `.forgectl.yaml`. forgectl
 # runs it instead of `ci` when every path a branch changes is a document. It
-# runs every file check `fast` runs, and melt check. It skips rustfmt, clippy,
-# and cargo check, because no Rust source changed. It also runs the tests whose
+# runs every file check `fast` runs, and melt check. It skips rustfmt and clippy,
+# because no Rust source changed. It also runs the tests whose
 # code embeds a document, and fails if that set of readers changes. Its report
 # counts the checks it ran plus the tests it executed.
 set -euo pipefail
@@ -136,8 +136,16 @@ if [ "$mode" != "docs" ]; then
   step "clippy"
   cargo clippy --workspace --all-targets -- -D warnings
 
-  step "cargo check"
-  cargo check --workspace --all-targets
+  # No separate `cargo check`: clippy --all-targets type-checks the same targets with the same features, so a check
+  # after it compiled nothing new and took 9 to 11 seconds to say so.
+
+  step "test build edges"
+  # A test that runs `cargo build -p NAME` depends on NAME without a Cargo edge. The package declares it under
+  # [package.metadata.ci] builds, and the affected-packages choice (ci/select-packages.sh) reads that.
+  python3 ci/affected-packages.py --selftest
+  cargo metadata --format-version 1 >"${TMPDIR:-$HOME/tmp}/ci-metadata.json"
+  python3 ci/affected-packages.py --metadata "${TMPDIR:-$HOME/tmp}/ci-metadata.json" --check-builds
+  rm -f "${TMPDIR:-$HOME/tmp}/ci-metadata.json"
 fi
 
 step "seccomp profile"
