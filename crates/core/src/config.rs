@@ -431,6 +431,10 @@ pub struct CiSection {
     /// supply for it, the same rule the agent sandbox's `docker_args` follows.
     #[serde(default)]
     pub docker_args: Vec<String>,
+    /// `rustc-cache-provided-by-forgectl`: mount the forge-rustc-cache installed
+    /// next to forgectl into the CI container (`forge_ci::rustc_cache`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rustc_cache: bool,
     /// Whether `check_merge_ready` blocks a feature whose test-execution
     /// evidence is unknown (`ci_tests_collected == 0`) — see
     /// [`crate::Config::ci_require_test_evidence`].
@@ -1060,6 +1064,10 @@ pub struct Config {
     /// [`CiSection::require_test_evidence`]. Project-only — there is no
     /// environment-variable layer for it, the same as `required_checks`.
     pub ci_require_test_evidence: Resolved<bool>,
+    pub ci_rustc_cache: Resolved<bool>,
+    /// Where to look for forge-rustc-cache instead of forgectl's own
+    /// directory. Not a config key: a seam for tests only.
+    pub rustc_cache_bin_dir: Option<PathBuf>,
     pub ci_max_concurrent: Resolved<Option<usize>>,
     pub ci_cpu_headroom: Resolved<f64>,
     pub ci_memory_headroom: Resolved<f64>,
@@ -1142,6 +1150,8 @@ impl Default for Config {
             ci_env: Resolved::default_of(Vec::new()),
             ci_docker_args: Resolved::default_of(Vec::new()),
             ci_require_test_evidence: Resolved::default_of(false),
+            ci_rustc_cache: Resolved::default_of(false),
+            rustc_cache_bin_dir: None,
             ci_max_concurrent: Resolved::default_of(None),
             ci_cpu_headroom: Resolved::default_of(0.25),
             ci_memory_headroom: Resolved::default_of(0.25),
@@ -1661,6 +1671,12 @@ fn apply_project(config: &mut Config, project: &ProjectConfig, root: Option<&Pat
     // default rather than overridden it.
     if project.ci.require_test_evidence {
         config.ci_require_test_evidence = Resolved {
+            value: true,
+            layer: Layer::Project,
+        };
+    }
+    if project.ci.rustc_cache {
+        config.ci_rustc_cache = Resolved {
             value: true,
             layer: Layer::Project,
         };

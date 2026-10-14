@@ -14,3 +14,11 @@ RUST_MIN_STACK = "16777216"
 # release. `scripts/check-release.sh` reports which of them differ from trunk.
 [alias]
 release-all = "build --release -p forgectl -p workctl -p forge-flowd"
+
+# `rustc-cache-provided-by-forgectl`: the content-addressed rustc wrapper that
+# `ci.rustc_cache: true` mounts into CI containers. Static glibc
+# (`+crt-static`), so one host build runs in any image whatever its libc. The
+# explicit `--target` keeps the flag off build scripts, and puts the binary
+# at target/x86_64-unknown-linux-gnu/release/forge-rustc-cache, which
+# scripts/check-release.sh and scripts/install-release.sh read.
+release-rustc-cache = ["build", "--release", "--locked", "-p", "forge-rustc-cache", "--target", "x86_64-unknown-linux-gnu", "--config", "target.x86_64-unknown-linux-gnu.rustflags=['-C', 'target-feature=+crt-static']"]
