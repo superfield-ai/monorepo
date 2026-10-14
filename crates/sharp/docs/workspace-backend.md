@@ -187,7 +187,7 @@ create table claim (
 
 The cursor is the largest `id` seen. `bigserial` ids can commit out of order under concurrency, so a poll re-reads a short window behind its cursor and deduplicates by `(agent, seq)`. That is the at-least-once rule of §3.2.
 
-The client is the Postgres wire protocol crate the monorepo already bought, `postgres-protocol`, under a thin layer inside Sharp. `sqlx` is refused by `docs/engineering-strategy.md` §3. Sharp does not import `melt-pg`, because `git-backed-design.md` §2.2 forbids sibling-crate imports (§9 item 1).
+The client is the Postgres wire protocol crate the monorepo already bought, `postgres-protocol`, under a thin layer inside Sharp. `sqlx` is refused by `docs/engineering-strategy.md` §3. Owner decision, 2026-10-14: Sharp does not import `melt-pg`. Sharp is a foundational component and imports no Superfield crate (`git-backed-design.md` §2.2). It does use the same `postgres-protocol` version `melt-pg` uses, through a shared workspace pin, because Sharp uses the same third-party dependencies as the rest of Superfield.
 
 ## 6. Choosing a backend
 
@@ -238,7 +238,8 @@ One conformance suite runs every test against both backends. A test that passes 
 
 Settled: which side is truth when someone pushes a member trunk directly. The member trunk is. The workspace is advisory (§1).
 
-1. **Whether the Postgres layer reuses `melt-pg`.** Reuse would break `git-backed-design.md` §2.2. Default: Sharp keeps its own thin layer over `postgres-protocol`. An owner exception to §2.2 would remove the duplication.
-2. **Whether events carry symbol names in clear text.** They leak private paths to every reader of the workspace. Default: clear text, one workspace per trust domain. Hashed symbol names would hide them at the cost of readable events.
-3. **Whether `wip` commits are pushed to members on every changeset.** Default: only at changeset boundaries, and only when the task declares a member others are reading.
-4. **The grace period and batch interval.** Defaults: 30 seconds and 5 seconds, until the latency test gives numbers.
+Settled: whether the Postgres layer reuses `melt-pg`. It does not. Sharp keeps its own thin layer over the same `postgres-protocol` version (§5).
+
+1. **Whether events carry symbol names in clear text.** They leak private paths to every reader of the workspace. Default: clear text, one workspace per trust domain. Hashed symbol names would hide them at the cost of readable events.
+2. **Whether `wip` commits are pushed to members on every changeset.** Default: only at changeset boundaries, and only when the task declares a member others are reading.
+3. **The grace period and batch interval.** Defaults: 30 seconds and 5 seconds, until the latency test gives numbers.
