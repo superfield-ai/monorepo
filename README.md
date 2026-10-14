@@ -28,3 +28,7 @@ The planned runtime will serve OpenCode through an OpenAI-compatible Chat Comple
 ## Existing tools
 
 `generate_graph.py`, `generate_changelog.py`, `validate_rules.py`, and `export_rule_records.py` support the current rule catalog and its source export. The `web/` directory contains a rule graph viewer. Labeled dataset, model, and agent runtime workflows will be added as the plan progresses.
+
+## CI
+
+CI runs through forgectl and flowd only. `.forgectl.yaml` names the command (`ci/gates.sh`): rule validation, the retired terms tests, and the graph drift check, in a python-only image run as a non-root uid with no nested containers. There are no GitHub Actions.
