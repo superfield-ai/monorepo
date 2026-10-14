@@ -77,6 +77,7 @@ pub fn write_job_evidence_result(
             selection: Vec::new(),
             profile: None,
             job_evidence: Some(evidence),
+            sandbox: None,
         },
     )?;
     Ok(true)

@@ -147,6 +147,10 @@ pub struct RunCost {
     /// both components above are known; an unconfined run has no container
     /// layer, so its worktree reading is the total.
     pub disk_bytes: Option<u64>,
+    /// The backend and the uid/gid the job ran under
+    /// (`flowd-ci-sandbox-without-docker`). `None` for an unconfined run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<forge_core::ci_backend::SandboxRecord>,
 }
 
 pub struct RunOutput {
@@ -293,6 +297,7 @@ pub fn run_commands_env(
         peak_memory_bytes: Some(0),
         disk_bytes: Some(0),
         cleaned_up: None,
+        sandbox: None,
     };
 
     if commands.is_empty() {
@@ -331,6 +336,9 @@ pub fn run_commands_env(
             command_cost.peak_memory_bytes,
         );
         container_cost.disk_bytes = add_known(container_cost.disk_bytes, command_cost.disk_bytes);
+        if command_cost.sandbox.is_some() {
+            container_cost.sandbox = command_cost.sandbox.clone();
+        }
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
         if !result.exit_ok {
@@ -424,6 +432,7 @@ fn finish_cost(
         container_disk_bytes: confined.then_some(container_cost.disk_bytes).flatten(),
         disk_bytes,
         cache_partitions: Vec::new(),
+        sandbox: confined.then(|| container_cost.sandbox.clone()).flatten(),
     }
 }
 
@@ -466,6 +475,7 @@ struct ContainerCost {
     peak_memory_bytes: Option<u64>,
     disk_bytes: Option<u64>,
     cleaned_up: Option<bool>,
+    sandbox: Option<forge_core::ci_backend::SandboxRecord>,
 }
 
 fn unique_cost_path(dir: &Path, kind: &str) -> PathBuf {
@@ -628,6 +638,7 @@ fn read_container_cost(path: &Path) -> ContainerCost {
         peak_memory_bytes: field("peak_memory_bytes"),
         disk_bytes: None,
         cleaned_up: None,
+        sandbox: None,
     }
 }
 
@@ -758,19 +769,17 @@ fn run_confined(
         Err(_) => cache::EphemeralDirs::default(),
     };
     let cfg = &cfg;
-    match forge_sandbox::confine_retained_in(
-        cfg,
-        &workdir,
-        &mount,
-        &git_mounts,
-        &run_label,
-        "sh",
-        &args,
-    ) {
+    let (confined, tier) =
+        match confine_for_backend(cfg, &workdir, &mount, &git_mounts, &run_label, &args) {
+            Ok((wrapped, tier)) => (Ok(wrapped), Some(tier)),
+            Err(why) => (Err(why), None),
+        };
+    match confined {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let mut result = forge_git::run_in(&program, &argv_refs, None);
             let mut cost = read_container_cost(&report_path);
+            cost.sandbox = tier.map(|t| t.record());
             let ids = container_ids(&format!("label={}", run_label), None);
             if let Some(container_id) = ids.first() {
                 let inspected = forge_git::run_in(
@@ -818,6 +827,85 @@ fn run_confined(
                 ContainerCost::default(),
             )
         }
+    }
+}
+
+/// The confined `sh` invocation for one CI command, and the tier it runs as.
+///
+/// A project that declared `ci.sandbox`/`ci.require` goes through
+/// `forge_sandbox::backend` (`flowd-ci-sandbox-without-docker`): the one
+/// declared backend is probed, never a later one, and the argv is the
+/// unprivileged read-only one. A project that declared neither keeps the
+/// pre-backend argv, and records docker with the uid it starts as: the
+/// mounted directory's owner, or 0 for a `nested_containers` run, whose
+/// image starts as root.
+fn confine_for_backend(
+    cfg: &SandboxConfig,
+    workdir: &Path,
+    mount: &forge_sandbox::StableMount,
+    git_mounts: &[String],
+    run_label: &str,
+    args: &[String],
+) -> Result<((String, Vec<String>), forge_sandbox::backend::SandboxTier), String> {
+    use forge_sandbox::backend::{self, CiBackend, SandboxTier};
+    if forge_core::ci_backend::is_declared(&cfg.ci_sandbox, &cfg.ci_require) {
+        let backend = backend::select_backend(&cfg.ci_sandbox, &cfg.ci_require, backend_probe())?;
+        if backend != CiBackend::Docker {
+            return Err(backend::missing_message(backend));
+        }
+        let mut volumes = vec![mount.volume.clone()];
+        volumes.extend(git_mounts.iter().cloned());
+        let (wrapper, tier) = backend::ci_docker_argv(
+            cfg,
+            workdir,
+            &mount.container_dir,
+            &volumes,
+            Some(run_label),
+        )?;
+        return Ok((forge_sandbox::apply_sandbox(&wrapper, "sh", args)?, tier));
+    }
+    let wrapped =
+        forge_sandbox::confine_retained_in(cfg, workdir, mount, git_mounts, run_label, "sh", args)?;
+    let (uid, gid) = if cfg.nested_containers {
+        (0, 0)
+    } else {
+        forge_sandbox::owner_of_path(workdir)?
+    };
+    Ok((
+        wrapped,
+        SandboxTier {
+            backend: CiBackend::Docker,
+            uid,
+            gid,
+        },
+    ))
+}
+
+/// The backend probe [`confine_for_backend`] uses. Tests swap it so a
+/// refusal can be proven without uninstalling docker.
+#[cfg(not(test))]
+fn backend_probe() -> fn(forge_sandbox::backend::CiBackend) -> bool {
+    forge_sandbox::backend::backend_available
+}
+
+#[cfg(test)]
+fn backend_probe() -> fn(forge_sandbox::backend::CiBackend) -> bool {
+    test_probe::current()
+}
+
+#[cfg(test)]
+pub(crate) mod test_probe {
+    use forge_sandbox::backend::CiBackend;
+    use std::cell::Cell;
+    thread_local! {
+        static PROBE: Cell<fn(CiBackend) -> bool> =
+            const { Cell::new(forge_sandbox::backend::backend_available) };
+    }
+    pub(crate) fn current() -> fn(CiBackend) -> bool {
+        PROBE.with(Cell::get)
+    }
+    pub(crate) fn set(probe: fn(CiBackend) -> bool) {
+        PROBE.with(|p| p.set(probe));
     }
 }
 
@@ -1181,6 +1269,8 @@ impl RunExecutor {
 /// reflects flowd's own answer verbatim; nothing here is a locally
 /// re-derived guess (`docs/technical/daemon.md` §2: the grants this used to
 /// check in-process no longer exist in this process at all).
+// One verdict per step of a dry run; the size gap is not on any hot path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum DryRunVerdict {
     /// The step declares no `capabilities`/`secrets`: there was nothing to

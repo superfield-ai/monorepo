@@ -321,6 +321,7 @@
             memory: "512m".into(),
             pids: "64".into(),
             nested_containers: true,
+            ..Default::default()
         };
         db.save(&db_path).unwrap();
 

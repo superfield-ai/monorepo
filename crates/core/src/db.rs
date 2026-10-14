@@ -96,6 +96,17 @@ impl Database {
         &self.config.ci_docker_args.value
     }
 
+    /// `ci.sandbox` (`flowd-ci-sandbox-without-docker`); empty means not
+    /// declared, which keeps the pre-backend path.
+    pub fn ci_sandbox(&self) -> &[String] {
+        &self.config.ci_sandbox.value
+    }
+
+    /// `ci.require`; empty means the first `ci.sandbox` entry.
+    pub fn ci_require(&self) -> &str {
+        &self.config.ci_require.value
+    }
+
     /// Container capabilities the desugared `ci.command` step requests
     /// beyond the default confined sandbox (`ci.capabilities`); empty by
     /// default, which is what keeps a project that has not opted in running

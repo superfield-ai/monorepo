@@ -124,6 +124,7 @@ fn record(store: &Path, ev: Option<forge_flowd_protocol::job_evidence::JobEviden
             selection: Vec::new(),
             profile: None,
             job_evidence: ev,
+            sandbox: None,
         },
     )
     .unwrap();

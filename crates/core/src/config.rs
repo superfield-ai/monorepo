@@ -377,6 +377,15 @@ impl ProjectConfig {
             ));
         }
         capability_names::validate_names(&self.ci.capabilities, file, None)?;
+        if crate::ci_backend::is_declared(&self.ci.sandbox, &self.ci.require) {
+            let at = |why: String| format!("{} {}", file, why);
+            crate::ci_backend::declared_backend(&self.ci.sandbox, &self.ci.require).map_err(at)?;
+            crate::ci_backend::refuse_nested(&self.ci.capabilities).map_err(at)?;
+            for step in &self.ci.workflow {
+                crate::ci_backend::refuse_nested(&step.capabilities).map_err(at)?;
+            }
+            crate::ci_backend::refuse_privileged_args(&self.ci.docker_args).map_err(at)?;
+        }
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {
@@ -636,6 +645,10 @@ pub struct Config {
     pub trunk: Resolved<String>,
     pub ci_command: Resolved<String>,
     pub ci_capabilities: Resolved<Vec<String>>,
+    /// See [`CiSection::sandbox`].
+    pub ci_sandbox: Resolved<Vec<String>>,
+    /// See [`CiSection::require`].
+    pub ci_require: Resolved<String>,
     /// See [`CiSection::cache`].
     pub ci_cache: Resolved<Vec<crate::cache::CacheMount>>,
     /// `ci.profiles` (`ci-docs-only-profile`); empty means no light profile.
@@ -734,6 +747,8 @@ impl Default for Config {
             trunk: Resolved::default_of("main".to_string()),
             ci_command: Resolved::default_of(String::new()),
             ci_capabilities: Resolved::default_of(Vec::new()),
+            ci_sandbox: Resolved::default_of(Vec::new()),
+            ci_require: Resolved::default_of(String::new()),
             ci_cache: Resolved::default_of(Vec::new()),
             ci_profiles: Resolved::default_of(Vec::new()),
             ci_workflow: Resolved::default_of(Vec::new()),

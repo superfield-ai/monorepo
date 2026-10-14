@@ -75,6 +75,7 @@ pub(crate) fn ci_step_record(
         selection: selection.to_vec(),
         profile: profile.map(str::to_string),
         job_evidence: None,
+        sandbox: ci.cost.sandbox.clone(),
     }
 }
 
@@ -369,6 +370,15 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 .to_string(),
         );
     }
+    // `flowd-ci-sandbox-without-docker`: a declared backend is probed, and
+    // only it, before any worktree or log exists.
+    if forge_core::ci_backend::is_declared(db.ci_sandbox(), db.ci_require()) {
+        forge_sandbox::backend::select_backend(
+            db.ci_sandbox(),
+            db.ci_require(),
+            forge_sandbox::backend::backend_available,
+        )?;
+    }
     forge_sandbox::refuse_without_docker()?;
     let resolved_image =
         forge_sandbox::resolve_image_in(&image_spec, worktree.as_deref(), db.ci_docker_args())?;
@@ -376,6 +386,8 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         image: resolved_image.clone(),
         env: db.ci_env_names().to_vec(),
         docker_args: db.ci_docker_args().to_vec(),
+        ci_sandbox: db.ci_sandbox().to_vec(),
+        ci_require: db.ci_require().to_string(),
         ..Default::default()
     };
     // `rustc-cache-provided-by-forgectl`: refused here, before a slot, a log

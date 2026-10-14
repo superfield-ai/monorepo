@@ -1209,6 +1209,16 @@ pub struct SandboxConfig {
     /// own entrypoint.
     #[serde(default)]
     pub nested_containers: bool,
+    /// `ci.sandbox` for a CI run (`flowd-ci-sandbox-without-docker`).
+    /// Empty together with [`SandboxConfig::ci_require`] means the project
+    /// declared no backend, and the pre-backend confined path runs.
+    /// Declared, the run goes through `forge_sandbox::backend`: one probed
+    /// backend, an unprivileged read-only argv, and the tier recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ci_sandbox: Vec<String>,
+    /// `ci.require`; see [`SandboxConfig::ci_sandbox`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ci_require: String,
 }
 
 impl SandboxConfig {

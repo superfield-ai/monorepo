@@ -68,14 +68,18 @@ ci:
 - Later entries record that the project's gate is known to pass there too.
   They are never probed as a fallback. A node uses one of them only when
   `require` names it. (See "Decisions" for the alternative.)
-- Absent `ci.sandbox` means `[docker]`, which is what every project runs
-  today. Nothing changes for a project that does not write the key, except
-  the refusals below.
-- `ci.capabilities: [nested_containers]` is refused at config load once this
-  lands, naming this document. So is `--privileged`, any `--cap-add`, a
-  `--user` of `0` or `root`, a `seccomp=unconfined` or
-  `apparmor=unconfined` security option, and any `-v` whose source ends in
-  `docker.sock`, in `ci.docker_args`.
+- A project that writes neither key keeps the pre-backend path unchanged,
+  `nested_containers` included. Its runs still record `docker` and the uid
+  they start as (0 for a `nested_containers` run). This keeps ctl's own CI
+  passing until `ci-docker-test-lane` moves it over.
+- A project that writes either key is refused at config load
+  (`ProjectConfig::validate`, `crates/core/src/ci_backend.rs`) for
+  `nested_containers` in `ci.capabilities` or any `ci.workflow` step, and
+  for `--privileged`, any `--cap-add`, a `--user` of `0` or `root`, an
+  `unconfined` or `no-new-privileges:false` security option, a
+  `docker.sock` mount, or host pid/ipc/uts/userns in `ci.docker_args`. The
+  same check runs again on the final argv
+  (`forge_sandbox::backend::check_unprivileged_argv`).
 
 ## Selection and probe order
 
@@ -119,7 +123,11 @@ sandbox:
   gid: 1003
 ```
 
-`show-feature` and `check-merge-ready` print it next to `profile=`. A result
+The value travels as `RunCost::sandbox` (`crates/ci/src/exec.rs`), set by
+`confine_for_backend` for each confined command, and is copied into the
+record by `run_ci` (`crates/workflow/src/lib.rs`) and the CI worker
+(`crates/ci/src/worker.rs`). A run flowd executes itself does not fill it
+yet. Printing it in `show-feature` is follow-up work. A result
 with no `sandbox` field predates this feature. It is not evidence of an
 unprivileged run.
 
@@ -212,14 +220,15 @@ host-side lane, run by a developer who has docker, or a docker-backend
 
 ## Migration of existing projects
 
-- No `ci.sandbox` key: treated as `[docker]`. Runs keep working unless they
-  ask for privilege.
-- `ci.capabilities` with `nested_containers`: refused at config load with
-  the privilege message. Known users: this repo (`.forgectl.yaml`) and
-  monorepo (`monorepo/.forgectl.yaml:34`). Both move DB tests to the plain
-  Postgres path and drop the inner dockerd.
+- No `ci.sandbox` or `ci.require` key: the old path, unchanged. A project
+  migrates by adding `sandbox: [docker]`.
+- Adding the key with `nested_containers` still declared: refused at config
+  load with the privilege message. Known users: this repo (`.forgectl.yaml`,
+  moved by `ci-docker-test-lane`) and monorepo
+  (`monorepo/.forgectl.yaml:34`). Both move DB tests to the plain Postgres
+  path and drop the inner dockerd.
 - `--privileged` in `ci.docker_args`: refused the same way.
-- A CI image whose entrypoint expects root: it now starts as the workspace
+- A declared CI image whose entrypoint expects root: it now starts as the workspace
   owner. An image that must write outside the bind mounts and `/tmp` fails
   on the read-only root. Fix by a `ci.cache` mount or a `--tmpfs` in
   `docker_args`.
@@ -263,10 +272,12 @@ this feature removes. They are rewritten when the code lands.
 
 ## Decisions
 
-1. List semantics. Recommended: strict, as above. Later entries are never
-   used unless `require` names them. Alternative: a node-local operator key
-   chooses among listed backends. Both keep one backend per run.
-2. ctl's own lost coverage. Recommended: accept it now, and file a host-side
-   docker test lane as its own feature.
-3. `--read-only` root by default. Recommended: yes, with `--tmpfs /tmp`,
-   since the demo proved it.
+Decided on 2026-10-14:
+
+1. List semantics are strict. Later entries are never used unless
+   `require` names them.
+2. ctl's lost coverage is accepted. `ci-docker-test-lane` moves ctl's own
+   CI and handles the docker-gated tests.
+3. A read-only root plus a writable scratch tmpfs is the default.
+4. "Pinned toolchain per run" became "CI image pinned by digest". That is
+   not built here.

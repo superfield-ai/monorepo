@@ -108,6 +108,7 @@ fn put_result(store: &std::path::Path, cfg: &Config, step: &str, rc: Option<Exec
             selection: Vec::new(),
             profile: None,
             job_evidence: None,
+            sandbox: None,
         },
     )
     .unwrap();

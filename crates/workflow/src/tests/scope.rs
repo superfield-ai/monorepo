@@ -79,6 +79,7 @@ fn record_selection(db: &Database, store: &Path, selection: Vec<forge_core::ci_q
         selection,
         profile: None,
         job_evidence: None,
+        sandbox: None,
     };
     forge_core::plan::results::write_step_result(store, &record).expect("write result");
 }
