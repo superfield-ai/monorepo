@@ -117,18 +117,38 @@ fn age(p: &Path) -> Option<Duration> {
     SystemTime::now().duration_since(m).ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only pause point: runs once, after the first file of an evicted
+    /// entry is removed, so a test can act as a reader at exactly the moment
+    /// an in-place delete would leave a partial entry behind.
+    static AFTER_FIRST_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn remove_tree(dir: &Path) {
-    // Store files are read-only; on unix the directory's mode is what
-    // matters for removal, but restore write permission for other systems.
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            if let Ok(m) = e.metadata() {
-                let mut perm = m.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perm.set_readonly(false);
-                let _ = std::fs::set_permissions(e.path(), perm);
+    // File by file, in name order, so the pause point above is deterministic.
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    for (i, f) in files.iter().enumerate() {
+        // Store files are read-only; on unix the directory's mode is what
+        // matters for removal, but restore write permission for other systems.
+        if let Ok(m) = std::fs::metadata(f) {
+            let mut perm = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(f, perm);
+        }
+        let _ = std::fs::remove_file(f);
+        #[cfg(test)]
+        if i == 0 {
+            if let Some(hook) = AFTER_FIRST_REMOVE.with(|h| h.borrow_mut().take()) {
+                hook();
             }
         }
+        let _ = i;
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -225,6 +245,59 @@ mod tests {
             rustc_version: "v".into(),
         };
         store.insert(key, &out, &meta).unwrap();
+    }
+
+    /// Deterministic reader/evictor interleaving. The reader has found the
+    /// entry (lookup done, about to read its files); the evictor is paused
+    /// right after removing the entry's first file. A reader must then get
+    /// every output or none: never some. An in-place delete leaves the entry
+    /// directory in `entries/` with a file missing, which this refuses.
+    #[test]
+    fn a_reader_paused_mid_eviction_sees_all_of_an_entry_or_none() {
+        let d = scratch("pause");
+        let store = Store::new(&d.join("s"));
+        let out = d.join("out-two");
+        std::fs::create_dir_all(&out).unwrap();
+        // `a.rlib` sorts before `meta.json` and `b.rmeta`: removed first.
+        std::fs::write(out.join("a.rlib"), b"A").unwrap();
+        std::fs::write(out.join("b.rmeta"), b"B").unwrap();
+        let meta = Meta {
+            crate_name: "two".into(),
+            outputs: vec!["a.rlib".into(), "b.rmeta".into()],
+            stderr: String::new(),
+            stdout: String::new(),
+            rustc_version: "v".into(),
+        };
+        let key = "ee55000000";
+        store.insert(key, &out, &meta).unwrap();
+        // The reader: lookup now, read the files at the pause point.
+        let (meta, entry) = store.lookup(key).expect("entry present");
+        let seen = std::rc::Rc::new(std::cell::Cell::new(usize::MAX));
+        let (seen2, read_dir) = (seen.clone(), d.join("reader"));
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ran2 = ran.clone();
+        AFTER_FIRST_REMOVE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                ran2.set(true);
+                std::fs::create_dir_all(&read_dir).unwrap();
+                let ok = meta
+                    .outputs
+                    .iter()
+                    .filter(|o| crate::store::restore(&entry, o, &read_dir).is_ok())
+                    .count();
+                seen2.set(ok);
+            }))
+        });
+        let r = evict(store.root(), 0);
+        assert_eq!(r.removed, 1);
+        assert!(ran.get(), "the pause point never ran");
+        let ok = seen.get();
+        assert!(
+            ok == 0 || ok == 2,
+            "the reader saw a partial entry: {ok} of 2 outputs restorable mid-eviction"
+        );
+        assert!(store.lookup(key).is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
