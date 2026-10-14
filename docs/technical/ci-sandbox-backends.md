@@ -1,0 +1,272 @@
+# CI sandbox backends: docker first, fastenv later, never root
+
+Status: design (`flowd-ci-sandbox-without-docker`, phase 1). Line references
+are to this tree at `2f9efed` unless another repository is named. Blueprint
+references are to `~/superfield/blueprint` main at `9caccad`. fastenv
+references are to `~/superfield/monorepo` at `646b56b`.
+
+## The rule
+
+Decided by the user on 2026-10-14:
+
+- CI jobs and superfield tooling never run as root.
+- CI isolation comes from exactly one declared backend: `docker` or
+  `fastenv`. The two are mutually exclusive per run.
+- Inside the backend the job runs as an unprivileged uid, with every
+  capability dropped and `no-new-privileges` set. There is no `--privileged`
+  and no nested container, ever.
+- The host-side privilege of the backend (the docker daemon, or a fastenv
+  service) is set up once by an admin. It is the isolation provider, not the
+  job.
+- Landlock, seccomp, `no_new_privs` and a delegated cgroup may be applied
+  inside a job for hygiene. They are never an isolation tier, and no config
+  value can select them as one.
+- Postgres for DB tests runs as a plain process inside the job (monorepo
+  `melt-testpg-unprivileged`, rev `6645a1d`). Postgres refuses uid 0, so it
+  needs the opposite of root. No test has a remaining reason to start a
+  nested container.
+
+## What is true today
+
+- Every CI step is a `docker run` built in one place,
+  `docker_argv_with_lifecycle_in` (`crates/sandbox/src/lib.rs:497-703`).
+- The default run is already least-privilege: `--cap-drop=ALL`
+  (`lib.rs:586`), `--security-opt=no-new-privileges` (`lib.rs:595-602`),
+  `--user <owner uid>:<gid>` (`lib.rs:629-632`), `--network=none` unless
+  granted (`lib.rs:531-533`), and no `docker.sock` mount (`lib.rs:40-47`).
+- The `nested_containers` capability undoes all three hardening defaults:
+  `--privileged` instead of `--cap-drop=ALL` (`lib.rs:583-584`), no
+  `no-new-privileges` (`lib.rs:595`), and no `--user`, so the container
+  starts as root (`lib.rs:616-628`). It also forwards
+  `FORGE_NESTED_CONTAINERS=1` (`lib.rs:669-672`).
+- An operator can reach the same place by hand: a `--privileged` in
+  `docker_args` already suppresses `--cap-drop=ALL` (`lib.rs:582`, test at
+  `lib.rs:1413`).
+- Availability is one probe, `docker_available` (`lib.rs:308-310`), used by
+  flowd (`crates/flowd/src/execution.rs:248`, refusal at `:1072-1078`).
+- The run record, `StepResultFile` (`crates/core/src/plan/results.rs:123-160`),
+  names the image and the profile. It names neither the backend nor the uid.
+
+## Config schema
+
+Two new keys in the `ci:` section of `.forgectl.yaml`
+(`crates/core/src/config.rs:366`, key inventory
+`crates/core/src/config_keys.rs:66-90`):
+
+```yaml
+ci:
+  sandbox: [docker]      # ordered; names from {docker, fastenv}
+  require: docker        # optional; must be listed in `sandbox`
+```
+
+- `sandbox` is an ordered list of backend names. Unknown names, an empty
+  list and a duplicate are refused at config load, like a capability typo is
+  (`crates/core/src/capability_names.rs:52-70`).
+- `require` pins the backend. When it is absent the first entry is
+  required. So every run has exactly one backend, chosen from the committed
+  file, never from what the host happens to have.
+- Later entries record that the project's gate is known to pass there too.
+  They are never probed as a fallback. A node uses one of them only when
+  `require` names it. (See "Decisions" for the alternative.)
+- Absent `ci.sandbox` means `[docker]`, which is what every project runs
+  today. Nothing changes for a project that does not write the key, except
+  the refusals below.
+- `ci.capabilities: [nested_containers]` is refused at config load once this
+  lands, naming this document. So is `--privileged`, any `--cap-add`, a
+  `--user` of `0` or `root`, a `seccomp=unconfined` or
+  `apparmor=unconfined` security option, and any `-v` whose source ends in
+  `docker.sock`, in `ci.docker_args`.
+
+## Selection and probe order
+
+1. Read `require`, else `sandbox[0]`. That is the backend.
+2. Probe that backend only. `docker` is `docker_available()`
+   (`lib.rs:308`). `fastenv` is a probe of the fastenv service socket (below).
+3. Probe fails: refuse the run before a slot, worktree or log exists. Do not
+   probe the next entry. Do not run on the host.
+4. Probe succeeds: build the backend's argv, check it against the
+   unprivileged invariants (below), then run.
+5. Record the backend and the job uid in the run record.
+
+## Refusal messages
+
+Each refusal names the backend, what was missing, and the one-time admin
+setup. Exact text:
+
+- docker missing:
+  `CI sandbox 'docker' is required by ci.sandbox in .forgectl.yaml, and 'docker version' did not answer on this host. An admin sets this up once: install Docker Engine, start the daemon, and add the flowd user to the 'docker' group. There is no fallback to another backend or to the host.`
+- fastenv missing:
+  `CI sandbox 'fastenv' is required by ci.sandbox in .forgectl.yaml, and no fastenv service answered. fastenv forks need CAP_SYS_ADMIN for the overlay mount (monorepo crates/fastenv/src/fork.rs:69), so an admin must install the fastenv host service once. That service does not exist yet. There is no fallback to another backend or to the host.`
+- privilege requested:
+  `CI sandbox refuses '<flag>': a CI job runs as an unprivileged uid with --cap-drop=ALL and no-new-privileges. Privileged and nested containers are not allowed (docs/technical/ci-sandbox-backends.md).`
+- root job:
+  `CI sandbox refuses to run the job as uid 0: the mounted workspace <path> is owned by root. Run CI from a checkout owned by an ordinary user.`
+- unknown backend:
+  `ci.sandbox names '<name>', which is not a CI backend. Known: docker, fastenv.`
+- require not listed:
+  `ci.require is '<name>', which ci.sandbox does not list.`
+
+## Run-record field
+
+`StepResultFile` gains one optional field, left out when absent so every
+existing result reads and writes byte-identically (the pattern of `profile`,
+`results.rs:146-150`):
+
+```yaml
+sandbox:
+  backend: docker
+  uid: 1003
+  gid: 1003
+```
+
+`show-feature` and `check-merge-ready` print it next to `profile=`. A result
+with no `sandbox` field predates this feature. It is not evidence of an
+unprivileged run.
+
+## The docker backend's exact argv
+
+For a CI step, with workspace `<ws>` owned by `<uid>:<gid>`:
+
+```
+docker run --rm -i
+  -v <ws>:/workspace [-v <cache host>:<cache path> ...]
+  -w /workspace
+  --network=none                       # or the granted egress network
+  --cpus=<n> --memory=<m> --memory-swap=<m> --pids-limit=<p>
+  --cap-drop=ALL
+  --security-opt=no-new-privileges
+  --user <uid>:<gid>
+  --read-only
+  --tmpfs /tmp:rw,exec,size=2g
+  -e HOME=/tmp [-e NAME ...] [operator docker_args]
+  <image> <cmd>
+```
+
+- Everything up to `--user` is today's default path (`lib.rs:511-638`), with
+  the `nested_containers` branches gone.
+- `--read-only` and the `/tmp` tmpfs are new. They match the demo's proven
+  shape: `melt-demo-ops-dash` `docs/ci-container.md` at `1b0d24f` ran the
+  full demo gate as uid 1003, `--cap-drop=ALL`, `no-new-privileges`,
+  read-only root, and `--network none` for DB tests (315 passed, exit 0).
+  Writable paths are the bind mounts and `/tmp`. A project needing more
+  writable space declares a `ci.cache` mount, which is already a bind mount.
+- The builder checks its own output before returning: it refuses if the
+  argv holds `--privileged`, a `--cap-add`, a root `--user`, a `docker.sock`
+  mount, or lacks `--cap-drop=ALL` or `no-new-privileges`. That check runs
+  after operator `docker_args` are merged, so an operator flag cannot undo it.
+- The docker daemon holds root on the host. That is the one allowed admin
+  dependency. The job's own processes never hold it.
+
+## The fastenv tier
+
+fastenv cannot be a backend yet. Its fork mounts overlayfs in the host
+namespace and documents `Requires CAP_SYS_ADMIN (overlayfs mount)`
+(monorepo `crates/fastenv/src/fork.rs:69`, `fork_base` at `:70-75`). Its exec
+spawns `crun` with no user namespace. An unprivileged flowd measured here
+got `overlayfs mount failed ... Operation not permitted`
+(`docs/technical/ci-isolation-backends.md:108-110`).
+
+What a fastenv tier needs, none of which exists:
+
+- A fastenv host service, installed once by an admin, holding
+  `CAP_SYS_ADMIN`, reached over a socket by the unprivileged flowd. This is
+  the fastenv analogue of the docker daemon.
+- Host bind mounts for the workspace and caches
+  (`ci-isolation-backends.md:126`, `exec.rs:42-49` in fastenv).
+- A non-root uid for the job inside the fork, with all capabilities dropped.
+- A run id on each fork so flowd reconcile can reap it
+  (`ci-isolation-backends.md:127`).
+
+Until then `fastenv` is a valid config name whose probe always fails, with
+the refusal above. The schema is stable for when the service lands (the
+monorepo `fastenv-design` group).
+
+## What removing `nested_containers` costs ctl's own CI
+
+`.forgectl.yaml` declares `capabilities: ['network', 'nested_containers']`.
+The CI image runs an inner `dockerd` as root when granted
+(`ci/docker-entrypoint.sh:68`), and keeps the command at root
+(`ci/Dockerfile:32`, `FORGE_CI_KEEP_ROOT=1`). Removing it costs:
+
+- 65 call sites gate a test on `docker_available()`, across 16 files
+  (largest: `crates/ci/src/exec_tests.rs` 12, `crates/flowd/src/spawn.rs`
+  11, `crates/flowd/src/server/tests.rs` 11,
+  `crates/flowd/tests/network_egress_self_provisioning.rs` 5,
+  `crates/ci/src/workflow_tests.rs` 5, `tests/ci_restore_ownership.rs` 4,
+  `crates/flowd/src/reconcile.rs` 4). Without an inner daemon each one
+  prints why and returns. They still pass, but they stop testing anything in
+  CI. They run only on a host where the developer has docker.
+- The 5 protected-install tests (`crates/flowd/tests/protected_install_container.rs`)
+  need root to create system users and skip outside a root container
+  (`:1-10`). They stop running in CI entirely.
+- `nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine`
+  (`crates/ci/src/exec_tests.rs:1179`) tests a feature that is removed. It
+  becomes a refusal test.
+- `ci/docker-entrypoint.sh` and `ci/restore-ownership.sh` lose their reason to
+  exist. `ci/Dockerfile` drops `dockerd`, `iptables` and
+  `FORGE_CI_KEEP_ROOT`.
+
+So ctl's CI verdict will cover less than it does today. Those tests need a
+host-side lane, run by a developer who has docker, or a docker-backend
+"service container" design. That is a separate feature, not this one.
+
+## Migration of existing projects
+
+- No `ci.sandbox` key: treated as `[docker]`. Runs keep working unless they
+  ask for privilege.
+- `ci.capabilities` with `nested_containers`: refused at config load with
+  the privilege message. Known users: this repo (`.forgectl.yaml`) and
+  monorepo (`monorepo/.forgectl.yaml:34`). Both move DB tests to the plain
+  Postgres path and drop the inner dockerd.
+- `--privileged` in `ci.docker_args`: refused the same way.
+- A CI image whose entrypoint expects root: it now starts as the workspace
+  owner. An image that must write outside the bind mounts and `/tmp` fails
+  on the read-only root. Fix by a `ci.cache` mount or a `--tmpfs` in
+  `docker_args`.
+- The node-side `capability_grants` entry for `nested_containers` in
+  `~/.config/flowd/config.yaml` becomes dead. flowd warns once and ignores it.
+- Old run records have no `sandbox` field and say nothing about the tier.
+
+## Blueprint conflict, and the carve-out
+
+Before blueprint `ffee0fc` (2026-10-13, "Clarify unprivileged tooling:
+zero-admin dev, CI only in a declared backend"), the rules forbade this
+design. `ffee0fc~1:rules/blueprints/arch.yaml:216` required "no membership
+in the docker group", and `ffee0fc~1:rules/implementations/rs/env-rs.yaml:180`
+said tooling never needs "docker group membership".
+
+Proposed carve-out wording: "Tooling runs unprivileged. CI isolation is
+provided by a declared backend, docker or fastenv, whose host-side privilege
+an admin sets up once. That is the one allowed admin dependency, and it is
+for CI only. Jobs run as an unprivileged uid inside the backend. Privileged
+and nested containers are forbidden."
+
+That wording has already landed. Blueprint main now says it in ARCH-P-006
+(`rules/blueprints/arch.yaml:207-232`, the lines from "CI jobs never run as
+root either" through "nested containers are forbidden") and in
+IMPL-ENV-RS-015 (`rules/implementations/rs/env-rs.yaml:166-185`, "A CI job
+declares its backend, docker or fastenv ... never requests a privileged or
+nested container"). This design follows it. The remaining conflicts are in
+this repo: `docs/technical/universal-isolation.md` "Nested containers"
+(`:343`) and "Root inside a CI container" (`:730-746`) describe the opt-in
+this feature removes. They are rewritten when the code lands.
+
+## Acceptance criteria this does not meet yet
+
+- "The toolchain is a pinned, verified download cached per run": with the
+  docker backend the toolchain is the pinned CI image, built from a
+  committed Dockerfile and content-tagged (`lib.rs:398-400`). That is
+  pinned, not downloaded per run. Separate work.
+- The spec's test plan ("docker absent from PATH", "drop the Landlock
+  ruleset") describes the retired Landlock design. It is replaced by tests
+  of the refusals and the argv invariants.
+
+## Decisions
+
+1. List semantics. Recommended: strict, as above. Later entries are never
+   used unless `require` names them. Alternative: a node-local operator key
+   chooses among listed backends. Both keep one backend per run.
+2. ctl's own lost coverage. Recommended: accept it now, and file a host-side
+   docker test lane as its own feature.
+3. `--read-only` root by default. Recommended: yes, with `--tmpfs /tmp`,
+   since the demo proved it.
