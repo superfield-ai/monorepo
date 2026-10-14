@@ -465,3 +465,14 @@ entries:
     - ARCH-P-006
     - ENV-C-029
     - IMPL-ENV-RS-015
+- version: 27
+  date: '2026-10-14'
+  changes:
+  - action: modified
+    summary: 5 rules modified
+    rules:
+    - ARCH-P-006
+    - ENV-C-016
+    - ENV-C-029
+    - ENV-D-003
+    - IMPL-ENV-RS-015

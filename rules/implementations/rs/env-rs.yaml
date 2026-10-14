@@ -171,15 +171,19 @@ rules:
       Rust tooling resolves config, state, cache, and log directories from XDG_CONFIG_HOME,
       XDG_STATE_HOME, XDG_CACHE_HOME, and their HOME fallbacks, under a superfield
       subdirectory. It never writes to /etc, /var, or /run unless a root opt-in is set.
-      Isolation uses the unprivileged baseline of ARCH-P-006: prctl no_new_privs, a seccomp
-      filter, Landlock rulesets for files and network, and the user's delegated cgroup subtree
-      for limits. A daemon runs as a systemd --user unit when one is available and as a plain
-      background process otherwise. User namespaces are an optional tier: the code attempts
-      one, treats EPERM as normal, and falls back to the baseline without a warning that
-      blocks work. It never calls sudo, never needs newuidmap, subuid ranges, an LSM profile
-      change, or docker group membership. A root or admin opt-in is a flag or setting such as
-      --allow-root=<reason>. It refuses to run without a reason and prints the reason in its
-      startup log. Check for ENV-C-029.
+      Developer and test isolation uses the unprivileged baseline of ARCH-P-006: prctl
+      no_new_privs, a seccomp filter, Landlock rulesets for files and network, and the user's
+      delegated cgroup subtree for limits. Landlock alone is a dev confinement aid and is
+      never declared as the CI isolation model. A daemon runs as a systemd --user unit when
+      one is available and as a plain background process otherwise. Test Postgres runs as a
+      plain user process on a randomized port. User namespaces are an optional tier: the code
+      attempts one, treats EPERM as normal, and falls back to the baseline without a warning
+      that blocks work. Tooling never calls sudo, and never needs newuidmap, subuid ranges, or
+      an LSM profile change. A CI job declares its backend, docker or fastenv, in the
+      repository CI configuration. It runs as a non-root uid inside that backend and never
+      requests a privileged or nested container. A root or admin opt-in is a flag or setting
+      such as --allow-root=<reason>. It refuses to run without a reason and prints the reason
+      in its startup log. Check for ENV-C-029.
     links:
       - {target: d5a7e2c91f48, rel: implements}   # ARCH-P-006 tooling-runs-unprivileged-by-default
     deprecated: false

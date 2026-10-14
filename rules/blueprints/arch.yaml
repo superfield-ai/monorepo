@@ -209,21 +209,26 @@ rules:
     name: tooling-runs-unprivileged-by-default
     type: principle
     description: >
-      Superfield tooling never uses root by default, and it works on a stock host with zero
-      admin setup. Every tool, daemon, CI runner, test harness, and install script runs as the
-      invoking user, with the user's HOME and XDG paths for config, state, cache, and logs. It
-      needs no sudo, no setuid helper (such as newuidmap), no subuid or subgid range, no LSM
-      profile change, and no membership in the docker group. The unprivileged baseline is
+      Superfield tooling never uses root by default. Tooling, developer workflows, and test
+      harnesses run as the invoking user with zero admin setup, on a stock host: no sudo, no
+      setuid helper (such as newuidmap), no subuid or subgid range, and no LSM profile change.
+      They use the user's HOME and XDG paths for config, state, cache, and logs. Postgres for
+      tests runs as a plain user process on a randomized port. The unprivileged baseline is
       plain processes with no_new_privs, seccomp filters, Landlock rules for files and
       network, and the user's delegated cgroup subtree. User namespaces are an optional tier:
       a stock host such as Ubuntu 24.04 refuses them to ordinary binaries, so tooling detects
-      the refusal and keeps working on the baseline. Root or any admin path is allowed only as
-      an explicit opt-in that names why it is needed. The scope is tooling and developer
-      hosts. The one-time bootstrap of a production host (DEPLOY-P-019) is a named opt-in: it
-      needs root to install the orchestrator and create dedicated non-root service accounts,
-      and DEPLOY-P-019 and DEPLOY-C-038 keep every long-running service off root after it. A
-      rule that mandates a system path (/etc, /var), a system-wide service, root, or any admin
-      setup step without that opt-in conflicts with this principle.
+      the refusal and keeps working on the baseline. A Landlock-only sandbox is a dev
+      confinement aid, not a CI isolation model. CI jobs never run as root either. CI
+      isolation comes only from a declared backend, docker or fastenv. The host privilege of
+      that backend (the docker daemon, or a fastenv service) is set up once by an admin. That
+      is the one allowed admin dependency, and it is for CI only. Jobs run as an unprivileged
+      uid inside the backend. Privileged containers and nested containers are forbidden. Any
+      other root or admin path is allowed only as an explicit opt-in that names why it is
+      needed. The one-time bootstrap of a production host (DEPLOY-P-019) is also a named opt-
+      in: it needs root to install the orchestrator and create dedicated non-root service
+      accounts, and DEPLOY-P-019 and DEPLOY-C-038 keep every long-running service off root
+      after it. A rule that mandates a system path (/etc, /var), a system-wide service, root,
+      or an admin setup step outside these opt-ins conflicts with this principle.
     links:
       - {target: 0fa329015368, rel: refines}   # ARCH-P-001 boundaries-are-physical
       - {target: c4b55c6bb7a0, rel: refines}   # ARCH-P-005 simplicity-scales
