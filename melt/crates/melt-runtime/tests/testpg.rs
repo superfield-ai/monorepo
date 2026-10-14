@@ -31,6 +31,16 @@ fn starts_answers_and_cleans_up() {
 }
 
 #[test]
+fn answers_select_version() {
+    // Also the check run in a container as a uid with no passwd entry (docs/design/runtime.md, "Test services
+    // without root"): initdb and postgres must find the uid through the image's libnss_wrapper.
+    let _alone = alone();
+    let pg = melt_runtime::testpg::start();
+    let v = pg.psql("select version()").unwrap();
+    assert!(v.starts_with("PostgreSQL 16"), "{v}");
+}
+
+#[test]
 fn two_servers_run_at_once_and_stay_apart() {
     let _alone = alone();
     let a = melt_runtime::testpg::start();
@@ -79,4 +89,12 @@ fn reports_its_tier() {
         melt_runtime::testpg::TestTier::PlainProcess
     };
     assert_eq!(pg.tier(), want);
+    // The tier line says how cgroup confinement is applied. A plain process has some, or the test stack refused to start.
+    if !root {
+        let how = pg
+            .confinement()
+            .expect("a plain process reports its confinement");
+        eprintln!("testpg tier: {} ({how})", pg.tier());
+        assert_ne!(how, melt_runtime::testpg::Confinement::None);
+    }
 }
