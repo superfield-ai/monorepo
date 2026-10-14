@@ -17,6 +17,8 @@ mod add_feature_prose;
 mod checklist_commands;
 #[path = "debug_info_budget.rs"]
 mod debug_info_budget;
+#[path = "flowd_same_user_install.rs"]
+mod flowd_same_user_install;
 #[path = "flowd_v2_migration.rs"]
 mod flowd_v2_migration;
 #[path = "plugin_command_surface.rs"]

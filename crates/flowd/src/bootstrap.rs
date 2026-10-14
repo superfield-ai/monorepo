@@ -157,10 +157,19 @@ impl BootstrapOutcome {
 /// Run the bootstrap against the installation `request.config_path`
 /// describes, as `invoker`.
 pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutcome, String> {
-    if !(invoker.is_root() || invoker.is_flowd()) {
+    // `flowd-same-user-install`: the default install runs flowd as the
+    // invoking user, so the user who owns the config is the account flowd
+    // runs as, and bootstraps as itself with no root.
+    let owns_config = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&request.config_path).is_ok_and(|m| m.uid() == invoker.euid)
+    };
+    if !(invoker.is_root() || invoker.is_flowd() || owns_config) {
         return Err(format!(
-            "refusing: bootstrap runs only as root or as the flowd account (euid {}{}); it acts \
-             directly on the session store and is never offered over the network",
+            "refusing: bootstrap runs only as root or as the flowd account, or as the user who \
+             owns {} in a same-user install (euid {}{}); it acts directly on the session store \
+             and is never offered over the network",
+            request.config_path.display(),
             invoker.euid,
             match invoker.flowd_uid {
                 Some(uid) => format!(", flowd is uid {uid}"),
@@ -180,7 +189,7 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
     let durable_root = config
         .durable_root
         .clone()
-        .unwrap_or_else(|| PathBuf::from("/var/lib/flowd/durable"));
+        .unwrap_or_else(|| crate::config::default_layout().durable_root);
     if durable_root.starts_with(&config.run_root) || config.run_root.starts_with(&durable_root) {
         return Err(format!(
             "refusing: durable_root ({}) must live outside run_root ({})",
@@ -535,6 +544,31 @@ mod tests {
     /// AC2: only root or the flowd account may run it; AC3: recovery needs
     /// root, revokes the previous operator and its descendants, is audited,
     /// and the old credential stops working.
+    /// `flowd-same-user-install`: the user who owns the config bootstraps
+    /// as itself, with no root and no flowd account on the host.
+    #[test]
+    fn the_config_owner_bootstraps_a_same_user_install_without_root() {
+        let dir = scratch("same-user");
+        let config = write_config(&dir, None);
+        let request = BootstrapRequest {
+            config_path: config,
+            out: None,
+            recover: false,
+        };
+        // SAFETY: no arguments, cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let outcome = run(
+            &request,
+            Invoker {
+                euid: me,
+                flowd_uid: None,
+                flowd_gid: None,
+            },
+        )
+        .expect("the config's owner may bootstrap");
+        assert_eq!(outcome.session_id, OPERATOR_SESSION_ID);
+    }
+
     #[test]
     fn only_root_or_flowd_may_bootstrap_and_recovery_revokes_the_old_tree() {
         let dir = scratch("recover");
