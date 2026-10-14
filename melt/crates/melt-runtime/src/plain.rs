@@ -454,11 +454,33 @@ impl Drop for RunDir {
     }
 }
 
+/// How a plain service is held back by cgroup limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confinement {
+    /// A child cgroup of its own with memory, pid and cpu limits.
+    OwnCgroup,
+    /// No cgroup of its own, but the process already runs inside one with a memory or pid limit (a container).
+    InheritedLimits,
+    /// No limits. Only reached when `MELT_TEST_ALLOW_NO_CGROUP=1` is set.
+    None,
+}
+
+impl std::fmt::Display for Confinement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Confinement::OwnCgroup => "own cgroup limits",
+            Confinement::InheritedLimits => "limits inherited from the enclosing cgroup",
+            Confinement::None => "no cgroup limits",
+        })
+    }
+}
+
 /// A running service process, alone in a cgroup of its own when the host delegates one.
 #[derive(Debug)]
 pub(crate) struct Proc {
     child: Child,
     cgroup: Option<Cgroup>,
+    confinement: Confinement,
     log: PathBuf,
     // Last, so the directory goes after the process is gone.
     _dir: RunDir,
@@ -478,6 +500,7 @@ pub(crate) fn spawn(dir: RunDir, cmd: Command) -> std::result::Result<Proc, Stri
     let log = dir.0.join("service.log");
     let out = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
+    let mut confinement = Confinement::OwnCgroup;
     let cgroup = match &sh.cgroups {
         Ok(root) => {
             let id = format!(
@@ -487,13 +510,21 @@ pub(crate) fn spawn(dir: RunDir, cmd: Command) -> std::result::Result<Proc, Stri
             );
             match Cgroup::create(root, &id, &LIMITS) {
                 Ok(cg) => Some(cg),
-                Err(e) => no_cgroup(format!(
-                    "cannot create a limited cgroup under {} ({e})",
-                    root.display()
-                ))?,
+                Err(e) => {
+                    let (cg, how) = no_cgroup(format!(
+                        "cannot create a limited cgroup under {} ({e})",
+                        root.display()
+                    ))?;
+                    confinement = how;
+                    cg
+                }
             }
         }
-        Err(e) => no_cgroup(e.clone())?,
+        Err(e) => {
+            let (cg, how) = no_cgroup(e.clone())?;
+            confinement = how;
+            cg
+        }
     };
     // Join the cgroup from the shell, before the program runs, so every child of the service is inside it.
     let mut run = match &cgroup {
@@ -524,22 +555,52 @@ pub(crate) fn spawn(dir: RunDir, cmd: Command) -> std::result::Result<Proc, Stri
     Ok(Proc {
         child,
         cgroup,
+        confinement,
         log,
         _dir: dir,
     })
 }
 
-fn no_cgroup(why: String) -> std::result::Result<Option<Cgroup>, String> {
+/// What to do when no child cgroup can be made. A process already inside a cgroup with a memory or pid limit (a
+/// container whose runtime mounts the cgroup tree read-only) keeps those limits, so it is allowed. Otherwise the
+/// explicit opt-out is needed, and without it the failure is loud.
+fn no_cgroup(why: String) -> std::result::Result<(Option<Cgroup>, Confinement), String> {
+    if enclosing_cgroup_is_limited() {
+        return Ok((None, Confinement::InheritedLimits));
+    }
     if std::env::var(ALLOW_NO_CGROUP).is_ok_and(|v| v == "1") {
-        return Ok(None);
+        return Ok((None, Confinement::None));
     }
     Err(format!(
-        "{why}. A plain test service runs in a child of the cgroup systemd delegates to the user (user@<uid>.service). \
+        "{why}. A plain test service runs in a child of the cgroup systemd delegates to the user (user@<uid>.service), \
+         or inside a cgroup that already sets memory.max or pids.max. \
          Log in through systemd, or set {ALLOW_NO_CGROUP}=1 to run without memory and pid limits"
     ))
 }
 
+/// True when this process's own cgroup sets a memory or pid limit.
+fn enclosing_cgroup_is_limited() -> bool {
+    let Ok(own) = fs::read_to_string("/proc/self/cgroup") else {
+        return false;
+    };
+    let Some(rel) = own.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return false;
+    };
+    let dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    let read = |f: &str| fs::read_to_string(dir.join(f)).ok();
+    limit_is_set(read("memory.max").as_deref()) || limit_is_set(read("pids.max").as_deref())
+}
+
+/// A cgroup limit file holds `max` when unlimited. Anything else that is present is a limit.
+fn limit_is_set(content: Option<&str>) -> bool {
+    content.is_some_and(|c| !c.trim().is_empty() && c.trim() != "max")
+}
+
 impl Proc {
+    pub fn confinement(&self) -> Confinement {
+        self.confinement
+    }
+
     pub fn try_wait(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
@@ -652,5 +713,19 @@ mod tests {
         let _ = bystander.kill();
         let _ = bystander.wait();
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod confinement_tests {
+    use super::limit_is_set;
+
+    #[test]
+    fn only_a_present_non_max_value_is_a_limit() {
+        assert!(limit_is_set(Some("8589934592\n")));
+        assert!(limit_is_set(Some("512")));
+        assert!(!limit_is_set(Some("max\n")));
+        assert!(!limit_is_set(Some("")));
+        assert!(!limit_is_set(None));
     }
 }

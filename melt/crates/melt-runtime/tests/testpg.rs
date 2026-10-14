@@ -79,4 +79,12 @@ fn reports_its_tier() {
         melt_runtime::testpg::TestTier::PlainProcess
     };
     assert_eq!(pg.tier(), want);
+    // The tier line says how cgroup confinement is applied. A plain process has some, or the test stack refused to start.
+    if !root {
+        let how = pg
+            .confinement()
+            .expect("a plain process reports its confinement");
+        eprintln!("testpg tier: {} ({how})", pg.tier());
+        assert_ne!(how, melt_runtime::testpg::Confinement::None);
+    }
 }

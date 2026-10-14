@@ -12,6 +12,7 @@
 //! Readiness is a real login, so no Postgres client is needed on the host. Setup SQL goes through `melt-pg`.
 //! A test process that died leaves a server behind, and the next one that opens the runtime root removes it.
 
+pub use crate::plain::Confinement;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -101,6 +102,14 @@ pub(crate) fn random_password() -> std::io::Result<String> {
 }
 
 impl TestPg {
+    /// Whether cgroup limits hold this instance back. `None` for a container, which the launcher limits itself.
+    pub fn confinement(&self) -> Option<crate::plain::Confinement> {
+        match &self.backend {
+            Backend::Plain(p) => Some(p.confinement()),
+            _ => None,
+        }
+    }
+
     /// The tier this instance runs on.
     pub fn tier(&self) -> TestTier {
         match self.backend {
