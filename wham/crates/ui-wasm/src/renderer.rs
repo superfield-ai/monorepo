@@ -9,6 +9,7 @@ use ui_core::types::Rect;
 
 use crate::atlas::TextAtlas;
 use crate::icon_atlas::IconAtlas;
+use crate::vertex_upload::{pack_vertices, UploadPlan, VertexShadow};
 
 pub struct Renderer {
     gl: Gl,
@@ -65,9 +66,8 @@ pub struct Renderer {
     /// `a_flags` attribute index.
     aloc_flags: u32,
 
-    /// Number of floats allocated in each VBO slot.
-    /// Used to decide whether `bufferSubData` is safe for the current slot.
-    vbo_capacity_floats: [usize; 2],
+    /// What each VBO slot holds on the GPU, so a frame uploads only what differs.
+    vertex_shadow: VertexShadow,
     /// Number of u32 indices allocated in each IBO slot.
     ibo_capacity_indices: [usize; 2],
 
@@ -146,7 +146,7 @@ impl Renderer {
             aloc_uv: 0,
             aloc_color: 0,
             aloc_flags: 0,
-            vbo_capacity_floats: [0; 2],
+            vertex_shadow: VertexShadow::default(),
             ibo_capacity_indices: [0; 2],
             inst_program,
             inst_attr_vbo,
@@ -215,7 +215,7 @@ impl Renderer {
         self.resize(self.width, self.height);
 
         // New GPU buffers have no allocated capacity yet.
-        self.vbo_capacity_floats = [0; 2];
+        self.vertex_shadow.reset();
         self.ibo_capacity_indices = [0; 2];
 
         self.context_valid = true;
@@ -295,27 +295,25 @@ impl Renderer {
         self.render_with_dirty(batch, None)
     }
 
-    /// Render a fully-resolved batch with optional dirty-region tracking.
+    /// Render a fully-resolved batch.
     ///
-    /// When `dirty` is `Some(&tracker)` and `tracker.is_fully_dirty()` is
-    /// `false`, only the vertex ranges belonging to dirty widgets are
-    /// re-uploaded via `gl.bufferSubData()`.  This avoids saturating the
-    /// PCIe / UMA bus for frames where only a handful of widgets changed.
-    ///
-    /// When `dirty` is `None` or the tracker reports a full-dirty frame, the
-    /// entire vertex and index buffers are re-uploaded with `gl.bufferData()`.
+    /// Only the vertex floats that differ from what the target slot already holds are
+    /// re-uploaded (`gl.bufferSubData()`), so the GPU buffer always equals a full upload.
+    /// `dirty` is accepted for API compatibility and is not consulted: `Ui::end_frame`
+    /// resets the tracker before the renderer runs, so it cannot say what changed.
     pub fn render_with_dirty(
         &mut self,
         batch: &Batch,
         dirty: Option<&DirtyTracker>,
     ) -> Result<(), JsValue> {
+        let _ = dirty;
         if !self.context_valid {
             return Ok(());
         }
         self.sync_atlas_textures()?;
         self.upload_atlas_if_needed();
         self.upload_icon_atlas_if_needed();
-        self.draw_batch_with_dirty(batch, dirty)
+        self.draw_batch(batch)
     }
 
     /// Ensure we have GPU textures for all atlas pages.
@@ -446,11 +444,7 @@ impl Renderer {
         gl.uniform1i(self.uloc_icon_atlas.as_ref(), 1);
     }
 
-    fn draw_batch_with_dirty(
-        &mut self,
-        batch: &Batch,
-        dirty: Option<&DirtyTracker>,
-    ) -> Result<(), JsValue> {
+    fn draw_batch(&mut self, batch: &Batch) -> Result<(), JsValue> {
         // Advance write slot: alternate between 0 and 1 each frame.
         // The GPU reads from the previously submitted slot while the CPU
         // writes into the current slot — the two never alias.
@@ -462,114 +456,59 @@ impl Renderer {
 
         gl.uniform2f(self.uloc_resolution.as_ref(), self.width, self.height);
 
-        // --- Vertex buffer pack ---
-        // Each Vertex is serialised as 9 floats: pos(2) uv(2) color(4) flags(1).
-        const FLOATS_PER_VERTEX: usize = 9;
-        let total_floats = batch.vertices.len() * FLOATS_PER_VERTEX;
+        // --- Vertex buffer upload ---
+        // Pack the batch, then upload only what differs from what this slot's GPU
+        // buffer already holds (see `vertex_upload`). The UI's dirty tracker is not
+        // consulted: `Ui::end_frame` has already reset it, and clean widgets can move.
+        let vertex_data = pack_vertices(&batch.vertices);
         let total_indices = batch.indices.len();
+        let plan = self.vertex_shadow.plan(slot, &vertex_data);
+        let ibo_fits = total_indices <= self.ibo_capacity_indices[slot];
 
-        // Determine whether we can use bufferSubData (partial update) or must
-        // use bufferData (full reallocation).
-        //
-        // Conditions for partial update:
-        // 1. dirty tracker is present and reports a partial-dirty frame.
-        // 2. The new data fits within the GPU buffer already allocated for
-        //    this slot (i.e. the vertex/index counts did not grow).
-        let use_partial = dirty.map(|t| !t.is_fully_dirty()).unwrap_or(false)
-            && total_floats <= self.vbo_capacity_floats[slot]
-            && total_indices <= self.ibo_capacity_indices[slot];
-
+        let gl = &self.gl;
         gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.vbos[slot]));
         gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&self.ibos[slot]));
 
-        if use_partial {
-            // Partial update: only upload vertex ranges for dirty widgets.
-            // The index buffer always needs a full re-upload because the
-            // `reuse_widget` path rebases indices — every widget's indices
-            // change position even if its vertex data is identical.
-            //
-            // Vertex data for clean widgets is already correct in the GPU
-            // buffer from the previous frame (same byte offsets because the
-            // batch was built by copying clean widget data first).
-
-            let tracker = dirty.unwrap();
-
-            // Build a packed f32 array for the entire vertex buffer (same as
-            // the full path) — this is needed to identify changed sub-ranges.
-            let mut vertex_data: Vec<f32> = Vec::with_capacity(total_floats);
-            for v in &batch.vertices {
-                vertex_data.push(v.pos.x);
-                vertex_data.push(v.pos.y);
-                vertex_data.push(v.uv.x);
-                vertex_data.push(v.uv.y);
-                vertex_data.push(v.color.r);
-                vertex_data.push(v.color.g);
-                vertex_data.push(v.color.b);
-                vertex_data.push(v.color.a);
-                vertex_data.push(v.flags as f32);
-            }
-
-            // Upload only the vertex sub-ranges that belong to dirty widgets.
-            for (id, range) in batch.widget_ranges() {
-                if tracker.is_dirty(*id) {
-                    let float_start = range.vertex_start * FLOATS_PER_VERTEX;
-                    let float_end = range.vertex_end * FLOATS_PER_VERTEX;
-                    let byte_offset = (float_start * 4) as i32;
-                    unsafe {
-                        let sub = js_sys::Float32Array::view(&vertex_data[float_start..float_end]);
-                        gl.buffer_sub_data_with_i32_and_array_buffer_view(
-                            Gl::ARRAY_BUFFER,
-                            byte_offset,
-                            &sub,
-                        );
-                    }
-                }
-            }
-
-            // Index buffer: always full-upload (indices are rebased each frame).
-            unsafe {
-                let idx_array = js_sys::Uint32Array::view(&batch.indices);
-                gl.buffer_sub_data_with_i32_and_array_buffer_view(
-                    Gl::ELEMENT_ARRAY_BUFFER,
-                    0,
-                    &idx_array,
-                );
-            }
-        } else {
-            // Full upload: pack all vertices and re-allocate GPU buffers.
-            let mut vertex_data: Vec<f32> = Vec::with_capacity(total_floats);
-            for v in &batch.vertices {
-                vertex_data.push(v.pos.x);
-                vertex_data.push(v.pos.y);
-                vertex_data.push(v.uv.x);
-                vertex_data.push(v.uv.y);
-                vertex_data.push(v.color.r);
-                vertex_data.push(v.color.g);
-                vertex_data.push(v.color.b);
-                vertex_data.push(v.color.a);
-                vertex_data.push(v.flags as f32);
-            }
-
-            unsafe {
+        match plan {
+            UploadPlan::Full => unsafe {
                 let vert_array = js_sys::Float32Array::view(&vertex_data);
                 gl.buffer_data_with_array_buffer_view(
                     Gl::ARRAY_BUFFER,
                     &vert_array,
                     Gl::DYNAMIC_DRAW,
                 );
+            },
+            UploadPlan::Ranges(ranges) => {
+                for r in ranges {
+                    unsafe {
+                        let sub = js_sys::Float32Array::view(&vertex_data[r.clone()]);
+                        gl.buffer_sub_data_with_i32_and_array_buffer_view(
+                            Gl::ARRAY_BUFFER,
+                            (r.start * 4) as i32,
+                            &sub,
+                        );
+                    }
+                }
             }
-            unsafe {
-                let idx_array = js_sys::Uint32Array::view(&batch.indices);
+        }
+
+        // Indices are rebased every frame, so they are always uploaded whole.
+        unsafe {
+            let idx_array = js_sys::Uint32Array::view(&batch.indices);
+            if ibo_fits {
+                gl.buffer_sub_data_with_i32_and_array_buffer_view(
+                    Gl::ELEMENT_ARRAY_BUFFER,
+                    0,
+                    &idx_array,
+                );
+            } else {
                 gl.buffer_data_with_array_buffer_view(
                     Gl::ELEMENT_ARRAY_BUFFER,
                     &idx_array,
                     Gl::DYNAMIC_DRAW,
                 );
+                self.ibo_capacity_indices[slot] = total_indices;
             }
-
-            // Record new GPU buffer capacities for this slot.
-            self.vbo_capacity_floats[slot] = total_floats;
-            self.ibo_capacity_indices[slot] = total_indices;
         }
 
         {
