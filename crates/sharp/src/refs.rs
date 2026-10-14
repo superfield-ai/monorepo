@@ -272,7 +272,7 @@ pub async fn update_ref(
 
     if result.rows_affected() == 0 {
         // Surface the observed value to aid retries; fall back to "<none>".
-        let found = match get_ref(pool, repo_id, name).await? {
+        let observed = match get_ref(pool, repo_id, name).await? {
             Some(RefTarget::Hash(sha)) => sha,
             Some(RefTarget::Symbolic(t)) => format!("symbolic:{t}"),
             None => "<none>".to_string(),
@@ -280,7 +280,7 @@ pub async fn update_ref(
         return Err(SharpError::RefCasFailed {
             ref_name: name.to_string(),
             expected: expected.to_string(),
-            found,
+            observed,
         });
     }
     Ok(())

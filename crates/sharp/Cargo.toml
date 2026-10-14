@@ -11,7 +11,25 @@ repository.workspace = true
 name = "sharp"
 path = "src/lib.rs"
 
+[[bin]]
+name = "sharp"
+path = "src/main.rs"
+
 [dependencies]
+# The one git library (docs/git-backed-design.md §3). Only gitlib.rs touches it.
+# Umbrella pinned to the release whose sub-crates match the gix-* pins below.
+gix = { version = "0.89", default-features = false, features = [
+    "sha1",
+    "max-performance-safe",
+    "revision",
+    "blob-diff",
+    "merge",
+    "blame",
+    "worktree-mutation",
+    "blocking-network-client",
+    "blocking-http-transport-reqwest-rust-tls",
+] }
+clap = { version = "4", features = ["derive"] }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }

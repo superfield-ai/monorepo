@@ -1,0 +1,1056 @@
+//! The one module that talks to gitoxide (`docs/git-backed-design.md` §3, §14).
+//!
+//! Every other module reaches git's object database, refs, notes, diffs and
+//! revision walks through the functions here. Nothing in this crate spawns the
+//! `git` program (§2.4). The surface is deliberately small (§2.4 "Minimal by
+//! design"): there is no rebase, amend, reset, checkout of a working copy,
+//! force update or history rewrite here, and none may be added.
+//!
+//! Types: [`ObjectId`] is gitoxide's id type, re-exported so callers never
+//! import `gix`. Modes are the octal strings git prints (`100644`, `100755`,
+//! `120000`, `160000`, `040000`).
+
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::objs::tree::EntryKind;
+use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
+use gix::refs::Target;
+
+use crate::error::SharpError;
+
+/// A git object id. A thin wrapper over the library's id that prints,
+/// parses and serializes as hex, so callers never import `gix`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectId(gix::ObjectId);
+
+impl ObjectId {
+    /// Parse a full hex id.
+    pub fn from_hex(hex: &str) -> Result<Self, SharpError> {
+        gix::ObjectId::from_hex(hex.as_bytes())
+            .map(ObjectId)
+            .map_err(|e| SharpError::Usage(format!("bad object id {hex:?}: {e}")))
+    }
+
+    /// The full hex form.
+    pub fn to_hex(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+impl From<gix::ObjectId> for ObjectId {
+    fn from(id: gix::ObjectId) -> Self {
+        ObjectId(id)
+    }
+}
+
+impl std::fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::fmt::Debug for ObjectId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ObjectId({})", self.0)
+    }
+}
+
+impl std::str::FromStr for ObjectId {
+    type Err = SharpError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ObjectId::from_hex(s)
+    }
+}
+
+impl serde::Serialize for ObjectId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ObjectId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        ObjectId::from_hex(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// An open repository. Bare and non-bare both work; Sharp never touches a
+/// working copy either way (§2.3).
+pub struct Repo {
+    inner: gix::Repository,
+}
+
+/// One entry of a tree listing.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TreeEntry {
+    /// Path relative to the listed tree, `/`-separated.
+    pub path: String,
+    /// Octal mode string as git prints it.
+    pub mode: String,
+    pub id: ObjectId,
+}
+
+/// A name and email, as on a commit.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Signature {
+    pub name: String,
+    pub email: String,
+}
+
+/// A decoded commit.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Commit {
+    pub id: ObjectId,
+    pub tree: ObjectId,
+    pub parents: Vec<ObjectId>,
+    /// The whole message, title and body.
+    pub message: String,
+    /// The first paragraph of the message.
+    pub summary: String,
+    /// Trailers in message order, as `(key, value)`.
+    pub trailers: Vec<(String, String)>,
+    pub author: Signature,
+    pub committer: Signature,
+    /// Author time, seconds since the Unix epoch.
+    pub time: i64,
+}
+
+/// What happened to one path between two trees.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed { from: String },
+}
+
+/// One entry of a tree diff.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiffChange {
+    pub path: String,
+    #[serde(flatten)]
+    pub kind: ChangeKind,
+    pub old_id: Option<ObjectId>,
+    pub new_id: Option<ObjectId>,
+}
+
+/// One conflicted path of a tree merge (§6.1 "term").
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Conflict {
+    pub path: String,
+    pub base_id: Option<ObjectId>,
+    pub ours_id: Option<ObjectId>,
+    pub theirs_id: Option<ObjectId>,
+    /// The library's conflict classification, as text.
+    pub kind: String,
+}
+
+/// The result of a tree merge.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MergeOutcome {
+    pub tree: ObjectId,
+    pub conflicts: Vec<Conflict>,
+}
+
+/// One line of a blame.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BlameLine {
+    /// 1-based line number in the blamed revision.
+    pub line: u32,
+    pub commit: ObjectId,
+    pub author: String,
+}
+
+fn g<E: std::fmt::Display>(e: E) -> SharpError {
+    SharpError::Git(e.to_string())
+}
+
+fn mode_to_kind(mode: &str) -> Result<EntryKind, SharpError> {
+    Ok(match mode.trim_start_matches('0') {
+        "100644" => EntryKind::Blob,
+        "100755" => EntryKind::BlobExecutable,
+        "120000" => EntryKind::Link,
+        "160000" => EntryKind::Commit,
+        "40000" => EntryKind::Tree,
+        other => {
+            return Err(SharpError::Usage(format!(
+                "unknown tree entry mode {other:?}"
+            )))
+        }
+    })
+}
+
+fn mode_string(mode: gix::objs::tree::EntryMode) -> String {
+    format!("{:06o}", mode.value())
+}
+
+fn full_name(name: &str) -> Result<gix::refs::FullName, SharpError> {
+    gix::refs::FullName::try_from(name)
+        .map_err(|e| SharpError::Usage(format!("bad ref name {name:?}: {e}")))
+}
+
+// ── Repository ──────────────────────────────────────────────────────────────
+
+/// Open the repository at `path`, or discover one from the current directory
+/// when `path` is `None`. Bare repositories, `.git` directories and work trees
+/// all open.
+pub fn open(path: Option<&Path>) -> Result<Repo, SharpError> {
+    let inner = match path {
+        Some(p) => gix::open(p).map_err(g)?,
+        None => gix::discover(".").map_err(g)?,
+    };
+    Ok(Repo { inner })
+}
+
+impl Repo {
+    /// The `.git` directory (or the bare repository directory).
+    pub fn git_dir(&self) -> &Path {
+        self.inner.git_dir()
+    }
+
+    /// The runtime-state directory `<git-dir>/sharp` (§4).
+    pub fn sharp_dir(&self) -> PathBuf {
+        self.inner.git_dir().join("sharp")
+    }
+
+    /// Whether the repository has no working copy at all.
+    pub fn is_bare(&self) -> bool {
+        self.inner.is_bare()
+    }
+}
+
+// ── Objects ─────────────────────────────────────────────────────────────────
+
+/// Write `bytes` as a blob and return its id.
+pub fn write_blob(repo: &Repo, bytes: &[u8]) -> Result<ObjectId, SharpError> {
+    Ok(repo.inner.write_blob(bytes).map_err(g)?.detach().into())
+}
+
+/// Read a blob's bytes.
+pub fn read_blob(repo: &Repo, id: ObjectId) -> Result<Vec<u8>, SharpError> {
+    let obj = repo
+        .inner
+        .try_find_object(id.0)
+        .map_err(g)?
+        .ok_or_else(|| SharpError::ObjectNotFound(id.to_string()))?;
+    if obj.kind != gix::objs::Kind::Blob {
+        return Err(SharpError::Git(format!(
+            "{id} is a {}, not a blob",
+            obj.kind
+        )));
+    }
+    Ok(obj.detach().data)
+}
+
+/// The kind of an object: `blob`, `tree`, `commit` or `tag`.
+pub fn object_kind(repo: &Repo, id: ObjectId) -> Result<String, SharpError> {
+    let header = repo
+        .inner
+        .try_find_header(id.0)
+        .map_err(g)?
+        .ok_or_else(|| SharpError::ObjectNotFound(id.to_string()))?;
+    Ok(header.kind().to_string())
+}
+
+// ── Trees ───────────────────────────────────────────────────────────────────
+
+/// List every leaf (blob, symlink, submodule) under `tree_id`, recursively,
+/// sorted by path.
+pub fn read_tree(repo: &Repo, tree_id: ObjectId) -> Result<Vec<TreeEntry>, SharpError> {
+    let tree = repo.inner.find_tree(tree_id.0).map_err(g)?;
+    let mut out: Vec<TreeEntry> = tree
+        .traverse()
+        .breadthfirst
+        .files()
+        .map_err(g)?
+        .into_iter()
+        .filter(|e| !e.mode.is_tree())
+        .map(|e| TreeEntry {
+            path: e.filepath.to_str_lossy().into_owned(),
+            mode: mode_string(e.mode),
+            id: e.oid.into(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+/// List the direct entries of `tree_id`, trees included, in tree order.
+pub fn read_tree_shallow(repo: &Repo, tree_id: ObjectId) -> Result<Vec<TreeEntry>, SharpError> {
+    let tree = repo.inner.find_tree(tree_id.0).map_err(g)?;
+    let mut out = Vec::new();
+    for entry in tree.iter() {
+        let entry = entry.map_err(g)?;
+        out.push(TreeEntry {
+            path: entry.filename().to_str_lossy().into_owned(),
+            mode: mode_string(entry.mode()),
+            id: entry.object_id().into(),
+        });
+    }
+    Ok(out)
+}
+
+/// Look up `path` under `tree_id`. `None` when there is no such entry.
+pub fn tree_lookup(
+    repo: &Repo,
+    tree_id: ObjectId,
+    path: &str,
+) -> Result<Option<TreeEntry>, SharpError> {
+    let tree = repo.inner.find_tree(tree_id.0).map_err(g)?;
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        return Ok(Some(TreeEntry {
+            path: String::new(),
+            mode: "040000".to_string(),
+            id: tree_id,
+        }));
+    }
+    let entry = tree.lookup_entry(path.split('/')).map_err(g)?;
+    Ok(entry.map(|e| TreeEntry {
+        path: path.to_string(),
+        mode: mode_string(e.mode()),
+        id: e.object_id().into(),
+    }))
+}
+
+/// Build a tree from `base_tree` (or from nothing) by upserting
+/// `(path, mode, blob_id)` entries and deleting `deletes`. Intermediate
+/// directories are created and directories left empty are dropped. Returns the
+/// new tree id. The tree is written to the object database; nothing else moves.
+pub fn edit_tree(
+    repo: &Repo,
+    base_tree: Option<ObjectId>,
+    upserts: &[(String, String, ObjectId)],
+    deletes: &[String],
+) -> Result<ObjectId, SharpError> {
+    let base = base_tree
+        .map(|t| t.0)
+        .unwrap_or_else(|| repo.inner.empty_tree().id().detach());
+    let mut editor = repo.inner.edit_tree(base).map_err(g)?;
+    for path in deletes {
+        editor.remove(path.trim_matches('/')).map_err(g)?;
+    }
+    for (path, mode, id) in upserts {
+        let path = path.trim_matches('/');
+        if path.is_empty() {
+            return Err(SharpError::Usage("empty path in tree edit".into()));
+        }
+        editor.upsert(path, mode_to_kind(mode)?, id.0).map_err(g)?;
+    }
+    Ok(editor.write().map_err(g)?.detach().into())
+}
+
+// ── Commits ─────────────────────────────────────────────────────────────────
+
+fn signature_from_env() -> gix::actor::Signature {
+    let name = std::env::var("SHARP_AUTHOR_NAME").unwrap_or_else(|_| "sharp".to_string());
+    let email =
+        std::env::var("SHARP_AUTHOR_EMAIL").unwrap_or_else(|_| "sharp@localhost".to_string());
+    gix::actor::Signature {
+        name: BString::from(name),
+        email: BString::from(email),
+        time: gix::date::Time::now_local_or_utc(),
+    }
+}
+
+/// Write a commit object. Author and committer come from
+/// `SHARP_AUTHOR_NAME` / `SHARP_AUTHOR_EMAIL`, defaulting to `sharp
+/// <sharp@localhost>`. Moves no ref.
+pub fn write_commit(
+    repo: &Repo,
+    tree: ObjectId,
+    parents: &[ObjectId],
+    message: &str,
+) -> Result<ObjectId, SharpError> {
+    let sig = signature_from_env();
+    let commit = gix::objs::Commit {
+        tree: tree.0,
+        parents: parents.iter().map(|p| p.0).collect(),
+        author: sig.clone(),
+        committer: sig,
+        encoding: None,
+        message: BString::from(message),
+        extra_headers: Vec::new(),
+    };
+    Ok(repo.inner.write_object(&commit).map_err(g)?.detach().into())
+}
+
+/// Decode a commit, including its trailers.
+pub fn read_commit(repo: &Repo, id: ObjectId) -> Result<Commit, SharpError> {
+    let commit = repo.inner.find_commit(id.0).map_err(g)?;
+    let decoded = commit.decode().map_err(g)?;
+    let message = decoded.message.to_str_lossy().into_owned();
+    let msg = decoded.message();
+    let summary = msg.title.to_str_lossy().trim().to_string();
+    let trailers = msg
+        .body
+        .map(|b| {
+            gix::objs::commit::message::BodyRef::from_bytes(b)
+                .trailers()
+                .map(|t| {
+                    (
+                        t.token.to_str_lossy().into_owned(),
+                        t.value.to_str_lossy().trim().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sig = |s: gix::actor::SignatureRef<'_>| Signature {
+        name: s.name.to_str_lossy().trim().to_string(),
+        email: s.email.to_str_lossy().trim().to_string(),
+    };
+    let author = decoded.author().map_err(g)?;
+    let committer = decoded.committer().map_err(g)?;
+    let time = author.time().map(|t| t.seconds).unwrap_or(0);
+    Ok(Commit {
+        id,
+        tree: decoded.tree().into(),
+        parents: decoded.parents().map(Into::into).collect(),
+        message,
+        summary,
+        trailers,
+        author: sig(author),
+        committer: sig(committer),
+        time,
+    })
+}
+
+// ── Refs ────────────────────────────────────────────────────────────────────
+
+/// Resolve a revision spec (`HEAD`, `main`, `refs/heads/x`, `abc123`, `x~2`)
+/// to an object id.
+pub fn resolve(repo: &Repo, revspec: &str) -> Result<ObjectId, SharpError> {
+    repo.inner
+        .rev_parse_single(BStr::new(revspec.as_bytes()))
+        .map(|id| id.detach().into())
+        .map_err(|e| SharpError::RefNotFound(format!("{revspec}: {e}")))
+}
+
+/// Resolve a revision spec to the commit it names, peeling tags.
+pub fn resolve_commit(repo: &Repo, revspec: &str) -> Result<ObjectId, SharpError> {
+    let id = resolve(repo, revspec)?;
+    let obj = repo.inner.find_object(id.0).map_err(g)?;
+    let commit = obj.peel_to_kind(gix::objs::Kind::Commit).map_err(g)?;
+    Ok(commit.id.into())
+}
+
+/// The tree of the commit `revspec` names, or the tree itself when it names one.
+pub fn resolve_tree(repo: &Repo, revspec: &str) -> Result<ObjectId, SharpError> {
+    let id = resolve(repo, revspec)?;
+    let obj = repo.inner.find_object(id.0).map_err(g)?;
+    Ok(obj.peel_to_tree().map_err(g)?.id.into())
+}
+
+/// The peeled target of a ref, or `None` when the ref does not exist.
+pub fn ref_target(repo: &Repo, refname: &str) -> Result<Option<ObjectId>, SharpError> {
+    match repo.inner.try_find_reference(refname).map_err(g)? {
+        Some(r) => Ok(Some(r.into_fully_peeled_id().map_err(g)?.detach().into())),
+        None => Ok(None),
+    }
+}
+
+/// Move `refname` to `new` only if it currently holds `expected` (`None`:
+/// the ref must not exist). One ref transaction with a reflog line
+/// `sharp: <log>`. On mismatch returns [`SharpError::RefCasFailed`] carrying
+/// the observed value.
+pub fn update_ref_cas(
+    repo: &Repo,
+    refname: &str,
+    new: ObjectId,
+    expected: Option<ObjectId>,
+    log: &str,
+) -> Result<(), SharpError> {
+    let name = full_name(refname)?;
+    let previous = match expected {
+        Some(id) => PreviousValue::MustExistAndMatch(Target::Object(id.0)),
+        None => PreviousValue::MustNotExist,
+    };
+    let edit = RefEdit {
+        change: Change::Update {
+            log: LogChange {
+                mode: RefLog::AndReference,
+                force_create_reflog: true,
+                message: BString::from(format!("sharp: {log}")),
+            },
+            expected: previous,
+            new: Target::Object(new.0),
+        },
+        name,
+        deref: false,
+    };
+    match repo.inner.edit_reference(edit) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(cas_error(repo, refname, expected, e)),
+    }
+}
+
+/// Delete `refname` only if it currently holds `expected`.
+pub fn delete_ref_cas(repo: &Repo, refname: &str, expected: ObjectId) -> Result<(), SharpError> {
+    let name = full_name(refname)?;
+    let edit = RefEdit {
+        change: Change::Delete {
+            expected: PreviousValue::MustExistAndMatch(Target::Object(expected.0)),
+            log: RefLog::AndReference,
+        },
+        name,
+        deref: false,
+    };
+    match repo.inner.edit_reference(edit) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(cas_error(repo, refname, Some(expected), e)),
+    }
+}
+
+fn cas_error<E: std::fmt::Display>(
+    repo: &Repo,
+    refname: &str,
+    expected: Option<ObjectId>,
+    e: E,
+) -> SharpError {
+    let observed = ref_target(repo, refname).ok().flatten();
+    if observed != expected {
+        SharpError::RefCasFailed {
+            ref_name: refname.to_string(),
+            expected: expected
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "<absent>".into()),
+            observed: observed
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "<absent>".into()),
+        }
+    } else {
+        g(e)
+    }
+}
+
+/// Every ref whose full name starts with `prefix`, with its peeled target,
+/// sorted by name.
+pub fn list_refs(repo: &Repo, prefix: &str) -> Result<Vec<(String, ObjectId)>, SharpError> {
+    let platform = repo.inner.references().map_err(g)?;
+    let mut out = Vec::new();
+    for r in platform.all().map_err(g)? {
+        let mut r = r.map_err(g)?;
+        let name = r.name().as_bstr().to_str_lossy().into_owned();
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let id = r.peel_to_id().map_err(g)?.detach().into();
+        out.push((name, id));
+    }
+    out.sort();
+    Ok(out)
+}
+
+// ── Notes ───────────────────────────────────────────────────────────────────
+//
+// A notes ref points at a commit whose tree is keyed by the annotated object's
+// hex id. Sharp writes a 2-character fanout (`ab/cdef...`) and reads any mix
+// of flat and fanned-out layouts, which is what git's own reader accepts.
+
+fn notes_ref_name(notes_ref: &str) -> String {
+    if notes_ref.starts_with("refs/") {
+        notes_ref.to_string()
+    } else {
+        format!("refs/notes/{notes_ref}")
+    }
+}
+
+fn note_fanout_path(object: ObjectId) -> String {
+    let hex = object.to_string();
+    format!("{}/{}", &hex[..2], &hex[2..])
+}
+
+fn note_lookup(
+    repo: &Repo,
+    tree_id: ObjectId,
+    hex: &str,
+) -> Result<Option<(String, ObjectId)>, SharpError> {
+    // Returns the path inside the notes tree and the blob id.
+    let mut tree = repo.inner.find_tree(tree_id.0).map_err(g)?;
+    let mut rest = hex;
+    let mut prefix = String::new();
+    loop {
+        let decoded = tree.decode().map_err(g)?;
+        let mut leaf = None;
+        let mut sub = None;
+        for e in decoded.entries.iter() {
+            let name = e.filename.to_str_lossy();
+            if name == rest && e.mode.is_blob() {
+                leaf = Some(ObjectId(e.oid.to_owned()));
+            } else if rest.len() > 2 && name == &rest[..2] && e.mode.is_tree() {
+                sub = Some(e.oid.to_owned());
+            }
+        }
+        if let Some(id) = leaf {
+            return Ok(Some((format!("{prefix}{rest}"), id)));
+        }
+        match sub {
+            Some(id) => {
+                prefix.push_str(&rest[..2]);
+                prefix.push('/');
+                rest = &rest[2..];
+                tree = repo.inner.find_tree(id).map_err(g)?;
+            }
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Read the note attached to `object` under `notes_ref` (`refs/notes/<name>`
+/// or just `<name>`).
+pub fn notes_get(
+    repo: &Repo,
+    notes_ref: &str,
+    object: ObjectId,
+) -> Result<Option<Vec<u8>>, SharpError> {
+    let name = notes_ref_name(notes_ref);
+    let Some(tip) = ref_target(repo, &name)? else {
+        return Ok(None);
+    };
+    let tree = read_commit(repo, tip)?.tree;
+    match note_lookup(repo, tree, &object.to_string())? {
+        Some((_, blob)) => Ok(Some(read_blob(repo, blob)?)),
+        None => Ok(None),
+    }
+}
+
+/// Attach `bytes` to `object` under `notes_ref`, replacing any existing note.
+/// One commit per write, compare-and-swapped on the notes ref with retries.
+pub fn notes_set(
+    repo: &Repo,
+    notes_ref: &str,
+    object: ObjectId,
+    bytes: &[u8],
+) -> Result<(), SharpError> {
+    let name = notes_ref_name(notes_ref);
+    let blob = write_blob(repo, bytes)?;
+    let hex = object.to_string();
+    let new_path = note_fanout_path(object);
+    let mut last_err = None;
+    for _ in 0..8 {
+        let tip = ref_target(repo, &name)?;
+        let base_tree = match tip {
+            Some(t) => Some(read_commit(repo, t)?.tree),
+            None => None,
+        };
+        let mut deletes = Vec::new();
+        if let Some(t) = base_tree {
+            if let Some((old_path, _)) = note_lookup(repo, t, &hex)? {
+                if old_path != new_path {
+                    deletes.push(old_path);
+                }
+            }
+        }
+        let tree = edit_tree(
+            repo,
+            base_tree,
+            &[(new_path.clone(), "100644".into(), blob)],
+            &deletes,
+        )?;
+        let parents: Vec<ObjectId> = tip.into_iter().collect();
+        let commit = write_commit(
+            repo,
+            tree,
+            &parents,
+            &format!("Notes added by 'sharp' for {hex}\n"),
+        )?;
+        match update_ref_cas(repo, &name, commit, tip, &format!("notes add {hex}")) {
+            Ok(()) => return Ok(()),
+            Err(e @ SharpError::RefCasFailed { .. }) => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SharpError::Git("notes_set: no attempt made".into())))
+}
+
+// ── Diff ────────────────────────────────────────────────────────────────────
+
+/// The changes that turn tree `a` into tree `b`, with rename detection, sorted
+/// by path. Directory entries are not reported, only leaves.
+pub fn diff_trees(repo: &Repo, a: ObjectId, b: ObjectId) -> Result<Vec<DiffChange>, SharpError> {
+    let ta = repo.inner.find_tree(a.0).map_err(g)?;
+    let tb = repo.inner.find_tree(b.0).map_err(g)?;
+    let mut platform = ta.changes().map_err(g)?;
+    platform.options(|o| {
+        o.track_path();
+        o.track_rewrites(Some(gix::diff::Rewrites::default()));
+    });
+    let mut out = Vec::new();
+    platform
+        .for_each_to_obtain_tree(&tb, |change| {
+            use gix::object::tree::diff::Change as C;
+            let item = match change {
+                C::Addition {
+                    location,
+                    entry_mode,
+                    id,
+                    ..
+                } => (!entry_mode.is_tree()).then(|| DiffChange {
+                    path: location.to_str_lossy().into_owned(),
+                    kind: ChangeKind::Added,
+                    old_id: None,
+                    new_id: Some(id.detach().into()),
+                }),
+                C::Deletion {
+                    location,
+                    entry_mode,
+                    id,
+                    ..
+                } => (!entry_mode.is_tree()).then(|| DiffChange {
+                    path: location.to_str_lossy().into_owned(),
+                    kind: ChangeKind::Deleted,
+                    old_id: Some(id.detach().into()),
+                    new_id: None,
+                }),
+                C::Modification {
+                    location,
+                    previous_id,
+                    id,
+                    entry_mode,
+                    ..
+                } => (!entry_mode.is_tree()).then(|| DiffChange {
+                    path: location.to_str_lossy().into_owned(),
+                    kind: ChangeKind::Modified,
+                    old_id: Some(previous_id.detach().into()),
+                    new_id: Some(id.detach().into()),
+                }),
+                C::Rewrite {
+                    source_location,
+                    source_id,
+                    location,
+                    id,
+                    copy,
+                    entry_mode,
+                    ..
+                } => (!entry_mode.is_tree()).then(|| {
+                    if copy {
+                        DiffChange {
+                            path: location.to_str_lossy().into_owned(),
+                            kind: ChangeKind::Added,
+                            old_id: None,
+                            new_id: Some(id.detach().into()),
+                        }
+                    } else {
+                        DiffChange {
+                            path: location.to_str_lossy().into_owned(),
+                            kind: ChangeKind::Renamed {
+                                from: source_location.to_str_lossy().into_owned(),
+                            },
+                            old_id: Some(source_id.detach().into()),
+                            new_id: Some(id.detach().into()),
+                        }
+                    }
+                }),
+            };
+            if let Some(item) = item {
+                out.push(item);
+            }
+            Ok(gix::object::tree::diff::Action::Continue(()))
+        })
+        .map_err(g)?;
+    out.sort_by(|x, y| x.path.cmp(&y.path));
+    Ok(out)
+}
+
+// ── Revision walking ────────────────────────────────────────────────────────
+
+/// Every commit reachable from `tips` and not from `exclude`, in topological
+/// order, newest first: a commit always precedes its parents, and among
+/// commits with no unlisted children the newest commit time comes first.
+pub fn rev_walk(
+    repo: &Repo,
+    tips: &[ObjectId],
+    exclude: &[ObjectId],
+) -> Result<Vec<ObjectId>, SharpError> {
+    let walk = repo
+        .inner
+        .rev_walk(tips.iter().map(|t| t.0))
+        .with_hidden(exclude.iter().map(|t| t.0))
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
+        .all()
+        .map_err(g)?;
+    let mut parents: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let mut time: HashMap<ObjectId, i64> = HashMap::new();
+    for info in walk {
+        let info = info.map_err(g)?;
+        let id: ObjectId = info.id().detach().into();
+        time.insert(id, info.commit_time());
+        parents.insert(id, info.parent_ids().map(|p| p.detach().into()).collect());
+    }
+    let in_set: HashSet<ObjectId> = parents.keys().copied().collect();
+    let mut pending_children: HashMap<ObjectId, usize> = HashMap::new();
+    for ps in parents.values() {
+        for p in ps {
+            if in_set.contains(p) {
+                *pending_children.entry(*p).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut ready: BinaryHeap<(i64, ObjectId)> = in_set
+        .iter()
+        .filter(|id| pending_children.get(*id).copied().unwrap_or(0) == 0)
+        .map(|id| (time[id], *id))
+        .collect();
+    let mut out = Vec::with_capacity(in_set.len());
+    while let Some((_, id)) = ready.pop() {
+        out.push(id);
+        for p in &parents[&id] {
+            if let Some(n) = pending_children.get_mut(p) {
+                *n -= 1;
+                if *n == 0 {
+                    ready.push((time[p], *p));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The best common ancestor of `a` and `b`, or `None` when they share none.
+pub fn merge_base(repo: &Repo, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>, SharpError> {
+    Ok(repo
+        .inner
+        .merge_base(a.0, b.0)
+        .map_err(g)?
+        .map(|id| id.detach().into()))
+}
+
+// ── Scratch checkout (§7: the only tree that touches disk) ──────────────────
+
+/// Extract `tree_id` into `dir`, creating it. Symlinks are written as plain
+/// files holding their target, so no entry can point outside `dir`, and the
+/// library rejects `..` and `.git` components.
+pub fn checkout_tree(repo: &Repo, tree_id: ObjectId, dir: &Path) -> Result<(), SharpError> {
+    std::fs::create_dir_all(dir)?;
+    let mut index = repo.inner.index_from_tree(&tree_id.0).map_err(g)?;
+    let mut opts = repo
+        .inner
+        .checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)
+        .map_err(g)?;
+    opts.destination_is_initially_empty = true;
+    opts.overwrite_existing = false;
+    opts.keep_going = false;
+    opts.fs.symlink = false;
+    let objects = repo.inner.objects.clone().into_arc().map_err(g)?;
+    let outcome = gix::worktree::state::checkout(
+        &mut index,
+        dir,
+        objects,
+        &gix::progress::Discard,
+        &gix::progress::Discard,
+        &AtomicBool::new(false),
+        opts,
+    )
+    .map_err(g)?;
+    if let Some(err) = outcome.errors.first() {
+        return Err(SharpError::Git(format!(
+            "checkout of {}: {}",
+            err.path, err.error
+        )));
+    }
+    if let Some(c) = outcome.collisions.first() {
+        return Err(SharpError::Git(format!(
+            "checkout collision at {}: {:?}",
+            c.path, c.error_kind
+        )));
+    }
+    Ok(())
+}
+
+// ── Merge and blame: declared here, built by the next agent ─────────────────
+
+/// Three-way merge of `ours` and `theirs` over `base` without a working copy.
+/// Returns the merged tree and the conflicted paths (§6).
+#[allow(unused_variables)]
+pub fn merge_trees(
+    repo: &Repo,
+    base: Option<ObjectId>,
+    ours: ObjectId,
+    theirs: ObjectId,
+) -> Result<MergeOutcome, SharpError> {
+    todo!("merge_trees: gix tree merge with conflict listing (git-backed-design.md §6)")
+}
+
+/// Line attribution of `path` at `commit`.
+#[allow(unused_variables)]
+pub fn blame(repo: &Repo, commit: ObjectId, path: &str) -> Result<Vec<BlameLine>, SharpError> {
+    todo!("blame: gix blame_file (git-backed-design.md §10)")
+}
+
+// ── Small helpers other modules share ───────────────────────────────────────
+
+/// Group `(path, ...)` pairs by their first path component. Used by the
+/// monorepo projection (§11) and by footprints.
+pub fn group_by_top_level<'a, T>(
+    items: impl IntoIterator<Item = (&'a str, T)>,
+) -> BTreeMap<String, Vec<(&'a str, T)>> {
+    let mut out: BTreeMap<String, Vec<(&'a str, T)>> = BTreeMap::new();
+    for (path, item) in items {
+        let top = path.split('/').next().unwrap_or("").to_string();
+        out.entry(top).or_default().push((path, item));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_repo() -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().unwrap();
+        gix::init_bare(dir.path().join("r.git")).unwrap();
+        let repo = open(Some(&dir.path().join("r.git"))).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn blob_tree_commit_roundtrip() {
+        let (_d, repo) = temp_repo();
+        let b = write_blob(&repo, b"hello\n").unwrap();
+        assert_eq!(read_blob(&repo, b).unwrap(), b"hello\n");
+        assert_eq!(object_kind(&repo, b).unwrap(), "blob");
+        let t = edit_tree(
+            &repo,
+            None,
+            &[
+                ("a/b/c.txt".into(), "100644".into(), b),
+                ("top.txt".into(), "100755".into(), b),
+            ],
+            &[],
+        )
+        .unwrap();
+        let entries = read_tree(&repo, t).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "a/b/c.txt");
+        assert_eq!(entries[1].mode, "100755");
+        let shallow = read_tree_shallow(&repo, t).unwrap();
+        assert_eq!(shallow[0].path, "a");
+        assert_eq!(shallow[0].mode, "040000");
+        // Removing the only file under a/b drops the empty directories.
+        let t2 = edit_tree(&repo, Some(t), &[], &["a/b/c.txt".into()]).unwrap();
+        let shallow2 = read_tree_shallow(&repo, t2).unwrap();
+        assert_eq!(shallow2.len(), 1);
+        assert_eq!(shallow2[0].path, "top.txt");
+
+        let c = write_commit(&repo, t, &[], "title\n\nChange: abc\nAgent: me\n").unwrap();
+        let commit = read_commit(&repo, c).unwrap();
+        assert_eq!(commit.tree, t);
+        assert_eq!(commit.summary, "title");
+        assert_eq!(
+            commit.trailers,
+            vec![
+                ("Change".into(), "abc".into()),
+                ("Agent".into(), "me".into())
+            ]
+        );
+
+        let diff = diff_trees(&repo, t2, t).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].kind, ChangeKind::Added);
+        assert_eq!(diff[0].path, "a/b/c.txt");
+    }
+
+    #[test]
+    fn refs_cas_and_notes() {
+        let (_d, repo) = temp_repo();
+        let t = edit_tree(&repo, None, &[], &[]).unwrap();
+        let c1 = write_commit(&repo, t, &[], "one\n").unwrap();
+        let c2 = write_commit(&repo, t, &[c1], "two\n").unwrap();
+        update_ref_cas(&repo, "refs/heads/main", c1, None, "create").unwrap();
+        assert_eq!(ref_target(&repo, "refs/heads/main").unwrap(), Some(c1));
+        let err = update_ref_cas(&repo, "refs/heads/main", c2, None, "wrong").unwrap_err();
+        assert!(matches!(err, SharpError::RefCasFailed { .. }), "{err}");
+        let err = update_ref_cas(&repo, "refs/heads/main", c2, Some(c2), "wrong").unwrap_err();
+        assert!(matches!(err, SharpError::RefCasFailed { .. }), "{err}");
+        update_ref_cas(&repo, "refs/heads/main", c2, Some(c1), "advance").unwrap();
+        assert_eq!(resolve(&repo, "main").unwrap(), c2);
+        assert_eq!(resolve(&repo, "main~1").unwrap(), c1);
+        assert_eq!(
+            list_refs(&repo, "refs/heads/").unwrap(),
+            vec![("refs/heads/main".to_string(), c2)]
+        );
+        assert_eq!(rev_walk(&repo, &[c2], &[]).unwrap(), vec![c2, c1]);
+        assert_eq!(rev_walk(&repo, &[c2], &[c1]).unwrap(), vec![c2]);
+        assert_eq!(merge_base(&repo, c1, c2).unwrap(), Some(c1));
+
+        assert!(notes_get(&repo, "sharp/footprint", c1).unwrap().is_none());
+        notes_set(&repo, "sharp/footprint", c1, b"{\"a\":1}").unwrap();
+        notes_set(&repo, "sharp/footprint", c2, b"{\"b\":2}").unwrap();
+        notes_set(&repo, "sharp/footprint", c1, b"{\"a\":3}").unwrap();
+        assert_eq!(
+            notes_get(&repo, "sharp/footprint", c1).unwrap().unwrap(),
+            b"{\"a\":3}"
+        );
+        assert_eq!(
+            notes_get(&repo, "refs/notes/sharp/footprint", c2)
+                .unwrap()
+                .unwrap(),
+            b"{\"b\":2}"
+        );
+        let tip = ref_target(&repo, "refs/notes/sharp/footprint")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rev_walk(&repo, &[tip], &[]).unwrap().len(), 3);
+
+        delete_ref_cas(&repo, "refs/heads/main", c2).unwrap();
+        assert_eq!(ref_target(&repo, "refs/heads/main").unwrap(), None);
+    }
+
+    #[test]
+    fn checkout_and_rename_diff() {
+        let (d, repo) = temp_repo();
+        let b1 = write_blob(
+            &repo,
+            b"a long enough body to be tracked as a rename\n"
+                .repeat(4)
+                .as_slice(),
+        )
+        .unwrap();
+        let link = write_blob(&repo, b"../../etc/passwd").unwrap();
+        let t1 = edit_tree(
+            &repo,
+            None,
+            &[
+                ("old/name.txt".into(), "100644".into(), b1),
+                ("ln".into(), "120000".into(), link),
+            ],
+            &[],
+        )
+        .unwrap();
+        let t2 = edit_tree(
+            &repo,
+            Some(t1),
+            &[("new/name.txt".into(), "100644".into(), b1)],
+            &["old/name.txt".into()],
+        )
+        .unwrap();
+        let diff = diff_trees(&repo, t1, t2).unwrap();
+        assert_eq!(diff.len(), 1, "{diff:?}");
+        assert_eq!(diff[0].path, "new/name.txt");
+        assert_eq!(
+            diff[0].kind,
+            ChangeKind::Renamed {
+                from: "old/name.txt".into()
+            }
+        );
+
+        let out = d.path().join("scratch");
+        checkout_tree(&repo, t2, &out).unwrap();
+        assert!(out.join("new/name.txt").is_file());
+        let ln = out.join("ln");
+        assert!(ln.is_file(), "symlinks are written as plain files");
+        assert!(!std::fs::symlink_metadata(&ln)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&ln).unwrap(), b"../../etc/passwd");
+    }
+}

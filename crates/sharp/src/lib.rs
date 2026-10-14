@@ -49,6 +49,28 @@
 //!
 //! See `docs/architecture.md §Single-Instance Database Schema Layout`.
 
+// ── Git-backed Sharp (docs/git-backed-design.md) ─────────────────────────────
+// gitlib is the one module that talks to gitoxide. cli holds the verb table and
+// the exit-code mapping of §10. Every other module here is one verb.
+pub mod admit;
+pub mod blameverb;
+pub mod changeset;
+pub mod cli;
+pub mod diffverb;
+pub mod dilemma;
+pub mod gitlib;
+pub mod land;
+pub mod logverb;
+pub mod mono;
+pub mod ops;
+pub mod projection_git;
+pub mod readverbs;
+pub mod show;
+pub mod task;
+pub mod transport;
+pub mod watch;
+
+// ── Legacy Postgres-backed modules, kept compiling until Cleanup (§14) ───────
 pub mod ast_equivalence;
 pub mod cargo_check;
 pub mod commit;
