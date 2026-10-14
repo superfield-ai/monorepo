@@ -296,11 +296,7 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     let head = repo.head();
     let roots = roots(&repo);
 
-    let mut second = ci_step(
-        "second",
-        "while [ ! -f /signal/go ]; do sleep 0.05; done",
-        &[],
-    );
+    let mut second = ci_step("second", &wait_for_signal_script(SIGNAL_WAIT_ITERATIONS), &[]);
     second.cache = vec![forge_core::CacheMount {
         name: "signal".to_string(),
         key: String::new(),
@@ -324,6 +320,9 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
         "",
     )
     .join("p0");
+    // Writes "go" if this test unwinds before it does, so a panic below
+    // (a deadline assert under load) cannot leave step "second" spinning.
+    let _release = SignalOnDrop(signal_dir.clone());
 
     let repo_dir = repo.dir.clone();
     let log_root = roots.log.clone();
@@ -404,6 +403,105 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
         CiExecResult::Ran(report) => assert_eq!(report.conclusion, StepConclusion::Success),
         CiExecResult::Busy { .. } => panic!("the released slot must be takeable"),
+    }
+}
+
+/// Iterations of `sleep 0.05` step "second" waits for its "go" file before
+/// giving up: about 120 s, four times the test's own 30 s deadline. The
+/// bound is the backstop for a test process killed outright, where no
+/// destructor runs; two unbounded copies of this loop once ran for days.
+const SIGNAL_WAIT_ITERATIONS: u32 = 2400;
+
+/// A shell loop that waits for `/signal/go`, at most `iterations` times.
+/// It exits non-zero when the bound runs out, so a missed signal is a
+/// failed step rather than a container that never ends.
+fn wait_for_signal_script(iterations: u32) -> String {
+    format!(
+        "i=0; while [ ! -f /signal/go ] && [ $i -lt {iterations} ]; do sleep 0.05; i=$((i+1)); done; \
+         [ -f /signal/go ]"
+    )
+}
+
+/// Releases a container parked on [`wait_for_signal_script`] by writing its
+/// "go" file when dropped, including while a panic unwinds.
+struct SignalOnDrop(PathBuf);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::write(self.0.join("go"), "");
+        }
+    }
+}
+
+/// A test that panics before signalling must still release the container:
+/// the drop guard writes "go" during unwind.
+#[test]
+fn the_signal_guard_writes_go_when_the_test_panics_before_signalling() {
+    let dir = std::env::temp_dir().join(format!("signal-guard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let guarded = dir.clone();
+    let result = std::panic::catch_unwind(move || {
+        let _release = SignalOnDrop(guarded);
+        panic!("forced panic before signalling");
+    });
+    assert!(result.is_err());
+    assert!(dir.join("go").exists(), "the guard must signal on unwind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bound alone, with no guard and no signal ever written: the
+/// container exits by itself. Only this test's own labelled container is
+/// ever inspected or removed.
+#[test]
+fn a_signal_wait_container_that_is_never_signalled_exits_within_its_bound() {
+    if !forge_sandbox::docker_available() {
+        eprintln!("skipping: no docker on this host");
+        return;
+    }
+    let label = format!(
+        "forge-ci-test-signal-bound={}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    struct RemoveOwn(String);
+    impl Drop for RemoveOwn {
+        fn drop(&mut self) {
+            let out = std::process::Command::new("docker")
+                .args(["ps", "-aq", "--filter", &format!("label={}", self.0)])
+                .output();
+            if let Ok(out) = out {
+                for id in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                    let _ = std::process::Command::new("docker").args(["rm", "-f", id]).output();
+                }
+            }
+        }
+    }
+    let _cleanup = RemoveOwn(label.clone());
+    // 40 iterations: about 2 s of waiting on a signal that never comes.
+    let run = std::process::Command::new("docker")
+        .args(["run", "-d", "--label", &label, TEST_IMAGE, "sh", "-c"])
+        .arg(wait_for_signal_script(40))
+        .output()
+        .expect("docker run");
+    assert!(run.status.success(), "{run:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let ps = std::process::Command::new("docker")
+            .args(["ps", "-q", "--filter", &format!("label={label}")])
+            .output()
+            .expect("docker ps");
+        if String::from_utf8_lossy(&ps.stdout).trim().is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "an unsignalled wait container is still running past its bound"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 

@@ -741,6 +741,10 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
                     "--name",
                     name,
                     "alpine:3",
+                    // `timeout` bounds the loop (600 s) when the test
+                    // process is killed and `Drop` never runs.
+                    "timeout",
+                    "600",
                     "sh",
                     "-c",
                     "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: \
