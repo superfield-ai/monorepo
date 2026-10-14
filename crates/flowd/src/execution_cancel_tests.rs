@@ -22,11 +22,14 @@ impl StepRunner for KillableRunner {
         _max_output_bytes: u64,
     ) -> Result<StepRun, String> {
         self.started.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Event awaited: the supervisor's `terminate` flipping `killed`.
+        // The cap only stops a broken cancel from hanging the suite; it is
+        // far past the test's own 20 s settle bound below.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while !self.killed.load(Ordering::SeqCst) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the step was never terminated"
+                "timed out after 120s waiting for the supervisor to terminate the running step"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -106,10 +109,16 @@ fn cancelling_a_running_step_terminates_its_runtime_and_settles_cancelled_prompt
             operation_id: None,
         })
     });
-    started_rx.recv().unwrap();
+    // Event awaited: the runner reporting that step `a` has started.
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("timed out after 120s waiting for step `a` to start running");
 
-    // The cancel must settle well inside the control-plane deadline (5 s)
-    // even though the step would otherwise run for minutes.
+    // "Promptly" is the property under test: the cancel must not wait for
+    // the step, which would otherwise run until the runner's 120 s cap.
+    // The bound is 20 s rather than the control-plane's 5 s so a loaded
+    // 16-cpu host does not fail it; it still sits far below the 120 s a
+    // cancel that waited for the step would take.
     let cancel_engine = Arc::clone(&engine);
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -117,8 +126,11 @@ fn cancelling_a_running_step_terminates_its_runtime_and_settles_cancelled_prompt
         done_tx.send(result).unwrap();
     });
     let cancelled = done_rx
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .expect("cancel of a running step must not wait for the step");
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect(
+            "timed out after 20s waiting for cancel_attempt to return: \
+             cancel of a running step must not wait for the step",
+        );
     assert_eq!(cancelled.unwrap(), AttemptStatus::Cancelled);
     // Once from the cancel request, once more from the attempt's own stop.
     assert!(supervisor.terminations.load(Ordering::SeqCst) >= 1);

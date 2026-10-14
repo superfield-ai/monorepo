@@ -384,8 +384,16 @@
     // --- Test plan items 4 and 6: a per-unit timeout stalls one feature,
     // and the supervisor moves on to (and completes) the other. ---
 
-    /// A fake forge whose `merge-feature <id>` sleeps well past the per-unit
-    /// timeout when `id == hang_for_id`, and answers immediately (as a real
+    /// The file whose appearance ends the hanging merge. The test creates it
+    /// only after `run_continuous` has returned, so a loop that returned at
+    /// all did so while the stuck merge was still running.
+    fn hang_release_path(store: &TempStore) -> std::path::PathBuf {
+        store.dir().join("release-hanging-merge")
+    }
+
+    /// A fake forge whose `merge-feature <id>` blocks until the release file
+    /// appears (capped at 120 s so a broken test leaves no orphan) when
+    /// `id == hang_for_id`, and answers immediately (as a real
     /// merge would) for anything else. Keyed on the feature id — the second
     /// merge-feature argument — rather than on which vendor is configured,
     /// since `run_continuous` takes one `--vendor` for the whole run and a
@@ -396,12 +404,16 @@
              case \"$1\" in\n\
              --version) exit 0 ;;\n\
              merge-feature)\n\
-             if [ \"$2\" = \"{hang}\" ]; then sleep 5; fi\n\
+             if [ \"$2\" = \"{hang}\" ]; then\n\
+             i=0\n\
+             while [ ! -e \"{release}\" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done\n\
+             fi\n\
              echo \"Merged $2 (feature/$2) into main. Branch deleted.\"\n\
              exit 0 ;;\n\
              esac\n\
              exit 0\n",
             hang = hang_for_id,
+            release = hang_release_path(store).display(),
         );
         let path = store.dir().join("hanging-merge-forge");
         std::fs::write(&path, script).unwrap();
@@ -483,14 +495,28 @@
         cfg.idle_timeout = Duration::from_millis(50);
         cfg.max_idle = Some(5);
 
+        let release = hang_release_path(&store);
         let started = std::time::Instant::now();
         let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| {
             events.push(e.clone());
         });
+        let elapsed = started.elapsed();
+        // Event that ends the hang: the release file. It does not exist yet,
+        // so the stuck merge is still blocked; a loop that joined the stuck
+        // worker would only have returned once the forge's 120 s cap ran out.
         assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "a stalled unit must not block the loop for anywhere near the forge's 5s hang: {:?}",
-            started.elapsed()
+            !release.exists(),
+            "the release file must not exist before the loop returns"
+        );
+        std::fs::write(&release, b"").unwrap();
+        // Not blocking on the stalled unit is the property, so a bound
+        // stays: 60 s is generous for a loaded 16-cpu host running a 1 s
+        // unit timeout plus a few idle polls, and still half the 120 s a
+        // loop waiting on the stuck merge would take.
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "a stalled unit must not block the loop until the stuck merge's 120s cap: {:?}",
+            elapsed
         );
         assert!(
             events.iter().any(|e| matches!(

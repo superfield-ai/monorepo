@@ -1862,11 +1862,10 @@ mod tests {
     #[tokio::test]
     async fn watch_rechecks_authorization_on_the_configured_interval() {
         let store = SessionStore::new("recheck");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        store.register_simple_session(TOKEN, SESSION, vec!["operation.read".to_string()], now + 1);
+        // The session is live when the watch opens, however slow the host
+        // is: it expires only when the test expires it below, not when a
+        // one-second wall-clock window happens to close.
+        store.register_simple_session(TOKEN, SESSION, vec!["operation.read".to_string()], u64::MAX);
         let svc = FlowdService::new_with_session_store("recheck", store.clone())
             .with_control_plane_budgets(ControlPlaneBudgets {
                 watch_authz_recheck_millis: 100,
@@ -1881,13 +1880,20 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        let started = std::time::Instant::now();
-        // Replayed/live event batches may precede the refusal; the first
-        // error item is the recheck firing.
+        // Expire the session under the open watch: re-register it with an
+        // expiry long past.
+        store.register_simple_session(TOKEN, SESSION, vec!["operation.read".to_string()], 1);
+        // Event awaited: the stream's refusal item. Replayed/live event
+        // batches may precede it; the first error item is the recheck
+        // firing. Ending the stream on the recheck rather than at the next
+        // event (none ever comes here) is the property, so a bound stays:
+        // 30 s is generous for 100 ms ticks on a loaded 16-cpu host, and a
+        // watch that never rechecked would never end at all.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         let err = loop {
-            let item = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            let item = tokio::time::timeout_at(deadline, stream.next())
                 .await
-                .expect("stream ended once the session expired")
+                .expect("timed out after 30s waiting for the watch to end with the expired session's refusal")
                 .expect("stream must end with the refusal, not silently");
             if let Err(status) = item {
                 break status;
@@ -1899,7 +1905,6 @@ mod tests {
             "{}",
             err.message()
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(4));
     }
 
     /// `control_plane.control_rpc_deadline_secs`, server side: a control

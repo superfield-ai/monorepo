@@ -1056,12 +1056,17 @@ fn an_unkeyed_target_under_the_workdir_is_per_checkout_while_an_outside_cache_is
     }
     let cache_root = scratch("default-partition-cache-root");
     let nodes = [Node::new("default-a"), Node::new("default-b")];
-    let step = |tag: &str| {
+    // Each run marks both mounts, then waits for one event: the other
+    // checkout's marker appearing in the shared `/cache`. That proves the
+    // two runs overlap (the other run had already marked its own target)
+    // and that `/cache` is shared. The wait is capped at 300 s and exits 8
+    // naming the marker it waited for.
+    let step = |tag: &str, other: &str| {
         format!(
-            "name: ci\nsteps:\n  - id: gates\n    cache:\n      - name: target\n        paths: [/workspace/target]\n      - name: shared\n        paths: [/cache]\n    run: >-\n      touch /workspace/target/mine-{tag} && touch /cache/mine-{tag} && sleep 3 &&\n      test -e /workspace/target/mine-{tag} &&\n      if ls /workspace/target | grep -v mine-{tag} | grep -q .; then exit 7; fi &&\n      ls /cache | grep -v mine-{tag} | grep -q . || exit 8\n"
+            "name: ci\nsteps:\n  - id: gates\n    cache:\n      - name: target\n        paths: [/workspace/target]\n      - name: shared\n        paths: [/cache]\n    run: >-\n      touch /workspace/target/mine-{tag} && touch /cache/mine-{tag} && i=0 &&\n      while [ ! -e /cache/mine-{other} ]; do if [ $i -ge 3000 ]; then echo \"timed out after 300s waiting for /cache/mine-{other}, the other checkout's shared-cache marker\" >&2; exit 8; fi; sleep 0.1; i=$((i+1)); done &&\n      test -e /workspace/target/mine-{tag} &&\n      if ls /workspace/target | grep -v mine-{tag} | grep -q .; then exit 7; fi\n"
         )
     };
-    let definitions = [step("a"), step("b")];
+    let definitions = [step("a", "b"), step("b", "a")];
     let mut handles = Vec::new();
     for (node, definition) in nodes.iter().zip(definitions.iter()) {
         let head = node.head();
@@ -1099,7 +1104,8 @@ fn an_unkeyed_target_under_the_workdir_is_per_checkout_while_an_outside_cache_is
         });
         assert_eq!(
             report["conclusion"], "success",
-            "exit 7 = saw the other checkout's target, exit 8 = did not see the shared marker: \
+            "exit 7 = saw the other checkout's target, exit 8 = timed out waiting for the other \
+             checkout's marker in the shared cache: \
              stdout={stdout} stderr={stderr}"
         );
         // AC4: the evidence names the partitions this run was served from.
