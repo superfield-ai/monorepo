@@ -506,7 +506,7 @@ fn remove_container(container_id: &str) -> Result<(), String> {
     let args = forge_sandbox::container_rm_args(container_id);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let removed = forge_git::run_in("docker", &args, None);
-    if removed.exit_ok {
+    if removed.exit_ok || removal_raced_another_remover(&removed.stderr) {
         Ok(())
     } else {
         Err(format!(
@@ -515,6 +515,15 @@ fn remove_container(container_id: &str) -> Result<(), String> {
             removed.stderr.trim()
         ))
     }
+}
+
+/// `ci-container-removal-race`: a concurrent CI run's sweep can be removing
+/// the same stopped container. Docker then answers that the removal is
+/// already in progress, or that the container no longer exists. Either way
+/// the container is gone or going, which is what the caller asked for.
+pub(crate) fn removal_raced_another_remover(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("is already in progress") || stderr.contains("no such container")
 }
 
 /// Reap stopped accounting containers left by an interrupted or failed
