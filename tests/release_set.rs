@@ -208,13 +208,39 @@ fn static_wrapper() -> PathBuf {
     .clone()
 }
 
-fn install(home: &Path, rel: &Path, wrel: &Path) -> (bool, String) {
-    let out = Command::new(root().join("scripts/install-release.sh"))
+fn is_root() -> bool {
+    let out = Command::new("id").arg("-u").output().expect("id -u runs");
+    String::from_utf8_lossy(&out.stdout).trim() == "0"
+}
+
+/// The unprivileged uid the script runs as when this test runs as root
+/// (ctl's CI container keeps root: `FORGE_CI_KEEP_ROOT=1`).
+const UNPRIVILEGED: &str = "65534";
+
+fn run_install(home: &Path, rel: &Path, wrel: &Path, drop_to: Option<&str>) -> (bool, String) {
+    let script = root().join("scripts/install-release.sh");
+    let mut cmd = match drop_to {
+        Some(uid) => {
+            let mut c = Command::new("setpriv");
+            c.args([
+                &format!("--reuid={uid}"),
+                &format!("--regid={uid}"),
+                "--clear-groups",
+            ])
+            .arg(&script);
+            c
+        }
+        None => Command::new(&script),
+    };
+    let out = cmd
         .env("HOME", home)
         .env("FORGE_RELEASE_DIR", rel)
         .env("FORGE_RUSTC_CACHE_RELEASE_DIR", wrel)
+        // An unprivileged uid may not be allowed to run git on this checkout
+        // (`safe.directory`); the script's check takes the sha from here.
+        .env("FORGE_GIT_COMMIT_OVERRIDE", head())
         .output()
-        .unwrap();
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", script.display()));
     (
         out.status.success(),
         format!(
@@ -225,6 +251,40 @@ fn install(home: &Path, rel: &Path, wrel: &Path) -> (bool, String) {
     )
 }
 
+/// Run the script as a normal user would. As root: first prove the script
+/// refuses root by name, then hand the fixture `scratch` tree to an
+/// unprivileged uid and run it under `setpriv`. No way to drop privileges
+/// fails the test; it never passes by skipping.
+fn install(scratch: &Path, home: &Path, rel: &Path, wrel: &Path) -> (bool, String) {
+    if !is_root() {
+        return run_install(home, rel, wrel, None);
+    }
+    let (ok, out) = run_install(home, rel, wrel, None);
+    assert!(
+        !ok && out.contains("refusing to install as root"),
+        "root was not refused: {out}"
+    );
+    assert!(
+        Command::new("setpriv")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "running as root and `setpriv` is unavailable: cannot run install-release.sh as an \
+         unprivileged user, so this test cannot cover the install"
+    );
+    let chown = Command::new("chown")
+        .args(["-R", &format!("{UNPRIVILEGED}:{UNPRIVILEGED}")])
+        .arg(scratch)
+        .status()
+        .unwrap();
+    assert!(
+        chown.success(),
+        "cannot chown {} to {UNPRIVILEGED}",
+        scratch.display()
+    );
+    run_install(home, rel, wrel, Some(UNPRIVILEGED))
+}
+
 #[test]
 fn install_puts_the_static_wrapper_next_to_forgectl() {
     let d = scratch("install");
@@ -233,9 +293,17 @@ fn install_puts_the_static_wrapper_next_to_forgectl() {
     for b in ["forgectl", "workctl", "flowd"] {
         fake(&rel, b, &head());
     }
+    // A copy inside the fixture, so an unprivileged uid can own it too.
+    let wrel = d.join("wrel");
+    std::fs::create_dir_all(&wrel).unwrap();
+    std::fs::copy(
+        static_wrapper().join("forge-rustc-cache"),
+        wrel.join("forge-rustc-cache"),
+    )
+    .unwrap();
     let home = d.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let (ok, out) = install(&home, &rel, &static_wrapper());
+    let (ok, out) = install(&d, &home, &rel, &wrel);
     assert!(ok, "{out}");
     let bin = home.join(".local/bin");
     for b in ["forgectl", "workctl", "flowd", "forge-rustc-cache"] {
@@ -259,7 +327,7 @@ fn install_refuses_a_wrapper_that_is_not_static() {
     }
     let home = d.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    let (ok, out) = install(&home, &d, &d);
+    let (ok, out) = install(&d, &home, &d, &d);
     assert!(!ok, "{out}");
     assert!(out.contains("not statically linked"), "{out}");
     assert!(!home.join(".local/bin/forge-rustc-cache").exists(), "{out}");
