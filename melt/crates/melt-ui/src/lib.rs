@@ -10,6 +10,7 @@
 //! - `melt/docs/decisions.md`
 
 pub mod action;
+#[cfg(feature = "serve")]
 pub mod assets;
 pub mod authority;
 pub mod pin;
@@ -19,6 +20,7 @@ pub mod validator;
 pub mod wire;
 
 pub use action::{execute_action, ActionError, ActionResult};
+#[cfg(feature = "serve")]
 pub use assets::Assets;
 pub use authority::{ActionDef, Authority, AuthorityError};
 pub use pin::{
