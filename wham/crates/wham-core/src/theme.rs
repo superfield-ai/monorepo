@@ -35,7 +35,7 @@ impl Theme {
                 background: Color::rgba(0.97, 0.97, 0.96, 1.0),
                 surface: Color::rgba(1.0, 1.0, 1.0, 1.0),
                 text: Color::rgba(0.1, 0.1, 0.12, 1.0),
-                text_muted: Color::rgba(0.37, 0.37, 0.42, 1.0),
+                text_muted: Color::rgba(0.25, 0.25, 0.29, 1.0),
                 primary: Color::rgba(0.16, 0.36, 0.72, 1.0),
                 error: Color::rgba(0.70, 0.16, 0.16, 1.0),
                 success: Color::rgba(0.12, 0.43, 0.18, 1.0),
@@ -58,8 +58,8 @@ impl Theme {
                 surface: Color::rgba(0.145, 0.145, 0.145, 1.0),
                 // ~#e8e8e8
                 text: Color::rgba(0.91, 0.91, 0.91, 1.0),
-                // ~#a8a8a8
-                text_muted: Color::rgba(0.66, 0.66, 0.66, 1.0),
+                // ~#e0e0e0
+                text_muted: Color::rgba(0.88, 0.88, 0.88, 1.0),
                 // slightly brighter accent so it pops on dark surfaces
                 primary: Color::rgba(0.40, 0.66, 1.0, 1.0),
                 error: Color::rgba(1.0, 0.49, 0.49, 1.0),
