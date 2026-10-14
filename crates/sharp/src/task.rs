@@ -17,10 +17,15 @@
 //! previous tip and moved by compare-and-swap. Redaction replaces one event
 //! blob in a new commit, so the ref's own history is the audit trail.
 //!
-//! `task drift <id>` walks every branch, collects the footprint writes of the
-//! commits whose `Episode:` trailer names the episode, compares them with the
-//! declared paths, and stores the result under `refs/notes/sharp/drift` on a
-//! blob whose content is the episode id (§4, §12).
+//! `task drift <id>` walks every branch and every commit that carries a
+//! footprint note, collects the footprint writes of the commits whose
+//! `Episode:` trailer names the episode, compares them with the declared
+//! paths, and stores the result under `refs/notes/sharp/drift` on a blob
+//! whose content is the episode id (§4, §12).
+//!
+//! The task file is a read-modify-write shared by every `sharp` process on
+//! the repository, so `start`, `touch`, `finish` and every recorded read hold
+//! an advisory lock on `<git-dir>/sharp/task/lock` while they touch it.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -70,6 +75,23 @@ pub fn current_path(repo: &Repo) -> PathBuf {
     repo.sharp_dir().join("task").join("current.json")
 }
 
+/// Serialise every read-modify-write of the open task file across
+/// processes. Without it two `sharp` processes on one repository lose each
+/// other's reads, or both open a task. The lock is released when the returned
+/// file is dropped.
+fn lock_task(repo: &Repo) -> Result<std::fs::File, SharpError> {
+    let dir = repo.sharp_dir().join("task");
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// The open task, if there is one.
 pub fn load_current(repo: &Repo) -> Result<Option<CurrentTask>, SharpError> {
     let path = current_path(repo);
@@ -104,6 +126,7 @@ fn clear_current(repo: &Repo) -> Result<(), SharpError> {
 /// Append `path` to the open task's read set. Returns `true` when a task was
 /// open and the path was recorded (duplicates are not re-added).
 pub fn record_read(repo: &Repo, path: &str) -> Result<bool, SharpError> {
+    let _guard = lock_task(repo)?;
     let Some(mut task) = load_current(repo)? else {
         return Ok(false);
     };
@@ -372,6 +395,7 @@ fn clean_paths(m: &ArgMatches, name: &str) -> Vec<String> {
 }
 
 fn start(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
+    let _guard = lock_task(repo)?;
     if let Some(open) = load_current(repo)? {
         return Err(SharpError::Refused(format!(
             "task {} is already open; run `sharp task finish` first",
@@ -451,6 +475,7 @@ fn require_open(repo: &Repo) -> Result<CurrentTask, SharpError> {
 }
 
 fn touch(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
+    let _guard = lock_task(repo)?;
     let mut task = require_open(repo)?;
     let paths = clean_paths(m, "paths");
     let mut added = Vec::new();
@@ -488,6 +513,7 @@ fn touch(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
 }
 
 fn finish(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
+    let _guard = lock_task(repo)?;
     let task = require_open(repo)?;
     let status = opt(m, "status").unwrap_or_else(|| "completed".into());
     let id = task.episode.clone();
@@ -495,6 +521,26 @@ fn finish(m: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> {
         Some(rev) => Some(gitlib::resolve_commit(repo, &rev)?),
         None => None,
     };
+    let refname = episode_ref(&id)?;
+    if gitlib::ref_target(repo, &refname)?.is_none() {
+        // The episode ref was removed after the task opened (an `undo` of
+        // `task start`, §8.1). There is nothing to append to, so the task
+        // file is closed and the output says the ref is gone. Otherwise no
+        // task could ever be opened again in this repository.
+        clear_current(repo)?;
+        return Ok(json!({
+            "episode": id,
+            "ref": refname,
+            "episode_ref_absent": true,
+            "commit": null,
+            "event": null,
+            "status": status,
+            "promoted": promoted,
+            "promoted_carries_episode": null,
+            "reads": task.reads,
+            "paths": task.paths,
+        }));
+    }
     let mut promoted_episode: Option<String> = None;
     if let Some(c) = promoted {
         let commit = gitlib::read_commit(repo, c)?;
@@ -554,6 +600,24 @@ pub fn declared_covers(declared: &str, actual: &str) -> bool {
     changeset::glob_match(d, a)
 }
 
+/// Every object id that has a footprint note. The notes tree is keyed by the
+/// annotated object's hex id, flat or fanned out, so joining a path's
+/// components gives the id.
+fn footprinted_commits(repo: &Repo) -> Result<Vec<ObjectId>, SharpError> {
+    let Some(tip) = gitlib::ref_target(repo, FOOTPRINT_NOTES)? else {
+        return Ok(Vec::new());
+    };
+    let tree = gitlib::read_commit(repo, tip)?.tree;
+    let mut out = Vec::new();
+    for e in gitlib::read_tree(repo, tree)? {
+        let hex: String = e.path.chars().filter(|c| *c != '/').collect();
+        if let Ok(id) = ObjectId::from_hex(&hex) {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// Compute drift for an episode: declared paths from the episode's meta (or
 /// the open task when it is the same episode) against the union of footprint
 /// writes of every commit on any branch carrying `Episode: <id>`.
@@ -580,27 +644,36 @@ pub fn compute_drift(repo: &Repo, id: &str) -> Result<Value, SharpError> {
         }
     };
 
+    // Candidates: every commit on a branch, plus every commit that carries a
+    // footprint note. The second set catches changesets `write-changeset`
+    // built without `--branch`, which no branch reaches yet (§5 moves no ref
+    // unless asked), so the planner still sees what the task wrote.
     let tips: Vec<ObjectId> = gitlib::list_refs(repo, "refs/heads/")?
         .into_iter()
         .map(|(_, id)| id)
         .collect();
+    let mut candidates: BTreeSet<ObjectId> = BTreeSet::new();
+    if !tips.is_empty() {
+        candidates.extend(gitlib::rev_walk(repo, &tips, &[])?);
+    }
+    candidates.extend(footprinted_commits(repo)?);
     let mut actual: BTreeSet<String> = BTreeSet::new();
     let mut commits: Vec<ObjectId> = Vec::new();
-    if !tips.is_empty() {
-        for c in gitlib::rev_walk(repo, &tips, &[])? {
-            let commit = gitlib::read_commit(repo, c)?;
-            let mine = commit
-                .trailers
-                .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case("Episode") && v == id);
-            if !mine {
-                continue;
-            }
-            commits.push(c);
-            if let Some(bytes) = gitlib::notes_get(repo, FOOTPRINT_NOTES, c)? {
-                let fp: Footprint = serde_json::from_slice(&bytes).unwrap_or_default();
-                actual.extend(fp.writes);
-            }
+    for c in candidates {
+        let Ok(commit) = gitlib::read_commit(repo, c) else {
+            continue;
+        };
+        let mine = commit
+            .trailers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("Episode") && v == id);
+        if !mine {
+            continue;
+        }
+        commits.push(c);
+        if let Some(bytes) = gitlib::notes_get(repo, FOOTPRINT_NOTES, c)? {
+            let fp: Footprint = serde_json::from_slice(&bytes).unwrap_or_default();
+            actual.extend(fp.writes);
         }
     }
     let actual: Vec<String> = actual.into_iter().collect();
