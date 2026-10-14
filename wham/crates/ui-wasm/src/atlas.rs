@@ -33,6 +33,25 @@ fn normalize_coverage(bitmap: &mut [u8]) {
     }
 }
 
+/// Exponent of the stem-darkening curve, `out = in ^ STROKE_GAMMA` on coverage in 0 to 1.
+///
+/// fontdue's 14 px coverage is mostly partial: a one-pixel stem straddles two columns and rarely
+/// reaches 255. Its median ink texel then blends the token only about half way, which measured
+/// 2.6:1 for `text_muted` although the token passes AA. A gamma below 1 lifts partial coverage
+/// and leaves 0 and 255 fixed, so edges stay clean and full strokes do not grow. 0.6 is the
+/// lightest curve that keeps the median ink contrast of `text_muted` at 3:1 or more on both
+/// default backgrounds. 0.8 and 0.7 stayed under it.
+pub const STROKE_GAMMA: f32 = 0.6;
+
+/// Raise partial coverage along `STROKE_GAMMA`. Zero and full coverage are unchanged.
+fn darken_strokes(bitmap: &mut [u8]) {
+    for px in bitmap.iter_mut() {
+        if *px != 0 && *px != 255 {
+            *px = (255.0 * (*px as f32 / 255.0).powf(STROKE_GAMMA)).round() as u8;
+        }
+    }
+}
+
 /// Cache key for a glyph: (character, quantized font size).
 pub type GlyphKey = (char, u16);
 
@@ -314,6 +333,7 @@ impl TextAtlas {
 
             let (metrics, mut bitmap) = self.fonts[font_index].rasterize(raster_char, raster_size);
             normalize_coverage(&mut bitmap);
+            darken_strokes(&mut bitmap);
             let w = metrics.width as u32;
             let h = metrics.height as u32;
             let alloc_w = w.max(1);

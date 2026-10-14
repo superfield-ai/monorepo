@@ -1179,4 +1179,125 @@ mod tests {
             }
         }
     }
+
+    /// WCAG relative luminance of an 8-bit sRGB triple.
+    fn luminance(c: [f32; 3]) -> f32 {
+        let lin = |v: f32| {
+            let v = v / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    }
+
+    fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// Rasterize `text` at `size` through the atlas, blend `fg` over `bg` at each texel's
+    /// coverage (`transform` rewrites the coverage first), and return the median contrast
+    /// against `bg` of the darkest 30 percent of ink texels, or of all ink when `all_ink`. Ink is coverage of at least 32.
+    fn median_ink_contrast(
+        text: &str,
+        size: f32,
+        fg: [f32; 3],
+        bg: [f32; 3],
+        all_ink: bool,
+        transform: impl Fn(u8) -> u8,
+    ) -> f32 {
+        let mut atlas = TextAtlas::new(512, 512);
+        atlas.set_font_bytes(FONT.to_vec());
+        let mut batch = Batch::default();
+        batch.text_runs.push(TextRun {
+            rect: Rect::new(10.0, 10.0, 600.0, 30.0),
+            text: text.to_string(),
+            color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+            font_size: size,
+            clip: None,
+        });
+        resolve_text_runs(&mut batch, &mut atlas);
+        let (pw, ph) = atlas.page_dimensions();
+        let px = atlas.page_pixels(0);
+        let mut ratios = Vec::new();
+        for quad in 0..batch.vertices.len() / 4 {
+            let v = &batch.vertices[quad * 4..quad * 4 + 4];
+            let x0 = (v[0].uv.x * pw as f32).round() as u32;
+            let y0 = (v[0].uv.y * ph as f32).round() as u32;
+            let x1 = (v[2].uv.x * pw as f32).round() as u32;
+            let y1 = (v[2].uv.y * ph as f32).round() as u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let c = transform(px[(y * pw + x) as usize]);
+                    if c < 32 {
+                        continue;
+                    }
+                    let a = c as f32 / 255.0;
+                    let mix = [0, 1, 2].map(|i| bg[i] + (fg[i] - bg[i]) * a);
+                    ratios.push(contrast(mix, bg));
+                }
+            }
+        }
+        assert!(!ratios.is_empty(), "no ink texels");
+        ratios.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let darkest = &ratios[..(ratios.len() * 3).div_ceil(10)];
+        if all_ink {
+            return ratios[ratios.len() / 2];
+        }
+        darkest[darkest.len() / 2]
+    }
+
+    const BODY: &str = "Priority group, Summary, Type-PO_1042_1 Family review queue";
+
+    /// Default light theme text colours over both default backgrounds, as 8-bit triples.
+    fn default_ink() -> [([f32; 3], [f32; 3], &'static str); 4] {
+        let t = ui_core::theme::Theme::light();
+        let rgb = |c: Color| [c.r * 255.0, c.g * 255.0, c.b * 255.0];
+        [
+            (rgb(t.colors.text), rgb(t.colors.surface), "text on surface"),
+            (
+                rgb(t.colors.text),
+                rgb(t.colors.background),
+                "text on background",
+            ),
+            (
+                rgb(t.colors.text_muted),
+                rgb(t.colors.surface),
+                "muted on surface",
+            ),
+            (
+                rgb(t.colors.text_muted),
+                rgb(t.colors.background),
+                "muted on background",
+            ),
+        ]
+    }
+
+    /// Rendered 14 px text must reach 3:1 median ink contrast, measured on the rasterized
+    /// string and not on the token. Both statistics are held: the median of the darkest 30
+    /// percent of ink (the stroke core) and the median of all ink (what the demo measured at
+    /// 2.6:1 before stroke darkening).
+    #[test]
+    fn rendered_text_median_ink_contrast_is_at_least_3_to_1() {
+        for (fg, bg, name) in default_ink() {
+            let core = median_ink_contrast(BODY, 14.0, fg, bg, false, |c| c);
+            let all = median_ink_contrast(BODY, 14.0, fg, bg, true, |c| c);
+            println!("{name}: core {core:.2}:1, all ink {all:.2}:1");
+            assert!(core >= 3.0, "{name}: stroke core {core:.2}:1");
+            assert!(all >= 3.0, "{name}: all-ink median {all:.2}:1");
+        }
+    }
+
+    /// Defeat run: with the stroke coverage halved the same measurement must fail.
+    #[test]
+    fn halved_stroke_coverage_fails_the_ink_contrast_gate() {
+        for (fg, bg, name) in default_ink() {
+            let all = median_ink_contrast(BODY, 14.0, fg, bg, true, |c| c / 2);
+            println!("{name}: halved all ink {all:.2}:1");
+            assert!(all < 3.0, "{name}: halved coverage still {all:.2}:1");
+        }
+    }
 }
