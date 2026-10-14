@@ -263,6 +263,7 @@ fn chromium_ax_tree_exposes_each_view_role() {
         ("columnheader", "Reference"),
         ("row", "PO-1000-1, ops-a, 0 days"),
         ("cell", "PO-1000-1"),
+        ("textbox", "Evaluation date (YYYY-MM-DD)"),
     ];
     let missing: Vec<String> = expected
         .iter()
@@ -342,6 +343,14 @@ fn chromium_ax_tree_exposes_each_view_role() {
         ),
         "true"
     );
+    // The date field is a named textbox that holds the ISO date and states the format.
+    let date_sel = r#"[role=textbox][aria-label="Evaluation date (YYYY-MM-DD)"]"#;
+    assert_eq!(attr(&mut session, date_sel, "placeholder"), "YYYY-MM-DD");
+    let date_value = session
+        .eval(&format!("document.querySelector('{date_sel}').value"))
+        .expect("eval");
+    assert_eq!(date_value, "2026-10-13");
+
     // Virtualized: far fewer mirrored rows than the 1,001 in the table.
     let rows: usize = session
         .eval("String(document.querySelectorAll('[role=table] [role=row]').length)")

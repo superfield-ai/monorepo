@@ -22,6 +22,8 @@
 pub mod accessibility;
 /// ARIA role: `button` — interactive control that triggers an action.
 pub mod button;
+/// ARIA role: none (pure) — strict ISO `YYYY-MM-DD` date parsing.
+pub mod date;
 /// ARIA role: form — form model: schema, field values, validation, and submission lifecycle.
 pub mod form;
 /// ARIA role: img — icon pack loading and UV coordinate lookup.

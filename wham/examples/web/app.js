@@ -300,6 +300,13 @@ class AccessibilityMirror {
         el.type = "text";
         el.setAttribute("role", "textbox");
         break;
+      case "DateField":
+        // ARIA has no date role: a named textbox that states the format.
+        el = document.createElement("input");
+        el.type = "text";
+        el.setAttribute("role", "textbox");
+        el.placeholder = "YYYY-MM-DD";
+        break;
       case "Button":
         el = document.createElement("button");
         break;
