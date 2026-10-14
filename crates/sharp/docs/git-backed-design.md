@@ -1,0 +1,140 @@
+# Sharp on Git: The Simplest Possible VCS
+
+_Status: design of record, owner decision 2026-10-14. Nothing in this document is implemented. Every section names the module it replaces in `crates/sharp/src`._
+
+## 1. The decision
+
+Sharp is the simplest possible version control system for agent-authored code. One bare git repository is the only store. There is no Postgres, no second object format and no second hash. Everything Sharp adds is either a git ref, a git object, or a cache that can be rebuilt from them.
+
+The decision rests on four findings from the 2026-10-13 review and the Scion comparison ([`comparison-to-anthropic-scion.md`](./comparison-to-anthropic-scion.md)):
+
+1. Every shipped Sharp capability had a cheaper git-native equivalent, and every unique capability was unbuilt.
+2. The industry's agent-versus-git pain is the working copy and merge mechanics, not git's object store.
+3. Native Sharp commits could not be exported, so adoption was a one-way door.
+4. The target customer has no engineers and cannot operate a bespoke store.
+
+Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids, the JSON commit records, [`postgres-storage-plugin.md`](./postgres-storage-plugin.md), and the "single queryable substrate" argument in [`storage-substrate.md`](./storage-substrate.md). The semantic-merge thesis of the whitepaper is unchanged. The merge still happens at symbol altitude. Only the floor under it changes.
+
+## 2. What git provides for free
+
+| Need                       | Git mechanism                                                  | Replaces in the crate                        |
+| -------------------------- | -------------------------------------------------------------- | -------------------------------------------- |
+| Content-addressed objects  | blobs, trees, commits, packfiles, GC                           | `object.rs`, `workspace.rs`, `sharp.objects` |
+| Compare-and-swap on refs   | `git update-ref <ref> <new> <old>`                             | `refs.rs::update_ref`, `RefCasFailed`        |
+| Merge without a checkout   | `git merge-tree --write-tree`                                  | `projections.rs::combine_text`               |
+| Merge base                 | `git merge-base`, `commit-graph` generation numbers            | the base-equals-target approximation         |
+| Path history and blame     | `git log -- path`, `git blame`, `commit-graph --changed-paths` | `commit_paths`                               |
+| Changed-path list          | `git diff-tree -r --no-commit-id`                              | `commit_paths` population                    |
+| Batch object reads         | `git cat-file --batch`                                         | one-row-per-object loads                     |
+| Import and export          | `git fetch`, `git push`                                        | `git_interop.rs`, `git_canonical.rs`         |
+| Multi-parent merge commits | `git commit-tree -p a -p b`                                    | single-parent JSON commits                   |
+| Hash                       | SHA-1 with collision detection, SHA-256 per git's transition   | the two SHA-256 schemes                      |
+
+## 3. Changesets
+
+A changeset is the unit of agent work, as in Scion: a parent commit, a list of changed paths with blob ids, and provenance. In Sharp on git a changeset is a commit, built on the server from the parent tree with no working copy:
+
+```sh
+oid=$(git hash-object -w --stdin < file)              # per changed file
+
+export GIT_INDEX_FILE=$(mktemp)
+git read-tree "$parent"
+printf '100644 blob %s\t%s\n' "$oid" "src/lib.rs"     | git update-index --index-info
+printf '0 %s\t%s\n' 0000000000000000000000000000000000000000 "old/path.rs" | git update-index --index-info
+tree=$(git write-tree)
+commit=$(git commit-tree "$tree" -p "$parent" -F message)
+```
+
+Provenance travels as commit trailers: `Agent:`, `Model:`, `Harness:`, `Episode:`. The changed-path list is `git diff-tree`. No table stores it.
+
+An agent never checks out. It sends changed files and receives a commit id. `commit.rs` becomes this writer.
+
+## 4. Projections
+
+For each `(branch, target)` pair the server runs:
+
+```sh
+git merge-tree --write-tree -z --name-only "$branch_tip" "$target_tip"
+```
+
+Exit 0 returns a merged tree id. Exit 1 returns the tree plus the conflicted paths. Git finds the merge base, which retires the base-equals-target approximation and the dropped target-side edits it caused.
+
+Only the conflicted paths enter the Tier-1 ladder (`tier1.rs`). The three blobs for each path come from `git cat-file --batch`. A resolved blob is written with `hash-object -w` and overlaid on the merge-tree result through `read-tree`, `update-index` and `write-tree`. Paths the ladder cannot resolve form the dilemma payload.
+
+The result is stored as a ref, `refs/sharp/projections/<branch>`, pointing at a commit of the merged tree, with the status and conflict paths in a git note on that commit. It is a cache. Losing it costs one recompute. Staleness needs no trigger: Sharp owns every ref move, so the request that moves a ref also deletes the projections that depend on it.
+
+## 5. The compile gate
+
+The gate is the one place a tree touches disk. The server, never the agent, materialises the projection tree into a scratch directory inside the project sandbox:
+
+```sh
+git archive "$merged_tree" | tar -x -C "$scratch"
+cargo check --manifest-path "$scratch/Cargo.toml"
+```
+
+Refusal deletes the scratch directory and leaves nothing behind. This retires the finding that refused merges stayed in the caller's workspace. Pre-merge hooks run here, with the same JSON contract as `hooks.rs`.
+
+## 6. Landing
+
+```sh
+merge=$(git commit-tree "$merged_tree" -p "$target_tip" -p "$branch_tip" -F message)
+git update-ref refs/heads/main "$merge" "$target_tip"
+```
+
+A real two-parent merge commit, landed by git's own compare-and-swap. A loser gets a non-zero exit, its projection is recomputed, and it tries again. No queue holds the tip ([`branch-semantics.md`](./branch-semantics.md), "Landing without a merge queue").
+
+## 7. Episodes
+
+Episodes are the one thing git does not already model. They live under refs:
+
+```
+refs/sharp/episodes/<episode-id>
+  meta.json          agent, model, harness, tool versions, decoding params, parent commit
+  events/0001.json   prompt, tool call, tool result, intermediate patch, validation, judge
+  events/0002.json
+  links.json         sibling, retry-of, replay-of, superseded-by
+```
+
+Each append is a new commit on the episode ref. Redaction is a commit that replaces the blob and names who redacted it, so the audit trail is the ref's own history. The promoted commit carries `Episode:` in its trailer, which is the link in the other direction. Failed siblings stay under their own refs, which is the negative-example corpus the whitepaper describes.
+
+A query such as "every failed sibling of this task on this model" needs an index. The index is SQLite or in memory, built by walking `refs/sharp/episodes/*`, and deleted without loss. Nexum integration is out of scope.
+
+## 8. The agent interface
+
+Four verbs, matching the whitepaper's kernel:
+
+- `read <ref> <path>` and `tree <ref>`, served by `cat-file --batch`.
+- `write-changeset {parent, files, trailers}` returns a commit id.
+- `projection <branch>` returns `clean`, `dilemma` with named paths, or `stale`.
+- `land <branch>` runs the gate, then the compare-and-swap.
+
+A task that needs tests runs them in the same scratch sandbox as the gate, from a tree id. The agent never owns a checkout.
+
+## 9. What stays, what goes
+
+| Module                                                                            | Fate                                                   |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `tier1.rs`, `oracle.rs`, `file_rename.rs`, `ast_equivalence.rs`, analyzer clients | Stay. They operate on blobs.                           |
+| `semantic_merge.rs`, `cargo_check.rs`, `merge_flow.rs`                            | Stay, re-pointed at a scratch tree from `git archive`. |
+| `hooks.rs`                                                                        | Stays. Runs in the gate.                               |
+| `episode.rs`                                                                      | Rewritten to write refs instead of rows. Same model.   |
+| `commit.rs`                                                                       | Becomes the changeset writer of §3.                    |
+| `projections.rs`                                                                  | Becomes the `merge-tree` wrapper of §4.                |
+| `refs.rs`                                                                         | Becomes `update-ref` calls.                            |
+| `object.rs`, `workspace.rs`                                                       | Deleted. Git is the object store.                      |
+| `git_interop.rs`, `git_canonical.rs`                                              | Deleted. Interop is `fetch` and `push`.                |
+| `runtime_signal.rs`                                                               | Stays as a consumer, keyed by commit id.               |
+| The `sharp` Postgres schema                                                       | Retired from `crates/sf-db/seed/schema.sql`.           |
+
+## 10. Scale posture
+
+The appliance is one node with a handful of agents. Git's packfiles and commit-graph serve that for free. No load test is claimed. The numbers in [`scale-limits.md`](./scale-limits.md) are retired with the Postgres store. When measurement shows a limit, the first move is the one Scion's write-up suggests for git: a smarter server, not a different store.
+
+## 11. Open items
+
+1. Whether the index of §7 is SQLite or in memory. Default: in memory, rebuilt at start, until episode volume says otherwise.
+2. Whether projection refs are per branch or per `(branch, target)` pair. Default: per pair, named `refs/sharp/projections/<target>/<branch>`.
+3. How the sandbox of §5 is provisioned. Default: the per-project microVM in `docs/architecture.md`.
+4. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
+
+In one sentence: Sharp becomes a bare git repository plus server-side changesets, `merge-tree` projections, `update-ref` landing and episode refs, with the semantic merge ladder unchanged above it and no database underneath.

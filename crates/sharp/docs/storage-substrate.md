@@ -1,5 +1,7 @@
 # Storage Substrate: Postgres Is One Loosely-Coupled Implementation, Not the Architecture
 
+> **Superseded, owner decision 2026-10-14.** Sharp's store is a bare git repository and nothing else. Postgres is retired from Sharp. The design of record is [`git-backed-design.md`](./git-backed-design.md). This document is kept as the historical argument for the Postgres substrate and is no longer normative.
+
 Sharp stores all repository state in a single queryable storage substrate (whitepaper §2.3), realized on PostgreSQL in v1 ([`postgres-storage-plugin.md`](./postgres-storage-plugin.md)). That is a statement about
 the **one implementation Sharp ships and optimizes**, not about the architecture being
 welded to Postgres. The storage substrate sits behind a loosely-coupled module boundary;

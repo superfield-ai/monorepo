@@ -598,8 +598,11 @@ the projections, the episode record. What the rest of this document specifies
 - **[`episodes.md`](./episodes.md)** — the episode data model and lifecycle.
 - **[`git-interop.md`](./git-interop.md)** — import/export mechanics and the
   byte-canonical object contract.
-- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the v1
-  storage schema, presented as one swappable substrate's implementation.
+- **[`git-backed-design.md`](./git-backed-design.md)** — the design of record
+  since 2026-10-14: a bare git repository is the only store, with changesets,
+  `merge-tree` projections, `update-ref` landing and episode refs.
+- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the
+  retired v1 Postgres schema, kept as history.
 - **[`v1-plan.md`](./v1-plan.md)**, **[`engineering-plan.md`](./engineering-plan.md)**,
   **[`test-plan.md`](./test-plan.md)** — scope, build order, and the
   differential test corpus for v1.
