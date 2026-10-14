@@ -17,6 +17,8 @@ The decision rests on four findings from the 2026-10-13 review and the Scion com
 
 Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids, the JSON commit records, [`postgres-storage-plugin.md`](./postgres-storage-plugin.md), and the "single queryable substrate" argument in [`storage-substrate.md`](./storage-substrate.md). The semantic-merge thesis of the whitepaper is unchanged. The merge still happens at symbol altitude. Only the floor under it changes. §12 shows how every whitepaper promise is delivered on this floor.
 
+Owner decision, 2026-10-14, revising this section for organisations only: agents across many repositories share a **workspace**, the monorepo projection plus a messaging layer for early conflict avoidance. Its correct backend is Postgres. A git repository on a dumb remote is the poor man's backend. The two are swappable behind one contract. Source code stays in git under both. The workspace is advisory: anyone may push member trunks directly, and the manifest follows them, so using Sharp stays optional. The workspace exists to compress: an agent publishes a small footprint summary, and shares changesets only with agents whose summaries overlap, and a lock decides who writes first when they truly conflict. It is ephemeral by default and garbage collected once no conflict needs it. A single repository needs no workspace, so "no database" still holds for it. [`workspace-backend.md`](./workspace-backend.md) is the design.
+
 ## 2. Principles
 
 ### 2.1 Git's formats, not git's commands
@@ -31,6 +33,9 @@ Owner decision, 2026-10-14: Sharp ships as one standalone program that is useful
 
 - `cargo install sharp` or one static binary. Sharp has no runtime dependency. Language servers are optional and detected at run time.
 - `sharp` runs inside any clone with no configuration. `.sharp/` is optional and holds only policy (§4).
+- Owner decision, 2026-10-14: **Sharp is a foundational component.** It imports no Superfield crate, including Melt, nexum, sf-db and forgectl, not even as a dev-dependency. It inherits no Superfield dependency through one. Superfield crates may depend on Sharp. The dependency never points the other way.
+- Owner decision, 2026-10-14: **Sharp uses the same third-party dependencies as the rest of Superfield.** Where Sharp needs a crate Superfield also uses, it takes the same crate at the same version through the workspace's shared pins. It chooses new crates by the same buy-versus-build rules in `docs/engineering-strategy.md` §3, so `sqlx` is refused here too. Independence means no Superfield code, not a separate dependency set.
+- Known violations, 2026-10-14, to be removed: the `sf-db` dev-dependency used by `tests/postgres.rs`; the optional `sqlx` dependency; and the legacy modules `episode.rs`, `repo.rs`, `runtime_signal.rs` and `merge_flow.rs` behind the `postgres` feature (§14). Those modules are Superfield code that serves sf-cli and sf-loop against sf-db's schema. They move out of Sharp into the crates that use them. `clap` and `serde-saphyr` are used by more than one crate without a shared workspace pin, and move to one.
 - No verb imports forgectl, nexum, melt or sf-db. Anything a planner supplies, such as a task's declared paths, arrives as command-line input or a file under `.sharp/tasks/`. forgectl is one client among any.
 - Episodes do not need a harness. `sharp task start`, `sharp read`, `sharp task touch` and `sharp task finish` record a task from the command line. A harness that wants richer episodes writes the same refs through the library.
 - Every verb prints one JSON object on stdout, prints a JSON error on stderr on failure, and uses a fixed exit code per failure class (§10). Any agent, including one driven by a plain shell tool, can use it. An MCP server is a thin adapter over the same verbs.
@@ -253,6 +258,8 @@ A task that needs tests runs them in the same scratch directory as the gate, fro
 
 ## 11. The monorepo projection
 
+> **Extended by [`workspace-backend.md`](./workspace-backend.md), owner decision 2026-10-14.** The manifest moves into a workspace backend, git or Postgres. The workspace is advisory: the manifest follows member trunks and never gates them. A cross-member change still lands one member at a time, in dependency order, and can stop partway, as "Writing" below says.
+
 Owner decision, 2026-10-14: an organisation with many repositories gets one view of all of them, the way Scion's monorepo gives Anthropic one view, without merging any history. The view is a projection: derived, rebuildable, and read through the same verbs as any repository.
 
 **Building the view.** A projection repository lists its members in `.sharp/mono.toml`: a name, a source (local path or remote URL, fetched into a bare clone under `<git-dir>/sharp/mono/`), and a ref. Its object database reaches every member's objects through `objects/info/alternates`, so nothing is copied. `sharp mono build` opens an empty tree in the editor, inserts each member's tip tree under its name as a subtree, writes the root tree, writes a commit with the previous view as parent and a message listing each member's ref and commit, and moves `refs/sharp/mono/main` by compare-and-swap. Only the root tree is new. Every member subtree is shared by id with the member repository. A rebuild after a member ref moves costs one subtree insertion per member.
@@ -411,7 +418,7 @@ Every verb was exercised with `git` absent, and `git fsck --strict` was clean af
 
 1. Whether the appliance customer gets one consolidated repository by default or the projection of §11. Default: the projection, since the owner asked for a Scion-style view. The consolidated repository is the simpler answer where it is possible.
 2. Whether a member of the monorepo projection may itself be a projection. Default: no, until a need appears.
-3. How a partial cross-member landing is retried or reverted. Default: the episode records which members landed, and the agent retries the remainder from the same change id.
+3. How a partial cross-member landing is retried or reverted. Settled by [`workspace-backend.md`](./workspace-backend.md) §3.4: members land in dependency order, the episode records which landed, the agent retries the remainder with the same change id, and breaking changes follow expand and contract.
 4. How the scratch directory of §7 is provisioned. Default: a temporary directory under `TMPDIR`. The appliance uses its per-project microVM from `docs/architecture.md`.
 5. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
 6. Which Sharp refs transport carries (16.2 item 7), and whether the honesty gate's cost inside `projection` (16.3 item 4) is acceptable on the monorepo.
