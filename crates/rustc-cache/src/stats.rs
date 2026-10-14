@@ -39,6 +39,31 @@ pub fn counts(log: &str) -> Counts {
     c
 }
 
+/// `superfield-shared-compile-cache`: the same fold per build (the fourth
+/// field, the cargo pid), most recent build last. Lines without one are a
+/// single group named `-`.
+pub fn builds(log: &str) -> Vec<(String, Counts)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut lines: BTreeMap<String, String> = BTreeMap::new();
+    for line in log.lines() {
+        let id = line.split('\t').nth(3).unwrap_or("-").to_string();
+        if let Some(i) = order.iter().position(|o| *o == id) {
+            order.remove(i);
+        }
+        order.push(id.clone());
+        let text = lines.entry(id).or_default();
+        text.push_str(line);
+        text.push('\n');
+    }
+    order
+        .into_iter()
+        .map(|id| {
+            let c = counts(&lines[&id]);
+            (id, c)
+        })
+        .collect()
+}
+
 fn tree_bytes(dir: &Path) -> (u64, u64) {
     let (mut bytes, mut entries) = (0, 0);
     let Ok(rd) = std::fs::read_dir(dir.join("entries")) else {
@@ -93,5 +118,13 @@ mod tests {
         );
         assert_eq!(c.passthrough["test-harness"], 2);
         assert_eq!(c.passthrough["query"], 1);
+    }
+
+    #[test]
+    fn builds_group_by_cargo_pid_most_recent_last() {
+        let b = builds("miss\ta\t1\t10\nhit\tb\t2\t20\nhit\tc\t3\t10\nhit\td\t4\t20\n");
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[0].0.as_str(), b[0].1.hits, b[0].1.misses), ("10", 1, 1));
+        assert_eq!((b[1].0.as_str(), b[1].1.hits, b[1].1.misses), ("20", 2, 0));
     }
 }

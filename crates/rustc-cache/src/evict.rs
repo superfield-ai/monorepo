@@ -1,0 +1,326 @@
+//! `superfield-shared-compile-cache`: the store's size budget and its
+//! least-recently-used eviction (docs/technical/rustc-cache.md).
+//!
+//! Insertion makes an entry visible by renaming a whole directory into
+//! `entries/`; eviction is the same move backwards. An entry is renamed out
+//! of `entries/` into `tmp/` before anything inside it is deleted, so a
+//! concurrent reader sees a complete entry or none. A reader that found the
+//! entry just before it moved fails its restore and compiles for real.
+//!
+//! The wrapper runs [`maybe_evict`] after a store: at most once per
+//! [`EVICT_INTERVAL_SECS`], and only in the one process that wins
+//! [`LOCK_FILE`]. Every other process skips, so no build ever waits.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub const BUDGET_ENV: &str = "FORGE_RUSTC_CACHE_BUDGET";
+pub const BUDGET_FILE: &str = "budget";
+pub const DEFAULT_BUDGET: u64 = 32 << 30;
+pub const LOCK_FILE: &str = "evict.lock";
+pub const STAMP_FILE: &str = "evict.stamp";
+pub const EVICT_INTERVAL_SECS: u64 = 60;
+/// A lock this old belongs to an evictor that died.
+pub const STALE_LOCK_SECS: u64 = 600;
+/// A `tmp/` directory this old belongs to a process that died mid-store.
+pub const STALE_TMP_SECS: u64 = 3600;
+/// `events.log` is rotated to `events.log.1` past this size.
+pub const EVENTS_ROTATE_BYTES: u64 = 8 << 20;
+
+/// `40G`, `512M`, `1T`, `100K` or plain bytes. Powers of 1024.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let t = text.trim().to_ascii_uppercase();
+    let t = t.strip_suffix("IB").or_else(|| t.strip_suffix('B')).unwrap_or(&t);
+    let (num, mult) = match t.chars().last()? {
+        'K' => (&t[..t.len() - 1], 1u64 << 10),
+        'M' => (&t[..t.len() - 1], 1 << 20),
+        'G' => (&t[..t.len() - 1], 1 << 30),
+        'T' => (&t[..t.len() - 1], 1 << 40),
+        _ => (t, 1),
+    };
+    num.trim().parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// The budget in force for `store`: the env, else the `budget` file, else
+/// [`DEFAULT_BUDGET`].
+pub fn budget(store: &Path) -> u64 {
+    if let Some(b) = std::env::var(BUDGET_ENV).ok().and_then(|v| parse_size(&v)) {
+        return b;
+    }
+    std::fs::read_to_string(store.join(BUDGET_FILE))
+        .ok()
+        .and_then(|t| parse_size(&t))
+        .unwrap_or(DEFAULT_BUDGET)
+}
+
+pub fn set_budget(store: &Path, bytes: u64) -> std::io::Result<()> {
+    std::fs::create_dir_all(store)?;
+    let tmp = store.join(format!(".{BUDGET_FILE}.{}", std::process::id()));
+    std::fs::write(&tmp, format!("{bytes}\n"))?;
+    std::fs::rename(tmp, store.join(BUDGET_FILE))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub dir: PathBuf,
+    pub bytes: u64,
+    pub last_use: SystemTime,
+}
+
+/// Every entry in the store, oldest last use first.
+pub fn entries(store: &Path) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let Ok(shards) = std::fs::read_dir(store.join("entries")) else {
+        return out;
+    };
+    for shard in shards.flatten() {
+        let Ok(rd) = std::fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let dir = e.path();
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let bytes = files
+                .flatten()
+                .filter_map(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .sum();
+            let last_use = std::fs::metadata(dir.join(crate::store::META))
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            out.push(Entry {
+                dir,
+                bytes,
+                last_use,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.last_use.cmp(&b.last_use).then(a.dir.cmp(&b.dir)));
+    out
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub removed: u64,
+    pub freed_bytes: u64,
+    pub kept_bytes: u64,
+    pub kept_entries: u64,
+}
+
+fn age(p: &Path) -> Option<Duration> {
+    let m = std::fs::metadata(p).and_then(|m| m.modified()).ok()?;
+    SystemTime::now().duration_since(m).ok()
+}
+
+fn remove_tree(dir: &Path) {
+    // Store files are read-only; on unix the directory's mode is what
+    // matters for removal, but restore write permission for other systems.
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                let mut perm = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(false);
+                let _ = std::fs::set_permissions(e.path(), perm);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Evict least recently used entries until the store fits `budget`.
+pub fn evict(store: &Path, budget: u64) -> Report {
+    let tmp = store.join("tmp");
+    let _ = std::fs::create_dir_all(&tmp);
+    // Leftovers of processes that died mid-store (or mid-evict).
+    if let Ok(rd) = std::fs::read_dir(&tmp) {
+        for e in rd.flatten() {
+            if age(&e.path()).is_some_and(|a| a.as_secs() >= STALE_TMP_SECS) {
+                remove_tree(&e.path());
+            }
+        }
+    }
+    let all = entries(store);
+    let mut total: u64 = all.iter().map(|e| e.bytes).sum();
+    let mut report = Report::default();
+    for (n, e) in all.iter().enumerate() {
+        if total <= budget {
+            report.kept_entries = (all.len() - n) as u64;
+            break;
+        }
+        let gone = tmp.join(format!("evict-{}-{n}", std::process::id()));
+        // The rename is the eviction: after it no reader can find the entry.
+        if std::fs::rename(&e.dir, &gone).is_ok() {
+            remove_tree(&gone);
+            report.removed += 1;
+            report.freed_bytes += e.bytes;
+        }
+        total = total.saturating_sub(e.bytes);
+    }
+    report.kept_bytes = total;
+    // Appenders open the log per line, so a rename loses no event.
+    let log = store.join("events.log");
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > EVENTS_ROTATE_BYTES) {
+        let _ = std::fs::rename(&log, store.join("events.log.1"));
+    }
+    report
+}
+
+/// Evict if this process wins the lock and the last pass is old enough.
+/// Never waits: returns `None` when it did not run.
+pub fn maybe_evict(store: &Path) -> Option<Report> {
+    let stamp = store.join(STAMP_FILE);
+    if age(&stamp).is_some_and(|a| a.as_secs() < EVICT_INTERVAL_SECS) {
+        return None;
+    }
+    let lock = store.join(LOCK_FILE);
+    let take = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .is_ok()
+    };
+    if !take() {
+        if !age(&lock).is_some_and(|a| a.as_secs() >= STALE_LOCK_SECS) {
+            return None;
+        }
+        let _ = std::fs::remove_file(&lock);
+        if !take() {
+            return None;
+        }
+    }
+    let report = evict(store, budget(store));
+    let _ = std::fs::write(&stamp, b"");
+    let _ = std::fs::remove_file(&lock);
+    Some(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Meta, Store};
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("forge-rc-evict-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn put(store: &Store, key: &str, body: &[u8], scratch: &Path) {
+        let out = scratch.join(format!("out-{key}"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("libx.rlib"), body).unwrap();
+        let meta = Meta {
+            crate_name: "x".into(),
+            outputs: vec!["libx.rlib".into()],
+            stderr: String::new(),
+            stdout: String::new(),
+            rustc_version: "v".into(),
+        };
+        store.insert(key, &out, &meta).unwrap();
+    }
+
+    #[test]
+    fn sizes_parse_in_powers_of_1024() {
+        assert_eq!(parse_size("40G"), Some(40 << 30));
+        assert_eq!(parse_size("512MiB"), Some(512 << 20));
+        assert_eq!(parse_size("7"), Some(7));
+        assert_eq!(parse_size("2x"), None);
+    }
+
+    #[test]
+    fn eviction_removes_the_least_recently_used_until_the_store_fits() {
+        let d = scratch("lru");
+        let store = Store::new(&d.join("s"));
+        let keys = ["aa11", "bb22", "cc33"];
+        for (i, k) in keys.iter().enumerate() {
+            put(&store, &format!("{k}000000"), &vec![b'x'; 1000], &d);
+            let meta = store.entry_dir(&format!("{k}000000")).join(crate::store::META);
+            let t = SystemTime::now() - Duration::from_secs(1000 - i as u64 * 100);
+            std::fs::File::open(meta).unwrap().set_modified(t).unwrap();
+        }
+        let r = evict(store.root(), 2500);
+        assert_eq!(r.removed, 1, "{r:?}");
+        assert!(store.lookup("aa11000000").is_none(), "oldest must go");
+        assert!(store.lookup("bb22000000").is_some());
+        assert!(store.lookup("cc33000000").is_some());
+        let r = evict(store.root(), 0);
+        assert_eq!((r.removed, r.kept_bytes), (2, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_held_lock_skips_and_a_stale_one_is_taken_over() {
+        let d = scratch("lock");
+        let store = Store::new(&d.join("s"));
+        put(&store, "dd44000000", b"y", &d);
+        std::fs::write(store.root().join(BUDGET_FILE), "0").unwrap();
+        std::fs::write(store.root().join(LOCK_FILE), b"").unwrap();
+        assert!(maybe_evict(store.root()).is_none(), "a live lock must skip");
+        assert!(store.lookup("dd44000000").is_some());
+        let old = SystemTime::now() - Duration::from_secs(STALE_LOCK_SECS + 5);
+        std::fs::File::open(store.root().join(LOCK_FILE))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let r = maybe_evict(store.root()).expect("a stale lock is taken over");
+        assert_eq!(r.removed, 1);
+        assert!(!store.root().join(LOCK_FILE).exists());
+        assert!(maybe_evict(store.root()).is_none(), "throttled by the stamp");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Readers racing a zero-budget evictor: every restore that succeeds
+    /// returns that key's own bytes, never a partial or foreign file.
+    #[test]
+    fn concurrent_readers_never_see_a_partial_entry() {
+        let d = scratch("race");
+        let root = d.join("s");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let evictor = {
+            let (root, stop) = (root.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    evict(&root, 0);
+                }
+            })
+        };
+        let workers: Vec<_> = (0..6)
+            .map(|t| {
+                let (root, d) = (root.clone(), d.clone());
+                std::thread::spawn(move || {
+                    let store = Store::new(&root);
+                    let mut ok = 0;
+                    for n in 0..150 {
+                        let key = format!("{:02x}{t}{n:07}", n % 4);
+                        let body = format!("{key}").repeat(3000);
+                        let w = d.join(format!("w{t}"));
+                        put(&store, &key, body.as_bytes(), &w);
+                        if let Some((meta, entry)) = store.lookup(&key) {
+                            let out = d.join(format!("r{t}"));
+                            std::fs::create_dir_all(&out).unwrap();
+                            if crate::store::restore(&entry, &meta.outputs[0], &out).is_ok() {
+                                let got = std::fs::read(out.join("libx.rlib")).unwrap();
+                                assert_eq!(got, body.as_bytes(), "wrong bytes for {key}");
+                                ok += 1;
+                            }
+                        }
+                    }
+                    ok
+                })
+            })
+            .collect();
+        let mut restored = 0;
+        for w in workers {
+            restored += w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        evictor.join().unwrap();
+        assert!(restored > 0, "the race never let a restore through");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
