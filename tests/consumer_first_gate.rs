@@ -330,7 +330,7 @@ fn every_no_flowd_refusal_names_both_the_systemd_and_the_per_user_path() {
         Err(forge_core::bound::BoundError::Unreachable(m)) => m,
         other => panic!("expected Unreachable, got {other:?}"),
     };
-    assert!(msg.contains("systemctl status flowd"), "{msg}");
+    assert!(msg.contains("status flowd"), "{msg}");
     assert!(
         msg.contains("install-flowd.sh --profile developer --prefix"),
         "{msg}"
@@ -351,7 +351,7 @@ fn every_no_flowd_refusal_names_both_the_systemd_and_the_per_user_path() {
     );
     for site in sites {
         let window = &site[..site.len().min(260)];
-        assert!(window.contains("systemctl status flowd"), "{window}");
+        assert!(window.contains("status flowd"), "{window}");
         assert!(window.contains("DEV_DAEMON_HINT"), "{window}");
     }
 }

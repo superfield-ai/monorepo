@@ -12,7 +12,7 @@
 
 use crate::config::PushConfig;
 use crate::ledger::GateAuditLine;
-use crate::policy::{match_policy, PolicyEntry, PolicyOutcome};
+use crate::policy::{match_policy_at, PolicyEntry, PolicyOutcome, DEFAULT_POLICY_PATH};
 use forge_core::bound::wire::GateRequest;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +46,17 @@ pub struct GateContext {
     pub trust: crate::config::TrustConfig,
 }
 
+impl GateContext {
+    /// The policy file this daemon loaded, for refusals to name
+    /// (`flowd-refusal-names-real-policy-path`). Absent only in contexts
+    /// built without one, where the system install's path is the default.
+    pub fn loaded_policy_path(&self) -> &Path {
+        self.policy_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new(DEFAULT_POLICY_PATH))
+    }
+}
+
 /// Answer one `gate` request — `docs/technical/daemon.md` §7.1's sequence,
 /// picking up after the peer check the caller (`server::handle_connection`)
 /// already performed. `uid`/`pid` are `SO_PEERCRED`'s, for the audit line;
@@ -61,8 +72,9 @@ pub fn resolve_gate(
 ) -> forge_core::bound::wire::GateResponse {
     use forge_core::bound::wire::GateResponse;
 
-    let outcome = match_policy(
+    let outcome = match_policy_at(
         &ctx.policy,
+        ctx.loaded_policy_path(),
         uid,
         &request.project,
         &request.command,
@@ -564,12 +576,14 @@ fn resolve_merge_feature(
 
     let live_policy_check: std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync> = {
         let policy = ctx.policy.clone();
+        let policy_path = ctx.loaded_policy_path().to_path_buf();
         let req_project = request.project.clone();
         let req_command = request.command.clone();
         let req_feature = request.feature_id.clone();
         std::sync::Arc::new(move || {
-            match match_policy(
+            match match_policy_at(
                 &policy,
+                &policy_path,
                 uid,
                 &req_project,
                 &req_command,
@@ -1002,6 +1016,29 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_refusal_names_the_policy_file_beside_the_daemons_config() {
+        let log_root = scratch_dir("user-policy");
+        let config_dir = scratch_dir("user-config");
+        let policy_path = config_dir.join("policy.yaml");
+        let ctx = GateContext {
+            policy_path: Some(policy_path.clone()),
+            ..GateContext::default()
+        };
+        let response = resolve_gate(base_request("merge-feature"), &ctx, &log_root, 1000, 1, 0);
+        match response {
+            forge_core::bound::wire::GateResponse::Refused { reason, fix } => {
+                let named = policy_path.display().to_string();
+                let fix = fix.expect("a refusal carries a fix");
+                assert!(reason.contains(&named), "{reason}");
+                assert!(fix.starts_with(&format!("add to {named}:")), "{fix}");
+                assert!(!reason.contains(DEFAULT_POLICY_PATH), "{reason}");
+                assert!(!fix.contains(DEFAULT_POLICY_PATH), "{fix}");
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
     }
 
     #[test]

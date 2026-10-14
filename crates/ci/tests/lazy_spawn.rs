@@ -319,7 +319,7 @@ fn no_binary_anywhere_still_gets_the_unchanged_fixed_refusal() {
         BoundError::Unreachable(msg) => {
             assert!(msg.contains(&socket_path.display().to_string()), "{msg}");
             assert!(msg.contains("forgectl ci-exec"), "{msg}");
-            assert!(msg.contains("systemctl status flowd"), "{msg}");
+            assert!(msg.contains("status flowd"), "{msg}");
         }
         other => panic!("expected Unreachable, got {other:?}"),
     }

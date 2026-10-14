@@ -6,7 +6,7 @@
 use crate::gate::{
     attempt_profile_admissible, audit, check_push_credential, workflow_mismatch_reason, GateContext,
 };
-use crate::policy::{match_policy, PolicyOutcome};
+use crate::policy::{match_policy_at, PolicyOutcome};
 use forge_core::bound::wire::GateRequest;
 use std::path::Path;
 
@@ -132,13 +132,22 @@ pub(crate) fn resolve_release_tag(
         now,
         policy_check: {
             let policy = ctx.policy.clone();
+            let policy_path = ctx.loaded_policy_path().to_path_buf();
             let (p, c, f) = (
                 request.project.clone(),
                 request.command.clone(),
                 request.feature_id.clone(),
             );
             Some(std::sync::Arc::new(move || {
-                match match_policy(&policy, uid, &p, &c, &f, now + started.elapsed().as_secs()) {
+                match match_policy_at(
+                    &policy,
+                    &policy_path,
+                    uid,
+                    &p,
+                    &c,
+                    &f,
+                    now + started.elapsed().as_secs(),
+                ) {
                     PolicyOutcome::Allowed(_) => Ok(()),
                     PolicyOutcome::Refused(r) => Err(r.reason),
                 }

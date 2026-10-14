@@ -621,9 +621,10 @@ fn unreachable_message(
 ) -> String {
     format!(
         "flowd is not running or not reachable at {} ({io_error}).\n  This command needs it: {}.\n  \
-         Check: systemctl status flowd; is this uid in group flowd-clients?\n  {}",
+         Check: {}; is this uid in group flowd-clients?\n  {}",
         socket_path.display(),
         caller_command,
+        crate::flowd_unit::status_command(),
         DEV_DAEMON_HINT
     )
 }
@@ -1209,7 +1210,7 @@ mod tests {
             BoundError::Unreachable(msg) => {
                 assert!(msg.contains(&socket_path.display().to_string()), "{}", msg);
                 assert!(msg.contains("forgectl ci-exec"), "{}", msg);
-                assert!(msg.contains("systemctl status flowd"), "{}", msg);
+                assert!(msg.contains(crate::flowd_unit::status_command()), "{}", msg);
                 assert!(msg.contains("per-user development daemon"), "{}", msg);
                 assert!(msg.contains("--profile developer"), "{}", msg);
             }
