@@ -142,11 +142,21 @@ pub struct DiffChange {
 /// One conflicted path of a tree merge (§6.1 "term").
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Conflict {
+    /// The path on our side (the destination of a rename).
     pub path: String,
+    /// The path on their side; equals `path` unless the sides disagree.
+    pub theirs_path: String,
     pub base_id: Option<ObjectId>,
     pub ours_id: Option<ObjectId>,
     pub theirs_id: Option<ObjectId>,
-    /// The library's conflict classification, as text.
+    pub base_mode: Option<String>,
+    pub ours_mode: Option<String>,
+    pub theirs_mode: Option<String>,
+    /// The blob the library wrote at `path` in the merged tree, with conflict
+    /// markers, when it attempted a content merge.
+    pub merged_id: Option<ObjectId>,
+    /// `both-modified`, `add-add`, `modify-delete`, `rename-related`,
+    /// `submodule`, or `other:<detail>`.
     pub kind: String,
 }
 
@@ -162,8 +172,14 @@ pub struct MergeOutcome {
 pub struct BlameLine {
     /// 1-based line number in the blamed revision.
     pub line: u32,
+    /// 1-based line number in the introducing commit's version of the file.
+    pub source_line: u32,
     pub commit: ObjectId,
     pub author: String,
+    /// Author time of the introducing commit, seconds since the epoch.
+    pub time: i64,
+    /// The file's path in the introducing commit when it differs (a rename).
+    pub source_path: Option<String>,
 }
 
 fn g<E: std::fmt::Display>(e: E) -> SharpError {
@@ -865,24 +881,228 @@ pub fn checkout_tree(repo: &Repo, tree_id: ObjectId, dir: &Path) -> Result<(), S
     Ok(())
 }
 
-// ── Merge and blame: declared here, built by the next agent ─────────────────
+// ── Blob diff ───────────────────────────────────────────────────────────────
 
-/// Three-way merge of `ours` and `theirs` over `base` without a working copy.
-/// Returns the merged tree and the conflicted paths (§6).
-#[allow(unused_variables)]
+/// Whether a blob looks binary to git: a NUL byte in the first 8000 bytes.
+pub fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
+}
+
+/// Renders hunks the way `git diff` prints them: `@@ -a[,n] +b[,m] @@`,
+/// a `0` start for an empty side, and the no-newline marker.
+struct GitHunks(String);
+
+impl gix::diff::blob::unified_diff::ConsumeHunk for GitHunks {
+    type Out = String;
+
+    fn consume_hunk(
+        &mut self,
+        header: gix::diff::blob::unified_diff::HunkHeader,
+        lines: &[(gix::diff::blob::unified_diff::DiffLineKind, &[u8])],
+    ) -> std::io::Result<()> {
+        use std::fmt::Write as _;
+        let range = |start: u32, len: u32| match len {
+            0 => "0,0".to_string(),
+            1 => start.to_string(),
+            n => format!("{start},{n}"),
+        };
+        let _ = writeln!(
+            self.0,
+            "@@ -{} +{} @@",
+            range(header.before_hunk_start, header.before_hunk_len),
+            range(header.after_hunk_start, header.after_hunk_len)
+        );
+        for (kind, line) in lines {
+            self.0.push(kind.to_prefix());
+            self.0.push_str(&line.to_str_lossy());
+            if !line.ends_with(b"\n") {
+                self.0.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> String {
+        self.0
+    }
+}
+
+/// A unified patch (`@@` hunks only, no `---`/`+++` header) turning `old`
+/// into `new`, with `context` lines around each hunk, using the repository's
+/// configured diff algorithm and git's hunk header format. `None` when either
+/// side is binary. A missing side is the empty file.
+pub fn diff_blobs_unified(
+    repo: &Repo,
+    old: Option<ObjectId>,
+    new: Option<ObjectId>,
+    context: u32,
+) -> Result<Option<String>, SharpError> {
+    use gix::diff::blob::unified_diff::ContextSize;
+    use gix::diff::blob::{diff_with_slider_heuristics, sources::byte_lines, InternedInput, UnifiedDiff};
+    let old_bytes = match old {
+        Some(id) => read_blob(repo, id)?,
+        None => Vec::new(),
+    };
+    let new_bytes = match new {
+        Some(id) => read_blob(repo, id)?,
+        None => Vec::new(),
+    };
+    if is_binary(&old_bytes) || is_binary(&new_bytes) {
+        return Ok(None);
+    }
+    let algorithm = repo.inner.diff_algorithm().map_err(g)?;
+    let input = InternedInput::new(byte_lines(&old_bytes), byte_lines(&new_bytes));
+    let diff = diff_with_slider_heuristics(algorithm, &input);
+    let out = UnifiedDiff::new(&diff, &input, GitHunks(String::new()), ContextSize::symmetrical(context))
+        .consume()
+        .map_err(g)?;
+    Ok(Some(out))
+}
+
+/// The id of the empty tree. Nothing is written; the library serves it
+/// without an object on disk.
+pub fn empty_tree(repo: &Repo) -> ObjectId {
+    repo.inner.empty_tree().id().detach().into()
+}
+
+// ── Merge ───────────────────────────────────────────────────────────────────
+
+fn change_location(c: &gix::diff::tree_with_rewrites::Change) -> String {
+    use gix::diff::tree_with_rewrites::Change as C;
+    match c {
+        C::Addition { location, .. }
+        | C::Deletion { location, .. }
+        | C::Modification { location, .. }
+        | C::Rewrite { location, .. } => location.to_str_lossy().into_owned(),
+    }
+}
+
+fn conflict_kind(c: &gix::merge::tree::Conflict) -> String {
+    use gix::diff::tree_with_rewrites::Change as C;
+    use gix::merge::tree::{Resolution, ResolutionFailure as F};
+    let (ours, theirs) = c.changes_in_resolution();
+    let is_rename = |x: &C| matches!(x, C::Rewrite { .. });
+    let both_added = matches!(ours, C::Addition { .. }) && matches!(theirs, C::Addition { .. });
+    match &c.resolution {
+        Ok(Resolution::OursModifiedTheirsModifiedThenBlobContentMerge { .. }) => {
+            if both_added {
+                "add-add".into()
+            } else if is_rename(ours) || is_rename(theirs) {
+                "rename-related".into()
+            } else {
+                "both-modified".into()
+            }
+        }
+        Ok(Resolution::OursModifiedTheirsRenamedAndChangedThenRename { .. })
+        | Ok(Resolution::SourceLocationAffectedByRename { .. })
+        | Err(F::OursRenamedTheirsRenamedToSameLocation)
+        | Err(F::OursRenamedTheirsRenamedDifferently { .. })
+        | Err(F::OursModifiedTheirsRenamedTypeMismatch)
+        | Err(F::OursDeletedTheirsRenamed)
+        | Err(F::OursModifiedTheirsDirectoryThenOursRenamed { .. })
+        | Err(F::OursDirectoryTheirsNonDirectoryTheirsRenamed { .. }) => "rename-related".into(),
+        Err(F::OursModifiedTheirsDeleted) => "modify-delete".into(),
+        Err(F::OursAddedTheirsAddedTypeMismatch { .. }) => "add-add".into(),
+        Err(F::SubmoduleMerge) | Err(F::SubmoduleAddAdd) => "submodule".into(),
+        Ok(Resolution::Forced(f)) => format!("forced:{f:?}"),
+        Err(F::Unknown) => "unknown".into(),
+    }
+}
+
+/// Three-way merge of `ours` and `theirs` over `base` (the empty tree when
+/// `None`) without a working copy. Returns the merged tree and every path git
+/// would still consider conflicted (§6). Where the library produced a merged
+/// blob with conflict markers, the returned tree holds it at the conflicted
+/// path and [`Conflict::merged_id`] names it; callers replace those entries.
+/// A modify/delete keeps the modified side in the tree. Rename detection is
+/// on, so an edit on one side of a file renamed on the other merges clean at
+/// the new path and is not listed.
 pub fn merge_trees(
     repo: &Repo,
     base: Option<ObjectId>,
     ours: ObjectId,
     theirs: ObjectId,
 ) -> Result<MergeOutcome, SharpError> {
-    todo!("merge_trees: gix tree merge with conflict listing (git-backed-design.md §6)")
+    use gix::merge::tree::TreatAsUnresolved;
+    let ancestor = base
+        .map(|t| t.0)
+        .unwrap_or_else(|| repo.inner.empty_tree().id().detach());
+    let labels = gix::merge::blob::builtin_driver::text::Labels {
+        ancestor: Some(BStr::new(b"base")),
+        current: Some(BStr::new(b"ours")),
+        other: Some(BStr::new(b"theirs")),
+    };
+    let options = repo.inner.tree_merge_options().map_err(g)?;
+    let mut outcome = repo
+        .inner
+        .merge_trees(ancestor, ours.0, theirs.0, labels, options)
+        .map_err(g)?;
+    let tree: ObjectId = outcome.tree.write().map_err(g)?.detach().into();
+    let how = TreatAsUnresolved::git();
+    let mut conflicts = Vec::new();
+    for c in outcome.conflicts.iter().filter(|c| c.is_unresolved(how)) {
+        let (ours_change, theirs_change) = c.changes_in_resolution();
+        let path = change_location(ours_change);
+        let [base_e, ours_e, theirs_e] = c.entries();
+        let merged_id = c.content_merge().map(|m| ObjectId(m.merged_blob_id));
+        conflicts.push(Conflict {
+            path,
+            theirs_path: change_location(theirs_change),
+            base_id: base_e.map(|e| ObjectId(e.id)),
+            ours_id: ours_e.map(|e| ObjectId(e.id)),
+            theirs_id: theirs_e.map(|e| ObjectId(e.id)),
+            base_mode: base_e.map(|e| mode_string(e.mode)),
+            ours_mode: ours_e.map(|e| mode_string(e.mode)),
+            theirs_mode: theirs_e.map(|e| mode_string(e.mode)),
+            merged_id,
+            kind: conflict_kind(c),
+        });
+    }
+    conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(MergeOutcome { tree, conflicts })
 }
 
-/// Line attribution of `path` at `commit`.
-#[allow(unused_variables)]
+// ── Blame ───────────────────────────────────────────────────────────────────
+
+/// Line attribution of `path` at `commit`, one entry per line in order, with
+/// whole-file renames followed. The author is the introducing commit's author
+/// name.
 pub fn blame(repo: &Repo, commit: ObjectId, path: &str) -> Result<Vec<BlameLine>, SharpError> {
-    todo!("blame: gix blame_file (git-backed-design.md §10)")
+    let path = path.trim_matches('/');
+    let options = gix::repository::blame_file::Options {
+        rewrites: Some(gix::diff::Rewrites::default()),
+        ..Default::default()
+    };
+    let outcome = repo
+        .inner
+        .blame_file(BStr::new(path.as_bytes()), commit.0, options)
+        .map_err(g)?;
+    let mut authors: HashMap<ObjectId, (String, i64)> = HashMap::new();
+    let mut out = Vec::new();
+    for entry in &outcome.entries {
+        let id: ObjectId = entry.commit_id.into();
+        if !authors.contains_key(&id) {
+            let c = read_commit(repo, id)?;
+            authors.insert(id, (c.author.name, c.time));
+        }
+        let (author, time) = &authors[&id];
+        let source_path = entry
+            .source_file_name
+            .as_ref()
+            .map(|p| p.to_str_lossy().into_owned());
+        for (i, line) in entry.range_in_blamed_file().enumerate() {
+            out.push(BlameLine {
+                line: line as u32 + 1,
+                source_line: entry.start_in_source_file + i as u32 + 1,
+                commit: id,
+                author: author.clone(),
+                time: *time,
+                source_path: source_path.clone(),
+            });
+        }
+    }
+    out.sort_by_key(|l| l.line);
+    Ok(out)
 }
 
 // ── Small helpers other modules share ───────────────────────────────────────
@@ -1002,6 +1222,92 @@ mod tests {
 
         delete_ref_cas(&repo, "refs/heads/main", c2).unwrap();
         assert_eq!(ref_target(&repo, "refs/heads/main").unwrap(), None);
+    }
+
+    fn tree_of(repo: &Repo, files: &[(&str, &str)]) -> ObjectId {
+        let ups: Vec<(String, String, ObjectId)> = files
+            .iter()
+            .map(|(p, c)| {
+                (
+                    p.to_string(),
+                    "100644".to_string(),
+                    write_blob(repo, c.as_bytes()).unwrap(),
+                )
+            })
+            .collect();
+        edit_tree(repo, None, &ups, &[]).unwrap()
+    }
+
+    #[test]
+    fn merge_clean_conflict_modify_delete_and_rename_edit() {
+        let (_d, repo) = temp_repo();
+        let base = tree_of(&repo, &[("a.txt", "1\n2\n3\n4\n5\n"), ("keep.txt", "k\n")]);
+
+        // Clean: ours edits line 1, theirs edits line 5.
+        let ours = tree_of(&repo, &[("a.txt", "one\n2\n3\n4\n5\n"), ("keep.txt", "k\n")]);
+        let theirs = tree_of(&repo, &[("a.txt", "1\n2\n3\n4\nfive\n"), ("keep.txt", "k\n")]);
+        let out = merge_trees(&repo, Some(base), ours, theirs).unwrap();
+        assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
+        let merged = tree_lookup(&repo, out.tree, "a.txt").unwrap().unwrap();
+        assert_eq!(read_blob(&repo, merged.id).unwrap(), b"one\n2\n3\n4\nfive\n");
+
+        // Same-line conflict.
+        let theirs2 = tree_of(&repo, &[("a.txt", "uno\n2\n3\n4\n5\n"), ("keep.txt", "k\n")]);
+        let out = merge_trees(&repo, Some(base), ours, theirs2).unwrap();
+        assert_eq!(out.conflicts.len(), 1);
+        let c = &out.conflicts[0];
+        assert_eq!(c.path, "a.txt");
+        assert_eq!(c.kind, "both-modified");
+        assert!(c.base_id.is_some() && c.ours_id.is_some() && c.theirs_id.is_some());
+        let merged = tree_lookup(&repo, out.tree, "a.txt").unwrap().unwrap();
+        assert_eq!(Some(merged.id), c.merged_id);
+        let body = read_blob(&repo, merged.id).unwrap();
+        assert!(body.starts_with(b"<<<<<<< ours\n"), "{}", String::from_utf8_lossy(&body));
+
+        // Modify/delete: ours edits, theirs deletes. The edited side stays.
+        let theirs3 = tree_of(&repo, &[("keep.txt", "k\n")]);
+        let out = merge_trees(&repo, Some(base), ours, theirs3).unwrap();
+        assert_eq!(out.conflicts.len(), 1);
+        let c = &out.conflicts[0];
+        assert_eq!((c.path.as_str(), c.kind.as_str()), ("a.txt", "modify-delete"));
+        assert!(c.theirs_id.is_none());
+        assert!(tree_lookup(&repo, out.tree, "a.txt").unwrap().is_some());
+
+        // Rename on ours, edit on theirs: clean at the new path.
+        let ours4 = tree_of(&repo, &[("b.txt", "1\n2\n3\n4\n5\n"), ("keep.txt", "k\n")]);
+        let out = merge_trees(&repo, Some(base), ours4, theirs).unwrap();
+        assert!(out.conflicts.is_empty(), "{:?}", out.conflicts);
+        assert!(tree_lookup(&repo, out.tree, "a.txt").unwrap().is_none());
+        let moved = tree_lookup(&repo, out.tree, "b.txt").unwrap().unwrap();
+        assert_eq!(read_blob(&repo, moved.id).unwrap(), b"1\n2\n3\n4\nfive\n");
+
+        // No base: two unrelated trees adding the same path differently.
+        let out = merge_trees(&repo, None, ours, theirs2).unwrap();
+        assert_eq!(out.conflicts.len(), 1);
+        assert_eq!(out.conflicts[0].kind, "add-add");
+    }
+
+    #[test]
+    fn blame_attributes_lines_and_diff_is_unified() {
+        let (_d, repo) = temp_repo();
+        let t1 = tree_of(&repo, &[("f.txt", "a\nb\nc\n")]);
+        let c1 = write_commit(&repo, t1, &[], "one\n").unwrap();
+        let t2 = tree_of(&repo, &[("f.txt", "a\nB\nc\nd\n")]);
+        let c2 = write_commit(&repo, t2, &[c1], "two\n").unwrap();
+        let lines = blame(&repo, c2, "f.txt").unwrap();
+        let by: Vec<(u32, ObjectId)> = lines.iter().map(|l| (l.line, l.commit)).collect();
+        assert_eq!(by, vec![(1, c1), (2, c2), (3, c1), (4, c2)]);
+        assert_eq!(lines[0].author, "sharp");
+
+        let old = tree_lookup(&repo, t1, "f.txt").unwrap().unwrap().id;
+        let new = tree_lookup(&repo, t2, "f.txt").unwrap().unwrap().id;
+        let patch = diff_blobs_unified(&repo, Some(old), Some(new), 3).unwrap().unwrap();
+        assert_eq!(patch, "@@ -1,3 +1,4 @@\n a\n-b\n+B\n c\n+d\n");
+        let nl = write_blob(&repo, b"x").unwrap();
+        let patch = diff_blobs_unified(&repo, None, Some(nl), 3).unwrap().unwrap();
+        assert_eq!(patch, "@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n");
+        let bin = write_blob(&repo, b"\0\x01").unwrap();
+        assert!(diff_blobs_unified(&repo, Some(old), Some(bin), 3).unwrap().is_none());
     }
 
     #[test]
