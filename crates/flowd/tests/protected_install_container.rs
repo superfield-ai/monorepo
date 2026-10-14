@@ -929,13 +929,19 @@ async fn client(
     token: &str,
     timeout: Duration,
 ) -> GrpcFlowdClient {
-    GrpcFlowdClient::connect(&config(
-        &install.endpoint(),
-        installation,
-        install.ca_pem(),
-        token,
-        timeout,
-    ))
+    GrpcFlowdClient::connect_with_budgets(
+        &config(
+            &install.endpoint(),
+            installation,
+            install.ca_pem(),
+            token,
+            timeout,
+        ),
+        &forge_flowd_client::ControlPlaneBudgets {
+            control_rpc_deadline_secs: Install::CONTROL_RPC_DEADLINE_SECS,
+            ..Default::default()
+        },
+    )
     .await
     .expect("client connect")
 }

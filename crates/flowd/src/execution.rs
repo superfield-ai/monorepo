@@ -1659,10 +1659,22 @@ impl ExecutionBackend for AttemptEngine {
     /// termination: the attempt is `Cancelled` only once the supervisor
     /// confirms the runtime is gone and cleanup is done; otherwise it stays
     /// `Reconciling` with its slot held and the executor marked degraded.
+    /// A cancel of a step that is running right now answers `RunningStep`
+    /// (stopping) without waiting for the step's teardown.
     fn cancel_attempt(&self, execution_id: OperationId) -> Result<AttemptStatus, ProtocolError> {
-        self.request_cancel_of_running(execution_id);
+        let requested = self.request_cancel_of_running(execution_id);
         let attempt_lock = self.attempt_lock(execution_id);
-        let _attempt_guard = attempt_lock.lock().unwrap();
+        let _attempt_guard = match attempt_lock.try_lock() {
+            Ok(guard) => guard,
+            // The running submission holds the lock and finishes the
+            // attempt as `Cancelled` itself (`execution_cancel.rs`); never
+            // wait on its teardown inside a control RPC.
+            Err(std::sync::TryLockError::WouldBlock) if requested => {
+                return Ok(AttemptStatus::RunningStep);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => attempt_lock.lock().unwrap(),
+            Err(std::sync::TryLockError::Poisoned(e)) => panic!("attempt lock poisoned: {e}"),
+        };
         let now = (self.clock)();
         let mut record = self.load(execution_id)?;
         if record.state().is_terminal() {

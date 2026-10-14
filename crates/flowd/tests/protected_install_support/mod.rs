@@ -786,12 +786,19 @@ impl Install {
         install
     }
 
+    /// `control_plane.control_rpc_deadline_secs` for the scenario daemon and
+    /// its clients alike. It bounds a wedged daemon, not a speed: on a loaded
+    /// 16-cpu host (load 17-22) a child-session create overran the 5 s default
+    /// (`flowd-cancel-rpc-times-out-under-load`), and nothing in the scenario
+    /// asserts how fast a control call answers.
+    pub const CONTROL_RPC_DEADLINE_SECS: u64 = 60;
+
     /// `config.yaml` for the scenario; rewritten whenever the profile list
     /// changes. Owned `flowd:flowd 0600` as §3 demands.
     pub fn write_config(&self, extra: &[&str]) {
         let p = &self.prefix;
         let mut text = format!(
-            "profile: protected\nsocket: {s}\ncache_root: {p}/var/lib/flowd/cache\nrun_root: {p}/run/flowd/runs\nlog_root: {p}/var/log/flowd\nrepos_root: {p}/var/lib/flowd/repos\ndurable_root: {d}\nreceipt_key: {p}/etc/flowd/receipt.key\ninstallation: {inst}\nendpoint: {ep}\ntls_cert: {cert}\ntls_key: {key}\nuid_authority: retired\nidle_timeout_secs: 0\ncapability_grants: []\npush:\n  remote: origin\n  key: {p}/etc/flowd/push-key\n  git_identity: \"flowd <flowd@itest>\"\nexecution_profiles:\n  - name: ci-dev-noquota\n    cpu_cores: 1.0\n    memory_bytes: 536870912\n    pids_max: 256\n    workspace_bytes: 0\n    attempt_deadline: 1800\n    output_retained_bytes: 1048576\n",
+            "profile: protected\nsocket: {s}\ncache_root: {p}/var/lib/flowd/cache\nrun_root: {p}/run/flowd/runs\nlog_root: {p}/var/log/flowd\nrepos_root: {p}/var/lib/flowd/repos\ndurable_root: {d}\nreceipt_key: {p}/etc/flowd/receipt.key\ninstallation: {inst}\nendpoint: {ep}\ntls_cert: {cert}\ntls_key: {key}\nuid_authority: retired\nidle_timeout_secs: 0\ncapability_grants: []\npush:\n  remote: origin\n  key: {p}/etc/flowd/push-key\n  git_identity: \"flowd <flowd@itest>\"\nexecution_profiles:\n  - name: ci-dev-noquota\n    cpu_cores: 1.0\n    memory_bytes: 536870912\n    pids_max: 256\n    workspace_bytes: 0\n    attempt_deadline: 1800\n    output_retained_bytes: 1048576\ncontrol_plane:\n  control_rpc_deadline_secs: {deadline}\n",
             s = self.socket().display(),
             p = p.display(),
             d = self.durable_root().display(),
@@ -799,6 +806,7 @@ impl Install {
             ep = self.endpoint(),
             cert = self.pki.server_cert.display(),
             key = self.pki.server_key.display(),
+            deadline = Self::CONTROL_RPC_DEADLINE_SECS,
         );
         for line in extra {
             text.push_str(line);
