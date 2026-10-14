@@ -149,7 +149,8 @@ pub fn push_run(matches: &ArgMatches, repo: &Repo) -> Result<Value, SharpError> 
             SharpError::Usage("HEAD is detached; name the ref to push".into())
         })?,
     };
-    let tip: ObjectId = gitlib::ref_target(repo, &refname)?
+    // The ref's own object, so an annotated tag pushes its tag object.
+    let tip: ObjectId = gitlib::ref_target_direct(repo, &refname)?
         .ok_or_else(|| SharpError::RefNotFound(refname.clone()))?;
     // A configured name resolves through the config; anything else is a URL
     // or a path and gets no tracking ref.

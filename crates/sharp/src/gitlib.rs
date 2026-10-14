@@ -471,6 +471,26 @@ pub fn ref_target(repo: &Repo, refname: &str) -> Result<Option<ObjectId>, SharpE
     }
 }
 
+/// The object a ref holds, following symbolic refs but not peeling tag
+/// objects, so an annotated tag keeps its tag object. Transport uses this so
+/// a clone, fetch or push carries the tag object the way git does. `None`
+/// when the ref does not exist.
+pub fn ref_target_direct(repo: &Repo, refname: &str) -> Result<Option<ObjectId>, SharpError> {
+    let mut name = refname.to_string();
+    for _ in 0..16 {
+        let Some(r) = repo.inner.try_find_reference(name.as_str()).map_err(g)? else {
+            return Ok(None);
+        };
+        match r.target() {
+            gix::refs::TargetRef::Object(id) => return Ok(Some(ObjectId(id.to_owned()))),
+            gix::refs::TargetRef::Symbolic(n) => name = n.as_bstr().to_str_lossy().into_owned(),
+        }
+    }
+    Err(SharpError::Git(format!(
+        "{refname}: symbolic ref chain is too deep"
+    )))
+}
+
 /// Move `refname` to `new` only if it currently holds `expected` (`None`:
 /// the ref must not exist). One ref transaction with a reflog line
 /// `sharp: <log>`. On mismatch returns [`SharpError::RefCasFailed`] carrying
@@ -501,7 +521,31 @@ pub fn update_ref_cas(
         deref: false,
     };
     match repo.inner.edit_reference(edit) {
-        Ok(_) => Ok(()),
+        Ok(edits) => {
+            // The library accepts "must not exist" when the ref already
+            // holds `new`, and hands back the value it saw under the lock.
+            // That is not a move, so a caller expecting absence lost the
+            // swap: without this, two processes creating one ref both log
+            // a move and the operation log (§8.1) holds one move twice.
+            let already_held = expected.is_none()
+                && edits.iter().any(|e| {
+                    matches!(
+                        &e.change,
+                        Change::Update {
+                            expected: PreviousValue::MustExistAndMatch(_),
+                            ..
+                        }
+                    )
+                });
+            if already_held {
+                return Err(SharpError::RefCasFailed {
+                    ref_name: refname.to_string(),
+                    expected: "<absent>".into(),
+                    observed: new.to_string(),
+                });
+            }
+            Ok(())
+        }
         Err(e) => Err(cas_error(repo, refname, expected, e)),
     }
 }
@@ -615,6 +659,18 @@ pub fn list_refs(repo: &Repo, prefix: &str) -> Result<Vec<(String, ObjectId)>, S
         out.push((name, id));
     }
     out.sort();
+    Ok(out)
+}
+
+/// Like [`list_refs`] but each ref's own target: a tag ref holding an
+/// annotated tag reports the tag object, not the commit under it.
+pub fn list_refs_direct(repo: &Repo, prefix: &str) -> Result<Vec<(String, ObjectId)>, SharpError> {
+    let mut out = Vec::new();
+    for (name, _) in list_refs(repo, prefix)? {
+        if let Some(id) = ref_target_direct(repo, &name)? {
+            out.push((name, id));
+        }
+    }
     Ok(out)
 }
 
@@ -956,8 +1012,11 @@ impl gix::diff::blob::unified_diff::ConsumeHunk for GitHunks {
         lines: &[(gix::diff::blob::unified_diff::DiffLineKind, &[u8])],
     ) -> std::io::Result<()> {
         use std::fmt::Write as _;
+        // The library's start is the 1-based first line of the hunk. For an
+        // empty range git prints the line before it (`-3,0` for an insertion
+        // after line 3, `-0,0` at the top of an empty file).
         let range = |start: u32, len: u32| match len {
-            0 => "0,0".to_string(),
+            0 => format!("{},0", start.saturating_sub(1)),
             1 => start.to_string(),
             n => format!("{start},{n}"),
         };
@@ -1243,6 +1302,10 @@ mod tests {
         assert_eq!(ref_target(&repo, "refs/heads/main").unwrap(), Some(c1));
         let err = update_ref_cas(&repo, "refs/heads/main", c2, None, "wrong").unwrap_err();
         assert!(matches!(err, SharpError::RefCasFailed { .. }), "{err}");
+        // Creating a ref that already holds the same value is a lost swap,
+        // not a move, even though the library accepts it.
+        let err = update_ref_cas(&repo, "refs/heads/main", c1, None, "again").unwrap_err();
+        assert!(matches!(err, SharpError::RefCasFailed { .. }), "{err}");
         let err = update_ref_cas(&repo, "refs/heads/main", c2, Some(c2), "wrong").unwrap_err();
         assert!(matches!(err, SharpError::RefCasFailed { .. }), "{err}");
         update_ref_cas(&repo, "refs/heads/main", c2, Some(c1), "advance").unwrap();
@@ -1361,6 +1424,9 @@ mod tests {
         let nl = write_blob(&repo, b"x").unwrap();
         let patch = diff_blobs_unified(&repo, None, Some(nl), 3).unwrap().unwrap();
         assert_eq!(patch, "@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n");
+        // No context: an empty old range names the line before it, as git does.
+        let patch = diff_blobs_unified(&repo, Some(old), Some(new), 0).unwrap().unwrap();
+        assert_eq!(patch, "@@ -2 +2 @@\n-b\n+B\n@@ -3,0 +4 @@\n+d\n");
         let bin = write_blob(&repo, b"\0\x01").unwrap();
         assert!(diff_blobs_unified(&repo, Some(old), Some(bin), 3).unwrap().is_none());
     }
@@ -1699,7 +1765,11 @@ fn tracking_mode(repo: &Repo, before: Option<ObjectId>, after: ObjectId) -> Resu
 }
 
 /// Move `name` to `after` by compare-and-swap against `before`, which the
-/// caller observed, and report the move. `None` when nothing changed.
+/// caller observed, and report the move. A tracking ref follows the remote
+/// wherever it went, so when a sibling process moved the ref first (§8:
+/// several agents share one repository) the swap is retried against the
+/// value it observes now, and a ref that already holds `after` is reported
+/// `up-to-date` rather than a lost swap.
 fn apply_tracking_update(
     repo: &Repo,
     name: &str,
@@ -1707,15 +1777,37 @@ fn apply_tracking_update(
     after: ObjectId,
     log: &str,
 ) -> Result<Option<RefUpdate>, SharpError> {
-    let mode = tracking_mode(repo, before, after)?;
-    if mode != "up-to-date" {
-        update_ref_cas(repo, name, after, before, log)?;
+    let mut before = before;
+    let mut last = None;
+    for _ in 0..8 {
+        let mode = tracking_mode(repo, before, after)?;
+        if mode == "up-to-date" {
+            break;
+        }
+        match update_ref_cas(repo, name, after, before, log) {
+            Ok(()) => {
+                return Ok(Some(RefUpdate {
+                    name: name.to_string(),
+                    before,
+                    after: Some(after),
+                    mode,
+                }))
+            }
+            Err(e @ SharpError::RefCasFailed { .. }) => {
+                last = Some(e);
+                before = ref_target(repo, name)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if before != Some(after) {
+        return Err(last.unwrap_or_else(|| SharpError::Git("tracking update: no attempt made".into())));
     }
     Ok(Some(RefUpdate {
         name: name.to_string(),
         before,
         after: Some(after),
-        mode,
+        mode: "up-to-date".into(),
     }))
 }
 
@@ -1815,7 +1907,7 @@ pub fn clone_bare(url: &str, dest: &Path) -> Result<(Repo, Transfer), SharpError
         let dst = Repo { inner };
         write_remote_config(&dst, "origin", url)?;
         let heads = list_refs(&src, "refs/heads/")?;
-        let tags = list_refs(&src, "refs/tags/")?;
+        let tags = list_refs_direct(&src, "refs/tags/")?;
         let tips: Vec<ObjectId> = heads.iter().chain(tags.iter()).map(|(_, id)| *id).collect();
         let has = |id: ObjectId| dst.inner.has_object(id.0);
         let ids = missing_objects(&src, &tips, &has)?;
@@ -1898,7 +1990,7 @@ pub fn fetch(repo: &Repo, name: &str) -> Result<Transfer, SharpError> {
     if let Some(path) = local_repo_path(&url) {
         let src = open_local_remote(&path)?;
         let heads = list_refs(&src, "refs/heads/")?;
-        let tags = list_refs(&src, "refs/tags/")?;
+        let tags = list_refs_direct(&src, "refs/tags/")?;
         let tips: Vec<ObjectId> = heads.iter().chain(tags.iter()).map(|(_, id)| *id).collect();
         let has = |id: ObjectId| repo.inner.has_object(id.0);
         let ids = missing_objects(&src, &tips, &has)?;
@@ -1912,14 +2004,19 @@ pub fn fetch(repo: &Repo, name: &str) -> Result<Transfer, SharpError> {
             }
         }
         for (tag, id) in &tags {
-            if ref_target(repo, tag)?.is_none() {
-                update_ref_cas(repo, tag, *id, None, "fetch")?;
-                updates.push(RefUpdate {
-                    name: tag.clone(),
-                    before: None,
-                    after: Some(*id),
-                    mode: "new".into(),
-                });
+            if ref_target_direct(repo, tag)?.is_none() {
+                match update_ref_cas(repo, tag, *id, None, "fetch") {
+                    Ok(()) => updates.push(RefUpdate {
+                        name: tag.clone(),
+                        before: None,
+                        after: Some(*id),
+                        mode: "new".into(),
+                    }),
+                    // A sibling fetch wrote the same tag first.
+                    Err(SharpError::RefCasFailed { .. })
+                        if ref_target_direct(repo, tag)? == Some(*id) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         return Ok(Transfer {
@@ -1970,6 +2067,13 @@ fn fast_forward_mode(
                     "remote {refname} is at {b}, which this repository does not have; fetch first"
                 )));
             }
+            // Only commits fast-forward. A tag object (an annotated tag) or
+            // any other object already on the remote never moves (§2.4).
+            if object_kind(repo, b)? != "commit" || object_kind(repo, tip)? != "commit" {
+                return Err(SharpError::Refused(format!(
+                    "{refname} already exists on the remote at {b}; only a commit can fast-forward another commit, so a tag object is never replaced"
+                )));
+            }
             if merge_base(repo, b, tip)? != Some(b) {
                 return Err(SharpError::Refused(format!(
                     "non-fast-forward: remote {refname} is at {b}, which is not an ancestor of {tip}; fetch, project and land instead"
@@ -2017,7 +2121,7 @@ pub fn write_pack(repo: &Repo, ids: &[ObjectId]) -> Result<Vec<u8>, SharpError> 
 pub fn push(repo: &Repo, url: &str, refname: &str, tip: ObjectId) -> Result<PushOutcome, SharpError> {
     if let Some(path) = local_repo_path(url) {
         let dst = open_local_remote(&path)?;
-        let before = ref_target(&dst, refname)?;
+        let before = ref_target_direct(&dst, refname)?;
         let mode = fast_forward_mode(repo, refname, before, tip)?;
         let mut objects = 0;
         if mode != "up-to-date" {
@@ -2276,5 +2380,30 @@ mod transport_tests {
         let pack = write_pack(&clone, &[c2, t2, b2]).unwrap();
         assert_eq!(&pack[..4], b"PACK");
         assert_eq!(pack.len() > 12 + 20, true);
+
+        // An annotated tag travels as its tag object, and never moves once
+        // the remote holds it.
+        let tag = gix::objs::Tag {
+            target: c4.0,
+            target_kind: gix::objs::Kind::Commit,
+            name: BString::from("ann"),
+            tagger: Some(signature_from_env()),
+            message: BString::from("annotated\n"),
+            signature: None,
+        };
+        let tag_id: ObjectId = origin.inner.write_object(&tag).unwrap().detach().into();
+        update_ref_cas(&origin, "refs/tags/ann", tag_id, None, "tag").unwrap();
+        let f = fetch(&clone, "origin").unwrap();
+        assert_eq!(f.objects, 1);
+        assert_eq!(ref_target_direct(&clone, "refs/tags/ann").unwrap(), Some(tag_id));
+        assert_eq!(ref_target(&clone, "refs/tags/ann").unwrap(), Some(c4));
+        assert_eq!(object_kind(&clone, tag_id).unwrap(), "tag");
+        let again = push(&clone, origin_path.to_str().unwrap(), "refs/tags/ann", tag_id).unwrap();
+        assert_eq!(again.mode, "up-to-date");
+        let err = push(&clone, origin_path.to_str().unwrap(), "refs/tags/ann", c4).unwrap_err();
+        assert!(matches!(err, SharpError::Refused(_)), "{err}");
+        let clone2_path = dir.path().join("clone2.git");
+        let (clone2, _) = clone_bare(origin_path.to_str().unwrap(), &clone2_path).unwrap();
+        assert_eq!(ref_target_direct(&clone2, "refs/tags/ann").unwrap(), Some(tag_id));
     }
 }
