@@ -63,6 +63,8 @@ mod import_export;
 mod job_evidence_policy_command;
 #[path = "lease_batch.rs"]
 mod lease_batch;
+#[path = "ledger_adoption.rs"]
+mod ledger_adoption;
 #[path = "merge_feature.rs"]
 mod merge_feature;
 #[path = "merge_pending_push.rs"]

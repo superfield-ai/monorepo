@@ -1,0 +1,194 @@
+//! `ci-run-outlives-submitter`: adopt a verdict flowd already recorded.
+//!
+//! flowd appends a run-ledger line for every step it finishes, whether or not
+//! the client that submitted the step is still alive to read the answer. The
+//! plan's own CI record is written by `run_ci` only after the step returns, so
+//! a submitter that died left flowd's line as the only evidence. This module
+//! asks flowd for that line over its socket (never reading the 0600 ledger
+//! file) and adopts a passing one for the branch head and the current workflow
+//! hash. It never invents a verdict: no line, a failing line, or a hash
+//! mismatch leaves the record unchanged and says why.
+
+use forge_core::Database;
+use std::path::Path;
+
+/// What one adoption attempt did. `message` is `None` only when nothing was
+/// worth saying: the record is already green at the branch head, or this
+/// node names no flowd at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adoption {
+    pub adopted: bool,
+    pub message: Option<String>,
+}
+
+impl Adoption {
+    fn quiet() -> Self {
+        Adoption {
+            adopted: false,
+            message: None,
+        }
+    }
+    fn not(feature_id: &str, why: impl std::fmt::Display) -> Self {
+        Adoption {
+            adopted: false,
+            message: Some(format!("{feature_id}: ledger: not adopted: {why}")),
+        }
+    }
+}
+
+/// The project name every ledger line is filed under: the plan store's
+/// directory name without its `.plan`/`.plan.git` suffix. `run_ci` hands the
+/// same value to flowd, so a lookup by it finds that run's line.
+pub(crate) fn ledger_project(db: &Database) -> String {
+    db.config()
+        .store_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            s.trim_end_matches(".plan")
+                .trim_end_matches(".plan.git")
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Adopt from the flowd this node's configuration names. A node that names
+/// no flowd socket has no ledger to ask and says nothing. A node on the v2
+/// endpoint is told by name that this request speaks the v1 socket only:
+/// it is never routed through the gRPC gate path.
+pub fn adopt_ledger_verdict(db: &mut Database, feature_id: &str) -> Adoption {
+    let config = db.config();
+    if !config.flowd_socket.is_set() && !config.flowd_endpoint.is_set() {
+        return Adoption::quiet();
+    }
+    if !config.is_flowd_v1() {
+        return Adoption::not(
+            feature_id,
+            "ledger adoption asks flowd's v1 socket (flowd.socket); this node names \
+             flowd.endpoint, which has no ledger_verdict request",
+        );
+    }
+    let socket = config.flowd_socket.value.clone();
+    adopt_ledger_verdict_from(db, feature_id, &socket)
+}
+
+/// [`adopt_ledger_verdict`] against an explicit socket.
+pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &Path) -> Adoption {
+    let Some(f) = db.features.get(feature_id) else {
+        return Adoption::not(feature_id, "feature not found");
+    };
+    let Some(sha) = f.branch_sha.clone() else {
+        return Adoption::not(feature_id, "no branch head recorded (run sync-branch)");
+    };
+    if f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str()) {
+        return Adoption::quiet();
+    }
+    // A scoped run is several steps, each its own ledger line; one passing
+    // line does not say the others ran. Only an unscoped run is one line.
+    let trunk = db.effective_default_branch().to_string();
+    if !crate::scope::pinned_group_commands(db, &trunk).is_empty() {
+        return Adoption::not(
+            feature_id,
+            "this project scopes CI by group, and one ledger line cannot stand for a scoped run",
+        );
+    }
+    let project = ledger_project(db);
+    let workflow_hash = db.config().ci_cost_workflow_hash();
+    let short = &sha[..sha.len().min(8)];
+    let answer = match forge_core::bound::ledger_verdict(
+        socket,
+        &project,
+        &sha,
+        &workflow_hash,
+        "forgectl ledger adoption",
+    ) {
+        Ok(Some(answer)) => answer,
+        Ok(None) => {
+            return Adoption::not(
+                feature_id,
+                format!(
+                    "flowd too old for ledger adoption: the daemon at {} does not know the \
+                     ledger_verdict request; restart it onto a build that does",
+                    socket.display()
+                ),
+            )
+        }
+        Err(e) => return Adoption::not(feature_id, format!("could not ask flowd: {e}")),
+    };
+    let Some(line) = answer.matched else {
+        return match answer.newest_for_sha {
+            Some(other) => Adoption::not(
+                feature_id,
+                format!(
+                    "workflow hash mismatch: flowd's newest line for {short} (run {}) is under \
+                     hash {}, the current hash is {workflow_hash}",
+                    other.run_id, other.workflow_hash
+                ),
+            ),
+            None => Adoption::not(
+                feature_id,
+                format!("flowd's ledger has no line for project '{project}' at {short}"),
+            ),
+        };
+    };
+    if line.exit_code != Some(0) {
+        let code = line
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let stopped = line
+            .stopped_by
+            .as_deref()
+            .map(|s| format!(", stopped by {s}"))
+            .unwrap_or_default();
+        return Adoption::not(
+            feature_id,
+            format!(
+                "flowd's newest line for {short} did not pass (run {}, exit {code}{stopped})",
+                line.run_id
+            ),
+        );
+    }
+
+    let provenance = format!(
+        "adopted from flowd ledger: run_id={} ts={} step={} sha={} workflow_hash={} exit=0",
+        line.run_id, line.ts, line.step_id, sha, workflow_hash
+    );
+    // The config-keyed result too, so a project on `required_checks` sees
+    // the same evidence. No receipt: this node did not watch the run.
+    if let Some(store) = db.config().store_path.clone() {
+        let record = forge_core::plan::results::StepResultFile {
+            format_version: forge_core::plan::results::RESULT_FORMAT_VERSION,
+            sha: sha.clone(),
+            workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+            workflow_hash: workflow_hash.clone(),
+            image: db.effective_ci_image().to_string(),
+            step: "ci".to_string(),
+            conclusion: forge_core::StepConclusion::Success,
+            tests_collected: 0,
+            tests_executed: 0,
+            recorded_at: line.ts.parse().unwrap_or(0),
+            receipt: None,
+            selection: Vec::new(),
+            profile: None,
+            job_evidence: None,
+        };
+        let _ = forge_core::plan::results::write_step_result(&store, &record);
+    }
+    let f = db.features.get_mut(feature_id).expect("looked up above");
+    f.ci_checks_green = true;
+    f.ci_interrupted = false;
+    f.ci_tests_collected = 0;
+    f.ci_tests_executed = 0;
+    f.ci_head_sha = Some(sha);
+    // The ledger's run id is flowd's, not a client log partition: leave the
+    // log link empty rather than point it at a log that does not exist.
+    f.ci_run_id = None;
+    f.ci_output = Some(provenance.clone());
+    forge_core::recompute_status(f, crate::now_secs());
+    Adoption {
+        adopted: true,
+        message: Some(format!("{feature_id}: ledger: {provenance}")),
+    }
+}

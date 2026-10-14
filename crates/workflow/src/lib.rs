@@ -1,6 +1,8 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
+mod ledger_adopt;
 mod scope;
+pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, Adoption};
 pub use scope::{expected_selection, recorded_ci_profile, verify_recorded_selection};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
@@ -522,18 +524,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let capabilities = db.ci_capabilities().to_vec();
     let flowd_socket = db.config().flowd_socket.value.clone();
     let cache = db.ci_cache().to_vec();
-    let project = db
-        .config()
-        .store_path
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(|s| {
-            s.trim_end_matches(".plan")
-                .trim_end_matches(".plan.git")
-                .to_string()
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    let project = ledger_adopt::ledger_project(db);
     let ctx_sha = branch_sha.clone().unwrap_or_default();
     let workflow_hash = db.config().ci_cost_workflow_hash();
     let workflow_source = db.config().ci_command.layer.describe(db.config());

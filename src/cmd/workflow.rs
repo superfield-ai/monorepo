@@ -49,6 +49,11 @@ pub(super) fn execute(
         Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
             Ok(msg) => {
                 println!("{}", msg);
+                // `ci-run-outlives-submitter`: a verdict flowd recorded for
+                // this branch head after its submitter died is adopted here.
+                if let Some(note) = forge_workflow::adopt_ledger_verdict(db, &id).message {
+                    println!("{}", note);
+                }
                 CommandOutcome::changed()
             }
             Err(e) => {

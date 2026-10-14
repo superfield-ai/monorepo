@@ -598,11 +598,28 @@ fn handle_connection(
             build_version: env!("CARGO_PKG_VERSION").to_string(),
             build_commit: forge_core::GIT_COMMIT.to_string(),
         }),
+        // `ci-run-outlives-submitter`: read-only, like `server_info`. A run
+        // whose submitter died still has its line here, and a client adopts it
+        // from this answer instead of reading the 0600 file itself.
+        Ok(env) if env.kind == wire::LEDGER_VERDICT_KIND => {
+            match serde_json::from_slice::<wire::LedgerVerdictRequest>(&frame) {
+                Ok(request) => encode(&crate::ledger::verdict_for(
+                    &roots.log_root,
+                    &request.project,
+                    &request.sha,
+                    &request.workflow_hash,
+                )),
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed ledger_verdict request: {e}"),
+                }),
+            }
+        }
         Ok(env) => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!(
                 "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list, \
-                 server_info)",
+                 server_info, ledger_verdict)",
                 env.kind
             ),
         }),

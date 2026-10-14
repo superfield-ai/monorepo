@@ -132,6 +132,60 @@ pub fn has_passing_run(log_root: &Path, project: &str, sha: &str, workflow_hash:
     })
 }
 
+/// `ci-run-outlives-submitter`: the newest line for (project, sha,
+/// workflow_hash), and the newest for (project, sha) under any hash. The file
+/// is append-only, so "newest" is "last in the file". A missing ledger
+/// answers nothing for both.
+pub fn verdict_for(
+    log_root: &Path,
+    project: &str,
+    sha: &str,
+    workflow_hash: &str,
+) -> forge_core::bound::wire::LedgerVerdictResponse {
+    use forge_core::bound::wire::{LedgerVerdictLine, LedgerVerdictResponse, LEDGER_VERDICT_KIND};
+    let mut answer = LedgerVerdictResponse {
+        kind: LEDGER_VERDICT_KIND.to_string(),
+        matched: None,
+        newest_for_sha: None,
+    };
+    let Ok(text) = std::fs::read_to_string(log_root.join("runs.jsonl")) else {
+        return answer;
+    };
+    let field = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if field(&v, "project") != project || field(&v, "sha") != sha || sha.is_empty() {
+            continue;
+        }
+        let parsed = LedgerVerdictLine {
+            ts: field(&v, "ts"),
+            run_id: field(&v, "run_id"),
+            step_id: field(&v, "step_id"),
+            workflow_hash: field(&v, "workflow_hash"),
+            exit_code: v
+                .get("exit_code")
+                .and_then(|x| x.as_i64())
+                .map(|c| c as i32),
+            stopped_by: v
+                .get("stopped_by")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+        };
+        if parsed.workflow_hash == workflow_hash {
+            answer.matched = Some(parsed.clone());
+        }
+        answer.newest_for_sha = Some(parsed);
+    }
+    answer
+}
+
 /// Like [`has_passing_run`], and the line must also have been recorded for
 /// `group`. A line with no group (written by an older flowd, or by a caller
 /// that named none) never matches: a release is for one group's gate.
