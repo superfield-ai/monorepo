@@ -570,6 +570,22 @@ use forge_core::FlowExpect;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `ci-container-removal-race`: a removal that loses a race with another
+    /// run's sweep has still removed the container; any other refusal has not.
+    #[test]
+    fn a_removal_raced_by_another_sweep_counts_as_removed() {
+        assert!(removal_raced_another_remover(
+            "Error response from daemon: removal of container 58a8cc5412a1 is already in progress"
+        ));
+        assert!(removal_raced_another_remover(
+            "Error response from daemon: No such container: 58a8cc5412a1"
+        ));
+        assert!(!removal_raced_another_remover(
+            "Error response from daemon: permission denied"
+        ));
+        assert!(!removal_raced_another_remover(""));
+    }
+
     #[test]
     fn retained_container_is_removed_after_accounting() {
         if !forge_sandbox::docker_available() {
