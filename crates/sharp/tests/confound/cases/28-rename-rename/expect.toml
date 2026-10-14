@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "dilemma"
+check = 'cargo check -q'
+taxonomy = "C6"
