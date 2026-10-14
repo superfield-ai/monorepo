@@ -268,15 +268,7 @@ pub fn write_changeset(
     let commit = gitlib::write_commit(repo, tree, &[parent], &full)?;
 
     // 4. footprint: writes from the diff, reads from the task
-    let mut writes = Vec::new();
-    for c in gitlib::diff_trees(repo, parent_commit.tree, tree)? {
-        if let ChangeKind::Renamed { from } = &c.kind {
-            writes.push(from.clone());
-        }
-        writes.push(c.path);
-    }
-    writes.sort();
-    writes.dedup();
+    let writes = changed_paths(repo, parent_commit.tree, tree)?;
     let mut reads = reads;
     reads.sort();
     reads.dedup();
@@ -319,6 +311,43 @@ pub fn write_changeset(
         change,
         footprint,
     })
+}
+
+/// The footprint of any commit: its note when `write-changeset` wrote one,
+/// else the tree diff against its first parent (or the empty tree), so a
+/// commit made outside Sharp still has a write set. `land`, `admit` and
+/// fission read footprints through this and nothing else (§2.5).
+pub fn footprint_of(repo: &Repo, commit: ObjectId) -> Result<Footprint, SharpError> {
+    if let Some(bytes) = gitlib::notes_get(repo, FOOTPRINT_NOTES, commit)? {
+        if let Ok(fp) = serde_json::from_slice::<Footprint>(&bytes) {
+            return Ok(fp);
+        }
+    }
+    let c = gitlib::read_commit(repo, commit)?;
+    let parent_tree = match c.parents.first() {
+        Some(p) => gitlib::read_commit(repo, *p)?.tree,
+        None => gitlib::empty_tree(repo),
+    };
+    Ok(Footprint {
+        writes: changed_paths(repo, parent_tree, c.tree)?,
+        reads: Vec::new(),
+        resources: Vec::new(),
+    })
+}
+
+/// Every leaf path that differs between two trees, with the source of a
+/// rename included, sorted and deduplicated.
+pub fn changed_paths(repo: &Repo, a: ObjectId, b: ObjectId) -> Result<Vec<String>, SharpError> {
+    let mut paths = Vec::new();
+    for c in gitlib::diff_trees(repo, a, b)? {
+        if let ChangeKind::Renamed { from } = &c.kind {
+            paths.push(from.clone());
+        }
+        paths.push(c.path);
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 fn new_change_id() -> String {

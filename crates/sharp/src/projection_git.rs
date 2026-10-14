@@ -265,41 +265,40 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
         None => None,
     };
 
-    // 2. tree merge
-    let merged = gitlib::merge_trees(repo, base_tree, ours_tree, theirs_tree)?;
+    // 2. tree merge, 3. + 4. the ladder, then memos, per conflicted path
+    let (mut tree, mut terms) = merge_with_ladder(repo, base_tree, ours_tree, theirs_tree)?;
 
-    // 3. + 4. the ladder, then memos, per conflicted path
-    let mut upserts: Vec<(String, String, ObjectId)> = Vec::new();
-    let mut deletes: Vec<String> = Vec::new();
-    let mut terms: Vec<Term> = Vec::new();
-    for c in &merged.conflicts {
-        match resolve_conflict(repo, c)? {
-            Resolved::Blob { mode, id } => {
-                upserts.push((c.path.clone(), mode, id));
-                if c.theirs_path != c.path {
-                    deletes.push(c.theirs_path.clone());
-                }
+    // A changeset fission deferred (§12) is a conflicted commit: its note
+    // holds the terms it could not settle. The branch inherits them until a
+    // memo (a `resolve` on this branch) settles each one.
+    // A later changeset on the branch that rewrote the path settles it too.
+    let mut inherited: Vec<(String, String, ObjectId)> = Vec::new();
+    let mut rewritten: std::collections::BTreeSet<String> = Default::default();
+    for c in gitlib::rev_walk(repo, &[branch_tip], &[target_tip])? {
+        let Some(note) = load_note(repo, c)? else {
+            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
+            continue;
+        };
+        if note.status != "deferred" {
+            rewritten.extend(crate::changeset::footprint_of(repo, c)?.writes);
+            continue;
+        }
+        for t in note.terms {
+            if terms.iter().any(|x| x.path == t.path) || rewritten.contains(&t.path) {
+                continue;
             }
-            Resolved::Term(term) => {
-                let mut term = *term;
-                if let Some(blob) = memo_get(repo, &term.term)? {
-                    let mode = entry_mode(c);
-                    upserts.push((c.path.clone(), mode, blob));
-                    if c.theirs_path != c.path {
-                        deletes.push(c.theirs_path.clone());
-                    }
-                    continue;
+            match memo_get(repo, &t.term)? {
+                Some(blob) => {
+                    let mode = t.ours_mode.clone().unwrap_or_else(|| "100644".into());
+                    inherited.push((t.path.clone(), mode, blob));
                 }
-                term.merged = c.merged_id;
-                terms.push(term);
+                None => terms.push(t),
             }
         }
     }
-    let tree = if upserts.is_empty() && deletes.is_empty() {
-        merged.tree
-    } else {
-        gitlib::edit_tree(repo, Some(merged.tree), &upserts, &deletes)?
-    };
+    if !inherited.is_empty() {
+        tree = gitlib::edit_tree(repo, Some(tree), &inherited, &[])?;
+    }
 
     // 5. commit, ref, note
     let status = if terms.is_empty() { "clean" } else { "dilemma" };
@@ -360,6 +359,65 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
         tree,
         note,
     })
+}
+
+/// Steps 2 to 4 of §6 without a ref: the library's tree merge of `ours` and
+/// `theirs` over `base`, the Tier-1 ladder on every conflicted path, then the
+/// memoized resolutions. Returns the final tree and the terms still open.
+/// `land --fission` (§12) runs it per changeset.
+pub fn merge_with_ladder(
+    repo: &Repo,
+    base_tree: Option<ObjectId>,
+    ours_tree: ObjectId,
+    theirs_tree: ObjectId,
+) -> Result<(ObjectId, Vec<Term>), SharpError> {
+    let merged = gitlib::merge_trees(repo, base_tree, ours_tree, theirs_tree)?;
+    let mut upserts: Vec<(String, String, ObjectId)> = Vec::new();
+    let mut deletes: Vec<String> = Vec::new();
+    let mut terms: Vec<Term> = Vec::new();
+    for c in &merged.conflicts {
+        match resolve_conflict(repo, c)? {
+            Resolved::Blob { mode, id } => {
+                upserts.push((c.path.clone(), mode, id));
+                if c.theirs_path != c.path {
+                    deletes.push(c.theirs_path.clone());
+                }
+            }
+            Resolved::Term(term) => {
+                let mut term = *term;
+                if let Some(blob) = memo_get(repo, &term.term)? {
+                    let mode = entry_mode(c);
+                    upserts.push((c.path.clone(), mode, blob));
+                    if c.theirs_path != c.path {
+                        deletes.push(c.theirs_path.clone());
+                    }
+                    continue;
+                }
+                term.merged = c.merged_id;
+                terms.push(term);
+            }
+        }
+    }
+    let tree = if upserts.is_empty() && deletes.is_empty() {
+        merged.tree
+    } else {
+        gitlib::edit_tree(repo, Some(merged.tree), &upserts, &deletes)?
+    };
+    Ok((tree, terms))
+}
+
+/// Rewrite the conflict note of a projection commit with `gated_at` set:
+/// the trunk commit the gate last ran against (§7).
+pub fn set_gated_at(
+    repo: &Repo,
+    commit: ObjectId,
+    gated_at: ObjectId,
+) -> Result<ConflictNote, SharpError> {
+    let mut note = load_note(repo, commit)?
+        .ok_or_else(|| SharpError::Git(format!("projection commit {commit} has no conflict note")))?;
+    note.gated_at = Some(gated_at);
+    gitlib::notes_set(repo, CONFLICT_NOTES, commit, &serde_json::to_vec(&note)?)?;
+    Ok(note)
 }
 
 /// The projection of `branch` over `target`, reused when the stored one was
