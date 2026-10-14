@@ -508,10 +508,10 @@ fn handle_connection(
                                 fix: None,
                             })
                         } else {
-                            encode(&resolve_run_step(request, grants, roots, uid))
+                            encode(&resolve_run_step_for(request, grants, roots, uid, pid))
                         }
                     } else {
-                        encode(&resolve_run_step(request, grants, roots, uid))
+                        encode(&resolve_run_step_for(request, grants, roots, uid, pid))
                     }
                 }
                 Err(e) => encode(&RunStepResponse::Error {
@@ -652,11 +652,25 @@ fn invalid_run_sha(sha: &str, required: bool) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn resolve_run_step(
     request: RunStepRequest,
     grants: &NodeGrants,
     roots: &ServerRoots,
     uid: u32,
+) -> RunStepResponse {
+    resolve_run_step_for(request, grants, roots, uid, 0)
+}
+
+/// [`resolve_run_step`] for a caller whose pid is known: `client_pid` is
+/// whose slot flowd takes custody of while the container runs
+/// (`crate::step_custody`). `0` takes no custody.
+fn resolve_run_step_for(
+    request: RunStepRequest,
+    grants: &NodeGrants,
+    roots: &ServerRoots,
+    uid: u32,
+    client_pid: u32,
 ) -> RunStepResponse {
     // `ci-run-records-empty-sha`: a project run is recorded in the ledger
     // under its sha, and gate verdicts are read by it, so a request without
@@ -1071,6 +1085,10 @@ fn resolve_run_step(
         _ => None,
     };
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
+    // `flowd-orphaned-steps-counted`: hold the client's slot from here until
+    // this function returns — after the container has exited and the ledger
+    // line below is written — whether or not the client is still alive.
+    let _custody = crate::step_custody::take_for_client(client_pid, &request);
     let spawned = crate::spawn::run_step_commands(
         &request,
         &sandbox,

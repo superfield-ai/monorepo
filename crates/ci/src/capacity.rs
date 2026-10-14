@@ -348,6 +348,14 @@ pub fn current_reserved(slot_dir: &Path, disk_dir: &Path) -> Reserved {
             }
         }
     }
+    // Orphaned steps (`flowd-orphaned-steps-counted`): a step whose client
+    // died keeps its container running under flowd, and flowd's custody
+    // record keeps reserving what the client's slot file carried.
+    for orphan in forge_core::slot_custody::orphaned(slot_dir) {
+        r.cpu_millicores = r.cpu_millicores.saturating_add(orphan.cpu_millicores);
+        r.memory_bytes = r.memory_bytes.saturating_add(orphan.memory_bytes);
+        r.disk_bytes = r.disk_bytes.saturating_add(orphan.disk_bytes);
+    }
     // Persistent disk reservations (held until pruning) — add on top of running disk already counted
     // Running disk already in r; persisted is extra. To avoid double counting, we track separately:
     // actually running disk + persisted disk = total disk held
@@ -637,10 +645,20 @@ pub fn remeasure_disk_reservations(disk_dir: &Path, log_root: &Path, now: u64) -
     out
 }
 
-/// How many slots are currently held (flock'd).
+/// How many slots are currently held: flock'd by a client, or held by a
+/// flowd custody record for a step whose client is gone
+/// (`forge_core::slot_custody`).
 pub fn held_slot_count(slot_dir: &Path, total: usize) -> usize {
     let mut held = 0;
+    let custody: std::collections::BTreeSet<usize> = forge_core::slot_custody::live(slot_dir)
+        .into_iter()
+        .map(|r| r.slot)
+        .collect();
     for i in 0..total {
+        if custody.contains(&i) {
+            held += 1;
+            continue;
+        }
         let path = slot_dir.join(format!("slot-{}", i));
         if let Ok(file) = std::fs::OpenOptions::new()
             .read(true)
