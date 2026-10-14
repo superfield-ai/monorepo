@@ -526,12 +526,51 @@ pub(crate) fn removal_raced_another_remover(stderr: &str) -> bool {
     stderr.contains("is already in progress") || stderr.contains("no such container")
 }
 
+/// `ci-sweep-reaps-live-runs-containers`: the label naming the process that
+/// started a retained container (`cache::current_owner_token`). A stopped
+/// container whose owner still runs is mid-accounting and is not the
+/// sweep's to remove.
+pub(crate) const COST_OWNER_LABEL: &str = "forgectl.cost.owner";
+
+/// From `docker ps` lines of `<id> <owner token>`, the containers whose
+/// owner is gone. A container with no owner label predates the label and
+/// counts as orphaned.
+pub(crate) fn orphaned_cost_containers(listing: &str, alive: impl Fn(&str) -> bool) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?;
+            let owner = fields.next().unwrap_or("");
+            (owner.is_empty() || !alive(owner)).then(|| id.to_string())
+        })
+        .collect()
+}
+
 /// Reap stopped accounting containers left by an interrupted or failed
 /// earlier caller. Active containers are never touched because another CI
-/// slot may own them.
+/// slot may own them, and neither is a stopped one whose owning run is
+/// still alive: it has not yet inspected and removed it.
 fn sweep_stopped_cost_containers() {
-    for container_id in container_ids(&format!("label={}", COST_CONTAINER_LABEL), Some("exited")) {
-        let _ = remove_container(&container_id);
+    let format = format!("{{{{.ID}}}} {{{{.Label \"{}\"}}}}", COST_OWNER_LABEL);
+    let listed = forge_git::run_in(
+        "docker",
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            &format!("label={}", COST_CONTAINER_LABEL),
+            "--filter",
+            "status=exited",
+            "--format",
+            &format,
+        ],
+        None,
+    );
+    if listed.exit_ok {
+        for container_id in orphaned_cost_containers(&listed.stdout, cache::owner_token_alive) {
+            let _ = remove_container(&container_id);
+        }
     }
     // And the volumes an older build's `rm -f` left behind: dangling and
     // docker-labeled anonymous, never a named one. On its own thread so a
@@ -686,6 +725,12 @@ fn run_confined(
     ];
     let translated_env = forge_sandbox::translate_env(extra_env, &workdir, &mount.container_dir);
     let mut cfg = cfg.clone();
+    cfg.docker_args.push("--label".to_string());
+    cfg.docker_args.push(format!(
+        "{}={}",
+        COST_OWNER_LABEL,
+        cache::current_owner_token()
+    ));
     for (key, value) in &translated_env {
         cfg.docker_args.push("-e".to_string());
         cfg.docker_args.push(format!("{}={}", key, value));

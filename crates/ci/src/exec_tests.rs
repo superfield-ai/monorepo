@@ -586,6 +586,22 @@ use forge_core::FlowExpect;
         assert!(!removal_raced_another_remover(""));
     }
 
+    /// `ci-sweep-reaps-live-runs-containers`: the sweep spares a stopped
+    /// container whose owning run is still alive, and reaps one whose owner
+    /// is gone or was never recorded.
+    #[test]
+    fn sweep_spares_stopped_containers_of_live_runs() {
+        let live = forge_core::cache::current_owner_token();
+        assert!(forge_core::cache::owner_token_alive(&live));
+        // pid 1 runs, but not with this start time; u32::MAX never runs.
+        let reused_pid = "1.18446744073709551615";
+        let dead = format!("{}.5", u32::MAX);
+        let listing =
+            format!("aaa {live}\nbbb {dead}\nccc\nddd {reused_pid}\neee not-a-token\n");
+        let orphans = orphaned_cost_containers(&listing, forge_core::cache::owner_token_alive);
+        assert_eq!(orphans, vec!["bbb", "ccc", "ddd", "eee"]);
+    }
+
     #[test]
     fn retained_container_is_removed_after_accounting() {
         if !forge_sandbox::docker_available() {

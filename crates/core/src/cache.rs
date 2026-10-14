@@ -276,6 +276,25 @@ fn process_start_ticks(pid: u32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// This process as an owner token, `<pid>.<start ticks>`: what a run
+/// records so a later sweep can tell whether its owner is still running.
+pub fn current_owner_token() -> String {
+    let pid = std::process::id();
+    format!("{pid}.{}", process_start_ticks(pid).unwrap_or(0))
+}
+
+/// Whether the owner named by a [`current_owner_token`] is still running:
+/// same pid, same start time. An unparsable token has no live owner.
+pub fn owner_token_alive(token: &str) -> bool {
+    let Some((pid, ticks)) = token.trim().split_once('.') else {
+        return false;
+    };
+    let (Ok(pid), Ok(ticks)) = (pid.parse::<u32>(), ticks.parse::<u64>()) else {
+        return false;
+    };
+    pid != 0 && process_start_ticks(pid).is_some_and(|now| ticks == 0 || now == ticks)
+}
+
 fn write_run_marker(dir: &Path) -> std::io::Result<()> {
     let pid = std::process::id();
     let ticks = process_start_ticks(pid).unwrap_or(0);
