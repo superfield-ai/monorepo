@@ -183,3 +183,70 @@ fn a_cycle_in_the_spec_is_refused_before_anything_runs() {
     );
     assert!(!d.dir.join("runtime/deploy").exists());
 }
+
+/// The `/info` text of the hello service on `port`.
+fn info(port: u16) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET /info HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn a_job_that_fails_after_a_service_was_replaced_rolls_the_service_back() {
+    let d = Dirs::new("jobroll");
+    let port = free_port();
+    let layout = d.dir.join("layout");
+    let v1 = write_image(&layout, &hello_image("v1")).digest.to_string();
+    let v2 = write_image(&layout, &hello_image("v2")).digest.to_string();
+    let spec = |release: &str, digest: &str, jobs: &str| {
+        format!(
+            "release: {release}\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n{jobs}\
+             services:\n  - name: web\n    image: hello@{digest}\n    layout: {layout}\n    env: {{PORT: '{port}'}}\n    ports: [0]\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n",
+            root = d.dir.join("runtime").display(),
+            layout = layout.display()
+        )
+    };
+    let yaml = d.dir.join("deploy.yaml");
+    fs::write(&yaml, spec("r1", &v1, "")).unwrap();
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(info(port).contains("version=v1"));
+
+    // Release 2 replaces web, then its job (after web) fails.
+    let job = format!(
+        "jobs:\n  - name: seed\n    after: web\n    image: hello@{v2}\n    layout: {}\n    env: {{HELLO_EXIT: '3'}}\n    timeout_secs: 20\n",
+        layout.display()
+    );
+    fs::write(&yaml, spec("r2", &v2, &job)).unwrap();
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        out.contains("web: running"),
+        "web was not replaced first:\n{out}"
+    );
+    assert!(out.contains("job seed ended with Code(3)"), "{out}");
+    assert!(out.contains("web: rolled back to"), "{out}");
+    assert!(!out.contains("no service was changed"), "{out}");
+
+    assert!(
+        info(port).contains("version=v1"),
+        "the old behavior is not served"
+    );
+    let cur = fs::read_to_string(d.dir.join("runtime/deploy/current.json")).unwrap();
+    assert!(cur.contains("\"r1\"") && !cur.contains("\"r2\""), "{cur}");
+    let log = fs::read_to_string(d.dir.join("runtime/deploy/deployments.jsonl")).unwrap();
+    let last: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["outcome"], "rolled-back", "{log}");
+    assert_eq!(last["release"], "r2");
+    assert!(
+        last["reason"]
+            .as_str()
+            .unwrap()
+            .contains("job seed ended with Code(3)"),
+        "{log}"
+    );
+}
