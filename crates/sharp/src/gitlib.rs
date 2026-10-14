@@ -1369,3 +1369,23 @@ pub fn init_bare(path: &Path) -> Result<Repo, SharpError> {
     let inner = gix::init_bare(path).map_err(g)?;
     Ok(Repo { inner })
 }
+
+// ── Appended by the mono verb (§11) ─────────────────────────────────────────
+
+/// The working directory of a non-bare repository, `None` for a bare one.
+/// Sharp never writes there (§2.3); the monorepo projection only reads
+/// `.sharp/mono.toml` from it when the file is not committed yet.
+pub fn work_dir(repo: &Repo) -> Option<PathBuf> {
+    repo.inner.workdir().map(Path::to_path_buf)
+}
+
+/// The loose and packed object directory, `<git-dir>/objects`.
+pub fn objects_dir(repo: &Repo) -> PathBuf {
+    repo.inner.objects.store_ref().path().to_path_buf()
+}
+
+/// Open the same repository again so the object database reads a freshly
+/// written `objects/info/alternates`.
+pub fn reopen(repo: &Repo) -> Result<Repo, SharpError> {
+    open(Some(repo.git_dir()))
+}
