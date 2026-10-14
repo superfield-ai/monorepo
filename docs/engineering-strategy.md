@@ -253,7 +253,7 @@ The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests acr
 
 How the loop runs CI, decided 10 and 11 October 2026:
 
-- **One CI run per feature, merged serially.** Run `forgectl run-ci` for one feature at a time. Merge it before the next one starts. Reason: live runs share the host's cpus, memory, and disk. A branch that changes only documents runs the docs profile, described below.
+- **One CI run per feature, up to three at once.** `.forgectl.yaml` sets `ci.max_concurrent` to 3, decided by the owner on 14 October 2026. Three runs share the host's cpus, memory, and disk. A run counts only if its base is the current trunk at merge time. If trunk moved, rebase and run again. Never merge a stale run. Merges stay serial. If the cache budget refuses a run, stop and tell the owner. A branch that changes only documents runs the docs profile, described below.
 - **The target cache is per checkout.** `.forgectl.yaml` keys the `target` cache `per-${{ checkout }}`. Reason: every worktree mounts at `/workspace`, so a shared target let cargo's mtime freshness take another branch's crate for this one. Run `20261010T021849Z` is the evidence. A new worktree's first run is a cold build. forgectl reads CI settings from trunk, so the cache change merges first. Branches catch up to trunk afterwards.
 - **The CI container gets 4 cpus, 8g, and 4 cargo jobs.** `.forgectl.yaml` sets `--cpus=4`, `--memory=8g`, and `CARGO_BUILD_JOBS=4`. The host has 16 cpus and 62g. Reason: cargo sees every host cpu, and the cold per-checkout builds otherwise pass the run ceiling.
 
