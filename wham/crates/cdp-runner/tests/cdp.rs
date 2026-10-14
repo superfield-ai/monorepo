@@ -350,3 +350,38 @@ fn chromium_ax_tree_exposes_each_view_role() {
         .expect("count");
     assert!(rows > 2 && rows < 40, "mirrored rows: {rows}");
 }
+
+// ---------------------------------------------------------------------------
+// Banner wrap — a 150-character message is mirrored in full, never clipped.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn chromium_banner_mirror_text_is_the_full_message() {
+    let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/web/pkg");
+    if !pkg.join("ui_wasm.js").exists() {
+        eprintln!("SKIP: examples/web/pkg is not built (wasm-bindgen output missing)");
+        return;
+    }
+    let mut session = match launch_or_skip() {
+        Some(s) => s,
+        None => return,
+    };
+    session.navigate_to_scenario("banner");
+    let nodes = session.accessibility_tree().expect("AX tree");
+    let message = "Simulated role: demo only. Actor attribution does not claim authenticated identity or production access control. Nothing here is a login or any grant.";
+    assert_eq!(message.chars().count(), 150);
+    let banner = find_ax(&nodes, "banner", message);
+    assert!(
+        banner.is_some(),
+        "banner with the full message missing; present: {:?}",
+        nodes
+            .iter()
+            .filter(|n| !n.ignored)
+            .map(|n| format!("{} \"{}\"", n.role, n.name))
+            .collect::<Vec<_>>()
+    );
+    let text = session
+        .eval("(function(){const e=document.querySelector('[role=banner]'); return e ? (e.getAttribute('aria-label')||e.textContent||'') : 'no element';})()")
+        .expect("eval");
+    assert_eq!(text, message);
+}

@@ -54,6 +54,9 @@ impl StatusTone {
     }
 }
 
+/// Space kept free at the right edge of a banner's text.
+const BANNER_RIGHT_PAD: f32 = 12.0;
+
 const WARNING: Color = Color {
     r: 0.85,
     g: 0.55,
@@ -74,9 +77,18 @@ impl Ui {
     }
 
     /// Emits a full-width banner: a tinted bar with a solid stripe on the left and
-    /// one line of `text`. Non-interactive.
+    /// `text` wrapped to the bar. The bar grows with the number of lines, so no
+    /// text is ever clipped. Non-interactive.
     pub fn banner(&mut self, tone: Tone, text: &str) {
-        let rect = self.layout.next_rect(40.0 * self.scale);
+        let font_size = 15.0 * self.theme.font_scale * self.scale;
+        let line_h = 20.0 * self.scale;
+        let pad_y = 10.0 * self.scale;
+        let text_inset = 16.0;
+        // Measure against the full row width before reserving the rect.
+        let text_w = (self.layout.peek_width() - text_inset - BANNER_RIGHT_PAD).max(font_size);
+        let lines = self.wrap_text(text, font_size, text_w);
+        let height = (line_h * lines.len() as f32 + 2.0 * pad_y).max(40.0 * self.scale);
+        let rect = self.layout.next_rect(height);
         let id = self.hash_id(text);
         let color = self.tone_color(match tone {
             Tone::Info => StatusTone::Info,
@@ -105,13 +117,22 @@ impl Ui {
             Material::Solid,
             clip,
         );
-        self.batch.text_runs.push(TextRun {
-            rect: Rect::new(rect.x + 16.0, rect.y, rect.w - 16.0, rect.h),
-            text: text.to_string(),
-            color: self.theme.colors.text,
-            font_size: 15.0 * self.theme.font_scale * self.scale,
-            clip,
-        });
+        // Centre the block of lines vertically in the bar.
+        let top = rect.y + (rect.h - line_h * lines.len() as f32) / 2.0;
+        for (i, line) in lines.into_iter().enumerate() {
+            self.batch.text_runs.push(TextRun {
+                rect: Rect::new(
+                    rect.x + text_inset,
+                    top + i as f32 * line_h,
+                    rect.w - text_inset,
+                    line_h,
+                ),
+                text: line,
+                color: self.theme.colors.text,
+                font_size,
+                clip,
+            });
+        }
         self.widgets.push(WidgetInfo {
             id,
             role: None,
@@ -124,13 +145,28 @@ impl Ui {
         });
     }
 
-    /// Emits a short status chip sized to its `text`. Non-interactive.
+    /// Emits a short status chip sized to its `text`. Text wider than the row
+    /// wraps onto more lines and the chip grows, so it never clips.
+    /// Non-interactive.
     pub fn status(&mut self, tone: StatusTone, text: &str) {
-        let row = self.layout.next_rect(28.0 * self.scale);
-        let id = self.hash_id(text);
         let font_size = 13.0 * self.theme.font_scale * self.scale;
-        let text_w = self.text_width(text, font_size);
-        let rect = Rect::new(row.x, row.y, (text_w + 24.0).min(row.w), row.h);
+        let line_h = 18.0 * self.scale;
+        let chip_pad = 12.0;
+        let max_text_w = (self.layout.peek_width() - 2.0 * chip_pad).max(font_size);
+        let lines = self.wrap_text(text, font_size, max_text_w);
+        let height = if lines.len() > 1 {
+            line_h * lines.len() as f32 + 10.0 * self.scale
+        } else {
+            0.0
+        }
+        .max(28.0 * self.scale);
+        let row = self.layout.next_rect(height);
+        let id = self.hash_id(text);
+        let text_w = lines
+            .iter()
+            .map(|l| self.text_width(l, font_size))
+            .fold(0.0f32, f32::max);
+        let rect = Rect::new(row.x, row.y, (text_w + 2.0 * chip_pad).min(row.w), row.h);
         let color = self.tone_color(tone);
         let clip = self.effective_clip();
         self.batch.push_quad(
@@ -143,13 +179,21 @@ impl Ui {
             Material::Solid,
             clip,
         );
-        self.batch.text_runs.push(TextRun {
-            rect: Rect::new(rect.x + 12.0, rect.y, rect.w - 12.0, rect.h),
-            text: text.to_string(),
-            color,
-            font_size,
-            clip,
-        });
+        let top = rect.y + (rect.h - line_h * lines.len() as f32) / 2.0;
+        for (i, line) in lines.into_iter().enumerate() {
+            self.batch.text_runs.push(TextRun {
+                rect: Rect::new(
+                    rect.x + chip_pad,
+                    top + i as f32 * line_h,
+                    rect.w - chip_pad,
+                    line_h,
+                ),
+                text: line,
+                color,
+                font_size,
+                clip,
+            });
+        }
         self.widgets.push(WidgetInfo {
             id,
             role: None,
@@ -332,5 +376,149 @@ mod tests {
         ui.begin_frame(enter(), 800.0, 600.0, 1.0, 0.0);
         assert!(ui.link(&link));
         ui.end_frame();
+    }
+
+    /// Text runs drawn so far, as (text, rect).
+    fn runs(ui: &Ui) -> Vec<(String, Rect)> {
+        ui.batch()
+            .text_runs
+            .iter()
+            .map(|r| (r.text.clone(), r.rect))
+            .collect()
+    }
+
+    const LONG: &str = "Simulated role: demo only. Actor attribution does not claim authenticated identity or production access control. Nothing here is a login or any grant.";
+
+    fn narrow_ui(w: f32) -> Ui {
+        let mut ui = Ui::new(w, 600.0, Theme::default_light());
+        ui.begin_frame(vec![], w, 600.0, 1.0, 0.0);
+        ui
+    }
+
+    #[test]
+    fn banner_wraps_150_char_message_at_narrow_width() {
+        let msg = LONG;
+        assert_eq!(msg.chars().count(), 150);
+        let mut ui = narrow_ui(240.0);
+        ui.banner(Tone::Warning, msg);
+        ui.end_frame();
+        let rect = ui.widgets()[0].rect;
+        let lines = runs(&ui);
+        assert!(lines.len() > 2, "wrapped onto several lines");
+        // Every character survives, in order.
+        let joined = lines
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, msg);
+        // Every line sits inside the banner rect, so the bar covers all text.
+        for (_, r) in &lines {
+            assert!(
+                r.y >= rect.y && r.y + r.h <= rect.y + rect.h + 0.01,
+                "{r:?} in {rect:?}"
+            );
+            assert!(r.x + r.w <= rect.x + rect.w + 0.01);
+        }
+        assert!(rect.h > 40.0, "banner grew past one line");
+    }
+
+    #[test]
+    fn banner_long_message_150_chars_is_fully_laid_out() {
+        let mut ui = narrow_ui(240.0);
+        ui.banner(Tone::Info, LONG);
+        ui.end_frame();
+        let chars: usize = ui
+            .batch()
+            .text_runs
+            .iter()
+            .map(|r| r.text.chars().count())
+            .sum();
+        let spaces = ui.batch().text_runs.len() - 1;
+        assert_eq!(chars + spaces, LONG.chars().count());
+    }
+
+    #[test]
+    fn banner_height_grows_with_line_count() {
+        let mut ui = narrow_ui(800.0);
+        ui.banner(Tone::Info, "Short");
+        ui.end_frame();
+        let short = ui.widgets()[0].rect.h;
+        let mut ui = narrow_ui(200.0);
+        ui.banner(Tone::Info, LONG);
+        ui.end_frame();
+        assert!(ui.widgets()[0].rect.h > short);
+        assert_eq!(short, 40.0, "a one-line banner keeps its height");
+    }
+
+    #[test]
+    fn banner_handles_very_narrow_width_and_long_words() {
+        let word = "Supercalifragilisticexpialidocious";
+        let mut ui = narrow_ui(60.0);
+        ui.banner(Tone::Error, &format!("x {word}"));
+        ui.end_frame();
+        let rect = ui.widgets()[0].rect;
+        let joined: String = runs(&ui)
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(joined.replace(' ', ""), format!("x{word}"));
+        for (_, r) in runs(&ui) {
+            assert!(r.y + r.h <= rect.y + rect.h + 0.01);
+        }
+    }
+
+    #[test]
+    fn content_below_banner_starts_below_its_bottom_edge() {
+        let mut ui = narrow_ui(240.0);
+        ui.banner(Tone::Warning, LONG);
+        ui.label("After the banner");
+        ui.end_frame();
+        let banner = ui.widgets()[0].rect;
+        let after = ui.widgets()[1].rect;
+        assert!(
+            after.y >= banner.y + banner.h,
+            "{after:?} overlaps {banner:?}"
+        );
+    }
+
+    #[test]
+    fn banner_a11y_bounds_cover_the_whole_banner() {
+        let mut ui = narrow_ui(240.0);
+        ui.banner(Tone::Info, LONG);
+        let tree = ui.end_frame();
+        let w = ui.widgets()[0].rect;
+        let b = tree.root.children[0].bounds;
+        assert_eq!((b.x, b.y, b.w, b.h), (w.x, w.y, w.w, w.h));
+        let last = runs(&ui).last().unwrap().1;
+        assert!(b.y + b.h >= last.y + last.h);
+    }
+
+    #[test]
+    fn status_wraps_when_wider_than_the_row() {
+        let text = "Awaiting evidence from the receiving warehouse supervisor";
+        let mut ui = narrow_ui(160.0);
+        ui.status(StatusTone::Warning, text);
+        ui.label("Next");
+        ui.end_frame();
+        let chip = ui.widgets()[0].rect;
+        assert!(chip.w <= 160.0 && chip.h > 28.0);
+        let joined = runs(&ui)[..runs(&ui).len() - 1]
+            .iter()
+            .map(|(t, _)| t.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(joined, text);
+        assert!(ui.widgets()[1].rect.y >= chip.y + chip.h);
+    }
+
+    #[test]
+    fn short_status_keeps_one_line_height() {
+        let mut ui = narrow_ui(800.0);
+        ui.status(StatusTone::Success, "Cleared");
+        ui.end_frame();
+        assert_eq!(ui.widgets()[0].rect.h, 28.0);
+        assert_eq!(ui.batch().text_runs.len(), 1);
     }
 }
