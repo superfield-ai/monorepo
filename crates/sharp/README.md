@@ -144,6 +144,10 @@ sharp read refs/sharp/mono/main beta/README.md
 
 One view commit whose tree holds every member's tip tree under its name, shared by id through `objects/info/alternates`.
 
+**Organisation workspace (design only)**
+
+Across many repositories, Sharp's agents can share a workspace: the monorepo projection plus a coordination layer. Each agent publishes one small summary of the files and symbols it edits, the interfaces it is changing, and the symbols it depends on. Two agents collide when they edit the same code, or when one is breaking an interface the other depends on, in any file or repository. Only colliding agents broadcast their changesets to each other. Sharp warns both when they are heading into a conflict, and a lock decides who writes first. The workspace is advisory, so anyone may still push member repositories directly. It is ephemeral, so it is garbage collected once no conflict needs it. Its backend is a git repository on any remote, or Postgres. None of it is built. The design is [`docs/workspace-backend.md`](docs/workspace-backend.md).
+
 ## Policy under `.sharp/` (§4)
 
 All optional, versioned in the repository.
@@ -151,6 +155,7 @@ All optional, versioned in the repository.
 - `policy.toml`: `[gate] command = "..."`, `[gate] timeout_seconds = N`, `[push] remote = "name"`.
 - `resources.toml`: `[[resource]]` tables with `name` and `paths = [globs]`; a path under a resource carries its name in the footprint.
 - `mono.toml`: `[[member]]` tables with `name`, `source` and `ref`.
+- `workspace.toml`: the organisation workspace's URL, name and `retain` flag. Design only.
 - `tasks/<id>.toml`: `paths = [...]` a planner declares for a task.
 - `hooks/pre-merge/*`: executables run in the gate directory; a non-zero exit vetoes.
 
@@ -165,11 +170,13 @@ Sharp has no verb for, and the library refuses:
 - `reflog expire`, `gc --prune`, or anything that makes an object unreachable on purpose;
 - submodules.
 
+These rules protect history. Projection refs are caches, and the workspace's coordination refs are ephemeral records, so Sharp deletes both on purpose, always with a delete that checks the ref's current value (design §2.4).
+
 History only grows. The only way backward is `undo`, which is itself a logged forward operation. A changeset that must be redone is superseded by a new one carrying `Supersedes:`.
 
 ## Not built
 
-See §16.2 of the design for the full list. In short: `watch` and `mono land` exit 64; a monorepo member with a URL source is not fetched; footprints are path level, so `refs/notes/sharp/symbols` is never written; the changeset size limit and the affected-crate tests after landing are not built; transport carries branches, tags and tracking refs but not Sharp's notes, operation log or episode refs; `write-changeset` cannot create a root commit.
+See §16.2 of the design for the full list. In short: `watch` and `mono land` exit 64, and the workspace design that replaces them is not built; a monorepo member with a URL source is not fetched; footprints are path level, so `refs/notes/sharp/symbols` is never written; the changeset size limit and the affected-crate tests after landing are not built; transport carries branches, tags and tracking refs but not Sharp's notes, operation log or episode refs; `write-changeset` cannot create a root commit.
 
 ## The confound corpus (§13)
 
