@@ -1069,6 +1069,8 @@ mod tests {
         ch: char,
         rect: Rect,
         ink: usize,
+        /// Highest coverage under the glyph's uv rect, 0 to 255.
+        peak: u8,
     }
 
     fn draw(text: &str, size: f32) -> Vec<Drawn> {
@@ -1101,14 +1103,22 @@ mod tests {
             let x1 = (v[2].uv.x * pw as f32).round() as u32;
             let y1 = (v[2].uv.y * ph as f32).round() as u32;
             let mut ink = 0;
+            let mut peak = 0u8;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    if px[(y * pw + x) as usize] >= 64 {
+                    let c = px[(y * pw + x) as usize];
+                    peak = peak.max(c);
+                    if c >= 64 {
                         ink += 1;
                     }
                 }
             }
-            out.push(Drawn { ch, rect, ink });
+            out.push(Drawn {
+                ch,
+                rect,
+                ink,
+                peak,
+            });
         }
         out
     }
@@ -1174,6 +1184,28 @@ mod tests {
                     d.rect.y >= 10.0 && d.rect.y + d.rect.h <= 40.0,
                     "{:?} outside run",
                     d.ch
+                );
+            }
+        }
+    }
+
+    /// The darkest stroke pixel of every glyph must reach the colour token. Coverage `c` blends
+    /// the token over the background at `c / 255`, so a peak of 247 of 255 leaves the stroke
+    /// 3% short: for text_muted (102,102,115) on white that is under 5 of 153 levels, a contrast
+    /// change below 0.1:1. The tolerance is that 8-level (3%) shortfall.
+    #[test]
+    fn darkest_stroke_pixel_reaches_the_token_colour() {
+        const TOLERANCE: u8 = 8;
+        for size in [14.0f32, 16.0] {
+            for d in draw("Priority group, Summary, Type-PO_1042_1 Family", size) {
+                if d.ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    d.peak >= 255 - TOLERANCE,
+                    "{:?} at {size}px peaks at {} of 255",
+                    d.ch,
+                    d.peak
                 );
             }
         }
