@@ -269,6 +269,18 @@ pub enum Commands {
         id: String,
         status: FeatureStatus,
     },
+    /// Record a feature whose work merged outside forgectl (a PR in another
+    /// repo, say). Refuses unless `--commit` is reachable from trunk
+    /// (`git merge-base --is-ancestor`). The sha becomes the feature's merge
+    /// commit and Merged is derived from it; `--ci-exit` is advisory evidence
+    /// shown by `show-feature`, never a block.
+    AdoptMerged {
+        id: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long, allow_hyphen_values = true)]
+        ci_exit: Option<i32>,
+    },
     /// Take a wontfix feature back out of the archive and into the active set.
     ///
     /// Its own verb rather than a widening of `set-status`, so that status

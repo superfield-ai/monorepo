@@ -329,6 +329,10 @@ capability_families! {
         WorkflowConvert,
         GhMap,
         SetStatus,
+        // Records a merge git already shows: it refuses unless the commit is
+        // reachable from trunk, so it states nothing git does not. It is a
+        // sync of an external fact, ungated for the reason `sync-*` is.
+        AdoptMerged,
         SetBranch,
         ListFeatures,
         ShowFeature,
