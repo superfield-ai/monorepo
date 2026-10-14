@@ -1236,7 +1236,7 @@ mod tests {
     fn a_pg_health_check_parses() {
         let pg = spec_text("").replace(
             "kind: http, port: 8080, path: /healthz",
-            "kind: pg, port: 5432",
+            "kind: pg, port: 7001",
         );
         assert_eq!(
             Spec::parse(&pg).unwrap().services[0]
@@ -1244,7 +1244,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .probe,
-            Probe::Postgres { port: 5432 }
+            Probe::Postgres { port: 7001 }
         );
     }
 
