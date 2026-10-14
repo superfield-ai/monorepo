@@ -58,6 +58,7 @@ fn enable_writes_the_xdg_store_into_the_root_config_and_status_reads_it_back() {
         &[
             "cache",
             "enable",
+            "--force",
             "--root",
             root_s,
             "--wrapper",
@@ -75,6 +76,7 @@ fn enable_writes_the_xdg_store_into_the_root_config_and_status_reads_it_back() {
         &[
             "cache",
             "enable",
+            "--force",
             "--root",
             root_s,
             "--wrapper",
@@ -132,10 +134,30 @@ fn enable_refuses_a_root_outside_home_and_a_foreign_config() {
             d.join("outside").to_str().unwrap(),
             "--wrapper",
             w.to_str().unwrap(),
+            "--force",
         ],
     );
     assert!(!o.status.success());
     assert!(text(&o).contains("inside $HOME"), "{}", text(&o));
+
+    // Without --force, a root that is not this repo's is refused by name
+    // (the fixture dir is no checkout, so nothing can be shown to be ours).
+    let shared = d.join("home/tmp/superfield-worktrees");
+    std::fs::create_dir_all(shared.join("robotmoney-a")).unwrap();
+    let o = forgectl(
+        &d,
+        &[
+            "cache",
+            "enable",
+            "--root",
+            shared.to_str().unwrap(),
+            "--wrapper",
+            w.to_str().unwrap(),
+        ],
+    );
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("--force"), "{}", text(&o));
+    assert!(!shared.join(".cargo/config.toml").exists());
 
     let root = d.join("home/r");
     std::fs::create_dir_all(root.join(".cargo")).unwrap();
@@ -145,6 +167,7 @@ fn enable_refuses_a_root_outside_home_and_a_foreign_config() {
         &[
             "cache",
             "enable",
+            "--force",
             "--root",
             root.to_str().unwrap(),
             "--wrapper",

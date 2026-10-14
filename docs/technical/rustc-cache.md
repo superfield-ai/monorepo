@@ -15,11 +15,12 @@ cargo locks a target dir per build, so parallel worktrees serialize, and its
 freshness check is mtimes plus a path fingerprint, which is how monorepo run
 20261010T021849Z compiled a branch's tests against main's `melt-runtime`.
 
-## Choice: a cargo config at the worktree roots, written by forgectl
+## Choice: a cargo config at this repo's own roots, written by forgectl
 
-`forgectl cache enable` writes one `.cargo/config.toml` in each superfield
-root (default: `$HOME/tmp/superfield-worktrees` and the directory holding the
-current repo, for example `$HOME/superfield`):
+`forgectl cache enable`, run inside a repo, writes one `.cargo/config.toml`
+at each of that repo's own roots: its worktree folder
+`$HOME/tmp/superfield-worktrees/<repo>` and its checkout. `--root` names
+others explicitly.
 
 ```toml
 # forge-rustc-cache: managed by `forgectl cache enable`; ...
@@ -33,32 +34,42 @@ FORGE_RUSTC_CACHE_DIR = "/home/<user>/.cache/forge-rustc-cache"
 Why this and not the alternatives:
 
 - Cargo reads `.cargo/config.toml` from every ancestor of the directory it
-  runs in. One file above the worktree root covers every worktree that will
-  ever be created there, for every repo, with no env hook that a fresh shell,
-  an IDE or an agent's Bash call could miss. A user new to compiled languages
-  types `cargo build` and gets the cache.
-- It is not committed to any repo, so absolute host paths are fine, and no
-  repo's own `.cargo/config.toml` is touched. A repo that sets its own
-  `build.rustc-wrapper` still wins: cargo prefers the nearer file.
+  runs in. One file in the repo's worktree folder covers every worktree that
+  will ever be created there, with no env hook that a fresh shell, an IDE or
+  an agent's Bash call could miss.
+- It is not committed to any repo, so absolute host paths are fine. A repo
+  whose own committed `.cargo/config.toml` exists at the checkout root makes
+  `enable` refuse that root (it never edits a file it did not write); the
+  worktree folder still gets its config.
 - An env hook in the worktree tooling covers only the shells that tooling
-  spawns. Writing `~/.cargo/config.toml` would reach repos that are not
-  superfield's.
+  spawns. `~/.cargo/config.toml` would reach every project on the node.
 - `[env]` does not override a variable already set, so CI (which sets
   `FORGE_RUSTC_CACHE_DIR` itself) and an explicit caller keep their store.
 
-It is **opt-out**: `scripts/install-release.sh` runs `forgectl cache enable`
-after installing the wrapper, unless `FORGE_RUSTC_CACHE_HOST=0`. Opting out
-is `forgectl cache disable` (removes only the files it wrote), or
+**Scope, decided 2026-10-14.** `$HOME/tmp/superfield-worktrees` holds other
+people's projects, building under their own sessions. A config at that
+shared parent, or at `$HOME/superfield`, would silently put this wrapper
+into their builds. So:
+
+- `enable` is never run by `scripts/install-release.sh`; it is a per-repo,
+  explicit step.
+- Default roots are only the current repo's worktree folder and checkout.
+- Every root is checked, from the filesystem: it must be this repo's
+  checkout (same git common dir), or a folder whose every entry is a
+  worktree of this repo. A different repository, or any other project
+  folder, is refused by name unless `--force` is passed.
+
+Opting out is `forgectl cache disable` (removes only the files it wrote), or
 `RUSTC_WRAPPER= cargo build` for one build.
 
 Refusals, by name, so nothing breaks silently:
 
+- a root holding anything but this repo (above), without `--force`.
 - no `forge-rustc-cache` next to forgectl (or `--wrapper`): `enable` refuses
   and writes nothing; a node without the wrapper never gets a config naming
   one.
-- a `.cargo/config.toml` already at a root that forgectl did not write:
-  `enable` refuses rather than editing a user's file.
-- a store or root outside `$HOME`: refused. Nothing here needs root.
+- a `.cargo/config.toml` already at a root that forgectl did not write.
+- a store or root outside `$HOME`. Nothing here needs root.
 - `forgectl cache status` reports a config whose wrapper has since gone
   missing (cargo itself would also fail loudly, naming the path).
 
@@ -114,5 +125,11 @@ CI still gets its own per-run file through `FORGE_RUSTC_CACHE_EVENTS`.
   worktree builds alongside a zero-budget evictor all succeed with the right
   output; the config `forgectl cache enable` writes really routes cargo
   through the wrapper.
+- `host::tests::a_root_holding_another_project_is_refused_unless_forced`:
+  real git worktrees; the shared parent, another repo and a plain project
+  folder are refused, this repo's roots are not.
+- `evict::tests::a_reader_paused_mid_eviction_sees_all_of_an_entry_or_none`:
+  a test-only pause point after the first file of an evicted entry is
+  removed; an in-place delete fails it (a reader restores 1 of 2 outputs).
 - `tests/rustc_cache_host.rs`: `forgectl cache enable|status|budget|disable`
   against a fixture `HOME` and `XDG_CACHE_HOME`.

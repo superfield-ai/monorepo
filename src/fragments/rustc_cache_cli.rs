@@ -13,12 +13,24 @@ fn cache_store(home: &std::path::Path) -> std::path::PathBuf {
     forge_rustc_cache::host::default_store(home, std::env::var_os("XDG_CACHE_HOME").as_deref())
 }
 
+/// This repo's git common dir, canonical; `None` outside a checkout.
+fn cache_own_common() -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let p = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    p.canonicalize().ok()
+}
+
 fn cache_roots(home: &std::path::Path, roots: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
     if !roots.is_empty() {
         return roots;
     }
-    let repo = forge_git::git_repo_root().map(std::path::PathBuf::from);
-    forge_rustc_cache::host::default_roots(home, repo.as_deref())
+    cache_own_common()
+        .map(|c| forge_rustc_cache::host::default_roots(home, &c))
+        .unwrap_or_default()
 }
 
 /// forge-rustc-cache next to forgectl, or where `cargo release-rustc-cache`
@@ -51,10 +63,26 @@ fn run_cache_command(command: CacheCommands) -> CommandOutcome {
     };
     let store = cache_store(&home);
     match command {
-        CacheCommands::Enable { roots, wrapper } => {
+        CacheCommands::Enable {
+            roots,
+            wrapper,
+            force,
+        } => {
             let wrapper = wrapper.unwrap_or_else(cache_default_wrapper);
             let roots = cache_roots(&home, roots);
-            match forge_rustc_cache::host::enable(&home, &wrapper, &store, &roots) {
+            if roots.is_empty() {
+                eprintln!("cache enable: not inside a git checkout and no --root given");
+                return CommandOutcome::failed();
+            }
+            let own = cache_own_common();
+            match forge_rustc_cache::host::enable(
+                &home,
+                &wrapper,
+                &store,
+                &roots,
+                own.as_deref(),
+                force,
+            ) {
                 Ok(done) => {
                     for o in done {
                         match o {

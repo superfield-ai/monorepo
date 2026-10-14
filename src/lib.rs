@@ -1655,16 +1655,20 @@ pub enum RevokeAction {
 /// report on the store in `$XDG_CACHE_HOME/forge-rustc-cache`.
 #[derive(Subcommand, Debug)]
 pub enum CacheCommands {
-    /// Write the managed `.cargo/config.toml` at each superfield root, so
-    /// every cargo build below it compiles through the shared store.
+    /// Write the managed `.cargo/config.toml` at each root, so every cargo
+    /// build below it compiles through the shared store.
     Enable {
-        /// A root to cover (repeatable). Default: `$HOME/tmp/superfield-worktrees`
-        /// and the directory holding this repo.
+        /// A root to cover (repeatable). Default: this repo's own worktree
+        /// folder `$HOME/tmp/superfield-worktrees/<repo>` and its checkout.
         #[arg(long = "root")]
         roots: Vec<PathBuf>,
         /// The wrapper to name. Default: forge-rustc-cache next to forgectl.
         #[arg(long)]
         wrapper: Option<PathBuf>,
+        /// Write even at a root holding something other than this repo's
+        /// checkout or its worktrees.
+        #[arg(long)]
+        force: bool,
     },
     /// Remove the managed config at each root (a file forgectl did not write
     /// is left alone).

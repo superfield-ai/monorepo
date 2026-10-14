@@ -24,16 +24,88 @@ pub fn default_store(home: &Path, xdg_cache_home: Option<&std::ffi::OsStr>) -> P
     }
 }
 
-/// The roots that get a config: superfield's worktree root and the
-/// directory holding the current repo.
-pub fn default_roots(home: &Path, repo_root: Option<&Path>) -> Vec<PathBuf> {
-    let mut roots = vec![home.join("tmp").join("superfield-worktrees")];
-    if let Some(parent) = repo_root.and_then(Path::parent) {
-        if parent != home && !roots.iter().any(|r| r == parent) {
-            roots.push(parent.to_path_buf());
+/// The git common dir of the checkout at `dir` (`dir/.git` a directory, or a
+/// worktree's `.git` file naming `<common>/worktrees/<name>`), canonical.
+/// Read from the filesystem, no git process.
+pub fn common_dir_of(dir: &Path) -> Option<PathBuf> {
+    let dotgit = dir.join(".git");
+    let meta = std::fs::symlink_metadata(&dotgit).ok()?;
+    if meta.is_dir() {
+        return dotgit.canonicalize().ok();
+    }
+    let text = std::fs::read_to_string(&dotgit).ok()?;
+    let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        dir.join(gitdir)
+    };
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(c) => {
+            let c = PathBuf::from(c.trim());
+            if c.is_absolute() {
+                c
+            } else {
+                gitdir.join(c)
+            }
+        }
+        Err(_) => gitdir.parent()?.parent()?.to_path_buf(),
+    };
+    common.canonicalize().ok()
+}
+
+/// The default roots for the repo whose git common dir is `common`: its
+/// own worktree folder `$HOME/tmp/superfield-worktrees/<repo>` and its own
+/// checkout. Never the shared worktree parent (other projects build there),
+/// never the folder holding the checkout.
+pub fn default_roots(home: &Path, common: &Path) -> Vec<PathBuf> {
+    let checkout = common.parent().map(Path::to_path_buf);
+    let mut roots = Vec::new();
+    if let Some(name) = checkout.as_deref().and_then(Path::file_name) {
+        roots.push(home.join("tmp").join("superfield-worktrees").join(name));
+    }
+    roots.extend(checkout);
+    roots
+}
+
+/// `superfield-shared-compile-cache`: a root may hold only this repo — its
+/// checkout, or a folder whose every entry is one of its worktrees. Anything
+/// else is somebody else's project, whose builds a parent config would
+/// silently route through this wrapper.
+pub fn check_root(root: &Path, own_common: &Path) -> Result<(), String> {
+    let own = own_common
+        .canonicalize()
+        .unwrap_or_else(|_| own_common.to_path_buf());
+    let foreign = |what: &Path, why: &str| {
+        Err(format!(
+            "refusing root {}: {} {why}, so a config there would route builds that are not \
+             this repo's through the wrapper; pass --root for this repo's own worktree folder, \
+             or --force",
+            root.display(),
+            what.display()
+        ))
+    };
+    if root.join(".git").exists() {
+        return match common_dir_of(root) {
+            Some(c) if c == own => Ok(()),
+            _ => foreign(root, "is a different repository"),
+        };
+    }
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return Ok(()); // a folder that does not exist yet holds nothing
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if e.file_name().to_string_lossy().starts_with('.') || !p.is_dir() {
+            continue;
+        }
+        match common_dir_of(&p) {
+            Some(c) if c == own => {}
+            Some(_) => return foreign(&p, "is a different repository"),
+            None => return foreign(&p, "is not a worktree of this repo"),
         }
     }
-    roots
+    Ok(())
 }
 
 pub fn config_path(root: &Path) -> PathBuf {
@@ -80,6 +152,8 @@ pub fn enable(
     wrapper: &Path,
     store: &Path,
     roots: &[PathBuf],
+    own_common: Option<&Path>,
+    force: bool,
 ) -> Result<Vec<Outcome>, String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(wrapper).map_err(|e| {
@@ -109,6 +183,14 @@ pub fn enable(
                 root.display(),
                 home.display()
             ));
+        }
+        if !force {
+            let own = own_common.ok_or_else(|| {
+                "not inside a git checkout, so no root can be shown to hold only this repo; \
+                 run from the repo or pass --force"
+                    .to_string()
+            })?;
+            check_root(root, own)?;
         }
         let path = config_path(root);
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -259,7 +341,15 @@ mod tests {
     fn enable_refuses_a_missing_wrapper_and_a_foreign_config_writing_nothing() {
         let home = scratch("refuse");
         let (store, a, b) = (home.join("c/s"), home.join("a"), home.join("b"));
-        let err = enable(&home, &home.join("nope"), &store, std::slice::from_ref(&a)).unwrap_err();
+        let err = enable(
+            &home,
+            &home.join("nope"),
+            &store,
+            std::slice::from_ref(&a),
+            None,
+            true,
+        )
+        .unwrap_err();
         assert!(err.contains("no forge-rustc-cache at"), "{err}");
         assert!(!config_path(&a).exists());
 
@@ -267,7 +357,7 @@ mod tests {
         exe(&w);
         std::fs::create_dir_all(b.join(".cargo")).unwrap();
         std::fs::write(config_path(&b), "[build]\njobs = 2\n").unwrap();
-        let err = enable(&home, &w, &store, &[a.clone(), b.clone()]).unwrap_err();
+        let err = enable(&home, &w, &store, &[a.clone(), b.clone()], None, true).unwrap_err();
         assert!(err.contains("was not written by"), "{err}");
         assert!(!config_path(&a).exists(), "a refusal writes no root");
         assert_eq!(
@@ -280,9 +370,127 @@ mod tests {
             &w,
             Path::new("/elsewhere/s"),
             std::slice::from_ref(&a),
+            None,
+            true,
         )
         .unwrap_err();
         assert!(err.contains("inside $HOME"), "{err}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let o = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    /// The decision of 2026-10-14: the shared worktree parent holds other
+    /// people's projects, so only this repo's checkout and a folder of its
+    /// own worktrees are roots; anything else is refused without --force.
+    #[test]
+    fn a_root_holding_another_project_is_refused_unless_forced() {
+        let home = scratch("owner");
+        let repo = home.join("superfield/ctl");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let mine = home.join("tmp/superfield-worktrees/ctl");
+        std::fs::create_dir_all(&mine).unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                mine.join("wt-a").to_str().unwrap(),
+                "-b",
+                "a",
+            ],
+        );
+        let common = common_dir_of(&mine.join("wt-a")).expect("worktree common dir");
+        assert_eq!(common, repo.join(".git").canonicalize().unwrap());
+        assert_eq!(
+            default_roots(&home, &common),
+            vec![
+                mine.clone(),
+                repo.join(".git")
+                    .canonicalize()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .to_path_buf()
+            ]
+        );
+        let shared = home.join("tmp/superfield-worktrees");
+        let other = shared.join("robotmoney/wt-x");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q"]);
+        let w = home.join("w");
+        exe(&w);
+        let store = home.join("c/s");
+
+        enable(
+            &home,
+            &w,
+            &store,
+            &[mine.clone(), repo.clone()],
+            Some(&common),
+            false,
+        )
+        .expect("this repo's own roots are allowed");
+        for (root, why) in [
+            (shared.clone(), "is not a worktree of this repo"),
+            (other.clone(), "is a different repository"),
+            (shared.join("robotmoney"), "is a different repository"),
+        ] {
+            let err = enable(
+                &home,
+                &w,
+                &store,
+                std::slice::from_ref(&root),
+                Some(&common),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(why) && err.contains("--force"),
+                "{root:?}: {err}"
+            );
+            assert!(!config_path(&root).exists(), "a refusal writes nothing");
+        }
+        // A plain project folder (no git) beside our worktrees is foreign too.
+        std::fs::create_dir_all(mine.join("smart-crm")).unwrap();
+        let err = enable(
+            &home,
+            &w,
+            &store,
+            std::slice::from_ref(&mine),
+            Some(&common),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("smart-crm"), "{err}");
+        enable(
+            &home,
+            &w,
+            &store,
+            std::slice::from_ref(&shared),
+            Some(&common),
+            true,
+        )
+        .expect("--force overrides");
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -292,10 +500,10 @@ mod tests {
         let (store, a) = (home.join("c/s"), home.join("a"));
         let w = home.join("w");
         exe(&w);
-        let r = enable(&home, &w, &store, std::slice::from_ref(&a)).unwrap();
+        let r = enable(&home, &w, &store, std::slice::from_ref(&a), None, true).unwrap();
         assert_eq!(r, vec![Outcome::Written(config_path(&a))]);
         assert_eq!(configured_wrapper(&a), Some(w.clone()));
-        let r = enable(&home, &w, &store, std::slice::from_ref(&a)).unwrap();
+        let r = enable(&home, &w, &store, std::slice::from_ref(&a), None, true).unwrap();
         assert_eq!(r, vec![Outcome::Unchanged(config_path(&a))]);
         assert!(status(&store, std::slice::from_ref(&a), 5).contains("enabled wrapper="));
         std::fs::remove_file(&w).unwrap();

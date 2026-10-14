@@ -93,7 +93,17 @@ fn fixture(name: &str) -> Fixture {
     let root = home.join("tmp/superfield-worktrees");
     let vendor_dir = home.join("vendor");
     vendor(&vendor_dir, 7);
-    host::enable(&home, &wrapper(), &store, std::slice::from_ref(&root)).expect("enable");
+    // Forced: the fixture worktrees are plain folders, not git worktrees; the
+    // ownership check has its own test in `host`.
+    host::enable(
+        &home,
+        &wrapper(),
+        &store,
+        std::slice::from_ref(&root),
+        None,
+        true,
+    )
+    .expect("enable");
     Fixture {
         dir,
         home,
