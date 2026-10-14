@@ -186,10 +186,14 @@ pub fn run(request: &BootstrapRequest, invoker: Invoker) -> Result<BootstrapOutc
         .installation
         .clone()
         .unwrap_or_else(|| "installation-42".to_string());
-    let durable_root = config
-        .durable_root
-        .clone()
-        .unwrap_or_else(|| crate::config::default_layout().durable_root);
+    let durable_root = match config.durable_root.clone() {
+        Some(root) => root,
+        None => {
+            crate::config::default_layout()
+                .ok_or_else(|| format!("refusing: {}", forge_core::config::NO_USER_LAYOUT_REFUSAL))?
+                .durable_root
+        }
+    };
     if durable_root.starts_with(&config.run_root) || config.run_root.starts_with(&durable_root) {
         return Err(format!(
             "refusing: durable_root ({}) must live outside run_root ({})",
