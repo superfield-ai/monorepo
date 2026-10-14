@@ -162,6 +162,19 @@ A clash must never leave an agent holding a broken working copy. It has no worki
 
 **Recovery recipe for an agent.** On a dilemma: read the terms, resolve the ones it understands, leave the rest, land the landable prefix through fission (§12), and record the remainder in the episode. Nothing is lost at any step because every step is a commit.
 
+### 6.2 Projection contract
+
+The confounding-merge corpus (§13) exposed eight points a builder must not guess. They are fixed here.
+
+1. **Output.** `sharp projection` prints `{"status": "clean"|"dilemma", "commit": <id>, "tree": <id>, "target": <ref>, "branch": <ref>, "base": <id>, "terms": [...]}`. Exit 0 on `clean`, 2 on `dilemma`. There is no `stale` status. A projection is recomputed whenever it is asked for and its inputs moved, so the verb never reports staleness; `sharp watch` is the only thing that uses the word.
+2. **The ref is always written.** On both statuses the projection commit exists and `refs/sharp/projections/...` points at it before the verb prints, so a dilemma tree is addressable for inspection and for the corpus check.
+3. **Ref naming.** A `/` in a target or branch name is encoded as `%2F` in the projection ref. The conflict note carries the decoded `target` and `branch`, and every lookup goes through the note, never by parsing the ref name.
+4. **Sides are symmetric.** The ladder runs rename detection and symbol-rename propagation on both sides. A rename on the branch with a stale call on the target, and the same merge with the sides swapped, both resolve clean.
+5. **Rename plus edit.** When the renaming side also edited the file, the rename-redirect rung merges three-way at the new path. Both sides' edits land. Dropping the renaming side's in-file edit is a defect.
+6. **Modes.** Tree entries carry modes everywhere: in the footprint, the tree editor, and the merge. A mode change on one side with a content change on the other is clean and both apply. A mode conflict is a dilemma term with the two modes in place of blob ids.
+7. **`.sharp/resources.toml` schema.** A list of `[[resource]]` tables, each with `name = "<string>"` and `paths = ["<glob>", ...]`. A path matching any glob carries that resource name in its footprint. Two changesets that add or modify different paths under one resource interfere, which is how two migrations with the same number become a dilemma.
+8. **Honesty.** A signature change on one side and a new caller of the old signature on the other is a dilemma. A deleted declaration and a new caller is a dilemma. A trait method added on one side and a new implementor on the other is a dilemma. The ladder never returns clean for a tree the gate would refuse when both sides compiled alone.
+
 ## 7. The gate
 
 The gate is the one place a tree touches disk. `sharp land`, never the agent, extracts the projection tree into a scratch directory through the library's checkout, runs the gate command there, and deletes the directory whether the gate passes or fails. Nothing is left behind. This retires the finding that refused merges stayed in the caller's workspace.
@@ -225,7 +238,7 @@ Every verb runs inside the repository found from `--repo` or the current directo
 | `diff <a> <b> [-- <path>]`                                           | Tree diff as JSON, with per-file patches on request.                    | §3      |
 | `blame <ref> <path>`                                                 | Line attribution.                                                       | §3      |
 | `write-changeset`                                                    | Build a commit from a parent and changed files, with footprint note.    | §5      |
-| `projection <branch> [--target]`                                     | `clean`, `dilemma` with terms, or `stale`.                              | §6      |
+| `projection <branch> [--target]`                                     | `clean` or `dilemma` with terms (§6.2).                                 | §6      |
 | `dilemma <branch>`, `resolve <term> <file>`                          | Materialise terms, record a resolution, recompute.                      | §6.1    |
 | `land <branch> [--target] [--no-push] [--fission]`                   | Gate, compare-and-swap, push; or land the landable prefix.              | §7, §8  |
 | `undo [--episode <id>]`                                              | Reverse operations.                                                     | §8.1    |
