@@ -46,7 +46,48 @@ case "$mode" in fast | docs | ci | full) ;; *)
   ;;
 esac
 
-step() { printf '\n== %s\n' "$1"; }
+# Every step reports its elapsed seconds, and the script ends with a table of all of them and the total, also when a
+# step fails. The test step adds the time of each test binary (see test_times).
+script_start=$(date +%s)
+step_name=""
+step_start=$script_start
+timings=()
+end_step() {
+  if [ -n "$step_name" ]; then
+    local secs=$(($(date +%s) - step_start))
+    printf '   [%ss] %s\n' "$secs" "$step_name"
+    timings+=("$(printf '%6ss  %s' "$secs" "$step_name")")
+    step_name=""
+  fi
+}
+step() {
+  end_step
+  printf '\n== %s\n' "$1"
+  step_name=$1
+  step_start=$(date +%s)
+}
+test_log=""
+finish() {
+  local status=$?
+  end_step
+  printf '\nstep timings (%s):\n' "$mode"
+  printf '%s\n' "${timings[@]}"
+  printf '%6ss  total\n' "$(($(date +%s) - script_start))"
+  [ -n "$test_log" ] && rm -f "$test_log"
+  return $status
+}
+trap finish EXIT
+
+# The time each test binary ran, from cargo test's own "finished in" lines, longest first. It leaves out compile
+# time, which the step total shows. A unit-test binary is named for its crate, an integration test for its file.
+test_times() {
+  awk '
+    /^ +Running / { name = $0; sub(/.*\(/, "", name); sub(/\)$/, "", name); sub(/.*\//, "", name); sub(/-[0-9a-f]{16}$/, "", name) }
+    /^ +Doc-tests / { name = "doc-tests " $2 }
+    /^test result:/ { if (match($0, /finished in [0-9.]+s/)) { t = substr($0, RSTART + 12, RLENGTH - 13); secs[name] += t; total += t } }
+    END { for (n in secs) printf "%8.1fs  %s\n", secs[n], n; printf "%8.1fs  all test binaries\n", total }
+  ' "$1" | sort -rn | head -25
+}
 
 # Every file check runs through `check`, so the docs report counts real checks.
 checks=0
@@ -141,7 +182,6 @@ platform/src/payments.rs"
   checks=$((checks + 1))
   python3 ci/write-test-report.py --selftest
   test_log=$(mktemp)
-  trap 'rm -f "$test_log"' EXIT
   # melt-cli embeds Melt's conformance ledger and its pull request template.
   cargo test --no-fail-fast -p melt-cli 2>&1 | tee "$test_log"
   # Platform's vendor guard reads platform/docs/billing.md.
@@ -188,10 +228,11 @@ for p in meta["packages"]:
   step "cargo test"
   # No test is skipped. Do not add a skip without a feature in the plan.
   test_log=$(mktemp)
-  trap 'rm -f "$test_log"' EXIT
   pkg_args=()
   for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
   cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+  printf '\ntest time per binary (longest first):\n'
+  test_times "$test_log"
 
   step "nexum database tests"
   # nexum's tests against a database built by the master seed. Its counts join the test report.
@@ -212,4 +253,5 @@ if [ "$mode" = "full" ]; then
   cargo test --workspace
 fi
 
+end_step
 printf '\nci-gates (%s): OK\n' "$mode"
