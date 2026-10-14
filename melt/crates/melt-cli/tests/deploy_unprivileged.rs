@@ -100,3 +100,86 @@ fn deploy_works_on_the_unprivileged_tier_warns_and_records_the_tier() {
     assert!(out.contains("nothing to change"), "{out}");
     assert!(out.contains("isolation is weak"), "{out}");
 }
+
+/// A spec with one hello service and one job that records the health of that service when it starts. The job is
+/// listed before the service, as the cockpit lists its seed job. `after` is the YAML line to add to the job.
+fn probe_spec(d: &Dirs, port: u16, after: &str) -> String {
+    let layout = d.dir.join("layout");
+    let digest = write_image(&layout, &hello_image("v1")).digest;
+    format!(
+        "release: r1\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\n\
+         jobs:\n  - name: probe\n    image: hello@{digest}\n    layout: {layout}\n{after}\
+         \x20   network: host\n    ports: [{port}]\n    env: {{HELLO_PROBE: '{port}', HELLO_WRITE: /out/health, HELLO_EXIT: '0'}}\n    volumes: {{out: /out}}\n    timeout_secs: 30\n\
+         services:\n  - name: web\n    image: hello@{digest}\n    layout: {layout}\n    env: {{PORT: '{port}'}}\n    ports: [0]\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n",
+        root = d.dir.join("runtime").display(),
+        layout = layout.display()
+    )
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[test]
+fn a_job_that_follows_a_service_runs_after_the_service_is_healthy() {
+    let d = Dirs::new("after");
+    let port = free_port();
+    fs::write(
+        d.dir.join("deploy.yaml"),
+        probe_spec(&d, port, "    after: web\n"),
+    )
+    .unwrap();
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let web = out.find("web: running").expect(&out);
+    let job = out.find("job probe: done").expect(&out);
+    assert!(
+        web < job,
+        "the job ran before the service it follows:\n{out}"
+    );
+    let seen = fs::read_to_string(d.dir.join("runtime/volumes/probe/out/health")).unwrap();
+    assert_eq!(seen, "HTTP/1.1 200 OK", "the job did not see a healthy web");
+
+    // The service is unchanged on a second run, so nothing runs, the job included.
+    fs::remove_file(d.dir.join("runtime/volumes/probe/out/health")).unwrap();
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("nothing to change"), "{out}");
+    assert!(!d.dir.join("runtime/volumes/probe/out/health").exists());
+}
+
+#[test]
+fn without_after_the_same_job_still_runs_first_and_finds_no_service() {
+    let d = Dirs::new("noafter");
+    let port = free_port();
+    fs::write(d.dir.join("deploy.yaml"), probe_spec(&d, port, "")).unwrap();
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    let job = out.find("job probe: done").expect(&out);
+    let web = out.find("web: running").expect(&out);
+    assert!(job < web, "the legacy order changed:\n{out}");
+    let seen = fs::read_to_string(d.dir.join("runtime/volumes/probe/out/health")).unwrap();
+    assert_eq!(seen, "refused");
+}
+
+#[test]
+fn a_cycle_in_the_spec_is_refused_before_anything_runs() {
+    let d = Dirs::new("cycle");
+    let port = free_port();
+    let spec = probe_spec(&d, port, "    after: web\n").replace(
+        "services:\n  - name: web\n",
+        "services:\n  - name: web\n    after: probe\n",
+    );
+    fs::write(d.dir.join("deploy.yaml"), spec).unwrap();
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(
+        err.contains("cycle") && err.contains("probe") && err.contains("web"),
+        "{out}{err}"
+    );
+    assert!(!d.dir.join("runtime/deploy").exists());
+}
