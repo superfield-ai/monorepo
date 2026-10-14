@@ -125,12 +125,25 @@ fn render_1000_rows_in_queue_order_and_scroll() {
         .iter()
         .filter(|w| w.kind == WidgetKind::Group)
         .count();
-    assert!((14..=16).contains(&drawn), "virtualized: drew {drawn} rows");
+    // Cells wrap at 800 px, so rows are taller than 28 px. Only the rows that fit in the 400 px
+    // body, plus one partial row at each end, are drawn.
+    let row_h = ui
+        .widgets()
+        .iter()
+        .find(|w| w.kind == WidgetKind::Group)
+        .map(|w| w.rect.h)
+        .unwrap();
+    assert!(row_h >= 28.0);
+    let fits = (400.0 / row_h).ceil() as usize + 1;
+    assert!(
+        (fits - 1..=fits).contains(&drawn),
+        "virtualized: drew {drawn} rows, expected about {fits}"
+    );
 
-    // Wheel 28 px * 500 rows down; body starts below the header.
+    // Wheel 500 rows down; body starts below the header.
     let wheel = InputEvent::PointerWheel {
         pos: Vec2::new(200.0, 200.0),
-        delta: Vec2::new(0.0, 28.0 * 500.0),
+        delta: Vec2::new(0.0, row_h * 500.0),
         modifiers: Modifiers::default(),
     };
     render(&mut ui, vec![wheel], &m, &mut s, 16.0);
@@ -140,7 +153,7 @@ fn render_1000_rows_in_queue_order_and_scroll() {
         .iter()
         .filter(|w| w.kind == WidgetKind::Group)
         .count();
-    assert!(drawn <= 16);
+    assert!(drawn <= fits);
 }
 
 #[test]
