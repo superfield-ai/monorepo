@@ -100,7 +100,8 @@ impl GateFailure {
             },
             ClientError::Protocol(ProtocolError::Unavailable(msg)) => GateFailure {
                 message: format!(
-                    "flowd is not running: {msg}\n  Check: systemctl status flowd (system service)\n  {}",
+                    "flowd is not running: {msg}\n  Check: {}\n  {}",
+                    forge_core::flowd_unit::status_command(),
                     forge_core::bound::DEV_DAEMON_HINT
                 ),
                 exit_code: forge_core::exit::EXIT_REFUSED,
@@ -141,7 +142,8 @@ impl GateFailure {
                 {
                     GateFailure {
                         message: format!(
-                    "flowd is not running: {msg}\n  Check: systemctl status flowd (system service)\n  {}",
+                    "flowd is not running: {msg}\n  Check: {}\n  {}",
+                    forge_core::flowd_unit::status_command(),
                     forge_core::bound::DEV_DAEMON_HINT
                 ),
                         exit_code: forge_core::exit::EXIT_REFUSED,

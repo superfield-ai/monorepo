@@ -196,7 +196,7 @@ use forge_core::FlowExpect;
         );
         assert!(!output.success);
         assert!(output.stderr.contains(&socket.display().to_string()), "{}", output.stderr);
-        assert!(output.stderr.contains("systemctl status flowd"), "{}", output.stderr);
+        assert!(output.stderr.contains("status flowd"), "{}", output.stderr);
         assert!(output.exit_code.is_none(), "nothing was ever spawned");
     }
 

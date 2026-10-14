@@ -210,7 +210,9 @@ fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
     match send_gate(&install.socket_path, "set-ci", "f1") {
         wire::GateResponse::Refused { reason, .. } => {
             assert!(
-                reason.contains("no /etc/flowd/policy.yaml entry"),
+                // `flowd-refusal-names-real-policy-path`: the refusal names the
+                // policy file this daemon loaded, not the system default.
+                reason.contains(&format!("no {} entry", install.policy_path.display())),
                 "{reason}"
             );
         }

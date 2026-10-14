@@ -20,6 +20,7 @@ mod dag;
 mod db;
 pub mod executor_trust;
 pub mod exit;
+pub mod flowd_unit;
 pub mod job_evidence_gate;
 mod lease_batch;
 pub mod migrate;

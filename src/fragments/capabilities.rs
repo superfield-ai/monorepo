@@ -105,8 +105,8 @@ pub const EVERY_FAMILY: &[Capability] = &[
 fn gate_token_retired_message() -> String {
     "FORGECTL_CAPS no longer recognizes 'gate' (exit 2): merge authority for set-ci, \
      set-review, merge-feature, set-default-branch and import moved behind flowd \
-     (flowd-gate-authority). Ask the operator to add an entry to /etc/flowd/policy.yaml \
-     (docs/technical/daemon.md section 5.2) instead of setting this variable."
+     (flowd-gate-authority). Ask the operator to add an entry to the policy.yaml beside \
+     flowd's --config (/etc/flowd/policy.yaml for the system service; docs/technical/daemon.md section 5.2) instead of setting this variable."
         .to_string()
 }
 
@@ -557,7 +557,8 @@ pub fn capability_footer_lines(granted: &[Capability], raw: Option<&str>) -> Vec
         GATE_MARKER
     ));
     out.push(
-        "  /etc/flowd/policy.yaml on every request. Ask the operator to add an entry there."
+        "  the policy.yaml beside its --config (/etc/flowd/policy.yaml for the system service)\n  \
+         on every request. Ask the operator to add an entry there."
             .to_string(),
     );
     out
@@ -642,8 +643,8 @@ pub fn check_capability(
         };
         return Err(format!(
             "error: '{}' is governed by flowd's own policy, not $FORGECTL_CAPS\n  caller: {}\n  \
-             flowd checks /etc/flowd/policy.yaml on every request; ask the operator to add an \
-             entry there (docs/technical/daemon.md section 5.2)",
+             flowd checks the policy.yaml beside flowd's --config (/etc/flowd/policy.yaml for the system service) \
+             on every request; ask the operator to add an entry there (docs/technical/daemon.md section 5.2)",
             command_name(command),
             caller,
         ));
