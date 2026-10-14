@@ -49,6 +49,17 @@ Owner decision, 2026-10-14: neither users nor agents run `git`. Every operation 
 - The repository on disk stays a standard `.git` directory. Reinstalling git loses nothing.
 - A harness that still has `git` on its PATH is a configuration error, not a Sharp failure. The appliance enforces absence. A standalone user chooses it.
 
+**Minimal by design.** Owner decision, 2026-10-14: Sharp exposes only the operations trunk-based development needs, so an agent cannot perform surgery that breaks it. The verb set of §10 is the whole surface. Sharp has no verb for, and refuses through the library:
+
+- rebase, cherry-pick, amend, squash, filter, or any other rewrite of an existing commit;
+- force push, or any push that is not a fast-forward of the remote ref;
+- reset, checkout, switch, stash, or any other working-copy manipulation;
+- deleting or moving the trunk ref except through `land` and `undo`;
+- `reflog expire`, `gc --prune`, or anything that makes an object unreachable on purpose;
+- submodules.
+
+History only grows. The only way backward is `undo`, which is itself a logged, forward operation. A branch that has drifted is not rebased. It is projected (§6), and fission lands what can land (§12). A changeset that must be redone is superseded by a new one carrying `Supersedes:`, never replaced in place.
+
 ### 2.5 One footprint note
 
 Every promise in the whitepaper that makes agents faster and conflict-free is a consumer of one piece of data: the footprint of a changeset, stored as a note on its commit (§5). Admission, incremental re-gating, test selection, fission and the plan loop all read it and nothing else. §12 lays this out.
