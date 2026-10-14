@@ -1445,6 +1445,18 @@ pub fn reopen(repo: &Repo) -> Result<Repo, SharpError> {
     open(Some(repo.git_dir()))
 }
 
+/// Write the empty tree as a real object. The library and git both serve the
+/// empty tree without one on disk, but a tree that names it as a subtree is
+/// otherwise dangling to `fsck`, to tree diffs and to any clone.
+pub fn write_empty_tree(repo: &Repo) -> Result<ObjectId, SharpError> {
+    Ok(repo
+        .inner
+        .write_object(gix::objs::Tree::empty())
+        .map_err(g)?
+        .detach()
+        .into())
+}
+
 // ── Transport (§3, §16) ─────────────────────────────────────────────────────
 //
 // Two paths. A remote that is a directory on this machine (a plain path or a

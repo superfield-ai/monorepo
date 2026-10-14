@@ -38,6 +38,9 @@ pub const MONO_TOML: &str = ".sharp/mono.toml";
 
 const ABOUT: &str = "Maintain the monorepo projection: members, ref, build (§11).";
 
+/// How many times `build` retries a lost compare-and-swap on [`MONO_REF`].
+const BUILD_RETRIES: usize = 8;
+
 /// One `[[member]]` of `.sharp/mono.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Member {
@@ -361,49 +364,67 @@ pub fn build(repo: &Repo) -> Result<Built, SharpError> {
     // objects, and the tree editor writes only the new root.
     let repo = gitlib::reopen(repo)?;
 
+    // A member whose tip is the empty tree would leave the view naming a tree
+    // that exists in no object database: dangling to fsck, diffs and clones.
+    if tips.iter().any(|t| t.tree == gitlib::empty_tree(&repo)) {
+        gitlib::write_empty_tree(&repo)?;
+    }
     let upserts: Vec<(String, String, ObjectId)> = tips
         .iter()
         .map(|t| (t.name.clone(), "040000".to_string(), t.tree))
         .collect();
     let tree = gitlib::edit_tree(&repo, None, &upserts, &[])?;
 
-    let previous = gitlib::ref_target(&repo, MONO_REF)?;
-    if let Some(prev) = previous {
-        let prev_commit = gitlib::read_commit(&repo, prev)?;
-        if prev_commit.tree == tree {
-            return Ok(Built {
-                refname: MONO_REF.to_string(),
-                commit: prev,
-                tree,
-                parent: prev_commit.parents.first().copied(),
-                unchanged: true,
-                members: tips,
-                alternates_added,
-            });
+    // Two builds may race on the ref. A lost compare-and-swap re-reads the
+    // tip: when the winner wrote the same tree, that build is this build.
+    let mut last_err = None;
+    for _ in 0..BUILD_RETRIES {
+        let previous = gitlib::ref_target(&repo, MONO_REF)?;
+        if let Some(prev) = previous {
+            let prev_commit = gitlib::read_commit(&repo, prev)?;
+            if prev_commit.tree == tree {
+                return Ok(Built {
+                    refname: MONO_REF.to_string(),
+                    commit: prev,
+                    tree,
+                    parent: prev_commit.parents.first().copied(),
+                    unchanged: true,
+                    members: tips,
+                    alternates_added,
+                });
+            }
         }
+        let parents: Vec<ObjectId> = previous.into_iter().collect();
+        let commit = gitlib::write_commit(&repo, tree, &parents, &view_message(&tips))?;
+        match gitlib::update_ref_cas(&repo, MONO_REF, commit, previous, "mono build") {
+            Ok(()) => {}
+            Err(e @ SharpError::RefCasFailed { .. }) => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        ops::record(
+            &repo,
+            "mono build",
+            &[ops::RefMove {
+                name: MONO_REF.to_string(),
+                before: previous,
+                after: Some(commit),
+            }],
+            None,
+        )?;
+        return Ok(Built {
+            refname: MONO_REF.to_string(),
+            commit,
+            tree,
+            parent: previous,
+            unchanged: false,
+            members: tips,
+            alternates_added,
+        });
     }
-    let parents: Vec<ObjectId> = previous.into_iter().collect();
-    let commit = gitlib::write_commit(&repo, tree, &parents, &view_message(&tips))?;
-    gitlib::update_ref_cas(&repo, MONO_REF, commit, previous, "mono build")?;
-    ops::record(
-        &repo,
-        "mono build",
-        &[ops::RefMove {
-            name: MONO_REF.to_string(),
-            before: previous,
-            after: Some(commit),
-        }],
-        None,
-    )?;
-    Ok(Built {
-        refname: MONO_REF.to_string(),
-        commit,
-        tree,
-        parent: previous,
-        unchanged: false,
-        members: tips,
-        alternates_added,
-    })
+    Err(last_err.unwrap_or_else(|| SharpError::Git("mono build: no attempt made".into())))
 }
 
 // ── Verb ────────────────────────────────────────────────────────────────────
@@ -586,5 +607,39 @@ source = "git@github.com:org/beta.git"
         let top = gitlib::read_tree_shallow(&view, third.tree).unwrap();
         assert_eq!(top[0].id, t2);
         assert_eq!(gitlib::ref_target(&view, MONO_REF).unwrap(), Some(third.commit));
+    }
+
+    #[test]
+    fn empty_tree_member_is_a_real_object_in_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp = dir.path().join("empty.git");
+        gix::init_bare(&mp).unwrap();
+        let m = gitlib::open(Some(&mp)).unwrap();
+        let et = gitlib::empty_tree(&m);
+        let c = gitlib::write_commit(&m, et, &[], "empty\n").unwrap();
+        gitlib::update_ref_cas(&m, "refs/heads/main", c, None, "init").unwrap();
+
+        let vp = dir.path().join("view.git");
+        gix::init_bare(&vp).unwrap();
+        let view = gitlib::open(Some(&vp)).unwrap();
+        let toml = format!(
+            "[[member]]\nname = \"empty\"\nsource = \"{}\"\nref = \"refs/heads/main\"\n",
+            mp.display()
+        );
+        let b = gitlib::write_blob(&view, toml.as_bytes()).unwrap();
+        let t = gitlib::edit_tree(&view, None, &[(MONO_TOML.into(), "100644".into(), b)], &[]).unwrap();
+        let c = gitlib::write_commit(&view, t, &[], "members\n").unwrap();
+        gitlib::update_ref_cas(&view, "refs/heads/main", c, None, "init").unwrap();
+
+        let built = build(&view).unwrap();
+        let view = gitlib::reopen(&view).unwrap();
+        let top = gitlib::read_tree_shallow(&view, built.tree).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].id, et);
+        // The empty tree is on disk in the view, so a diff over the view
+        // (what `sharp log` does) can descend into the member.
+        assert!(vp.join("objects/4b/825dc642cb6eb9a060e54bf8d69288fbee4904").is_file());
+        let changes = gitlib::diff_trees(&view, gitlib::empty_tree(&view), built.tree).unwrap();
+        assert!(changes.is_empty());
     }
 }
