@@ -112,6 +112,22 @@ fn no_home_and_no_xdg_resolves_no_user_layout() {
 }
 
 #[test]
+fn the_no_layout_refusal_names_the_cause_and_the_fix() {
+    let why = super::NO_USER_LAYOUT_REFUSAL;
+    assert!(why.contains("no HOME or XDG directories"), "{why}");
+    assert!(why.contains("--config"), "{why}");
+}
+
+/// With no HOME the client socket stays unset rather than becoming the
+/// protected install's socket.
+#[test]
+fn the_pure_resolution_default_socket_is_not_the_system_socket() {
+    let config = super::resolve(&super::Overrides::default(), &super::Env::default(), None, None, None)
+        .unwrap();
+    assert_ne!(config.flowd_socket.value, FlowdLayout::system().socket);
+}
+
+#[test]
 fn the_user_layout_shares_no_path_with_the_system_layout() {
     let system = FlowdLayout::system();
     let user = home_only();

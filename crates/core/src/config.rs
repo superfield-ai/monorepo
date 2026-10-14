@@ -88,10 +88,6 @@ pub(crate) const GLOBAL_CONFIG_DISPLAY: &str = "~/.config/forgectl/config.yaml";
 /// way ssh keeps a key beside the identity that uses it.
 const DEFAULT_NODE_KEY_NAME: &str = "node.key";
 
-/// The protected install's socket. [`Config::flowd_socket`] defaults to the
-/// same-user socket ([`FlowdLayout::user`]) and falls back to this only when
-/// no user layout resolves at all (no absolute `HOME`).
-pub const DEFAULT_FLOWD_SOCKET: &str = "/run/flowd/flowd.sock";
 pub const DEFAULT_FLOWD_ENDPOINT: &str = "https://127.0.0.1:7443";
 pub const DEFAULT_FLOWD_INSTALLATION: &str = "installation-42";
 
@@ -1058,6 +1054,11 @@ pub struct FlowdLayout {
     pub durable_root: PathBuf,
 }
 
+/// Why no flowd path could be defaulted: no absolute `HOME` and no XDG
+/// directory to stand in for it. Callers refuse with exactly this.
+pub const NO_USER_LAYOUT_REFUSAL: &str =
+    "no HOME or XDG directories to put flowd's files under; pass --config <file> (or set FLOWD_CONFIG)";
+
 /// The four XDG base directories and `HOME`, as read from an environment.
 /// Plain data so [`FlowdLayout::user`] stays pure and testable without
 /// touching the process environment.
@@ -1116,7 +1117,7 @@ impl FlowdLayout {
     }
 
     /// The system tree of a `protected` install (`docs/technical/daemon.md`
-    /// §9). Never a fallback: only the protected profile reaches it.
+    /// §9). Never a fallback: only `profile: protected` reaches it.
     pub fn system() -> Self {
         Self {
             config: PathBuf::from("/etc/flowd/config.yaml"),
@@ -1129,6 +1130,13 @@ impl FlowdLayout {
             context_root: PathBuf::from("/var/lib/flowd/context"),
             durable_root: PathBuf::from("/var/lib/flowd/durable"),
         }
+    }
+
+    /// [`FlowdLayout::user_from_process`], or the refusal that names why
+    /// there is none. Never the system tree: that is reached only by an
+    /// explicit `--config`/`FLOWD_CONFIG` or `profile: protected`.
+    pub fn user_from_process_or_refuse() -> Result<Self, String> {
+        Self::user_from_process().ok_or_else(|| NO_USER_LAYOUT_REFUSAL.to_string())
     }
 
     /// [`FlowdLayout::user`] read from this process's environment.
@@ -1292,7 +1300,7 @@ impl Default for Config {
             log_retention_days: Resolved::default_of(0),
             log_grep_horizon_days: Resolved::default_of(default_grep_horizon_days()),
             log_compress_beyond_horizon: Resolved::default_of(false),
-            flowd_socket: Resolved::default_of(PathBuf::from(DEFAULT_FLOWD_SOCKET)),
+            flowd_socket: Resolved::default_of(PathBuf::new()),
             flowd_endpoint: Resolved::default_of(DEFAULT_FLOWD_ENDPOINT.to_string()),
             flowd_installation: Resolved::default_of(DEFAULT_FLOWD_INSTALLATION.to_string()),
             flowd_trust_file: Resolved::default_of(None),

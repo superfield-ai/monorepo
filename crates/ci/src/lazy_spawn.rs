@@ -76,7 +76,9 @@ pub struct SpawnInputs {
     /// `$FLOWD_ENDPOINT`.
     pub endpoint: Option<String>,
     /// The `--config` value handed to the spawned binary.
-    pub config_path: PathBuf,
+    /// The config to hand the spawned flowd, or the refusal naming why
+    /// none could be defaulted.
+    pub config_path: Result<PathBuf, String>,
     /// How long to poll the fresh daemon's socket.
     pub poll_timeout: Duration,
 }
@@ -141,10 +143,14 @@ pub fn ensure_flowd_reachable_with(socket_path: &Path, inputs: &SpawnInputs) -> 
     // removing every container of a flowd already serving there. So a spawn
     // is only ever for the socket that config names; asked about any other
     // socket (a test's scratch path, a typo), there is nothing to start.
-    if let Err(why) = socket_is_the_configured_daemons(socket_path, &inputs.config_path) {
+    let config_path = match &inputs.config_path {
+        Ok(path) => path,
+        Err(why) => return SpawnOutcome::PolicyRefused(why.clone()),
+    };
+    if let Err(why) = socket_is_the_configured_daemons(socket_path, config_path) {
         return SpawnOutcome::PolicyRefused(why);
     }
-    if let Err(e) = spawn_flowd_detached(binary, &inputs.config_path) {
+    if let Err(e) = spawn_flowd_detached(binary, config_path) {
         return SpawnOutcome::SpawnFailed(e.to_string());
     }
     if poll_until_reachable(socket_path, inputs.poll_timeout) {
@@ -376,9 +382,9 @@ fn git_repo_root() -> Option<PathBuf> {
 /// `flowd-xdg-default-paths`) — the very path a `flowd` started with no
 /// `--config` reads, so a spawned daemon and its client agree by
 /// construction. The system config is never a fallback: a protected install
-/// names it through `$FLOWD_CONFIG`. Only with no `HOME` at all, when no user
-/// tree exists, is the protected layout the answer left.
-fn resolve_flowd_config_path_from_env() -> PathBuf {
+/// names it through `$FLOWD_CONFIG`. With no `HOME` or XDG directory at all
+/// there is no default, and the spawn is refused by name.
+fn resolve_flowd_config_path_from_env() -> Result<PathBuf, String> {
     resolve_flowd_config_path(
         std::env::var_os("FLOWD_CONFIG").as_deref(),
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -393,9 +399,9 @@ fn resolve_flowd_config_path(
     flowd_config: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> PathBuf {
+) -> Result<PathBuf, String> {
     if let Some(explicit) = flowd_config.filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
+        return Ok(PathBuf::from(explicit));
     }
     let env = forge_core::config::XdgEnv {
         config_home: xdg_config_home,
@@ -403,8 +409,8 @@ fn resolve_flowd_config_path(
         ..Default::default()
     };
     forge_core::config::FlowdLayout::user(&env)
-        .unwrap_or_else(forge_core::config::FlowdLayout::system)
-        .config
+        .map(|layout| layout.config)
+        .ok_or_else(|| forge_core::config::NO_USER_LAYOUT_REFUSAL.to_string())
 }
 
 #[cfg(test)]
@@ -419,7 +425,7 @@ mod config_path_tests {
             Some(OsStr::new("/home/u/.config")),
             Some(OsStr::new("/home/u")),
         );
-        assert_eq!(got, PathBuf::from("/somewhere/custom.yaml"));
+        assert_eq!(got, Ok(PathBuf::from("/somewhere/custom.yaml")));
     }
 
     /// `flowd-xdg-default-paths`: the user config is the default whether or
@@ -428,20 +434,21 @@ mod config_path_tests {
     #[test]
     fn the_user_config_is_the_default_without_probing() {
         let got = resolve_flowd_config_path(None, None, Some(OsStr::new("/home/u")));
-        assert_eq!(got, PathBuf::from("/home/u/.config/flowd/config.yaml"));
+        assert_eq!(got, Ok(PathBuf::from("/home/u/.config/flowd/config.yaml")));
     }
 
     #[test]
     fn xdg_config_home_is_preferred_over_home_dot_config() {
         let got =
             resolve_flowd_config_path(None, Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u")));
-        assert_eq!(got, PathBuf::from("/xdg/flowd/config.yaml"));
+        assert_eq!(got, Ok(PathBuf::from("/xdg/flowd/config.yaml")));
     }
 
     #[test]
-    fn no_home_at_all_yields_the_protected_layout() {
-        let got = resolve_flowd_config_path(None, None, None);
-        assert_eq!(got, forge_core::config::FlowdLayout::system().config);
+    fn no_home_at_all_refuses_by_name_and_never_picks_the_system_config() {
+        let why = resolve_flowd_config_path(None, None, None).unwrap_err();
+        assert!(why.contains("no HOME or XDG directories"), "{why}");
+        assert!(why.contains("--config"), "{why}");
     }
 }
 
@@ -523,7 +530,7 @@ mod socket_match_tests {
             binary: Some(binary.clone()),
             profile: None,
             endpoint: None,
-            config_path: config.clone(),
+            config_path: Ok(config.clone()),
             poll_timeout: std::time::Duration::from_millis(50),
         };
         let outcome = ensure_flowd_reachable_with(&dir.join("asked.sock"), &inputs);
