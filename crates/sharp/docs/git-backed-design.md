@@ -1,6 +1,6 @@
 # Sharp: Agent Version Control on Git's Formats
 
-_Status, 2026-10-14, branch `sharp-git-backed`: implemented. Every verb of the §10 table runs through gitoxide with the `git` binary absent, except `watch` and `mono land`, which exit 64. Built and verified: `write-changeset` with footprint notes (§5); `projection`, `dilemma`, `resolve` with memoized resolutions (§6, §6.1); the gate in a scratch directory, incremental re-gate, `land` by compare-and-swap with push, and `land --fission` (§7, §8, §12); the operation log and `undo [--episode]` (§8.1); `task start|touch|finish|drift|redact` on episode refs (§9); `admit` (§12); `clone`, `fetch` and `push` with Sharp's own send-pack (§3); `mono members|ref|build` over local members (§11); and the confounding-merge corpus, 28 cases, every expectation met with `git` shimmed (§13). The Postgres modules of §14 are deleted or behind the `postgres` cargo feature, default off. §16 lists what is missing, every deviation taken, and the spec text that proved wrong. `README.md` is the user's guide. Every "Owner decision" paragraph is the canonical record of that decision._
+_Status, 2026-10-14, branch `sharp-git-backed`: implemented. Every verb of the §10 table runs through gitoxide with the `git` binary absent, except `watch` and `mono land`, which exit 64. Built and verified: `write-changeset` with footprint notes (§5); `projection`, `dilemma`, `resolve` with memoized resolutions (§6, §6.1); the gate in a scratch directory, incremental re-gate, `land` by compare-and-swap with push, and `land --fission` (§7, §8, §12); the operation log and `undo [--episode]` (§8.1); `task start|touch|finish|drift|redact` on episode refs (§9); `admit` (§12); `clone`, `fetch` and `push` with Sharp's own send-pack (§3); `mono members|ref|build` over local members (§11); and the confounding-merge corpus, 28 cases, every expectation met with `git` shimmed (§13). The Postgres modules of §14 are deleted or behind the `postgres` cargo feature, default off. §16 lists what is missing, every deviation taken, and the spec text that proved wrong. `README.md` is the user's guide. The organisation workspace of [`workspace-backend.md`](./workspace-backend.md) is a design and is not built. Every "Owner decision" paragraph is the canonical record of that decision._
 
 ## 1. The decision
 
@@ -17,7 +17,7 @@ The decision rests on four findings from the 2026-10-13 review and the Scion com
 
 Superseded by this decision: the Postgres schema `sharp`, the SHA-256 native ids, the JSON commit records, [`postgres-storage-plugin.md`](./postgres-storage-plugin.md), and the "single queryable substrate" argument in [`storage-substrate.md`](./storage-substrate.md). The semantic-merge thesis of the whitepaper is unchanged. The merge still happens at symbol altitude. Only the floor under it changes. §12 shows how every whitepaper promise is delivered on this floor.
 
-Owner decision, 2026-10-14, revising this section for organisations only: agents across many repositories share a **workspace**, the monorepo projection plus a messaging layer for early conflict avoidance. Its correct backend is Postgres. A git repository on a dumb remote is the poor man's backend. The two are swappable behind one contract. Source code stays in git under both. The workspace is advisory: anyone may push member trunks directly, and the manifest follows them, so using Sharp stays optional. The workspace exists to compress: an agent publishes a small footprint summary, and shares changesets only with agents whose summaries overlap, and a lock decides who writes first when they truly conflict. It is ephemeral by default and garbage collected once no conflict needs it. A single repository needs no workspace, so "no database" still holds for it. [`workspace-backend.md`](./workspace-backend.md) is the design.
+Owner decision, 2026-10-14, revising this section for organisations only: agents across many repositories share a **workspace**, the monorepo projection plus a messaging layer for early conflict avoidance. Its correct backend is Postgres. A git repository on a dumb remote is the poor man's backend. The two are swappable behind one contract. Source code stays in git under both. The workspace is advisory: anyone may push member trunks directly, and the manifest follows them, so using Sharp stays optional. The workspace exists to compress: an agent publishes a small summary of its edits, interface changes and dependencies. It broadcasts changesets only to agents it collides with, by shared code or by breaking a symbol they depend on. A lock decides who writes first when they truly conflict. It is ephemeral by default and garbage collected once no conflict needs it. A single repository needs no workspace, so "no database" still holds for it. [`workspace-backend.md`](./workspace-backend.md) is the design.
 
 ## 2. Principles
 
@@ -62,6 +62,8 @@ Owner decision, 2026-10-14: neither users nor agents run `git`. Every operation 
 - deleting or moving the trunk ref except through `land` and `undo`;
 - `reflog expire`, `gc --prune`, or anything that makes an object unreachable on purpose;
 - submodules.
+
+The rule protects history: member trunks, branches, tags, episodes, notes and the operation log. Two kinds of ref are not history and are deleted on purpose, always by a delete that checks the ref's current value. Projection refs are caches, deleted when their inputs move (§6). The organisation workspace's coordination refs, and the `refs/sharp/pending/` refs it pushes to members while two agents are in contact, are ephemeral records collected once no conflict needs them ([`workspace-backend.md`](./workspace-backend.md) §3.7). The workspace manifest stores each member as a gitlink, the tree entry submodules use, only because a gitlink names a commit without needing its objects. Sharp writes no `.gitmodules` and never checks out, clones or updates a submodule.
 
 History only grows. The only way backward is `undo`, which is itself a logged, forward operation. A branch that has drifted is not rebased. It is projected (§6), and fission lands what can land (§12). A changeset that must be redone is superseded by a new one carrying `Supersedes:`, never replaced in place.
 
@@ -114,7 +116,8 @@ Notes keyed by a term id or an episode id attach to a blob whose content is that
 
 - `policy.toml`: the gate command, the changeset size limit, the push remote.
 - `resources.toml`: path patterns mapped to named resources (§12).
-- `mono.toml`: members of a monorepo projection (§11).
+- `mono.toml`: members of a monorepo projection (§11), when no workspace is configured.
+- `workspace.toml`: the organisation workspace's URL and name, and `retain` ([`workspace-backend.md`](./workspace-backend.md) §6). Design only.
 - `tasks/<id>.toml`: a planner's declared paths for a task (§12).
 - `hooks/<event>/*`: pre-merge hooks, same contract as `hooks.rs`.
 
@@ -236,23 +239,23 @@ A query such as "every failed sibling of this task on this model" needs an index
 
 Every verb runs inside the repository found from `--repo` or the current directory, prints one JSON object on stdout, and appends to the operation log when it moves a ref. Exit codes: 0 success, 2 dilemma or refusal (the output says which), 3 compare-and-swap lost after retries, 64 not implemented, 1 any other error.
 
-| Verb                                                                 | Does                                                                    | Section |
-| -------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------- |
-| `read <ref> <path>`, `tree <ref> [<path>]`                           | Serve a blob or a tree listing by id. Record the read in the open task. | §5, §9  |
-| `show <commit>`                                                      | Commit metadata, trailers, changed paths, footprint note.               | §5      |
-| `log [<ref>] [-- <path>]`                                            | Revision walk with trailers and changed paths.                          | §3      |
-| `diff <a> <b> [-- <path>]`                                           | Tree diff as JSON, with per-file patches on request.                    | §3      |
-| `blame <ref> <path>`                                                 | Line attribution.                                                       | §3      |
-| `write-changeset`                                                    | Build a commit from a parent and changed files, with footprint note.    | §5      |
-| `projection <branch> [--target]`                                     | `clean` or `dilemma` with terms (§6.2).                                 | §6      |
-| `dilemma <branch>`, `resolve <term> <file>`                          | Materialise terms, record a resolution, recompute.                      | §6.1    |
-| `land <branch> [--target] [--no-push] [--fission]`                   | Gate, compare-and-swap, push; or land the landable prefix.              | §7, §8  |
-| `undo [--episode <id>]`                                              | Reverse operations.                                                     | §8.1    |
-| `task start\|touch\|finish\|drift\|redact`                           | Open, annotate, close a task; report drift; redact an event.            | §9      |
-| `admit <task> [--paths ...]`                                         | Compare declared paths with in-flight footprints.                       | §12     |
-| `clone <url> [<dir>]`, `fetch [<remote>]`, `push [<remote>] [<ref>]` | Transport, through the library and Sharp's send-pack.                   | §3      |
-| `mono members\|ref\|build`                                           | Maintain the monorepo projection.                                       | §11     |
-| `watch`                                                              | Optional: recompute projections on every ref move.                      | §6      |
+| Verb                                                                 | Does                                                                       | Section                                                  |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `read <ref> <path>`, `tree <ref> [<path>]`                           | Serve a blob or a tree listing by id. Record the read in the open task.    | §5, §9                                                   |
+| `show <commit>`                                                      | Commit metadata, trailers, changed paths, footprint note.                  | §5                                                       |
+| `log [<ref>] [-- <path>]`                                            | Revision walk with trailers and changed paths.                             | §3                                                       |
+| `diff <a> <b> [-- <path>]`                                           | Tree diff as JSON, with per-file patches on request.                       | §3                                                       |
+| `blame <ref> <path>`                                                 | Line attribution.                                                          | §3                                                       |
+| `write-changeset`                                                    | Build a commit from a parent and changed files, with footprint note.       | §5                                                       |
+| `projection <branch> [--target]`                                     | `clean` or `dilemma` with terms (§6.2).                                    | §6                                                       |
+| `dilemma <branch>`, `resolve <term> <file>`                          | Materialise terms, record a resolution, recompute.                         | §6.1                                                     |
+| `land <branch> [--target] [--no-push] [--fission]`                   | Gate, compare-and-swap, push; or land the landable prefix.                 | §7, §8                                                   |
+| `undo [--episode <id>]`                                              | Reverse operations.                                                        | §8.1                                                     |
+| `task start\|touch\|finish\|drift\|redact`                           | Open, annotate, close a task; report drift; redact an event.               | §9                                                       |
+| `admit <task> [--paths ...]`                                         | Compare declared paths with in-flight footprints.                          | §12                                                      |
+| `clone <url> [<dir>]`, `fetch [<remote>]`, `push [<remote>] [<ref>]` | Transport, through the library and Sharp's send-pack.                      | §3                                                       |
+| `mono members\|ref\|build`                                           | Maintain the monorepo projection.                                          | §11                                                      |
+| `workspace status\|watch\|lock\|release\|land\|sync\|gc`             | The organisation workspace. Design only; replaces `watch` and `mono land`. | §11, [`workspace-backend.md`](./workspace-backend.md) §7 |
 
 A task that needs tests runs them in the same scratch directory as the gate, from a tree id, through `sharp land --dry-run` or a dedicated `sharp scratch <tree> -- <command>` verb that extracts, runs, and deletes.
 
@@ -262,7 +265,7 @@ A task that needs tests runs them in the same scratch directory as the gate, fro
 
 Owner decision, 2026-10-14: an organisation with many repositories gets one view of all of them, the way Scion's monorepo gives Anthropic one view, without merging any history. The view is a projection: derived, rebuildable, and read through the same verbs as any repository.
 
-**Building the view.** A projection repository lists its members in `.sharp/mono.toml`: a name, a source (local path or remote URL, fetched into a bare clone under `<git-dir>/sharp/mono/`), and a ref. Its object database reaches every member's objects through `objects/info/alternates`, so nothing is copied. `sharp mono build` opens an empty tree in the editor, inserts each member's tip tree under its name as a subtree, writes the root tree, writes a commit with the previous view as parent and a message listing each member's ref and commit, and moves `refs/sharp/mono/main` by compare-and-swap. Only the root tree is new. Every member subtree is shared by id with the member repository. A rebuild after a member ref moves costs one subtree insertion per member.
+**Building the view.** With a workspace configured, the members and their commits come from the workspace manifest ([`workspace-backend.md`](./workspace-backend.md) §3.1). Without one, a projection repository lists its members in `.sharp/mono.toml`: a name, a source (local path or remote URL, fetched into a bare clone under `<git-dir>/sharp/mono/`), and a ref. Its object database reaches every member's objects through `objects/info/alternates`, so nothing is copied. `sharp mono build` opens an empty tree in the editor, inserts each member's tip tree under its name as a subtree, writes the root tree, writes a commit with the previous view as parent and a message listing each member's ref and commit, and moves `refs/sharp/mono/main` by compare-and-swap. Only the root tree is new. Every member subtree is shared by id with the member repository. A rebuild after a member ref moves costs one subtree insertion per member.
 
 **Reading.** `sharp read`, `sharp log -- <member>/<path>` and `sharp diff` over the view work unchanged. An agent reads only the paths it needs, so the view is sparse by construction. There is no fully materialised copy anywhere, which is the property Scion names.
 
@@ -372,8 +375,8 @@ Every verb was exercised with `git` absent, and `git fsck --strict` was clean af
 
 ### 16.2 What is missing
 
-1. `watch` exits 64. Nothing in the design depends on it.
-2. `mono land` exits 64, and a member whose source is a URL exits 64: `mono` needs `clone` into `<git-dir>/sharp/mono/` wired in. The split of a view changeset into per-member changesets (§11, "Writing") is not built.
+1. `watch` exits 64. [`workspace-backend.md`](./workspace-backend.md) replaces it with `workspace watch`, which is also unbuilt.
+2. `mono land` exits 64, and a member whose source is a URL exits 64: `mono` needs `clone` into `<git-dir>/sharp/mono/` wired in. The split of a view changeset into per-member changesets (§11, "Writing") is not built. [`workspace-backend.md`](./workspace-backend.md) replaces `mono land` with `workspace land`. No part of the workspace design is built.
 3. The `sharp scratch <tree> -- <command>` verb of §10 is not built. `sharp land --dry-run` runs the gate from a tree id and deletes the directory, which covers the stated need.
 4. `refs/notes/sharp/symbols` is never written. Footprints are path level only; the symbol-level extractors of §12 are not built. `admit` therefore answers at path level.
 5. The changeset size limit of `.sharp/policy.toml` (§12, third gap) is not read. The policy keys that exist are `[gate] command`, `[gate] timeout_seconds` and `[push] remote`.
@@ -422,5 +425,6 @@ Every verb was exercised with `git` absent, and `git fsck --strict` was clean af
 4. How the scratch directory of §7 is provisioned. Default: a temporary directory under `TMPDIR`. The appliance uses its per-project microVM from `docs/architecture.md`.
 5. Which plan features are re-scoped. Features `sharp-docs-storage`, `sharp-tests-no-silent-skips`, `sharp-ci-gate` and `sharp-projection-dilemma` are specced against the Postgres crate.
 6. Which Sharp refs transport carries (16.2 item 7), and whether the honesty gate's cost inside `projection` (16.3 item 4) is acceptable on the monorepo.
+7. The organisation workspace's own open decisions are in [`workspace-backend.md`](./workspace-backend.md) §9.
 
 In one sentence: Sharp is one standalone binary that embeds git's formats through gitoxide so the `git` program can be uninstalled, gives agents a handful of verbs and no working copy, builds changesets as commits, merges as projections with memoized dilemma resolution, lands by compare-and-swap behind a gate, records every ref move for undo and every task as an episode under refs, delivers each whitepaper promise through one footprint note, and is proven by a corpus of merges that confound git.

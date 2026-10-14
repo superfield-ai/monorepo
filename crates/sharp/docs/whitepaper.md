@@ -595,8 +595,11 @@ the projections, the episode record. What the rest of this document specifies
   without a merge queue", "Dynamic phases", "The plan loop", "Policy
   order", "Failure modes".
 - **[`workspace-backend.md`](./workspace-backend.md)** — the organisation
-  workspace: monorepo projection plus agent messaging, with a git backend and
-  a Postgres backend behind one contract.
+  workspace: the monorepo projection plus coordination by escalating
+  disclosure. Agents share a small summary of edits, interface changes and
+  dependencies, broadcast changesets only to agents they collide with, by
+  shared code or by a broken dependency, and lock only on a real conflict. Advisory,
+  ephemeral, with a git or Postgres backend behind one contract.
 - **[`projections.md`](./projections.md)** — the v1 projection mechanics.
 - **[`episodes.md`](./episodes.md)** — the episode data model and lifecycle.
 - **[`git-interop.md`](./git-interop.md)** — import/export mechanics and the
