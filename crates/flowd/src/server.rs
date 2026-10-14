@@ -632,12 +632,41 @@ fn handle_connection(
 /// remove, record, respond. Stops at the first refusal — see the module doc
 /// for the exact order, preserved from `ci_exec`'s guard ordering
 /// (criterion 2).
+/// Why `sha` cannot name the commit a run is recorded under, or `None` when
+/// it is a 40-hex git sha (or empty where `required` is false).
+fn invalid_run_sha(sha: &str, required: bool) -> Option<String> {
+    if sha.is_empty() && !required {
+        return None;
+    }
+    if sha.is_empty() {
+        return Some(
+            "refused: run_step request has an empty sha; a run must name the 40-hex commit it runs"
+                .to_string(),
+        );
+    }
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!(
+            "refused: run_step request sha '{sha}' is not a 40-hex commit sha"
+        ));
+    }
+    None
+}
+
 fn resolve_run_step(
     request: RunStepRequest,
     grants: &NodeGrants,
     roots: &ServerRoots,
     uid: u32,
 ) -> RunStepResponse {
+    // `ci-run-records-empty-sha`: a project run is recorded in the ledger
+    // under its sha, and gate verdicts are read by it, so a request without
+    // a real one is refused before anything is written. A project-less step
+    // (a workctl agent step) and a dry run record no verdict; an empty sha
+    // stays allowed there, a malformed one never is.
+    let sha_required = !request.dry_run && !request.project.is_empty();
+    if let Some(reason) = invalid_run_sha(&request.sha, sha_required) {
+        return RunStepResponse::Refused { reason, fix: None };
+    }
     let granted = match capability::resolve(
         &request.step_id,
         &request.capabilities,
@@ -1216,6 +1245,8 @@ pub(crate) fn run_ledger_line(
 mod bind_race_tests;
 #[cfg(test)]
 mod egress_wiring_tests;
+#[cfg(test)]
+mod empty_sha_tests;
 #[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]

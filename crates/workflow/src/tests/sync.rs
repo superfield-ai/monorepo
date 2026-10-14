@@ -187,6 +187,16 @@
         f
     }
 
+    /// Point the feature's recorded sha (and its review) at the real branch
+    /// head: flowd refuses a run under a sha that is not a 40-hex commit
+    /// (`ci-run-records-empty-sha`), so `deadbeef` cannot drive a real run.
+    fn at_branch_head(db: &mut Database, id: &str, branch: &str) {
+        let head = forge_git::git_head_sha(branch).unwrap();
+        let f = db.features.get_mut(id).unwrap();
+        f.branch_sha = Some(head.clone());
+        f.review_head_sha = Some(head);
+    }
+
     /// Configure the CI command the way a committed `.forgectl.yaml` does.
     ///
     /// Since the configuration split, `run_ci` reads
@@ -1650,6 +1660,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         set_ci_command(&mut db, "true");
 
         run_ci(&mut db, "x").unwrap();
@@ -1701,6 +1712,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
                 value: "true".to_string(),
@@ -1821,6 +1833,7 @@
         };
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         db.set_config(config);
 
         sync_branch(&mut db, "x").unwrap();
@@ -1860,6 +1873,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         db.set_config(forge_core::config::Config {
             ci_command: forge_core::config::Resolved {
                 value: "true".to_string(),
@@ -1908,6 +1922,7 @@
 
         let mut db = Database::new();
         db.add_feature(merge_ready_feature("x", "feature/x"));
+        at_branch_head(&mut db, "x", "feature/x");
         set_ci_command(
             &mut db,
             &format!(

@@ -81,7 +81,7 @@ fn request(network: bool, secrets: &[&str]) -> RunStepRequest {
         cache_root: None,
         run_id: "net-secret-run".to_string(),
         project: "ctl".to_string(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
         group: String::new(),
