@@ -802,39 +802,30 @@ mod tests {
 
     use super::*;
     use crate::billing::{insert_price_version, Price, PriceVersion};
-    use melt_core::Redacted;
-    use melt_pg::ConnectOptions;
-    use melt_runtime::testpg::{TestPg, USER};
+    use melt_runtime::testpg::TestDb;
 
     const ORIGIN: &str = "https://app.superfield.test";
 
-    fn seeded(pg: &TestPg, db: &str) -> Connection {
-        pg.psql(&format!("create database {db}")).unwrap();
-        let mut c = Connection::connect(&ConnectOptions {
-            host: pg.host.into(),
-            port: pg.port,
-            user: USER.into(),
-            password: Redacted::new(pg.password.clone()),
-            database: db.into(),
-            timeout: Some(Duration::from_secs(30)),
+    /// A fresh database of this binary's shared cluster, copied from a template that holds the master seed and the
+    /// test price.
+    fn seeded_db() -> TestDb {
+        melt_runtime::testpg::shared().database_from("platform-seed-priced", |c| {
+            crate::seed::apply(c).unwrap();
+            // One reply costs 15.01, so a 5.00 balance ends 10.01 short after one reply.
+            insert_price_version(
+                c,
+                &PriceVersion {
+                    version: 1,
+                    currency: "USD".into(),
+                    prices: vec![Price {
+                        service: "dave".into(),
+                        unit: "reply".into(),
+                        unit_price_minor: 1501,
+                    }],
+                },
+            )
+            .unwrap();
         })
-        .unwrap();
-        crate::seed::apply(&mut c).unwrap();
-        // One reply costs 15.01, so a 5.00 balance ends 10.01 short after one reply.
-        insert_price_version(
-            &mut c,
-            &PriceVersion {
-                version: 1,
-                currency: "USD".into(),
-                prices: vec![Price {
-                    service: "dave".into(),
-                    unit: "reply".into(),
-                    unit_price_minor: 1501,
-                }],
-            },
-        )
-        .unwrap();
-        c
     }
 
     fn reply(key: &str) -> UsageEvent {
@@ -866,8 +857,8 @@ mod tests {
 
     #[test]
     fn spend_past_the_balance_then_pay_what_is_owed_plus_a_new_balance() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "payg");
+        let db = seeded_db();
+        let mut c = db.connect();
         let p = Payments::mock().unwrap();
 
         // Pay as you go: a new principal pays before its first billable request.
@@ -927,8 +918,8 @@ mod tests {
 
     #[test]
     fn two_agents_in_one_tenant_share_one_balance_and_one_bill() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "shared");
+        let db = seeded_db();
+        let mut c = db.connect();
         let (t, a1, a2) = (
             uuid::Uuid::new_v4().to_string(),
             uuid::Uuid::new_v4().to_string(),
@@ -1009,8 +1000,8 @@ mod tests {
 
     #[test]
     fn a_replayed_settlement_is_applied_once() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "replay");
+        let db = seeded_db();
+        let mut c = db.connect();
         let p = Payments::mock().unwrap();
         let (k, notice, first) = pay(&mut c, &p, 700);
         let again = apply_settlement(&mut c, p.provider.as_ref(), &notice).unwrap();
@@ -1056,8 +1047,8 @@ mod tests {
 
     #[test]
     fn forged_and_tampered_settlements_are_refused() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "forged");
+        let db = seeded_db();
+        let mut c = db.connect();
         let p = Payments::mock().unwrap();
         let k = checkout(&mut c, p.provider.as_ref(), "agent-a", 500).unwrap();
         let notice = p.mock.confirm(&k.session.session_id).unwrap();
@@ -1119,8 +1110,8 @@ mod tests {
         );
 
         // The tables have no place for a period, and nothing can be paid when nothing is chosen.
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "nosub");
+        let db = seeded_db();
+        let mut c = db.connect();
         let r = c
             .query(
                 "select count(*)::text from information_schema.columns

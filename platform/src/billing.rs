@@ -863,28 +863,7 @@ mod tests {
     //! The catalog and ledger against a real Postgres, seeded by Platform's master seed.
 
     use super::*;
-    use melt_core::Redacted;
-    use melt_pg::ConnectOptions;
-    use melt_runtime::testpg::{TestPg, USER};
-
-    fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
-        ConnectOptions {
-            host: pg.host.into(),
-            port: pg.port,
-            user: USER.into(),
-            password: Redacted::new(pg.password.clone()),
-            database: db.into(),
-            timeout: Some(Duration::from_secs(30)),
-        }
-    }
-
-    /// A fresh, seeded database, and a connection to it.
-    fn seeded(pg: &TestPg, db: &str) -> Connection {
-        pg.psql(&format!("create database {db}")).unwrap();
-        let mut c = Connection::connect(&opts(pg, db)).unwrap();
-        crate::seed::apply(&mut c).unwrap();
-        c
-    }
+    use crate::seed::seeded_db;
 
     /// Test prices only. Production prices are an owner decision and are never in source.
     fn version(n: u32, reply: u64, minute: u64) -> PriceVersion {
@@ -944,8 +923,8 @@ mod tests {
 
     #[test]
     fn a_replayed_event_is_counted_once_and_returns_the_original_entry() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "replay");
+        let db = seeded_db();
+        let mut c = db.connect();
         // Nothing is priced yet, so nothing is recorded.
         assert!(matches!(
             record(&mut c, &reply("run-0", "agent-a", 1)),
@@ -988,10 +967,10 @@ mod tests {
 
     #[test]
     fn concurrent_replays_make_one_entry() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "race");
+        let db = seeded_db();
+        let mut c = db.connect();
         insert_price_version(&mut c, &version(1, 4, 1)).unwrap();
-        let o = std::sync::Arc::new(opts(&pg, "race"));
+        let o = std::sync::Arc::new(db.options());
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let threads: Vec<_> = (0..8)
             .map(|_| {
@@ -1016,8 +995,8 @@ mod tests {
 
     #[test]
     fn a_new_price_version_applies_to_new_events_only() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "versions");
+        let db = seeded_db();
+        let mut c = db.connect();
         insert_price_version(&mut c, &version(1, 3, 7)).unwrap();
         let old = record(&mut c, &reply("run-a", "agent-a", 10)).unwrap();
         insert_price_version(&mut c, &version(2, 5, 7)).unwrap();
@@ -1050,8 +1029,8 @@ mod tests {
 
     #[test]
     fn totals_are_per_tenant() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "totals");
+        let db = seeded_db();
+        let mut c = db.connect();
         insert_price_version(&mut c, &version(1, 3, 7)).unwrap();
         record(&mut c, &reply("a-1", "agent-a", 2)).unwrap(); // 6
         record(&mut c, &reply("a-1", "agent-a", 2)).unwrap(); // replay, not counted
@@ -1097,8 +1076,8 @@ mod tests {
         assert!(ok.is_ok(), "{ok:?}");
 
         // The database is the guarantee: no column can hold a period, and the unit check refuses one.
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "recurring");
+        let db = seeded_db();
+        let mut c = db.connect();
         c.batch_execute("insert into price_versions (version, currency) values (1, 'USD')")
             .unwrap();
         let err = c
@@ -1152,10 +1131,10 @@ mod tests {
 
     #[test]
     fn queued_usage_reaches_the_ledger_once() {
-        let pg = melt_runtime::testpg::start();
-        let mut c = seeded(&pg, "queued");
+        let db = seeded_db();
+        let mut c = db.connect();
         insert_price_version(&mut c, &version(1, 3, 7)).unwrap();
-        let pool = Pool::new(opts(&pg, "queued"), 4);
+        let pool = Pool::new(db.options(), 4);
         let ledger = Ledger::new(pool.clone());
         // One tenant with one agent.
         let (t, a) = (

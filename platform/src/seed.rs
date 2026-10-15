@@ -216,6 +216,13 @@ pub fn recorded_version(conn: &mut Connection) -> Result<Option<i32>, PgError> {
     melt_data::seed::recorded_version(conn)
 }
 
+/// A fresh database of the test binary's shared cluster, copied from a template that holds the master seed. The first
+/// caller applies the seed to the template, and no later test replays it.
+#[cfg(test)]
+pub(crate) fn seeded_db() -> melt_runtime::testpg::TestDb {
+    melt_runtime::testpg::shared().database_from("platform-seed", |c| apply(c).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

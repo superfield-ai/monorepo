@@ -546,3 +546,187 @@ pub fn start() -> TestPg {
         ),
     }
 }
+
+/// One Postgres for a whole test binary, and a fresh database for each test in it.
+///
+/// A test that needs the cluster itself (roles, TLS, a restart, how a server stops) keeps calling [`start`]. A test that
+/// needs a database does not need a server of its own: it asks the shared cluster for one. The cluster starts on first
+/// use and stops when the process exits. Each database is created from a template that holds the migrations, which the
+/// first caller builds once, so no test replays them and no test sees another's rows.
+pub struct SharedPg {
+    pub host: &'static str,
+    pub port: u16,
+    pub password: String,
+    /// Names are unique inside the cluster, which is one process's.
+    next: std::sync::atomic::AtomicU64,
+    /// Template databases already built, by key. Also serialises `create database`, which locks its template.
+    templates: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// The cluster's owner, kept here so that the exit hook can stop it. A `static` is never dropped by Rust.
+static SHARED_OWNER: std::sync::Mutex<Option<TestPg>> = std::sync::Mutex::new(None);
+static SHARED: std::sync::OnceLock<SharedPg> = std::sync::OnceLock::new();
+
+extern "C" fn stop_shared() {
+    if let Ok(mut owner) = SHARED_OWNER.lock() {
+        drop(owner.take());
+    }
+}
+
+/// The shared cluster of this test binary, started on first use. Fails the test loudly, as [`start`] does.
+pub fn shared() -> &'static SharedPg {
+    SHARED.get_or_init(|| {
+        let pg = start();
+        let cluster = SharedPg {
+            host: pg.host,
+            port: pg.port,
+            password: pg.password.clone(),
+            next: std::sync::atomic::AtomicU64::new(0),
+            templates: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        *SHARED_OWNER.lock().unwrap_or_else(|p| p.into_inner()) = Some(pg);
+        // SAFETY: `stop_shared` is a plain `extern "C"` function that touches only a static.
+        unsafe { libc::atexit(stop_shared) };
+        cluster
+    })
+}
+
+/// A database of the shared cluster, owned by one test. Dropping it drops the database.
+pub struct TestDb {
+    cluster: &'static SharedPg,
+    pub name: String,
+}
+
+impl SharedPg {
+    fn options(&self, database: &str) -> ConnectOptions {
+        ConnectOptions {
+            host: self.host.into(),
+            port: self.port,
+            user: USER.into(),
+            password: Redacted::new(self.password.clone()),
+            database: database.into(),
+            timeout: Some(Duration::from_secs(30)),
+        }
+    }
+
+    /// Run SQL as the superuser on the cluster's maintenance database. For test setup only, as [`TestPg::psql`].
+    pub fn psql(&self, sql: &str) -> Result<String, String> {
+        let mut c = Connection::connect(&self.options(DATABASE)).map_err(|e| e.to_string())?;
+        let rows = c.batch_execute(sql).map_err(|e| e.to_string())?;
+        Ok(rows
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// The postmaster's process id when the cluster is a plain process, `None` in a container.
+    pub fn process_id(&self) -> Option<u32> {
+        SHARED_OWNER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(TestPg::process_id)
+    }
+
+    fn admin(&self) -> Connection {
+        Connection::connect(&self.options(DATABASE)).expect("connect to the shared test cluster")
+    }
+
+    fn unique_name(&self, stem: &str) -> String {
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("{stem}_{}_{n}", std::process::id())
+    }
+
+    /// An empty database.
+    pub fn database(&'static self) -> TestDb {
+        self.database_from_template_name("template0", "t")
+    }
+
+    /// A database copied from the template `key`. The first caller for a key runs `build` on an empty database,
+    /// which becomes the template. Every later caller, on any thread, copies it and runs nothing.
+    pub fn database_from(&'static self, key: &str, build: impl FnOnce(&mut Connection)) -> TestDb {
+        let template = {
+            let mut built = self.templates.lock().unwrap_or_else(|p| p.into_inner());
+            if !built.contains_key(key) {
+                let name = self.unique_name("tmpl");
+                self.admin()
+                    .batch_execute(&format!("create database {name} template template0"))
+                    .expect("create the template database");
+                {
+                    let mut c = Connection::connect(&self.options(&name))
+                        .expect("connect to the template database");
+                    build(&mut c);
+                    // The connection closes here: a template cannot be copied while anyone is connected to it.
+                }
+                built.insert(key.to_string(), name);
+            }
+            built[key].clone()
+        };
+        self.database_from_template_name(&template, "t")
+    }
+
+    fn database_from_template_name(&'static self, template: &str, stem: &str) -> TestDb {
+        let name = self.unique_name(stem);
+        // Copies of one template go one at a time: Postgres locks the template while it copies it.
+        let _one = self.templates.lock().unwrap_or_else(|p| p.into_inner());
+        self.admin()
+            .batch_execute(&format!("create database {name} template {template}"))
+            .expect("create a test database");
+        TestDb {
+            cluster: self,
+            name,
+        }
+    }
+}
+
+impl TestDb {
+    /// Connection options for this database, as the cluster's superuser.
+    pub fn options(&self) -> ConnectOptions {
+        self.cluster.options(&self.name)
+    }
+
+    pub fn connect(&self) -> Connection {
+        Connection::connect(&self.options()).expect("connect to the test database")
+    }
+
+    pub fn host(&self) -> &'static str {
+        self.cluster.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.cluster.port
+    }
+
+    pub fn password(&self) -> &str {
+        &self.cluster.password
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        // Best effort: the cluster goes when the process does. `force` ends any session a test left open.
+        if let Ok(mut c) = Connection::connect(&self.cluster.options(DATABASE)) {
+            let _ = c.batch_execute(&format!(
+                "drop database if exists {} with (force)",
+                self.name
+            ));
+        }
+    }
+}
+
+impl fmt::Debug for TestDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TestDb {{ name: {}, port: {} }}",
+            self.name, self.cluster.port
+        )
+    }
+}

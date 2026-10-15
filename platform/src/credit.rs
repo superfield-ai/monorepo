@@ -797,56 +797,51 @@ mod tests {
     use super::*;
     use crate::billing::{insert_price_version, Price, PriceVersion, UsageEvent};
     use crate::payments::{apply_settlement, balance, billable, checkout, Billed, Payments};
-    use melt_core::Redacted;
-    use melt_pg::ConnectOptions;
-    use melt_runtime::testpg::{TestPg, USER};
+    use melt_runtime::testpg::TestDb;
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
 
     const ORIGIN: &str = "https://app.superfield.test";
 
-    fn options(pg: &TestPg, db: &str) -> ConnectOptions {
-        ConnectOptions {
-            host: pg.host.into(),
-            port: pg.port,
-            user: USER.into(),
-            password: Redacted::new(pg.password.clone()),
-            database: db.into(),
-            timeout: Some(Duration::from_secs(30)),
-        }
+    /// A fresh database of this binary's shared cluster, copied from a template that holds the master seed and the
+    /// test prices.
+    fn seeded_db() -> TestDb {
+        melt_runtime::testpg::shared().database_from("platform-seed-credit-priced", |c| {
+            crate::seed::apply(c).unwrap();
+            // A reply costs 5.00, a long one 5.01, and a short one 0.01.
+            insert_price_version(
+                c,
+                &PriceVersion {
+                    version: 1,
+                    currency: "USD".into(),
+                    prices: vec![
+                        Price {
+                            service: "dave".into(),
+                            unit: "reply".into(),
+                            unit_price_minor: 500,
+                        },
+                        Price {
+                            service: "dave".into(),
+                            unit: "short".into(),
+                            unit_price_minor: 1,
+                        },
+                        Price {
+                            service: "dave".into(),
+                            unit: "long".into(),
+                            unit_price_minor: 501,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        })
     }
 
-    fn seeded(pg: &TestPg, db: &str) -> (Connection, ChallengeStore) {
-        pg.psql(&format!("create database {db}")).unwrap();
-        let mut c = Connection::connect(&options(pg, db)).unwrap();
-        crate::seed::apply(&mut c).unwrap();
-        // A reply costs 5.00, a long one 5.01, and a short one 0.01.
-        insert_price_version(
-            &mut c,
-            &PriceVersion {
-                version: 1,
-                currency: "USD".into(),
-                prices: vec![
-                    Price {
-                        service: "dave".into(),
-                        unit: "reply".into(),
-                        unit_price_minor: 500,
-                    },
-                    Price {
-                        service: "dave".into(),
-                        unit: "short".into(),
-                        unit_price_minor: 1,
-                    },
-                    Price {
-                        service: "dave".into(),
-                        unit: "long".into(),
-                        unit_price_minor: 501,
-                    },
-                ],
-            },
+    fn seeded(db: &TestDb) -> (Connection, ChallengeStore) {
+        (
+            db.connect(),
+            ChallengeStore::new(Pool::new(db.options(), 2)),
         )
-        .unwrap();
-        (c, ChallengeStore::new(Pool::new(options(pg, db), 2)))
     }
 
     fn b64(bytes: &[u8]) -> String {
@@ -978,8 +973,8 @@ mod tests {
 
     #[test]
     fn an_eligible_customer_accepts_and_draws_down_the_advance() {
-        let pg = melt_runtime::testpg::start();
-        let (mut c, store) = seeded(&pg, "eligible");
+        let db = seeded_db();
+        let (mut c, store) = seeded(&db);
         let who = claimed(&mut c, true);
         let d = signals(&mut c, &store, &who, &key(), "install-aaaaaaaaaaaa");
         assert_eq!(
@@ -1126,8 +1121,8 @@ mod tests {
 
     #[test]
     fn an_ineligible_customer_is_sent_to_checkout_before_the_first_billable_event() {
-        let pg = melt_runtime::testpg::start();
-        let (mut c, store) = seeded(&pg, "ineligible");
+        let db = seeded_db();
+        let (mut c, store) = seeded(&db);
         // The browser never proved its key, and no harness is named.
         let who = claimed(&mut c, false);
         let request = json!({ "device": device_proof(&mut c, &store, &who.agent, &key()) });
@@ -1179,8 +1174,8 @@ mod tests {
 
     #[test]
     fn a_second_identity_from_the_same_signals_is_refused_credit() {
-        let pg = melt_runtime::testpg::start();
-        let (mut c, store) = seeded(&pg, "sybil");
+        let db = seeded_db();
+        let (mut c, store) = seeded(&db);
         let device = key();
         let first = claimed(&mut c, true);
         let d1 = signals(&mut c, &store, &first, &device, "install-cccccccccccc");
@@ -1266,8 +1261,8 @@ mod tests {
 
     #[test]
     fn only_the_latest_open_decision_can_be_accepted() {
-        let pg = melt_runtime::testpg::start();
-        let (mut c, store) = seeded(&pg, "latest");
+        let db = seeded_db();
+        let (mut c, store) = seeded(&db);
         let who = claimed(&mut c, true);
         let device = key();
         let old = signals(&mut c, &store, &who, &device, "install-dddddddddddd");

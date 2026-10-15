@@ -8,10 +8,8 @@ use common::ccsd::Ccsd;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use melt_core::Redacted;
 use melt_cred::ccsd::CcsdClient;
-use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use melt_runtime::testpg::{TestDb, USER};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -43,17 +41,6 @@ impl Drop for Dir {
 
 // ---- Postgres and the Platform binary ----
 
-fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
-    ConnectOptions {
-        host: pg.host.into(),
-        port: pg.port,
-        user: USER.into(),
-        password: Redacted::new(pg.password.clone()),
-        database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
-    }
-}
-
 struct Api {
     child: Child,
     port: u16,
@@ -73,7 +60,7 @@ impl Drop for Api {
     }
 }
 
-fn start_api(pg: Option<(&TestPg, &str)>) -> Api {
+fn start_api(db: Option<&TestDb>) -> Api {
     let dir = Dir::new("api");
     // No PLATFORM_PUBLIC_ORIGIN: the server defaults it to the address it bound.
     let platform = || {
@@ -83,27 +70,15 @@ fn start_api(pg: Option<(&TestPg, &str)>) -> Api {
             .env_remove("PLATFORM_PUBLIC_ORIGIN")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some((pg, db)) = pg {
-            cmd.env("PLATFORM_DB_HOST", pg.host)
-                .env("PLATFORM_DB_PORT", pg.port.to_string())
+        if let Some(db) = db {
+            cmd.env("PLATFORM_DB_HOST", db.host())
+                .env("PLATFORM_DB_PORT", db.port().to_string())
                 .env("PLATFORM_DB_USER", USER)
-                .env("PLATFORM_DB_PASSWORD", &pg.password)
-                .env("PLATFORM_DB_NAME", db);
+                .env("PLATFORM_DB_PASSWORD", db.password())
+                .env("PLATFORM_DB_NAME", &db.name);
         }
         cmd
     };
-    if let Some((pg, db)) = pg {
-        Connection::connect(&opts(pg, DATABASE))
-            .unwrap()
-            .batch_execute(&format!("create database {db}"))
-            .unwrap();
-        let out = platform().arg("seed").output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
     let (child, port) = common::spawn_ready(&mut platform());
     Api {
         child,
@@ -221,8 +196,8 @@ fn mode(p: &Path) -> u32 {
 
 #[test]
 fn sf_pairs_through_ccsd_and_reports_the_agent() {
-    let pg = melt_runtime::testpg::start();
-    let api = start_api(Some((&pg, "cli_flow")));
+    let db = common::seeded_db();
+    let api = start_api(Some(&db));
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let state = home.0.join("sf").join("session.json");
@@ -308,14 +283,13 @@ fn sf_pairs_through_ccsd_and_reports_the_agent() {
 
 #[test]
 fn sf_refuses_an_expired_address_and_a_server_without_claims() {
-    let pg = melt_runtime::testpg::start();
-    let api = start_api(Some((&pg, "cli_expired")));
+    let db = common::seeded_db();
+    let api = start_api(Some(&db));
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let state = home.0.join("sf").join("session.json");
     let (address, url) = browser_pairing(api.port);
-    Connection::connect(&opts(&pg, "cli_expired"))
-        .unwrap()
+    db.connect()
         .batch_execute(&format!(
             "update pairings set expires_at = 1 where address = '{address}'"
         ))
@@ -359,8 +333,8 @@ fn key_id(saved: &serde_json::Value) -> [u8; 16] {
 
 #[test]
 fn sf_renews_an_expired_session_with_the_ccsd_key() {
-    let pg = melt_runtime::testpg::start();
-    let api = start_api(Some((&pg, "cli_renew")));
+    let db = common::seeded_db();
+    let api = start_api(Some(&db));
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let state = home.0.join("sf").join("session.json");
@@ -457,8 +431,7 @@ fn sf_renews_an_expired_session_with_the_ccsd_key() {
     assert_eq!(status, 401, "{body}");
 
     // An agent Platform no longer knows: both commands say to pair again.
-    Connection::connect(&opts(&pg, "cli_renew"))
-        .unwrap()
+    db.connect()
         .batch_execute(&format!("delete from agents where agent_id = '{agent}'"))
         .unwrap();
     let kept = std::fs::read_to_string(&state).unwrap();
@@ -475,8 +448,8 @@ fn sf_renews_an_expired_session_with_the_ccsd_key() {
 
 #[test]
 fn sf_says_to_pair_again_when_ccsd_lost_the_key() {
-    let pg = melt_runtime::testpg::start();
-    let api = start_api(Some((&pg, "cli_lost_key")));
+    let db = common::seeded_db();
+    let api = start_api(Some(&db));
     let mut ccsd = Ccsd::start();
     let home = Dir::new("home");
     let state = home.0.join("sf").join("session.json");
@@ -537,8 +510,8 @@ fn me(port: u16, token: &str) -> serde_json::Value {
 
 #[test]
 fn sf_recovers_an_agent_to_a_new_browser_and_revokes_the_old_one() {
-    let pg = melt_runtime::testpg::start();
-    let api = start_api(Some((&pg, "cli_recover")));
+    let db = common::seeded_db();
+    let api = start_api(Some(&db));
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let state = home.0.join("sf").join("session.json");
@@ -676,8 +649,7 @@ fn sf_recovers_an_agent_to_a_new_browser_and_revokes_the_old_one() {
     assert_eq!(status, 404);
     assert_eq!(body["error"], "unknown_agent");
     let (addr_f, _) = browser_pairing(api.port);
-    Connection::connect(&opts(&pg, "cli_recover"))
-        .unwrap()
+    db.connect()
         .batch_execute(&format!(
             "update pairings set expires_at = 1 where address = '{addr_f}'"
         ))

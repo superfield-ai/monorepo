@@ -22,7 +22,7 @@ use melt_core::Redacted;
 use melt_cred::ccsd::SIGN_DOMAIN;
 use melt_http::{full, Router, Server, StatusCode};
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use melt_runtime::testpg::{SharedPg, DATABASE, USER};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::Signature;
 use serde_json::{json, Value};
@@ -150,7 +150,7 @@ impl Drop for Dir {
     }
 }
 
-fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
+fn opts(pg: &SharedPg, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -177,7 +177,7 @@ impl Drop for Api {
     }
 }
 
-fn start_api(pg: &TestPg, db: &str, fake: &Fake) -> Api {
+fn start_api(pg: &SharedPg, db: &str, fake: &Fake) -> Api {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = Dir::new("api");
     let provider_key = format!("fake-provider-key-{}", uuid::Uuid::new_v4().simple());
@@ -454,8 +454,8 @@ fn run_dave_command(token: &str, dir: &Path, command: &str) {
 #[test]
 fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_once() {
     let fake = Fake::start();
-    let pg = melt_runtime::testpg::start();
-    let mut api = start_api(&pg, "dave_flow", &fake);
+    let pg = melt_runtime::testpg::shared();
+    let mut api = start_api(pg, "dave_flow", &fake);
     let a = claim(&api.origin);
 
     // Opening a conversation calls no model and bills nothing. Onboarding starts at the remote.
@@ -636,8 +636,8 @@ fn dave_walks_a_new_customer_onto_the_superfield_remote_and_bills_each_reply_onc
 #[test]
 fn dave_refuses_strangers_other_tenants_grants_he_lacks_and_prompts_with_code_or_secrets() {
     let fake = Fake::start();
-    let pg = melt_runtime::testpg::start();
-    let mut api = start_api(&pg, "dave_refusals", &fake);
+    let pg = melt_runtime::testpg::shared();
+    let mut api = start_api(pg, "dave_refusals", &fake);
     let (a, b) = (claim(&api.origin), claim(&api.origin));
     let conversations = format!("{}/v1/conversations", api.origin);
 

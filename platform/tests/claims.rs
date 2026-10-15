@@ -11,7 +11,7 @@ use base64::Engine as _;
 use melt_core::Redacted;
 use melt_cred::ccsd::{CcsdClient, KeyInfo, SIGN_DOMAIN};
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use melt_runtime::testpg::{SharedPg, DATABASE, USER};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ const ORIGIN: &str = "https://app.superfield.test";
 
 // ---- Postgres and the Platform binary ----
 
-fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
+fn opts(pg: &SharedPg, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -34,7 +34,7 @@ fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
     }
 }
 
-fn platform(pg: Option<(&TestPg, &str)>, dir: &PathBuf) -> Command {
+fn platform(pg: Option<(&SharedPg, &str)>, dir: &PathBuf) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
     cmd.env("PLATFORM_TOKEN", TOKEN)
         .env("PLATFORM_DATA_DIR", dir)
@@ -65,7 +65,7 @@ impl Drop for Api {
     }
 }
 
-fn start_api(pg: Option<(&TestPg, &str)>, tag: &str) -> Api {
+fn start_api(pg: Option<(&SharedPg, &str)>, tag: &str) -> Api {
     let dir = std::env::temp_dir().join(format!("platform-claims-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -192,8 +192,8 @@ fn submit(port: u16, id: &str, key: &KeyInfo, sig: &str) -> Reply {
 
 #[test]
 fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
-    let pg = melt_runtime::testpg::start();
-    let api = start_api(Some((&pg, "claims_flow")), "flow");
+    let pg = melt_runtime::testpg::shared();
+    let api = start_api(Some((pg, "claims_flow")), "flow");
     let ccsd = Ccsd::start();
     let mut ccsd = ccsd.client();
     let key = ccsd.create_key().unwrap();
@@ -341,8 +341,8 @@ fn an_agent_claims_with_a_ccsd_key_and_authenticates_again_later() {
 
 #[test]
 fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
-    let pg = melt_runtime::testpg::start();
-    let api = start_api(Some((&pg, "claims_refuse")), "refuse");
+    let pg = melt_runtime::testpg::shared();
+    let api = start_api(Some((pg, "claims_refuse")), "refuse");
     let ccsd = Ccsd::start();
     let mut ccsd = ccsd.client();
     let (a, b) = (ccsd.create_key().unwrap(), ccsd.create_key().unwrap());
@@ -376,7 +376,7 @@ fn conflicting_keys_bad_proofs_and_expired_addresses_are_refused() {
     let unknown = "A".repeat(43);
     assert_eq!(challenge(api.port, &unknown, &b).status, 404);
     let stale = pair(api.port);
-    Connection::connect(&opts(&pg, "claims_refuse"))
+    Connection::connect(&opts(pg, "claims_refuse"))
         .unwrap()
         .batch_execute(&format!(
             "update pairings set expires_at = 1 where address = '{stale}'"

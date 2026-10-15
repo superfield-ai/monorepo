@@ -16,7 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use melt_runtime::testpg::{SharedPg, DATABASE, USER};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -47,7 +47,7 @@ impl Drop for Dir {
     }
 }
 
-fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
+fn opts(pg: &SharedPg, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -78,7 +78,7 @@ impl Api {
             .join(format!("{name}.git"))
     }
 
-    fn command(&self, pg: &TestPg, settings: &[(&str, &str)]) -> Command {
+    fn command(&self, pg: &SharedPg, settings: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
         cmd.env("PLATFORM_TOKEN", TOKEN)
             .env("PLATFORM_DATA_DIR", &self.dir.0)
@@ -97,7 +97,7 @@ impl Api {
     }
 
     /// Stop the server and start it again on the same database and data directory, with new settings.
-    fn restart(&mut self, pg: &TestPg, settings: &[(&str, &str)]) {
+    fn restart(&mut self, pg: &SharedPg, settings: &[(&str, &str)]) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let (child, port) = common::spawn_ready(&mut self.command(pg, settings));
@@ -113,7 +113,7 @@ impl Drop for Api {
     }
 }
 
-fn start_api(pg: &TestPg, db: &str, settings: &[(&str, &str)]) -> Api {
+fn start_api(pg: &SharedPg, db: &str, settings: &[(&str, &str)]) -> Api {
     Connection::connect(&opts(pg, DATABASE))
         .unwrap()
         .batch_execute(&format!("create database {db}"))
@@ -352,12 +352,12 @@ fn assert_refused_unchanged(out: &Output, repo: &Path, before: &BTreeMap<String,
 
 #[test]
 fn a_push_over_the_size_cap_is_refused_and_changes_nothing() {
-    let pg = melt_runtime::testpg::start();
+    let pg = melt_runtime::testpg::shared();
     let caps = [
         ("PLATFORM_GIT_REPO_MAX_BYTES", "200000"),
         ("PLATFORM_GIT_TENANT_MAX_BYTES", "280000"),
     ];
-    let mut api = start_api(&pg, "quotas_size", &caps);
+    let mut api = start_api(pg, "quotas_size", &caps);
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(&api, &ccsd, &home, "a");
@@ -414,7 +414,7 @@ fn a_push_over_the_size_cap_is_refused_and_changes_nothing() {
     // An operator lowers the cap below what the repository holds. A push is now refused at the
     // advertisement, before any pack is sent, and Git shows Platform's message.
     api.restart(
-        &pg,
+        pg,
         &[
             ("PLATFORM_GIT_REPO_MAX_BYTES", "100000"),
             ("PLATFORM_GIT_TENANT_MAX_BYTES", "280000"),
@@ -465,9 +465,9 @@ impl Local {
 
 #[test]
 fn a_burst_over_the_push_rate_is_refused_with_retry_after() {
-    let pg = melt_runtime::testpg::start();
+    let pg = melt_runtime::testpg::shared();
     let api = start_api(
-        &pg,
+        pg,
         "quotas_rate",
         &[
             ("PLATFORM_GIT_PUSH_BURST", "3"),

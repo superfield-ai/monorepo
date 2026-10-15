@@ -250,19 +250,6 @@ mod tests {
     //! master seed.
 
     use super::*;
-    use melt_runtime::testpg::{TestPg, USER};
-
-    fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
-        ConnectOptions {
-            host: pg.host.into(),
-            port: pg.port,
-            user: USER.into(),
-            password: Redacted::new(pg.password.clone()),
-            database: db.into(),
-            timeout: Some(Duration::from_secs(30)),
-        }
-    }
-
     fn scalar(c: &mut Connection, sql: &str) -> String {
         c.query(sql, &[]).unwrap().rows[0][0]
             .clone()
@@ -279,10 +266,8 @@ mod tests {
 
     #[test]
     fn rows_keyed_by_agent_move_to_the_tenant_resumably_and_idempotently() {
-        let pg = melt_runtime::testpg::start();
-        pg.psql("create database moves").unwrap();
-        let mut c = Connection::connect(&opts(&pg, "moves")).unwrap();
-        crate::seed::apply(&mut c).unwrap();
+        let db = crate::seed::seeded_db();
+        let mut c = db.connect();
         let (t, a1, a2, a3) = (
             uuid::Uuid::new_v4().to_string(),
             uuid::Uuid::new_v4().to_string(),
@@ -377,7 +362,7 @@ mod tests {
 
         // The job runs under a short-lived migration role, which is gone afterwards.
         c.batch_execute("delete from data_moves").unwrap();
-        let scoped = run_scoped(&opts(&pg, "moves"), Duration::ZERO).unwrap();
+        let scoped = run_scoped(&db.options(), Duration::ZERO).unwrap();
         assert!(
             scoped.iter().all(|p| p.state == moves::State::Done),
             "{scoped:?}"
