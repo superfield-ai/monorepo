@@ -1,6 +1,7 @@
 # CI docker API proxy: docker-gated tests inside the sandboxed job
 
-Status: design (`ci-docker-test-lane`, phase 1). No code exists yet. Line
+Status: design accepted by the coordinator on 2026-10-15 with binding terms
+("Binding terms" below). Bind handling is not settled. No code exists yet. Line
 references are to this tree at `1897aa8`. Read with
 `ci-sandbox-backends.md` (the unprivileged, read-only-root docker job this
 proxy serves), `daemon.md` §6 (the run-step sequence it hooks into) and
@@ -98,7 +99,7 @@ trusted to widen the proxy beyond what the node grants.
 
 - The protected-install tests. They need real root to create system users
   (`crates/flowd/tests/protected_install_container.rs:1-10`). They stay out
-  of CI and are reported as skipped by name (criterion 6).
+  of CI and are reported as moved by name ("Tests retired or moved").
 - fastenv. The proxy is a docker-backend feature. A fastenv backend gets its
   own design when the fastenv host service exists.
 - Rootless docker or podman as the backing daemon. The proxy is written
@@ -133,9 +134,10 @@ trusted to widen the proxy beyond what the node grants.
 - **Name existence.** Container, volume and network names are global in the
   daemon. A create that collides with another run's name fails, which tells
   the job that the name exists. It reveals nothing else.
-- **Daemon facts.** `GET /info` reveals the storage driver, cgroup version,
-  docker root dir, kernel and OS. `flowd::profile_limits` needs four of
-  those fields, so they pass through.
+- **Daemon facts.** `GET /info` is answered from a stub with the version,
+  OS and architecture only. `flowd::profile_limits` then sees no driver or
+  cgroup facts and reports "none", which its tests must accept inside the
+  job.
 
 ## Design
 
@@ -148,16 +150,20 @@ trusted to widen the proxy beyond what the node grants.
   node-side `capability_grants` entry in the flowd config, exactly as
   `network` is granted today (`daemon.md` §6 step 2). A committed
   `ci.capabilities: [docker_api]` asks. Only the node grants.
+- The job itself runs on a per-run internal network, not `none` (below).
 - The proxy starts in step 3 of `daemon.md` §6 (build the `SandboxConfig`)
   and stops after step 8 (measure and remove), before step 9.
 
 ### Socket placement and how the run is bound to it
 
 - One listener per run, never shared. Path:
-  `<run_root>/<run-id>/docker-api.sock`, where `<run_root>` is under the
-  `RuntimeDirectory` tmpfs already used for secrets (`daemon.md` §6 step 4).
-  The directory is `0700` and owned by flowd. The socket is `0600` and
-  chowned to the job uid, which the run already knows from `SO_PEERCRED`.
+  `<run_root>/<run-id>/docker-api/docker-api.sock`, where `<run_root>` is
+  under the `RuntimeDirectory` tmpfs already used for secrets (`daemon.md`
+  §6 step 4). The socket's directory is reachable only by the job uid and
+  flowd: when they are the same uid it is `0700`; otherwise it is `0750`
+  with a group holding only those two. The socket is `0600` or `0660` to
+  match. A test proves another local uid cannot connect. `SO_PEERCRED` is
+  still checked on every connection.
 - The socket is bind-mounted alone, read-only, into the job at
   `/forge/docker-api.sock`. The filename never contains `docker.sock`, so
   `check_unprivileged_argv` and `ci_backend.rs` keep refusing any
@@ -207,9 +213,10 @@ what it does. That is the allowlist applied to fields, not only to paths.
 
 - `Config.Image`: must resolve through the image allowlist to a digest. The
   proxy rewrites it to `name@sha256:<digest>`.
-- `Config.User`: unset or empty is rewritten to the job uid and gid. `0`,
-  `root`, `0:<g>`, `root:<g>` and any non-numeric user are refused. A
-  numeric non-zero uid is kept.
+- `Config.User`: unset or empty is rewritten to the job uid and gid. Only
+  a numeric uid other than 0 is accepted, with an optional numeric gid
+  other than 0. Every user or group NAME is refused, `app` included,
+  because an image's `/etc/passwd` can map any name to uid 0.
 - `Config.Labels`: any key starting `forge.` is refused. The proxy adds
   `forge.owned=1`, `forge.ci.run=<run-id>` and `forge.ci.project=<project>`.
   Other labels, `flowd.run` and `workctl.owner_pid` included, pass. Those
@@ -232,21 +239,34 @@ what it does. That is the allowlist applied to fields, not only to paths.
   `Sysctls`, `VolumeDriver`, `VolumesFrom`, `Links`, `PortBindings`,
   `PublishAllPorts`, `OomKillDisable`, `Isolation`, `LogConfig`: absent or
   empty.
-- `HostConfig.Binds` and `HostConfig.Mounts` of type `bind`: the source must
-  be a path inside the job's view of the workspace, `/workspace/...`. The
-  proxy rewrites it to the host path `<workdir>/...` (the inverse of
-  `daemon.md` §6 step 6). After rewriting, the host path is canonicalized
-  with symlinks resolved, and must still be under `<workdir>`. Anything
-  else, `docker.sock` included, is refused. `ro` is allowed and kept.
+- `HostConfig.Binds` and `HostConfig.Mounts` of type `bind`: NOT SETTLED.
+  A path check is not enough, because the job writes its own workspace and
+  can plant a symlink to `/etc` or `$HOME` that dockerd follows on the
+  host. The preferred answer is to refuse every bind and use run-owned
+  volumes. The fallback is to allow only directories flowd itself created,
+  opened by flowd with `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)`,
+  with flowd holding the fd and passing a `/proc/.../fd/<n>` source so
+  nothing can swap the path after the check. See "Tests that bind" for
+  every bind the tests make today. `docker.sock` is refused in every case.
 - `HostConfig.Mounts` of type `volume`: the volume must be owned by this run,
   or absent (then created by docker as anonymous) with no `DriverConfig`.
   Type `tmpfs` passes. Type `npipe` and `cluster` are refused.
 - `HostConfig.Tmpfs`, `ReadonlyRootfs`, `ShmSize`, `Init`, `ExtraHosts`,
   `Dns*`, `AutoRemove`, `RestartPolicy` `no`: pass.
-- Resource limits: `Memory`, `MemorySwap`, `NanoCpus`, `CpuQuota`,
-  `PidsLimit` are kept when at or below the run's own job limits and forced
-  to them when absent or higher.
-- Per-run quota: at most 32 live containers. Create beyond that is refused.
+- Resource limits: a child never exceeds the job. `Memory`, `MemorySwap`,
+  `NanoCpus`, `CpuQuota` and `PidsLimit` are forced to fit inside the
+  job's own share when absent. A value over the cap is refused, not
+  lowered, so a test that asks for more learns it by name.
+- Explicitly refused, each with its own refusal test, in addition to the
+  unknown-field refusal: `VolumesFrom` and `NetworkMode container:<id>`
+  unless the named container is run-owned; `Mounts` of type `volume`
+  naming a volume the run does not own; `host` for `UsernsMode`,
+  `CgroupnsMode`, `PidMode`, `IpcMode` and `UTSMode`; `Devices` and
+  `DeviceRequests`; `CgroupParent`; `Sysctls`; `Runtime`;
+  `OomKillDisable`; a `PidsLimit` over the cap; `Links`.
+- Per-run quotas are enforced from day one: 32 live containers, 16
+  volumes, 8 networks. The measured peak of each goes into the run record,
+  so the numbers can be tuned from evidence.
 
 `POST /volumes/create`: `Driver` absent or `local`. `DriverOpts` absent or
 empty. Labels as for containers. At most 16 live volumes.
@@ -274,8 +294,7 @@ on the allowlist until a test needs it.
   using the full id, never the job's reference, so a name re-pointed between
   check and use cannot redirect the call. A foreign object and a missing one
   answer the same way.
-- **Lists** (`GET /containers/json`, `/volumes`, `/networks`, and
-  `POST /containers/prune`): the proxy parses the `filters` query (a JSON map
+- **Lists** (`GET /containers/json`, `/volumes`, `/networks`): the proxy parses the `filters` query (a JSON map
   of string to list, or the legacy map of string to map), refuses an
   unparseable one, appends `label=forge.ci.run=<run-id>` to the `label`
   list and re-encodes it. Docker ANDs label filters, so the result is the
@@ -343,13 +362,17 @@ on the allowlist until a test needs it.
 
 ### Network reach of the job itself
 
-The job runs with `--network=none`. Some tests start a child and then talk
+Decided: a per-run internal network. Before this, the job ran with
+`--network=none`. Some tests start a child and then talk
 to it from the test process (the egress tests start a flowd under test,
 whose relay a child must reach). A job on `none` cannot reach any child.
 Proposal: for a `docker_api` run, flowd creates one internal per-run network
 before the job starts, stamped like any other run object, and runs the job
 on it instead of `none`. It has no egress. Children the job attaches to it
-can reach the job and each other. See open question 3.
+can reach the job and each other. The internal bridge must not become a
+path to host services. A defeat test shows that, from the job and from a
+child, the host's bridge IP and every flowd and proxy host port or socket
+are unreachable.
 
 ### Temporary directories
 
@@ -376,7 +399,7 @@ injection above.
 |---|---|---|---|---|---|
 | GET, HEAD | `/_ping` | every command | CLI version negotiation | none | none |
 | GET | `/version` | `docker version`, `--version` probes | `docker_available()` and the probes in 9 test files | none | none |
-| GET | `/info` | `docker info` | `profile_limits::probe_docker`, protected-install support | none | none (see residual risks) |
+| GET | `/info` | `docker info` | `profile_limits::probe_docker` | none | answered by the proxy from a stub holding the server version, OS and architecture only; dockerd is not asked |
 | GET | `/images/{name}/json` | `docker image inspect`, `docker inspect` | image presence probes (`alpine:3`, `curlimages/curl:latest`), `declared_volumes` | name on the image allowlist | name rewritten to the pinned digest |
 | POST | `/containers/create` | `docker run`, `docker create` | every sandbox and step spawn | all create checks | image, user, labels, `no-new-privileges`, limits, bind sources |
 | POST | `/containers/{id}/start` | `docker run`, `docker start` | same | owned | none |
@@ -388,7 +411,6 @@ injection above.
 | POST | `/containers/{id}/stop` | `docker stop -t` | watchdog | owned; `t`, `signal` | none |
 | DELETE | `/containers/{id}` | `docker rm -f -v` | every cleanup, `container_rm_args` | owned; `force,v` (`link` refused) | none |
 | GET | `/containers/json` | `docker ps -aq --filter` | reconcile, attempt_state, watchdog, workflow and egress tests | `all,filters,limit,size` | run label injected; response filtered |
-| POST | `/containers/prune` | `docker container prune --filter` | spawn tests' cleanup | `filters` | run label injected |
 | POST | `/containers/{id}/resize` | `docker run -t` | only if a test allocates a tty | owned | none (open question 5) |
 | POST | `/volumes/create` | `docker volume create` | `forge_sandbox::volumes` owned volumes | driver `local`, no `DriverOpts` | labels |
 | GET | `/volumes` | `docker volume ls --filter` | `owned_volume_ls_args` | `filters` | run label injected; response filtered |
@@ -404,7 +426,7 @@ Everything else is refused by name. That includes, explicitly:
 `/images/{name}/push`, `/images/{name}/tag`, `DELETE /images/{name}`,
 `/commit`, `/containers/{id}/archive` (cp), `/containers/{id}/export`,
 `/containers/{id}/update`, `/containers/{id}/rename`, `/containers/{id}/changes`,
-`/containers/{id}/top`, `/containers/{id}/stats`, `/events`, `/system/df`,
+`/containers/prune`, `/containers/{id}/top`, `/containers/{id}/stats`, `/events`, `/system/df`,
 `/*/prune` other than containers, `/networks/{id}/connect` and
 `/disconnect`, `/plugins`, `/swarm`, `/services`, `/nodes`, `/secrets`,
 `/configs`, `/session`, `/grpc`, `/distribution`, `/auth`.
@@ -422,7 +444,7 @@ Everything else is refused by name. That includes, explicitly:
 | `docker container inspect`, `image inspect`, `network inspect`, `volume inspect` | the matching `GET .../json` |
 | `docker ps -aq --filter` | `GET /containers/json?all=1&filters=...` |
 | `docker kill`, `stop`, `rm -f -v` | `POST .../kill`, `POST .../stop`, `DELETE /containers/{id}?force=1&v=1` |
-| `docker container prune --filter` | `POST /containers/prune?filters=...` |
+| `docker container prune --filter` | refused; its callers (`spawn.rs` test cleanup) are rewritten to `ps -aq --filter` then `rm -f -v` |
 | `docker network create`, `rm`, `inspect` | `POST /networks/create`, `DELETE /networks/{id}`, `GET /networks/{id}` |
 | `docker volume create`, `ls`, `inspect`, `rm` | `POST /volumes/create`, `GET /volumes`, `GET /volumes/{n}`, `DELETE /volumes/{n}` |
 | `docker build` | `POST /build` (refused) |
@@ -462,24 +484,104 @@ own objects.
 Teardown: a run whose job is killed with SIGKILL leaves no object labelled
 with its run id. A flowd restart with live run objects removes them.
 
+## Binding terms (coordinator, 2026-10-15)
+
+1. An unset user is rewritten to the job's uid. Only a numeric uid other
+   than 0 is accepted, with an optional numeric gid other than 0. Every name
+   is refused. Defeat test: an image whose `/etc/passwd` maps a name to 0 is
+   refused by name.
+2. The image allowlist lives in node config.
+3. `docker_api` runs put the job on a per-run internal network. Defeat
+   test: the host bridge IP and the flowd and proxy host ports or sockets
+   are unreachable from the job and from a child.
+4. Quotas are enforced from day one. Measured peaks go into the run record.
+5. `POST /containers/prune` is dropped. Its callers list, then remove.
+6. `GET /info` is a stub: version, OS and architecture only.
+7. Child CPU, memory and pids limits fit inside the job's own share.
+8. The socket directory is reachable only by the job uid and flowd, tested
+   against another local uid. `SO_PEERCRED` stays.
+9. Bind sources are not settled (next section). No bind code is written
+   until the coordinator rules on that list.
+
+## Tests that bind
+
+Every bind a docker-gated test makes today, directly or through the code it
+drives. "Volume?" says whether a run-owned volume can replace the bind
+without weakening the test. The job cannot read a volume's contents from
+its own filesystem, so any test that writes inputs or reads results on the
+host side of the bind cannot move to a volume.
+
+| # | Source of the bind | Binds | Tests that reach it | Volume? |
+|---|---|---|---|---|
+| 1 | `crates/sandbox/src/lib.rs:793` (`stable_workdir`, `<workdir>:/workspace`), used by `crates/flowd/src/spawn.rs` and `crates/ci/src/exec.rs` | the step's worktree, read-write | nearly all 65 sites: `spawn.rs` (12), `ci/src/exec_tests.rs` (13), `flowd/src/server/tests.rs` (11), `ci/src/workflow_tests.rs` (6), `network_egress_self_provisioning.rs` (5), `ci/src/worker.rs` (3), `workflow/src/tests/sync.rs`, `egress_wiring_tests.rs`, `workctl/tests/flow_show_dry_run.rs` | No. The tests commit files into a scratch repo, run a step, then read files the step wrote and check host-side ownership. This is the bind under test. |
+| 2 | `crates/sandbox/src/lib.rs:884-886` (`git_common_dir_mounts`), from `spawn.rs:120` and `exec.rs:750` | a linked worktree's common git dir and gitdir, read-only, at the same path | the worktree cases in `spawn.rs` (`git-in-step`, `spawn.rs:736`) and `exec_tests.rs` | No. The assertion is that the host object store stays unwritten and that git works on the host path. |
+| 3 | `crates/ci/src/exec.rs:1308` (`apply_cache_mounts`) and `crates/flowd/src/execution.rs:1398` (`cache_mount_args`) | per-step cache dirs under the cache root, read-write | the cache tests in `exec_tests.rs` (from `:1550`) and `server/tests.rs` | Partly. A test that only checks the step still runs can use a volume. A test that checks the cache persisted between runs reads it from the host and cannot. |
+| 4 | flowd run step, secrets dir (`daemon.md` §6 step 4, `--mount type=bind,src=<run_root>/<run-id>,dst=...,ro`) | granted secret files, read-only | the secret-delivery tests in `flowd/src/server/tests.rs` | No. The tests prove the file exists for one run only and is gone afterwards, on the host. |
+| 5 | `crates/flowd/src/context_executor.rs:150` | an inputs dir at `/workspace`, read-only | `crates/flowd/tests/context_executor_confined.rs` (1) | No. The test proves the container cannot write the host directory. |
+| 6 | `crates/sandbox/src/login_tests.rs:166` and `crates/sandbox/src/lib.rs:1128` | the worktree at its own path, and a credential file read-only | `a_confined_fake_cli_reads_only_its_credential_and_cannot_write_it` (`login_tests.rs:145`) | No. The test proves the host credential is unchanged after the container tried to write it. |
+| 7 | `crates/agent/src/lib.rs:907` | a scratch dir at `/out` | `timed_out_docker_vendor_stops_its_container_before_returning` | Probably yes. The test asserts the container is stopped, and `/out` looks incidental. To confirm in code before relying on it. |
+| 8 | `crates/workflow/src/tests/sync.rs:1066` | an extra host dir from `ci.docker_args` | `ci_docker_args_can_mount_an_extra_host_directory` | No. Mounting an operator's host dir is the feature under test. |
+| 9 | `tests/ci_restore_ownership.rs:31`, `:76`, `:139-141` | the restore script and workspace dirs | the restore-ownership tests | Not needed. They are retired (below). |
+
+Every source in rows 1 to 8 is a directory the test process creates under
+its temp dir, which a `docker_api` run places under the flowd-created
+scratch root `/workspace/.forge-tmp`. No test binds a path the job did not
+create. So the volume route covers row 7 at best, and the fallback is the
+real choice for rows 1 to 6 and 8:
+
+- flowd creates the scratch root before the job starts and keeps an fd to
+  it.
+- For each bind, the proxy opens the requested path with
+  `openat2(scratch_fd, rel, O_PATH | O_DIRECTORY, RESOLVE_NO_SYMLINKS |
+  RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`. A symlink anywhere in the path
+  fails the open, so a planted link to `/etc` or `$HOME` is refused.
+- dockerd, not flowd, resolves the source, so `/proc/self/fd/<n>` would name
+  dockerd's own fd table. The proxy passes `/proc/<flowd pid>/fd/<n>`
+  instead and holds the fd until the create returns. Whether dockerd's
+  mount code accepts a magic-link source, and resolves it to the opened
+  directory rather than re-walking a path, must be shown by a test before
+  this is relied on. If it does not, binds are refused and rows 1 to 6 and
+  8 stay host-only.
+- Symlinks inside a bound directory are harmless after the mount: the child
+  resolves them in its own mount namespace.
+- A single-file bind (row 6's credential) needs `O_PATH` without
+  `O_DIRECTORY`. Same checks.
+
+## Tests retired or moved
+
+Each one is listed by name in the run summary and in the feature evidence,
+with its reason. None silently disappears.
+
+Retired, because the code they test is removed with root-in-container CI:
+
+- `tests/ci_restore_ownership.rs`: `root_owned_files_under_the_named_paths_are_given_back_to_the_caller`,
+  `the_entrypoint_passwd_file_names_root_and_the_caller`,
+  `the_entrypoint_installs_the_rust_defaults_unless_off_or_a_config_exists`,
+  and nothing else. The file has 4 `docker_available()` sites but only 3
+  tests; the fourth site is the helper's own definition (`:10`). Reason: they test
+  `ci/restore-ownership.sh` and the root entrypoint, which this feature
+  deletes.
+
+Moved out of CI, reported as "needs the root opt-in profile, not run in
+CI": the 5 tests in `crates/flowd/tests/protected_install_container.rs`.
+Reason: they create system users, which needs real root.
+
+## Gaps found after phase 1
+
+- **`docker build` from a test.** `run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd`
+  (`crates/workflow/src/tests/sync.rs:429`, image `dockerfile:ci/Dockerfile`)
+  drives `forge_sandbox::resolve_image`, which runs `docker build`
+  (`crates/sandbox/src/lib.rs:400-425`). `/build` is refused. Options: move
+  the test out of CI with a reason, or let flowd build the image before the
+  job starts and refuse `/build` from the job. Not yet decided.
+- **`dockerfile:` in the nested test.** `exec_tests.rs:1261`
+  (`write_self_bootstrapping_dind_image`) builds a dind image. It belongs
+  to the test that becomes a refusal test, so the build goes with it.
+
 ## Open questions
 
-1. **Refuse or rewrite an unset user.** The criterion says both "refuses
-   user 0 or unset" and "forces a non-root uid". This design refuses 0 and
-   rewrites unset to the job uid, so the four tests above keep working
-   unchanged. Refusing unset instead means editing those tests to pass
-   `--user`.
-2. **Where the image allowlist lives.** Proposed: node config, with the
-   committed file only naming needs. The alternative trusts the committed
-   list, which the job's own author writes.
-3. **The job's own network.** Proposed: a per-run internal network instead of
-   `none`, for `docker_api` runs only. This changes a hardening default for
-   those runs. No egress results. The alternative leaves `none` and drops or
-   rewrites the tests where the test process talks to a child.
-4. **Quotas.** 32 containers, 16 volumes, 8 networks are guesses. A count of
-   peak live objects in one full suite run should replace them in phase 2.
-5. **TTY.** No test allocates a tty today. `resize` stays on the table only
-   if one does.
-6. **Who sets `TMPDIR`.** Proposed: flowd, for `docker_api` runs. The
-   alternative is the committed `ci.env`, which works without code but puts
-   a proxy detail in every project's config.
+1. The bind ruling: refuse all binds, or the `openat2` fallback, per row of
+   "Tests that bind".
+2. The `docker build` test above: move it out, or pre-build in flowd.
+3. Who sets `TMPDIR=/workspace/.forge-tmp`. Proposed: flowd, for
+   `docker_api` runs.
