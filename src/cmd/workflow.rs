@@ -1,12 +1,10 @@
 use crate::*;
-use std::{env, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 fn default_worktree_path(feature_id: &str) -> Option<PathBuf> {
-    let home = env::var_os("HOME")?;
     let repo_root = forge_git::git_repo_root()?;
     let repo_name = std::path::Path::new(&repo_root).file_name()?;
-    let path = PathBuf::from(home)
-        .join("tmp/superfield-worktrees")
+    let path = forge_core::build_cleanup::default_worktrees_root()?
         .join(repo_name)
         .join(format!("wt-{}", feature_id));
     fs::create_dir_all(path.parent()?).ok()?;

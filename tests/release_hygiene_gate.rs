@@ -35,7 +35,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn forgectl(project: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)

@@ -51,7 +51,7 @@ fn scratch(name: &str) -> PathBuf {
 /// 3, and a test that accidentally measured *that* would pass for the wrong
 /// reason.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -186,7 +186,7 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
     let root = scratch("codes");
     let store = root.join("proj.plan");
 
-    let capability = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let capability = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .args(["add-feature", "a", "a problem", "feature/a"])
@@ -205,7 +205,7 @@ fn the_save_codes_do_not_collide_with_the_codes_already_in_use() {
         "a refused command must leave no store behind"
     );
 
-    let caps = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let caps = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .args(["show-capabilities"])
@@ -257,7 +257,7 @@ fn concurrent_mutations_of_one_feature_exit_zero_or_retryable() {
     let children: Vec<(&str, std::process::Child)> = values
         .iter()
         .map(|value| {
-            let child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+            let child = crate::support::forgectl()
                 .arg("--db")
                 .arg(&store)
                 .args(["set-handoff", "x", value])
@@ -347,7 +347,7 @@ fn a_shell_that_ends_with_an_unsaved_mutation_exits_non_zero() {
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("someone-elses-file.txt"), "not a plan\n").unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let mut child = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .arg("shell")

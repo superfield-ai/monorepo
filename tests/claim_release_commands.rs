@@ -43,7 +43,7 @@ fn scratch(name: &str) -> PathBuf {
 /// default store is this project's own live plan, and the ambient agent name
 /// is what these tests are varying.
 fn forgectl_as(cwd: &Path, store: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(cwd)
         .env("HOME", cwd.parent().unwrap())
         .arg("--db")

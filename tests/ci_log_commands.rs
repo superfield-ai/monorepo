@@ -14,7 +14,7 @@
 //! real state directory would delete the operator's real CI logs.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -39,7 +39,7 @@ fn scratch(name: &str) -> PathBuf {
 /// a retention window, a compression flag — cannot reach a command that
 /// deletes files.
 fn forgectl(root: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)

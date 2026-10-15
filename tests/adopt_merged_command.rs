@@ -43,7 +43,7 @@ fn forgectl(
     xdg: Option<&Path>,
     args: &[&str],
 ) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(repo)
         .arg("--db")
         .arg(store)

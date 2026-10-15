@@ -288,7 +288,7 @@ fn release_agent_claims_only_touches_the_named_agent() {
     // (`FORGECTL_AGENT` layers over the harness's own env-clearing, the same
     // way any other forgectl caller names itself).
     let claim_as = |task: &str, agent: &str| -> Output {
-        std::process::Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        crate::support::forgectl()
             .current_dir(&alice.code_dir)
             .arg("--db")
             .arg(&alice.plan_store)

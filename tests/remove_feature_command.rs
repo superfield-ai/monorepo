@@ -56,7 +56,7 @@ fn scratch(name: &str) -> PathBuf {
 /// child process inherits the test binary's directory, and commands that read
 /// the surrounding git tree would otherwise answer about *this* repo.
 fn forgectl(store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(store.parent().expect("a store has a scratch root"))
         .arg("--db")
         .arg(store)

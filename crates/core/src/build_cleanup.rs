@@ -30,8 +30,30 @@
 use std::path::{Path, PathBuf};
 
 /// Where every superfield worktree lives, under `$HOME`.
+///
+/// Panics when `FORGECTL_TEST_REAL_HOME` is set and the answer lies under that
+/// home's worktrees (`tests-never-touch-real-home`): the test harness sets it
+/// to the operator's real home before pointing `HOME` at a scratch one, so a
+/// test path that escaped the scratch home fails loudly instead of sweeping
+/// other people's worktrees.
 pub fn default_worktrees_root() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("tmp/superfield-worktrees"))
+    let root = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("tmp/superfield-worktrees"));
+    if let (Some(root), Some(real)) = (&root, std::env::var_os("FORGECTL_TEST_REAL_HOME")) {
+        refuse_real_worktrees(root, Path::new(&real));
+    }
+    root
+}
+
+/// The guard behind [`default_worktrees_root`], on its own for the test.
+pub fn refuse_real_worktrees(root: &Path, real_home: &Path) {
+    if root.starts_with(real_home.join("tmp/superfield-worktrees")) {
+        panic!(
+            "tests-never-touch-real-home: a test resolved the real worktrees root {} \
+             (FORGECTL_TEST_REAL_HOME={}); run it under the scratch HOME",
+            root.display(),
+            real_home.display()
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

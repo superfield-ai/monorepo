@@ -46,7 +46,7 @@ fn sh(dir: &Path, script: &str) {
 /// and a capability refusal standing in for the behaviour under test is
 /// exactly the false green this file exists to avoid.
 fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -80,7 +80,7 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
 /// tick here exits 1 while still printing the selection this file is about.
 /// Asserting success would test the fixture, not the report.
 fn forgectl_any_status(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(dir)
         .arg("--db")
         .arg(store)

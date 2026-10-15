@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -65,7 +65,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
 }
 
 fn run_caps(root: &Path, caps: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(root.join("work"))
         .arg("--db")
         .arg(root.join("store.plan"))

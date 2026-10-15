@@ -1,8 +1,8 @@
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 fn forgectl(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .args(args)
         .output()
         .expect("run forgectl")
@@ -37,7 +37,7 @@ fn normal_help_has_no_compatibility_surface() {
 
 #[test]
 fn shell_dispatches_before_clap() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let mut child = crate::support::forgectl()
         .arg("shell")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

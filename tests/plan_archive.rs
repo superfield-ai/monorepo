@@ -48,7 +48,7 @@ fn scratch(name: &str) -> PathBuf {
 /// under the system temp directory — no checkout this suite can dirty — so the
 /// question no longer has an answer that varies.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -75,7 +75,7 @@ fn beside(store: &Path) -> &Path {
 /// command that puts work back into the selectable set is visibly the one
 /// that needs the capability.
 fn forgectl_replan(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -165,7 +165,7 @@ fn forgectl_gate(store: &Path, args: &[&str]) -> Output {
         format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(beside(store))
         .arg("--db")
         .arg(store)
@@ -884,7 +884,7 @@ fn ensure_worktree_reads_an_archived_features_real_branch_name() {
     ok(&store, &["set-status", "dropped", "wontfix"]);
     assert!(archived_feature(&store).is_file());
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&code)
         .arg("--db")
         .arg(&store)

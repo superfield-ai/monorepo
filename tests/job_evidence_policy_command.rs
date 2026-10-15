@@ -4,7 +4,7 @@
 //! configuration or talks to a running flowd.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!("forge-jepc-{name}-{}", std::process::id()));
@@ -14,7 +14,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn forgectl(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(root)
         .arg("--db")
         .arg(root.join("proj.plan"))

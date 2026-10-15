@@ -113,7 +113,7 @@ fn export_command_carries_claim_verdicts_and_active_membership() {
     db.add_feature(make_feature("unclaimed"));
     db.save(&path).unwrap();
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .args(["--db", path.to_str().unwrap(), "export"])
         .output()
         .unwrap();
