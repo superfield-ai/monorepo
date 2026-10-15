@@ -1962,3 +1962,31 @@ fn a_disconnecting_run_client_is_not_cancelled_the_run_completes() {
         "the completed run's response write must fail by the closed connection, got: {err:?}"
     );
 }
+
+/// `flowd-custody-compat-and-job-driver`: `slot_claim` rides beside the
+/// `run_step` fields, so both directions of a version skew still parse.
+/// A new client's frame (with the key) parses as a `RunStepRequest`, which
+/// is what an older flowd does with it; an old client's frame (without it)
+/// yields no claim here, so it gets no custody and runs as before.
+#[test]
+fn a_slot_claim_is_ignored_by_the_request_parse_and_absent_means_no_claim() {
+    let base = serde_json::json!({
+        "protocol": forge_core::bound::wire::PROTOCOL_VERSION, "kind": "run_step",
+        "step_id": "gates", "capabilities": [], "sandbox": null, "commands": [],
+        "workdir": "", "env": [], "run_id": "r", "sha": "s"
+    });
+    let mut with_claim = base.clone();
+    with_claim[forge_core::slot_custody::SLOT_CLAIM_KEY] =
+        serde_json::Value::String("/x/slots/slot-0".to_string());
+    let new_frame = serde_json::to_vec(&with_claim).unwrap();
+    let old_frame = serde_json::to_vec(&base).unwrap();
+
+    serde_json::from_slice::<RunStepRequest>(&new_frame)
+        .expect("a request carrying slot_claim must still parse as a run_step");
+    assert_eq!(
+        slot_claim(&new_frame),
+        Some(std::path::PathBuf::from("/x/slots/slot-0"))
+    );
+    serde_json::from_slice::<RunStepRequest>(&old_frame).unwrap();
+    assert_eq!(slot_claim(&old_frame), None);
+}
