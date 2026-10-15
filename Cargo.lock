@@ -508,6 +508,7 @@ version = "0.3.0"
 dependencies = [
  "forge-flow-model",
  "forge-flowd-protocol",
+ "forge-git",
  "libc",
  "ring",
  "serde",

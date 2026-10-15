@@ -404,6 +404,11 @@ pub struct CheckoutPartition {
     pub checkout: PathBuf,
     /// Whether that checkout still exists on this host.
     pub checkout_exists: bool,
+    /// `superfield-build-cleanup`: the checkout exists but its branch is
+    /// merged into trunk, so the partition serves finished work and may go
+    /// like a dead checkout's. `false` as listed; [`mark_merged`] fills it
+    /// from a caller-supplied answer (forge-core spawns no git).
+    pub checkout_merged: bool,
     /// Allocated bytes under the partition.
     pub bytes: u64,
     /// Seconds since the marker was last written (the last use).
@@ -433,6 +438,7 @@ pub fn checkout_partitions(cache_root: &Path, now_secs: u64) -> Vec<CheckoutPart
                     .display()
                     .to_string(),
                 checkout_exists: checkout.exists(),
+                checkout_merged: false,
                 bytes: dir_bytes(&dir),
                 idle_secs,
                 checkout,
@@ -519,15 +525,34 @@ pub fn unmarked_partitions(cache_root: &Path) -> Vec<UnmarkedPartition> {
     out
 }
 
-/// The partitions `forgectl ci prune` may take: the checkout is gone, or the
-/// partition has not been used for at least `idle_at_least` seconds.
+/// Fill [`CheckoutPartition::checkout_merged`] for every partition whose
+/// checkout exists, from `merged` (forgectl passes a `forge_git` query).
+pub fn mark_merged(
+    mut parts: Vec<CheckoutPartition>,
+    merged: &dyn Fn(&Path) -> bool,
+) -> Vec<CheckoutPartition> {
+    for p in &mut parts {
+        p.checkout_merged = p.checkout_exists && merged(&p.checkout);
+    }
+    parts
+}
+
+/// Whether the partition serves finished work: its checkout is gone, or its
+/// checkout's branch is merged into trunk.
+pub fn partition_is_dead(p: &CheckoutPartition) -> bool {
+    !p.checkout_exists || p.checkout_merged
+}
+
+/// The partitions `forgectl ci prune` may take: the checkout is gone or its
+/// branch merged, or the partition has not been used for at least
+/// `idle_at_least` seconds.
 pub fn reclaimable_partitions(
     parts: &[CheckoutPartition],
     idle_at_least: Option<u64>,
 ) -> Vec<&CheckoutPartition> {
     parts
         .iter()
-        .filter(|p| !p.checkout_exists || idle_at_least.is_some_and(|idle| p.idle_secs >= idle))
+        .filter(|p| partition_is_dead(p) || idle_at_least.is_some_and(|idle| p.idle_secs >= idle))
         .collect()
 }
 

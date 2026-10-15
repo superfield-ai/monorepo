@@ -429,6 +429,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             &free,
             now_secs(),
             forge_core::cache_budget::IN_USE_GUARD_SECS,
+            &forge_git::merged_into_trunk,
         ) {
             Ok(outcome) => outcome,
             Err((why, outcome)) => {

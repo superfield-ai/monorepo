@@ -2,6 +2,7 @@ pub mod access;
 pub mod adopt;
 pub mod barrier;
 pub mod bound;
+pub mod build_cleanup;
 pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;

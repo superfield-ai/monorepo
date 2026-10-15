@@ -85,6 +85,7 @@ fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
         now,
         forge_core::cache_budget::IN_USE_GUARD_SECS,
         released_worktree.map(std::path::Path::new),
+        &forge_git::merged_into_trunk,
     );
     if !gone.is_empty() {
         let bytes: u64 = gone.iter().map(|e| e.bytes).sum();
@@ -96,6 +97,30 @@ fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
     }
     for why in failed {
         eprintln!("cache: {why}");
+    }
+    sweep_worktree_targets();
+}
+
+/// `superfield-build-cleanup`: a merge or a worktree removal is when a
+/// worktree's build output becomes garbage. Delete the `target/` of every
+/// superfield worktree, in any repo, whose branch is merged or whose worktree
+/// is removed; a live, unmerged worktree is never touched.
+pub(crate) fn sweep_worktree_targets() {
+    let Some(root) = forge_core::build_cleanup::default_worktrees_root() else {
+        return;
+    };
+    // Only a repository that keeps its worktrees under that root sweeps it:
+    // a scratch repository (a test fixture, say) must not reach into the
+    // operator's real worktrees as a side effect of its own merge.
+    let ours = forge_git::git_repo_root()
+        .and_then(|r| std::path::Path::new(&r).file_name().map(|n| root.join(n)))
+        .is_some_and(|d| d.is_dir());
+    if !ours {
+        return;
+    }
+    let (lines, _) = forge_core::build_cleanup::sweep(&root, false, &crate::classify_checkout);
+    for line in lines {
+        println!("build-cleanup:{line}");
     }
 }
 

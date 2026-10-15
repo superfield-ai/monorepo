@@ -1020,6 +1020,73 @@ fn sweep_dead_scratch_dirs_1e26de7f() {
     }
 }
 
+/// `superfield-build-cleanup`: how the branch checked out at `dir` reaches
+/// trunk. Read-only git queries; the decision of what to delete stays in
+/// `forge_core::build_cleanup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrunkReach {
+    /// The head is in trunk through a merge commit (not on trunk's
+    /// first-parent line): merged.
+    MergeCommit,
+    /// The head is on trunk's first-parent line: a fresh branch, or a
+    /// fast-forward merge, which git cannot tell apart.
+    FirstParent { branch: String },
+    /// Anything else: commits trunk lacks, trunk itself, a detached head, no
+    /// trunk found, or a git error.
+    NotReached,
+}
+
+/// Whether the branch checked out at `dir` is merged into trunk with a merge
+/// commit ([`TrunkReach::MergeCommit`]).
+pub fn merged_into_trunk(dir: &std::path::Path) -> bool {
+    trunk_reach(dir) == TrunkReach::MergeCommit
+}
+
+/// Classify the branch checked out at `dir` against its repository's trunk:
+/// what `origin/HEAD` names, else a local `main`, else `master`.
+pub fn trunk_reach(dir: &std::path::Path) -> TrunkReach {
+    let Some(d) = dir.to_str() else {
+        return TrunkReach::NotReached;
+    };
+    let git = |args: &[&str]| -> Option<String> {
+        let r = run_in("git", args, Some(d));
+        r.exit_ok.then(|| r.stdout.trim().to_string())
+    };
+    let has_branch =
+        |b: &str| git(&["rev-parse", "-q", "--verify", &format!("refs/heads/{b}")]).is_some();
+    let Some(branch) = git(&["symbolic-ref", "-q", "--short", "HEAD"]) else {
+        return TrunkReach::NotReached; // detached
+    };
+    let from_origin = git(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+        .and_then(|r| r.strip_prefix("origin/").map(str::to_string))
+        .filter(|b| has_branch(b));
+    let Some(trunk) = from_origin.or_else(|| {
+        ["main", "master"]
+            .into_iter()
+            .find(|b| has_branch(b))
+            .map(str::to_string)
+    }) else {
+        return TrunkReach::NotReached;
+    };
+    if branch == trunk {
+        return TrunkReach::NotReached;
+    }
+    let Some(head) = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"]) else {
+        return TrunkReach::NotReached;
+    };
+    if git(&["merge-base", "--is-ancestor", &head, &trunk]).is_none() {
+        return TrunkReach::NotReached;
+    }
+    let Some(first_parent) = git(&["rev-list", "--first-parent", &trunk]) else {
+        return TrunkReach::NotReached;
+    };
+    if first_parent.lines().any(|sha| sha == head) {
+        TrunkReach::FirstParent { branch }
+    } else {
+        TrunkReach::MergeCommit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,5 +1730,88 @@ mod conditional_push_tests {
             classify_destination(None, "n", "o"),
             DestinationState::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod trunk_reach_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "git {args:?}: {st:?}");
+    }
+
+    fn commit(dir: &Path, file: &str) {
+        std::fs::write(dir.join(file), file).unwrap();
+        git(dir, &["add", file]);
+        git(dir, &["commit", "-q", "-m", file]);
+    }
+
+    /// `superfield-build-cleanup`: the real git queries against real
+    /// worktrees — a merge-commit-merged branch, a live branch, a fresh
+    /// branch on trunk's first-parent line, and trunk itself.
+    #[test]
+    fn trunk_reach_tells_merged_live_and_first_parent_branches_apart() {
+        // Under this crate's build tree in $HOME, not the system temp dir.
+        let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-scratch")
+            .join(format!("trunk-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a");
+        let add = |name: &str| {
+            let p = repo.parent().unwrap().join(name);
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    name,
+                    p.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            p
+        };
+        let merged = add("merged");
+        commit(&merged, "m");
+        let live = add("live");
+        commit(&live, "l");
+        let fresh = add("fresh");
+        git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "merged"]);
+        commit(&repo, "b");
+
+        assert_eq!(trunk_reach(&merged), TrunkReach::MergeCommit);
+        assert!(merged_into_trunk(&merged));
+        assert_eq!(trunk_reach(&live), TrunkReach::NotReached);
+        assert!(!merged_into_trunk(&live));
+        assert_eq!(
+            trunk_reach(&fresh),
+            TrunkReach::FirstParent {
+                branch: "fresh".into()
+            }
+        );
+        assert!(!merged_into_trunk(&fresh));
+        assert_eq!(trunk_reach(&repo), TrunkReach::NotReached, "trunk itself");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
