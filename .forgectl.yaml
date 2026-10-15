@@ -10,7 +10,10 @@ ci:
   # restores a library whose inputs are unchanged from the shared store at
   # /var/cache/forge-rustc instead of compiling it. The run's own hit and miss
   # counts are printed at the end into the run log.
-  command: 'cargo fetch --locked && cargo build --locked --target-dir /tmp/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/tmp/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/tmp/forge-rustc-events.log && cargo test --workspace --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && ci/write-test-report.sh && /tmp/forge-rustc-wrapper/debug/forge-rustc-cache stats'
+  # `ctl-remove-gh-actions`: this is the only CI. `--locked` and `cargo audit`
+  # came from the retired .github/workflows/ci.yml; its plugin-version check is
+  # tests/plugin_version_check.rs::this_repository_satisfies_the_invariant.
+  command: 'cargo fetch --locked && cargo build --locked --target-dir /tmp/forge-rustc-wrapper -p forge-rustc-cache && export RUSTC_WRAPPER=/tmp/forge-rustc-wrapper/debug/forge-rustc-cache FORGE_RUSTC_CACHE_DIR=/var/cache/forge-rustc FORGE_RUSTC_CACHE_EVENTS=/tmp/forge-rustc-events.log && cargo test --workspace --locked --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo audit && ci/write-test-report.sh && /tmp/forge-rustc-wrapper/debug/forge-rustc-cache stats'
   # `ci-docs-only-profile`: a change touching only docs/** runs this instead
   # of `command`: the formatter check plus every test that reads docs/ — for
   # forgectl the `docs` test executable (tests/docs_tests.rs,

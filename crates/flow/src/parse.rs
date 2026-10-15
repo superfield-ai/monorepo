@@ -1284,8 +1284,11 @@ mod tests {
 
     #[test]
     fn the_repository_ci_file_is_a_forgectl_flow_without_marketplace_actions() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+        // A fixture, not a live workflow: the repository's former
+        // .github/workflows/ci.yml, kept unchanged after `ctl-remove-gh-actions`
+        // so the parser keeps proving it reads a real workflow file.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/convert_fixtures/ok/github_actions_ci.yml");
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
             !raw.contains("uses:"),
