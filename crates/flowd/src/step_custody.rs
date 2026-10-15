@@ -66,19 +66,21 @@ fn reservation(slot_file: &Path) -> (u64, u64, u64) {
 
 /// Take custody of the slot `client_pid` holds for `request`. `None` when
 /// there is nothing to take (pid 0, no slot file open) or it could not be
-/// written. A client holding several slots (one process driving parallel
-/// jobs) is matched to the first one no live record names yet, so the count
-/// stays exact even where the pairing is arbitrary.
+/// written, or when the client holds more than one slot and which is this
+/// run's cannot be told.
 pub fn take_for_client(client_pid: u32, request: &RunStepRequest) -> Option<Custody> {
     if client_pid == 0 {
         return None;
     }
+    // Exact pairing or none. A process holding several slots (a test binary
+    // running flowd in-process beside parallel tests, one process driving
+    // parallel jobs) gives no way to tell which slot is this run's, and a
+    // guess puts custody on another run's slot: that run then finds its own
+    // slot held after it finished and is refused busy
+    // (`flowd-custody-release-before-reply`). Such a step runs uncounted by
+    // custody, as before custody existed.
     let slots = client_slots(client_pid);
-    let (dir, index) = slots.into_iter().find(|(dir, index)| {
-        !slot_custody::live(dir)
-            .iter()
-            .any(|r| r.slot == *index && r.client_pid == client_pid)
-    })?;
+    let [(dir, index)] = <[(PathBuf, usize); 1]>::try_from(slots).ok()?;
     let (cpu_millicores, memory_bytes, disk_bytes) =
         reservation(&dir.join(format!("slot-{index}")));
     let record = CustodyRecord {
@@ -125,5 +127,51 @@ mod tests {
         assert!(!found.contains(&(dir.clone(), 4)), "{found:?}");
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn request() -> RunStepRequest {
+        serde_json::from_value(serde_json::json!({
+            "protocol": 1, "kind": "run_step", "step_id": "gates",
+            "capabilities": [], "sandbox": null, "commands": [], "workdir": "",
+            "env": [], "run_id": "run-a", "sha": "abc"
+        }))
+        .unwrap()
+    }
+
+    /// `flowd-custody-release-before-reply`: one process holding the slots
+    /// of two runs (the in-process test flowd beside parallel tests) must
+    /// not have custody put on the other run's slot, or that run, once its
+    /// own step has returned and its slot is dropped, is refused busy on a
+    /// 1-slot node. Deterministic: no container, no wait, no sleep.
+    #[test]
+    fn a_client_holding_two_slots_takes_no_custody_so_the_other_run_is_never_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "flowd-step-custody-two-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        // Sorted first, so a guess would pick it.
+        let other = base.join("a-other-run");
+        let mine = base.join("b-this-run");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        let other_slot = std::fs::File::create(other.join("slot-0")).unwrap();
+        other_slot.lock().unwrap();
+        let my_slot = std::fs::File::create(mine.join("slot-0")).unwrap();
+        my_slot.lock().unwrap();
+
+        let custody = take_for_client(std::process::id(), &request());
+        // The other run finishes and lets its slot go, while this run's
+        // step is still in flight.
+        drop(other_slot);
+        let other_live = slot_custody::live(&other);
+        drop(custody);
+        drop(my_slot);
+        assert!(
+            other_live.is_empty(),
+            "custody landed on another run's slot, which would refuse its next run: {other_live:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
