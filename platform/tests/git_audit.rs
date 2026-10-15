@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{SharedPg, DATABASE, USER};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
@@ -44,7 +44,7 @@ impl Drop for Dir {
 }
 
 /// The role the Platform server itself connects as: `PLATFORM_DB_USER`.
-fn app_role(pg: &SharedPg, db: &str) -> Connection {
+fn app_role(pg: &TestPg, db: &str) -> Connection {
     Connection::connect(&ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -84,7 +84,7 @@ impl Drop for Api {
     }
 }
 
-fn start_api(pg: &SharedPg, db: &str) -> Api {
+fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let platform = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
@@ -257,7 +257,7 @@ struct Row {
 }
 
 /// The Git audit rows for `resource_id`, oldest first. Each row's time is set by the database's clock.
-fn rows(pg: &SharedPg, db: &str, resource_id: &str) -> Vec<Row> {
+fn rows(pg: &TestPg, db: &str, resource_id: &str) -> Vec<Row> {
     app_role(pg, db)
         .query(
             "select action, actor_id, actor_kind, resource_id, result, detail::text from audit_log
@@ -287,9 +287,9 @@ fn actions(rows: &[Row]) -> Vec<&str> {
 
 #[test]
 fn a_push_and_a_fetch_each_leave_a_record_the_app_role_cannot_change() {
-    let pg = melt_runtime::testpg::shared();
+    let pg = melt_runtime::testpg::start();
     let db = "git_audit_records";
-    let api = start_api(pg, db);
+    let api = start_api(&pg, db);
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(&api, &ccsd, &home, "a");
@@ -305,7 +305,7 @@ fn a_push_and_a_fetch_each_leave_a_record_the_app_role_cannot_change() {
         &["clone", "-q", &url, home.0.join("clone").to_str().unwrap()],
     );
 
-    let rows = rows(pg, db, &repo);
+    let rows = rows(&pg, db, &repo);
     assert_eq!(
         actions(&rows),
         [
@@ -349,7 +349,7 @@ fn a_push_and_a_fetch_each_leave_a_record_the_app_role_cannot_change() {
     let next = commit_more(&local, "second");
     let out = push(&a.token, &local, &url);
     assert!(out.status.success(), "{out:?}");
-    let all = self::rows(pg, db, &repo);
+    let all = self::rows(&pg, db, &repo);
     let last = &all.last().unwrap().detail;
     assert_eq!(
         last["refs"],
@@ -357,7 +357,7 @@ fn a_push_and_a_fetch_each_leave_a_record_the_app_role_cannot_change() {
     );
 
     // The role the server runs as cannot change, delete, or truncate a row.
-    let mut c = app_role(pg, db);
+    let mut c = app_role(&pg, db);
     for sql in [
         "update audit_log set actor_id = 'someone-else'",
         "update audit_log set detail = null where action = 'git.push'",
@@ -372,7 +372,7 @@ fn a_push_and_a_fetch_each_leave_a_record_the_app_role_cannot_change() {
         assert_eq!(err.sqlstate(), Some("42501"), "{sql}: {err}");
     }
     assert_eq!(
-        self::rows(pg, db, &repo).len(),
+        self::rows(&pg, db, &repo).len(),
         all.len(),
         "the log is intact"
     );
@@ -380,9 +380,9 @@ fn a_push_and_a_fetch_each_leave_a_record_the_app_role_cannot_change() {
 
 #[test]
 fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
-    let pg = melt_runtime::testpg::shared();
+    let pg = melt_runtime::testpg::start();
     let db = "git_audit_failures";
-    let api = start_api(pg, db);
+    let api = start_api(&pg, db);
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(&api, &ccsd, &home, "a");
@@ -397,7 +397,7 @@ fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
     let theirs = home.0.join("theirs");
     commit_new(&theirs, "from b");
     assert!(!push(&b.token, &theirs, &url).status.success());
-    let refused = rows(pg, db, &repo).pop().unwrap();
+    let refused = rows(&pg, db, &repo).pop().unwrap();
     assert_eq!(refused.action, "git.push");
     assert_eq!(refused.result, "denied");
     assert_eq!(refused.actor_id, format!("agent:{}", b.agent_id));
@@ -411,7 +411,7 @@ fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     let second = commit_more(&local, "second");
     assert!(!push(&a.token, &local, &url).status.success());
-    let all = rows(pg, db, &repo);
+    let all = rows(&pg, db, &repo);
     let failed = &all.last().unwrap();
     assert_eq!(failed.action, "git.push");
     assert_eq!(failed.result, "allowed");
@@ -427,7 +427,7 @@ fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
 
     // The audit store refuses the push's outcome row. The push has run, but it does not report success. Its
     // attempt row stands with no outcome row, which reads as unknown.
-    let mut c = app_role(pg, db);
+    let mut c = app_role(&pg, db);
     c.batch_execute(
         "create function refuse_audit() returns trigger language plpgsql as $$
          begin raise exception 'audit store down'; end $$;
@@ -435,13 +435,13 @@ fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
              when (new.action = 'git.push') execute function refuse_audit();",
     )
     .unwrap();
-    let before = rows(pg, db, &repo).len();
+    let before = rows(&pg, db, &repo).len();
     let out = push(&a.token, &local, &url);
     assert!(
         !out.status.success(),
         "a push whose outcome was not recorded reported success"
     );
-    let after = rows(pg, db, &repo);
+    let after = rows(&pg, db, &repo);
     assert_eq!(actions(&after[before..]), ["git.push.attempt"]);
     assert_eq!(after[before].detail["refs"][0]["new"], second.as_str());
     c.batch_execute("drop trigger refuse_push on audit_log")
@@ -462,14 +462,14 @@ fn a_refused_push_a_failed_push_and_a_lost_record_are_never_success() {
     c.batch_execute("drop trigger refuse_fetch on audit_log")
         .unwrap();
     assert_eq!(
-        rows(pg, db, &repo).len(),
+        rows(&pg, db, &repo).len(),
         after.len(),
         "the refused fetch left no row"
     );
 }
 
 /// One `edge.refused` row: actor, resource, result, and detail.
-fn edge_rows(pg: &SharedPg, db: &str) -> Vec<(String, String, String, String, serde_json::Value)> {
+fn edge_rows(pg: &TestPg, db: &str) -> Vec<(String, String, String, String, serde_json::Value)> {
     app_role(pg, db)
         .query(
             "select actor_id, resource_type, resource_id, result, detail::text from audit_log
@@ -494,9 +494,9 @@ fn edge_rows(pg: &SharedPg, db: &str) -> Vec<(String, String, String, String, se
 
 #[test]
 fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
-    let pg = melt_runtime::testpg::shared();
+    let pg = melt_runtime::testpg::start();
     let db = "git_audit_edge";
-    let api = start_api(pg, db);
+    let api = start_api(&pg, db);
     let mint = |scopes: &str| {
         let body = format!(r#"{{"sub":"reader","scopes":{scopes}}}"#);
         let (status, reply) = http(api.port, "POST", "/v1/tokens", Some(TOKEN), &body);
@@ -526,7 +526,7 @@ fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
     let (status, _) = http(api.port, "POST", "/v1/tokens", Some("wrong"), "{}");
     assert_eq!(status, 401);
 
-    let rows = edge_rows(pg, db);
+    let rows = edge_rows(&pg, db);
     assert_eq!(rows.len(), 4, "{rows:#?}");
     let (actor, kind, id, result, d) = &rows[0];
     assert_eq!(
@@ -553,7 +553,7 @@ fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
     assert_eq!(rows[3].4["reason"], "bootstrap_token_required");
 
     // The audit store refuses the row. The refusal still answers, and soon.
-    let mut c = app_role(pg, db);
+    let mut c = app_role(&pg, db);
     c.batch_execute(
         "create function refuse_audit() returns trigger language plpgsql as $$
          begin raise exception 'audit store down'; end $$;
@@ -569,5 +569,5 @@ fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(edge_rows(pg, db).len(), 4, "the failed write left no row");
+    assert_eq!(edge_rows(&pg, db).len(), 4, "the failed write left no row");
 }

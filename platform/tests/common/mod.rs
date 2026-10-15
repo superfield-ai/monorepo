@@ -20,35 +20,6 @@ use std::time::Duration;
 
 const READY: &str = "platform development server listening on ";
 
-/// A fresh database of this test binary's shared Postgres, copied from a template that `platform seed` filled once.
-/// A test that needs the cluster itself (roles, TLS, a restart) calls `melt_runtime::testpg::start` instead.
-pub fn seeded_db() -> melt_runtime::testpg::TestDb {
-    let pg = melt_runtime::testpg::shared();
-    pg.database_from("platform-seed-by-binary", |c| {
-        let name = c.query("select current_database()", &[]).unwrap().rows[0][0]
-            .clone()
-            .unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_superfield-platform"))
-            .arg("seed")
-            .env("PLATFORM_DB_HOST", pg.host)
-            .env("PLATFORM_DB_PORT", pg.port.to_string())
-            .env("PLATFORM_DB_USER", melt_runtime::testpg::USER)
-            .env("PLATFORM_DB_PASSWORD", &pg.password)
-            .env("PLATFORM_DB_NAME", name)
-            .env(
-                "PLATFORM_DB_TIMEOUT_SECS",
-                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
-            )
-            .output()
-            .expect("run platform seed");
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    })
-}
-
 /// Set `PLATFORM_BIND=127.0.0.1:0`, spawn `cmd`, and wait for the ready line. Returns the child and its
 /// port. Panics when the server exits or stays silent for 30 seconds. The caller's other settings stay.
 pub fn spawn_ready(cmd: &mut Command) -> (Child, u16) {

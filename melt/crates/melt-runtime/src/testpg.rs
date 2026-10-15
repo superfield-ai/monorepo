@@ -670,6 +670,27 @@ impl SharedPg {
         Connection::connect(&self.options(DATABASE)).expect("connect to the shared test cluster")
     }
 
+    /// Roles belong to the cluster, not to a database. A test that creates one (the platform seed does, and so does
+    /// melt-data's InitPlan) changes what every other test on the cluster sees: a password, LOGIN, a membership. Such a
+    /// test needs a cluster of its own, so a shared cluster refuses to hand out databases once it holds any role.
+    fn refuse_cluster_wide_roles(&self) {
+        let rows = self
+            .admin()
+            .query(
+                "select rolname from pg_roles where rolname !~ '^pg_' and rolname <> $1 order by 1",
+                &[Some(USER)],
+            )
+            .expect("list the roles of the shared test cluster");
+        let names: Vec<String> = rows.rows.iter().filter_map(|r| r[0].clone()).collect();
+        assert!(
+            names.is_empty(),
+            "the shared test cluster holds roles ({}). Roles are cluster-wide, so a test that creates one changes what \
+             every other test on the cluster sees. A test that runs the platform seed or InitPlan needs its own \
+             cluster: call testpg::start() instead of testpg::shared().",
+            names.join(", ")
+        );
+    }
+
     fn unique_name(&self, stem: &str) -> String {
         let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         format!("{stem}_{}_{n}", std::process::id())
@@ -704,6 +725,7 @@ impl SharedPg {
     }
 
     fn database_from_template_name(&'static self, template: &str, stem: &str) -> TestDb {
+        self.refuse_cluster_wide_roles();
         let name = self.unique_name(stem);
         // Copies of one template go one at a time: Postgres locks the template while it copies it.
         let _one = self.templates.lock().unwrap_or_else(|p| p.into_inner());

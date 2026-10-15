@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{SharedPg, DATABASE, USER};
+use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ impl Drop for Dir {
     }
 }
 
-fn opts(pg: &SharedPg, db: &str) -> ConnectOptions {
+fn opts(pg: &TestPg, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -75,7 +75,7 @@ impl Drop for Api {
     }
 }
 
-fn start_api(pg: &SharedPg, db: &str) -> Api {
+fn start_api(pg: &TestPg, db: &str) -> Api {
     let dir = Dir::new("api");
     let platform = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_superfield-platform"));
@@ -319,7 +319,7 @@ fn assert_hidden(api: &Api, token: &str, owner: &str, name: &str) {
     }
 }
 
-fn repo_count(pg: &SharedPg, db: &str, owner: &str) -> usize {
+fn repo_count(pg: &TestPg, db: &str, owner: &str) -> usize {
     Connection::connect(&opts(pg, db))
         .unwrap()
         .query(
@@ -336,9 +336,9 @@ fn repo_count(pg: &SharedPg, db: &str, owner: &str) -> usize {
 
 #[test]
 fn two_tenants_reach_only_their_own_repositories() {
-    let pg = melt_runtime::testpg::shared();
+    let pg = melt_runtime::testpg::start();
     let db = "tenants_two";
-    let api = start_api(pg, db);
+    let api = start_api(&pg, db);
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(&api, &ccsd, &home, "a");
@@ -374,7 +374,7 @@ fn two_tenants_reach_only_their_own_repositories() {
     let (status, fresh) = create(&api, &a.token, Some(&b.tenant), "fresh");
     assert_eq!(status, 404, "{fresh}");
     assert_eq!(taken, fresh, "a cross-tenant create reveals nothing");
-    assert_eq!(repo_count(pg, db, &b.tenant), 1);
+    assert_eq!(repo_count(&pg, db, &b.tenant), 1);
     // An owner that is no tenant at all answers the same.
     let (_, nobody) = create(
         &api,
@@ -474,13 +474,13 @@ fn two_tenants_reach_only_their_own_repositories() {
     assert_hidden(&api, &a.token, "acme", "dev");
     let (status, _) = create(&api, &a.token, Some("acme"), "other");
     assert_eq!(status, 404);
-    assert_eq!(repo_count(pg, db, &a.tenant), 1);
+    assert_eq!(repo_count(&pg, db, &a.tenant), 1);
 }
 
 #[test]
 fn recovery_keeps_the_tenant_and_its_repositories() {
-    let pg = melt_runtime::testpg::shared();
-    let api = start_api(pg, "tenants_recover");
+    let pg = melt_runtime::testpg::start();
+    let api = start_api(&pg, "tenants_recover");
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(&api, &ccsd, &home, "a");
@@ -537,16 +537,16 @@ fn recovery_keeps_the_tenant_and_its_repositories() {
 
 #[test]
 fn an_agent_without_a_tenant_reaches_nothing_until_its_next_session_gives_it_one() {
-    let pg = melt_runtime::testpg::shared();
+    let pg = melt_runtime::testpg::start();
     let db = "tenants_legacy";
-    let api = start_api(pg, db);
+    let api = start_api(&pg, db);
     let ccsd = Ccsd::start();
     let home = Dir::new("home");
     let a = enroll(&api, &ccsd, &home, "a");
     assert_eq!(create(&api, &a.token, None, "app").0, 201);
 
     // An agent enrolled before tenants existed has none.
-    Connection::connect(&opts(pg, db))
+    Connection::connect(&opts(&pg, db))
         .unwrap()
         .batch_execute(&format!(
             "update agents set tenant_id = null where agent_id = '{}'",
