@@ -2,6 +2,10 @@
 //! container armed with a short deadline, no flowd anywhere, stopped and
 //! removed by the watchdog alone, with detect and confirm times recorded.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

@@ -16,6 +16,10 @@
 //! No Docker and no live model needed, so unlike `e2e_opencode.rs` this runs
 //! in plain `cargo test --workspace`.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 

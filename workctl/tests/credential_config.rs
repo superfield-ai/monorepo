@@ -7,6 +7,10 @@
 //! Every scenario runs the child with its own `HOME`, `XDG_CONFIG_HOME` and
 //! `CLAUDE_CONFIG_DIR`, so nothing here reads the operator's real login.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

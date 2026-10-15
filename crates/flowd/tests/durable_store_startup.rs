@@ -5,6 +5,10 @@
 //! The unopenable root is a path whose parent is a regular file, which no
 //! uid can create, root included. Needs no docker: the refusal comes first.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

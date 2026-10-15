@@ -1,3 +1,7 @@
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 // End-to-end v2 execution-attempt tests over the real gRPC wire
 // (flowd-v2-execution-attempts-provenance): a real flowd service with a real
 // `forge_flowd::execution::AttemptEngine` behind it, a real scratch git

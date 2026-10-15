@@ -3,6 +3,10 @@
 //! between them and asserts one effective publication, no lost follow-up work,
 //! and no publication after a durable cancellation fence.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use contextctl::freshness::{DependencyCertificate, HeadDependency};
 use contextctl::schema::{Identifier, NamespaceId};
 use contextctl::store::*;

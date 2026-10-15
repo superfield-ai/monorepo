@@ -2,6 +2,10 @@
 //! `admissions/<op>.json` write is the commit point, and every index is
 //! rebuilt from it on reopen.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::durable::{
     arm_fault, disarm_faults, sha256_digest, AdmissionRecord, FaultKind, FaultPoint,
     StoredCredentialVersion, StoredIdempotencyRecord, StoredOneAction, StoredOperationRecord,

@@ -21,6 +21,10 @@
 //! mutex primitive and speaks the real wire protocol, documented fully in
 //! its own module doc comment.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_ci::lazy_spawn::ensure_flowd_reachable;
 use forge_core::bound::{self, BoundError, RunStepArgs};
 use forge_core::SandboxConfig;

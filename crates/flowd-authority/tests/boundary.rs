@@ -9,6 +9,10 @@
 //! Checked from the crates' own `Cargo.toml` so the rule holds without a
 //! resolved lockfile.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 
 fn crates_dir() -> PathBuf {

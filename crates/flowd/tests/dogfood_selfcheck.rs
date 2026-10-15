@@ -22,6 +22,10 @@
 //! config — the one thing standing between "auto-spawn mechanism works" and
 //! "dogfooding this repo's own flowd actually works".
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

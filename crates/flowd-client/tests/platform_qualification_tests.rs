@@ -7,6 +7,10 @@
 //! - Service launcher policies: external authorities and writable binaries never auto-spawned.
 //! - Support matrix evaluation and deployment verification reporting.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, ContainerBridgeProvisioner, DeploymentChecks,
     DeploymentProfile, DeploymentVerifier, EndpointError, FlowdClient, FlowdClientConfig,

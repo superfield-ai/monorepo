@@ -1,3 +1,7 @@
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd::execution::{AttemptEngine, StepRun, StepRunner};
 use forge_flowd_client::{
     BeginExecutionOptions, ClientError, FlowdClient, FlowdClientConfig, GrpcFlowdClient,

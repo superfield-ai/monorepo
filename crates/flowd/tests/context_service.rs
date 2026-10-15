@@ -5,6 +5,10 @@
 
 #![allow(clippy::result_large_err, clippy::type_complexity)]
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd::context_host::{ContextHost, PoolKind};
 use forge_flowd::context_service::ContextGrpc;
 use forge_flowd_proto_grpc::pb::context_service_client::ContextServiceClient;

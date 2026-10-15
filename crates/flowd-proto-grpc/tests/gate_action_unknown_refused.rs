@@ -2,6 +2,10 @@
 //! not know is refused by name. It never decays to `Import`, so a newer
 //! client's action is never checked against another action's policy.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd_proto_grpc::pb;
 use forge_flowd_proto_grpc::{FlowdService, SessionStore, UnknownGateAction};
 use forge_flowd_protocol::{GateAction, GateBackend, ProtocolError};

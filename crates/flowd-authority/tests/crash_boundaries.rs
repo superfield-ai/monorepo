@@ -18,6 +18,10 @@
 //! record of every family on disk, and a stale lock file from a dead process.
 //! A meta-test fails as soon as a fault point exists without a test.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::durable::{
     arm_fault, disarm_faults, AdmissionRecord, Boundary, DurableError, Fault, FaultKind,
     FaultPoint, RecoveryMarker, StoredOperationRecord, StoredSession, ENOSPC,

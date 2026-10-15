@@ -44,6 +44,10 @@
 //! `merge_contract.rs`'s own lookup, copied verbatim) and `workctl` is this
 //! package's own binary (`CARGO_BIN_EXE_workctl`).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

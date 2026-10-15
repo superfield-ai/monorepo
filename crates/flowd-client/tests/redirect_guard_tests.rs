@@ -2,6 +2,10 @@
 //! credentialed request and sends no second request. The server is local,
 //! plaintext HTTP/2 on port 0, and counts what it sees.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd_client::{ClientError, FlowdClient, GrpcFlowdClient};
 use forge_flowd_protocol::BearerToken;
 use std::convert::Infallible;

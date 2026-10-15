@@ -4,6 +4,11 @@
 //! spawn containers for `run_step`, reconcile orphaned state at startup
 //! (§8) before accepting any connection, and write the run ledger (§7.3).
 
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 use forge_flowd::config::load_flowd_config;
 use forge_flowd::selfcheck::{real_paths, self_check};
 use forge_flowd::server::{self, ServerRoots};

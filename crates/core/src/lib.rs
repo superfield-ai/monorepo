@@ -42,6 +42,7 @@ pub mod revocation_net;
 pub mod roster;
 pub mod slot_custody;
 pub mod step;
+pub mod test_home;
 mod types;
 
 pub use barrier::{Barrier, BarrierCondition, Gated, Gates};

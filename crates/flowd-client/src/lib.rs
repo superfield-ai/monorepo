@@ -4,6 +4,11 @@
 //! only on the protocol crate, gRPC carrier crate, and TLS primitives, carrying no
 //! plan, vendor, or server-side credential dependencies.
 
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 pub use forge_flowd_proto_grpc::ControlPlaneBudgets;
 use forge_flowd_protocol::{
     AttemptStatus, BearerToken, CancelResult, ExecutionSpec, ExecutionState, GateAction,
