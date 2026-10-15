@@ -692,6 +692,8 @@ impl TestDb {
         self.cluster.options(&self.name)
     }
 
+    /// A new connection to this database. Keep the `TestDb` alive while it is used: dropping the `TestDb` drops the
+    /// database with `force`, which ends the connection.
     pub fn connect(&self) -> Connection {
         Connection::connect(&self.options()).expect("connect to the test database")
     }
