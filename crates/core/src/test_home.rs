@@ -243,7 +243,7 @@ pub fn is_rerun_of(test: &str) -> bool {
 /// libtest prints, without the crate name (`plan::tests::some_test`).
 pub fn rerun_with_env(test: &str, envs: &[(&str, Option<&std::ffi::OsStr>)], cwd: Option<&Path>) {
     let exe = std::env::current_exe().expect("a test binary knows its own path");
-    let mut command = std::process::Command::new(exe);
+    let mut command = std::process::Command::new(&exe);
     command
         .args([test, "--exact", "--test-threads", "1", "--nocapture"])
         .env(RERUN_ENV, test)
@@ -254,7 +254,12 @@ pub fn rerun_with_env(test: &str, envs: &[(&str, Option<&std::ffi::OsStr>)], cwd
             None => command.env_remove(key),
         };
     }
-    if let Some(cwd) = cwd {
+    // Never the inherited cwd: another test thread may have
+    // `set_current_dir`'d this process into a scratch dir and deleted it,
+    // and the child's `current_dir()` would then fail with NotFound. The test
+    // binary's own directory always exists.
+    let fallback = exe.parent().map(Path::to_path_buf);
+    if let Some(cwd) = cwd.map(Path::to_path_buf).or(fallback) {
         command.current_dir(cwd);
     }
     let out = command

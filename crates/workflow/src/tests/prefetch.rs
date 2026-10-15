@@ -120,7 +120,8 @@ fn prepare_prefetch_e2e(image: &str, root: &Path, test: &str) -> Option<u32> {
                 ("GIT_CONFIG_KEY_0", Some("safe.directory".as_ref())),
                 ("GIT_CONFIG_VALUE_0", Some("*".as_ref())),
             ],
-            None,
+            // Not the inherited cwd: another test may have deleted it.
+            Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
         );
         return None;
     }

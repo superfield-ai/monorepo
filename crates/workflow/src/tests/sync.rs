@@ -689,13 +689,19 @@
         // `Command::env`, never with `std::env::set_var` on this process
         // while other test threads read its environment. Each child runs
         // `run_ci` once and asserts PASS; the parent requires both to pass.
+        //
+        // The child's cwd is pinned to this crate's directory: otherwise it
+        // inherits whatever this process's cwd is at spawn time, which another
+        // test may have `set_current_dir`'d into a scratch dir and deleted —
+        // and the child's `current_dir()` then fails with NotFound.
         if !forge_core::test_home::is_rerun_of(TEST) {
+            let cwd = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
             forge_core::test_home::rerun_with_env(
                 TEST,
                 &[("FORGECTL_AGENT", Some("ultracode-wave-x".as_ref()))],
-                None,
+                Some(cwd),
             );
-            forge_core::test_home::rerun_with_env(TEST, &[("FORGECTL_AGENT", None)], None);
+            forge_core::test_home::rerun_with_env(TEST, &[("FORGECTL_AGENT", None)], Some(cwd));
             return;
         }
         let _guard = lock_cwd();
