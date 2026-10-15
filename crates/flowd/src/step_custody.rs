@@ -64,23 +64,33 @@ fn reservation(slot_file: &Path) -> (u64, u64, u64) {
     )
 }
 
-/// Take custody of the slot `client_pid` holds for `request`. `None` when
-/// there is nothing to take (pid 0, no slot file open) or it could not be
-/// written, or when the client holds more than one slot and which is this
-/// run's cannot be told.
-pub fn take_for_client(client_pid: u32, request: &RunStepRequest) -> Option<Custody> {
+/// Take custody of the slot the client names in its request (`claim`).
+/// `None` when there is nothing to take (pid 0, no claim), when the client
+/// does not actually hold the slot it names, or when the record could not
+/// be written.
+///
+/// The claim is required (`flowd-custody-workflow-release`). Guessing from
+/// the pid's open slots was wrong even with exactly one: a process holds the
+/// slots of several runs (an in-process test flowd beside parallel tests),
+/// and a run that held no slot of its own had custody put on another run's
+/// slot. That run, a multi-step workflow, returned, dropped its slot, and
+/// the next workflow on the 1-slot node was refused busy while the stranger's
+/// step still ran.
+pub fn take_for_client(
+    client_pid: u32,
+    claim: Option<&Path>,
+    request: &RunStepRequest,
+) -> Option<Custody> {
     if client_pid == 0 {
         return None;
     }
-    // Exact pairing or none. A process holding several slots (a test binary
-    // running flowd in-process beside parallel tests, one process driving
-    // parallel jobs) gives no way to tell which slot is this run's, and a
-    // guess puts custody on another run's slot: that run then finds its own
-    // slot held after it finished and is refused busy
-    // (`flowd-custody-release-before-reply`). Such a step runs uncounted by
-    // custody, as before custody existed.
-    let slots = client_slots(client_pid);
-    let [(dir, index)] = <[(PathBuf, usize); 1]>::try_from(slots).ok()?;
+    let claim = claim?;
+    let index = slot_index(claim)?;
+    let dir = claim.parent()?.to_path_buf();
+    // Verified, not trusted: the client must hold that slot's lock now.
+    if !client_slots(client_pid).contains(&(dir.clone(), index)) {
+        return None;
+    }
     let (cpu_millicores, memory_bytes, disk_bytes) =
         reservation(&dir.join(format!("slot-{index}")));
     let record = CustodyRecord {
@@ -110,8 +120,17 @@ pub fn take_for_client(client_pid: u32, request: &RunStepRequest) -> Option<Cust
 mod tests {
     use super::*;
 
+    /// Every test here reads this process's own open slot files, so they
+    /// run one at a time: one test's slots must not change another's count.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn a_locked_slot_file_this_process_holds_is_found_and_an_open_unlocked_one_is_not() {
+        let _serial = serial();
         let dir = std::env::temp_dir().join(format!(
             "flowd-step-custody-{}-{:?}",
             std::process::id(),
@@ -145,6 +164,7 @@ mod tests {
     /// 1-slot node. Deterministic: no container, no wait, no sleep.
     #[test]
     fn a_client_holding_two_slots_takes_no_custody_so_the_other_run_is_never_refused() {
+        let _serial = serial();
         let base = std::env::temp_dir().join(format!(
             "flowd-step-custody-two-{}-{:?}",
             std::process::id(),
@@ -161,7 +181,7 @@ mod tests {
         let my_slot = std::fs::File::create(mine.join("slot-0")).unwrap();
         my_slot.lock().unwrap();
 
-        let custody = take_for_client(std::process::id(), &request());
+        let custody = take_for_client(std::process::id(), None, &request());
         // The other run finishes and lets its slot go, while this run's
         // step is still in flight.
         drop(other_slot);
@@ -173,5 +193,42 @@ mod tests {
             "custody landed on another run's slot, which would refuse its next run: {other_live:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `flowd-custody-workflow-release`, deterministic: this process holds
+    /// exactly one slot, a workflow's, between its steps. Another run's
+    /// `run_step` arrives with no claim. Custody must not land on the
+    /// workflow's slot, or the next workflow is refused busy once the first
+    /// returns. A run that names its slot gets custody of exactly that slot.
+    #[test]
+    fn a_run_that_names_no_slot_never_takes_custody_of_another_runs_only_slot() {
+        let _serial = serial();
+        let dir = std::env::temp_dir().join(format!(
+            "flowd-step-custody-claim-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let workflow_slot = std::fs::File::create(dir.join("slot-0")).unwrap();
+        workflow_slot.lock().unwrap();
+
+        let stranger = take_for_client(std::process::id(), None, &request());
+        let stranger_live = slot_custody::live(&dir);
+        drop(stranger);
+        assert!(
+            stranger_live.is_empty(),
+            "custody landed on the workflow's slot for a run that did not claim it: {stranger_live:?}"
+        );
+
+        let claim = dir.join("slot-0");
+        let mine = take_for_client(std::process::id(), Some(&claim), &request());
+        assert_eq!(slot_custody::live(&dir).len(), 1);
+        drop(mine);
+        assert!(slot_custody::live(&dir).is_empty());
+        // A claim the client does not hold is refused.
+        drop(workflow_slot);
+        assert!(take_for_client(std::process::id(), Some(&claim), &request()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

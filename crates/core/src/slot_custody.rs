@@ -30,6 +30,45 @@ pub fn custody_dir(slot_dir: &Path) -> PathBuf {
     slot_dir.join("custody")
 }
 
+/// The request key a client uses to name the slot this run holds
+/// (`flowd-custody-workflow-release`). Read by flowd from the same frame as
+/// the `run_step` request, beside it rather than inside its struct.
+pub const SLOT_CLAIM_KEY: &str = "slot_claim";
+
+std::thread_local! {
+    static HELD_ON_THIS_THREAD: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record that this thread now holds the slot file at `path`. Called by
+/// `forge_ci::slots` on acquire. Per thread on purpose: the process may
+/// hold the slots of many runs at once (an in-process test flowd beside
+/// parallel tests, parallel jobs), and only the thread that took a slot is
+/// running that slot's steps.
+pub fn note_held(path: &Path) {
+    HELD_ON_THIS_THREAD.with(|h| h.borrow_mut().push(path.to_path_buf()));
+}
+
+/// Undo [`note_held`] for `path`, on the slot's release.
+pub fn note_released(path: &Path) {
+    HELD_ON_THIS_THREAD.with(|h| {
+        let mut h = h.borrow_mut();
+        if let Some(i) = h.iter().rposition(|p| p == path) {
+            h.remove(i);
+        }
+    });
+}
+
+/// The slot this thread's run holds, if exactly one: the claim a client
+/// sends with a `run_step`. `None` when the thread holds none, or several
+/// and cannot say which is this step's.
+pub fn claim_for_this_thread() -> Option<PathBuf> {
+    HELD_ON_THIS_THREAD.with(|h| match h.borrow().as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    })
+}
+
 /// What flowd writes for one step it holds a slot for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustodyRecord {

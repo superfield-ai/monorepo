@@ -762,7 +762,20 @@ pub fn run_step(
         dry_run: false,
         session_token: None,
     };
-    let payload = serde_json::to_vec(&wire_request)
+    // `flowd-custody-workflow-release`: name the slot this thread's run
+    // holds, so flowd keeps exactly that slot in custody and no other.
+    let mut value = serde_json::to_value(&wire_request)
+        .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
+    if let (Some(claim), Some(map)) = (
+        crate::slot_custody::claim_for_this_thread(),
+        value.as_object_mut(),
+    ) {
+        map.insert(
+            crate::slot_custody::SLOT_CLAIM_KEY.to_string(),
+            serde_json::Value::String(claim.display().to_string()),
+        );
+    }
+    let payload = serde_json::to_vec(&value)
         .map_err(|e| BoundError::Protocol(format!("failed to encode request: {e}")))?;
     wire::write_frame(&mut stream, &payload)
         .map_err(|e| BoundError::Protocol(request_write_error(socket_path, &e)))?;
