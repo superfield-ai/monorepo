@@ -160,29 +160,39 @@ pub(crate) fn classify_checkout(dir: &std::path::Path) -> forge_core::build_clea
     }
 }
 
+/// `build-cleanup-scope-own-repo-only`: what `forge_core::build_cleanup`
+/// asks of git, answered by forge-git.
+pub(crate) fn build_cleanup_probe() -> forge_core::build_cleanup::Probe<'static> {
+    forge_core::build_cleanup::Probe {
+        classify: &classify_checkout,
+        dirty: &forge_git::worktree_dirty,
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    }
+}
+
 /// `superfield-build-cleanup`: delete (or, dry run, list) the `target/` of
 /// every superfield worktree whose branch is merged or whose worktree is
-/// removed, across every repo under the worktrees root, then reclaim this
+/// removed, in this repo's own worktree folder only, then reclaim this
 /// repo's CI cache partitions of dead or merged checkouts.
 fn run_build_cleanup(
     db: &Database,
-    root: Option<std::path::PathBuf>,
     dry_run: bool,
     now: u64,
 ) -> CommandOutcome {
-    if !dry_run {
-        eprintln!(
-            "build-cleanup: refused: deleting is disarmed until feature \
-             build-cleanup-scope-own-repo-only limits it to this repo's own \
-             worktrees; `forgectl ci build-cleanup --dry-run` still lists"
-        );
-        return CommandOutcome::failed();
-    }
-    let Some(root) = root.or_else(forge_core::build_cleanup::default_worktrees_root) else {
-        eprintln!("build-cleanup: no HOME and no --root, so no worktrees root to sweep");
+    // The root first: under a test harness it is what refuses the real home.
+    let Some(root) = forge_core::build_cleanup::default_worktrees_root() else {
+        eprintln!("build-cleanup: no HOME, so no worktrees root to sweep");
         return CommandOutcome::failed();
     };
-    let (lines, ok) = forge_core::build_cleanup::sweep(&root, dry_run, &classify_checkout);
+    let Some(scope) = forge_git::git_common_dir()
+        .and_then(|c| forge_core::build_cleanup::Scope::for_repo(&root, &c))
+    else {
+        eprintln!("build-cleanup: not in a git repository, so no worktree folder to sweep");
+        return CommandOutcome::failed();
+    };
+    let (lines, ok) = forge_core::build_cleanup::sweep(&scope, dry_run, &build_cleanup_probe());
     for line in lines {
         println!("{line}");
     }

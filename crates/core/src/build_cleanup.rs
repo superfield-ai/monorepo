@@ -4,28 +4,42 @@
 //! Every superfield worktree lives at `~/tmp/superfield-worktrees/<repo>/<name>`
 //! and builds into its own `target/`, 7 to 11 GB each. Nothing removed those
 //! directories, so a merged feature's build output stayed on disk forever.
-//! [`stale_targets`] lists the `target/` of every worktree under that root
-//! whose work is done, and [`remove_target`] deletes one. Two cases count:
+//! [`stale_targets`] lists the `target/` of every worktree of **this repo**
+//! whose work is done, and [`remove_target`] deletes one.
 //!
-//! - **merged**: the worktree's branch head was merged into trunk with a merge
-//!   commit, so it is reachable from trunk but is not on trunk's first-parent
-//!   line.
-//! - **removed**: the directory is no longer a git worktree (its `.git` file
-//!   is gone, or names a git directory that no longer exists) but its
-//!   `target/` was left behind.
+//! `build-cleanup-scope-own-repo-only`: the worktrees root is shared with
+//! other people's projects, whose sessions build there right now. So a pass
+//! is bound to a [`Scope`]: one repo's own folder, `<root>/<repo>`, and that
+//! repo's git common dir. No other folder under the root is ever read. Within
+//! it, a `target/` goes only with proof this repo made its worktree:
+//!
+//! - **merged**: the worktree is a live git worktree whose `.git` file points
+//!   into this repo's `<common>/worktrees/`, and its branch head was merged
+//!   into trunk with a merge commit (reachable from trunk, not on trunk's
+//!   first-parent line).
+//! - **removed**: the directory is no longer a git worktree, but this repo
+//!   recorded it: a `<common>/worktrees/*/gitdir` entry names it (git keeps
+//!   it until a prune), or the ledger `<common>/forgectl-worktrees`
+//!   ([`WORKTREE_LEDGER`]) that forgectl appends to on every worktree it
+//!   creates lists it.
+//!
+//! Without that proof the target is kept and listed as "cannot prove
+//! ownership". Even with it, a target is kept while a build may be running in
+//! it (a cargo `.cargo-lock`/`.package-cache` lock is held, or a file was
+//! written within [`crate::cache_budget::IN_USE_GUARD_SECS`]), and a merged
+//! worktree with uncommitted or untracked changes keeps its target.
 //!
 //! Anything else is live and is never listed: a branch with commits trunk does
-//! not have, a fresh branch sitting on trunk's first-parent line, trunk itself,
-//! a detached head, or any worktree git cannot answer for. A fast-forward
-//! merge looks exactly like a fresh branch, so it is kept too; the rule errs
-//! towards a rebuild, never towards deleting live work.
+//! not have, trunk itself, a detached head, or any worktree git cannot answer
+//! for. A fast-forward merge looks exactly like a fresh branch, so it is kept
+//! too; the rule errs towards a rebuild, never towards deleting live work.
 //!
 //! The same answer lets CI eviction reclaim a per-checkout
 //! cache partition whose checkout still exists but whose branch is merged
 //! (`crate::cache::CheckoutPartition::checkout_merged`).
 //!
-//! forge-core spawns no processes: the git queries are `forge_git::trunk_reach`,
-//! passed in by the caller as a [`Classify`].
+//! forge-core spawns no processes: the git queries are `forge_git::trunk_reach`
+//! and `forge_git::worktree_dirty`, passed in by the caller as a [`Probe`].
 
 use std::path::{Path, PathBuf};
 
@@ -53,6 +67,33 @@ pub fn refuse_real_worktrees(root: &Path, real_home: &Path) {
             root.display(),
             real_home.display()
         );
+    }
+}
+
+/// The ledger file, in a repo's git common dir, listing every worktree path
+/// forgectl created for that repo, one per line. `forge_git` writes it with
+/// the same name.
+pub const WORKTREE_LEDGER: &str = "forgectl-worktrees";
+
+/// One repo's share of the worktrees root: the only folder a pass reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    /// `<root>/<repo>`.
+    pub repo_dir: PathBuf,
+    /// The repo's git common dir (`git rev-parse --git-common-dir`).
+    pub common_dir: PathBuf,
+}
+
+impl Scope {
+    /// The scope of the repo whose common dir is `common_dir`, under `root`:
+    /// the folder named after the common dir's parent.
+    pub fn for_repo(root: &Path, common_dir: &Path) -> Option<Scope> {
+        let common_dir = common_dir.canonicalize().ok()?;
+        let name = common_dir.parent()?.file_name()?.to_owned();
+        Some(Scope {
+            repo_dir: root.join(name),
+            common_dir,
+        })
     }
 }
 
@@ -88,23 +129,54 @@ pub struct StaleTarget {
 /// Whether `dir` is still a git worktree: its `.git` is a directory, or a
 /// `gitdir:` file naming a directory that still exists.
 pub fn is_live_worktree(dir: &Path) -> bool {
+    worktree_gitdir(dir).is_some_and(|g| g.is_dir())
+}
+
+/// The git dir `dir/.git` names: itself when a directory, else the target of
+/// its `gitdir:` line, made absolute.
+fn worktree_gitdir(dir: &Path) -> Option<PathBuf> {
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
-        return true;
+        return Some(dot_git);
     }
-    let Ok(text) = std::fs::read_to_string(&dot_git) else {
-        return false;
-    };
-    let Some(gitdir) = text.trim().strip_prefix("gitdir:") else {
-        return false;
-    };
-    let gitdir = Path::new(gitdir.trim());
-    let gitdir = if gitdir.is_relative() {
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
+    Some(if gitdir.is_relative() {
         dir.join(gitdir)
     } else {
         gitdir.to_path_buf()
+    })
+}
+
+/// A live worktree of this repo: its `.git` file points at an admin dir
+/// directly under `<common>/worktrees/`.
+fn is_own_live_worktree(dir: &Path, common: &Path) -> bool {
+    let Some(admin) = worktree_gitdir(dir).and_then(|g| g.canonicalize().ok()) else {
+        return false;
     };
-    gitdir.is_dir()
+    admin.parent() == Some(&common.join("worktrees"))
+}
+
+/// This repo recorded `dir` as one of its worktrees: a `gitdir` entry in its
+/// worktree metadata names `dir/.git`, or the [`WORKTREE_LEDGER`] lists it.
+fn recorded_by_repo(dir: &Path, common: &Path) -> bool {
+    let same = |p: &Path| p == dir || p.canonicalize().ok().as_deref() == Some(dir);
+    let meta = std::fs::read_dir(common.join("worktrees"))
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                std::fs::read_to_string(e.path().join("gitdir"))
+                    .ok()
+                    .and_then(|t| Path::new(t.trim()).parent().map(Path::to_path_buf))
+                    .is_some_and(|p| same(&p))
+            })
+        })
+        .unwrap_or(false);
+    meta || std::fs::read_to_string(common.join(WORKTREE_LEDGER))
+        .map(|t| {
+            t.lines()
+                .any(|l| !l.trim().is_empty() && same(Path::new(l.trim())))
+        })
+        .unwrap_or(false)
 }
 
 /// What git can show about the branch checked out at a checkout.
@@ -125,60 +197,172 @@ pub enum MergeState {
 /// caller passes them in; this module only decides.
 pub type Classify<'a> = &'a dyn Fn(&Path) -> MergeState;
 
-/// A target kept because its branch head is on trunk's first-parent line
-/// (possibly fast-forward merged).
+/// Whether a checkout has uncommitted or untracked changes
+/// (`forge_git::worktree_dirty`); an unanswerable checkout must say `true`.
+pub type Dirty<'a> = &'a dyn Fn(&Path) -> bool;
+
+/// The questions a pass asks that forge-core cannot answer itself.
+pub struct Probe<'a> {
+    pub classify: Classify<'a>,
+    pub dirty: Dirty<'a>,
+    /// Unix seconds now, for the in-use guard.
+    pub now: u64,
+}
+
+/// Why a target that might have gone was kept.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kept {
+    /// Branch head on trunk's first-parent line: possibly fast-forward merged.
+    FirstParent { branch: String },
+    /// Nothing shows this repo created the worktree.
+    NoOwnershipProof,
+    /// A build may be running in it.
+    BuildRunning { why: String },
+    /// The worktree has uncommitted or untracked changes.
+    Uncommitted,
+}
+
+impl Kept {
+    pub fn label(&self) -> String {
+        match self {
+            Kept::FirstParent { branch } => {
+                format!("possibly fast-forward merged (branch {branch})")
+            }
+            Kept::NoOwnershipProof => "cannot prove ownership".into(),
+            Kept::BuildRunning { why } => format!("build running ({why})"),
+            Kept::Uncommitted => "uncommitted or untracked changes".into(),
+        }
+    }
+}
+
+/// A target kept, and why.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct KeptTarget {
     pub target: PathBuf,
     pub worktree: PathBuf,
-    pub branch: String,
+    pub why: Kept,
     pub bytes: u64,
 }
 
-/// One pass over `<root>/<repo>/<worktree>/target`: what goes, and what is
-/// kept as possibly fast-forward merged. Live, unmerged targets are in
-/// neither. Symlinked directories are not followed. Both in path order.
-pub fn scan(root: &Path, classify: Classify) -> (Vec<StaleTarget>, Vec<KeptTarget>) {
-    let (mut stale, mut kept) = (Vec::new(), Vec::new());
-    let dirs = |p: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(p)
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir() && !p.is_symlink())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    for repo in dirs(root) {
-        for worktree in dirs(&repo) {
-            let target = worktree.join("target");
-            if !target.is_dir() || target.is_symlink() {
+/// Whether a build may be running in `target`: a cargo lock file under it is
+/// held (a non-blocking shared `flock` fails), or a file under it was
+/// modified within the in-use guard window. Symlinks are not followed.
+pub fn build_running(target: &Path, now: u64) -> Option<String> {
+    let guard = crate::cache_budget::IN_USE_GUARD_SECS;
+    let mut stack = vec![target.to_path_buf()];
+    let mut recent = None;
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(e.path());
                 continue;
             }
-            let reason = if !is_live_worktree(&worktree) {
-                Reason::Removed
+            if !meta.is_file() {
+                continue;
+            }
+            let name = e.file_name();
+            if (name == ".cargo-lock" || name == ".package-cache") && lock_held(&e.path()) {
+                return Some(format!("{} is locked", e.path().display()));
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            if recent.is_none() && now.saturating_sub(mtime) < guard {
+                recent = Some(format!(
+                    "{} written within {} minutes",
+                    e.path().display(),
+                    guard / 60
+                ));
+            }
+        }
+    }
+    recent
+}
+
+/// A non-blocking shared `flock` on `path` fails: someone holds it
+/// exclusively, as cargo does for the length of a build.
+fn lock_held(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    match f.try_lock_shared() {
+        Ok(()) => {
+            let _ = f.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        // A lock that cannot even be asked about: assume a build holds it.
+        Err(std::fs::TryLockError::Error(_)) => true,
+    }
+}
+
+/// One pass over `<repo_dir>/<worktree>/target`: what goes, and what is
+/// kept and why. Live, unmerged targets are in neither. Nothing outside the
+/// scope's own folder is read; symlinked directories are not followed. Both
+/// in path order.
+pub fn scan(scope: &Scope, probe: &Probe) -> (Vec<StaleTarget>, Vec<KeptTarget>) {
+    let (mut stale, mut kept) = (Vec::new(), Vec::new());
+    let worktrees: Vec<PathBuf> = std::fs::read_dir(&scope.repo_dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && !p.is_symlink())
+                .collect()
+        })
+        .unwrap_or_default();
+    let common = &scope.common_dir;
+    for worktree in worktrees {
+        let target = worktree.join("target");
+        if !target.is_dir() || target.is_symlink() {
+            continue;
+        }
+        let worktree = worktree.canonicalize().unwrap_or(worktree);
+        let verdict = if is_live_worktree(&worktree) {
+            if !is_own_live_worktree(&worktree, common) {
+                Err(Kept::NoOwnershipProof)
             } else {
-                match classify(&worktree) {
-                    MergeState::Merged => Reason::Merged,
-                    MergeState::FirstParent { branch } => {
-                        kept.push(KeptTarget {
-                            bytes: crate::cache::dir_bytes(&target),
-                            target,
-                            worktree,
-                            branch,
-                        });
-                        continue;
-                    }
+                match (probe.classify)(&worktree) {
+                    MergeState::Merged if (probe.dirty)(&worktree) => Err(Kept::Uncommitted),
+                    MergeState::Merged => Ok(Reason::Merged),
+                    MergeState::FirstParent { branch } => Err(Kept::FirstParent { branch }),
                     MergeState::Live => continue,
                 }
-            };
-            stale.push(StaleTarget {
-                bytes: crate::cache::dir_bytes(&target),
+            }
+        } else if recorded_by_repo(&worktree, common) {
+            Ok(Reason::Removed)
+        } else {
+            Err(Kept::NoOwnershipProof)
+        };
+        let verdict = match verdict {
+            Ok(r) => match build_running(&target, probe.now) {
+                Some(why) => Err(Kept::BuildRunning { why }),
+                None => Ok(r),
+            },
+            e => e,
+        };
+        let bytes = crate::cache::dir_bytes(&target);
+        match verdict {
+            Ok(reason) => stale.push(StaleTarget {
+                bytes,
                 target,
                 worktree,
                 reason,
-            });
+            }),
+            Err(why) => kept.push(KeptTarget {
+                bytes,
+                target,
+                worktree,
+                why,
+            }),
         }
     }
     stale.sort_by(|a, b| a.target.cmp(&b.target));
@@ -186,9 +370,9 @@ pub fn scan(root: &Path, classify: Classify) -> (Vec<StaleTarget>, Vec<KeptTarge
     (stale, kept)
 }
 
-/// Every `target/` whose worktree is merged or removed ([`scan`]).
-pub fn stale_targets(root: &Path, classify: Classify) -> Vec<StaleTarget> {
-    scan(root, classify).0
+/// Every `target/` in scope that would go ([`scan`]).
+pub fn stale_targets(scope: &Scope, probe: &Probe) -> Vec<StaleTarget> {
+    scan(scope, probe).0
 }
 
 /// Delete one stale target; `Ok(bytes)` is what it held.
@@ -198,14 +382,25 @@ pub fn remove_target(t: &StaleTarget) -> Result<u64, String> {
         .map_err(|e| format!("could not remove {} ({e})", t.target.display()))
 }
 
-/// Sweep `root`: list (dry run) or delete every stale target, one line each,
-/// then a total. Returns the lines and whether every removal succeeded.
-pub fn sweep(root: &Path, dry_run: bool, classify: Classify) -> (Vec<String>, bool) {
+/// Sweep `scope`: list (dry run) or delete every stale target, one line each,
+/// then a total, then every kept target with its reason. Returns the lines
+/// and whether every removal succeeded.
+pub fn sweep(scope: &Scope, dry_run: bool, probe: &Probe) -> (Vec<String>, bool) {
     let verb = if dry_run { "would remove" } else { "removed" };
     let mut lines = Vec::new();
     let (mut freed, mut count, mut ok) = (0u64, 0usize, true);
-    let (stale, kept) = scan(root, classify);
+    let (stale, kept) = scan(scope, probe);
     for t in stale {
+        // Re-check just before deleting: a build may have started since.
+        if !dry_run {
+            if let Some(why) = build_running(&t.target, probe.now) {
+                lines.push(format!(
+                    "  kept: build running ({why}): {}",
+                    t.target.display()
+                ));
+                continue;
+            }
+        }
         let bytes = if dry_run {
             Ok(t.bytes)
         } else {
@@ -229,211 +424,20 @@ pub fn sweep(root: &Path, dry_run: bool, classify: Classify) -> (Vec<String>, bo
     }
     lines.push(format!(
         "  {verb} {count} worktree target dir(s) under {}, {freed} bytes",
-        root.display()
+        scope.repo_dir.display()
     ));
-    if !kept.is_empty() {
-        lines.push("  kept, possibly fast-forward merged:".to_string());
-        for k in &kept {
-            lines.push(format!(
-                "    {} (branch {}, {} bytes)",
-                k.target.display(),
-                k.branch,
-                k.bytes
-            ));
-        }
+    for k in &kept {
+        lines.push(format!(
+            "  kept: {}: {} ({} bytes)",
+            k.why.label(),
+            k.target.display(),
+            k.bytes
+        ));
     }
     (lines, ok)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::process::Command;
-
-    fn classify(dir: &Path) -> MergeState {
-        if !is_live_worktree(dir) {
-            return MergeState::Live;
-        }
-        match forge_git::trunk_reach(dir) {
-            forge_git::TrunkReach::MergeCommit => MergeState::Merged,
-            forge_git::TrunkReach::FirstParent { branch } => MergeState::FirstParent { branch },
-            forge_git::TrunkReach::NotReached => MergeState::Live,
-        }
-    }
-    fn checkout_merged(dir: &Path) -> bool {
-        classify(dir) == MergeState::Merged
-    }
-
-    /// A scratch directory under this crate's build tree in `$HOME`, never
-    /// the system temp directory.
-    fn scratch(name: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-scratch")
-            .join(format!("build-cleanup-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::canonicalize(&d).unwrap()
-    }
-
-    fn run(dir: &Path, args: &[&str]) {
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .unwrap();
-        assert!(st.status.success(), "git {args:?}: {st:?}");
-    }
-
-    fn commit(dir: &Path, file: &str) {
-        std::fs::write(dir.join(file), file).unwrap();
-        run(dir, &["add", file]);
-        run(dir, &["commit", "-q", "-m", file]);
-    }
-
-    fn fill_target(wt: &Path) {
-        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
-        std::fs::write(wt.join("target/debug/blob"), vec![1u8; 8192]).unwrap();
-    }
-
-    /// The test plan: a merged branch, a removed worktree and a live branch;
-    /// only the first two targets go, a dry run lists exactly those two and
-    /// deletes nothing, and the bytes freed are reported.
-    #[test]
-    fn only_merged_and_removed_worktree_targets_are_cleaned() {
-        let base = scratch("plan");
-        let repo = base.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        run(&repo, &["init", "-q", "-b", "main"]);
-        commit(&repo, "a");
-        let root = base.join("worktrees");
-        let wts = root.join("repo");
-        std::fs::create_dir_all(&wts).unwrap();
-        let add = |name: &str| {
-            let p = wts.join(name);
-            run(
-                &repo,
-                &[
-                    "worktree",
-                    "add",
-                    "-q",
-                    "-b",
-                    name,
-                    p.to_str().unwrap(),
-                    "main",
-                ],
-            );
-            p
-        };
-        let merged = add("merged");
-        commit(&merged, "m");
-        let live = add("live");
-        commit(&live, "l");
-        let fresh = add("fresh");
-        let removed = add("removed");
-        run(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "merged"]);
-        commit(&repo, "b"); // trunk moves on: `fresh` now sits behind it
-        for wt in [&merged, &live, &fresh, &removed] {
-            fill_target(wt);
-        }
-        // Removed: git forgets the worktree, its target is left on disk.
-        std::fs::remove_file(removed.join(".git")).unwrap();
-        run(&repo, &["worktree", "prune"]);
-
-        assert!(checkout_merged(&merged));
-        assert!(!checkout_merged(&live));
-        assert!(!checkout_merged(&fresh));
-        assert!(!checkout_merged(&repo), "trunk is never merged");
-
-        let (lines, ok) = sweep(&root, true, &classify);
-        assert!(ok);
-        // The fresh branch sits on trunk's first-parent line: kept, and
-        // listed with path, branch and size; the live branch is not listed.
-        let at = lines
-            .iter()
-            .position(|l| l.contains("kept, possibly fast-forward merged:"))
-            .unwrap_or_else(|| panic!("{lines:?}"));
-        let kept_lines = &lines[at + 1..];
-        assert_eq!(kept_lines.len(), 1, "{lines:?}");
-        let fresh_target = fresh.join("target").display().to_string();
-        assert!(
-            kept_lines[0].contains(&fresh_target) && kept_lines[0].contains("branch fresh, "),
-            "{lines:?}"
-        );
-        assert!(!kept_lines[0].contains(" 0 bytes"), "{lines:?}");
-        let listed: Vec<_> = stale_targets(&root, &classify)
-            .into_iter()
-            .map(|t| t.target)
-            .collect();
-        assert_eq!(
-            listed,
-            vec![merged.join("target"), removed.join("target")],
-            "{lines:?}"
-        );
-        assert!(merged.join("target").exists(), "a dry run deletes nothing");
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("would remove 2 worktree target")),
-            "{lines:?}"
-        );
-
-        let (lines, ok) = sweep(&root, false, &classify);
-        assert!(ok, "{lines:?}");
-        assert!(!merged.join("target").exists());
-        assert!(!removed.join("target").exists());
-        assert!(live.join("target/debug/blob").exists(), "live target kept");
-        assert!(
-            fresh.join("target/debug/blob").exists(),
-            "fresh branch target kept"
-        );
-        assert!(merged.join("m").exists(), "only target/ goes, never source");
-        let total = lines
-            .iter()
-            .find(|l| l.contains("worktree target dir(s)"))
-            .unwrap();
-        assert!(total.contains("removed 2 worktree target"), "{total}");
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("possibly fast-forward merged")),
-            "the normal run reports kept targets too: {lines:?}"
-        );
-        assert!(
-            !total.ends_with(", 0 bytes"),
-            "bytes freed are reported: {total}"
-        );
-
-        // Criterion 2: CI eviction reclaims a per-checkout partition whose
-        // checkout still exists once its branch is merged; the live
-        // checkout's partition stays.
-        let cache_root = base.join("cache");
-        let mounts = vec![crate::cache::CacheMount {
-            name: "target".into(),
-            key: String::new(),
-            paths: vec!["/workspace/target".into()],
-            ephemeral: false,
-        }];
-        for wt in [&merged, &live] {
-            crate::cache::prepare_mounts_in(&cache_root, "ci", &mounts, wt, "/workspace").unwrap();
-        }
-        let (gone, failed) =
-            crate::cache_budget::reclaim_dead(&cache_root, u64::MAX / 2, 0, None, &checkout_merged);
-        assert!(failed.is_empty(), "{failed:?}");
-        let parts = crate::cache::checkout_partitions(&cache_root, u64::MAX / 2);
-        assert_eq!(gone.len(), 1, "{gone:?}");
-        assert_eq!(parts.len(), 1, "{parts:?}");
-        assert!(
-            crate::cache::same_checkout(&parts[0].checkout, &live),
-            "{parts:?}"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
+    include!("build_cleanup_tests.rs");
 }

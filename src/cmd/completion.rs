@@ -101,43 +101,77 @@ fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
     sweep_worktree_targets();
 }
 
-/// `build-cleanup-disarmed`: the merge-feature and cleanup-worktrees hooks
-/// used to sweep every repo's worktree `target/` under the shared worktrees
-/// root, which holds other people's projects. Automatic sweeping is off until
-/// `build-cleanup-scope-own-repo-only` limits it to build output this repo can
-/// prove it made, with refusal tests for other projects, running builds and
-/// uncommitted work.
+/// `superfield-build-cleanup`: a merge or a worktree removal is when a
+/// worktree's build output becomes garbage. Delete the `target/` of every
+/// worktree of **this repo** (`<root>/<repo>` only,
+/// `build-cleanup-scope-own-repo-only`) that is provably its own and whose
+/// branch is merged or whose worktree is removed; a live, unmerged, dirty,
+/// building or unprovable worktree is never touched.
 pub(crate) fn sweep_worktree_targets() {
     if let Some(root) = forge_core::build_cleanup::default_worktrees_root() {
         sweep_worktree_targets_in(&root);
     }
 }
 
-/// The hooks' sweep of `root`: disarmed, so it deletes nothing.
-pub(crate) fn sweep_worktree_targets_in(_root: &std::path::Path) {}
+/// The hooks' sweep of `root`: only this repo's own folder, `<root>/<repo>`.
+pub(crate) fn sweep_worktree_targets_in(root: &std::path::Path) {
+    let Some(scope) = forge_git::git_common_dir()
+        .and_then(|c| forge_core::build_cleanup::Scope::for_repo(root, &c))
+    else {
+        return;
+    };
+    // Only a repository that keeps its worktrees under that root sweeps it:
+    // a scratch repository (a test fixture, say) has no folder there.
+    if !scope.repo_dir.is_dir() {
+        return;
+    }
+    let (lines, _) = forge_core::build_cleanup::sweep(&scope, false, &crate::build_cleanup_probe());
+    for line in lines {
+        println!("build-cleanup:{line}");
+    }
+}
 
 #[cfg(test)]
-mod build_cleanup_disarmed_tests {
-    /// `build-cleanup-disarmed`: a merged-looking or removed worktree's
-    /// `target/` under the root survives the hooks' sweep.
+mod build_cleanup_scope_tests {
+    /// `build-cleanup-scope-own-repo-only`: the armed hook sweep runs over
+    /// this repo's own folder, and another project's leftover `target/`
+    /// under the same root survives it, as does an unprovable one in ours.
     #[test]
-    fn the_merge_and_cleanup_hooks_delete_nothing() {
-        let root = std::env::temp_dir().join(format!(
-            "forgectl-build-cleanup-disarmed-{}",
-            std::process::id()
-        ));
+    fn the_armed_hook_sweep_leaves_other_projects_targets_alone() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(format!(
+                "forgectl-build-cleanup-scope-{}",
+                std::process::id()
+            ));
         let _ = std::fs::remove_dir_all(&root);
+        let common = forge_git::git_common_dir().expect("tests run inside this repo");
+        let scope = forge_core::build_cleanup::Scope::for_repo(&root, &common).unwrap();
+        // Our folder exists, so the sweep is armed and really runs.
+        let ours = scope.repo_dir.join("stray/target");
         // A folder that is no longer a git worktree: the old sweep's
         // "removed" case deleted its target/ whoever made it.
-        let target = root.join("someone-elses-project/old-worktree/target");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("artifact"), b"x").unwrap();
+        let theirs = root.join("someone-elses-project/old-worktree/target");
+        for t in [&ours, &theirs] {
+            std::fs::create_dir_all(t).unwrap();
+            std::fs::write(t.join("artifact"), b"x").unwrap();
+            // An hour old: outside the in-use guard, so only scope and
+            // ownership stand between it and the sweep.
+            std::fs::File::options()
+                .write(true)
+                .open(t.join("artifact"))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+                .unwrap();
+        }
         super::sweep_worktree_targets_in(&root);
-        assert!(
-            target.join("artifact").exists(),
-            "the hook sweep deleted {}",
-            target.display()
-        );
+        for t in [&ours, &theirs] {
+            assert!(
+                t.join("artifact").exists(),
+                "the hook sweep deleted {}",
+                t.display()
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }
