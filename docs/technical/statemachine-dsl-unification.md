@@ -256,8 +256,9 @@ only a trap when it is silent.
 Honest consequence for this repository: its own `ci.yml` uses four third-party
 actions (`checkout`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`,
 `rustsec/audit-check`). Under forgectl it becomes image-provided toolchain +
-`run:` lines. That is a feature — the file becomes ours — but it is dual
-maintenance until forgectl is the only CI.
+`run:` lines. That is a feature — the file becomes ours. Since
+`ctl-remove-gh-actions` forgectl is the only CI: `ci.yml` is deleted and its
+checks live in `.forgectl.yaml`'s `ci.command`.
 
 ### 7. Definitions live in the repo, not the database
 

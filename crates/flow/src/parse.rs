@@ -1283,28 +1283,6 @@ mod tests {
     }
 
     #[test]
-    fn the_repository_ci_file_is_a_forgectl_flow_without_marketplace_actions() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !raw.contains("uses:"),
-            "{} must not depend on Actions",
-            path.display()
-        );
-        let flow = parse_flow_yaml_named(&raw, &path.display().to_string())
-            .unwrap_or_else(|err| panic!("{} failed to parse: {err}", path.display()));
-        assert_eq!(flow.steps.len(), 5);
-        assert!(flow.steps.iter().any(|step| {
-            step.id == "test"
-                && step
-                    .run
-                    .iter()
-                    .any(|run| run == "cargo test --workspace --locked")
-        }));
-    }
-
-    #[test]
     fn matrix_is_expanded_during_parse_and_substituted() {
         let flow = parse_flow_yaml("name: ci\nsteps:\n  - id: test\n    run: echo ${{ matrix.os }} ${{ matrix.rust }}\n    env:\n      TARGET: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu, macos]\n        rust: ['1.80', stable]\n").unwrap();
         assert_eq!(flow.steps.len(), 4);
