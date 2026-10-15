@@ -47,6 +47,8 @@ mod cli_dispatch;
 mod config_db;
 #[path = "config_layering.rs"]
 mod config_layering;
+#[path = "dirty_worktree_kept.rs"]
+mod dirty_worktree_kept;
 #[path = "flowd_v2_platform_qualification.rs"]
 mod flowd_v2_platform_qualification;
 #[path = "flowd_v2_retire_uid_authority.rs"]

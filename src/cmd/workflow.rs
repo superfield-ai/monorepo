@@ -280,6 +280,11 @@ pub(super) fn execute(
                             && forge_git::git_worktree_remove(path)
                         {
                             println!("Removed worktree for {} ({})", fid, path);
+                            // A merge that kept this worktree dirty deferred
+                            // the branch delete; finish it now it is clean.
+                            if forge_git::git_branch_exists(branch) {
+                                let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+                            }
                             cleaned += 1;
                         }
                     }

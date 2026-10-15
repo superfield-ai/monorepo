@@ -188,7 +188,11 @@ pub fn git_worktree_add_detached_in(repo: &str, path: &str, sha: &str) -> CmdRes
     )
 }
 
-/// Remove a worktree of the repository at `repo`.
+/// Remove a worktree of the repository at `repo`, with `--force`.
+///
+/// Only for throwaway worktrees the caller itself created at a fixed sha (CI
+/// runs, flowd attempt workspaces): nobody edits in them, so nothing in them
+/// is anyone's work. Feature worktrees go through [`git_worktree_remove`].
 pub fn git_worktree_remove_in(repo: &str, path: &str) -> bool {
     run_in("git", &["worktree", "remove", "--force", path], Some(repo)).exit_ok
 }
@@ -456,8 +460,55 @@ pub fn git_repo_root() -> Option<String> {
     None
 }
 
+/// The uncommitted and untracked changes of the worktree at `path`, as
+/// `git status --porcelain` lists them (ignored files aside). `None` when git
+/// cannot read the worktree at all.
+pub fn git_worktree_changes(path: &str) -> Option<Vec<String>> {
+    let out = run_in("git", &["status", "--porcelain"], Some(path));
+    if !out.exit_ok {
+        return None;
+    }
+    Some(
+        out.stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.to_string())
+            .collect(),
+    )
+}
+
+/// Remove a feature worktree only when it holds nothing a commit has not
+/// preserved.
+///
+/// Uncommitted edits and untracked files exist only in the worktree's
+/// directory: no branch ref and no object holds them. So a worktree with any
+/// (`git status --porcelain` non-empty) is kept, and this prints by name which
+/// worktree was kept and why. A clean one is removed with plain
+/// `git worktree remove` — never `--force`, so git's own refusal is a second
+/// guard. Returns whether the worktree was removed.
 pub fn git_worktree_remove(path: &str) -> bool {
-    run("git", &["worktree", "remove", "--force", path]).exit_ok
+    match git_worktree_changes(path) {
+        Some(changes) if changes.is_empty() => {}
+        Some(changes) => {
+            println!(
+                "Kept worktree {}: {} uncommitted or untracked change(s); commit or discard them, then run cleanup-worktrees",
+                path,
+                changes.len()
+            );
+            for c in changes.iter().take(10) {
+                println!("  {}", c);
+            }
+            return false;
+        }
+        None => {
+            println!(
+                "Kept worktree {}: git could not read its status, so it is not removed",
+                path
+            );
+            return false;
+        }
+    }
+    run("git", &["worktree", "remove", path]).exit_ok
 }
 
 pub fn git_worktree_prune() {
@@ -554,10 +605,14 @@ pub fn git_sparse_checkout_disable_in(dir: &str) -> bool {
 /// path) merges cleanly — the commit is already part of the branch's history
 /// in the shared object database — but the branch name itself then lingers
 /// forever, because nothing ever retries the delete once the worktree that
-/// was blocking it is gone. Removing that worktree first is safe for exactly
-/// the reason the retry is safe: the commit does not live in the worktree,
-/// it lives in the branch ref and the object database, so detaching the
-/// worktree loses nothing a merge has not already preserved elsewhere.
+/// was blocking it is gone. The worktree is freed only through
+/// [`git_worktree_remove`], which keeps it when it has uncommitted or
+/// untracked changes: those live only in the worktree's directory, not in the
+/// branch or the object database, so a merge has not preserved them. A kept
+/// worktree keeps its branch too (the delete is deferred), and a later
+/// `cleanup-worktrees` finishes both once the worktree is clean. On
+/// 2026-10-15 the old `--force` removal destroyed a worker's uncommitted test
+/// edits during a merge.
 pub fn git_branch_delete_freeing_worktree(branch: &str) -> bool {
     if run("git", &["branch", "-d", branch]).exit_ok {
         return true;
