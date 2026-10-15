@@ -142,10 +142,21 @@ fn rename_noreplace(
     }
 }
 
-/// The startup check: every directory from `path` up to `stop` (inclusive;
-/// `/` in production) is owned by `owner` or root and writable by nobody
-/// else. Refused by name, naming the first bad directory.
-pub fn check_ancestry(path: &Path, stop: &Path, owner: u32) -> Result<(), String> {
+/// The startup check: every directory from `path` up to `/` is owned by
+/// `owner` or root and writable by nobody else. Refused by name, naming the
+/// first bad directory. Production has no way to stop the walk early.
+pub fn check_ancestry(path: &Path, owner: u32) -> Result<(), String> {
+    walk_ancestry(path, Path::new("/"), owner)
+}
+
+/// [`check_ancestry`] stopping at `stop`: tests only, because this host's
+/// scratch ancestors are `0775`.
+#[cfg(test)]
+pub(crate) fn check_ancestry_until(path: &Path, stop: &Path, owner: u32) -> Result<(), String> {
+    walk_ancestry(path, stop, owner)
+}
+
+fn walk_ancestry(path: &Path, stop: &Path, owner: u32) -> Result<(), String> {
     let mut p = path.to_path_buf();
     loop {
         let md = std::fs::symlink_metadata(&p).map_err(|e| {
@@ -196,14 +207,36 @@ pub struct Binder {
     next_m: u64,
     active: BTreeMap<PathBuf, Bound>,
     /// Runs between the check and the move. Tests use it to swap a path at
-    /// the worst moment; production leaves it `None`.
-    pub before_move: Option<MoveHook>,
+    /// the worst moment. Absent from production builds.
+    #[cfg(test)]
+    pub(crate) before_move: Option<MoveHook>,
+    /// The defeat seam for the held-parent guard: re-open the parent by
+    /// path after the check instead of using the held fd. Absent from
+    /// production builds.
+    #[cfg(test)]
+    pub(crate) reopen_parent_by_path: bool,
 }
 
 impl Binder {
-    /// Open the run's binder. `run_dir` is `<run_root>/<run-id>`; `stop` is
-    /// where the ancestry check ends (`/` in production).
-    pub fn open(
+    /// Open the run's binder. `run_dir` is `<run_root>/<run-id>`. The
+    /// ancestry check always walks up to `/`.
+    pub fn open(run_dir: &Path, tmpdir_root: &Path, job_uid: u32) -> Result<Binder, String> {
+        Self::open_inner(run_dir, tmpdir_root, job_uid, Path::new("/"))
+    }
+
+    /// [`Binder::open`] with the ancestry check stopping at `stop`. Tests
+    /// only.
+    #[cfg(test)]
+    pub(crate) fn open_until(
+        run_dir: &Path,
+        tmpdir_root: &Path,
+        job_uid: u32,
+        stop: &Path,
+    ) -> Result<Binder, String> {
+        Self::open_inner(run_dir, tmpdir_root, job_uid, stop)
+    }
+
+    fn open_inner(
         run_dir: &Path,
         tmpdir_root: &Path,
         job_uid: u32,
@@ -218,7 +251,7 @@ impl Binder {
             .map_err(|e| e.to_string())?;
         // SAFETY: geteuid cannot fail.
         let me = unsafe { libc::geteuid() };
-        check_ancestry(&binds_path, stop, me)?;
+        walk_ancestry(&binds_path, stop, me)?;
         let binds = open_dir_abs(&binds_path)
             .map_err(|e| format!("cannot open {}: {e}", binds_path.display()))?;
         let binds_dev = fstat(&binds).map_err(|e| e.to_string())?.st_dev;
@@ -248,7 +281,10 @@ impl Binder {
             seq: 0,
             next_m,
             active: BTreeMap::new(),
+            #[cfg(test)]
             before_move: None,
+            #[cfg(test)]
+            reopen_parent_by_path: false,
         })
     }
 
@@ -358,9 +394,27 @@ impl Binder {
             "dev": st.st_dev, "ino": st.st_ino,
         }))
         .map_err(|e| refusal("bind-io", what(), e))?;
+        #[cfg(test)]
         if let Some(hook) = self.before_move.as_mut() {
             hook(source);
         }
+        #[cfg(test)]
+        let parent = if self.reopen_parent_by_path {
+            // The defeat seam: what a path-based implementation would do.
+            let c = cstr(source.parent().expect("a source has a parent"));
+            // SAFETY: a valid C string; result checked.
+            let fd = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0, "seam: reopen parent by path");
+            // SAFETY: a fresh fd we own.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        } else {
+            parent
+        };
         match rename_noreplace(&parent, Path::new(&name), &m_fd, Path::new(&name)) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {

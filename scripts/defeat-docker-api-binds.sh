@@ -92,3 +92,9 @@ defeat "secrets dir left 0700" crates/flowd/src/server.rs "$FL" \
 defeat "orphan custody ignored by slot acquire" crates/ci/src/slots.rs "-p forgectl --test binary" \
   ci_exec_command::a_step_whose_client_died \
   'Ok(()) if custody.contains(&index) => {' 'Ok(()) if false && custody.contains(&index) => {'
+defeat "release path stops the ancestry walk early" $B "$FL" the_release_path_always_checks_up_to_the_root \
+  'Self::open_inner(run_dir, tmpdir_root, job_uid, Path::new("/"))' \
+  'Self::open_inner(run_dir, tmpdir_root, job_uid, run_dir.parent().unwrap())'
+defeat "parent re-opened by path instead of the held fd" $B "$FL" \
+  a_parent_swapped_for_a_symlink_after_the_check_does_not_redirect \
+  '            reopen_parent_by_path: false,' '            reopen_parent_by_path: true,'

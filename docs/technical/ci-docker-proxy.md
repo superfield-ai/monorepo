@@ -853,9 +853,18 @@ in `scripts/defeat-docker-api-binds.sh`. Differences from the design above:
   nothing on the host, and only this run's children ever see this tree.
 - **The ACL walk skips entries the job does not own** and every symlink. It
   opens each entry beneath its parent with `RESOLVE_NO_SYMLINKS`.
-- **The ancestry check takes a stop directory.** Production passes `/`. The
-  tests pass their own scratch base, because this host's scratch ancestors
-  are `0775` (phase 2a, B1).
+- **The ancestry check always walks to `/` in production.** `Binder::open`
+  and `check_ancestry` take no stop directory. A stop exists only in
+  `#[cfg(test)]` constructors (`open_until`, `check_ancestry_until`), because
+  this host's scratch ancestors are `0775` (phase 2a, B1). There is no
+  config key or environment variable for it.
+  `the_release_path_always_checks_up_to_the_root` proves the release path
+  refuses a `0775` directory above a clean base.
+- **The held parent fd has its own defeat.** A `#[cfg(test)]` seam
+  re-opens the parent by path after the check. With it, the
+  parent-swap guard test fails: the move lands in the planted directory,
+  and the dev/inode check then refuses the bind. The seam and the move hook
+  are absent from production builds.
 - **A blocked return is an error naming the kept leaf.** It does not fail
   a step by itself yet. The transport, which owns the step, turns it into
   the step failure.

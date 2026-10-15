@@ -4,7 +4,8 @@
 //! (recorded in the doc), while production checks up to `/`.
 
 use super::binds::{
-    acl_names_uid, check_ancestry, reconcile, rewrite_bind_sources, Binder, Reconciled,
+    acl_names_uid, check_ancestry, check_ancestry_until, reconcile, rewrite_bind_sources, Binder,
+    Reconciled,
 };
 use super::CHILD_UID;
 use serde_json::{json, Value};
@@ -49,7 +50,7 @@ fn fixture(name: &str) -> Fixture {
 }
 
 fn binder(f: &Fixture) -> Binder {
-    Binder::open(&f.run, &f.tmp, me(), &f.base).expect("binder")
+    Binder::open_until(&f.run, &f.tmp, me(), &f.base).expect("binder")
 }
 
 fn dir_with_marker(p: &Path, text: &str) {
@@ -242,16 +243,16 @@ fn one_source_shared_by_two_children_returns_after_the_last() {
 #[test]
 fn the_ancestry_check_refuses_a_group_writable_directory() {
     let f = fixture("ancestry");
-    assert!(check_ancestry(&f.run, &f.base, me()).is_ok());
+    assert!(check_ancestry_until(&f.run, &f.base, me()).is_ok());
     std::fs::set_permissions(&f.run, std::fs::Permissions::from_mode(0o775)).unwrap();
-    let err = Binder::open(&f.run, &f.tmp, me(), &f.base)
+    let err = Binder::open_until(&f.run, &f.tmp, me(), &f.base)
         .err()
         .expect("refused");
     assert!(err.contains("refuses to start"), "{err}");
     assert!(err.contains(&f.run.display().to_string()), "{err}");
     std::fs::set_permissions(&f.run, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&f.base, std::fs::Permissions::from_mode(0o757)).unwrap();
-    let err = check_ancestry(&f.run, &f.base, me()).unwrap_err();
+    let err = check_ancestry_until(&f.run, &f.base, me()).unwrap_err();
     assert!(err.contains(&f.base.display().to_string()), "{err}");
     std::fs::set_permissions(&f.base, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -267,7 +268,7 @@ fn a_source_on_another_filesystem_is_refused_never_copied() {
     let other = shm.join(format!("forge-binds-xdev-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&other);
     dir_with_marker(&other.join("wt"), "opened");
-    let mut b = Binder::open(&f.run, &other, me(), &f.base).unwrap();
+    let mut b = Binder::open_until(&f.run, &other, me(), &f.base).unwrap();
     let err = b.bind(&other.join("wt")).unwrap_err();
     assert_eq!(err.rule, "bind-cross-device", "{err}");
     assert_eq!(
@@ -433,4 +434,72 @@ fn a_65534_child_gets_the_leaf_whatever_the_job_does_to_its_old_path() {
     std::fs::remove_file(src.join("child-file")).unwrap();
     std::fs::remove_file(src.join("target/child-file")).unwrap();
     assert!(!f.tmp.join("planted/child-file").exists());
+}
+
+/// The release path cannot stop early: with a group-writable directory
+/// above the fixture's own clean base, the test-only stop passes and
+/// `Binder::open` and `check_ancestry` still refuse, naming a directory
+/// above the base.
+#[test]
+fn the_release_path_always_checks_up_to_the_root() {
+    let f = fixture("to-root");
+    let wrapper = f.base.join("w");
+    let base = wrapper.join("base");
+    std::fs::create_dir_all(base.join("run")).unwrap();
+    std::fs::create_dir_all(base.join("tmp")).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o775)).unwrap();
+    for p in [&base, &base.join("run")] {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(Binder::open_until(&base.join("run"), &base.join("tmp"), me(), &base).is_ok());
+    let err = Binder::open(&base.join("run"), &base.join("tmp"), me())
+        .err()
+        .expect("the release path must walk past the base");
+    assert!(err.contains("refuses to start"), "{err}");
+    let named = err
+        .split(" is mode ")
+        .next()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap();
+    assert!(
+        !Path::new(named).starts_with(&base),
+        "it must name a directory above the base, got {named}"
+    );
+    assert!(check_ancestry(&base.join("run"), me()).is_err());
+}
+
+/// The defeat of the held-parent guard: with the parent re-opened by path
+/// after the check, the same swap as
+/// `a_parent_swapped_for_a_symlink_after_the_check_does_not_redirect`
+/// lands the move in the planted directory. The dev/inode check then
+/// catches it, so the bind is refused rather than redirected, but the
+/// guard test's outcome (the bind succeeds with the opened directory) is
+/// lost. That is what the held fd buys.
+#[test]
+fn without_the_held_parent_the_same_swap_hits_the_planted_directory() {
+    let f = fixture("seam");
+    let src = f.tmp.join("a/b");
+    dir_with_marker(&src, "opened");
+    dir_with_marker(&f.tmp.join("other/b"), "planted");
+    let mut b = binder(&f);
+    b.reopen_parent_by_path = true;
+    let tmp = f.tmp.clone();
+    b.before_move = Some(Box::new(move |_| {
+        std::fs::rename(tmp.join("a"), tmp.join("a.real")).unwrap();
+        symlink(tmp.join("other"), tmp.join("a")).unwrap();
+    }));
+    let err = b.bind(&src).unwrap_err();
+    assert_eq!(err.rule, "bind-swapped", "{err}");
+    // The planted directory was the one moved, then put back.
+    assert_eq!(
+        std::fs::read_to_string(f.tmp.join("other/b/marker")).unwrap(),
+        "planted"
+    );
+    assert!(
+        events(&f).contains(&"returned".to_string()),
+        "{:?}",
+        events(&f)
+    );
 }
