@@ -147,6 +147,10 @@ pub struct RunCost {
     /// both components above are known; an unconfined run has no container
     /// layer, so its worktree reading is the total.
     pub disk_bytes: Option<u64>,
+    /// The backend and the uid/gid the job ran under
+    /// (`flowd-ci-sandbox-without-docker`). `None` for an unconfined run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<forge_core::ci_backend::SandboxRecord>,
 }
 
 pub struct RunOutput {
@@ -293,6 +297,7 @@ pub fn run_commands_env(
         peak_memory_bytes: Some(0),
         disk_bytes: Some(0),
         cleaned_up: None,
+        sandbox: None,
     };
 
     if commands.is_empty() {
@@ -331,6 +336,9 @@ pub fn run_commands_env(
             command_cost.peak_memory_bytes,
         );
         container_cost.disk_bytes = add_known(container_cost.disk_bytes, command_cost.disk_bytes);
+        if command_cost.sandbox.is_some() {
+            container_cost.sandbox = command_cost.sandbox.clone();
+        }
         stdout.push_str(&result.stdout);
         stderr.push_str(&result.stderr);
         if !result.exit_ok {
@@ -424,6 +432,7 @@ fn finish_cost(
         container_disk_bytes: confined.then_some(container_cost.disk_bytes).flatten(),
         disk_bytes,
         cache_partitions: Vec::new(),
+        sandbox: confined.then(|| container_cost.sandbox.clone()).flatten(),
     }
 }
 
@@ -466,6 +475,7 @@ struct ContainerCost {
     peak_memory_bytes: Option<u64>,
     disk_bytes: Option<u64>,
     cleaned_up: Option<bool>,
+    sandbox: Option<forge_core::ci_backend::SandboxRecord>,
 }
 
 fn unique_cost_path(dir: &Path, kind: &str) -> PathBuf {
@@ -628,6 +638,7 @@ fn read_container_cost(path: &Path) -> ContainerCost {
         peak_memory_bytes: field("peak_memory_bytes"),
         disk_bytes: None,
         cleaned_up: None,
+        sandbox: None,
     }
 }
 
@@ -758,7 +769,7 @@ fn run_confined(
         Err(_) => cache::EphemeralDirs::default(),
     };
     let cfg = &cfg;
-    match forge_sandbox::confine_retained_in(
+    let (confined, tier) = match forge_sandbox::backend::confine_ci(
         cfg,
         &workdir,
         &mount,
@@ -766,11 +777,17 @@ fn run_confined(
         &run_label,
         "sh",
         &args,
+        crate::ci_sandbox::backend_probe(),
     ) {
+        Ok((wrapped, tier)) => (Ok(wrapped), Some(tier)),
+        Err(why) => (Err(why), None),
+    };
+    match confined {
         Ok((program, argv)) => {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let mut result = forge_git::run_in(&program, &argv_refs, None);
             let mut cost = read_container_cost(&report_path);
+            cost.sandbox = tier.map(|t| t.record());
             let ids = container_ids(&format!("label={}", run_label), None);
             if let Some(container_id) = ids.first() {
                 let inspected = forge_git::run_in(
@@ -1065,6 +1082,7 @@ impl RunExecutor {
                     container_disk_bytes: ran.container_bytes,
                     disk_bytes: ran.container_bytes,
                     cache_partitions: ran.cache_partitions,
+                    sandbox: ran.sandbox,
                     ..RunCost::default()
                 },
                 failed_command: ran.failed_command,
@@ -1181,6 +1199,8 @@ impl RunExecutor {
 /// reflects flowd's own answer verbatim; nothing here is a locally
 /// re-derived guess (`docs/technical/daemon.md` §2: the grants this used to
 /// check in-process no longer exist in this process at all).
+// One verdict per step of a dry run; the size gap is not on any hot path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum DryRunVerdict {
     /// The step declares no `capabilities`/`secrets`: there was nothing to
@@ -1685,9 +1705,31 @@ pub fn ci_exec(request: &CiExec<'_>) -> Result<CiExecResult, String> {
         docker_args.push("-e".to_string());
         docker_args.push(format!("FORGE_GIT_COMMIT_OVERRIDE={}", sha));
     }
+    // `flowd-ci-sandbox-without-docker`: the backend declaration is the
+    // one committed at `request.sha`, read before any worktree or log exists
+    // so a missing backend is refused first. flowd probes it again when it
+    // spawns.
+    let (ci_sandbox, ci_require) = crate::ci_sandbox::committed_ci_sandbox(repo, request.sha)?;
+    if forge_core::ci_backend::is_declared(&ci_sandbox, &ci_require) {
+        forge_sandbox::backend::select_backend(
+            &ci_sandbox,
+            &ci_require,
+            crate::ci_sandbox::backend_probe(),
+        )?;
+        forge_core::ci_backend::refuse_unpinned_image(&image, |path| {
+            let shown = forge_git::run_in(
+                "git",
+                &["show", &format!("{}:{path}", request.sha)],
+                Some(repo),
+            );
+            shown.exit_ok.then_some(shown.stdout)
+        })?;
+    }
     let sandbox = SandboxConfig {
         image: image.clone(),
         docker_args,
+        ci_sandbox,
+        ci_require,
         ..SandboxConfig::default()
     };
 

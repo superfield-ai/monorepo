@@ -1159,6 +1159,7 @@ fn resolve_run_step_for(
         container_bytes: spawned.container_bytes,
         failed_command: spawned.failed_command,
         cache_partitions,
+        sandbox: spawned.sandbox,
     }
 }
 

@@ -457,6 +457,62 @@ fn the_operator_file_supplies_the_default_agent_identity() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `flowd-ci-sandbox-without-docker`: while the privilege refusal is opt-in,
+/// a project that asks for `nested_containers` or a privileged docker arg
+/// without declaring `ci.sandbox` is warned on stderr at every load, naming
+/// ARCH-P-006 and the feature that makes the refusal unconditional. The
+/// command still runs; a declared project with the same request is refused.
+#[test]
+fn an_undeclared_privilege_request_warns_at_every_load() {
+    let root = scratch("ci-privilege-warning");
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let repo = repo(&root, "proj");
+    let store = root.join("proj.plan");
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  command: 'true'\n  capabilities: ['nested_containers']\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = forgectl(&repo, &home, &store, &["show-default-branch"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(err.contains("ARCH-P-006"), "{err}");
+        assert!(err.contains("nested_containers"), "{err}");
+        assert!(err.contains("feature ci-docker-test-lane"), "{err}");
+    }
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  command: 'true'\n  docker_args: ['--privileged']\n",
+    )
+    .unwrap();
+    let err = stderr(&forgectl(&repo, &home, &store, &["show-default-branch"]));
+    assert!(
+        err.contains("--privileged") && err.contains("ARCH-P-006"),
+        "{err}"
+    );
+    std::fs::write(repo.join(".forgectl.yaml"), "ci:\n  command: 'true'\n").unwrap();
+    let err = stderr(&forgectl(&repo, &home, &store, &["show-default-branch"]));
+    assert!(
+        !err.contains("ARCH-P-006"),
+        "nothing privileged, nothing to warn: {err}"
+    );
+    std::fs::write(
+        repo.join(".forgectl.yaml"),
+        "ci:\n  command: 'true'\n  sandbox: [docker]\n  capabilities: ['nested_containers']\n",
+    )
+    .unwrap();
+    let out = forgectl(&repo, &home, &store, &["show-default-branch"]);
+    assert!(!out.status.success(), "a declared project is refused");
+    assert!(
+        stderr(&out).contains("CI sandbox refuses 'nested_containers'"),
+        "{}",
+        stderr(&out)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[allow(dead_code)]
 fn sweep_dead_scratch_dirs_6d4092b0() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {

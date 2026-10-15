@@ -433,6 +433,7 @@ fn put(store: &std::path::Path, cfg: &Config, ev: Option<JobEvidence>) {
             selection: Vec::new(),
             profile: None,
             job_evidence: ev,
+            sandbox: None,
         },
     )
     .unwrap();

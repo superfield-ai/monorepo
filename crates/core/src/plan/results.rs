@@ -151,6 +151,11 @@ pub struct StepResultFile {
     /// when absent, so every existing result reads and writes byte-identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_evidence: Option<forge_flowd_protocol::job_evidence::JobEvidence>,
+    /// The CI backend and the job uid/gid (`flowd-ci-sandbox-without-docker`).
+    /// Left out when absent: a result without it predates the field and is
+    /// not evidence of an unprivileged run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::ci_backend::SandboxRecord>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -417,6 +422,7 @@ mod tests {
             selection: Vec::new(),
             profile: None,
             job_evidence: None,
+            sandbox: None,
         }
     }
 
@@ -633,6 +639,7 @@ mod tests {
                 selection: Vec::new(),
                 profile: None,
                 job_evidence: None,
+                sandbox: None,
             },
         )
         .expect("write node A's second, config-real record");

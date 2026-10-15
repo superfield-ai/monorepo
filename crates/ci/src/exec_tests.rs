@@ -602,6 +602,92 @@ use forge_core::FlowExpect;
         assert_eq!(orphans, vec!["bbb", "ccc", "ddd", "eee"]);
     }
 
+    /// `flowd-ci-sandbox-without-docker`: a declared backend that is missing
+    /// is refused by name, and the next entry is never tried — even when it
+    /// would answer. Nothing spawns.
+    #[test]
+    fn a_missing_declared_backend_is_refused_and_never_falls_back() {
+        use forge_sandbox::backend::CiBackend;
+        crate::ci_sandbox::test_probe::set(|b| b == CiBackend::Fastenv);
+        let dir = scratch("ci-backend-missing");
+        let sandbox = SandboxConfig {
+            image: "alpine:3".to_string(),
+            ci_sandbox: vec!["docker".into(), "fastenv".into()],
+            ..Default::default()
+        };
+        let (result, cost) = run_confined(&sandbox, Some(&dir), "true", &[]);
+        crate::ci_sandbox::test_probe::set(forge_sandbox::backend::backend_available);
+        assert!(!result.exit_ok);
+        assert!(
+            result.stderr.contains("'docker' is required"),
+            "{}",
+            result.stderr
+        );
+        assert!(result.stderr.contains("no fallback"), "{}", result.stderr);
+        assert_eq!(cost.sandbox, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Running as root (ctl's own CI container), a root-owned workspace is
+    /// refused by name; the workspace is then handed to `nobody` (65534) so
+    /// the job runs unprivileged. Returns the uid the job must run as.
+    fn unprivileged_workspace(dir: &std::path::Path, refused: impl FnOnce() -> String) -> u32 {
+        let me = std::process::Command::new("id").arg("-u").output().unwrap();
+        let me: u32 = String::from_utf8_lossy(&me.stdout).trim().parse().unwrap();
+        if me != 0 {
+            return me;
+        }
+        let err = refused();
+        assert!(err.contains("refuses to run the job as uid 0"), "{err}");
+        let chown = std::process::Command::new("chown")
+            .args(["-R", "65534:65534"])
+            .arg(dir)
+            .status()
+            .unwrap();
+        assert!(chown.success());
+        65534
+    }
+
+    /// A declared docker run records docker and the job's non-zero uid, and
+    /// its root is read-only: writing outside the scratch tmpfs and the
+    /// workspace fails, writing inside them succeeds.
+    #[test]
+    fn a_declared_docker_run_is_read_only_and_records_its_uid() {
+        if !forge_sandbox::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let dir = scratch("ci-backend-docker");
+        let sandbox = SandboxConfig {
+            image: "alpine:3".to_string(),
+            ci_sandbox: vec!["docker".into()],
+            ..Default::default()
+        };
+        let expected_uid = unprivileged_workspace(&dir, || {
+            run_confined(&sandbox, Some(&dir), "true", &[]).0.stderr
+        });
+        let (ok, cost) = run_confined(
+            &sandbox,
+            Some(&dir),
+            "touch /tmp/scratch && touch ./inside && id -u",
+            &[],
+        );
+        assert!(ok.exit_ok, "{}", ok.stderr);
+        let record = cost.sandbox.expect("a confined run names its tier");
+        assert_eq!(record.backend, "docker");
+        assert_ne!(record.uid, 0);
+        assert_eq!(record.uid, expected_uid);
+        assert_eq!(ok.stdout.trim(), record.uid.to_string());
+        let (blocked, _) = run_confined(&sandbox, Some(&dir), "touch /opt/outside", &[]);
+        assert!(!blocked.exit_ok, "the root must be read-only");
+        assert!(
+            blocked.stderr.contains("Read-only file system"),
+            "{}",
+            blocked.stderr
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn retained_container_is_removed_after_accounting() {
         if !forge_sandbox::docker_available() {

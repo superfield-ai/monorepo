@@ -467,6 +467,7 @@ pub(crate) fn ran_record(
         selection: Vec::new(),
         profile: None,
         job_evidence: None,
+        sandbox: report.cost.sandbox.clone(),
     }
 }
 

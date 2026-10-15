@@ -494,7 +494,7 @@ fn docker_argv_with_lifecycle(
 /// `container_workdir` is the `-w` value — the directory the command runs in
 /// inside the container, which with [`stable_workdir_mount`] is not the host
 /// path.
-fn docker_argv_with_lifecycle_in(
+pub(crate) fn docker_argv_with_lifecycle_in(
     config: &SandboxConfig,
     owner_dir: &Path,
     container_workdir: &Path,
@@ -1251,6 +1251,7 @@ fn sweep_dead_scratch_dirs_7dbc1fbf() {
 #[cfg(test)]
 mod login_tests;
 
+pub mod backend;
 pub mod egress;
 pub mod identity;
 pub mod volumes;

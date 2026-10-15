@@ -377,6 +377,7 @@ impl ProjectConfig {
             ));
         }
         capability_names::validate_names(&self.ci.capabilities, file, None)?;
+        crate::ci_backend::validate_ci(&self.ci, &self.sandbox.image, file)?;
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {
@@ -636,6 +637,10 @@ pub struct Config {
     pub trunk: Resolved<String>,
     pub ci_command: Resolved<String>,
     pub ci_capabilities: Resolved<Vec<String>>,
+    /// See [`CiSection::sandbox`].
+    pub ci_sandbox: Resolved<Vec<String>>,
+    /// See [`CiSection::require`].
+    pub ci_require: Resolved<String>,
     /// See [`CiSection::cache`].
     pub ci_cache: Resolved<Vec<crate::cache::CacheMount>>,
     /// `ci.profiles` (`ci-docs-only-profile`); empty means no light profile.
@@ -734,6 +739,8 @@ impl Default for Config {
             trunk: Resolved::default_of("main".to_string()),
             ci_command: Resolved::default_of(String::new()),
             ci_capabilities: Resolved::default_of(Vec::new()),
+            ci_sandbox: Resolved::default_of(Vec::new()),
+            ci_require: Resolved::default_of(String::new()),
             ci_cache: Resolved::default_of(Vec::new()),
             ci_profiles: Resolved::default_of(Vec::new()),
             ci_workflow: Resolved::default_of(Vec::new()),

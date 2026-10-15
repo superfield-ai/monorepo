@@ -1375,3 +1375,28 @@ fn ci_groups_round_trip_and_refuse_an_empty_command() {
     // A file with no groups renders without the key.
     assert!(!ProjectConfig::default().render().unwrap().contains("groups"));
 }
+
+/// `flowd-ci-sandbox-without-docker`: a project that declares `ci.sandbox`
+/// or `ci.require` is refused at load when it asks for privilege, by name;
+/// a project that declares neither loads as before (ctl's own CI).
+#[test]
+fn a_declared_ci_sandbox_refuses_privilege_at_load() {
+    let ok = ProjectConfig::parse("ci:\n  command: 'true'\n  sandbox: [docker, fastenv]\n  require: docker\n").unwrap();
+    assert_eq!(ok.ci.sandbox, vec!["docker", "fastenv"]);
+    assert_eq!(ok.ci.require, "docker");
+    for (yaml, name) in [
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  capabilities: ['nested_containers']\n", "nested_containers"),
+        ("ci:\n  require: docker\n  workflow:\n    - name: a\n      run: 'true'\n      capabilities: ['nested_containers']\n", "nested_containers"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--privileged']\n", "--privileged"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  docker_args: ['--cap-add=SYS_ADMIN']\n", "--cap-add"),
+        ("ci:\n  command: 'true'\n  sandbox: [podman]\n", "podman"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  image: 'alpine:3'\n", "pins its CI image by digest"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\nsandbox:\n  image: 'alpine'\n", "pins its CI image by digest"),
+        ("ci:\n  command: 'true'\n  sandbox: [docker]\n  require: fastenv\n", "does not list"),
+    ] {
+        let err = ProjectConfig::parse(yaml).expect_err(yaml);
+        assert!(err.contains(name), "{yaml}: {err}");
+    }
+    let legacy = "ci:\n  command: 'true'\n  capabilities: ['network', 'nested_containers']\n";
+    assert!(ProjectConfig::parse(legacy).is_ok());
+}

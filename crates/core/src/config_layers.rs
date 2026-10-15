@@ -137,6 +137,8 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
         &project.ci.capabilities,
         Layer::Project,
     );
+    set_list(&mut config.ci_sandbox, &project.ci.sandbox, Layer::Project);
+    set_str(&mut config.ci_require, &project.ci.require, Layer::Project);
     set_list(&mut config.ci_cache, &project.ci.cache, Layer::Project);
     set_list(
         &mut config.ci_profiles,

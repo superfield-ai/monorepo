@@ -6,6 +6,7 @@ pub mod build_cleanup;
 pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;
+pub mod ci_backend;
 pub mod ci_profile;
 pub mod ci_queue;
 pub mod claim_ack;

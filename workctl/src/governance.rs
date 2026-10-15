@@ -1816,6 +1816,7 @@ fn execute_sandbox(db: &mut Database, command: SandboxCommands) -> CommandOutcom
                 memory: memory.unwrap_or_default(),
                 pids: pids.unwrap_or_default(),
                 nested_containers,
+                ..Default::default()
             };
             // A credential in a container that cannot reach anything is a
             // credential the agent can read for nothing. Refusing the pair

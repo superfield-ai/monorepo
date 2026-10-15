@@ -110,6 +110,16 @@ pub struct CiSection {
     /// The `ci.command` twin of [`CiStep::capabilities`].
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// CI isolation backends, in order (`flowd-ci-sandbox-without-docker`,
+    /// [`crate::ci_backend`]). The first entry, or [`CiSection::require`],
+    /// is the one backend for every run; no later entry is a fallback.
+    /// Declaring this or `require` also refuses `nested_containers` and
+    /// privileged `docker_args` at load.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox: Vec<String>,
+    /// Pins the backend from [`CiSection::sandbox`]. Empty means its first.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub require: String,
     /// The `ci.command` twin of [`CiStep::cache`]. See `crate::cache`.
     #[serde(default)]
     pub cache: Vec<crate::cache::CacheMount>,

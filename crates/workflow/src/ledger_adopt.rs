@@ -251,6 +251,7 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             selection: Vec::new(),
             profile: Some(label.clone()),
             job_evidence: None,
+            sandbox: None,
         };
         let _ = forge_core::plan::results::write_step_result(&store, &record);
     }
