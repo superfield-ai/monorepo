@@ -193,7 +193,18 @@ pub fn git_worktree_add_detached_in(repo: &str, path: &str, sha: &str) -> CmdRes
 /// Only for throwaway worktrees the caller itself created at a fixed sha (CI
 /// runs, flowd attempt workspaces): nobody edits in them, so nothing in them
 /// is anyone's work. Feature worktrees go through [`git_worktree_remove`].
+///
+/// Refuses (returns false, removes nothing) a worktree whose HEAD is a
+/// symbolic ref: a worktree with a branch checked out is somebody's feature
+/// worktree, and `--force` would destroy its uncommitted work.
 pub fn git_worktree_remove_in(repo: &str, path: &str) -> bool {
+    if run_in("git", &["symbolic-ref", "-q", "HEAD"], Some(path)).exit_ok {
+        eprintln!(
+            "Refused to force-remove worktree {}: it has a branch checked out, so it may hold someone's work",
+            path
+        );
+        return false;
+    }
     run_in("git", &["worktree", "remove", "--force", path], Some(repo)).exit_ok
 }
 
@@ -1954,5 +1965,49 @@ mod trunk_reach_tests {
         assert!(!merged_into_trunk(&fresh));
         assert_eq!(trunk_reach(&repo), TrunkReach::NotReached, "trunk itself");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod worktree_remove_in_tests {
+    use super::*;
+
+    fn sh(dir: &std::path::Path, script: &str) {
+        let ok = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "`{}` failed", script);
+    }
+
+    #[test]
+    fn force_removal_refuses_a_branch_worktree_and_takes_a_detached_one() {
+        let root = std::env::temp_dir().join(format!("forge-git-remove-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -qb main && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init \
+             && git branch feature/x && git worktree add -q ../branch-wt feature/x \
+             && git worktree add -q --detach ../detached-wt HEAD",
+        );
+        let branch_wt = root.join("branch-wt");
+        std::fs::write(branch_wt.join("work.txt"), "uncommitted\n").unwrap();
+        let repo_s = repo.to_str().unwrap();
+        assert!(
+            !git_worktree_remove_in(repo_s, branch_wt.to_str().unwrap()),
+            "a worktree with a branch checked out must be refused"
+        );
+        assert_eq!(
+            std::fs::read_to_string(branch_wt.join("work.txt")).unwrap(),
+            "uncommitted\n"
+        );
+        let detached = root.join("detached-wt");
+        assert!(git_worktree_remove_in(repo_s, detached.to_str().unwrap()));
+        assert!(!detached.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
