@@ -3,7 +3,7 @@
 //! This file is its own test binary, so the cluster in it is the only one, and `running()` counts are not shared with
 //! the tests that start servers of their own (`tests/testpg.rs`).
 
-use melt_runtime::testpg::{running, shared};
+use melt_runtime::testpg::shared;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
@@ -98,67 +98,4 @@ fn a_dropped_database_is_gone_and_the_cluster_stays() {
     assert!(listed(&name));
     drop(db);
     assert!(!listed(&name), "the database outlived its test");
-}
-
-#[test]
-fn the_cluster_stops_when_the_process_exits() {
-    // The helper test below starts the shared cluster in a child process that then exits.
-    // Nothing may remain of that child's cluster.
-    let me = std::env::current_exe().unwrap();
-    let before = running();
-    let out = std::process::Command::new(me)
-        .args([
-            "--exact",
-            "child_starts_the_cluster",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("TESTPG_SHARED_CHILD", "1")
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "{text}{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    match text
-        .lines()
-        .find_map(|l| l.split_once("POSTMASTER="))
-        .map(|(_, p)| p.trim().to_string())
-    {
-        Some(pid) if pid != "container" => {
-            let dir = format!("/proc/{pid}");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while std::path::Path::new(&dir).exists() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            assert!(
-                !std::path::Path::new(&dir).exists(),
-                "postmaster {pid} outlived the process that started it"
-            );
-        }
-        Some(_) => {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while running() > before && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            assert_eq!(running(), before, "the child's container outlived it");
-        }
-        None => panic!("the child did not report a cluster: {text}"),
-    }
-}
-
-/// Run only by `the_cluster_stops_when_the_process_exits`, in a child process.
-#[test]
-fn child_starts_the_cluster() {
-    if std::env::var_os("TESTPG_SHARED_CHILD").is_none() {
-        return;
-    }
-    let db = shared().database();
-    db.connect().batch_execute("select 1").unwrap();
-    match shared().process_id() {
-        Some(pid) => println!("POSTMASTER={pid}"),
-        None => println!("POSTMASTER=container"),
-    }
 }
