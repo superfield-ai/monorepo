@@ -31,16 +31,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-fn forgectl(root: &Path, repo: &Path, store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
-    let xdg = root.join("xdg");
-    std::fs::create_dir_all(&xdg).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+fn forgectl(_root: &Path, repo: &Path, store: &Path, caps: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = support::forgectl();
     cmd.current_dir(repo)
         .arg("--db")
         .arg(store)
         .args(args)
-        .env("HOME", root)
-        .env("XDG_CONFIG_HOME", &xdg)
         .env_remove("FORGECTL_CAPS")
         .env_remove("FORGECTL_AGENT")
         .env_remove("FORGECTL_CI_COMMAND")

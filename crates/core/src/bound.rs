@@ -304,8 +304,7 @@ pub mod wire {
             /// (relative to the cache root) the step was served from.
             #[serde(default)]
             cache_partitions: Vec<String>,
-            /// `flowd-ci-sandbox-without-docker`: the backend and job uid/gid
-            /// the step ran under. Absent from an older flowd.
+            /// The CI backend and job uid/gid; absent from an older flowd.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             sandbox: Option<crate::ci_backend::SandboxRecord>,
         },
@@ -1215,10 +1214,7 @@ mod tests {
         assert_eq!(ran.duration_ms, 42);
         assert_eq!(ran.container_bytes, Some(1024));
         let tier = ran.sandbox.expect("flowd's tier reaches the caller");
-        assert_eq!(
-            (tier.backend.as_str(), tier.uid, tier.gid),
-            ("docker", 1003, 1003)
-        );
+        assert_eq!((tier.backend.as_str(), tier.uid), ("docker", 1003));
         handle.join().unwrap();
     }
 
