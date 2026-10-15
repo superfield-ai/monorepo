@@ -35,3 +35,20 @@ defeat "internal network without the isolated gateway" "$BOTH" \
         // `--internal`'
 defeat "network not internal without an egress grant" "$BOTH" \
   'let internal = !egress_granted ||' 'let internal = false && !egress_granted ||'
+R=crates/flowd/src/docker_api/run_network.rs
+cp "$R" "$R.defeat-bak"
+python3 - "$R" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+a = "    let Some(problem) = problem else {"
+assert a in s
+open(p, "w").write(s.replace(a, "    let problem: Option<String> = problem.and(None);\n" + a, 1))
+PY
+echo "defeat: an unisolated network is not verified"
+if nice cargo test -p forge-flowd --lib docker_api::run_network_tests::a_network_the_daemon_did_not_isolate -- --test-threads=1 2>&1 | grep -q 'test result: FAILED'; then
+  echo "  BITES  a_network_the_daemon_did_not_isolate_is_refused_and_removed"
+else
+  echo "  MISSES a_network_the_daemon_did_not_isolate_is_refused_and_removed"
+fi
+cp "$R.defeat-bak" "$R" && rm "$R.defeat-bak"

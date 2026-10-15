@@ -37,8 +37,15 @@ fn docker_ready() -> bool {
     ok
 }
 
+/// Per test, not per process: the tests run in parallel, and one's
+/// cleanup must never remove another's containers. libtest names each
+/// test's thread after the test.
 fn label() -> String {
-    format!("forge.test.bind-exp={}", std::process::id())
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .replace(':', "_");
+    format!("forge.test.bind-exp={}-{test}", std::process::id())
 }
 
 /// Removes every container this test process created, by its own label.

@@ -386,6 +386,17 @@ host's own address, and outside DNS fails
 proxy's sockets are host paths that are never mounted, so no container sees
 them.
 
+Isolation is never assumed. ctl's first CI run of this series ran the
+tests against the CI image's nested `docker.io` 26.1.5, which predates the
+isolated gateway mode (docker 28) and silently ignored the option: the job
+reached the run network's gateway (172.19.0.1). So after creating any
+internal network, flowd inspects it (`run_network::verify_isolated`). It
+must carry the isolated option and have no gateway address. Otherwise the
+network is removed and the run refused by name, naming the daemon version.
+The transport must call the same check after every internal network it
+creates for a job. On a daemon that cannot isolate, the reachability test
+verifies that refusal and says so on stderr. It never passes silently.
+
 Residual, and not theoretical: a network created under a `network` grant is
 not internal, and its children can reach host ports through its gateway.
 This host has listeners on `0.0.0.0` (the dashboard, k3s). Until egress goes

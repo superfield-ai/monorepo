@@ -12,7 +12,9 @@
 use super::create_policy::{check_network_create, ISOLATED_GATEWAY_OPTION};
 use super::create_policy_tests::scope;
 use super::engine::Engine;
-use super::run_network::{create_run_network, remove_run_network, run_network_name};
+use super::run_network::{
+    create_run_network, remove_run_network, run_network_name, verify_isolated,
+};
 use super::{RunScope, LABEL_RUN};
 use serde_json::json;
 use std::net::{TcpListener, UdpSocket};
@@ -114,7 +116,27 @@ fn the_job_and_a_child_reach_nothing_on_the_host() {
     s.run_id = format!("net-{}", std::process::id());
     let _c = Cleanup(s.clone());
     let engine = Engine::from_env();
-    let network = create_run_network(&engine, &s).expect("run network");
+    let network = match create_run_network(&engine, &s) {
+        Ok(network) => network,
+        Err(refused) => {
+            // A daemon that cannot isolate an internal network's gateway
+            // (ctl's CI nested docker.io, 2026-10-15). The reachability
+            // claim cannot hold there, so the test verifies the refusal
+            // instead: by name, naming the daemon, network removed. It says
+            // so loudly; it never passes silently.
+            eprintln!("LOUD: this daemon cannot isolate; verifying the refusal instead: {refused}");
+            assert!(refused.contains("does not isolate"), "{refused}");
+            assert!(refused.contains("Docker daemon "), "{refused}");
+            assert!(refused.contains("was removed"), "{refused}");
+            let gone = Command::new("docker")
+                .args(["network", "inspect", &run_network_name(&s.run_id)])
+                .output()
+                .map(|o| !o.status.success())
+                .unwrap_or(false);
+            assert!(gone, "a refused network must not be left behind");
+            return;
+        }
+    };
     assert_eq!(network, run_network_name(&s.run_id));
     let labels = Command::new("docker")
         .args(["network", "inspect", &network, "--format"])
@@ -201,4 +223,44 @@ fn the_job_and_a_child_reach_nothing_on_the_host() {
     );
     drop(listener);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The refusal path, reproduced on a daemon that does isolate: a network
+/// created internal but without the isolated gateway option (what a daemon
+/// that ignores the option leaves behind) is refused by name, naming the
+/// daemon version, and removed.
+#[test]
+fn a_network_the_daemon_did_not_isolate_is_refused_and_removed() {
+    if !docker_ready() {
+        return;
+    }
+    let engine = Engine::from_env();
+    let name = format!("forge-test-noiso-{}", std::process::id());
+    let r = engine
+        .request(
+            "POST",
+            "/networks/create",
+            Some(&json!({"Name": name, "Internal": true, "Labels": {"forge.test.net": std::process::id().to_string()}})),
+        )
+        .unwrap();
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    struct RemoveNet(String);
+    impl Drop for RemoveNet {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["network", "rm", &self.0])
+                .output();
+        }
+    }
+    let _guard = RemoveNet(name.clone());
+    let err = verify_isolated(&engine, &name).unwrap_err();
+    assert!(err.contains("does not isolate"), "{err}");
+    assert!(err.contains("Docker daemon "), "{err}");
+    assert!(err.contains("was removed"), "{err}");
+    let gone = Command::new("docker")
+        .args(["network", "inspect", &name])
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(false);
+    assert!(gone, "the unisolated network must be removed");
 }
