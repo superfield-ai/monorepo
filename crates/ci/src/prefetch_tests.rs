@@ -31,22 +31,36 @@ impl Drop for Scratch {
     }
 }
 
-fn skip_without_docker_or_as_root() -> bool {
+const ALPINE: &str =
+    "alpine@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6";
+
+/// `None` only on a host with no docker, which prints a visible skip line.
+/// Otherwise the pinned image is present (pulled by digest, or the test
+/// fails), and the uid the job must run as is returned: as root, the
+/// fixture is handed to `nobody` (65534), the trunk pattern.
+fn prepare(scratch: &Scratch) -> Option<u32> {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
-        return true;
+        eprintln!("skipped: no docker");
+        return None;
     }
+    ensure_pinned_image(ALPINE).unwrap_or_else(|why| panic!("{why}"));
     let me = std::process::Command::new("id").arg("-u").output().unwrap();
-    if String::from_utf8_lossy(&me.stdout).trim() == "0" {
-        eprintln!("skipping: the declared backend refuses a root-owned workspace");
-        return true;
+    let me: u32 = String::from_utf8_lossy(&me.stdout).trim().parse().unwrap();
+    if me != 0 {
+        return Some(me);
     }
-    false
+    let chown = std::process::Command::new("chown")
+        .args(["-R", "65534:65534"])
+        .arg(&scratch.0)
+        .status()
+        .unwrap();
+    assert!(chown.success());
+    Some(65534)
 }
 
 fn sandbox() -> SandboxConfig {
     SandboxConfig {
-        image: "alpine:3".to_string(),
+        image: ALPINE.to_string(),
         ci_sandbox: vec!["docker".into()],
         ..Default::default()
     }
@@ -86,10 +100,10 @@ fn job(scratch: &Scratch, socket: &Path, cache: &[CacheMount], command: &str) ->
 /// fetched set is in the record.
 #[test]
 fn a_prefetch_fills_the_cache_and_the_job_reads_it_offline_read_only() {
-    if skip_without_docker_or_as_root() {
-        return;
-    }
     let scratch = Scratch::new("offline");
+    let Some(uid) = prepare(&scratch) else {
+        return;
+    };
     let socket = networked_flowd();
     let cache = deps();
     let entries = vec![
@@ -148,6 +162,7 @@ fn a_prefetch_fills_the_cache_and_the_job_reads_it_offline_read_only() {
         "the job must read the cache offline: {}",
         read.stderr
     );
+    assert_eq!(read.cost.sandbox.as_ref().map(|t| t.uid), Some(uid));
     assert_eq!(read.stdout.trim(), "toolchain");
     assert!(!write.success, "a cache mount must be read-only in the job");
     assert!(write.stderr.contains("Read-only"), "{}", write.stderr);
@@ -172,10 +187,10 @@ fn a_prefetch_fills_the_cache_and_the_job_reads_it_offline_read_only() {
 /// job never starts.
 #[test]
 fn a_wrong_digest_fails_before_the_job_starts() {
-    if skip_without_docker_or_as_root() {
-        return;
-    }
     let scratch = Scratch::new("digest");
+    let Some(_uid) = prepare(&scratch) else {
+        return;
+    };
     let socket = networked_flowd();
     let cache = deps();
     let pinned = |body: &[u8]| -> Vec<PrefetchEntry> {
@@ -231,10 +246,10 @@ fn a_wrong_digest_fails_before_the_job_starts() {
 /// The prefetch writes only into its caches: the workspace is read-only.
 #[test]
 fn a_prefetch_cannot_write_the_workspace() {
-    if skip_without_docker_or_as_root() {
-        return;
-    }
     let scratch = Scratch::new("ws-ro");
+    let Some(_uid) = prepare(&scratch) else {
+        return;
+    };
     let socket = networked_flowd();
     let cache = deps();
     let entries = vec![PrefetchEntry {
@@ -289,10 +304,10 @@ fn job_cache_marks_only_prefetched_caches_read_only() {
 /// An image with no `sha256sum` is refused by name at verify time.
 #[test]
 fn an_image_without_sha256sum_is_refused_by_name() {
-    if skip_without_docker_or_as_root() {
-        return;
-    }
     let scratch = Scratch::new("no-sha");
+    let Some(_uid) = prepare(&scratch) else {
+        return;
+    };
     let socket = networked_flowd();
     let cache = deps();
     let entries = vec![PrefetchEntry {
@@ -326,4 +341,10 @@ fn an_image_without_sha256sum_is_refused_by_name() {
         "{}",
         failure.message
     );
+}
+
+#[test]
+fn an_image_is_only_ever_pulled_by_digest() {
+    let err = ensure_pinned_image("alpine:3").unwrap_err();
+    assert!(err.contains("not pinned by digest"), "{err}");
 }

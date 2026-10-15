@@ -271,3 +271,34 @@ impl PrefetchRun<'_> {
 #[cfg(test)]
 #[path = "prefetch_tests.rs"]
 mod tests;
+
+/// Make `reference` present locally, pulling it by digest when it is not.
+/// A tag is refused: an image is only ever pulled by digest. Used by the
+/// prefetch tests, which must run (never skip) wherever docker is.
+pub fn ensure_pinned_image(reference: &str) -> Result<(), String> {
+    if !forge_core::ci_backend::is_digest_pinned(reference) {
+        return Err(format!(
+            "refusing to pull '{reference}': not pinned by digest"
+        ));
+    }
+    let present = std::process::Command::new("docker")
+        .args(["image", "inspect", reference])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if present {
+        return Ok(());
+    }
+    let pulled = std::process::Command::new("docker")
+        .args(["pull", "-q", reference])
+        .output()
+        .map_err(|e| format!("docker pull {reference}: {e}"))?;
+    if pulled.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "docker pull {reference} failed: {}",
+            String::from_utf8_lossy(&pulled.stderr).trim()
+        ))
+    }
+}

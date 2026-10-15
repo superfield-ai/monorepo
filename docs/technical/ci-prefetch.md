@@ -154,6 +154,22 @@ crate with one crates.io dependency (`itoa =1.0.11`):
 (`crates/workflow/src/tests/prefetch.rs`) is this measurement as a test,
 through `run_ci`. Its job also proves a write into the cache fails.
 
+## Cache ownership under a root flowd
+
+A declared job runs as the workspace owner. A cache directory created by a
+root process would be root-owned and unwritable to that uid, so
+`forge_core::cache::prepare_mounts_in` hands a freshly made, root-owned cache
+directory to the workspace owner when that owner is not root. Nothing else
+changes ownership.
+
+## Tests run everywhere docker is
+
+The prefetch tests never skip on root or on a missing image. As root they
+hand the fixture to `nobody` (65534) and assert the recorded uid. A missing
+image is pulled by digest (`forge_ci::prefetch::ensure_pinned_image`, which
+refuses a tag), and a failed pull fails the test with docker's reason. The
+one skip is a host with no docker, which prints `skipped: no docker`.
+
 ## Known limits
 
 - A tool that writes into `CARGO_HOME` (`cargo audit`'s advisory db) fails

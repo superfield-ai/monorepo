@@ -720,6 +720,7 @@ pub fn prepare_mounts_in(
                 ));
                 continue;
             }
+            give_to_workspace_owner(&host_path, workdir);
             make_scratch_world_writable(&host_path, container_path);
             prepared.docker_args.push("-v".to_string());
             prepared.docker_args.push(if mount.read_only {
@@ -730,6 +731,23 @@ pub fn prepare_mounts_in(
         }
     }
     Ok(prepared)
+}
+
+/// `flowd-ci-prefetch-step`: a declared-backend job runs as the workspace
+/// owner. A cache directory a root process just made would be unwritable to
+/// that uid, so it is handed to the workspace owner. Only a root-owned
+/// directory under a non-root workspace moves; nothing else changes.
+pub(crate) fn give_to_workspace_owner(host_path: &Path, workdir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(dir), Ok(ws)) = (std::fs::metadata(host_path), std::fs::metadata(workdir)) else {
+            return;
+        };
+        if dir.uid() == 0 && ws.uid() != 0 {
+            let _ = std::os::unix::fs::chown(host_path, Some(ws.uid()), Some(ws.gid()));
+        }
+    }
 }
 
 /// `ci-scratch-mount-world-writable`: a mount over a system temp directory

@@ -25,14 +25,6 @@ source = \"registry+https://github.com/rust-lang/crates.io-index\"
 checksum = \"49f1f14873335454500d59611f1cf4a4b0f786f9ac11f4312a78e4cf2566695b\"
 ";
 
-fn prefetch_image_present(image: &str) -> bool {
-    std::process::Command::new("docker")
-        .args(["image", "inspect", image])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 fn prefetch_sha256(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes)
@@ -96,20 +88,33 @@ fn prefetch_db(
     (db, store)
 }
 
-fn skip_prefetch_e2e(image: &str) -> bool {
+/// `None` only on a host with no docker, with a visible skip line. Else the
+/// pinned image is present (pulled by digest, or the test fails) and the
+/// job uid is returned. As root, the fixture tree is handed to `nobody`
+/// (65534), the trunk pattern, and git is told to trust it. Call with the
+/// cwd lock held: it sets process environment.
+fn prepare_prefetch_e2e(image: &str, root: &Path) -> Option<u32> {
     if skip_without_docker() {
-        return true;
+        eprintln!("skipped: no docker");
+        return None;
     }
+    forge_ci::prefetch::ensure_pinned_image(image).unwrap_or_else(|why| panic!("{why}"));
     let me = std::process::Command::new("id").arg("-u").output().unwrap();
-    if String::from_utf8_lossy(&me.stdout).trim() == "0" {
-        eprintln!("skipping: the declared backend refuses a root-owned workspace");
-        return true;
+    let me: u32 = String::from_utf8_lossy(&me.stdout).trim().parse().unwrap();
+    if me != 0 {
+        return Some(me);
     }
-    if !prefetch_image_present(image) {
-        eprintln!("skipping: {image} is not on this host");
-        return true;
+    sh(root, "chown -R 65534:65534 .");
+    std::env::set_var("GIT_CONFIG_COUNT", "1");
+    std::env::set_var("GIT_CONFIG_KEY_0", "safe.directory");
+    std::env::set_var("GIT_CONFIG_VALUE_0", "*");
+    Some(65534)
+}
+
+fn forget_git_trust() {
+    for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
+        std::env::remove_var(key);
     }
-    false
 }
 
 /// `run_ci` runs prefetch, verify and job: `cargo fetch --locked` fills a
@@ -118,9 +123,6 @@ fn skip_prefetch_e2e(image: &str) -> bool {
 /// fetched set.
 #[test]
 fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
-    if skip_prefetch_e2e(PREFETCH_RUST_IMAGE) {
-        return;
-    }
     let _guard = lock_cwd();
     let repo = repo_with_worktree("forge-workflow-prefetch-cargo");
     let wt = repo.join("../wt-x");
@@ -138,6 +140,10 @@ fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
     .unwrap();
     std::fs::write(wt.join("Cargo.lock"), FIXTURE_LOCK).unwrap();
     sh(&wt, "printf 'target\\n' > .gitignore && git add -A && git commit -qm fixture");
+    let Some(uid) = prepare_prefetch_e2e(PREFETCH_RUST_IMAGE, repo.parent().unwrap()) else {
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+        return;
+    };
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(&repo).unwrap();
 
@@ -167,10 +173,12 @@ fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
     let output = db.features["x"].ci_output.clone().unwrap_or_default();
     let record = recorded_ci(&db, &store);
     std::env::set_current_dir(&previous).unwrap();
+    forget_git_trust();
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 
     assert!(msg.contains("ci=PASS"), "{msg}\n{output}");
     assert!(output.contains("fx=42"), "{output}");
+    assert_eq!(record.sandbox.as_ref().map(|t| t.uid), Some(uid));
     let fetched = record.prefetch.expect("the result records the fetched set");
     assert_eq!(fetched.crates[0].lockfile, "Cargo.lock");
     assert_eq!(fetched.crates[0].sha256, prefetch_sha256(FIXTURE_LOCK.as_bytes()));
@@ -180,12 +188,13 @@ fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
 /// A wrong digest is recorded red and the job never runs.
 #[test]
 fn run_ci_with_a_wrong_digest_is_red_and_the_job_does_not_start() {
-    if skip_prefetch_e2e(PREFETCH_ALPINE_IMAGE) {
-        return;
-    }
     let _guard = lock_cwd();
     let repo = repo_with_worktree("forge-workflow-prefetch-digest");
     let wt = repo.join("../wt-x");
+    if prepare_prefetch_e2e(PREFETCH_ALPINE_IMAGE, repo.parent().unwrap()).is_none() {
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+        return;
+    }
     let previous = std::env::current_dir().unwrap();
     std::env::set_current_dir(&repo).unwrap();
     let prefetch = vec![forge_core::ci_prefetch::PrefetchEntry {
@@ -203,6 +212,7 @@ fn run_ci_with_a_wrong_digest_is_red_and_the_job_does_not_start() {
     let record = recorded_ci(&db, &store);
     let job_ran = wt.join("ran-job").exists();
     std::env::set_current_dir(&previous).unwrap();
+    forget_git_trust();
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 
     assert!(msg.contains("ci=FAIL"), "{msg}");
