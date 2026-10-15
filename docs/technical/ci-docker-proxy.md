@@ -409,6 +409,11 @@ later, 29.1.3 here), by `the_job_and_a_child_reach_nothing_on_the_host` run on
 the host. It is not proven in ctl's current CI, whose nested dockerd is
 26.1.5. There the test proves only the refusal.
 
+Since 2026-10-15 the CI image installs Docker's static 28.5.2, pinned by
+sha256 in `ci/Dockerfile` and recorded in `docs/dependencies.md`, because
+the proxy server's tests refuse to start on 26.1.5. The proxy's refusal of
+any daemon before 28 is unchanged.
+
 Residual, and not theoretical: a network created under a `network` grant is
 not internal, and its children can reach host ports through its gateway.
 This host has listeners on `0.0.0.0` (the dashboard, k3s). Until egress goes
