@@ -1613,3 +1613,40 @@ fn sweep_dead_scratch_dirs_86384463() {
         }
     }
 }
+
+/// `merge-feature-never-discards-dirty-worktree`: the cleanup's by-hand
+/// fallback never deletes a checkout with a branch on it, even when it is
+/// passed one by mistake. Defeat: restore the unconditional fallback.
+#[test]
+fn remove_worktree_keeps_a_branch_checkout_and_names_it() {
+    let root = std::env::temp_dir().join(format!("forge-ci-keep-branch-wt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let ok = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "git init -qb main && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init \
+             && git branch feature/x && git worktree add -q ../feature-wt feature/x",
+        ])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let wt = root.join("feature-wt");
+    std::fs::write(wt.join("work.txt"), "uncommitted\n").unwrap();
+    let (removed, note) = remove_worktree(repo.to_str().unwrap(), &wt);
+    assert!(!removed);
+    let note = note.unwrap_or_default();
+    assert!(
+        note.contains("kept worktree") && note.contains(wt.to_str().unwrap()),
+        "the cleanup must name the kept worktree: {}",
+        note
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("work.txt")).unwrap(),
+        "uncommitted\n"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

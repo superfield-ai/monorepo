@@ -855,6 +855,18 @@ pub(super) fn execute(
             }
             // Phase 1: Cleanup — remove worktrees for merged features
             let worktrees = forge_git::git_worktree_list();
+            // A merged feature is dormant until thawed, so a worktree whose
+            // branch matches no live feature may belong to one; thaw before
+            // matching, as cleanup-worktrees does.
+            if worktrees
+                .iter()
+                .any(|(_, b)| !db.features.values().any(|f| &f.branch_name == b))
+            {
+                if let Err(why) = db.thaw_all() {
+                    println!("{}", why);
+                    return CommandOutcome::failed();
+                }
+            }
             let mut cleaned = 0;
             for (path, branch) in &worktrees {
                 let feature_id = db
@@ -864,6 +876,9 @@ pub(super) fn execute(
                     .map(|(id, _)| id.clone());
                 if let Some(fid) = feature_id {
                     if db.features[&fid].status.is_done() && forge_git::git_worktree_remove(path) {
+                        if forge_git::git_branch_exists(branch) {
+                            let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+                        }
                         cleaned += 1;
                     }
                 }

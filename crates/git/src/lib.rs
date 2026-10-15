@@ -15,6 +15,11 @@ pub struct CmdResult {
     pub code: Option<i32>,
 }
 
+mod worktree_safety;
+pub use worktree_safety::{
+    git_worktree_changes, git_worktree_has_branch, git_worktree_remove, git_worktree_remove_in,
+};
+
 pub fn run(cmd: &str, args: &[&str]) -> CmdResult {
     run_in(cmd, args, None)
 }
@@ -186,11 +191,6 @@ pub fn git_worktree_add_detached_in(repo: &str, path: &str, sha: &str) -> CmdRes
         &["worktree", "add", "--detach", path, sha],
         Some(repo),
     )
-}
-
-/// Remove a worktree of the repository at `repo`.
-pub fn git_worktree_remove_in(repo: &str, path: &str) -> bool {
-    run_in("git", &["worktree", "remove", "--force", path], Some(repo)).exit_ok
 }
 
 /// Drop the administrative records of worktrees whose directories are gone.
@@ -456,10 +456,6 @@ pub fn git_repo_root() -> Option<String> {
     None
 }
 
-pub fn git_worktree_remove(path: &str) -> bool {
-    run("git", &["worktree", "remove", "--force", path]).exit_ok
-}
-
 pub fn git_worktree_prune() {
     let _ = run("git", &["worktree", "prune"]);
 }
@@ -554,10 +550,14 @@ pub fn git_sparse_checkout_disable_in(dir: &str) -> bool {
 /// path) merges cleanly — the commit is already part of the branch's history
 /// in the shared object database — but the branch name itself then lingers
 /// forever, because nothing ever retries the delete once the worktree that
-/// was blocking it is gone. Removing that worktree first is safe for exactly
-/// the reason the retry is safe: the commit does not live in the worktree,
-/// it lives in the branch ref and the object database, so detaching the
-/// worktree loses nothing a merge has not already preserved elsewhere.
+/// was blocking it is gone. The worktree is freed only through
+/// [`git_worktree_remove`], which keeps it when it has uncommitted or
+/// untracked changes: those live only in the worktree's directory, not in the
+/// branch or the object database, so a merge has not preserved them. A kept
+/// worktree keeps its branch too (the delete is deferred), and a later
+/// `cleanup-worktrees` finishes both once the worktree is clean. On
+/// 2026-10-15 the old `--force` removal destroyed a worker's uncommitted test
+/// edits during a merge.
 pub fn git_branch_delete_freeing_worktree(branch: &str) -> bool {
     if run("git", &["branch", "-d", branch]).exit_ok {
         return true;

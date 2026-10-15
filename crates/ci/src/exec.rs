@@ -1955,11 +1955,23 @@ pub(crate) fn remove_worktree(repo: &str, path: &Path) -> (bool, Option<String>)
             Some(format!("path is not utf-8: {}", path.display())),
         );
     };
+    // Somebody's checkout is never ours to delete: a branch checked out, or
+    // a primary repository (`.git` a directory, never a tool-made worktree).
+    // Neither `--force` nor the by-hand fallback below may touch it.
+    if path.join(".git").is_dir() || forge_git::git_worktree_has_branch(text) {
+        let note = format!(
+            "kept worktree {}: it has a branch checked out or is a primary checkout, not a CI-made detached worktree",
+            path.display()
+        );
+        eprintln!("{}", note);
+        return (false, Some(note));
+    }
     if forge_git::git_worktree_remove_in(repo, text) {
         forge_git::git_worktree_prune_in(repo);
         return (true, None);
     }
-    // git refused — take the directory out from under it and let prune settle
+    // git refused a detached, tool-made worktree (or the path is no longer
+    // a worktree at all) — take the directory out from under it and let prune settle
     // the administrative record, which is the state `git worktree prune`
     // exists for.
     let removed = std::fs::remove_dir_all(path).is_ok();
