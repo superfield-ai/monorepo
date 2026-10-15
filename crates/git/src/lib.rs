@@ -188,6 +188,13 @@ pub fn git_worktree_add_detached_in(repo: &str, path: &str, sha: &str) -> CmdRes
     )
 }
 
+/// Whether the checkout at `path` has a branch checked out (HEAD is a
+/// symbolic ref) — that is, whether it can be somebody's working copy rather
+/// than a throwaway worktree detached at a sha.
+pub fn git_worktree_has_branch(path: &str) -> bool {
+    run_in("git", &["symbolic-ref", "-q", "HEAD"], Some(path)).exit_ok
+}
+
 /// Remove a worktree of the repository at `repo`, with `--force`.
 ///
 /// Only for throwaway worktrees the caller itself created at a fixed sha (CI
@@ -198,7 +205,7 @@ pub fn git_worktree_add_detached_in(repo: &str, path: &str, sha: &str) -> CmdRes
 /// symbolic ref: a worktree with a branch checked out is somebody's feature
 /// worktree, and `--force` would destroy its uncommitted work.
 pub fn git_worktree_remove_in(repo: &str, path: &str) -> bool {
-    if run_in("git", &["symbolic-ref", "-q", "HEAD"], Some(path)).exit_ok {
+    if git_worktree_has_branch(path) {
         eprintln!(
             "Refused to force-remove worktree {}: it has a branch checked out, so it may hold someone's work",
             path
