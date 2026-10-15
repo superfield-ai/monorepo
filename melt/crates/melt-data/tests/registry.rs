@@ -8,7 +8,6 @@ use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{TestPg, DATABASE, USER};
 use serde_json::{from_str as parse, json, Value};
-use std::time::Duration;
 
 fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
@@ -17,7 +16,7 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 

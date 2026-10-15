@@ -13,7 +13,6 @@ use melt_telemetry::query::READ_ROLE;
 use melt_telemetry::store::Store;
 use serde_json::{json, Value};
 use std::process::{Command, Output};
-use std::time::Duration;
 
 const TRACE_A: &str = "0123456789abcdef0123456789abcdef";
 const TRACE_B: &str = "fedcba98fedcba98fedcba98fedcba98";
@@ -26,7 +25,7 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 
