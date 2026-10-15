@@ -960,17 +960,35 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
         .ok_or_else(|| format!("{}: no SHA (run sync-branch first)", feature_id))?;
 
     let f = db.features.get(feature_id).unwrap();
-    let verdict = forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status);
+    // `sync-all-reports-pass-on-red-ledger`: `run_review` judges only test
+    // counts, and a `ci_command` that writes no `FORGECTL_CI_REPORT` (every
+    // one today) leaves both at 0, which it reads as "no signal" and passes.
+    // So a CI run that exited non-zero for this very commit printed
+    // `review=pass` beside a ledger line that said it failed. A red CI result
+    // recorded against the reviewed sha is a failing review, named with the
+    // run that recorded it.
+    let ci_red_here = !f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str());
+    let verdict = if ci_red_here {
+        forge_core::GateVerdict::Fail
+    } else {
+        forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status)
+    };
+    let run_label = match (&f.ci_run_id, ci_red_here) {
+        (Some(run), true) => format!(" ci=FAIL run={}", run),
+        (None, true) => " ci=FAIL".to_string(),
+        _ => String::new(),
+    };
 
     let f = db.features.get_mut(feature_id).unwrap();
     f.review_verdict = verdict;
     f.review_head_sha = Some(sha.clone());
 
     Ok(format!(
-        "{}: review={} sha={}",
+        "{}: review={} sha={}{}",
         feature_id,
         verdict,
-        &sha[..8]
+        &sha[..8],
+        run_label
     ))
 }
 
@@ -1084,4 +1102,5 @@ mod tests {
     include!("tests/empty_sha.rs");
     include!("tests/rustc_cache.rs");
     include!("tests/prefetch.rs");
+    include!("tests/review_red_ci.rs");
 }
