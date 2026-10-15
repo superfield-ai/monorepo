@@ -1106,5 +1106,6 @@ mod tests {
     include!("tests/empty_sha.rs");
     include!("tests/rustc_cache.rs");
     include!("tests/prefetch.rs");
+    include!("tests/env_parity.rs");
     include!("tests/review_red_ci.rs");
 }
