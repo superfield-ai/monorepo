@@ -13,7 +13,8 @@ use super::create_policy::{check_network_create, ISOLATED_GATEWAY_OPTION};
 use super::create_policy_tests::scope;
 use super::engine::Engine;
 use super::run_network::{
-    create_run_network, remove_run_network, run_network_name, verify_isolated,
+    check_daemon_version, create_run_network, remove_run_network, run_network_name, startup_check,
+    verify_isolated,
 };
 use super::{RunScope, LABEL_RUN};
 use serde_json::json;
@@ -263,4 +264,31 @@ fn a_network_the_daemon_did_not_isolate_is_refused_and_removed() {
         .map(|o| !o.status.success())
         .unwrap_or(false);
     assert!(gone, "the unisolated network must be removed");
+}
+
+#[test]
+fn the_daemon_version_check_refuses_docker_before_28() {
+    let err = check_daemon_version("26.1.5+dfsg1", "1.45").unwrap_err();
+    assert!(
+        err.contains("26.1.5+dfsg1") && err.contains("API 1.45"),
+        "{err}"
+    );
+    assert!(err.contains("docker 28 or later is required"), "{err}");
+    assert!(check_daemon_version("27.5.1", "1.47").is_err());
+    assert!(check_daemon_version("dev", "1.52").is_err());
+    assert!(check_daemon_version("", "").is_err());
+    assert!(check_daemon_version("28.0.0", "1.48").is_ok());
+    assert!(check_daemon_version("29.1.3", "1.52").is_ok());
+}
+
+/// This host's daemon (29.1.3 when written) passes the real startup check.
+#[test]
+fn this_hosts_daemon_passes_the_startup_check_or_is_refused_by_name() {
+    if !docker_ready() {
+        return;
+    }
+    match startup_check(&Engine::from_env()) {
+        Ok(()) => {}
+        Err(e) => assert!(e.contains("docker 28 or later is required"), "{e}"),
+    }
 }

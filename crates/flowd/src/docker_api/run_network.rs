@@ -34,6 +34,42 @@ pub fn create_run_network(engine: &Engine, scope: &RunScope) -> Result<String, S
     Ok(name)
 }
 
+/// The oldest docker major version the proxy serves: the first with the
+/// isolated gateway mode for internal networks.
+pub const MIN_DOCKER_MAJOR: u64 = 28;
+
+/// The proxy's startup check on the daemon's reported version. Below
+/// [`MIN_DOCKER_MAJOR`], or unparseable, it is refused by name. This is a
+/// claim the daemon makes; [`verify_isolated`] still inspects every
+/// internal network, because the inspect is the proof.
+pub fn check_daemon_version(version: &str, api_version: &str) -> Result<(), String> {
+    let major = version
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|m| m.parse::<u64>().ok());
+    match major {
+        Some(m) if m >= MIN_DOCKER_MAJOR => Ok(()),
+        _ => Err(format!(
+            "docker proxy refuses to start: Docker daemon {version} (API {api_version}) is too \
+             old; docker {MIN_DOCKER_MAJOR} or later is required for isolated internal networks"
+        )),
+    }
+}
+
+/// [`check_daemon_version`] against the daemon `engine` talks to.
+pub fn startup_check(engine: &Engine) -> Result<(), String> {
+    let v = engine
+        .request("GET", "/version", None)
+        .and_then(|r| r.json())
+        .map_err(|e| {
+            format!("docker proxy refuses to start: cannot read the daemon version: {e}")
+        })?;
+    check_daemon_version(
+        v["Version"].as_str().unwrap_or("unknown"),
+        v["ApiVersion"].as_str().unwrap_or("unknown"),
+    )
+}
+
 /// The daemon's version, for refusal text. `unknown` when it will not say.
 pub fn daemon_version(engine: &Engine) -> String {
     engine

@@ -52,3 +52,19 @@ else
   echo "  MISSES a_network_the_daemon_did_not_isolate_is_refused_and_removed"
 fi
 cp "$R.defeat-bak" "$R" && rm "$R.defeat-bak"
+cp "$R" "$R.defeat-bak"
+python3 - "$R" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+a = "        Some(m) if m >= MIN_DOCKER_MAJOR => Ok(()),"
+assert a in s
+open(p, "w").write(s.replace(a, "        Some(_) => Ok(()),", 1))
+PY
+echo "defeat: any parseable daemon version accepted"
+if nice cargo test -p forge-flowd --lib docker_api::run_network_tests::the_daemon_version_check -- --test-threads=1 2>&1 | grep -q 'test result: FAILED'; then
+  echo "  BITES  the_daemon_version_check_refuses_docker_before_28"
+else
+  echo "  MISSES the_daemon_version_check_refuses_docker_before_28"
+fi
+cp "$R.defeat-bak" "$R" && rm "$R.defeat-bak"

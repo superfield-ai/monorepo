@@ -397,6 +397,18 @@ The transport must call the same check after every internal network it
 creates for a job. On a daemon that cannot isolate, the reachability test
 verifies that refusal and says so on stderr. It never passes silently.
 
+The proxy also refuses to start on a daemon older than docker 28
+(`run_network::startup_check`), naming the daemon and API versions. That is
+the early, readable refusal. `verify_isolated` stays after every internal
+network create anyway: a version number is a claim the daemon makes, and
+the inspect is the proof.
+
+Until the proxy is ctl's CI default, the claim "the job and a child reach
+nothing on the host" is proven only against the host daemon (docker 28 or
+later, 29.1.3 here), by `the_job_and_a_child_reach_nothing_on_the_host` run on
+the host. It is not proven in ctl's current CI, whose nested dockerd is
+26.1.5. There the test proves only the refusal.
+
 Residual, and not theoretical: a network created under a `network` grant is
 not internal, and its children can reach host ports through its gateway.
 This host has listeners on `0.0.0.0` (the dashboard, k3s). Until egress goes
