@@ -1088,7 +1088,7 @@ fn resolve_run_step_for(
     // `flowd-orphaned-steps-counted`: hold the client's slot from here until
     // this function returns — after the container has exited and the ledger
     // line below is written — whether or not the client is still alive.
-    let _custody = crate::step_custody::take_for_client(client_pid, &request);
+    let custody = crate::step_custody::take_for_client(client_pid, &request);
     let spawned = crate::spawn::run_step_commands(
         &request,
         &sandbox,
@@ -1146,6 +1146,10 @@ fn resolve_run_step_for(
     if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
         eprintln!("flowd: could not append to the run ledger: {e}");
     }
+    // The container has exited and its ledger line is written: release the
+    // slot now, in order, before the response is built or sent, so a client
+    // whose run has returned never finds its own slot still in custody.
+    drop(custody);
 
     RunStepResponse::Ran {
         exit_code: spawned.exit_code,
