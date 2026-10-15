@@ -12,6 +12,7 @@ pub mod job_evidence_writer;
 pub mod lazy_spawn;
 pub mod log;
 pub mod manifest;
+pub mod prefetch;
 pub mod receipt_producer;
 pub mod rustc_cache;
 pub mod slots;

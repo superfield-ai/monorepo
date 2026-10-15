@@ -188,6 +188,7 @@ pub fn provision(
             key: String::new(),
             paths: vec![STORE_PATH.to_string()],
             ephemeral: false,
+            read_only: false,
         });
     }
     Ok(events_dir)

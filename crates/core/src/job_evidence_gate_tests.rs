@@ -434,6 +434,7 @@ fn put(store: &std::path::Path, cfg: &Config, ev: Option<JobEvidence>) {
             profile: None,
             job_evidence: ev,
             sandbox: None,
+            prefetch: None,
         },
     )
     .unwrap();

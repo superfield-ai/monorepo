@@ -109,6 +109,7 @@ fn put_result(store: &std::path::Path, cfg: &Config, step: &str, rc: Option<Exec
             profile: None,
             job_evidence: None,
             sandbox: None,
+            prefetch: None,
         },
     )
     .unwrap();

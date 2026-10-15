@@ -52,6 +52,10 @@ pub struct CacheMount {
     /// Ignored where there is no container to mount it into.
     #[serde(default)]
     pub ephemeral: bool,
+    /// `flowd-ci-prefetch-step`: mounted `:ro`. Set on the job's copy of a
+    /// cache a `ci.prefetch` entry filled, never read from config.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// The deliberately small observable subset of GitHub Actions' `on:` events.

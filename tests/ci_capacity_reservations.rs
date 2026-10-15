@@ -248,6 +248,7 @@ fn ci_prune_reclaims_the_partition_of_a_checkout_that_no_longer_exists() {
         key: String::new(),
         paths: vec!["/workspace/target".to_string()],
         ephemeral: false,
+        read_only: false,
     }];
     for wt in [&live, &dead] {
         let prepared =
@@ -322,6 +323,7 @@ fn ci_prune_removes_a_run_directory_whose_run_is_gone_and_keeps_a_live_one() {
         key: String::new(),
         paths: vec!["/workspace/target".to_string()],
         ephemeral: true,
+        read_only: false,
     }];
     // A live run: this test process owns it.
     let live =

@@ -378,6 +378,7 @@ impl ProjectConfig {
         }
         capability_names::validate_names(&self.ci.capabilities, file, None)?;
         crate::ci_backend::validate_ci(&self.ci, &self.sandbox.image, file)?;
+        crate::ci_prefetch::validate(&self.ci).map_err(|why| format!("{file} {why}"))?;
         crate::cache::validate_mounts(&self.ci.cache)
             .map_err(|why| format!("{} ci.cache: {}", file, why))?;
         for check in &self.ci.required_checks {
@@ -643,6 +644,8 @@ pub struct Config {
     pub ci_require: Resolved<String>,
     /// See [`CiSection::cache`].
     pub ci_cache: Resolved<Vec<crate::cache::CacheMount>>,
+    /// See [`CiSection::prefetch`].
+    pub ci_prefetch: Resolved<Vec<crate::ci_prefetch::PrefetchEntry>>,
     /// `ci.profiles` (`ci-docs-only-profile`); empty means no light profile.
     pub ci_profiles: Resolved<Vec<crate::ci_profile::CiProfile>>,
     pub ci_workflow: Resolved<Vec<CiStep>>,
@@ -742,6 +745,7 @@ impl Default for Config {
             ci_sandbox: Resolved::default_of(Vec::new()),
             ci_require: Resolved::default_of(String::new()),
             ci_cache: Resolved::default_of(Vec::new()),
+            ci_prefetch: Resolved::default_of(Vec::new()),
             ci_profiles: Resolved::default_of(Vec::new()),
             ci_workflow: Resolved::default_of(Vec::new()),
             required_checks: Resolved::default_of(Vec::new()),
@@ -951,6 +955,11 @@ impl Config {
                 encoded.extend(arg.as_bytes());
                 encoded.push(0);
             }
+        }
+        // `flowd-ci-prefetch-step`: only when set, so every existing hash holds.
+        if !self.ci_prefetch.value.is_empty() {
+            encoded.extend(b"\0prefetch\0");
+            encoded.extend(serde_json::to_vec(&self.ci_prefetch.value).unwrap_or_default());
         }
         fnv1a_hex(&encoded)
     }

@@ -54,6 +54,7 @@ pub fn volume_cover_mounts(uncovered_paths: &[String]) -> Vec<CacheMount> {
             key: String::new(),
             paths: vec![path.clone()],
             ephemeral: true,
+            read_only: false,
         })
         .collect()
 }
@@ -721,9 +722,11 @@ pub fn prepare_mounts_in(
             }
             make_scratch_world_writable(&host_path, container_path);
             prepared.docker_args.push("-v".to_string());
-            prepared
-                .docker_args
-                .push(format!("{}:{}", host_path.display(), container_path));
+            prepared.docker_args.push(if mount.read_only {
+                format!("{}:{}:ro", host_path.display(), container_path)
+            } else {
+                format!("{}:{}", host_path.display(), container_path)
+            });
         }
     }
     Ok(prepared)
@@ -796,6 +799,7 @@ mod tests {
             key: key.to_string(),
             paths: paths.iter().map(|p| p.to_string()).collect(),
             ephemeral: false,
+            read_only: false,
         }
     }
 
@@ -1184,6 +1188,7 @@ mod tests {
     fn eph(name: &str, paths: &[&str]) -> CacheMount {
         CacheMount {
             ephemeral: true,
+            read_only: false,
             ..mount(name, "", paths)
         }
     }

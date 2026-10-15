@@ -123,6 +123,10 @@ pub struct CiSection {
     /// The `ci.command` twin of [`CiStep::cache`]. See `crate::cache`.
     #[serde(default)]
     pub cache: Vec<crate::cache::CacheMount>,
+    /// Networked fetches verified before a network-less job
+    /// (`flowd-ci-prefetch-step`, [`crate::ci_prefetch`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefetch: Vec<crate::ci_prefetch::PrefetchEntry>,
     /// Named steps, for when one command is not enough. Executed by
     /// `forge_ci::workflow::ci_exec_workflow` (`crates/ci/src/workflow.rs`):
     /// each step runs through the same `RunExecutor` seam `ci.command`'s

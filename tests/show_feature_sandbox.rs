@@ -88,6 +88,7 @@ fn record(
         profile: None,
         job_evidence: None,
         sandbox,
+        prefetch: None,
     }
 }
 

@@ -192,7 +192,11 @@ pub fn confine_ci(
         if backend != CiBackend::Docker {
             return Err(missing_message(backend));
         }
-        let mut volumes = vec![mount.volume.clone()];
+        let mut volumes = vec![if cfg.workspace_read_only {
+            format!("{}:ro", mount.volume)
+        } else {
+            mount.volume.clone()
+        }];
         volumes.extend(extra_volumes.iter().cloned());
         let (wrapper, tier) = ci_docker_argv(
             cfg,

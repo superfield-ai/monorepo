@@ -123,6 +123,7 @@ impl From<CacheMountYaml> for forge_core::CacheMount {
             key: raw.key,
             paths: raw.paths,
             ephemeral: raw.ephemeral,
+            read_only: false,
         }
     }
 }
@@ -868,6 +869,7 @@ fn substitute_step(step: &mut FlowStep, vars: &BTreeMap<String, String>) {
             key: replace(&c.key),
             paths: c.paths.iter().map(|p| replace(p)).collect(),
             ephemeral: false,
+            read_only: false,
         })
         .collect();
 }

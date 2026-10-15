@@ -386,6 +386,7 @@ fn merge_feature_reclaims_the_cache_partition_of_the_worktree_it_removes() {
         key: String::new(),
         paths: vec!["/workspace/target".to_string()],
         ephemeral: false,
+        read_only: false,
     }];
     let partition_of = |wt: &Path| -> PathBuf {
         let prepared =

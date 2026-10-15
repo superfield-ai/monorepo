@@ -1219,6 +1219,10 @@ pub struct SandboxConfig {
     /// `ci.require`; see [`SandboxConfig::ci_sandbox`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ci_require: String,
+    /// `flowd-ci-prefetch-step`: mount the workspace read-only, so a
+    /// prefetch writes only into its cache mounts. Declared backend only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_read_only: bool,
 }
 
 impl SandboxConfig {
