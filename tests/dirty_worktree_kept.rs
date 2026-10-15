@@ -19,11 +19,8 @@ const EDITED: &str = "fn login() { /* uncommitted edit */ }\n";
 const UNTRACKED: &str = "#[test] fn new_test() {}\n";
 
 fn scratch(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "forgectl-dirty-wt-{}-{}",
-        name,
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("forgectl-dirty-wt-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
@@ -92,7 +89,13 @@ fn merged_feature(name: &str, dirty: bool) -> (Fixture, Output) {
     git(&repo, &["branch", "feature/auth"]);
     git(
         &repo,
-        &["worktree", "add", "-q", wt.to_str().unwrap(), "feature/auth"],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            wt.to_str().unwrap(),
+            "feature/auth",
+        ],
     );
     std::fs::write(wt.join("auth.rs"), "fn login() {}\n").unwrap();
     git(&wt, &["add", "-A"]);
