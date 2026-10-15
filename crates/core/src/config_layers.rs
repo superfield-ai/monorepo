@@ -218,6 +218,18 @@ pub(crate) fn apply_project(config: &mut Config, project: &ProjectConfig, root: 
             layer: Layer::Project,
         };
     }
+    if let Some(v) = project.ci.cache_sweep_idle_days {
+        config.ci_cache_sweep_idle_days = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
+    if let Some(v) = project.ci.cache_sweep_keep_runs {
+        config.ci_cache_sweep_keep_runs = Resolved {
+            value: v,
+            layer: Layer::Project,
+        };
+    }
     if let Some(v) = project.ci.pessimistic_cpu_millicores {
         config.ci_pessimistic_cpu_millicores = Resolved {
             value: v,

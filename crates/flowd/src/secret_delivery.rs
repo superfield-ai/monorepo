@@ -272,5 +272,9 @@ pub fn cache_mount_args(
         forge_sandbox::STABLE_WORKDIR,
     )
     .expect("registered mounts carry the empty key, which always resolves");
+    // `ci-cache-target-sweep`: this path hands back only arguments, so its
+    // holder files are not removed at step end. They lapse after
+    // `target_sweep::HOLD_MAX_SECS`; until then a sweep leaves the target be,
+    // which errs toward keeping a live step's build.
     (prepared.docker_args, prepared.warnings)
 }

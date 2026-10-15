@@ -215,6 +215,15 @@ pub struct CiSection {
     /// [`crate::cache_budget::DEFAULT_MIN_FREE_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_disk_bytes: Option<u64>,
+    /// `ci-cache-target-sweep`: a build unit inside a cargo target is swept,
+    /// before a run is refused over budget, once it is unused for this many
+    /// days. `None` means [`crate::target_sweep::DEFAULT_IDLE_DAYS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_sweep_idle_days: Option<u64>,
+    /// ... and used by none of this many most recent runs. `None` means
+    /// [`crate::target_sweep::DEFAULT_KEEP_RUNS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_sweep_keep_runs: Option<usize>,
     /// Pessimistic defaults for a step with no cost history — used both for
     /// local admission (`ci capacity`) and for the fleet's `peer-status`
     /// snapshot, so a second node's placement decision matches what the

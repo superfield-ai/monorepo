@@ -451,6 +451,10 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             now_secs(),
             forge_core::cache_budget::IN_USE_GUARD_SECS,
             &forge_git::merged_into_trunk,
+            forge_core::target_sweep::Policy {
+                idle_days: cfg.ci_cache_sweep_idle_days.value,
+                keep_runs: cfg.ci_cache_sweep_keep_runs.value,
+            },
         ) {
             Ok(outcome) => outcome,
             Err((why, outcome)) => {
@@ -461,7 +465,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             }
         }
     };
-    if !budget_outcome.evicted.is_empty() {
+    if !budget_outcome.evicted.is_empty() || !budget_outcome.swept.is_empty() {
         for line in budget_outcome.lines() {
             eprintln!("{line}");
         }

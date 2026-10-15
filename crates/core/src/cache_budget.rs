@@ -234,6 +234,10 @@ pub struct Outcome {
     pub free_before: Option<u64>,
     pub free_after: Option<u64>,
     pub evicted: Vec<Evicted>,
+    /// `ci-cache-target-sweep`: units swept inside cargo targets before the
+    /// budget was enforced, and their total.
+    pub swept: Vec<crate::target_sweep::Swept>,
+    pub swept_bytes: u64,
 }
 
 impl Outcome {
@@ -252,6 +256,13 @@ impl Outcome {
                 _ => String::new(),
             }
         )];
+        if !self.swept.is_empty() {
+            v.push(format!(
+                "  swept {} stale build units from cargo targets ({} bytes)",
+                self.swept.len(),
+                self.swept_bytes
+            ));
+        }
         for e in &self.evicted {
             v.push(format!(
                 "  evicted {} {} ({} bytes, unused {}s)",
@@ -308,9 +319,14 @@ pub fn reclaim_dead(
 }
 
 /// What a CI run does before it takes a slot: reclaim the partitions of
-/// checkouts that no longer exist, then [`enforce`] the budget and the
-/// free-disk floor. The reclaimed partitions head the outcome's `evicted`
-/// list, so the refusal and the log both say what was freed first.
+/// checkouts that no longer exist; then, if still over the budget or under
+/// the floor, sweep stale build units inside cargo targets
+/// ([`crate::target_sweep`], `ci-cache-target-sweep`); then [`enforce`] the
+/// budget and the free-disk floor. The reclaimed partitions head the
+/// outcome's `evicted` list and the sweep is in `swept`, so the refusal and
+/// the log both say what was freed first.
+// The outcome rides with the refusal so the log says what went first.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub fn make_room(
     cache_root: &Path,
     budget: u64,
@@ -319,22 +335,45 @@ pub fn make_room(
     now: u64,
     guard_secs: u64,
     merged: &dyn Fn(&Path) -> bool,
+    sweep: crate::target_sweep::Policy,
 ) -> Result<Outcome, (String, Outcome)> {
     let (dead, failed) = reclaim_dead(cache_root, now, guard_secs, None, merged);
     for why in &failed {
         eprintln!("{why}");
     }
+    let used = breakdown(cache_root, now, guard_secs).total_persistent;
+    let short = used > budget || free().is_some_and(|f| f < floor);
+    let swept = if short {
+        crate::target_sweep::sweep(cache_root, now, sweep)
+    } else {
+        Vec::new()
+    };
     let mut result = enforce(cache_root, budget, floor, free, now, guard_secs);
     let outcome = match &mut result {
         Ok(o) => o,
         Err((_, o)) => o,
     };
     outcome.evicted.splice(0..0, dead);
+    outcome.swept_bytes = swept.iter().map(|s| s.bytes).sum();
+    outcome.used_before = outcome.used_before.max(used);
+    outcome.swept = swept;
+    if let Err((why, o)) = &mut result {
+        if o.swept.is_empty() {
+            *why = format!("{why}; no stale build units to sweep inside cargo targets");
+        } else {
+            *why = format!(
+                "{why}; swept {} stale build units ({} bytes) inside cargo targets first",
+                o.swept.len(),
+                o.swept_bytes
+            );
+        }
+    }
     result
 }
 
 /// Make room: evict until `used <= budget` and `free >= floor`, or refuse.
 /// `Err` carries the refusal text and what had been evicted before giving up.
+#[allow(clippy::result_large_err)]
 pub fn enforce(
     cache_root: &Path,
     budget: u64,
@@ -353,6 +392,8 @@ pub fn enforce(
         free_before,
         free_after: free_before,
         evicted: Vec::new(),
+        swept: Vec::new(),
+        swept_bytes: 0,
     };
     let mut queue = candidates(cache_root, now, guard_secs).into_iter();
     loop {
@@ -725,7 +766,17 @@ mod tests {
         let cache = root("make-room-dead");
         let gone = cache.join("gone");
         let dead = partition(&cache, "per-x", &gone, 64, 4 * GUARD, st);
-        let out = make_room(&cache, u64::MAX, 0, &|| None, now, GUARD, &|_| false).unwrap();
+        let out = make_room(
+            &cache,
+            u64::MAX,
+            0,
+            &|| None,
+            now,
+            GUARD,
+            &|_| false,
+            Default::default(),
+        )
+        .unwrap();
         assert!(!dead.exists());
         assert_eq!(out.evicted.len(), 1);
         assert_eq!(out.evicted[0].kind, Kind::CheckoutPartition);
@@ -750,6 +801,7 @@ mod tests {
             now,
             GUARD,
             &|_| false,
+            Default::default(),
         )
         .unwrap_err();
         assert!(why.contains("ci.min_free_disk_bytes"), "{why}");
