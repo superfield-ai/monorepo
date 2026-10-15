@@ -85,8 +85,12 @@ fn a_cancelled_run_leaves_no_container_frees_its_slot_and_is_recorded_cancelled(
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let run_roots = roots.clone();
+    // `flowd-custody-workflow-release`: custody is taken only for the slot
+    // the client names in its request, so name the one this test holds.
+    let claim = Some(slot_dir.join("slot-0"));
     std::thread::spawn(move || {
-        let response = resolve_run_step_for(request, &node_grants(vec![]), &run_roots, uid, pid);
+        let response =
+            resolve_run_step_for(request, &node_grants(vec![]), &run_roots, uid, pid, claim);
         let _ = done_tx.send(response);
     });
 
