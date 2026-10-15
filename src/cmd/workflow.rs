@@ -11,33 +11,66 @@ fn default_worktree_path(feature_id: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The line a stopped `run-ci` client prints. flowd keeps the step running
-/// after its submitter dies (`ci-run-outlives-submitter`), so stopping the
-/// client is not cancelling the run, and the operator is told so.
-static KEEPS_GOING: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-
-extern "C" fn on_stop(sig: libc::c_int) {
-    if let Some(msg) = KEEPS_GOING.get() {
-        // Async-signal-safe: one write(2) of a buffer built before install.
-        unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
-    }
-    unsafe {
-        libc::signal(sig, libc::SIG_DFL);
-        libc::raise(sig);
-    }
+/// `forgectl-ci-cancel-command`: a stopped `run-ci` client says its run keeps
+/// going. flowd keeps the step running after its submitter dies
+/// (`ci-run-outlives-submitter`), so stopping the client is not cancelling
+/// the run. No signal handler here is ours: tokio's signal driver (its
+/// registry's handler only writes to a self-pipe) wakes a watcher thread,
+/// which prints the line on an ordinary thread and exits `128 + signal`.
+fn say_run_keeps_going_when_stopped(handle: &str) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    else {
+        return;
+    };
+    let kinds = [
+        (SignalKind::interrupt(), 2),
+        (SignalKind::terminate(), 15),
+        (SignalKind::hangup(), 1),
+    ];
+    // Registered here, on the calling thread, before run-ci submits anything:
+    // a signal that lands from now on is caught, never the default action.
+    let streams: Vec<_> = {
+        let _guard = runtime.enter();
+        kinds
+            .iter()
+            .filter_map(|(kind, number)| signal(*kind).ok().map(|s| (s, *number)))
+            .collect()
+    };
+    let message = format!(
+        "run-ci: client stopped without cancelling; CI run {handle} keeps going in flowd \
+         and holds its slot until it ends. Cancel it with: forgectl ci cancel {handle}"
+    );
+    std::thread::spawn(move || {
+        let number = runtime.block_on(async move {
+            let waits = streams.into_iter().map(|(mut s, number)| {
+                Box::pin(async move {
+                    s.recv().await;
+                    number
+                })
+            });
+            futures_select_first(waits.collect()).await
+        });
+        eprintln!("{message}");
+        std::process::exit(128 + number);
+    });
 }
 
-fn say_run_keeps_going_when_stopped(handle: &str) {
-    let _ = KEEPS_GOING.set(
-        format!(
-            "run-ci: client stopped without cancelling; CI run {handle} keeps going in flowd \
-             and holds its slot until it ends. Cancel it with: forgectl ci cancel {handle}\n"
-        )
-        .into_bytes(),
-    );
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        unsafe { libc::signal(sig, on_stop as *const () as libc::sighandler_t) };
-    }
+/// The first of `futures` to finish.
+async fn futures_select_first<F: std::future::Future<Output = i32> + Unpin>(
+    mut futures: Vec<F>,
+) -> i32 {
+    std::future::poll_fn(move |cx| {
+        for f in futures.iter_mut() {
+            if let std::task::Poll::Ready(n) = std::pin::Pin::new(f).poll(cx) {
+                return std::task::Poll::Ready(n);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 pub(super) fn supports(command: &Commands) -> bool {

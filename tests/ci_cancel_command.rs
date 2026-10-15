@@ -263,13 +263,29 @@ fn a_stopped_run_ci_keeps_going_until_cancelled_and_is_recorded_cancelled() {
 
     let _own = OwnContainer(run_id.clone());
 
-    // Stop the client without cancelling.
-    assert_eq!(unsafe { libc::kill(client.id() as i32, libc::SIGTERM) }, 0);
+    // Stop the client without cancelling, with a burst of stop signals of
+    // every kind it watches, so a handler that is not async-signal-safe
+    // would be re-entered mid-work and abort (SIGABRT) or crash.
+    let pid = client.id() as i32;
+    for i in 0..300 {
+        let sig = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP][i % 3];
+        if unsafe { libc::kill(pid, sig) } != 0 {
+            break;
+        }
+    }
     let out = client.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains(&format!("CI run {handle} keeps going")),
-        "a stopped client must say the run keeps going: {stderr}"
+        matches!(out.status.code(), Some(129 | 130 | 143)),
+        "a stopped client must exit 128+signal, not abort or crash: {:?}\n{stderr}",
+        out.status
+    );
+    assert_eq!(
+        stderr
+            .matches(&format!("CI run {handle} keeps going"))
+            .count(),
+        1,
+        "a stopped client must say the run keeps going, once: {stderr}"
     );
     assert!(
         running(&run_id),
