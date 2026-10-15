@@ -787,6 +787,17 @@ explicit numeric uid that equals the job's own uid, because that grants
 the child nothing the job lacks. It forces 65534 only when the user is
 unset. That reading of "never the host user's uid" is open question 2.
 
+### The child uid: the proxy rule is the boundary
+
+Every child runs as `65534:65534`. The boundary is the proxy's create
+check (`uid-other`, `uid-0`, `user-name` in
+`crates/flowd/src/docker_api/create_policy.rs`), which refuses every other
+uid, gid and name. flowd also sets `FORGE_DOCKER_API_CHILD=65534:65534` in
+the job's environment. That variable is not a control. It only tells the
+code under test which `--user` to ask for, and which uid its tests should
+expect. A job that unsets or changes it gets its creates refused, and
+gains nothing.
+
 ### Bind ledger
 
 - One file per run: `<run_root>/<run-id>/binds.ledger`, flowd's uid, `0600`.

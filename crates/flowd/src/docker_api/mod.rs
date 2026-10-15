@@ -10,6 +10,10 @@
 pub mod create_policy;
 #[cfg(test)]
 mod create_policy_tests;
+pub mod engine;
+pub mod ownership;
+#[cfg(test)]
+mod ownership_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
