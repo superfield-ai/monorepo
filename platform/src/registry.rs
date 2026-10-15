@@ -42,7 +42,13 @@ pub fn options_from_env() -> Option<ConnectOptions> {
         user: get("PLATFORM_DB_USER")?,
         password: Redacted::new(secret_env("PLATFORM_DB_PASSWORD").ok()??),
         database: get("PLATFORM_DB_NAME")?,
-        timeout: Some(Duration::from_secs(30)),
+        // 30 s unless `PLATFORM_DB_TIMEOUT_SECS` says otherwise. Tests set it above their cluster's statement timeout, so a
+        // slow statement under load ends with Postgres's named error, not the client's `EAGAIN`.
+        timeout: Some(Duration::from_secs(
+            get("PLATFORM_DB_TIMEOUT_SECS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
+        )),
     })
 }
 

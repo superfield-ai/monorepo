@@ -17,7 +17,6 @@ use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
 use std::sync::Arc;
 use std::sync::Barrier;
-use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
 
@@ -28,7 +27,7 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 

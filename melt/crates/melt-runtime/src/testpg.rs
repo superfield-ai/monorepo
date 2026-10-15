@@ -25,6 +25,14 @@ use crate::plain;
 use crate::service::ServiceSpec;
 use crate::testrt;
 
+/// The hang guard of a test cluster: Postgres cancels a statement that runs this long and says so by name
+/// ("canceling statement due to statement timeout"). It is generous, because a test cluster shares its CPUs with other
+/// clusters and a slow statement under load is not a failure of the test.
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a test's client waits on a socket read. It is above [`STATEMENT_TIMEOUT`], so a slow statement ends with
+/// Postgres's own named error and never with the client's `EAGAIN`, which names nothing.
+pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(330);
+
 /// Generous, because CI hosts and shared dev hosts can be heavily loaded. Readiness normally takes seconds.
 const READY_LIMIT: Duration = Duration::from_secs(240);
 static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -294,7 +302,30 @@ impl TestPg {
             user: USER.into(),
             password: Redacted::new(self.password.clone()),
             database: DATABASE.into(),
-            timeout: Some(Duration::from_secs(30)),
+            timeout: Some(CLIENT_TIMEOUT),
+        }
+    }
+
+    /// Make [`STATEMENT_TIMEOUT`] the cluster's default, and wait until a new session sees it.
+    fn set_statement_timeout(&self) -> Result<(), StartError> {
+        let secs = STATEMENT_TIMEOUT.as_secs();
+        let fail = |e: String| StartError::NotReady(format!("statement_timeout: {e}"));
+        self.psql(&format!("alter system set statement_timeout = '{secs}s'"))
+            .map_err(fail)?;
+        self.psql("select pg_reload_conf()").map_err(fail)?;
+        let want = format!("{}min", secs / 60);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if self
+                .psql("show statement_timeout")
+                .is_ok_and(|v| v.trim() == want)
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(fail("the setting never reached a new session".into()));
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -316,7 +347,7 @@ impl TestPg {
                 Ok(())
             };
             match ask() {
-                Ok(()) => return Ok(()),
+                Ok(()) => return self.set_statement_timeout(),
                 Err(e) => last = e,
             }
             if Instant::now() > deadline {

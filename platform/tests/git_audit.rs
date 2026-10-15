@@ -51,7 +51,7 @@ fn app_role(pg: &TestPg, db: &str) -> Connection {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     })
     .unwrap()
 }
@@ -96,6 +96,10 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
             .env("PLATFORM_DB_USER", USER)
             .env("PLATFORM_DB_PASSWORD", &pg.password)
             .env("PLATFORM_DB_NAME", db)
+            .env(
+                "PLATFORM_DB_TIMEOUT_SECS",
+                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd
