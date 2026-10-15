@@ -168,6 +168,7 @@ The contract is one probe per service:
 
 - `Probe::Http { port, path }`: an HTTP/1.1 `GET` to `127.0.0.1:<port><path>` inside the container's network namespace. A 2xx status is healthy. Anything else, including a timeout, is not.
 - `Probe::Tcp { port }`: a TCP connect to the same address.
+- `Probe::Postgres { port }`: a Postgres startup handshake to the same address. The server must answer with an authentication request. An error response, such as `57P03` while it starts up, is unhealthy. No credentials are sent.
 
 The launcher runs the probe on a short-lived thread that `setns(2)`s into the container's network namespace, so a service needs no published port to be checked. `HealthCheck` holds the probe, the per-attempt timeout, the interval, and the start deadline. `Health` is `Healthy`, `Starting`, `Unhealthy`, or `Stopped`. A container whose PID 1 has exited is `Stopped`, whatever its probe says.
 

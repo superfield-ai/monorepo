@@ -397,7 +397,11 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
             hf.get("path");
             Probe::Tcp { port }
         }
-        _ => return Err(format!("{what}: health kind must be http or tcp")),
+        Some("pg") => {
+            hf.get("path");
+            Probe::Postgres { port }
+        }
+        _ => return Err(format!("{what}: health kind must be http, tcp or pg")),
     };
     let timeout_ms = hf.number("timeout_ms")?.unwrap_or(2000);
     let interval_ms = hf.number("interval_ms")?.unwrap_or(200);
@@ -624,6 +628,7 @@ impl Workload {
                 "probe": match &h.probe {
                     Probe::Http { port, path } => json!({"http": [port, path]}),
                     Probe::Tcp { port } => json!({"tcp": port}),
+                    Probe::Postgres { port } => json!({"pg": port}),
                 },
                 "timeout_ms": h.timeout_ms,
                 "interval_ms": h.interval_ms,
@@ -1225,6 +1230,22 @@ mod tests {
         // The path of a mounted secret is not a secret.
         let w = one("    env: {DB_PASSWORD_FILE: /run/secrets/db, PORT: 8080}\n").unwrap();
         assert_eq!(w.env["PORT"], "8080");
+    }
+
+    #[test]
+    fn a_pg_health_check_parses() {
+        let pg = spec_text("").replace(
+            "kind: http, port: 8080, path: /healthz",
+            "kind: pg, port: 7001",
+        );
+        assert_eq!(
+            Spec::parse(&pg).unwrap().services[0]
+                .health
+                .as_ref()
+                .unwrap()
+                .probe,
+            Probe::Postgres { port: 7001 }
+        );
     }
 
     #[test]
