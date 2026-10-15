@@ -566,22 +566,124 @@ Moved out of CI, reported as "needs the root opt-in profile, not run in
 CI": the 5 tests in `crates/flowd/tests/protected_install_container.rs`.
 Reason: they create system users, which needs real root.
 
-## Gaps found after phase 1
+Moved out of CI, reported as "builds an image with `docker build`, which
+the proxy refuses; open gap": `run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd`
+(`crates/workflow/src/tests/sync.rs:429`). It drives
+`forge_sandbox::resolve_image`, which runs `docker build`
+(`crates/sandbox/src/lib.rs:400-425`). Recorded as an open gap, not solved.
 
-- **`docker build` from a test.** `run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd`
-  (`crates/workflow/src/tests/sync.rs:429`, image `dockerfile:ci/Dockerfile`)
-  drives `forge_sandbox::resolve_image`, which runs `docker build`
-  (`crates/sandbox/src/lib.rs:400-425`). `/build` is refused. Options: move
-  the test out of CI with a reason, or let flowd build the image before the
-  job starts and refuse `/build` from the job. Not yet decided.
-- **`dockerfile:` in the nested test.** `exec_tests.rs:1261`
-  (`write_self_bootstrapping_dind_image`) builds a dind image. It belongs
-  to the test that becomes a refusal test, so the build goes with it.
+Rewritten, not moved: `ci_docker_args_can_mount_an_extra_host_directory`
+(`sync.rs:1066`, row 8) mounts a dir under the workspace instead of an
+arbitrary host dir. The `dockerfile:` build in `exec_tests.rs:1261`
+(`write_self_bootstrapping_dind_image`) goes with the nested test that
+becomes a refusal test.
+
+Decided: flowd sets `TMPDIR` for `docker_api` runs.
+
+## Bind source experiments (phase 2a, 2026-10-15)
+
+Tests: `crates/sandbox/tests/bind_source_experiment.rs`. They are
+docker-gated. Scratch lives under `target/test-scratch`. Containers are
+labelled `forge.test.bind-exp=<pid>` and removed by that label. Run with
+`cargo test -p forge-sandbox --test bind_source_experiment -- --test-threads=1 --nocapture`.
+
+Host: docker client and server 29.1.3, API 1.52 (minimum 1.44),
+containerd 2.2.1, runc 1.3.4-0ubuntu1~24.04.1, docker-init 0.19.0,
+kernel 6.8.0-146-generic.
+
+### A. The magic-link bind does not work, and fails closed
+
+flowd-side code opened `a/b` beneath a root fd with
+`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
+It held the fd and passed `/proc/<pid>/fd/<n>` as the bind source.
+
+| Case | Result |
+|---|---|
+| 0, no swap (`O_PATH` and `O_RDONLY`) | `create` accepts; `start` fails |
+| 1, component swapped for a symlink before create | `create` accepts; `start` fails |
+| 2, component swapped between create and start | `create` accepts; `start` fails |
+| 3, leaf swapped for a symlink | `create` accepts; `start` fails |
+| 4, opened dir renamed, old text path gone | `create` accepts; `start` fails |
+| control: a plain text-path bind, swapped between create and start | the container reads the PLANTED marker |
+
+Every failure is the same runc error: `error mounting "/proc/<pid>/fd/4" to
+rootfs at "/m": mount src=/proc/<pid>/fd/4, ... flags=MS_BIND|MS_REC:
+invalid argument`. The fd's mount belongs to the opening process's mount
+namespace. runc's init cannot bind it into the container's namespace.
+
+What this shows:
+
+- dockerd does not `EvalSymlinks` or rewrite the source. The text
+  `/proc/<pid>/fd/4` reaches runc unchanged. Nothing was redirected.
+- The container never read the planted marker. It never read the opened
+  one either. So A is safe but useless: it cannot carry a bind.
+- The control shows the danger is real. A text-path bind is resolved at
+  start, not at create. A swap between the proxy's check and the start
+  redirects the bind.
+- `openat2` itself refuses a symlinked component (`ELOOP`) and `..`.
+
+Each A test asserts the observed failure. A container that read PLANTED
+fails the test as a redirect. A container that read OPENED also fails it,
+because a newer runc would then make the design usable and this section
+must be revisited.
+
+### B. A flowd-owned parent with only the leaf job-writable
+
+Layout: `<run>/binds/0`. `<run>` and `binds` are owned by flowd's uid at
+`0755`. The leaf is `0777`. The job is a container at uid 65534 with
+`<run>` mounted.
+
+- **B1.** The job cannot rename the leaf, plant a sibling symlink, rename
+  `binds` or remove it. It can write in the leaf. Defeat run: with `<run>`
+  and `binds` at `0777`, all four replacements succeed and the test fails.
+  The ancestor walk finds no other-writable ancestor. It does find
+  group-writable ancestors in this scratch tree, from `~/tmp` down to
+  `target/test-scratch` (`0775`, the user's private group). The real
+  `<run_root>` must be `0755` from the leaf's parent up.
+- **B2.** A symlink `h -> /etc/hostname` planted in the leaf and bound into
+  a child reads the child's hostname (`forge-bexp-<pid>`), not the host's.
+  A symlink inside a bound directory is resolved in the child's mount
+  namespace.
+
+### B against rows 1 to 6
+
+B protects only the path down to the leaf. dockerd and runc walk the whole
+source path on the host at start. So B is safe only when the bind source IS
+a leaf that flowd created. Any component below the leaf is job-writable.
+The job can swap it for a symlink between the proxy's check and the start,
+as the control above shows.
+
+Pointing `TMPDIR` at a leaf therefore covers no row unchanged, because every
+row binds a path below its temp dir:
+
+| Row | Binds | B with `TMPDIR` at a leaf? |
+|---|---|---|
+| 1 | `<tmp>/<repo>` (worktree) | No. The repo dir is below the leaf. It works only if each test's worktree were its own flowd-made leaf. |
+| 2 | `<tmp>/<repo>/.git` and its gitdir, read-only | No. Two paths below the leaf. |
+| 3 | cache subdirs of a cache root under `<tmp>` | No. Below the leaf. |
+| 4 | the secrets dir that the flowd under test makes under its run root in `<tmp>` | No. Below the leaf, and made by job code. |
+| 5 | `inputs_dir` under `<tmp>` | No. Below the leaf. |
+| 6 | the worktree and one credential FILE under `<tmp>` | No. Below the leaf, and a file bind needs a file leaf. |
+
+Two ways B could cover them. Both need a ruling:
+
+- **Leaf per bind.** On create, the proxy checks the requested subpath with
+  `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` beneath the job's leaf.
+  It then `renameat`s that directory into a fresh flowd-owned `binds/<m>/`.
+  It re-opens it there with the same flags and compares `st_dev`/`st_ino`
+  with the checked fd. A mismatch is refused. The bind source becomes
+  `binds/<m>/<name>`, whose parents the job cannot write. This moves the
+  test's directory, so the job must still find it at its old path. That
+  needs a symlink back, or `binds/` visible in the job, and it changes what
+  tests see.
+- **Copy-in, copy-out.** The proxy copies the requested tree into a
+  flowd-owned leaf before start, and copies it back after the child exits.
+  It needs no rename. It costs I/O, and it breaks tests that watch files
+  change while the child runs.
 
 ## Open questions
 
-1. The bind ruling: refuse all binds, or the `openat2` fallback, per row of
-   "Tests that bind".
-2. The `docker build` test above: move it out, or pre-build in flowd.
-3. Who sets `TMPDIR=/workspace/.forge-tmp`. Proposed: flowd, for
-   `docker_api` runs.
+1. Bind sources. A is unusable on this host, though it fails closed. B is
+   safe only for an exact flowd-made leaf, so none of rows 1 to 6 can use
+   it unchanged. The choices are leaf-per-bind with rename, copy-in and
+   copy-out, or no binds with rows 1 to 6 moved out of the job.
