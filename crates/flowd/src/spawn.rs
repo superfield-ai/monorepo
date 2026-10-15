@@ -860,6 +860,33 @@ mod tests {
             dry_run: false,
             session_token: None,
         };
+        let me = Command::new("id").arg("-u").output().unwrap();
+        let expected_uid = if String::from_utf8_lossy(&me.stdout).trim() == "0" {
+            // ctl's own CI runs as root: a root-owned workspace is refused by
+            // name, then handed to `nobody` so the job runs unprivileged.
+            let refused = run_step_commands(
+                &request(vec!["true".to_string()]),
+                &sandbox,
+                &wt,
+                "flowd.run=tier",
+                1 << 20,
+            )
+            .err()
+            .expect("a root-owned workspace is refused");
+            assert!(
+                refused.contains("refuses to run the job as uid 0"),
+                "{refused}"
+            );
+            let chown = Command::new("chown")
+                .args(["-R", "65534:65534"])
+                .arg(&wt)
+                .status()
+                .unwrap();
+            assert!(chown.success());
+            65534
+        } else {
+            String::from_utf8_lossy(&me.stdout).trim().parse().unwrap()
+        };
         let ok = run_step_commands(
             &request(vec!["id -u > uid.txt".to_string()]),
             &sandbox,
@@ -872,6 +899,7 @@ mod tests {
         let tier = ok.sandbox.expect("flowd names the tier it ran");
         assert_eq!(tier.backend, "docker");
         assert_ne!(tier.uid, 0);
+        assert_eq!(tier.uid, expected_uid);
         let inside = std::fs::read_to_string(wt.join("uid.txt")).unwrap();
         assert_eq!(inside.trim(), tier.uid.to_string());
         let blocked = run_step_commands(

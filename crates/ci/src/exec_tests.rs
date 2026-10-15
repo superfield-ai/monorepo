@@ -628,6 +628,26 @@ use forge_core::FlowExpect;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Running as root (ctl's own CI container), a root-owned workspace is
+    /// refused by name; the workspace is then handed to `nobody` (65534) so
+    /// the job runs unprivileged. Returns the uid the job must run as.
+    fn unprivileged_workspace(dir: &std::path::Path, refused: impl FnOnce() -> String) -> u32 {
+        let me = std::process::Command::new("id").arg("-u").output().unwrap();
+        let me: u32 = String::from_utf8_lossy(&me.stdout).trim().parse().unwrap();
+        if me != 0 {
+            return me;
+        }
+        let err = refused();
+        assert!(err.contains("refuses to run the job as uid 0"), "{err}");
+        let chown = std::process::Command::new("chown")
+            .args(["-R", "65534:65534"])
+            .arg(dir)
+            .status()
+            .unwrap();
+        assert!(chown.success());
+        65534
+    }
+
     /// A declared docker run records docker and the job's non-zero uid, and
     /// its root is read-only: writing outside the scratch tmpfs and the
     /// workspace fails, writing inside them succeeds.
@@ -643,6 +663,9 @@ use forge_core::FlowExpect;
             ci_sandbox: vec!["docker".into()],
             ..Default::default()
         };
+        let expected_uid = unprivileged_workspace(&dir, || {
+            run_confined(&sandbox, Some(&dir), "true", &[]).0.stderr
+        });
         let (ok, cost) = run_confined(
             &sandbox,
             Some(&dir),
@@ -653,6 +676,7 @@ use forge_core::FlowExpect;
         let record = cost.sandbox.expect("a confined run names its tier");
         assert_eq!(record.backend, "docker");
         assert_ne!(record.uid, 0);
+        assert_eq!(record.uid, expected_uid);
         assert_eq!(ok.stdout.trim(), record.uid.to_string());
         let (blocked, _) = run_confined(&sandbox, Some(&dir), "touch /opt/outside", &[]);
         assert!(!blocked.exit_ok, "the root must be read-only");
