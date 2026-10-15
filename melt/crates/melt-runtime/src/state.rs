@@ -49,6 +49,7 @@ pub(crate) struct State {
 pub(crate) enum ProbeRecord {
     Http { port: u16, path: String },
     Tcp { port: u16 },
+    Postgres { port: u16 },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -105,6 +106,7 @@ impl From<&ServiceSpec> for SpecRecord {
                     path: path.clone(),
                 },
                 Probe::Tcp { port } => ProbeRecord::Tcp { port: *port },
+                Probe::Postgres { port } => ProbeRecord::Postgres { port: *port },
             },
             probe_timeout_ms: ms(s.health.timeout),
             probe_interval_ms: ms(s.health.interval),
@@ -145,6 +147,7 @@ impl SpecRecord {
                         path: path.clone(),
                     },
                     ProbeRecord::Tcp { port } => Probe::Tcp { port: *port },
+                    ProbeRecord::Postgres { port } => Probe::Postgres { port: *port },
                 },
                 timeout: Duration::from_millis(self.probe_timeout_ms),
                 interval: Duration::from_millis(self.probe_interval_ms),

@@ -41,6 +41,17 @@ fn seed(pg: &TestPg, db: &str) -> std::process::Output {
     platform(pg, db, Some("seed")).output().expect("seed runs")
 }
 
+/// Seed a database and fail with the command's own stderr when it does not succeed.
+fn seed_ok(pg: &TestPg, db: &str) {
+    let out = seed(pg, db);
+    assert!(
+        out.status.success(),
+        "seed of {db} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn new_db(pg: &TestPg, name: &str) {
     pg.psql(&format!("create database {name}")).unwrap();
 }
@@ -80,9 +91,9 @@ fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
         new_db(&pg, db);
     }
 
-    assert!(seed(&pg, "empty").status.success());
-    assert!(seed(&pg, "twice").status.success());
-    assert!(seed(&pg, "twice").status.success(), "a second run succeeds");
+    seed_ok(&pg, "empty");
+    seed_ok(&pg, "twice");
+    seed_ok(&pg, "twice"); // a second run succeeds
 
     // A database left at an older shape: no created_at column, no checks, no version table.
     conn(&pg, "older")
@@ -91,7 +102,7 @@ fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
              insert into repos values ('acme', 'old')",
         )
         .unwrap();
-    assert!(seed(&pg, "older").status.success());
+    seed_ok(&pg, "older");
 
     let empty = schema_dump(&pg, "empty");
     assert!(empty.contains("repos.created_at"), "{empty}");
@@ -122,7 +133,7 @@ fn seed_converges_empty_seeded_and_older_databases_and_never_touches_rows() {
 fn seed_refuses_a_database_newer_than_the_source_and_changes_nothing() {
     let pg = melt_runtime::testpg::start();
     new_db(&pg, "newer");
-    assert!(seed(&pg, "newer").status.success());
+    seed_ok(&pg, "newer");
     let before = schema_dump(&pg, "newer");
     conn(&pg, "newer")
         .batch_execute(
@@ -245,7 +256,7 @@ fn registry_lives_in_postgres_and_the_worker_refuses_an_unseeded_database() {
         "an unseeded database must stop the worker"
     );
 
-    assert!(seed(&pg, "seeded").status.success());
+    seed_ok(&pg, "seeded");
     let api = start_api(&pg, "seeded").expect("API starts on a seeded database");
     assert!(create(api.port, "one").starts_with("HTTP/1.1 201"));
     assert!(
@@ -283,7 +294,7 @@ fn pairings_live_in_postgres_and_keep_their_first_expiry() {
     use base64::Engine as _;
     let pg = melt_runtime::testpg::start();
     new_db(&pg, "pairing");
-    assert!(seed(&pg, "pairing").status.success());
+    seed_ok(&pg, "pairing");
     let api = start_api(&pg, "pairing").expect("API starts on a seeded database");
     let key = melt_auth::token::generate_signing_key().unwrap();
     let raw = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();

@@ -9,7 +9,11 @@
 //! 2. **Merge routing** — every merge request passes through
 //!    [`semantic_merge_rust`][crate::semantic_merge::semantic_merge_rust]:
 //!    rename detection via rust-analyzer, 3-way textual baseline, and the
-//!    `cargo check` structural verification gate.
+//!    `cargo check` structural verification gate. The gate runs in a scratch
+//!    directory extracted by the library and deleted afterwards
+//!    (`docs/git-backed-design.md` §7); `MergeRequest::workspace_root` names
+//!    the project and is never written to. The merged files come back in
+//!    [`MergeOutcome::merge_result`] for the caller to commit.
 //! 3. **Episode recording** — opens an episode, appends a `merge_result`
 //!    event, then finishes the episode so the merge is fully traceable.
 //!
@@ -56,6 +60,9 @@
 //! ```
 //!
 //! §architecture.md — Sharp subsystem (Self-hosting gate)
+//!
+//! This module records episodes in Postgres, so it compiles only with the
+//! `postgres` cargo feature (`docs/git-backed-design.md` §14).
 
 use crate::episode;
 use crate::error::SharpError;

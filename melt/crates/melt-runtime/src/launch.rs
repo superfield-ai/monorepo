@@ -1243,6 +1243,22 @@ impl Container {
         })?
     }
 
+    /// A Postgres startup handshake to `127.0.0.1:<port>` inside the container. Healthy when the server answers with
+    /// an authentication request (`R`). An error response carries its SQLSTATE in the error, so `57P03` (starting
+    /// up) reads as unhealthy with its reason. No credentials are sent.
+    pub fn postgres_ready(&self, port: u16, timeout: Duration) -> Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        self.in_netns(move || {
+            let s = TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))?;
+            s.set_read_timeout(Some(timeout))
+                .and_then(|()| s.set_write_timeout(Some(timeout)))
+                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))?;
+            crate::health::postgres_handshake(s)
+                .map_err(|m| Error::Unhealthy(format!("postgres {addr}: {m}")))
+        })?
+    }
+
     /// Stop the container: `SIGTERM` to PID 1, then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
     /// removes the cgroup and the container directory.
     pub fn stop(&self, grace: Duration) -> Result<Exit> {
