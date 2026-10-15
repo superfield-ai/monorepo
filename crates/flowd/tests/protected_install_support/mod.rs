@@ -219,6 +219,8 @@ pub const SECTION_3_TABLE: &[(&str, &str, &str, u32)] = &[
     ("etc/flowd/push-key", "flowd", "flowd", 0o600),
     ("var/lib/flowd/cache", "flowd", "flowd-clients", 0o2770),
     ("var/lib/flowd/repos", "flowd", "flowd", 0o700),
+    ("var/lib/flowd/context", "flowd", "flowd", 0o700),
+    ("var/lib/flowd/durable", "flowd", "flowd", 0o700),
     ("var/lib/flowd/watchdog", "flowd", "flowd", 0o700),
     ("var/log/flowd", "flowd", "flowd", 0o750),
     ("var/log/flowd/ci", "flowd", "flowd-clients", 0o750),
@@ -798,7 +800,7 @@ impl Install {
     pub fn write_config(&self, extra: &[&str]) {
         let p = &self.prefix;
         let mut text = format!(
-            "profile: protected\nsocket: {s}\ncache_root: {p}/var/lib/flowd/cache\nrun_root: {p}/run/flowd/runs\nlog_root: {p}/var/log/flowd\nrepos_root: {p}/var/lib/flowd/repos\ndurable_root: {d}\nreceipt_key: {p}/etc/flowd/receipt.key\ninstallation: {inst}\nendpoint: {ep}\ntls_cert: {cert}\ntls_key: {key}\nuid_authority: retired\nidle_timeout_secs: 0\ncapability_grants: []\npush:\n  remote: origin\n  key: {p}/etc/flowd/push-key\n  git_identity: \"flowd <flowd@itest>\"\nexecution_profiles:\n  - name: ci-dev-noquota\n    cpu_cores: 1.0\n    memory_bytes: 536870912\n    pids_max: 256\n    workspace_bytes: 0\n    attempt_deadline: 1800\n    output_retained_bytes: 1048576\ncontrol_plane:\n  control_rpc_deadline_secs: {deadline}\n",
+            "profile: protected\nsocket: {s}\ncache_root: {p}/var/lib/flowd/cache\nrun_root: {p}/run/flowd/runs\nlog_root: {p}/var/log/flowd\nrepos_root: {p}/var/lib/flowd/repos\ncontext_root: {p}/var/lib/flowd/context\ndurable_root: {d}\nreceipt_key: {p}/etc/flowd/receipt.key\ninstallation: {inst}\nendpoint: {ep}\ntls_cert: {cert}\ntls_key: {key}\nuid_authority: retired\nidle_timeout_secs: 0\ncapability_grants: []\npush:\n  remote: origin\n  key: {p}/etc/flowd/push-key\n  git_identity: \"flowd <flowd@itest>\"\nexecution_profiles:\n  - name: ci-dev-noquota\n    cpu_cores: 1.0\n    memory_bytes: 536870912\n    pids_max: 256\n    workspace_bytes: 0\n    attempt_deadline: 1800\n    output_retained_bytes: 1048576\ncontrol_plane:\n  control_rpc_deadline_secs: {deadline}\n",
             s = self.socket().display(),
             p = p.display(),
             d = self.durable_root().display(),

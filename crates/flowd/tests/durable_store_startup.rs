@@ -61,9 +61,13 @@ fn an_unopenable_durable_root_refuses_to_start_by_name_without_binding() {
     std::fs::write(&blocker, b"a regular file").unwrap();
     let durable_root = blocker.join("durable");
     let config_path = prefix.join("etc/flowd/config.yaml");
-    let mut config = std::fs::read_to_string(&config_path).unwrap();
-    assert!(!config.contains("durable_root:"), "{config}");
-    config.push_str(&format!("durable_root: {}\n", durable_root.display()));
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let seeded = format!("durable_root: {}/var/lib/flowd/durable\n", prefix.display());
+    assert!(config.contains(&seeded), "{config}");
+    let config = config.replace(
+        &seeded,
+        &format!("durable_root: {}\n", durable_root.display()),
+    );
     std::fs::write(&config_path, config).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_flowd"))
