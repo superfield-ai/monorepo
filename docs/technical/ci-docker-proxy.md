@@ -681,9 +681,177 @@ Two ways B could cover them. Both need a ruling:
   It needs no rename. It costs I/O, and it breaks tests that watch files
   change while the child runs.
 
+## Leaf per bind (chosen, 2026-10-15)
+
+The coordinator chose leaf per bind, with two additions. The uid the proxy
+forces on a child is an isolated uid, 65534, and never the host user's uid.
+Every docker-gated test is audited for reads and writes of a bind source
+while its child runs (below). All phase 2a tests stay as permanent guard
+tests, the create-to-start swap control included.
+
+### The sequence for one bind
+
+1. **Startup check.** flowd refuses to serve `docker_api` runs unless every
+   directory from `/` down to `<run_root>/<run-id>/binds/` has no group or
+   other write bit (sticky `/tmp`-style dirs are refused too), and
+   `<run_root>` and below are owned by flowd's uid. The refusal names the
+   first bad directory and its mode:
+   `docker proxy refuses to start: <dir> is mode <mode>, owned by <uid>; every directory above binds/ must be 0755 or stricter and owned by flowd or root`.
+   This is why: in phase 2a every ancestor from `~/tmp` down was `0775`.
+2. **Resolve.** The requested source must be under the job's `TMPDIR`
+   (`/workspace/.forge-tmp`, translated to its host path). The proxy opens
+   the `TMPDIR` root with `O_PATH | O_DIRECTORY`, then opens the requested
+   path beneath it with `openat2(O_PATH, RESOLVE_BENEATH |
+   RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`. It records `st_dev` and
+   `st_ino`. It also opens the source's parent the same way and keeps that
+   fd.
+3. **Same filesystem.** If `<run_root>` and the source are on different
+   filesystems (different `st_dev` on the parent and on `binds/`), refuse
+   by name: `docker proxy refuses bind <path>: it is on a different filesystem from <run_root>; a bind is moved, never copied`.
+   There is no copy fallback. `renameat2` returning `EXDEV` is refused the
+   same way.
+4. **Ledger.** Before the move, flowd appends one record to the run's bind
+   ledger and `fsync`s the file and its directory (see "Bind ledger").
+5. **Move in.** `renameat2(parent_fd, name, binds_fd, "<m>/<name>",
+   RENAME_NOREPLACE)`, where `binds/<m>/` is a fresh directory flowd just
+   made at `0755`. A failure other than `EXDEV` is refused by name and
+   nothing moved.
+6. **Verify.** Re-open `binds/<m>/<name>` with the same `openat2` flags and
+   compare `st_dev` and `st_ino` with step 2. On a mismatch, the job swapped
+   the name between the open and the rename. flowd moves whatever arrived
+   back to the old path with `RENAME_NOREPLACE`, and refuses the create by
+   name: `docker proxy refuses bind <path>: the directory changed between check and move`.
+   If the move back is itself blocked, the object stays in `binds/` and
+   the ledger says so.
+7. **Grant the child.** flowd adds a named-user ACL for the child uid
+   (65534), access and default, on the moved directory (see "Who owns
+   what").
+8. **Create.** The bind source in the create body is the host path
+   `<run_root>/<run-id>/binds/<m>/<name>`. Every directory above it is
+   flowd's and `0755`, so the job cannot redirect the walk dockerd and runc
+   do at start.
+9. **Move back.** When the last container using the bind is gone (removed,
+   or reaped by teardown), flowd removes the ACL entries it added, then
+   `renameat2(binds_fd, "<m>/<name>", parent_fd, name, RENAME_NOREPLACE)`.
+   It uses the parent fd held since step 2, so a renamed or replaced
+   parent path cannot redirect it. If the old name is occupied (the job
+   planted something there), flowd leaves the directory in `binds/`,
+   overwrites nothing, records it in the ledger, and fails the step by
+   name: `docker proxy could not return <path>: something now occupies it; the directory is kept at <run_root>/<run-id>/binds/<m>/<name>`.
+
+### Sharing and nesting
+
+- **One source, two live children.** If a create names a source already
+  moved for this run, the proxy finds it in the ledger by its original
+  path. It does not look at the filesystem, where the path is now empty. It
+  reuses `binds/<m>/<name>` and counts one more user. The move back waits
+  for the last one. `ci_exec_command.rs:1053` needs this (below).
+- **Nested sources.** A create whose sources nest (one is under another),
+  or that names a path under a directory already moved, is refused by name.
+  No test does this today.
+
+### Who owns what (decision i)
+
+The choice: **the job's workspace and `TMPDIR` are owned by the job uid,
+which in the CI lane is also flowd's uid. flowd grants the child uid,
+65534, access through a named-user POSIX ACL on each moved directory.**
+
+- In the per-user daemon profile (`daemon.md` §9.2), which is how ctl runs
+  its CI, flowd's uid and the job uid are the same. flowd therefore owns
+  the parent of every source. It can rename out and back with no extra
+  grant.
+- Children run as 65534 and must write into the worktree, the caches and
+  scratch dirs. flowd cannot `chown` to 65534 without root. A group would
+  need a group holding both 65534 and the job uid, which needs root to
+  create. A named-user ACL needs neither. The file owner can set it,
+  through the `system.posix_acl_access` and `system.posix_acl_default`
+  xattrs, with no `setfacl` binary. The default entries also grant the job
+  uid `rwx`, so files a child creates stay readable and removable by the
+  job after the move back.
+- When flowd's uid is not the job uid (the protected profile), the job's
+  `TMPDIR` gets one more named-user ACL entry, for flowd's uid, `rwx`, set
+  when flowd makes it. That gives flowd rename rights in the parent without
+  owning it.
+- A filesystem without POSIX ACLs fails at the startup check, refused by
+  name. Ext4 and tmpfs on this host's kernel support them.
+- Rejected: making the job uid a dedicated uid with no subuid range. It
+  still needs root to create the uid, and it does not answer how a 65534
+  child writes the job's files.
+
+Consequence for the tests: files a child writes are owned by 65534 on the
+host. Tests that assert ownership by the caller's uid
+(`a_flowd_run_reports_its_backend_and_uid`, `spawn.rs:829`;
+`a_declared_docker_run_is_read_only_and_records_its_uid`,
+`exec_tests.rs:655`) pass an explicit `--user` today. The proxy keeps an
+explicit numeric uid that equals the job's own uid, because that grants
+the child nothing the job lacks. It forces 65534 only when the user is
+unset. That reading of "never the host user's uid" is open question 2.
+
+### Bind ledger
+
+- One file per run: `<run_root>/<run-id>/binds.ledger`, flowd's uid, `0600`.
+- One JSON line per event, appended, then `fsync` on the file and on its
+  directory before the action it describes:
+  `{"seq":N,"event":"move-in","m":M,"name":"...","from":"<host path>","parent_dev":D,"parent_ino":I,"dev":D,"ino":I,"at":T}`,
+  then `moved-in`, then on return `move-back` and `returned`, or
+  `return-blocked` with the reason.
+- Reconcile, at flowd start and at run teardown, reads every ledger under
+  `<run_root>`. For each `binds/<m>/<name>` still present, it moves the
+  directory back to `from` with `RENAME_NOREPLACE`, after checking that
+  `from`'s parent still has the ledgered `dev`/`ino`. If it cannot, it
+  reports the directory by path and reason in flowd's log and in the run
+  record, and leaves it in place. Reconcile never deletes anything under
+  `binds/`.
+- The run's `<run_root>/<run-id>` directory is removed only when its
+  `binds/` is empty.
+
+## Audit: bind sources touched while a child runs
+
+Scope: every `#[test]` whose body gates on `docker_available()`,
+`require_docker()`, `skip_without_docker()` or `have_image()`, found by a
+scan of the tree at `62ae76a`: **112 tests**. The "65 sites" counted earlier
+were raw `docker_available()` call sites. They undercounted the tests,
+because helpers gate many tests each. Ten more tests gate on their own
+probes (`flowd-watchdog/tests/socket_and_docker.rs`,
+`flowd/src/runtime_identity_tests.rs`). Neither file binds anything.
+`crates/agent/src/lib.rs` row 7 was checked by hand.
+
+Each test whose body has concurrency (threads, `sleep`, `spawn`, polling or
+kill), 22 of them, was read for a read or write of a bind source while a
+child was live.
+
+**3 tests touch a bind source while its child runs. 1 more shares one
+source between two live children. 108 are fine as they are.**
+
+| Test | file:line | What it touches, and when | Rewrite |
+|---|---|---|---|
+| `a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its_own_steps` | `crates/ci/src/workflow_tests.rs:290` | Polls the `signal` cache dir, the host side of the child's `/signal` mount, and writes the release file into it, while step `second` waits in its container. | Release through a run-owned volume. The step mounts a named volume at `/signal`. The test releases it with a short helper container that touches the file in that volume. No bind is read while live. |
+| `a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed` | `crates/flowd/src/server/tests.rs:1021` | A thread polls the mode of the secrets run dir (the `/run/secrets` bind source) and the container's env while the step runs. | Assert the mode inside the child: the step runs `stat -c %a /run/secrets`. A rename keeps the inode and its mode, so the fact checked is the same. The env check uses `inspect` and is unaffected. |
+| `a_step_whose_client_died_keeps_its_slot_until_its_container_exits` | `tests/ci_exec_command.rs:1187` | Waits for `started` in the worktree, then writes `release` into the worktree, while the orphaned container loops. | `started` becomes a line on the container's log, read with `docker logs`. `release` goes through a run-owned volume, as in the first row. |
+| `an_unkeyed_target_under_the_workdir_is_per_checkout_while_an_outside_cache_is_shared` | `tests/ci_exec_command.rs:1053` | Two concurrent children bind the same host `/cache` source, and each waits for the other's marker in it. No host-side read while live. | None. The shared-source rule above reuses one leaf for both and returns it after the second exits. |
+
+Fine as they are, and why:
+
+- Every other concurrent test touches only flowd's own state while a child
+  runs: slot files (`ci_exec_command.rs:475`), the run ledger
+  (`server/tests.rs:1703`, `:1788`, `:1866`), the log root
+  (`sync.rs:1372`), the queue (`ci_worker_pull_loop.rs`), or docker objects
+  (`reconcile.rs`, the egress tests). None of those are bind sources.
+- `two_concurrent_runs_from_different_checkouts_keep_separate_partitions_and_verdicts`
+  (`ci_exec_command.rs:974`) reads its markers after both runs return.
+- `timed_out_docker_vendor_stops_its_container_before_returning`
+  (`crates/agent/src/lib.rs:907`, row 7) reads `/out/marker` after the
+  call returns, to prove the writer stopped. The container is removed by
+  then, so the move back has happened. It stays valid only because the move
+  back follows removal, which step 9 guarantees.
+- The other 90 are synchronous. Each reads its bind sources after the run
+  returns.
+
 ## Open questions
 
-1. Bind sources. A is unusable on this host, though it fails closed. B is
-   safe only for an exact flowd-made leaf, so none of rows 1 to 6 can use
-   it unchanged. The choices are leaf-per-bind with rename, copy-in and
-   copy-out, or no binds with rows 1 to 6 moved out of the job.
+1. The 3 rewrites above change how a test signals its child, not what it
+   asserts. Confirm that this counts as no weakening.
+2. "The forced child uid is never the host user's uid." This design forces
+   65534 only when the user is unset, and keeps an explicit numeric uid
+   equal to the job's own. The alternative refuses or rewrites that too,
+   which makes the two uid-recording tests above assert 65534.
