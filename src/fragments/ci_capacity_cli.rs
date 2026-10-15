@@ -170,6 +170,14 @@ fn run_build_cleanup(
     dry_run: bool,
     now: u64,
 ) -> CommandOutcome {
+    if !dry_run {
+        eprintln!(
+            "build-cleanup: refused: deleting is disarmed until feature \
+             build-cleanup-scope-own-repo-only limits it to this repo's own \
+             worktrees; `forgectl ci build-cleanup --dry-run` still lists"
+        );
+        return CommandOutcome::failed();
+    }
     let Some(root) = root.or_else(forge_core::build_cleanup::default_worktrees_root) else {
         eprintln!("build-cleanup: no HOME and no --root, so no worktrees root to sweep");
         return CommandOutcome::failed();

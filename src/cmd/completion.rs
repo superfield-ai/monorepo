@@ -101,26 +101,44 @@ fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
     sweep_worktree_targets();
 }
 
-/// `superfield-build-cleanup`: a merge or a worktree removal is when a
-/// worktree's build output becomes garbage. Delete the `target/` of every
-/// superfield worktree, in any repo, whose branch is merged or whose worktree
-/// is removed; a live, unmerged worktree is never touched.
+/// `build-cleanup-disarmed`: the merge-feature and cleanup-worktrees hooks
+/// used to sweep every repo's worktree `target/` under the shared worktrees
+/// root, which holds other people's projects. Automatic sweeping is off until
+/// `build-cleanup-scope-own-repo-only` limits it to build output this repo can
+/// prove it made, with refusal tests for other projects, running builds and
+/// uncommitted work.
 pub(crate) fn sweep_worktree_targets() {
-    let Some(root) = forge_core::build_cleanup::default_worktrees_root() else {
-        return;
-    };
-    // Only a repository that keeps its worktrees under that root sweeps it:
-    // a scratch repository (a test fixture, say) must not reach into the
-    // operator's real worktrees as a side effect of its own merge.
-    let ours = forge_git::git_repo_root()
-        .and_then(|r| std::path::Path::new(&r).file_name().map(|n| root.join(n)))
-        .is_some_and(|d| d.is_dir());
-    if !ours {
-        return;
+    if let Some(root) = forge_core::build_cleanup::default_worktrees_root() {
+        sweep_worktree_targets_in(&root);
     }
-    let (lines, _) = forge_core::build_cleanup::sweep(&root, false, &crate::classify_checkout);
-    for line in lines {
-        println!("build-cleanup:{line}");
+}
+
+/// The hooks' sweep of `root`: disarmed, so it deletes nothing.
+pub(crate) fn sweep_worktree_targets_in(_root: &std::path::Path) {}
+
+#[cfg(test)]
+mod build_cleanup_disarmed_tests {
+    /// `build-cleanup-disarmed`: a merged-looking or removed worktree's
+    /// `target/` under the root survives the hooks' sweep.
+    #[test]
+    fn the_merge_and_cleanup_hooks_delete_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "forgectl-build-cleanup-disarmed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // A folder that is no longer a git worktree: the old sweep's
+        // "removed" case deleted its target/ whoever made it.
+        let target = root.join("someone-elses-project/old-worktree/target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("artifact"), b"x").unwrap();
+        super::sweep_worktree_targets_in(&root);
+        assert!(
+            target.join("artifact").exists(),
+            "the hook sweep deleted {}",
+            target.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
