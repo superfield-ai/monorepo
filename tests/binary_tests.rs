@@ -107,6 +107,8 @@ mod revoke_everywhere_wiring;
 mod save_exit_codes;
 #[path = "scheduled_mode_dag_labels.rs"]
 mod scheduled_mode_dag_labels;
+#[path = "scratch_home_guard.rs"]
+mod scratch_home_guard;
 #[path = "set_criteria_checklist.rs"]
 mod set_criteria_checklist;
 #[path = "set_group_field_commands.rs"]

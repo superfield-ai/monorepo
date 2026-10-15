@@ -73,7 +73,7 @@ fn forgectl(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output {
     if !config_file.exists() {
         std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -173,7 +173,7 @@ fn forgectl_gate(dir: &Path, home: &Path, store: &Path, args: &[&str]) -> Output
         format!("flowd:\n  socket: {}\n", socket.display()),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -399,7 +399,7 @@ fn an_env_var_beats_the_committed_file() {
         "filed\n"
     );
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .arg("show-default-branch")

@@ -92,7 +92,7 @@ impl Node {
     /// arbitrary forgectl invocation as a chosen node" — is this method;
     /// nothing about it is specific to any one subcommand.
     pub fn forgectl(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        crate::support::forgectl()
             .current_dir(&self.code_dir)
             .arg("--db")
             .arg(&self.plan_store)
@@ -112,7 +112,7 @@ impl Node {
     /// code off the child's stdout before it exits.
     #[allow(dead_code)]
     pub fn forgectl_spawn(&self, args: &[&str]) -> std::process::Child {
-        Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        crate::support::forgectl()
             .current_dir(&self.code_dir)
             .arg("--db")
             .arg(&self.plan_store)
@@ -146,7 +146,7 @@ impl Node {
     /// `#[allow(dead_code)]`: only `plan_merge_driver.rs` needs this today.
     #[allow(dead_code)]
     pub fn forgectl_with_env(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+        let mut cmd = crate::support::forgectl();
         cmd.current_dir(&self.code_dir)
             .arg("--db")
             .arg(&self.plan_store)

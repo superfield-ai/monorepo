@@ -8,7 +8,7 @@
 //! stored; the estimate is shown beside it and prune reports the difference.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -24,7 +24,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn forgectl(root: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)

@@ -47,7 +47,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn forgectl(dir: &Path, store: &Path, xdg: Option<&Path>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)
@@ -157,7 +157,7 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
     // policy.yaml entry to add.
     let (no_policy_socket, _log_root) = start_scratch_flowd_granting(&[], None);
     let no_policy_xdg = xdg_config_home_for(&no_policy_socket);
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)
@@ -195,7 +195,7 @@ fn caps_all_with_no_flowd_policy_refuses_and_the_same_command_with_policy_merges
     // and `tests/gate_authority.rs`'s own `merge_feature_pushes_...` (below)
     // already cover in full.
     let policy_xdg = xdg_config_home_for(&policy_socket);
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)
@@ -248,7 +248,7 @@ fn caps_all_with_policy_and_a_passing_run_pushes_a_real_merge() {
     seed_passing_run(&log_root, "proj", &sha, &workflow_hash);
     let xdg = xdg_config_home_for(&socket);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)
@@ -327,7 +327,7 @@ fn the_refusal_path_is_exercised_once_for_each_gate_family_command() {
 #[test]
 fn forgectl_caps_gate_is_rejected_at_the_cli_boundary() {
     let (root, repo, store) = ready_repo("caps-gate-retired");
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .arg("--db")
         .arg(&store)

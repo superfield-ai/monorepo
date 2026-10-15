@@ -73,7 +73,7 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         std::fs::write(&config_file, "flowd:\n  socket: /dev/null\n").unwrap();
     }
 
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .env("XDG_CONFIG_HOME", &fallback_xdg)
         .env("HOME", fallback_xdg.parent().unwrap())
         .current_dir(dir)
@@ -302,7 +302,7 @@ fn session_inner(
     xdg_config_home: Option<&Path>,
     script: &str,
 ) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(dir)
         .arg("--db")
         .arg(store)

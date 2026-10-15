@@ -8,6 +8,84 @@
 pub mod lib_helpers;
 
 use std::path::PathBuf;
+use std::process::Command;
+
+/// `tests-never-touch-real-home`: runs before `main` — before the harness has
+/// started a single test thread — and points `HOME` and every XDG base
+/// directory of this test process at a pid-stamped scratch home.
+///
+/// A constructor rather than a per-command helper because half of these tests
+/// call the library in-process (`merge_feature`, `cleanup_worktrees`), and an
+/// in-process `default_worktrees_root()` reads this process's own `HOME`. Every
+/// child the tests spawn — forgectl, workctl, git — inherits the scratch home
+/// the same way, so no call site can forget it. The real home is kept in
+/// `FORGECTL_TEST_REAL_HOME`, which `forge_core::build_cleanup` refuses to
+/// resolve a worktrees root under.
+///
+/// `CARGO_HOME` and `RUSTUP_HOME` are pinned to the real ones first, so a test
+/// that runs cargo still finds its toolchain; the scratch `.gitconfig` gives
+/// git the commit identity the operator's own config used to supply.
+#[used]
+#[link_section = ".init_array"]
+static SCRATCH_HOME_CTOR: extern "C" fn() = scratch_home_ctor;
+
+extern "C" fn scratch_home_ctor() {
+    let real = std::env::var_os("FORGECTL_TEST_REAL_HOME").or_else(|| std::env::var_os("HOME"));
+    let Some(real) = real else {
+        return;
+    };
+    let real = PathBuf::from(real);
+    let home = scratch_home();
+    for sub in ["config", "state", "cache", "runtime"] {
+        let _ = std::fs::create_dir_all(home.join(sub));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            std::fs::set_permissions(home.join("runtime"), std::fs::Permissions::from_mode(0o700));
+    }
+    let _ = std::fs::write(
+        home.join(".gitconfig"),
+        "[user]\n\tname = forgectl tests\n\temail = tests@forgectl.invalid\n[init]\n\tdefaultBranch = main\n",
+    );
+    if std::env::var_os("CARGO_HOME").is_none() {
+        std::env::set_var("CARGO_HOME", real.join(".cargo"));
+    }
+    if std::env::var_os("RUSTUP_HOME").is_none() {
+        std::env::set_var("RUSTUP_HOME", real.join(".rustup"));
+    }
+    std::env::set_var("FORGECTL_TEST_REAL_HOME", &real);
+    std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
+    std::env::set_var("XDG_STATE_HOME", home.join("state"));
+    std::env::set_var("XDG_CACHE_HOME", home.join("cache"));
+    std::env::set_var("XDG_RUNTIME_DIR", home.join("runtime"));
+}
+
+/// This test binary's scratch home: what `HOME` reads for the whole run.
+pub fn scratch_home() -> PathBuf {
+    std::env::temp_dir().join(format!("forgectl-tests-home-{}", std::process::id()))
+}
+
+/// The one way these tests spawn forgectl. The scratch home is already this
+/// process's environment (see `scratch_home_ctor`); routing through here keeps
+/// that the case even for a test that calls `env_clear` later, and is what
+/// `tests/scratch_home_guard.rs` checks for.
+#[allow(dead_code)]
+pub fn forgectl() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let home = scratch_home();
+    cmd.env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_RUNTIME_DIR", home.join("runtime"));
+    if let Some(real) = std::env::var_os("FORGECTL_TEST_REAL_HOME") {
+        cmd.env("FORGECTL_TEST_REAL_HOME", real);
+    }
+    cmd
+}
 
 /// Where a node key would live for this test binary — a path nothing here ever
 /// creates.

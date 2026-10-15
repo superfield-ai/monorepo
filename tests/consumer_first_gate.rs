@@ -48,7 +48,7 @@ fn consumer(root: &Path) -> PathBuf {
 }
 
 fn forgectl(dir: &Path, root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(root.join("store"))
         .args(args)

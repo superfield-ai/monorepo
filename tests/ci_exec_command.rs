@@ -177,7 +177,7 @@ impl Node {
 
     /// [`Node::ci_exec`] with extra environment variables.
     fn ci_exec_env(&self, definition: &str, extra: &[&str], envs: &[(&str, &Path)]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+        let mut child = crate::support::forgectl()
             .arg("ci-exec")
             .args(extra)
             .args(self.roots())
@@ -448,7 +448,7 @@ fn naming_a_plan_store_is_refused() {
     let node = Node::new("db-flag");
     let head = node.head();
     let store = node.root.join("some-plan");
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .arg("--db")
         .arg(&store)
         .args(["ci-exec", "--sha", &head, "--step", "-"])
@@ -480,7 +480,7 @@ fn a_full_node_answers_busy_and_the_slot_comes_back() {
     let head = node.head();
     let definition = "name: ci\nsteps:\n  - id: gates\n    run: sleep 5\n";
 
-    let mut holder = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let mut holder = crate::support::forgectl()
         .arg("ci-exec")
         .args([
             "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,
@@ -1194,7 +1194,7 @@ fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
     let work_root = node.root.join("work");
     // The container says it started, then runs until the test releases it.
     let definition = "name: ci\nsteps:\n  - id: gates\n    run: touch started && while [ ! -e release ]; do sleep 0.05; done\n";
-    let mut client = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let mut client = crate::support::forgectl()
         .arg("ci-exec")
         .args([
             "--sha", &head, "--step", "-", "--slots", "1", "--image", TEST_IMAGE,

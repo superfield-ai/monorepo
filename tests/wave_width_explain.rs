@@ -44,7 +44,7 @@ fn sh(dir: &Path, script: &str) {
 /// and a capability refusal standing in for the behaviour under test is
 /// exactly the false green this file exists to avoid.
 fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(dir)
         .arg("--db")
         .arg(store)
