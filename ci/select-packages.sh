@@ -6,9 +6,10 @@
 #   CI_BASE=origin/main bash ci/select-packages.sh
 #   CI_FULL=1 bash ci/select-packages.sh  # every package
 #
-# A feature run tests the packages its change can reach: the changed ones and everything that depends on them, from
-# `cargo metadata` (ci/affected-packages.py). A change that cannot be placed in a package selects them all, and so
-# does CI_FULL=1. The reasons print on stderr. It sets `selected`, `run_nexum` and `run_roundtrip`.
+# With CI_AFFECTED=1 a quick local check tests only the packages a change can reach: the changed ones and everything
+# that depends on them, from `cargo metadata` (ci/affected-packages.py), and prints which packages it skipped. A change
+# that cannot be placed in a package selects them all. Without CI_AFFECTED=1, which is what the forgectl CI command and
+# every run that counts toward a merge use, every package runs. It sets `selected`, `run_nexum` and `run_roundtrip`.
 
 list_ci_packages() {
   cargo metadata --no-deps --format-version 1 | python3 -c '
@@ -29,8 +30,9 @@ select_packages() {
   run_nexum=1
   run_roundtrip=1
   selected=("${packages[@]}")
-  if [ "${CI_FULL:-0}" = 1 ]; then
-    echo "CI_FULL=1: every package"
+  if [ "${CI_AFFECTED:-0}" != 1 ] || [ "${CI_FULL:-0}" = 1 ]; then
+    # The default, and what the forgectl CI command runs: a run that counts toward a merge tests every package.
+    echo "full run: every package (CI_AFFECTED=1 selects only the packages a change reaches, for a quick local check)"
   elif base=$(git merge-base HEAD "${CI_BASE:-main}" 2>/dev/null) && [ -n "$base" ]; then
     changed_file=$(mktemp)
     readers_file=$(mktemp)
@@ -44,7 +46,9 @@ select_packages() {
     answer=$(python3 ci/affected-packages.py --metadata "$meta_file" --changed "$changed_file" \
       --readers "$readers_file" --scope "$scope")
     rm -f "$changed_file" "$readers_file" "$meta_file"
-    if [ "$answer" != "ALL" ]; then
+    if [ "$answer" = "ALL" ]; then
+      echo "the change cannot be placed in a package, so every package runs"
+    else
       mapfile -t picked <<<"$answer"
       selected=()
       run_nexum=0
@@ -55,6 +59,13 @@ select_packages() {
         [ "$n" = superfield-platform ] && run_roundtrip=1
         for p in "${packages[@]}"; do [ "$p" = "$n" ] && selected+=("$n"); done
       done
+      skipped=()
+      for p in "${packages[@]}"; do
+        keep=0
+        for n in "${selected[@]}"; do [ "$p" = "$n" ] && keep=1; done
+        [ "$keep" = 0 ] && skipped+=("$p")
+      done
+      printf 'SKIPPED %s packages, not reachable from the change: %s\n' "${#skipped[@]}" "${skipped[*]:-none}"
     fi
   else
     echo "no trunk to compare with: every package"
