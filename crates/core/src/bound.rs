@@ -408,6 +408,50 @@ pub mod wire {
         pub newest_for_sha: Option<LedgerVerdictLine>,
     }
 
+    /// `forgectl-ci-cancel-command`: the request kind that cancels one live
+    /// v1 `run_step` run. A v1 run is not a v2 execution, so it has no
+    /// `CancelOperation` id; flowd finds it by run id in its live-run
+    /// registry instead, and stops its `flowd.run`-labelled container.
+    pub const CANCEL_RUN_KIND: &str = "cancel_run";
+
+    /// `{"protocol": 1, "kind": "cancel_run", "project", "run_id"}`.
+    /// `run_id` is a full run id (`<pid>-<n>-<step>`) or the run handle
+    /// `run-ci` prints (`<pid>`), which names every step that client
+    /// submitted. `project` is the caller's repo; a run of another project is
+    /// refused by name.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CancelRunRequest {
+        pub protocol: u32,
+        /// Always [`CANCEL_RUN_KIND`].
+        pub kind: String,
+        pub project: String,
+        pub run_id: String,
+    }
+
+    /// flowd's answer to [`CancelRunRequest`]. Tagged `cancel` rather than
+    /// `kind`, so an older daemon's `RunStepResponse::Error` never decodes
+    /// as one of these.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "cancel", rename_all = "snake_case")]
+    pub enum CancelRunResponse {
+        /// The run was live: it is marked cancelled and its container is
+        /// being stopped. The run's own thread removes the container,
+        /// records the ledger line and releases the slot.
+        Stopping { run_ids: Vec<String> },
+        /// No live run matched, and the ledger holds a line for it.
+        Finished {
+            run_id: String,
+            exit_code: Option<i32>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            stopped_by: Option<String>,
+        },
+        /// Neither live nor in the ledger.
+        Unknown,
+        /// The caller may not cancel this run: another uid's, or another
+        /// project's. Nothing was stopped.
+        Refused { reason: String },
+    }
+
     /// `docs/technical/daemon.md` §4's `gate` request — `flowd-gate-authority`.
     /// One request per gate-family command (`set-ci`, `set-review`,
     /// `merge-feature`, `set-default-branch`, `import`); `args` carries
@@ -658,6 +702,10 @@ pub use binary::resolve_flowd_binary;
 #[path = "bound_ledger.rs"]
 mod ledger;
 pub use ledger::ledger_verdict;
+
+#[path = "bound_cancel.rs"]
+mod cancel;
+pub use cancel::cancel_run;
 
 /// How to start flowd with no systemd unit: the per-user development daemon
 /// (`docs/technical/daemon.md` §9.2, `lazy-spawn.md` §8). Appended to every

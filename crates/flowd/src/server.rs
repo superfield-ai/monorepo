@@ -639,11 +639,27 @@ fn handle_connection(
                 }),
             }
         }
+        // `forgectl-ci-cancel-command`: cancel one live v1 run. The peer uid
+        // is the authority; the request names the caller's project.
+        Ok(env) if env.kind == wire::CANCEL_RUN_KIND => {
+            match serde_json::from_slice::<wire::CancelRunRequest>(&frame) {
+                Ok(request) => encode(&crate::run_cancel::resolve(
+                    &request,
+                    uid,
+                    crate::revocation::live_runs(),
+                    &roots.log_root,
+                )),
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed cancel_run request: {e}"),
+                }),
+            }
+        }
         Ok(env) => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!(
                 "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list, \
-                 server_info, ledger_verdict)",
+                 server_info, ledger_verdict, cancel_run)",
                 env.kind
             ),
         }),
@@ -783,7 +799,13 @@ fn resolve_run_step_for(
     let now = crate::control_plane::unix_now();
     // Registered before the check so a revocation either finds this run or
     // the check below sees the denial; cleared on every return.
-    let live = crate::revocation::live_runs().register(&request.run_id, &request.secrets);
+    // `forgectl-ci-cancel-command`: the submitting uid and project are the
+    // only caller `cancel_run` lets stop this run.
+    let live = crate::revocation::live_runs().register_owned(
+        &request.run_id,
+        &request.secrets,
+        Some((uid, request.project.clone())),
+    );
     for name in &request.secrets {
         if let Err(reason) = crate::revocation::check_delivery(
             &revocation_state,
@@ -1160,7 +1182,7 @@ fn resolve_run_step_for(
         stderr.push_str(&format!("warning: {}\n", warning));
     }
 
-    let ledger_line = run_ledger_line(
+    let mut ledger_line = run_ledger_line(
         &request,
         uid,
         spawned.exit_code,
@@ -1168,6 +1190,9 @@ fn resolve_run_step_for(
         granted.network(),
         roots.profile,
     );
+    // `forgectl-ci-cancel-command`: a run an operator cancelled is recorded
+    // as cancelled (`stopped_by`), never as a plain failure.
+    ledger_line.stopped_by = live.stopped_by();
     if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
         eprintln!("flowd: could not append to the run ledger: {e}");
     }
@@ -1291,6 +1316,8 @@ pub(crate) fn run_ledger_line(
 // the tests can reach, only which file they live in.
 #[cfg(test)]
 mod bind_race_tests;
+#[cfg(test)]
+mod cancel_tests;
 #[cfg(test)]
 mod egress_wiring_tests;
 #[cfg(test)]

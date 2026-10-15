@@ -257,14 +257,19 @@ fn test_cross_platform_path_and_credential_custody() {
     .unwrap();
     assert_eq!(t_direct.as_str(), "my-direct-token");
 
-    std::env::set_var("FLOWD_QUAL_TEST_TOKEN", "token-from-env-42");
+    // A variable the scratch-home constructor set before any thread existed:
+    // setting one here, on a multi-threaded test process, races every other
+    // thread's getenv and can corrupt the heap.
     let t_env = PlatformCredentialLoader::load_credential(
-        "env://FLOWD_QUAL_TEST_TOKEN",
+        "env://XDG_RUNTIME_DIR",
         OperatingSystem::Windows,
         true,
     )
     .unwrap();
-    assert_eq!(t_env.as_str(), "token-from-env-42");
+    assert_eq!(
+        t_env.as_str(),
+        std::env::var("XDG_RUNTIME_DIR").unwrap().as_str()
+    );
 }
 
 #[test]

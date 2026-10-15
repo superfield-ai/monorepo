@@ -155,6 +155,20 @@ pub fn adopt_ledger_verdict_from(db: &mut Database, feature_id: &str, socket: &P
             ),
         };
     };
+    // `forgectl-ci-cancel-command`: a cancelled run is not a failed one.
+    if let Some(by) = line
+        .stopped_by
+        .as_deref()
+        .filter(|s| s.starts_with("cancelled"))
+    {
+        return Adoption::not(
+            feature_id,
+            format!(
+                "flowd's newest line for {short} is a cancelled run (run {}, {by})",
+                line.run_id
+            ),
+        );
+    }
     if line.exit_code != Some(0) {
         let code = line
             .exit_code

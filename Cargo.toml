@@ -62,7 +62,8 @@ forge-flow = { path = "crates/flow" }
 forge-flowd-protocol = { path = "crates/flowd-protocol" }
 forge-flowd-client = { path = "crates/flowd-client" }
 ctl-compat = { path = "crates/ctl-compat" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+# `signal`: run-ci's stop notice (`forgectl-ci-cancel-command`).
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

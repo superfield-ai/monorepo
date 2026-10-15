@@ -25,6 +25,8 @@ mod binary_version_stamp;
 mod capability_gating;
 #[path = "capability_surfaces.rs"]
 mod capability_surfaces;
+#[path = "ci_cancel_command.rs"]
+mod ci_cancel_command;
 #[path = "ci_capacity_reservations.rs"]
 mod ci_capacity_reservations;
 #[path = "ci_exec_command.rs"]

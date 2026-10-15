@@ -42,6 +42,7 @@ pub mod reconcile;
 pub mod release;
 mod release_gate;
 pub mod revocation;
+pub mod run_cancel;
 pub mod runtime_identity;
 pub mod secret_delivery;
 pub mod secrets;
