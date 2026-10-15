@@ -115,9 +115,14 @@ pub(crate) fn sweep_worktree_targets() {
 
 /// The hooks' sweep of `root`: only this repo's own folder, `<root>/<repo>`.
 pub(crate) fn sweep_worktree_targets_in(root: &std::path::Path) {
-    let Some(scope) = forge_git::git_common_dir()
-        .and_then(|c| forge_core::build_cleanup::Scope::for_repo(root, &c))
-    else {
+    if let Some(common) = forge_git::git_common_dir() {
+        sweep_repo_targets(root, &common);
+    }
+}
+
+/// The sweep of the repo whose git common dir is `common`, under `root`.
+fn sweep_repo_targets(root: &std::path::Path, common: &std::path::Path) {
+    let Some(scope) = forge_core::build_cleanup::Scope::for_repo(root, common) else {
         return;
     };
     // Only a repository that keeps its worktrees under that root sweeps it:
@@ -145,8 +150,49 @@ mod build_cleanup_scope_tests {
                 std::process::id()
             ));
         let _ = std::fs::remove_dir_all(&root);
-        let common = forge_git::git_common_dir().expect("tests run inside this repo");
+        // A scratch repo `proj` and a worktree of it in its own folder: the
+        // ambient checkout is never consulted (in the CI container its
+        // `.git` points outside the mount).
+        let repo = root.join("src/proj");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
+        let wt = root.join("proj/wt");
+        std::fs::create_dir_all(root.join("proj")).unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt",
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let common = repo.join(".git");
         let scope = forge_core::build_cleanup::Scope::for_repo(&root, &common).unwrap();
+        assert_eq!(scope.repo_dir, root.join("proj"));
         // Our folder exists, so the sweep is armed and really runs.
         let ours = scope.repo_dir.join("stray/target");
         // A folder that is no longer a git worktree: the old sweep's
@@ -164,7 +210,7 @@ mod build_cleanup_scope_tests {
                 .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
                 .unwrap();
         }
-        super::sweep_worktree_targets_in(&root);
+        super::sweep_repo_targets(&root, &common);
         for t in [&ours, &theirs] {
             assert!(
                 t.join("artifact").exists(),
