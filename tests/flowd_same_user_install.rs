@@ -13,6 +13,25 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+fn is_root() -> bool {
+    // SAFETY: no arguments, cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The unprivileged uid the script runs as when this test runs as root.
+const UNPRIVILEGED: &str = "65534";
+
+/// The uid the installed files must belong to: the invoking user, which is
+/// [`UNPRIVILEGED`] when the suite itself runs as root.
+fn installing_uid() -> u32 {
+    if is_root() {
+        UNPRIVILEGED.parse().unwrap()
+    } else {
+        // SAFETY: no arguments, cannot fail.
+        unsafe { libc::geteuid() }
+    }
+}
+
 fn installer() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install-flowd.sh")
 }
@@ -30,7 +49,9 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        // Under the temp dir, as tests/release_set.rs does: an unprivileged
+        // uid must be able to reach it when the suite runs as root.
+        let root = std::env::temp_dir().join(format!(
             "flowd-same-user-install-{}-{name}",
             std::process::id()
         ));
@@ -74,14 +95,65 @@ impl Fixture {
         .unwrap()
     }
 
+    /// Run the installer as a normal user would. As root (ctl's CI container
+    /// keeps root): first prove the same-user install refuses root by name,
+    /// then hand the fixture to an unprivileged uid and run it under
+    /// `setpriv`. No way to drop privileges fails the test; it never skips.
     fn run(&self, args: &[&str]) -> Output {
+        if !is_root() {
+            return self.run_as(args, None);
+        }
+        let as_root = self.run_as(args, None);
+        assert!(
+            !as_root.status.success()
+                && String::from_utf8_lossy(&as_root.stderr)
+                    .contains("refusing to run the same-user install as root"),
+            "root was not refused: {}",
+            text(&as_root)
+        );
+        assert!(
+            Command::new("setpriv")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success()),
+            "running as root and `setpriv` is unavailable: cannot run install-flowd.sh as an \
+             unprivileged user, so this test cannot cover the same-user install"
+        );
+        let chown = Command::new("chown")
+            .args(["-R", &format!("{UNPRIVILEGED}:{UNPRIVILEGED}")])
+            .arg(&self.root)
+            .status()
+            .unwrap();
+        assert!(chown.success(), "cannot chown {}", self.root.display());
+        self.run_as(args, Some(UNPRIVILEGED))
+    }
+
+    /// Like [`Fixture::run`] for a command that must refuse before any uid
+    /// check (argument errors, dry runs of the protected profile).
+    fn run_plain(&self, args: &[&str]) -> Output {
+        self.run_as(args, None)
+    }
+
+    fn run_as(&self, args: &[&str], drop_to: Option<&str>) -> Output {
         let path = format!(
             "{}:{}",
             self.shim_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        Command::new("bash")
-            .arg(installer())
+        let mut cmd = match drop_to {
+            Some(uid) => {
+                let mut c = Command::new("setpriv");
+                c.args([
+                    &format!("--reuid={uid}"),
+                    &format!("--regid={uid}"),
+                    "--clear-groups",
+                    "bash",
+                ]);
+                c
+            }
+            None => Command::new("bash"),
+        };
+        cmd.arg(installer())
             .args(args)
             .env_clear()
             .env("PATH", path)
@@ -206,8 +278,7 @@ fn default_install_writes_binaries_user_unit_and_xdg_layout_as_the_invoking_user
     let output = fixture.run(&["--binary", flowd.to_str().unwrap()]);
     assert!(output.status.success(), "{}", text(&output));
 
-    // SAFETY: no arguments, cannot fail.
-    let uid = unsafe { libc::geteuid() };
+    let uid = installing_uid();
     let layout = fixture.layout();
     let bin = fixture.home.join(".local/bin");
     let unit = fixture.config_home.join("systemd/user/flowd.service");
@@ -257,7 +328,7 @@ fn default_install_writes_binaries_user_unit_and_xdg_layout_as_the_invoking_user
 #[test]
 fn protected_is_an_opt_in_that_requires_a_named_reason() {
     let fixture = Fixture::new("protected");
-    let refused = fixture.run(&["--dry-run", "--profile", "protected"]);
+    let refused = fixture.run_plain(&["--dry-run", "--profile", "protected"]);
     assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("requires --reason"),
@@ -265,7 +336,7 @@ fn protected_is_an_opt_in_that_requires_a_named_reason() {
         text(&refused)
     );
 
-    let allowed = fixture.run(&[
+    let allowed = fixture.run_plain(&[
         "--dry-run",
         "--profile",
         "protected",
@@ -279,6 +350,6 @@ fn protected_is_an_opt_in_that_requires_a_named_reason() {
 #[test]
 fn the_user_install_takes_no_prefix() {
     let fixture = Fixture::new("prefix");
-    let output = fixture.run(&["--dry-run", "--prefix", "/scratch"]);
+    let output = fixture.run_plain(&["--dry-run", "--prefix", "/scratch"]);
     assert_eq!(output.status.code(), Some(2), "{}", text(&output));
 }
