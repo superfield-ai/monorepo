@@ -1,12 +1,18 @@
 //! Ephemeral Postgres for tests (blueprint ENV-P-005, ENV-D-003, ENV-C-016).
 //!
-//! Each `TestPg` is a fresh `postgres:16` container started by melt-runtime's own launcher (no Docker CLI, no
-//! daemon), with its port published on a random 127.0.0.1 port, and removed on drop. The image is pinned by digest
-//! and pulled into the shared test runtime once (`testrt`). The entrypoint drops to the image's `postgres` user, as under Docker.
+//! Each `TestPg` is a fresh `postgres:16` from the pinned image, on a random 127.0.0.1 port, removed on drop. The
+//! image is pinned by digest. Two modes, picked by who runs the test:
+//!
+//! - root: a container started by melt-runtime's own launcher (no Docker CLI, no daemon), with its port published.
+//!   The entrypoint drops to the image's `postgres` user, as under Docker. This is the CI image's path.
+//! - any other user: a plain process of that user (`plain`). The image's layers are unpacked into the user's cache,
+//!   and `initdb` and `postgres` run directly under the image's own dynamic loader, with a data directory of their
+//!   own and a child of the user's delegated cgroup. No root, namespace, or admin setup is needed.
+//!
 //! Readiness is a real login, so no Postgres client is needed on the host. Setup SQL goes through `melt-pg`.
-//! The launcher needs root with cgroup v2 (docs/design/runtime.md, "Host requirements").
-//! A test process that died leaves a container behind, and the next one that opens the runtime root removes it.
+//! A test process that died leaves a server behind, and the next one that opens the runtime root removes it.
 
+pub use crate::plain::Confinement;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -15,6 +21,7 @@ use melt_pg::{ConnectOptions, Connection};
 
 use crate::health::{HealthCheck, Probe};
 use crate::launch::{Container, Published};
+use crate::plain;
 use crate::service::ServiceSpec;
 use crate::testrt;
 
@@ -28,6 +35,9 @@ pub const USER: &str = "postgres";
 pub const DATABASE: &str = "postgres";
 /// The port Postgres listens on inside its container. The host sees a random port.
 const SERVER_PORT: u16 = 5432;
+/// Where the image keeps the Postgres programs.
+const BIN_DIR: &str = "/usr/lib/postgresql/16/bin";
+const POSTGRES_BIN: &str = "/usr/lib/postgresql/16/bin/postgres";
 
 #[derive(Debug)]
 pub enum StartError {
@@ -48,10 +58,37 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
+enum Backend {
+    /// Root: a container, and its published loopback port.
+    Container {
+        // Field order is drop order: stop publishing before the container goes.
+        published: Option<Published>,
+        container: Container,
+    },
+    /// Any other user: a plain process in the user's cache.
+    Plain(plain::Proc),
+}
+
+/// How a [`TestPg`] is running. The demo and other callers report this instead of guessing from the uid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestTier {
+    /// A container started by the root launcher.
+    Container,
+    /// A plain process of the invoking user, from the unpacked image layers.
+    PlainProcess,
+}
+
+impl std::fmt::Display for TestTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TestTier::Container => "container",
+            TestTier::PlainProcess => "plain process",
+        })
+    }
+}
+
 pub struct TestPg {
-    // Field order is drop order: stop publishing before the container goes.
-    published: Option<Published>,
-    container: Container,
+    backend: Backend,
     pub host: &'static str,
     pub port: u16,
     pub password: String,
@@ -65,11 +102,38 @@ pub(crate) fn random_password() -> std::io::Result<String> {
 }
 
 impl TestPg {
+    /// Whether cgroup limits hold this instance back. `None` for a container, which the launcher limits itself.
+    pub fn confinement(&self) -> Option<crate::plain::Confinement> {
+        match &self.backend {
+            Backend::Plain(p) => Some(p.confinement()),
+            _ => None,
+        }
+    }
+
+    /// The process id of the postmaster when it runs as a plain process, `None` in a container.
+    pub fn process_id(&self) -> Option<u32> {
+        match &self.backend {
+            Backend::Plain(p) => Some(p.pid()),
+            _ => None,
+        }
+    }
+
+    /// The tier this instance runs on.
+    pub fn tier(&self) -> TestTier {
+        match self.backend {
+            Backend::Plain(_) => TestTier::PlainProcess,
+            _ => TestTier::Container,
+        }
+    }
+
     pub fn start() -> Result<TestPg, StartError> {
         // One container initialises at a time per test binary. Parallel tests would otherwise start a
         // dozen Postgres instances at once and starve each other on a busy host.
         let _one_at_a_time = START_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let password = random_password().map_err(|e| StartError::Unavailable(e.to_string()))?;
+        if plain::applies() {
+            return Self::start_plain(password);
+        }
         let shared = testrt::shared().map_err(StartError::Unavailable)?;
         let image = testrt::image(IMAGE).map_err(StartError::Unavailable)?;
         let mut spec = ServiceSpec::new(
@@ -105,15 +169,122 @@ impl TestPg {
             .publish_loopback(SERVER_PORT)
             .map_err(|e| StartError::NotReady(e.to_string()))?;
         let port = published.port();
-        let pg = TestPg {
-            published: Some(published),
-            container,
+        let mut pg = TestPg {
+            backend: Backend::Container {
+                published: Some(published),
+                container,
+            },
             host: "127.0.0.1",
             port,
             password,
         };
         pg.wait_ready(READY_LIMIT)?;
         Ok(pg)
+    }
+
+    /// Run Postgres as a plain process of this user: `initdb` and `postgres` straight from the image's unpacked
+    /// layers, under the image's own loader. No entrypoint, no user switch.
+    fn start_plain(password: String) -> Result<TestPg, StartError> {
+        let img =
+            plain::image(IMAGE, |img| img.wrap(POSTGRES_BIN)).map_err(StartError::Unavailable)?;
+        // Another process may take the port between choosing it and Postgres binding it, so try a few times.
+        let mut last = String::new();
+        for _ in 0..5 {
+            let dir = plain::RunDir::new().map_err(StartError::Unavailable)?;
+            let data = dir.0.join("data");
+            let pwfile = dir.0.join("pw");
+            std::fs::write(&pwfile, &password)
+                .map_err(|e| StartError::Unavailable(e.to_string()))?;
+            // A uid with no passwd entry gets one from the image's libnss_wrapper. Caches made before this have a
+            // `postgres` script that ignores it, so the script is made again (atomic and safe to repeat).
+            let identity = img.identity(&dir.0).map_err(StartError::Unavailable)?;
+            if identity.is_some() {
+                img.wrap(POSTGRES_BIN).map_err(StartError::Unavailable)?;
+            }
+            // Collation and ctype come from the image's own locale files, found through LOCPATH.
+            let env = |c: &mut std::process::Command| {
+                c.env("LANG", "C.UTF-8").env("TZ", "UTC");
+            };
+            let mut init = img
+                .command_as(&format!("{BIN_DIR}/initdb"), identity.as_ref())
+                .map_err(StartError::Unavailable)?;
+            init.arg("-D").arg(&data).args([
+                "-U",
+                USER,
+                "-E",
+                "UTF8",
+                "--locale=C.UTF-8",
+                "--no-sync",
+            ]);
+            init.arg("--pwfile").arg(&pwfile);
+            // Host connections must ask for the password. Local sockets are off, so only TCP is left.
+            init.args(["--auth-host=scram-sha-256", "--auth-local=trust"]);
+            env(&mut init);
+            let out = init
+                .current_dir(&dir.0)
+                .output()
+                .map_err(|e| StartError::Unavailable(format!("initdb: {e}")))?;
+            if !out.status.success() {
+                return Err(StartError::Unavailable(format!(
+                    "initdb failed ({}): {}{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            let _ = std::fs::remove_file(&pwfile);
+            let port = plain::free_port().map_err(StartError::Unavailable)?;
+            let mut pg = img
+                .command_as(&format!("{BIN_DIR}/postgres.real"), identity.as_ref())
+                .map_err(StartError::Unavailable)?;
+            pg.arg("-D").arg(&data);
+            for (k, v) in [
+                ("listen_addresses", "127.0.0.1"),
+                ("unix_socket_directories", ""),
+                ("fsync", "off"),
+                ("full_page_writes", "off"),
+                ("synchronous_commit", "off"),
+                // Dynamic shared memory from mmap, not /dev/shm: a loaded host with many clusters ran /dev/shm out
+                // ("No space left on device"). A small buffer pool keeps a test cluster light.
+                ("dynamic_shared_memory_type", "mmap"),
+                ("shared_buffers", "32MB"),
+            ] {
+                pg.arg("-c").arg(format!("{k}={v}"));
+            }
+            pg.arg("-c").arg(format!("port={port}"));
+            env(&mut pg);
+            let proc = plain::spawn(dir, pg).map_err(StartError::Unavailable)?;
+            let mut t = TestPg {
+                backend: Backend::Plain(proc),
+                host: "127.0.0.1",
+                port,
+                password: password.clone(),
+            };
+            match t.wait_ready(READY_LIMIT) {
+                Ok(()) => return Ok(t),
+                Err(StartError::NotReady(m)) if m.contains("Address already in use") => last = m,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StartError::NotReady(last))
+    }
+
+    fn exited(&mut self) -> Option<String> {
+        match &mut self.backend {
+            Backend::Container { container, .. } => container
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|e| format!("the container exited ({e:?})")),
+            Backend::Plain(p) => p.try_wait().map(|e| format!("postgres exited ({e})")),
+        }
+    }
+
+    fn log_tail(&self) -> String {
+        match &self.backend {
+            Backend::Container { container, .. } => container.log_tail(4000),
+            Backend::Plain(p) => p.log_tail(4000),
+        }
     }
 
     fn options(&self) -> ConnectOptions {
@@ -127,14 +298,14 @@ impl TestPg {
         }
     }
 
-    fn wait_ready(&self, limit: Duration) -> Result<(), StartError> {
+    fn wait_ready(&mut self, limit: Duration) -> Result<(), StartError> {
         let deadline = Instant::now() + limit;
         let mut last;
         loop {
-            if let Ok(Some(exit)) = self.container.try_wait() {
+            if let Some(what) = self.exited() {
                 return Err(StartError::NotReady(format!(
-                    "the container exited ({exit:?}). Log tail:\n{}",
-                    self.container.log_tail(4000)
+                    "{what}. Log tail:\n{}",
+                    self.log_tail()
                 )));
             }
             // The service's health probe is a startup handshake, so the server accepts logins by now. This asks with the
@@ -151,7 +322,7 @@ impl TestPg {
             if Instant::now() > deadline {
                 return Err(StartError::NotReady(format!(
                     "timed out ({last}). Log tail:\n{}",
-                    self.container.log_tail(4000)
+                    self.log_tail()
                 )));
             }
             std::thread::sleep(Duration::from_millis(300));
@@ -162,18 +333,37 @@ impl TestPg {
     /// `localhost`, and the authority's certificate is returned as PEM. The keys are made in a scratch directory
     /// that is removed before this returns, and the server's key goes into the container's own file system.
     pub fn enable_tls(&self) -> Result<String, String> {
-        let shared = testrt::shared()?;
-        let dir = shared
-            .rt
-            .root()
-            .join(format!("tls-{}-{}", std::process::id(), self.port));
+        let (dir, crt, key) = match &self.backend {
+            Backend::Container { .. } => {
+                let shared = testrt::shared()?;
+                let dir =
+                    shared
+                        .rt
+                        .root()
+                        .join(format!("tls-{}-{}", std::process::id(), self.port));
+                (
+                    dir,
+                    "/var/lib/postgresql/tls.crt".to_string(),
+                    "/var/lib/postgresql/tls.key".to_string(),
+                )
+            }
+            // The server reads the files where they are, and the run directory removes them with the server.
+            Backend::Plain(p) => {
+                let dir = p.dir().join("tls");
+                let crt = dir.join("tls.crt").to_string_lossy().into_owned();
+                let key = dir.join("tls.key").to_string_lossy().into_owned();
+                (dir, crt, key)
+            }
+        };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let made = self.make_certs(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
+        if matches!(self.backend, Backend::Container { .. }) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         let ca = made?;
-        self.psql("alter system set ssl_cert_file = '/var/lib/postgresql/tls.crt'")?;
-        self.psql("alter system set ssl_key_file = '/var/lib/postgresql/tls.key'")?;
+        self.psql(&format!("alter system set ssl_cert_file = '{crt}'"))?;
+        self.psql(&format!("alter system set ssl_key_file = '{key}'"))?;
         self.psql("alter system set ssl = on")?;
         self.psql("select pg_reload_conf()")?;
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -258,32 +448,34 @@ impl TestPg {
             "-extfile",
             "ext.cnf",
         ])?;
-        // The files go in owned by the image's postgres user, which the server runs as.
-        let passwd = self
-            .container
-            .read_file("/etc/passwd")
-            .map_err(|e| e.to_string())?;
-        let passwd = String::from_utf8_lossy(&passwd).into_owned();
-        let (uid, gid): (u32, u32) = passwd
-            .lines()
-            .filter_map(|l| {
-                let f: Vec<&str> = l.split(':').collect();
-                if f.first() != Some(&"postgres") {
-                    return None;
-                }
-                Some((f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?))
-            })
-            .next()
-            .ok_or("the image has no postgres user")?;
-        let key = std::fs::read(dir.join("tls.key")).map_err(|e| e.to_string())?;
-        let crt = std::fs::read(dir.join("tls.crt")).map_err(|e| e.to_string())?;
-        self.container
-            .put_file("/var/lib/postgresql/tls.key", &key, 0o600, uid, gid)
-            .map_err(|e| e.to_string())?;
-        self.container
-            .put_file("/var/lib/postgresql/tls.crt", &crt, 0o644, uid, gid)
-            .map_err(|e| e.to_string())?;
-        std::fs::read_to_string(dir.join("ca.crt")).map_err(|e| e.to_string())
+        let ca = std::fs::read_to_string(dir.join("ca.crt")).map_err(|e| e.to_string())?;
+        if let Backend::Container { container, .. } = &self.backend {
+            // The files go in owned by the image's postgres user, which the server runs as.
+            let passwd = container
+                .read_file("/etc/passwd")
+                .map_err(|e| e.to_string())?;
+            let passwd = String::from_utf8_lossy(&passwd).into_owned();
+            let (uid, gid): (u32, u32) = passwd
+                .lines()
+                .filter_map(|l| {
+                    let f: Vec<&str> = l.split(':').collect();
+                    if f.first() != Some(&"postgres") {
+                        return None;
+                    }
+                    Some((f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?))
+                })
+                .next()
+                .ok_or("the image has no postgres user")?;
+            let key = std::fs::read(dir.join("tls.key")).map_err(|e| e.to_string())?;
+            let crt = std::fs::read(dir.join("tls.crt")).map_err(|e| e.to_string())?;
+            container
+                .put_file("/var/lib/postgresql/tls.key", &key, 0o600, uid, gid)
+                .map_err(|e| e.to_string())?;
+            container
+                .put_file("/var/lib/postgresql/tls.crt", &crt, 0o644, uid, gid)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(ca)
     }
 
     /// Run SQL as the superuser. For test setup only. Like `psql -tAc`, the output is the last statement's rows,
@@ -313,20 +505,33 @@ impl fmt::Debug for TestPg {
 
 impl Drop for TestPg {
     fn drop(&mut self) {
-        drop(self.published.take());
-        let _ = self.container.stop(Duration::from_millis(100));
+        if let Backend::Container {
+            published,
+            container,
+        } = &mut self.backend
+        {
+            drop(published.take());
+            let _ = container.stop(Duration::from_millis(100));
+        }
+        // A plain server stops when its `Proc` drops, which also removes its cgroup and run directory.
     }
 }
 
 /// Containers of the shared test runtime that exist now. A crashed run's leftovers are removed when the next
 /// process opens the runtime root, and this counts what is live.
 pub fn running() -> usize {
+    if plain::applies() {
+        return plain::running();
+    }
     testrt::running()
 }
 
 /// Open the shared test runtime if it is not open, which removes every container a dead process left behind.
 /// Returns how many it removed. Call it before this process starts any, because the sweep runs once per process.
 pub fn sweep_orphans() -> usize {
+    if plain::applies() {
+        return plain::sweep_orphans();
+    }
     testrt::shared().map(|s| s.swept).unwrap_or(0)
 }
 
@@ -337,7 +542,7 @@ pub fn start() -> TestPg {
     match TestPg::start() {
         Ok(pg) => pg,
         Err(e) => panic!(
-            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
+            "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
     }
 }

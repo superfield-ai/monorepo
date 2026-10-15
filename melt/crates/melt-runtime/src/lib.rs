@@ -12,6 +12,7 @@ mod cgroup;
 mod error;
 mod health;
 mod launch;
+mod plain;
 mod reference;
 mod registry;
 mod seccomp;
