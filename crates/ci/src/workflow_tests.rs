@@ -390,9 +390,37 @@ fn a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its
     assert_eq!(report.conclusion, StepConclusion::Success, "{:?}", report.outcome);
 
     // And the slot is free again once the workflow (holder and all) is done.
-    match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
-        CiExecResult::Ran(report) => assert_eq!(report.conclusion, StepConclusion::Success),
-        CiExecResult::Busy { .. } => panic!("the released slot must be takeable"),
+    //
+    // One known in-process race is waited out, not asserted away: this test
+    // binary runs other tests' flowd steps in parallel, and flowd's
+    // `step_custody::take_for_client` pairs a step with the one slot its
+    // client pid holds. While this test held its slot, another test's step
+    // (step id `ci`) could be paired with it, and that custody lasts until
+    // that other step ends. A custody record of this workflow's own steps
+    // (`first`, `second`) would be the real bug, and still fails at once.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match ci_exec_workflow(&request(&repo, &head, &single_step, &roots, 1)).unwrap() {
+            CiExecResult::Ran(report) => {
+                assert_eq!(report.conclusion, StepConclusion::Success);
+                break;
+            }
+            CiExecResult::Busy { .. } => {
+                let custody = forge_core::slot_custody::live(&roots.slot);
+                assert!(
+                    !custody.is_empty()
+                        && custody
+                            .iter()
+                            .all(|c| c.step_id != "first" && c.step_id != "second"),
+                    "the released slot must be takeable: {custody:?}"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a foreign custody never left this slot: {custody:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
     }
 }
 
