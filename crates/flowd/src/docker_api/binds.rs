@@ -192,7 +192,7 @@ struct Bound {
 }
 
 /// A test hook run between the check and the move.
-pub type MoveHook = Box<dyn FnMut(&Path)>;
+pub type MoveHook = Box<dyn FnMut(&Path) + Send>;
 
 /// The binds of one run.
 pub struct Binder {

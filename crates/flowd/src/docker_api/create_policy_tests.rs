@@ -578,6 +578,7 @@ fn the_granted_network_warning_appears_only_when_one_was_created() {
     assert!(RunReport::default().summary_lines().is_empty());
     let r = RunReport {
         granted_networks: vec!["egress-1".into()],
+        ..RunReport::default()
     };
     let lines = r.summary_lines();
     assert_eq!(lines.len(), 1);

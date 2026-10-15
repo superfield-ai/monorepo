@@ -14,12 +14,16 @@ pub mod create_policy;
 #[cfg(test)]
 mod create_policy_tests;
 pub mod engine;
+pub mod http;
 pub mod ownership;
 #[cfg(test)]
 mod ownership_tests;
 pub mod run_network;
 #[cfg(test)]
 mod run_network_tests;
+pub mod server;
+#[cfg(test)]
+mod server_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -84,6 +88,17 @@ pub struct RunScope {
 pub struct RunReport {
     /// Non-internal networks the run created under a `network` grant.
     pub granted_networks: Vec<String>,
+    /// Requests served, and how many were refused.
+    pub requests: u64,
+    pub refused: u64,
+    /// Measured peaks of live objects, for tuning the quotas.
+    pub peak_containers: usize,
+    pub peak_volumes: usize,
+    pub peak_networks: usize,
+    /// Objects teardown could not remove.
+    pub leaked: Vec<String>,
+    /// Bound directories that could not be returned, with where they are.
+    pub bind_problems: Vec<String>,
 }
 
 impl RunReport {
