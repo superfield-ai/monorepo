@@ -25,6 +25,14 @@ use crate::plain;
 use crate::service::ServiceSpec;
 use crate::testrt;
 
+/// The hang guard of a test cluster: Postgres cancels a statement that runs this long and says so by name
+/// ("canceling statement due to statement timeout"). It is generous, because a test cluster shares its CPUs with other
+/// clusters and a slow statement under load is not a failure of the test.
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a test's client waits on a socket read. It is above [`STATEMENT_TIMEOUT`], so a slow statement ends with
+/// Postgres's own named error and never with the client's `EAGAIN`, which names nothing.
+pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(330);
+
 /// Generous, because CI hosts and shared dev hosts can be heavily loaded. Readiness normally takes seconds.
 const READY_LIMIT: Duration = Duration::from_secs(240);
 static START_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -294,7 +302,30 @@ impl TestPg {
             user: USER.into(),
             password: Redacted::new(self.password.clone()),
             database: DATABASE.into(),
-            timeout: Some(Duration::from_secs(30)),
+            timeout: Some(CLIENT_TIMEOUT),
+        }
+    }
+
+    /// Make [`STATEMENT_TIMEOUT`] the cluster's default, and wait until a new session sees it.
+    fn set_statement_timeout(&self) -> Result<(), StartError> {
+        let secs = STATEMENT_TIMEOUT.as_secs();
+        let fail = |e: String| StartError::NotReady(format!("statement_timeout: {e}"));
+        self.psql(&format!("alter system set statement_timeout = '{secs}s'"))
+            .map_err(fail)?;
+        self.psql("select pg_reload_conf()").map_err(fail)?;
+        let want = format!("{}min", secs / 60);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if self
+                .psql("show statement_timeout")
+                .is_ok_and(|v| v.trim() == want)
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(fail("the setting never reached a new session".into()));
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -316,7 +347,7 @@ impl TestPg {
                 Ok(())
             };
             match ask() {
-                Ok(()) => return Ok(()),
+                Ok(()) => return self.set_statement_timeout(),
                 Err(e) => last = e,
             }
             if Instant::now() > deadline {
@@ -544,5 +575,213 @@ pub fn start() -> TestPg {
         Err(e) => panic!(
             "\n\nPostgres tests require the melt launcher and it is not usable.\n  cause: {e}\n  fix: run as an ordinary user whose session has a delegated cgroup (set MELT_TEST_ALLOW_NO_CGROUP=1 to run without limits), or as root on a Linux host with cgroup v2 (the privileged CI image does), and make sure the image registry is reachable the first time.\n  These tests cannot be skipped.\n"
         ),
+    }
+}
+
+/// One Postgres for a whole test binary, and a fresh database for each test in it.
+///
+/// A test that needs the cluster itself (roles, TLS, a restart, how a server stops) keeps calling [`start`]. A test that
+/// needs a database does not need a server of its own: it asks the shared cluster for one. The cluster starts on first
+/// use and stops when the process exits. Each database is created from a template that holds the migrations, which the
+/// first caller builds once, so no test replays them and no test sees another's rows.
+pub struct SharedPg {
+    pub host: &'static str,
+    pub port: u16,
+    pub password: String,
+    /// Names are unique inside the cluster, which is one process's.
+    next: std::sync::atomic::AtomicU64,
+    /// Template databases already built, by key. Also serialises `create database`, which locks its template.
+    templates: std::sync::Mutex<std::collections::HashMap<String, String>>,
+}
+
+/// The cluster's owner, kept here so that the exit hook can stop it. A `static` is never dropped by Rust.
+static SHARED_OWNER: std::sync::Mutex<Option<TestPg>> = std::sync::Mutex::new(None);
+static SHARED: std::sync::OnceLock<SharedPg> = std::sync::OnceLock::new();
+
+extern "C" fn stop_shared() {
+    if let Ok(mut owner) = SHARED_OWNER.lock() {
+        drop(owner.take());
+    }
+}
+
+/// The shared cluster of this test binary, started on first use. Fails the test loudly, as [`start`] does.
+pub fn shared() -> &'static SharedPg {
+    SHARED.get_or_init(|| {
+        let pg = start();
+        let cluster = SharedPg {
+            host: pg.host,
+            port: pg.port,
+            password: pg.password.clone(),
+            next: std::sync::atomic::AtomicU64::new(0),
+            templates: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        *SHARED_OWNER.lock().unwrap_or_else(|p| p.into_inner()) = Some(pg);
+        // SAFETY: `stop_shared` is a plain `extern "C"` function that touches only a static.
+        unsafe { libc::atexit(stop_shared) };
+        cluster
+    })
+}
+
+/// A database of the shared cluster, owned by one test. Dropping it drops the database.
+pub struct TestDb {
+    cluster: &'static SharedPg,
+    pub name: String,
+}
+
+impl SharedPg {
+    fn options(&self, database: &str) -> ConnectOptions {
+        ConnectOptions {
+            host: self.host.into(),
+            port: self.port,
+            user: USER.into(),
+            password: Redacted::new(self.password.clone()),
+            database: database.into(),
+            timeout: Some(CLIENT_TIMEOUT),
+        }
+    }
+
+    /// Run SQL as the superuser on the cluster's maintenance database. For test setup only, as [`TestPg::psql`].
+    pub fn psql(&self, sql: &str) -> Result<String, String> {
+        let mut c = Connection::connect(&self.options(DATABASE)).map_err(|e| e.to_string())?;
+        let rows = c.batch_execute(sql).map_err(|e| e.to_string())?;
+        Ok(rows
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// The postmaster's process id when the cluster is a plain process, `None` in a container.
+    pub fn process_id(&self) -> Option<u32> {
+        SHARED_OWNER
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(TestPg::process_id)
+    }
+
+    fn admin(&self) -> Connection {
+        Connection::connect(&self.options(DATABASE)).expect("connect to the shared test cluster")
+    }
+
+    /// Roles belong to the cluster, not to a database. A test that creates one (the platform seed does, and so does
+    /// melt-data's InitPlan) changes what every other test on the cluster sees: a password, LOGIN, a membership. Such a
+    /// test needs a cluster of its own, so a shared cluster refuses to hand out databases once it holds any role.
+    fn refuse_cluster_wide_roles(&self) {
+        let rows = self
+            .admin()
+            .query(
+                "select rolname from pg_roles where rolname !~ '^pg_' and rolname <> $1 order by 1",
+                &[Some(USER)],
+            )
+            .expect("list the roles of the shared test cluster");
+        let names: Vec<String> = rows.rows.iter().filter_map(|r| r[0].clone()).collect();
+        assert!(
+            names.is_empty(),
+            "the shared test cluster holds roles ({}). Roles are cluster-wide, so a test that creates one changes what \
+             every other test on the cluster sees. A test that runs the platform seed or InitPlan needs its own \
+             cluster: call testpg::start() instead of testpg::shared().",
+            names.join(", ")
+        );
+    }
+
+    fn unique_name(&self, stem: &str) -> String {
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("{stem}_{}_{n}", std::process::id())
+    }
+
+    /// An empty database.
+    pub fn database(&'static self) -> TestDb {
+        self.database_from_template_name("template0", "t")
+    }
+
+    /// A database copied from the template `key`. The first caller for a key runs `build` on an empty database,
+    /// which becomes the template. Every later caller, on any thread, copies it and runs nothing.
+    pub fn database_from(&'static self, key: &str, build: impl FnOnce(&mut Connection)) -> TestDb {
+        let template = {
+            let mut built = self.templates.lock().unwrap_or_else(|p| p.into_inner());
+            if !built.contains_key(key) {
+                let name = self.unique_name("tmpl");
+                self.admin()
+                    .batch_execute(&format!("create database {name} template template0"))
+                    .expect("create the template database");
+                {
+                    let mut c = Connection::connect(&self.options(&name))
+                        .expect("connect to the template database");
+                    build(&mut c);
+                    // The connection closes here: a template cannot be copied while anyone is connected to it.
+                }
+                built.insert(key.to_string(), name);
+            }
+            built[key].clone()
+        };
+        self.database_from_template_name(&template, "t")
+    }
+
+    fn database_from_template_name(&'static self, template: &str, stem: &str) -> TestDb {
+        self.refuse_cluster_wide_roles();
+        let name = self.unique_name(stem);
+        // Copies of one template go one at a time: Postgres locks the template while it copies it.
+        let _one = self.templates.lock().unwrap_or_else(|p| p.into_inner());
+        self.admin()
+            .batch_execute(&format!("create database {name} template {template}"))
+            .expect("create a test database");
+        TestDb {
+            cluster: self,
+            name,
+        }
+    }
+}
+
+impl TestDb {
+    /// Connection options for this database, as the cluster's superuser.
+    pub fn options(&self) -> ConnectOptions {
+        self.cluster.options(&self.name)
+    }
+
+    /// A new connection to this database. Keep the `TestDb` alive while it is used: dropping the `TestDb` drops the
+    /// database with `force`, which ends the connection.
+    pub fn connect(&self) -> Connection {
+        Connection::connect(&self.options()).expect("connect to the test database")
+    }
+
+    pub fn host(&self) -> &'static str {
+        self.cluster.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.cluster.port
+    }
+
+    pub fn password(&self) -> &str {
+        &self.cluster.password
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        // Best effort: the cluster goes when the process does. `force` ends any session a test left open.
+        if let Ok(mut c) = Connection::connect(&self.cluster.options(DATABASE)) {
+            let _ = c.batch_execute(&format!(
+                "drop database if exists {} with (force)",
+                self.name
+            ));
+        }
+    }
+}
+
+impl fmt::Debug for TestDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TestDb {{ name: {}, port: {} }}",
+            self.name, self.cluster.port
+        )
     }
 }

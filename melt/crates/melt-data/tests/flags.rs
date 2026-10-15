@@ -7,7 +7,6 @@ use melt_pg::{ConnectOptions, Connection, Pool};
 use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 const T0: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
@@ -19,7 +18,7 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 

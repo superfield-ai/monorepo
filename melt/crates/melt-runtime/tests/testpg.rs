@@ -136,3 +136,69 @@ fn a_dropped_server_leaves_no_system_v_shared_memory_behind() {
         );
     }
 }
+
+#[test]
+fn a_cluster_starts_with_the_generous_statement_timeout_and_the_client_waits_longer() {
+    use melt_runtime::testpg::{CLIENT_TIMEOUT, STATEMENT_TIMEOUT};
+    let _alone = alone();
+    let pg = melt_runtime::testpg::start();
+    assert_eq!(pg.psql("show statement_timeout").unwrap(), "5min");
+    assert_eq!(STATEMENT_TIMEOUT.as_secs(), 300);
+    assert!(
+        CLIENT_TIMEOUT > STATEMENT_TIMEOUT,
+        "the client must wait longer than the server, or a slow statement ends in EAGAIN"
+    );
+}
+
+fn options_with(
+    pg: &melt_runtime::testpg::TestPg,
+    timeout: std::time::Duration,
+) -> melt_pg::ConnectOptions {
+    melt_pg::ConnectOptions {
+        host: pg.host.into(),
+        port: pg.port,
+        user: melt_runtime::testpg::USER.into(),
+        password: melt_core::Redacted::new(pg.password.clone()),
+        database: melt_runtime::testpg::DATABASE.into(),
+        timeout: Some(timeout),
+    }
+}
+
+#[test]
+fn a_statement_over_the_statement_timeout_fails_with_postgres_own_named_error() {
+    use melt_runtime::testpg::CLIENT_TIMEOUT;
+    let _alone = alone();
+    let pg = melt_runtime::testpg::start();
+    let mut c = melt_pg::Connection::connect(&options_with(&pg, CLIENT_TIMEOUT)).unwrap();
+    // The session shortens the cluster's limit so that the test does not wait five minutes.
+    let err = c
+        .batch_execute("set statement_timeout = '1s'; select pg_sleep(5)")
+        .expect_err("the statement outlives the limit");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("statement timeout"),
+        "Postgres should name the cause, got: {text}"
+    );
+    assert!(
+        !text.contains("WouldBlock") && !text.contains("temporarily unavailable"),
+        "the failure must not be the client's EAGAIN: {text}"
+    );
+}
+
+#[test]
+fn a_client_that_gives_up_before_the_server_ends_with_eagain_which_names_nothing() {
+    // The defeat run for the test above: this is the failure the hang guard replaced. A client timeout below the
+    // statement's time ends in the socket's EAGAIN, not in an error that says what happened.
+    let _alone = alone();
+    let pg = melt_runtime::testpg::start();
+    let mut c = melt_pg::Connection::connect(&options_with(&pg, std::time::Duration::from_secs(1)))
+        .unwrap();
+    let err = c
+        .batch_execute("select pg_sleep(5)")
+        .expect_err("the client gives up first");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("WouldBlock") || text.contains("temporarily unavailable"),
+        "expected the client's EAGAIN, got: {text}"
+    );
+}
