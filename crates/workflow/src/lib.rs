@@ -642,6 +642,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             sandbox: &prefetch_sandbox,
             flowd_socket: &flowd_socket,
             cache_root: Some(&cache_root),
+            project: &project,
+            sha: &ctx_sha,
+            workflow_hash: &workflow_hash,
         };
         match run.run() {
             Ok((record, log)) => {
@@ -1078,4 +1081,5 @@ mod tests {
     include!("tests/adopted_evidence.rs");
     include!("tests/empty_sha.rs");
     include!("tests/rustc_cache.rs");
+    include!("tests/prefetch.rs");
 }

@@ -119,6 +119,9 @@ fn a_prefetch_fills_the_cache_and_the_job_reads_it_offline_read_only() {
         sandbox: &sb,
         flowd_socket: &socket,
         cache_root: Some(&cache_root),
+        project: "",
+        sha: "",
+        workflow_hash: "",
     };
     let (record, _, (read, write, net)) = run
         .run_then(|job_cache| {
@@ -195,6 +198,9 @@ fn a_wrong_digest_fails_before_the_job_starts() {
         sandbox: &sb,
         flowd_socket: &socket,
         cache_root: Some(&cache_root),
+        project: "",
+        sha: "",
+        workflow_hash: "",
     };
     let mut started = false;
     let failure = run.run_then(|_| started = true).unwrap_err();
@@ -248,6 +254,9 @@ fn a_prefetch_cannot_write_the_workspace() {
         sandbox: &sb,
         flowd_socket: &socket,
         cache_root: Some(&cache_root),
+        project: "",
+        sha: "",
+        workflow_hash: "",
     };
     let failure = run.run().unwrap_err();
     assert!(
@@ -275,4 +284,46 @@ fn job_cache_marks_only_prefetched_caches_read_only() {
     let job = job_cache(&entries, &cache);
     assert!(job[0].read_only);
     assert!(!job[1].read_only);
+}
+
+/// An image with no `sha256sum` is refused by name at verify time.
+#[test]
+fn an_image_without_sha256sum_is_refused_by_name() {
+    if skip_without_docker_or_as_root() {
+        return;
+    }
+    let scratch = Scratch::new("no-sha");
+    let socket = networked_flowd();
+    let cache = deps();
+    let entries = vec![PrefetchEntry {
+        run: "printf x > /deps/tc".into(),
+        cache: vec!["deps".into()],
+        toolchain: "/deps/tc".into(),
+        sha256: sha256_hex(b"x"),
+        ..Default::default()
+    }];
+    let ws = scratch.ws();
+    let cache_root = scratch.cache_root();
+    // busybox `sh` is in /bin, its `sha256sum` in /usr/bin.
+    let sb = SandboxConfig {
+        docker_args: vec!["-e".into(), "PATH=/bin".into()],
+        ..sandbox()
+    };
+    let run = PrefetchRun {
+        entries: &entries,
+        cache: &cache,
+        dir: Some(&ws),
+        sandbox: &sb,
+        flowd_socket: &socket,
+        cache_root: Some(&cache_root),
+        project: "",
+        sha: "",
+        workflow_hash: "",
+    };
+    let failure = run.run().unwrap_err();
+    assert!(
+        failure.message.contains("has no sha256sum"),
+        "{}",
+        failure.message
+    );
 }

@@ -673,6 +673,7 @@ dependencies = [
  "forge-git",
  "forge-sandbox",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

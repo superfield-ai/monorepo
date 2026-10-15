@@ -24,6 +24,14 @@ pub struct PrefetchRun<'a> {
     pub sandbox: &'a SandboxConfig,
     pub flowd_socket: &'a Path,
     pub cache_root: Option<&'a Path>,
+    /// The job's ledger project and sha. flowd partitions caches by
+    /// project, so a prefetch under another project would fill a cache the
+    /// job never sees. Empty for a project-less caller.
+    pub project: &'a str,
+    pub sha: &'a str,
+    /// The job's workflow hash. The prefetch's ledger lines are filed under
+    /// `prefetch-<hash>`, so they are never read back as the gate's verdict.
+    pub workflow_hash: &'a str,
 }
 
 /// Why the job did not start, with what the failing run printed.
@@ -49,6 +57,9 @@ pub fn job_cache(entries: &[PrefetchEntry], cache: &[CacheMount]) -> Vec<CacheMo
         .collect()
 }
 
+/// What the verify run prints when the image has no `sha256sum`.
+const NO_SHA256SUM: &str = "forgectl-prefetch-no-sha256sum";
+
 fn quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', r"'\''"))
 }
@@ -73,8 +84,15 @@ impl PrefetchRun<'_> {
     }
 
     fn execute(&self, step: &forge_flow::FlowStep) -> exec::RunOutput {
-        // No ledger context: a prefetch is not the gate, and must never be
-        // read back as a green `ci` line for the sha.
+        // The job's project and sha (same cache partition), under a hash of
+        // its own: a prefetch line is never read back as the gate's verdict.
+        let hash = format!("prefetch-{}", self.workflow_hash);
+        let ledger = RunLedgerContext {
+            project: self.project,
+            sha: self.sha,
+            workflow_hash: &hash,
+            ..RunLedgerContext::default()
+        };
         exec::RunExecutor.run_full_env_with_grants(
             step,
             self.dir,
@@ -82,7 +100,7 @@ impl PrefetchRun<'_> {
             &[],
             self.flowd_socket,
             self.cache_root,
-            &RunLedgerContext::default(),
+            &ledger,
         )
     }
 
@@ -161,12 +179,28 @@ impl PrefetchRun<'_> {
         }
         // A fresh container, network off, caches read-only: the prefetch
         // command cannot forge what this prints.
-        let command = hashed
-            .iter()
-            .map(|p| format!("sha256sum {} || echo missing {}", quote(p), quote(p)))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let command = std::iter::once(format!(
+            "command -v sha256sum >/dev/null 2>&1 || {{ echo {NO_SHA256SUM}; exit 97; }}"
+        ))
+        .chain(
+            hashed
+                .iter()
+                .map(|p| format!("sha256sum {} || echo missing {}", quote(p), quote(p))),
+        )
+        .collect::<Vec<_>>()
+        .join("; ");
         let out = self.execute(&step(&command, &[], &job_cache(self.entries, self.cache)));
+        if out.stdout.contains(NO_SHA256SUM) {
+            return Err(fail(
+                format!(
+                    "prefetch cannot verify: the CI image {} has no sha256sum, which the verify \
+                     run needs (install coreutils or busybox in it)",
+                    self.sandbox.image
+                ),
+                &out.stdout,
+                &out.stderr,
+            ));
+        }
         if !out.success {
             return Err(fail(
                 "prefetch cannot verify: the verify run failed".to_string(),

@@ -20,6 +20,8 @@ forge-flowd = { path = "../flowd" }
 
 [dev-dependencies]
 forge-flowd-protocol = { path = "../flowd-protocol" }
+# Hashing the prefetch fixture (`flowd-ci-prefetch-step`).
+sha2 = "0.10"
 # `run_ci`'s desugared `ci.command` path goes through `RunExecutor`, which
 # (`flowd-switch-run-executor`) resolves a confined step's capabilities
 # against a real flowd rather than a `&[CapabilityGrant]` passed straight in

@@ -58,8 +58,11 @@ prefetch phase is the only networked phase.
 
 All three are ordinary flowd step runs of step id `ci`, in the declared
 backend, with the project's own image, the unprivileged uid, `--cap-drop=ALL`,
-`no-new-privileges` and the read-only root (`ci-sandbox-backends.md`). The
-step id is the job's, so every run resolves the same cache partitions.
+`no-new-privileges` and the read-only root (`ci-sandbox-backends.md`). flowd
+partitions caches by step id and ledger project, so the prefetch and verify
+runs carry the job's step id, project and sha. Their ledger lines are filed
+under the workflow hash `prefetch-<job hash>`, so a green prefetch is never
+read back as the gate's verdict.
 
 1. **Prefetch.** The `run` commands, in order, stopping at the first
    failure. Capability `network` (the node must grant it to step `ci`, the
@@ -120,6 +123,8 @@ job:
   `prefetch failed: '<run>' exited <code>; the job did not start`
 - a lockfile cannot be read:
   `prefetch cannot verify crates: <path>: <why>; the job did not start`
+- the CI image has no `sha256sum`:
+  `prefetch cannot verify: the CI image <image> has no sha256sum, which the verify run needs (install coreutils or busybox in it); the job did not start`
 - a manifest or toolchain file is missing, or its hash differs:
   `prefetch cannot verify image <ref>: manifest <path> hashes to sha256:<got>, not the pinned digest; the job did not start`
   `prefetch cannot verify toolchain <path>: hashes to <got>, not the declared sha256 <want>; the job did not start`
@@ -129,11 +134,30 @@ job:
 `forgectl run-ci` and `sync-all` run the phases. `ci-exec` (named workflow
 steps sent by digest) does not read `ci.prefetch` yet.
 
+## cargo with a read-only `CARGO_HOME`
+
+Measured, not assumed. With rust 1.98 (`rust@sha256:a8a5f0a1…`), a fixture
+crate with one crates.io dependency (`itoa =1.0.11`):
+
+- `cargo fetch --locked` with the network on downloads the `.crate` files and
+  unpacks them into `CARGO_HOME/registry/src`. It also writes the index cache
+  and the lock files `.package-cache`, `.package-cache-mutate` and
+  `.global-cache` at the top of `CARGO_HOME`.
+- `cargo build --offline --locked` with `--network=none` and that
+  `CARGO_HOME` mounted `:ro` builds and runs. cargo needs no writable path in
+  `CARGO_HOME` for this. It skips the package-cache lock on a read-only
+  filesystem. No writable overlay is needed.
+- The build output goes to `target/`, which is in the writable workspace or a
+  writable `ci.cache` mount.
+
+`run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home`
+(`crates/workflow/src/tests/prefetch.rs`) is this measurement as a test,
+through `run_ci`. Its job also proves a write into the cache fails.
+
 ## Known limits
 
-- cargo's build-time package-cache lock is taken in `CARGO_HOME`. cargo
-  treats a read-only filesystem as "nothing else writes here" for a shared
-  lock, but a tool that writes into `CARGO_HOME` (`cargo audit`'s advisory
-  db) fails against a read-only cache. Leave such a cache out of every
-  prefetch entry's `cache:`, which keeps it writable and unverified.
-- The verify run needs `sha256sum` in the CI image (coreutils or busybox).
+- A tool that writes into `CARGO_HOME` (`cargo audit`'s advisory db) fails
+  against a read-only cache. Leave such a cache out of every prefetch entry's
+  `cache:`, which keeps it writable and unverified.
+- The verify run needs `sha256sum` in the CI image (coreutils or busybox). An
+  image without it is refused by name (above).
