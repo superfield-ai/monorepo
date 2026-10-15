@@ -1226,10 +1226,32 @@ impl Drop for ReleaseOnDrop {
 /// the container exits and its ledger line is written, the slot comes back.
 #[test]
 fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
+    orphaned_step_keeps_its_slot_until_its_container_exits("orphan", |run| {
+        format!("name: ci\nsteps:\n  - id: gates\n    run: {run}\n")
+    });
+}
+
+/// The same guarantee for a job workflow (`mode: scheduled`), whose steps
+/// the job driver (`forge_ci::job_driver`) runs, each under its own slot
+/// taken on the thread that sends the step, so the step's `slot_claim`
+/// names it (`flowd-custody-compat-and-job-driver`).
+#[test]
+fn a_job_driver_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
+    orphaned_step_keeps_its_slot_until_its_container_exits("orphan-jobs", |run| {
+        format!(
+                "format_version: 1\nmode: scheduled\nname: ci\njobs:\n  build:\n    steps:\n      - id: gates\n        run: {run}\n"
+            )
+    });
+}
+
+fn orphaned_step_keeps_its_slot_until_its_container_exits(
+    name: &str,
+    definition: impl Fn(&str) -> String,
+) {
     if skip_without_docker() {
         return;
     }
-    let node = Node::new("orphan");
+    let node = Node::new(name);
     let head = node.head();
     let slot_dir = node.root.join("slots");
     // The container runs until the test signals it. The test finds it by a
@@ -1238,11 +1260,12 @@ fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
     // while the step runs (`ci-docker-test-lane`, the leaf-per-bind audit).
     // The 2400-iteration bound (about 120 s) is the backstop for a test
     // process killed outright.
-    let token = format!("forge-orphan-{}-{}", std::process::id(), head);
-    let definition = format!(
-        "name: ci\nsteps:\n  - id: gates\n    run: \": {token}; trap 'exit 0' USR1; i=0; \
-         while [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; exit 1\"\n"
+    let token = format!("forge-{name}-{}-{}", std::process::id(), head);
+    let run = format!(
+        "\": {token}; trap 'exit 0' USR1; i=0; \\
+         while [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; exit 1\""
     );
+    let definition = definition(&run);
     let _release = ReleaseOnDrop(token.clone());
     let mut client = crate::support::forgectl()
         .arg("ci-exec")
