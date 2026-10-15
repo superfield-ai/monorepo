@@ -22,9 +22,7 @@
 //! already establishes for capability grants — so a cache is restored and
 //! saved identically whichever binary reaches a step.
 //!
-//! Nothing here spawns a process (beyond the read-only `git` queries
-//! [`crate::build_cleanup::checkout_merged`] makes to tell whether a
-//! partition's checkout is merged), reaches the network, or decides whether a
+//! Nothing here spawns a process, reaches the network, or decides whether a
 //! step is confined at all: a step with no confining container gets no cache
 //! mount either (there is nowhere to bind it), and that is a no-op, never a
 //! refusal — see [`prepare_mounts`]'s doc comment and criterion 5 ("a cache
@@ -407,8 +405,9 @@ pub struct CheckoutPartition {
     /// Whether that checkout still exists on this host.
     pub checkout_exists: bool,
     /// `superfield-build-cleanup`: the checkout exists but its branch is
-    /// merged into trunk ([`crate::build_cleanup::checkout_merged`]), so the
-    /// partition serves finished work and may go like a dead checkout's.
+    /// merged into trunk, so the partition serves finished work and may go
+    /// like a dead checkout's. `false` as listed; [`mark_merged`] fills it
+    /// from a caller-supplied answer (forge-core spawns no git).
     pub checkout_merged: bool,
     /// Allocated bytes under the partition.
     pub bytes: u64,
@@ -439,7 +438,7 @@ pub fn checkout_partitions(cache_root: &Path, now_secs: u64) -> Vec<CheckoutPart
                     .display()
                     .to_string(),
                 checkout_exists: checkout.exists(),
-                checkout_merged: crate::build_cleanup::checkout_merged(&checkout),
+                checkout_merged: false,
                 bytes: dir_bytes(&dir),
                 idle_secs,
                 checkout,
@@ -524,6 +523,18 @@ pub fn unmarked_partitions(cache_root: &Path) -> Vec<UnmarkedPartition> {
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+/// Fill [`CheckoutPartition::checkout_merged`] for every partition whose
+/// checkout exists, from `merged` (forgectl passes a `forge_git` query).
+pub fn mark_merged(
+    mut parts: Vec<CheckoutPartition>,
+    merged: &dyn Fn(&Path) -> bool,
+) -> Vec<CheckoutPartition> {
+    for p in &mut parts {
+        p.checkout_merged = p.checkout_exists && merged(&p.checkout);
+    }
+    parts
 }
 
 /// Whether the partition serves finished work: its checkout is gone, or its

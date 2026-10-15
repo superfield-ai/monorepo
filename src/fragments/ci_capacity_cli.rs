@@ -80,7 +80,10 @@ fn run_ci_prune(
         if !orphans.is_empty() {
             println!("  {verb} {} orphaned run directory(ies), {run_bytes} bytes", orphans.len());
         }
-        let parts = forge_core::cache::checkout_partitions(&cache_root, now);
+        let parts = forge_core::cache::mark_merged(
+            forge_core::cache::checkout_partitions(&cache_root, now),
+            &forge_git::merged_into_trunk,
+        );
         let due = forge_core::cache::reclaimable_partitions(&parts, idle_secs);
         let verb = if dry_run { "would reclaim" } else { "reclaimed" };
         if due.is_empty() {
@@ -146,6 +149,17 @@ fn run_ci_prune(
     }
 }
 
+/// `superfield-build-cleanup`: the git answer (`forge_git::trunk_reach`) in
+/// the shape `forge_core::build_cleanup` decides on.
+pub(crate) fn classify_checkout(dir: &std::path::Path) -> forge_core::build_cleanup::MergeState {
+    use forge_core::build_cleanup::MergeState;
+    match forge_git::trunk_reach(dir) {
+        forge_git::TrunkReach::MergeCommit => MergeState::Merged,
+        forge_git::TrunkReach::FirstParent { branch } => MergeState::FirstParent { branch },
+        forge_git::TrunkReach::NotReached => MergeState::Live,
+    }
+}
+
 /// `superfield-build-cleanup`: delete (or, dry run, list) the `target/` of
 /// every superfield worktree whose branch is merged or whose worktree is
 /// removed, across every repo under the worktrees root, then reclaim this
@@ -160,12 +174,15 @@ fn run_build_cleanup(
         eprintln!("build-cleanup: no HOME and no --root, so no worktrees root to sweep");
         return CommandOutcome::failed();
     };
-    let (lines, ok) = forge_core::build_cleanup::sweep(&root, dry_run);
+    let (lines, ok) = forge_core::build_cleanup::sweep(&root, dry_run, &classify_checkout);
     for line in lines {
         println!("{line}");
     }
     let cache_root = forge_ci::log::node_root(db.config()).join("cache");
-    let parts = forge_core::cache::checkout_partitions(&cache_root, now);
+    let parts = forge_core::cache::mark_merged(
+        forge_core::cache::checkout_partitions(&cache_root, now),
+        &forge_git::merged_into_trunk,
+    );
     let verb = if dry_run { "would reclaim" } else { "reclaimed" };
     let mut freed = 0u64;
     for part in parts.iter().filter(|p| forge_core::cache::partition_is_dead(p)) {

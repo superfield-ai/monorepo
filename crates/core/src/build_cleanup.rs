@@ -20,12 +20,14 @@
 //! merge looks exactly like a fresh branch, so it is kept too; the rule errs
 //! towards a rebuild, never towards deleting live work.
 //!
-//! The same [`checkout_merged`] answer lets CI eviction reclaim a per-checkout
+//! The same answer lets CI eviction reclaim a per-checkout
 //! cache partition whose checkout still exists but whose branch is merged
 //! (`crate::cache::CheckoutPartition::checkout_merged`).
+//!
+//! forge-core spawns no processes: the git queries are `forge_git::trunk_reach`,
+//! passed in by the caller as a [`Classify`].
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Where every superfield worktree lives, under `$HOME`.
 pub fn default_worktrees_root() -> Option<PathBuf> {
@@ -61,20 +63,6 @@ pub struct StaleTarget {
     pub bytes: u64,
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 /// Whether `dir` is still a git worktree: its `.git` is a directory, or a
 /// `gitdir:` file naming a directory that still exists.
 pub fn is_live_worktree(dir: &Path) -> bool {
@@ -97,36 +85,6 @@ pub fn is_live_worktree(dir: &Path) -> bool {
     gitdir.is_dir()
 }
 
-/// The trunk branch of the repository `dir` belongs to: what `origin/HEAD`
-/// points at, else a local `main`, else a local `master`.
-fn trunk_of(dir: &Path) -> Option<String> {
-    if let Some(r) = git(
-        dir,
-        &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
-    ) {
-        if let Some(name) = r.strip_prefix("origin/") {
-            if git(
-                dir,
-                &["rev-parse", "-q", "--verify", &format!("refs/heads/{name}")],
-            )
-            .is_some()
-            {
-                return Some(name.to_string());
-            }
-        }
-    }
-    ["main", "master"]
-        .into_iter()
-        .find(|b| {
-            git(
-                dir,
-                &["rev-parse", "-q", "--verify", &format!("refs/heads/{b}")],
-            )
-            .is_some()
-        })
-        .map(str::to_string)
-}
-
 /// What git can show about the branch checked out at a checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeState {
@@ -140,41 +98,10 @@ pub enum MergeState {
     Live,
 }
 
-/// Classify the branch checked out at `checkout` ([`MergeState`]).
-pub fn merge_state(checkout: &Path) -> MergeState {
-    if !checkout.is_dir() || !is_live_worktree(checkout) {
-        return MergeState::Live;
-    }
-    let Some(branch) = git(checkout, &["symbolic-ref", "-q", "--short", "HEAD"]) else {
-        return MergeState::Live; // detached
-    };
-    let Some(trunk) = trunk_of(checkout) else {
-        return MergeState::Live;
-    };
-    if branch == trunk {
-        return MergeState::Live;
-    }
-    let Some(head) = git(checkout, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]) else {
-        return MergeState::Live;
-    };
-    if git(checkout, &["merge-base", "--is-ancestor", &head, &trunk]).is_none() {
-        return MergeState::Live; // trunk lacks some of this branch
-    }
-    let Some(first_parent) = git(checkout, &["rev-list", "--first-parent", &trunk]) else {
-        return MergeState::Live;
-    };
-    if first_parent.lines().any(|sha| sha == head) {
-        MergeState::FirstParent { branch }
-    } else {
-        MergeState::Merged
-    }
-}
-
-/// Whether the branch checked out at `checkout` has been merged into trunk
-/// with a merge commit. `false` whenever that cannot be shown.
-pub fn checkout_merged(checkout: &Path) -> bool {
-    merge_state(checkout) == MergeState::Merged
-}
+/// Answers [`MergeState`] for a checkout. forge-core spawns no processes,
+/// so the git queries live in forge-git (`forge_git::trunk_reach`) and the
+/// caller passes them in; this module only decides.
+pub type Classify<'a> = &'a dyn Fn(&Path) -> MergeState;
 
 /// A target kept because its branch head is on trunk's first-parent line
 /// (possibly fast-forward merged).
@@ -189,7 +116,7 @@ pub struct KeptTarget {
 /// One pass over `<root>/<repo>/<worktree>/target`: what goes, and what is
 /// kept as possibly fast-forward merged. Live, unmerged targets are in
 /// neither. Symlinked directories are not followed. Both in path order.
-pub fn scan(root: &Path) -> (Vec<StaleTarget>, Vec<KeptTarget>) {
+pub fn scan(root: &Path, classify: Classify) -> (Vec<StaleTarget>, Vec<KeptTarget>) {
     let (mut stale, mut kept) = (Vec::new(), Vec::new());
     let dirs = |p: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(p)
@@ -210,7 +137,7 @@ pub fn scan(root: &Path) -> (Vec<StaleTarget>, Vec<KeptTarget>) {
             let reason = if !is_live_worktree(&worktree) {
                 Reason::Removed
             } else {
-                match merge_state(&worktree) {
+                match classify(&worktree) {
                     MergeState::Merged => Reason::Merged,
                     MergeState::FirstParent { branch } => {
                         kept.push(KeptTarget {
@@ -238,8 +165,8 @@ pub fn scan(root: &Path) -> (Vec<StaleTarget>, Vec<KeptTarget>) {
 }
 
 /// Every `target/` whose worktree is merged or removed ([`scan`]).
-pub fn stale_targets(root: &Path) -> Vec<StaleTarget> {
-    scan(root).0
+pub fn stale_targets(root: &Path, classify: Classify) -> Vec<StaleTarget> {
+    scan(root, classify).0
 }
 
 /// Delete one stale target; `Ok(bytes)` is what it held.
@@ -251,11 +178,11 @@ pub fn remove_target(t: &StaleTarget) -> Result<u64, String> {
 
 /// Sweep `root`: list (dry run) or delete every stale target, one line each,
 /// then a total. Returns the lines and whether every removal succeeded.
-pub fn sweep(root: &Path, dry_run: bool) -> (Vec<String>, bool) {
+pub fn sweep(root: &Path, dry_run: bool, classify: Classify) -> (Vec<String>, bool) {
     let verb = if dry_run { "would remove" } else { "removed" };
     let mut lines = Vec::new();
     let (mut freed, mut count, mut ok) = (0u64, 0usize, true);
-    let (stale, kept) = scan(root);
+    let (stale, kept) = scan(root, classify);
     for t in stale {
         let bytes = if dry_run {
             Ok(t.bytes)
@@ -299,6 +226,21 @@ pub fn sweep(root: &Path, dry_run: bool) -> (Vec<String>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    fn classify(dir: &Path) -> MergeState {
+        if !is_live_worktree(dir) {
+            return MergeState::Live;
+        }
+        match forge_git::trunk_reach(dir) {
+            forge_git::TrunkReach::MergeCommit => MergeState::Merged,
+            forge_git::TrunkReach::FirstParent { branch } => MergeState::FirstParent { branch },
+            forge_git::TrunkReach::NotReached => MergeState::Live,
+        }
+    }
+    fn checkout_merged(dir: &Path) -> bool {
+        classify(dir) == MergeState::Merged
+    }
 
     /// A scratch directory under this crate's build tree in `$HOME`, never
     /// the system temp directory.
@@ -388,7 +330,7 @@ mod tests {
         assert!(!checkout_merged(&fresh));
         assert!(!checkout_merged(&repo), "trunk is never merged");
 
-        let (lines, ok) = sweep(&root, true);
+        let (lines, ok) = sweep(&root, true, &classify);
         assert!(ok);
         // The fresh branch sits on trunk's first-parent line: kept, and
         // listed with path, branch and size; the live branch is not listed.
@@ -404,7 +346,10 @@ mod tests {
             "{lines:?}"
         );
         assert!(!kept_lines[0].contains(" 0 bytes"), "{lines:?}");
-        let listed: Vec<_> = stale_targets(&root).into_iter().map(|t| t.target).collect();
+        let listed: Vec<_> = stale_targets(&root, &classify)
+            .into_iter()
+            .map(|t| t.target)
+            .collect();
         assert_eq!(
             listed,
             vec![merged.join("target"), removed.join("target")],
@@ -418,7 +363,7 @@ mod tests {
             "{lines:?}"
         );
 
-        let (lines, ok) = sweep(&root, false);
+        let (lines, ok) = sweep(&root, false, &classify);
         assert!(ok, "{lines:?}");
         assert!(!merged.join("target").exists());
         assert!(!removed.join("target").exists());
@@ -457,7 +402,8 @@ mod tests {
         for wt in [&merged, &live] {
             crate::cache::prepare_mounts_in(&cache_root, "ci", &mounts, wt, "/workspace").unwrap();
         }
-        let (gone, failed) = crate::cache_budget::reclaim_dead(&cache_root, u64::MAX / 2, 0, None);
+        let (gone, failed) =
+            crate::cache_budget::reclaim_dead(&cache_root, u64::MAX / 2, 0, None, &checkout_merged);
         assert!(failed.is_empty(), "{failed:?}");
         let parts = crate::cache::checkout_partitions(&cache_root, u64::MAX / 2);
         assert_eq!(gone.len(), 1, "{gone:?}");

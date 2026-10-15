@@ -1020,6 +1020,73 @@ fn sweep_dead_scratch_dirs_1e26de7f() {
     }
 }
 
+/// `superfield-build-cleanup`: how the branch checked out at `dir` reaches
+/// trunk. Read-only git queries; the decision of what to delete stays in
+/// `forge_core::build_cleanup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrunkReach {
+    /// The head is in trunk through a merge commit (not on trunk's
+    /// first-parent line): merged.
+    MergeCommit,
+    /// The head is on trunk's first-parent line: a fresh branch, or a
+    /// fast-forward merge, which git cannot tell apart.
+    FirstParent { branch: String },
+    /// Anything else: commits trunk lacks, trunk itself, a detached head, no
+    /// trunk found, or a git error.
+    NotReached,
+}
+
+/// Whether the branch checked out at `dir` is merged into trunk with a merge
+/// commit ([`TrunkReach::MergeCommit`]).
+pub fn merged_into_trunk(dir: &std::path::Path) -> bool {
+    trunk_reach(dir) == TrunkReach::MergeCommit
+}
+
+/// Classify the branch checked out at `dir` against its repository's trunk:
+/// what `origin/HEAD` names, else a local `main`, else `master`.
+pub fn trunk_reach(dir: &std::path::Path) -> TrunkReach {
+    let Some(d) = dir.to_str() else {
+        return TrunkReach::NotReached;
+    };
+    let git = |args: &[&str]| -> Option<String> {
+        let r = run_in("git", args, Some(d));
+        r.exit_ok.then(|| r.stdout.trim().to_string())
+    };
+    let has_branch =
+        |b: &str| git(&["rev-parse", "-q", "--verify", &format!("refs/heads/{b}")]).is_some();
+    let Some(branch) = git(&["symbolic-ref", "-q", "--short", "HEAD"]) else {
+        return TrunkReach::NotReached; // detached
+    };
+    let from_origin = git(&["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"])
+        .and_then(|r| r.strip_prefix("origin/").map(str::to_string))
+        .filter(|b| has_branch(b));
+    let Some(trunk) = from_origin.or_else(|| {
+        ["main", "master"]
+            .into_iter()
+            .find(|b| has_branch(b))
+            .map(str::to_string)
+    }) else {
+        return TrunkReach::NotReached;
+    };
+    if branch == trunk {
+        return TrunkReach::NotReached;
+    }
+    let Some(head) = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"]) else {
+        return TrunkReach::NotReached;
+    };
+    if git(&["merge-base", "--is-ancestor", &head, &trunk]).is_none() {
+        return TrunkReach::NotReached;
+    }
+    let Some(first_parent) = git(&["rev-list", "--first-parent", &trunk]) else {
+        return TrunkReach::NotReached;
+    };
+    if first_parent.lines().any(|sha| sha == head) {
+        TrunkReach::FirstParent { branch }
+    } else {
+        TrunkReach::MergeCommit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

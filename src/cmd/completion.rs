@@ -85,6 +85,7 @@ fn reclaim_cache_after_merge(db: &Database, released_worktree: Option<&str>) {
         now,
         forge_core::cache_budget::IN_USE_GUARD_SECS,
         released_worktree.map(std::path::Path::new),
+        &forge_git::merged_into_trunk,
     );
     if !gone.is_empty() {
         let bytes: u64 = gone.iter().map(|e| e.bytes).sum();
@@ -117,7 +118,7 @@ pub(crate) fn sweep_worktree_targets() {
     if !ours {
         return;
     }
-    let (lines, _) = forge_core::build_cleanup::sweep(&root, false);
+    let (lines, _) = forge_core::build_cleanup::sweep(&root, false, &crate::classify_checkout);
     for line in lines {
         println!("build-cleanup:{line}");
     }

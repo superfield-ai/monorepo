@@ -281,9 +281,10 @@ pub fn reclaim_dead(
     now: u64,
     guard_secs: u64,
     released: Option<&Path>,
+    merged: &dyn Fn(&Path) -> bool,
 ) -> (Vec<Evicted>, Vec<String>) {
     let (mut gone, mut failed) = (Vec::new(), Vec::new());
-    for part in checkout_partitions(cache_root, now) {
+    for part in crate::cache::mark_merged(checkout_partitions(cache_root, now), merged) {
         // `superfield-build-cleanup`: a checkout whose branch is merged is
         // finished work as much as a removed one.
         if !crate::cache::partition_is_dead(&part) {
@@ -317,8 +318,9 @@ pub fn make_room(
     free: &dyn Fn() -> Option<u64>,
     now: u64,
     guard_secs: u64,
+    merged: &dyn Fn(&Path) -> bool,
 ) -> Result<Outcome, (String, Outcome)> {
-    let (dead, failed) = reclaim_dead(cache_root, now, guard_secs, None);
+    let (dead, failed) = reclaim_dead(cache_root, now, guard_secs, None, merged);
     for why in &failed {
         eprintln!("{why}");
     }
@@ -667,7 +669,7 @@ mod tests {
         let gone = cache.join("gone-checkout");
         let dead_old = partition(&cache, "per-a", &gone, 64, 4 * GUARD, st);
         let live = partition(&cache, "per-b", &alive, 64, 4 * GUARD, st);
-        let (freed, failed) = reclaim_dead(&cache, now, GUARD, None);
+        let (freed, failed) = reclaim_dead(&cache, now, GUARD, None, &|_| false);
         assert!(failed.is_empty());
         assert_eq!(freed.len(), 1, "{freed:?}");
         assert_eq!(freed[0].path, dead_old);
@@ -687,7 +689,7 @@ mod tests {
         let other_gone = cache.join("other-gone");
         let recent_other = partition(&cache, "per-o", &other_gone, 8, 5, st);
         let recent_mine = partition(&cache, "per-m", &gone, 8, 5, st);
-        let (freed, _) = reclaim_dead(&cache, now, GUARD, Some(&gone));
+        let (freed, _) = reclaim_dead(&cache, now, GUARD, Some(&gone), &|_| false);
         assert_eq!(freed.len(), 1, "{freed:?}");
         assert!(
             !recent_mine.exists(),
@@ -708,7 +710,7 @@ mod tests {
         std::fs::write(old.join("p0/blob"), vec![1u8; 32 * 1024]).unwrap();
         let shared = cache.join("proj/trust/ci/cargo-registry/_");
         std::fs::create_dir_all(shared.join("p0")).unwrap();
-        let (freed, failed) = reclaim_dead(&cache, now, 0, None);
+        let (freed, failed) = reclaim_dead(&cache, now, 0, None, &|_| false);
         assert!(freed.is_empty() && failed.is_empty());
         assert!(old.exists() && shared.exists());
         let unknown = crate::cache::unmarked_partitions(&cache);
@@ -723,7 +725,7 @@ mod tests {
         let cache = root("make-room-dead");
         let gone = cache.join("gone");
         let dead = partition(&cache, "per-x", &gone, 64, 4 * GUARD, st);
-        let out = make_room(&cache, u64::MAX, 0, &|| None, now, GUARD).unwrap();
+        let out = make_room(&cache, u64::MAX, 0, &|| None, now, GUARD, &|_| false).unwrap();
         assert!(!dead.exists());
         assert_eq!(out.evicted.len(), 1);
         assert_eq!(out.evicted[0].kind, Kind::CheckoutPartition);
@@ -740,8 +742,16 @@ mod tests {
         let gone = cache.join("gone");
         let dead = partition(&cache, "per-y", &gone, 64, 4 * GUARD, st);
         // The disk never gets above the floor, whatever is removed.
-        let (why, out) =
-            make_room(&cache, u64::MAX, 1 << 40, &|| Some(1024), now, GUARD).unwrap_err();
+        let (why, out) = make_room(
+            &cache,
+            u64::MAX,
+            1 << 40,
+            &|| Some(1024),
+            now,
+            GUARD,
+            &|_| false,
+        )
+        .unwrap_err();
         assert!(why.contains("ci.min_free_disk_bytes"), "{why}");
         assert!(!dead.exists(), "the reclaim ran before the refusal");
         assert_eq!(out.evicted.len(), 1, "{out:?}");

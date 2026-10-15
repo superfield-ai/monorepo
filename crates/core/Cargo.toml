@@ -19,6 +19,9 @@ forge-flow-model = { path = "../flow-model" }
 ring = "0.17"
 
 [dev-dependencies]
+# Test fixtures classify worktrees with the real git queries; production
+# forge-core never links forge-git (it spawns no processes).
+forge-git = { path = "../git" }
 # A raw unix socket that is bound but not yet listening (std's `bind` always
 # listens at once), to pin the claim-lock behavior deterministically.
 libc = "0.2"
