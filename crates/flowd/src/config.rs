@@ -595,6 +595,8 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::secrets::validate_grants(&config.secret_grants)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::capability::validate_grants(&config.capability_grants)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     config
         .docker_api
         .validate()

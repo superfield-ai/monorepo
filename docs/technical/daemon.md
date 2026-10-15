@@ -386,6 +386,16 @@ capability_grants:
     step: push-image
   - capability: { docker_arg: "--ulimit=nofile=65536" }
     step: ""
+  # `project:` (optional, ci-docker-test-lane) narrows a grant to runs of one
+  # project, matched against the run request's `project`; "" or absent = every
+  # project. Step ids repeat across projects (ctl's and monorepo's CI steps
+  # are both `ci`), so a grant meant for one project must name it. A
+  # docker_api grant with no project is refused at config load, by name. A
+  # project-named grant refuses another project's run by name. See
+  # docs/technical/ci-docker-proxy.md.
+  - capability: docker_api
+    step: ci
+    project: ctl
 
 # What granting `network` means (flowd-network-egress). Required for any
 # step that is granted network; a boolean grant with no matching entry

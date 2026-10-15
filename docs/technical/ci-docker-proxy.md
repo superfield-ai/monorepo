@@ -964,8 +964,16 @@ docker_api:
   binds_root: /drive2/home/lucas/.forge-binds
 capability_grants:
   - capability: docker_api
-    step: gates
+    step: ci
+    project: ctl
 ```
+
+- `project:` is required on a `docker_api` grant. Without one the config is
+  refused at load, by name. Step ids repeat across projects (ctl's and
+  monorepo's CI steps are both `ci`), so a grant naming only a step would
+  reach every project's step of that name. A grant naming `ctl` refuses a
+  monorepo run of step `ci` by name. Other capabilities may name a project
+  too. Without one they keep their old meaning: every project.
 
 - `images` values must be pinned by digest. A tag is refused at config load.
 - `binds_root` is where bound directories move while a child uses them.

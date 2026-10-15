@@ -74,6 +74,7 @@ fn fixture(tag: &str) -> (Fixture, ServerRoots, NodeGrants, RunStepRequest) {
     };
     let grants = NodeGrants {
         capability_grants: vec![CapabilityGrant {
+            project: "ctl".to_string(),
             capability: ContainerCapability::DockerApi,
             step: String::new(),
             expires_at: None,
@@ -96,6 +97,7 @@ fn fixture(tag: &str) -> (Fixture, ServerRoots, NodeGrants, RunStepRequest) {
     );
     let run_id = format!("dapi-{}-{tag}", std::process::id());
     request.run_id = run_id.clone();
+    request.project = "ctl".to_string();
     request.workdir = workdir.display().to_string();
     (Fixture { base, run_id }, roots, grants, request)
 }

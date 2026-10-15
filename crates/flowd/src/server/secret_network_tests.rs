@@ -23,6 +23,7 @@ fn fx(source_exists: bool) -> Fx {
     let grants = NodeGrants {
         docker_api: Default::default(),
         capability_grants: vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,

@@ -8,6 +8,8 @@
 pub mod attempt_state;
 pub mod bootstrap;
 pub mod capability;
+#[cfg(test)]
+mod capability_project_tests;
 pub mod config;
 pub mod context_executor;
 pub mod context_host;

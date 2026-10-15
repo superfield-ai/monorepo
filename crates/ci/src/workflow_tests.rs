@@ -240,6 +240,7 @@ fn a_workflow_step_declaring_a_granted_capability_actually_receives_it() {
         &["network"],
     )];
     let granted_socket = crate::test_flowd::start(vec![forge_flowd::capability::CapabilityGrant {
+        project: String::new(),
         capability: forge_flowd::capability::ContainerCapability::Network,
         step: "fetch".to_string(),
         expires_at: None,

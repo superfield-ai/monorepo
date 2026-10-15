@@ -724,8 +724,9 @@ fn resolve_run_step_for(
     if let Some(reason) = invalid_run_sha(&request.sha, sha_required) {
         return RunStepResponse::Refused { reason, fix: None };
     }
-    let granted = match capability::resolve(
+    let granted = match capability::resolve_for_project(
         &request.step_id,
+        &request.project,
         &request.capabilities,
         &grants.capability_grants,
     ) {

@@ -1200,6 +1200,7 @@ use forge_core::FlowExpect;
         let roots = roots(&repo);
         let step = network_probe_step("fetch", &["network"]);
         let granted_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            project: String::new(),
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: "fetch".to_string(),
             expires_at: None,
@@ -1234,6 +1235,7 @@ use forge_core::FlowExpect;
         // A grant scoped to a different step id must not leak to this one.
         let scoped_elsewhere_socket =
             test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "some-other-step".to_string(),
                 expires_at: None,
@@ -1327,11 +1329,13 @@ use forge_core::FlowExpect;
         // doc comment), granted both capabilities this step requests.
         let both_granted_socket = test_flowd(vec![
             forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::NestedContainers,
                 step: String::new(),
                 expires_at: None,
             },
             forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: String::new(),
                 expires_at: None,
@@ -1360,6 +1364,7 @@ use forge_core::FlowExpect;
         // the nested-containers grant specifically, not `network` and not
         // the image alone, is what made the run above work.
         let network_only_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            project: String::new(),
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
@@ -1429,6 +1434,7 @@ use forge_core::FlowExpect;
         populate.capabilities = vec!["network".to_string()];
         populate.cache = cache.clone();
         let grants_socket = test_flowd(vec![forge_flowd::capability::CapabilityGrant {
+            project: String::new(),
             capability: forge_flowd::capability::ContainerCapability::Network,
             step: String::new(),
             expires_at: None,

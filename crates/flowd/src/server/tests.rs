@@ -205,6 +205,7 @@ pub(super) fn base_request(
 fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_network_and_pushes_proxy_env(
 ) {
     let grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
         expires_at: None,
@@ -249,6 +250,7 @@ fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_ne
 fn a_granted_network_capability_with_no_network_grant_sets_the_egress_network_but_pushes_no_proxy_env(
 ) {
     let grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
         expires_at: None,
@@ -271,6 +273,7 @@ fn a_granted_network_capability_with_no_network_grant_sets_the_egress_network_bu
 #[test]
 fn a_granted_image_capability_replaces_the_sandbox_image() {
     let grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Image("ci-deploy:latest".to_string()),
         step: "push-image".to_string(),
         expires_at: None,
@@ -292,6 +295,7 @@ fn a_granted_image_capability_replaces_the_sandbox_image() {
 #[test]
 fn a_granted_docker_arg_capability_is_appended() {
     let grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::DockerArg("--ulimit=nofile=65536".to_string()),
         step: String::new(),
         expires_at: None,
@@ -320,6 +324,7 @@ fn a_granted_docker_arg_capability_is_appended() {
 #[test]
 fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
     let grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::NestedContainers,
         step: String::new(),
         expires_at: None,
@@ -373,6 +378,7 @@ fn a_capability_with_no_container_is_refused() {
     // refuse on the missing `NetworkGrant` first instead.
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
@@ -468,6 +474,7 @@ fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
     // `NetworkGrant` refusal.
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
@@ -511,6 +518,7 @@ fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
 #[test]
 fn regression_a_partially_granted_set_still_refuses_the_whole_set() {
     let grants = node_grants(vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
         expires_at: None,
@@ -544,6 +552,7 @@ fn regression_a_partially_granted_set_still_refuses_the_whole_set() {
 #[test]
 fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming_network_grants() {
     let grants = node_grants(vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
         expires_at: None,
@@ -609,6 +618,7 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
         return;
     }
     let capability_grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
         expires_at: None,
@@ -720,6 +730,7 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
 
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
@@ -905,6 +916,7 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
     let dir = scratch_roots("combined-set").run_root;
     std::fs::create_dir_all(&dir).unwrap();
     let capability_grants = vec![CapabilityGrant {
+        project: String::new(),
         capability: ContainerCapability::Network,
         step: String::new(),
         expires_at: None,
@@ -1361,6 +1373,7 @@ fn a_wrong_protocol_version_is_an_error_response() {
 fn a_granted_dry_run_request_answers_would_run_with_the_built_sandbox() {
     let grants = node_grants_with_network(
         vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,

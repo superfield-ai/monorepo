@@ -60,6 +60,7 @@ impl ScratchFlowd {
         let node_grants = forge_flowd::server::NodeGrants {
             docker_api: Default::default(),
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "granted".to_string(),
                 expires_at: None,
