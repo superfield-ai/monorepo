@@ -11,6 +11,35 @@ fn default_worktree_path(feature_id: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// The line a stopped `run-ci` client prints. flowd keeps the step running
+/// after its submitter dies (`ci-run-outlives-submitter`), so stopping the
+/// client is not cancelling the run, and the operator is told so.
+static KEEPS_GOING: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+extern "C" fn on_stop(sig: libc::c_int) {
+    if let Some(msg) = KEEPS_GOING.get() {
+        // Async-signal-safe: one write(2) of a buffer built before install.
+        unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+fn say_run_keeps_going_when_stopped(handle: &str) {
+    let _ = KEEPS_GOING.set(
+        format!(
+            "run-ci: client stopped without cancelling; CI run {handle} keeps going in flowd \
+             and holds its slot until it ends. Cancel it with: forgectl ci cancel {handle}\n"
+        )
+        .into_bytes(),
+    );
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe { libc::signal(sig, on_stop as *const () as libc::sighandler_t) };
+    }
+}
+
 pub(super) fn supports(command: &Commands) -> bool {
     matches!(
         command,
@@ -60,16 +89,24 @@ pub(super) fn execute(
             }
         },
 
-        Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
-            Ok(msg) => {
-                println!("{}", msg);
-                CommandOutcome::changed()
+        Commands::RunCi { id } => {
+            // `forgectl-ci-cancel-command`: the run id comes first, so a
+            // caller can cancel what it started, and a client stopped
+            // without cancelling says the run keeps going.
+            let handle = forge_ci::exec::run_handle();
+            println!("run-ci {id}: run id {handle} (cancel with: forgectl ci cancel {handle})");
+            say_run_keeps_going_when_stopped(&handle);
+            match forge_workflow::run_ci(db, &id) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    CommandOutcome::changed()
+                }
+                Err(e) => {
+                    println!("Error: {}", e);
+                    CommandOutcome::failed()
+                }
             }
-            Err(e) => {
-                println!("Error: {}", e);
-                CommandOutcome::failed()
-            }
-        },
+        }
 
         Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
             Ok(msg) => {

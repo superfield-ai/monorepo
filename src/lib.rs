@@ -1440,6 +1440,13 @@ pub enum CiCommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Cancel a running CI run through flowd.
+    ///
+    /// `run_id` is the run id `run-ci` prints on its first line, or one full
+    /// step run id. Only the uid that submitted the run may cancel it, and
+    /// only from a repo of the same project. Reports stopping, already
+    /// finished, or unknown run.
+    Cancel { run_id: String },
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.

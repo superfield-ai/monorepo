@@ -137,7 +137,26 @@ pub fn run_step_commands(
     }
     let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    // `forgectl-ci-cancel-command`: an operator cancel (or a revocation)
+    // marks the run in the live-run registry; this loop is what acts on it.
+    let cancelled = || crate::revocation::live_runs().is_run_cancelled(&request.run_id);
     for command in &request.commands {
+        if cancelled() {
+            // Cancelled between two commands: start nothing more.
+            return Ok(SpawnResult {
+                exit_code: None,
+                stdout,
+                stderr: format!(
+                    "{stderr}run {} was cancelled before this command started\n",
+                    request.run_id
+                ),
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                container_bytes,
+                failed_command: Some(command.clone()),
+                sandbox: tier,
+                output_exhausted: false,
+            });
+        }
         let (mut sandbox_with_env, _env_file) = with_extra_env(sandbox, &translated_env)?;
         // Second label: which flowd spawned this (`crate::reconcile`'s
         // module doc says why reconciliation needs it).
@@ -193,6 +212,17 @@ pub fn run_step_commands(
             }
             if !stopped_for_output && exhausted.load(std::sync::atomic::Ordering::SeqCst) {
                 stopped_for_output = true;
+                if let Ok(ids) = containers_with_label(label) {
+                    for id in ids {
+                        let _ = remove_container(&id);
+                    }
+                }
+                let _ = child.kill();
+            }
+            // Cancelled while running: remove the labelled container on every
+            // tick until the client exits, so one created after the first
+            // removal is caught too.
+            if cancelled() {
                 if let Ok(ids) = containers_with_label(label) {
                     for id in ids {
                         let _ = remove_container(&id);

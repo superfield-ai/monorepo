@@ -1,6 +1,8 @@
 use forge_core::{recompute_status, Database, FeatureStatus};
 
+mod ci_cancel;
 mod ledger_adopt;
+pub use ci_cancel::cancel_ci_run;
 mod scope;
 pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, Adoption};
 pub use scope::{

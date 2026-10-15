@@ -1753,6 +1753,17 @@ fn run_ci_command(db: &Database, command: CiCommands, now: u64) -> CommandOutcom
 
         CiCommands::Capacity { json } => run_ci_capacity(db, json, now),
 
+        CiCommands::Cancel { run_id } => match forge_workflow::cancel_ci_run(db, &run_id) {
+            Ok(msg) => {
+                println!("{}", msg);
+                CommandOutcome::ok()
+            }
+            Err(msg) => {
+                println!("{}", msg);
+                CommandOutcome::failed()
+            }
+        },
+
         CiCommands::Lint { file, json } => {
             let result = lint_workflow_file(&file);
             if json {

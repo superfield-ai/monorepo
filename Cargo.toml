@@ -69,6 +69,9 @@ serde_json = "1"
 serde_yaml = "0.9"
 serde-saphyr = "1"
 shlex = "1"
+# `forgectl-ci-cancel-command`: run-ci says, on SIGINT/SIGTERM/SIGHUP, that
+# its flowd run keeps going.
+libc = "0.2"
 
 [dev-dependencies]
 # `forgectl ci-exec`/`ci-worker`/`run-ci`/`sync-all` now send confined run

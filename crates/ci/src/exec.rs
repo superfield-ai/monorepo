@@ -1269,6 +1269,13 @@ pub fn describe_lines(step_id: &str, verdict: &DryRunVerdict) -> Vec<String> {
 /// collide) plus a per-process atomic counter (so two run steps in the same
 /// process — a flow with several `run:` steps — never do either), plus the
 /// step id, for a human skimming `docker ps` or the run ledger.
+/// `forgectl-ci-cancel-command`: the handle naming every run id this
+/// process generates (`<handle>-<n>-<step>`). `run-ci` prints it first, and
+/// `forgectl ci cancel <handle>` cancels every step it submitted.
+pub fn run_handle() -> String {
+    std::process::id().to_string()
+}
+
 fn generate_run_id(step_id: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1284,7 +1291,7 @@ fn generate_run_id(step_id: &str) -> String {
         .collect();
     format!(
         "{}-{}-{}",
-        std::process::id(),
+        run_handle(),
         COUNTER.fetch_add(1, Ordering::Relaxed),
         slug
     )
