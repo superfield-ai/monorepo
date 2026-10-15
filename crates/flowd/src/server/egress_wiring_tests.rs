@@ -41,6 +41,7 @@ fn wiring(runner: Arc<dyn CommandRunner>) -> Arc<EgressWiring> {
 
 fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
     NetworkGrant {
+        project: String::new(),
         step: step.to_string(),
         proxy: None,
         allow: allow.iter().map(|s| s.to_string()).collect(),
@@ -50,7 +51,9 @@ fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
 
 fn node(grants: Vec<NetworkGrant>) -> NodeGrants {
     NodeGrants {
+        docker_api: Default::default(),
         capability_grants: vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,

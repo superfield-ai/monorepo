@@ -99,6 +99,31 @@ impl SandboxTier {
     }
 }
 
+/// Set by flowd in a `docker_api` job's environment
+/// (`docs/technical/ci-docker-proxy.md`): the `uid:gid` every child the job
+/// starts must run as. The proxy refuses any other, so the argv builder
+/// asks for exactly this one. Unset everywhere else.
+pub const DOCKER_API_CHILD_ENV: &str = "FORGE_DOCKER_API_CHILD";
+
+/// The child identity a `docker_api` job must use, when this process runs
+/// inside one. `None` when unset; a malformed or root value is an error,
+/// never a silent fallback to the workspace owner.
+pub fn docker_api_child() -> Result<Option<(u32, u32)>, String> {
+    let value = match std::env::var(DOCKER_API_CHILD_ENV) {
+        Ok(v) if !v.is_empty() => v,
+        _ => return Ok(None),
+    };
+    let parsed = value
+        .split_once(':')
+        .and_then(|(u, g)| Some((u.parse::<u32>().ok()?, g.parse::<u32>().ok()?)));
+    match parsed {
+        Some((u, g)) if u != 0 && g != 0 => Ok(Some((u, g))),
+        _ => Err(format!(
+            "{DOCKER_API_CHILD_ENV}='{value}' is not a non-root numeric uid:gid"
+        )),
+    }
+}
+
 /// Build the docker backend's argv for a CI step: today's confined argv,
 /// plus a read-only root and a scratch tmpfs, checked against
 /// [`check_unprivileged_argv`]. Ends in [`crate::CMD_PLACEHOLDER`].
@@ -152,6 +177,18 @@ pub fn ci_docker_argv(
         argv.push(SCRATCH_TMPFS.into());
     }
     argv.extend(tail);
+    // Inside a `docker_api` job the child runs as the proxy's isolated uid,
+    // never the workspace owner; the record names the uid it ran as.
+    let (uid, gid) = match docker_api_child()? {
+        Some((child_uid, child_gid)) => {
+            let at = argv.iter().position(|a| a == "--user").ok_or_else(|| {
+                "the CI argv has no --user to set the docker_api child uid on".to_string()
+            })?;
+            argv[at + 1] = format!("{child_uid}:{child_gid}");
+            (child_uid, child_gid)
+        }
+        None => (uid, gid),
+    };
     check_unprivileged_argv(&argv)?;
     Ok((
         argv,

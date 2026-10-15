@@ -202,6 +202,10 @@ pub struct FlowdConfig {
     /// checked beyond mere parsing.
     #[serde(default)]
     pub secret_grants: Vec<SecretGrant>,
+    /// `ci-docker-test-lane`: the image allowlist and egress projects for
+    /// `docker_api` runs (`docs/technical/ci-docker-proxy.md`).
+    #[serde(default)]
+    pub docker_api: crate::docker_api::DockerApiNodeConfig,
     /// `merge-feature`'s push credential and identity (§5.1, §7.1). `None`
     /// means this node cannot perform `merge-feature` at all — `crate::gate`
     /// refuses naming that, rather than guessing at a remote.
@@ -590,6 +594,12 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
     apply_unset_root_defaults(&mut config, &text, default_layout().is_some())
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::secrets::validate_grants(&config.secret_grants)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::capability::validate_grants(&config.capability_grants)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    config
+        .docker_api
+        .validate()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::profile_limits::ExecutionProfiles::from_config(&config.execution_profiles)
         .map_err(|e| format!("{}: {e}", path.display()))?;

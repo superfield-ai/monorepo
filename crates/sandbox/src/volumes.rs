@@ -45,6 +45,14 @@ pub const ANONYMOUS_VOLUME_LABEL: &str = "com.docker.volume.anonymous";
 /// thing that makes a volume a sweep candidate.
 pub const OWNED_VOLUME_LABEL: &str = "forge.owned";
 
+/// The label the docker API proxy stamps on a live run's objects
+/// (`ci-docker-test-lane`). Such a volume also carries
+/// [`OWNED_VOLUME_LABEL`], but it belongs to that run until the proxy's
+/// teardown or flowd's reconcile removes it: a job's named volume is
+/// dangling between its creation and its first mount, and this sweep must
+/// never take it then.
+pub const LIVE_RUN_LABEL: &str = "forge.ci.run";
+
 /// The `docker` argv that creates a volume this workspace owns: it carries
 /// [`OWNED_VOLUME_LABEL`], so a sweep may reclaim it once dangling. Any
 /// code that makes a volume goes through this.
@@ -214,6 +222,29 @@ pub struct VolumeSweep {
     pub bytes: u64,
 }
 
+/// `ids` minus every volume carrying [`LIVE_RUN_LABEL`]. A volume docker
+/// cannot inspect is dropped too: only a volume known to be sweepable is.
+fn without_live_run_volumes(ids: Vec<String>) -> Vec<String> {
+    let mut keep = Vec::new();
+    for batch in ids.chunks(200) {
+        let out = Command::new("docker")
+            .args(["volume", "inspect", "--format"])
+            .arg(format!(
+                "{{{{.Name}}}}\t{{{{index .Labels \"{LIVE_RUN_LABEL}\"}}}}"
+            ))
+            .args(batch)
+            .output();
+        let Ok(out) = out else { continue };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let (name, run) = line.split_once('\t').unwrap_or((line, ""));
+            if run.trim().is_empty() || run.trim() == "<no value>" {
+                keep.push(name.trim().to_string());
+            }
+        }
+    }
+    keep
+}
+
 /// Remove every volume that is dangling (no container references it) *and*
 /// carries [`OWNED_VOLUME_LABEL`]. An unlabeled volume — anonymous or named,
 /// ours by origin or somebody else's — is never a candidate. Silent when
@@ -240,6 +271,7 @@ pub fn sweep_dangling_owned_volumes_named(name: &str) -> VolumeSweep {
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .collect();
+    let ids = without_live_run_volumes(ids);
     if ids.is_empty() {
         return VolumeSweep::default();
     }
@@ -478,6 +510,7 @@ mod tests {
         let foreign = format!("{prefix}-foreign");
         let foreign_anon = format!("{prefix}-foreign-anon");
         let owned = format!("{prefix}-owned");
+        let live = format!("{prefix}-live-run");
         let exists = |name: &str| -> bool {
             Command::new("docker")
                 .args(["volume", "inspect", name])
@@ -501,13 +534,19 @@ mod tests {
             &foreign_anon
         ])));
         assert!(ok(owned_volume_create_args(&owned)));
+        // A live docker_api run's volume: owned, but its run's to remove.
+        let mut live_args = owned_volume_create_args(&live);
+        live_args.insert(2, "--label".to_string());
+        live_args.insert(3, format!("{LIVE_RUN_LABEL}=some-run"));
+        assert!(ok(live_args));
 
         let sweep = sweep_dangling_owned_volumes_named(&prefix);
 
         let foreign_kept = exists(&foreign);
         let foreign_anon_kept = exists(&foreign_anon);
         let owned_gone = !exists(&owned);
-        for name in [&foreign, &foreign_anon, &owned] {
+        let live_kept = exists(&live);
+        for name in [&foreign, &foreign_anon, &owned, &live] {
             if exists(name) {
                 let _ = Command::new("docker").args(["volume", "rm", name]).output();
             }
@@ -523,6 +562,10 @@ mod tests {
         assert!(
             owned_gone,
             "a dangling owned volume is reclaimed: {sweep:?}"
+        );
+        assert!(
+            live_kept,
+            "a live docker_api run's volume is never swept: {sweep:?}"
         );
         assert_eq!(sweep.removed, 1, "{sweep:?}");
     }

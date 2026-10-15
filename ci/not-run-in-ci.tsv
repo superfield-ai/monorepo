@@ -1,0 +1,12 @@
+# Tests that do not run in the docker_api CI lane, with the reason.
+# Listed in the CI report and the run log by ci/not-run-in-ci.sh whenever
+# the job runs in that lane (FORGE_DOCKER_API_CHILD is set). Never silently gone.
+# test<TAB>reason
+tests/ci_restore_ownership.rs::root_owned_files_under_the_named_paths_are_given_back_to_the_caller	retired: it tests ci/restore-ownership.sh, which exists only for root-in-container CI
+tests/ci_restore_ownership.rs::the_entrypoint_passwd_file_names_root_and_the_caller	retired: it tests the root CI entrypoint, which exists only for root-in-container CI
+tests/ci_restore_ownership.rs::the_entrypoint_installs_the_rust_defaults_unless_off_or_a_config_exists	retired: it tests the root CI entrypoint, which exists only for root-in-container CI
+crates/flowd/tests/protected_install_container.rs::the_protected_install_lays_out_section_3_and_flowd_qualifies_protected_without_systemd	needs the root opt-in profile, not run in CI
+crates/flowd/tests/protected_install_container.rs::a_protected_declaration_with_the_push_key_at_0644_refuses_to_start_naming_the_check	needs the root opt-in profile, not run in CI
+crates/flowd/tests/protected_install_container.rs::bootstrap_mints_once_prints_the_fingerprint_refuses_twice_and_recovers_as_root_only	needs the root opt-in profile, not run in CI
+crates/flowd/tests/protected_install_container.rs::the_worker_reaches_only_the_socket_and_the_intruder_not_even_that	needs the root opt-in profile, not run in CI
+crates/workflow/src/tests/sync.rs::run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd	builds an image with docker build, which the docker API proxy refuses; open gap

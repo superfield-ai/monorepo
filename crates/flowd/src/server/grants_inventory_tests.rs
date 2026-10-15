@@ -43,6 +43,7 @@ fn fixture() -> Fixture {
     std::fs::write(&policy_path, POLICY).unwrap();
     let config: FlowdConfig = serde_saphyr::from_str(CONFIG).unwrap();
     let grants = NodeGrants {
+        docker_api: Default::default(),
         capability_grants: config.capability_grants,
         network_grants: config.network_grants,
         egress_network: config.egress_network,

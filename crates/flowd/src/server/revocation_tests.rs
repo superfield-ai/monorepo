@@ -20,6 +20,7 @@ fn grants(dir: &std::path::Path) -> NodeGrants {
     let path = dir.join("tok");
     std::fs::write(&path, "s3cr3t").unwrap();
     NodeGrants {
+        docker_api: Default::default(),
         capability_grants: vec![],
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),
@@ -187,6 +188,7 @@ fn a_run_is_registered_while_it_waits_for_its_secret_and_a_revocation_stops_it_b
     let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     let g = NodeGrants {
+        docker_api: Default::default(),
         secret_grants: vec![SecretGrant {
             name: "reg-tok".to_string(),
             step: String::new(),

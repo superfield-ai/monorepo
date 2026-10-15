@@ -8,6 +8,8 @@
 pub mod attempt_state;
 pub mod bootstrap;
 pub mod capability;
+#[cfg(test)]
+mod capability_project_tests;
 pub mod config;
 pub mod context_executor;
 pub mod context_host;
@@ -15,6 +17,7 @@ pub mod context_publication;
 pub mod context_purge;
 pub mod context_service;
 pub mod control_plane;
+pub mod docker_api;
 pub mod egress_enforcement;
 pub mod egress_policy;
 pub mod egress_wiring;

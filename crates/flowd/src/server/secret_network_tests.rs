@@ -21,12 +21,15 @@ fn fx(source_exists: bool) -> Fx {
         std::fs::write(&secret_source, "fake-value").unwrap();
     }
     let grants = NodeGrants {
+        docker_api: Default::default(),
         capability_grants: vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
         }],
         network_grants: vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],

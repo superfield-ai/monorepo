@@ -17,6 +17,7 @@ fn fx() -> Fx {
     std::fs::write(&secret, "fake").unwrap();
     std::fs::create_dir_all(dir.path().join("log")).unwrap();
     let grants = NodeGrants {
+        docker_api: Default::default(),
         capability_grants: vec![],
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),

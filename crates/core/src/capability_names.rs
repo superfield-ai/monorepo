@@ -29,8 +29,13 @@
 /// the two lists cannot share a type across the forgectl/flowd process
 /// boundary, so this is the one place the client-side vocabulary is written
 /// down.
-pub const KNOWN_CAPABILITY_NAMES: &[&str] =
-    &["network", "image", "docker_arg", "nested_containers"];
+pub const KNOWN_CAPABILITY_NAMES: &[&str] = &[
+    "network",
+    "image",
+    "docker_arg",
+    "nested_containers",
+    "docker_api",
+];
 
 pub fn is_known_capability(name: &str) -> bool {
     KNOWN_CAPABILITY_NAMES.contains(&name)

@@ -600,6 +600,7 @@ fn the_digest_ignores_order_case_and_duplicates_but_not_content() {
 fn sync_starts_one_listener_per_distinct_policy_and_retires_stale_ones() {
     let r = rig();
     let grant = |allow: &[&str], proxy: Option<&str>| NetworkGrant {
+        project: String::new(),
         allow: names(allow),
         proxy: proxy.map(String::from),
         ..Default::default()

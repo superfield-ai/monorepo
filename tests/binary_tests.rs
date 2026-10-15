@@ -35,6 +35,8 @@ mod ci_exec_command;
 mod ci_grep;
 #[path = "ci_log_commands.rs"]
 mod ci_log_commands;
+#[path = "ci_not_run_report.rs"]
+mod ci_not_run_report;
 #[path = "ci_restore_ownership.rs"]
 mod ci_restore_ownership;
 #[path = "ci_worker_pull_loop.rs"]

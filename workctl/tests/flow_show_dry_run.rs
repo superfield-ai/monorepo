@@ -58,7 +58,9 @@ impl ScratchFlowd {
             profile: Default::default(),
         };
         let node_grants = forge_flowd::server::NodeGrants {
+            docker_api: Default::default(),
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {
+                project: String::new(),
                 capability: forge_flowd::capability::ContainerCapability::Network,
                 step: "granted".to_string(),
                 expires_at: None,
@@ -68,6 +70,7 @@ impl ScratchFlowd {
             // required too, or the "granted" step would refuse on a missing
             // `network_grants` entry instead of proving a real grant.
             network_grants: vec![forge_flowd::network::NetworkGrant {
+                project: String::new(),
                 step: "granted".to_string(),
                 proxy: Some(String::new()),
                 allow: vec![],

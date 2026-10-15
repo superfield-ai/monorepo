@@ -77,6 +77,7 @@ fn deps() -> Vec<CacheMount> {
 
 fn networked_flowd() -> PathBuf {
     crate::test_flowd::start(vec![forge_flowd::capability::CapabilityGrant {
+        project: String::new(),
         capability: forge_flowd::capability::ContainerCapability::Network,
         step: String::new(),
         expires_at: None,

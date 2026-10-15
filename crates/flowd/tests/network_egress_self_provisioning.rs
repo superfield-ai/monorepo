@@ -37,7 +37,7 @@ fn root_available() -> bool {
 
 fn curl_image_available() -> bool {
     Command::new("docker")
-        .args(["image", "inspect", "curlimages/curl:latest"])
+        .args(["image", "inspect", "curlimages/curl:8.17.0"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -203,7 +203,7 @@ fn network_grant_request(run_id: &str, command: &str) -> wire::RunStepRequest {
         capabilities: vec!["network".to_string()],
         secrets: vec![],
         sandbox: Some(forge_core::SandboxConfig {
-            image: "curlimages/curl:latest".to_string(),
+            image: "curlimages/curl:8.17.0".to_string(),
             ..Default::default()
         }),
         commands: vec![command.to_string()],
@@ -329,7 +329,7 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        eprintln!("skipping: curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -430,7 +430,7 @@ fn a_confined_container_reaches_only_its_own_proxy_and_dns() {
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        eprintln!("skipping: curlimages/curl:8.17.0 not present locally");
         return;
     }
     if !root_available() {
@@ -507,7 +507,7 @@ fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        eprintln!("skipping: curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();

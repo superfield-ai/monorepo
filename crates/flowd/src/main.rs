@@ -126,6 +126,24 @@ fn main() -> ExitCode {
     // spawned below carries and startup reconciliation filters on — pinned
     // before anything can spawn or reconcile (`forge_flowd::reconcile`).
     forge_flowd::reconcile::install_instance_id(&config.run_root);
+    // `ci-docker-test-lane`: a flowd that died mid-run left its docker_api
+    // objects and bound directories; this instance's are swept and returned
+    // before anything new can start (`docs/technical/ci-docker-proxy.md`).
+    if let Some(root) = &config.docker_api.binds_root {
+        if let Err(message) = forge_flowd::docker_api::binds::prepare_binds_root(root) {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if forge_sandbox::docker_available() {
+        for line in forge_flowd::docker_api::wiring::reconcile_at_startup(
+            &forge_flowd::docker_api::engine::Engine::from_env(),
+            forge_flowd::reconcile::instance_id(),
+            config.docker_api.binds_root.as_deref(),
+        ) {
+            eprintln!("flowd: docker proxy reconcile: {line}");
+        }
+    }
 
     // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
     // on every start, owned by the unit's `Group=flowd` — not the
@@ -605,6 +623,7 @@ fn main() -> ExitCode {
                 network_grants: c.network_grants,
                 egress_network: c.egress_network,
                 secret_grants: c.secret_grants,
+                docker_api: c.docker_api,
             })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");

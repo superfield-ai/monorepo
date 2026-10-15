@@ -284,11 +284,13 @@ mod tests {
     fn capability_and_secret_rows_show_their_expiry_and_default_to_never() {
         let caps = vec![
             CapabilityGrant {
+                project: String::new(),
                 capability: ContainerCapability::Network,
                 step: String::new(),
                 expires_at: Some("2031-02-03T04:05:06Z".to_string()),
             },
             CapabilityGrant {
+                project: String::new(),
                 capability: ContainerCapability::NestedContainers,
                 step: String::new(),
                 expires_at: None,

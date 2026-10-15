@@ -650,6 +650,7 @@ name = "forge-sandbox"
 version = "0.3.0"
 dependencies = [
  "forge-core",
+ "libc",
  "serde_json",
 ]
 

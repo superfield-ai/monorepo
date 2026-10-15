@@ -23,6 +23,7 @@
                 matches!(g.capability, forge_flowd::capability::ContainerCapability::Network)
             })
             .map(|g| forge_flowd::network::NetworkGrant {
+                project: String::new(),
                 step: g.step.clone(),
                 // `Some("")`, not `None` — `NetworkGrant::proxy` is now
                 // optional (`flowd-network-egress-self-provisioned`), where
@@ -66,6 +67,7 @@
         let socket_path_for_serve = socket_path.clone();
         let network_grants = network_grants_mirroring(&grants);
         let node_grants = forge_flowd::server::NodeGrants {
+            docker_api: Default::default(),
             capability_grants: grants,
             network_grants,
             egress_network: "bridge".to_string(),
@@ -428,6 +430,12 @@
     #[test]
     fn run_ci_builds_the_dockerfile_from_the_feature_worktree_not_the_caller_cwd() {
         if skip_without_docker() {
+            return;
+        }
+        // `ci-docker-test-lane`: the docker API proxy refuses `docker build`.
+        // Listed in ci/not-run-in-ci.tsv, so the lane's report names it.
+        if std::env::var_os(forge_sandbox::backend::DOCKER_API_CHILD_ENV).is_some() {
+            eprintln!("not run in the docker_api lane: it builds an image (ci/not-run-in-ci.tsv)");
             return;
         }
         let _guard = lock_cwd();
