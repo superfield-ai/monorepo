@@ -1178,6 +1178,47 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Running containers whose command carries `token`.
+fn parked(token: &str) -> Vec<String> {
+    let out = std::process::Command::new("docker")
+        .args(["ps", "-q", "--no-trunc", "--filter", "status=running"])
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter(|id| {
+            std::process::Command::new("docker")
+                .args(["inspect", "--format", "{{json .Args}}", id])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(token))
+                .unwrap_or(false)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// SIGUSR1 to every container parked on `token`. Returns how many.
+fn release(token: &str) -> usize {
+    parked(token)
+        .iter()
+        .filter(|id| {
+            std::process::Command::new("docker")
+                .args(["kill", "--signal", "USR1", id])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// Releases the parked container if the test unwinds first.
+struct ReleaseOnDrop(String);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        release(&self.0);
+    }
+}
+
 /// `flowd-orphaned-steps-counted`: kill the client of a running step and the
 /// step keeps its slot and reservation — counted and listed as orphaned, by
 /// run id and sha — until its container exits. While the orphan holds the
@@ -1191,9 +1232,18 @@ fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
     let node = Node::new("orphan");
     let head = node.head();
     let slot_dir = node.root.join("slots");
-    let work_root = node.root.join("work");
-    // The container says it started, then runs until the test releases it.
-    let definition = "name: ci\nsteps:\n  - id: gates\n    run: touch started && while [ ! -e release ]; do sleep 0.05; done\n";
+    // The container runs until the test signals it. The test finds it by a
+    // token in its command and releases it with SIGUSR1 through the docker
+    // API, so it never reads or writes the step's worktree, a bind source,
+    // while the step runs (`ci-docker-test-lane`, the leaf-per-bind audit).
+    // The 2400-iteration bound (about 120 s) is the backstop for a test
+    // process killed outright.
+    let token = format!("forge-orphan-{}-{}", std::process::id(), head);
+    let definition = format!(
+        "name: ci\nsteps:\n  - id: gates\n    run: \": {token}; trap 'exit 0' USR1; i=0; \
+         while [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; exit 1\"\n"
+    );
+    let _release = ReleaseOnDrop(token.clone());
     let mut client = crate::support::forgectl()
         .arg("ci-exec")
         .args([
@@ -1217,16 +1267,10 @@ fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
         .unwrap();
     drop(client.stdin.take());
 
-    let started = || {
-        walkdir(&work_root)
-            .into_iter()
-            .find(|p| p.file_name().is_some_and(|n| n == "started"))
-    };
-    wait_for("the container to start", || started().is_some());
+    wait_for("the container to start", || !parked(&token).is_empty());
     wait_for("flowd to take custody of the slot", || {
         !forge_core::slot_custody::live(&slot_dir).is_empty()
     });
-    let worktree = started().unwrap().parent().unwrap().to_path_buf();
 
     // The client dies; the kernel releases its slot file's lock with it.
     client.kill().unwrap();
@@ -1277,7 +1321,10 @@ fn a_step_whose_client_died_keeps_its_slot_until_its_container_exits() {
     );
 
     // The container exits; only then does the slot come back.
-    std::fs::write(worktree.join("release"), "").unwrap();
+    assert!(
+        release(&token) > 0,
+        "the orphan's container must take the signal"
+    );
     wait_for("the orphan's container to exit and custody to end", || {
         forge_core::slot_custody::live(&slot_dir).is_empty()
     });

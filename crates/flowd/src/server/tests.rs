@@ -1085,13 +1085,17 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
     // scrub), and sleeps briefly so the polling thread below has a real
     // window to `docker inspect` the container before it exits and is
     // removed.
+    // It also reports the mode of its own `/run/secrets`, the secrets
+    // directory seen through the mount: observed from inside the child, so
+    // the test never reads the bind source while the step runs
+    // (`ci-docker-test-lane`, the leaf-per-bind audit).
     request.commands = vec![format!(
-        "cat /run/secrets/registry-token && echo \"literal: {secret_value}\" && sleep 1"
+        "cat /run/secrets/registry-token && echo \"literal: {secret_value}\" && \
+         echo \"secrets-mode=$(stat -c %a /run/secrets)\" && sleep 1"
     )];
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
-    let live_run_dir = roots.run_root.join(&request.run_id);
 
-    let (response, inspected_env, observed_run_dir_mode) = std::thread::scope(|scope| {
+    let (response, inspected_env) = std::thread::scope(|scope| {
         // `chown` to a uid other than flowd's own process uid needs
         // `CAP_CHOWN` (this module's own `secrets::write_secret_dir`
         // doc comment) — this dev/test environment runs the "caller"
@@ -1106,22 +1110,7 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut inspected_env = None;
-        let mut observed_run_dir_mode = None;
         while std::time::Instant::now() < deadline {
-            // Security-review finding (criterion 9): the per-run
-            // secrets directory must be traversable by a uid other
-            // than flowd's own (`0711`, not the general-case `0700`)
-            // or a genuine separate-uid production install could never
-            // actually deliver a secret at all — see this mode change's
-            // own doc comment in `resolve_run_step`. Observed here,
-            // while the directory still exists (it is removed
-            // unconditionally once `resolve_run_step` returns).
-            if observed_run_dir_mode.is_none() {
-                if let Ok(metadata) = std::fs::metadata(&live_run_dir) {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    observed_run_dir_mode = Some(metadata.permissions().mode() & 0o777);
-                }
-            }
             if let Ok(ids) = crate::spawn::containers_with_label(&label) {
                 if let Some(id) = ids.into_iter().next() {
                     if let Ok(output) = std::process::Command::new("docker")
@@ -1138,7 +1127,7 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        (handle.join().unwrap(), inspected_env, observed_run_dir_mode)
+        (handle.join().unwrap(), inspected_env)
     });
 
     let RunStepResponse::Ran {
@@ -1161,9 +1150,18 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
             "docker inspect's Config.Env must never show the secret: {env_json}"
         );
     }
-    if let Some(mode) = observed_run_dir_mode {
+    // Security-review finding (criterion 9): the per-run secrets directory
+    // must be traversable by a uid other than flowd's own (`0711`, not the
+    // general-case `0700`), or a genuine separate-uid production install
+    // could never deliver a secret at all — see this mode change's own doc
+    // comment in `resolve_run_step`.
+    let observed_run_dir_mode = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("secrets-mode="))
+        .map(str::to_string);
+    if let Some(mode) = &observed_run_dir_mode {
         assert_eq!(
-            mode, 0o711,
+            mode, "711",
             "the secrets directory must be 0711 (search-only for group/other) while \
                  secrets are mounted from it, or a genuine separate-uid container could never \
                  traverse into it at all — see this security-review finding's own comment in \
@@ -1183,6 +1181,10 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
         return Err("the polling thread never observed the container before it exited".to_string());
     }
 
+    assert!(
+        observed_run_dir_mode.is_some(),
+        "a clean run must report its secrets directory mode: {stdout}"
+    );
     // Only reached on a clean, fully-observed run: the positive proof
     // that scrubbing actually happened (not merely "no leak"), checked
     // last so a retry never masks it.

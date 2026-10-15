@@ -386,9 +386,19 @@ host's own address, and outside DNS fails
 proxy's sockets are host paths that are never mounted, so no container sees
 them.
 
-Residual: a network created under a `network` grant is not internal, and its
-children can reach host ports through its gateway. That grant is already a
-decision to let the run reach the network.
+Residual, and not theoretical: a network created under a `network` grant is
+not internal, and its children can reach host ports through its gateway.
+This host has listeners on `0.0.0.0` (the dashboard, k3s). Until egress goes
+through flowd's proxy with the bridge isolated (filed as
+`docker-proxy-granted-egress-via-flowd-proxy`), two limits hold:
+
+- Only projects listed in the node's `docker_api.egress_projects` may create
+  a non-internal network. Every other project is refused by name
+  (`egress-not-allowed`). The list is node config only, never inferred from
+  a grant or from a project's own file.
+- A run that created a granted network gets one summary line per network
+  saying its children could reach host ports through the gateway
+  (`RunReport::summary_lines`). A run that created none gets no such line.
 
 ### Temporary directories
 
@@ -747,7 +757,7 @@ tests, the create-to-start swap control included.
    flowd's and `0755`, so the job cannot redirect the walk dockerd and runc
    do at start.
 9. **Move back.** When the last container using the bind is gone (removed,
-   or reaped by teardown), flowd removes the ACL entries it added, then
+   or reaped by teardown), flowd
    `renameat2(binds_fd, "<m>/<name>", parent_fd, name, RENAME_NOREPLACE)`.
    It uses the parent fd held since step 2, so a renamed or replaced
    parent path cannot redirect it. If the old name is occupied (the job
@@ -831,6 +841,37 @@ gains nothing.
   `binds/`.
 - The run's `<run_root>/<run-id>` directory is removed only when its
   `binds/` is empty.
+
+### As built (order (e), 2026-10-15)
+
+`crates/flowd/src/docker_api/binds.rs`, tests in `binds_tests.rs`, defeats
+in `scripts/defeat-docker-api-binds.sh`. Differences from the design above:
+
+- **ACLs stay after the return.** Files a 65534 child wrote are owned by
+  65534, and the job cannot change their ACLs, so removing entries could
+  only ever be partial. The entries name 65534 and the job uid. 65534 owns
+  nothing on the host, and only this run's children ever see this tree.
+- **The ACL walk skips entries the job does not own** and every symlink. It
+  opens each entry beneath its parent with `RESOLVE_NO_SYMLINKS`.
+- **The ancestry check takes a stop directory.** Production passes `/`. The
+  tests pass their own scratch base, because this host's scratch ancestors
+  are `0775` (phase 2a, B1).
+- **A blocked return is an error naming the kept leaf.** It does not fail
+  a step by itself yet. The transport, which owns the step, turns it into
+  the step failure.
+
+The three signal rewrites, each with its defeat:
+
+| Test | Now | Defeat |
+|---|---|---|
+| `a_second_workflow_is_refused_while_the_first_still_holds_the_slot_between_its_own_steps` (`crates/ci/src/workflow_tests.rs`) | step "second" parks on a token and exits on SIGUSR1; the test finds it with `docker ps`/`inspect` and signals it with `docker kill --signal USR1` | the slot dropped right after it is taken |
+| `a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed` (`crates/flowd/src/server/tests.rs`) | the step prints `stat -c %a /run/secrets`, and the test requires `711` | the secrets dir left `0700` |
+| `a_step_whose_client_died_keeps_its_slot_until_its_container_exits` (`tests/ci_exec_command.rs`) | started is a running container carrying a token; release is SIGUSR1 | slot acquire ignores orphan custody |
+
+`the_signal_guard_writes_go_when_the_test_panics_before_signalling` became
+`the_signal_guard_signals_when_the_test_panics_before_signalling`. It now
+needs docker, because the guard now signals a container instead of writing
+a file.
 
 ## Audit: bind sources touched while a child runs
 

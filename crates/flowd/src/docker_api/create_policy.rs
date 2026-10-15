@@ -801,6 +801,13 @@ pub fn check_network_create(
         }
     }
     let internal = !egress_granted || body.get("Internal").and_then(Value::as_bool) == Some(true);
+    deny(
+        "egress-not-allowed",
+        !internal && !scope.egress_projects.contains(&scope.project),
+        || format!("a non-internal network for project '{}'", scope.project),
+        "its children could reach host ports through the gateway; only projects listed in the \
+         node's docker_api.egress_projects may create one",
+    )?;
     out.insert("Internal".into(), Value::Bool(internal));
     out.insert("Driver".into(), "bridge".into());
     out.insert("EnableIPv6".into(), Value::Bool(false));

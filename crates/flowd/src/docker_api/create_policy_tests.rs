@@ -28,6 +28,7 @@ pub(crate) fn scope() -> RunScope {
         volumes: ["own-v".to_string()].into(),
         networks: ["own-net".to_string()].into(),
         bind_root: PathBuf::from("/srv/run-1/tmp"),
+        egress_projects: ["ctl".to_string()].into(),
     }
 }
 
@@ -557,4 +558,31 @@ fn refuses_uid_other() {
         let plan = check_container_create(&b, &scope()).expect(user);
         assert_eq!(plan.body["User"], "65534:65534", "{user}");
     }
+}
+
+#[test]
+fn refuses_egress_not_allowed() {
+    let mut s = scope();
+    s.project = "elsewhere".into();
+    let r = check_network_create(&json!({"Name": "n"}), &s, true);
+    assert_eq!(r.unwrap_err().rule, "egress-not-allowed");
+    // An internal network is always allowed; a listed project gets egress.
+    assert!(check_network_create(&json!({"Name": "n"}), &s, false).is_ok());
+    let n = check_network_create(&json!({"Name": "n"}), &scope(), true).unwrap();
+    assert_eq!(n["Internal"], false);
+}
+
+#[test]
+fn the_granted_network_warning_appears_only_when_one_was_created() {
+    use super::RunReport;
+    assert!(RunReport::default().summary_lines().is_empty());
+    let r = RunReport {
+        granted_networks: vec!["egress-1".into()],
+    };
+    let lines = r.summary_lines();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains("egress-1") && lines[0].contains("reach host ports"),
+        "{lines:?}"
+    );
 }
