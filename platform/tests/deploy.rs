@@ -371,7 +371,7 @@ impl Host {
     fn db_service(&self, admin: &Path) -> String {
         let port = self.db_port;
         format!(
-            "  - name: db\n    image: {POSTGRES}\n    network: host\n    read_only_root: false\n    stop_grace_secs: 30\n    args: [postgres, -c, 'listen_addresses=127.0.0.1', -c, 'port={port}']\n    env:\n      PGPORT: '{port}'\n      POSTGRES_PASSWORD_FILE: /run/secrets/admin-password\n      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256\n    secrets: {{admin-password: {}}}\n    volumes: {{data: /var/lib/postgresql/data}}\n    health: {{kind: tcp, port: {port}, deadline_secs: 240}}\n",
+            "  - name: db\n    image: {POSTGRES}\n    network: host\n    read_only_root: false\n    stop_grace_secs: 30\n    args: [postgres, -c, 'listen_addresses=127.0.0.1', -c, 'port={port}']\n    env:\n      PGPORT: '{port}'\n      POSTGRES_PASSWORD_FILE: /run/secrets/admin-password\n      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256\n    secrets: {{admin-password: {}}}\n    volumes: {{data: /var/lib/postgresql/data}}\n    health: {{kind: pg, port: {port}, deadline_secs: 240}}\n",
             admin.display()
         )
     }

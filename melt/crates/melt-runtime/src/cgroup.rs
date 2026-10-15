@@ -123,8 +123,40 @@ impl Cgroup {
         f.exists() && fs::write(f, "1").is_ok()
     }
 
-    /// Remove the cgroup, waiting briefly for the kernel to finish emptying it.
+    /// Wait until the kernel reports the cgroup empty (`populated 0` in `cgroup.events`), for at most `limit`. The
+    /// file raises `POLLPRI` on each change, so this waits on the event and does not poll on a timer. A busy host can
+    /// take longer than any fixed pause to tear a large process tree down, and `rmdir` fails until it has.
+    pub(crate) fn wait_empty(&self, limit: Duration) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let file = match fs::File::open(self.path.join("cgroup.events")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let deadline = std::time::Instant::now() + limit;
+        let mut buf = [0u8; 256];
+        loop {
+            let n = match file.read_at(&mut buf, 0) {
+                Ok(n) => n,
+                // The cgroup was removed under us.
+                Err(e) if e.raw_os_error() == Some(libc::ENODEV) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if String::from_utf8_lossy(&buf[..n]).contains("populated 0") {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || !crate::sys::poll_pri(&file, left)? {
+                return Err(io::Error::other(format!(
+                    "cgroup still has processes after {limit:?}"
+                )));
+            }
+        }
+    }
+
+    /// Remove the cgroup, waiting for the kernel to finish emptying it.
     pub(crate) fn remove(&self) -> io::Result<()> {
+        self.wait_empty(Duration::from_secs(60))?;
         let mut last = None;
         for _ in 0..250 {
             match fs::remove_dir(&self.path) {
