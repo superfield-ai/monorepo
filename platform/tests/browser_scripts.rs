@@ -8,7 +8,6 @@ mod common;
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -78,6 +77,10 @@ fn platform(pg: &TestPg) -> Command {
         .env("PLATFORM_DB_USER", USER)
         .env("PLATFORM_DB_PASSWORD", &pg.password)
         .env("PLATFORM_DB_NAME", DB)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
         .stderr(Stdio::null());
     cmd
@@ -254,7 +257,7 @@ fn the_bootstrap_and_billing_scripts_work_in_a_real_browser() {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     })
     .unwrap();
     db.batch_execute(&format!(

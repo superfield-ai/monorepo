@@ -35,6 +35,10 @@ pub fn seeded_db() -> melt_runtime::testpg::TestDb {
             .env("PLATFORM_DB_USER", melt_runtime::testpg::USER)
             .env("PLATFORM_DB_PASSWORD", &pg.password)
             .env("PLATFORM_DB_NAME", name)
+            .env(
+                "PLATFORM_DB_TIMEOUT_SECS",
+                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+            )
             .output()
             .expect("run platform seed");
         assert!(

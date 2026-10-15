@@ -21,7 +21,7 @@ fn conn(pg: &TestPg, db: &str) -> Connection {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     })
     .expect("connect")
 }
@@ -33,7 +33,11 @@ fn platform(pg: &TestPg, db: &str, arg: Option<&str>) -> Command {
         .env("PLATFORM_DB_PORT", pg.port.to_string())
         .env("PLATFORM_DB_USER", USER)
         .env("PLATFORM_DB_PASSWORD", &pg.password)
-        .env("PLATFORM_DB_NAME", db);
+        .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        );
     cmd
 }
 
@@ -358,7 +362,7 @@ fn connect_as(pg: &TestPg, role: &str, db: &str) -> Connection {
         user: role.into(),
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     })
     .expect("connect")
 }

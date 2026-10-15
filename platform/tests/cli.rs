@@ -75,7 +75,11 @@ fn start_api(db: Option<&TestDb>) -> Api {
                 .env("PLATFORM_DB_PORT", db.port().to_string())
                 .env("PLATFORM_DB_USER", USER)
                 .env("PLATFORM_DB_PASSWORD", db.password())
-                .env("PLATFORM_DB_NAME", &db.name);
+                .env("PLATFORM_DB_NAME", &db.name)
+                .env(
+                    "PLATFORM_DB_TIMEOUT_SECS",
+                    melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+                );
         }
         cmd
     };
