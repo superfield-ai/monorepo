@@ -125,7 +125,12 @@ fn start_api(pg: &TestPg, db: &str, settings: &[(&str, &str)]) -> Api {
         dir: Dir::new("api"),
         db: db.to_string(),
     };
-    let out = api.command(pg, &[]).arg("seed").output().unwrap();
+    let out = api
+        .command(pg, &[])
+        .arg("seed")
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",

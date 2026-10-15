@@ -140,7 +140,7 @@ impl TestPg {
             "testpg",
             image,
             HealthCheck {
-                probe: Probe::Tcp { port: SERVER_PORT },
+                probe: Probe::Postgres { port: SERVER_PORT },
                 timeout: Duration::from_secs(2),
                 interval: Duration::from_millis(200),
                 deadline: READY_LIMIT,
@@ -308,20 +308,15 @@ impl TestPg {
                     self.log_tail()
                 )));
             }
-            // Postgres restarts once during first init, so ask twice in a row.
+            // The service's health probe is a startup handshake, so the server accepts logins by now. This asks with the
+            // real password.
             let ask = || -> Result<(), String> {
                 let mut c = Connection::connect(&self.options()).map_err(|e| e.to_string())?;
                 c.batch_execute("select 1").map_err(|e| e.to_string())?;
                 Ok(())
             };
             match ask() {
-                Ok(()) => {
-                    std::thread::sleep(Duration::from_millis(500));
-                    match ask() {
-                        Ok(()) => return Ok(()),
-                        Err(e) => last = e,
-                    }
-                }
+                Ok(()) => return Ok(()),
                 Err(e) => last = e,
             }
             if Instant::now() > deadline {

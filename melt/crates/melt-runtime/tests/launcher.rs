@@ -492,6 +492,22 @@ fn host_listeners() -> Vec<String> {
         .collect()
 }
 
+/// The inodes of the sockets listening on `port`, from /proc/net/tcp. An inode names one socket for its whole life,
+/// so it tells our listener from whatever another process binds to the same port number afterwards.
+fn listener_inodes(port: u16) -> Vec<String> {
+    let suffix = format!(":{port:04X}");
+    fs::read_to_string("/proc/net/tcp")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.get(3) == Some(&"0A") && f.get(1).is_some_and(|a| a.ends_with(&suffix)))
+                .then(|| f[9].to_string())
+        })
+        .collect()
+}
+
 #[test]
 fn a_published_port_reaches_the_service_on_loopback_only() {
     let host = Host::new("publish");
@@ -527,9 +543,20 @@ fn a_published_port_reaches_the_service_on_loopback_only() {
         assert_eq!(t.join().unwrap(), "ok\n");
     }
 
-    // Dropping the handle closes the host port. The container keeps serving.
+    // Dropping the handle closes the host port. The container keeps serving. A later connect to the port number
+    // proves nothing, because another process on a busy host may bind the same number the moment it is free. So
+    // the check is that the listening socket itself is gone, by its inode.
+    let ours = listener_inodes(port);
+    assert!(
+        !ours.is_empty(),
+        "the published port has a listening socket"
+    );
     drop(published);
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    let after = listener_inodes(port);
+    assert!(
+        ours.iter().all(|i| !after.contains(i)),
+        "the listening socket {ours:?} is still open after the handle dropped: {after:?}"
+    );
     assert_eq!(host.get("svc", "/healthz"), "ok\n");
     assert_eq!(host.rt().stop("svc").unwrap(), Exit::Code(0));
 }
