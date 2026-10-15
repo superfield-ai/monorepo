@@ -674,6 +674,8 @@ pub struct Config {
     pub ci_disk_headroom: Resolved<f64>,
     pub ci_cache_budget_bytes: Resolved<u64>,
     pub ci_min_free_disk_bytes: Resolved<u64>,
+    pub ci_cache_sweep_idle_days: Resolved<u64>,
+    pub ci_cache_sweep_keep_runs: Resolved<usize>,
     pub ci_pessimistic_cpu_millicores: Resolved<u64>,
     pub ci_pessimistic_memory_bytes: Resolved<u64>,
     pub ci_pessimistic_disk_bytes: Resolved<u64>,
@@ -763,6 +765,8 @@ impl Default for Config {
             ci_min_free_disk_bytes: Resolved::default_of(
                 crate::cache_budget::DEFAULT_MIN_FREE_BYTES,
             ),
+            ci_cache_sweep_idle_days: Resolved::default_of(crate::target_sweep::DEFAULT_IDLE_DAYS),
+            ci_cache_sweep_keep_runs: Resolved::default_of(crate::target_sweep::DEFAULT_KEEP_RUNS),
             ci_pessimistic_cpu_millicores: Resolved::default_of(1000),
             ci_pessimistic_memory_bytes: Resolved::default_of(2 * 1024 * 1024 * 1024),
             ci_pessimistic_disk_bytes: Resolved::default_of(1024 * 1024 * 1024),

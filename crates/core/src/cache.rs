@@ -261,6 +261,10 @@ pub struct PreparedMounts {
     /// ([`EphemeralDirs`] does it on drop); a run that dies first leaves them
     /// for [`orphaned_run_dirs`].
     pub ephemeral_dirs: Vec<PathBuf>,
+    /// `ci-cache-target-sweep`: holder files written into each persistent
+    /// mount directory, so a sweep leaves a target a live run holds. The
+    /// caller removes them when the run ends (put them in [`EphemeralDirs`]).
+    pub holds: Vec<PathBuf>,
 }
 
 /// The file inside a per-run directory naming the process that owns it:
@@ -357,6 +361,17 @@ pub fn run_dirs(cache_root: &Path, now_secs: u64) -> Vec<RunDir> {
     out
 }
 
+/// Whether `dir` carries a [`RUN_MARKER`] whose owner is still running.
+pub fn run_marker_live(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(RUN_MARKER)) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let pid: u32 = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
+    let ticks: u64 = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
+    pid != 0 && process_start_ticks(pid).is_some_and(|now| ticks == 0 || now == ticks)
+}
+
 /// The per-run directories whose owner is gone: a run that was killed, a
 /// flowd that restarted. Safe to remove.
 pub fn orphaned_run_dirs(dirs: &[RunDir]) -> Vec<&RunDir> {
@@ -384,7 +399,12 @@ pub struct EphemeralDirs(pub Vec<PathBuf>);
 impl Drop for EphemeralDirs {
     fn drop(&mut self) {
         for d in &self.0 {
-            let _ = std::fs::remove_dir_all(d);
+            // `ci-cache-target-sweep`: holder files ride here too.
+            if d.is_dir() {
+                let _ = std::fs::remove_dir_all(d);
+            } else {
+                let _ = std::fs::remove_file(d);
+            }
         }
     }
 }
@@ -710,6 +730,18 @@ pub fn prepare_mounts_in(
                     format!("{}\n", canonical.display()),
                 );
             }
+        }
+        if !ephemeral && !container_workdir.is_empty() && std::fs::create_dir_all(&base).is_ok() {
+            // `ci-cache-target-sweep`: custody for the run, and a stamp that
+            // says when this run started, for the "last K runs" rule.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Ok(h) = crate::target_sweep::hold(&base) {
+                prepared.holds.push(h);
+            }
+            let _ = crate::target_sweep::stamp_run(&base, now);
         }
         for (index, container_path) in mount.paths.iter().enumerate() {
             let host_path = base.join(format!("p{index}"));

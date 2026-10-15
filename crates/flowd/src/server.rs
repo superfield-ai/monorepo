@@ -1021,6 +1021,7 @@ fn resolve_run_step_for(
         sandbox.docker_args.extend(prepared.docker_args);
         cache_partitions = prepared.partitions;
         ephemeral_dirs.0.extend(prepared.ephemeral_dirs);
+        ephemeral_dirs.0.extend(prepared.holds);
         // `ci-container-drops-root`: the image's entrypoint restores the
         // caller's ownership of these paths when its command had to run as
         // root (see ci/docker-entrypoint.sh).

@@ -895,6 +895,50 @@ writes no incremental state (`identical_checkouts_share_one_store_...`,
 `forgectl ci capacity` after ten consecutive feature runs; the loop's log of
 merges is where to take it.
 
+### Sweeping inside a cargo target (`ci-cache-target-sweep`)
+
+Whole-entry eviction cannot help when one persistent cargo target is most of
+the cache: the monorepo's `unprofiled-nosecrets/ci/target` reached 126 GB as
+a single entry, `run-ci` refused with "evicting 0 entries", and the only
+choices were a cold 30-minute build or a larger budget. So `make_room`, when
+the cache is still over `cache_budget_bytes` (or the disk under its floor)
+after reclaiming dead checkouts, first sweeps inside every cargo profile
+directory (one holding `.fingerprint/` and `deps/`) under the cache root,
+cargo-sweep style (`forge_core::target_sweep`). A build unit, the
+`<name>-<hash>` stem cargo files under `deps/`, `.fingerprint/`, `build/` and
+`incremental/`, is removed whole when it is both unused for
+`ci.cache_sweep_idle_days` days (default 7) and used by none of the last
+`ci.cache_sweep_keep_runs` runs (default 3). Only then is the budget enforced.
+
+How "used by a run" is recorded: by file times plus a run stamp, not a
+per-run artifact list. A unit's last use is the newest atime or mtime of any
+of its files: cargo reads the fingerprint and rlib of every fresh unit it
+links, which moves atime under `relatime` at least daily, and rebuilt units
+move mtime. Every run that takes a persistent mount writes
+`.forge-runs/<unix secs>-<pid>-<n>` into the mount directory (32 kept). A
+unit last used at or after the start of the K-th newest stamp was used by
+one of the last K runs. With fewer stamps, every recorded run counts; with
+none, the idle rule decides alone. A `noatime` filesystem leaves only mtime,
+so there keep both knobs generous.
+
+Custody: the same run writes a holder file `.forge-hold-<pid>-<n>` with its
+owner token into the mount directory, removed when the run ends (it rides in
+`EphemeralDirs`). A target under a live holder younger than 24 hours, or
+under a live per-run directory (`.forge-run`), is never swept. A holder whose
+owner is gone does not count. The registered-mount path in
+`secret_delivery` hands back only arguments, so its holders lapse after 24
+hours rather than at step end, which errs toward keeping a build.
+
+The run record's `cache_budget` event carries `swept` (each unit, its
+target, bytes and idle time) and `swept_bytes`; the terminal prints one
+"swept N stale build units" line, and a refusal says what the sweep freed.
+Proof: `crates/core/src/target_sweep_tests.rs` builds small fake target
+trees and shows the units the current lockfile needs survive (one read an
+hour ago, one idle ten days but read by a recent run) while a dropped crate
+goes, a held target is untouched, and `make_room` fits the budget by sweeping
+alone. Defeat runs: dropping the last-K rule, or the custody filter, fails
+those tests.
+
 ## Compiling C through the `cc` crate (`ci-cc-content-cache`)
 
 Build scripts of `ring`, `aws-lc-sys` and `zstd-sys` compile C through the `cc`

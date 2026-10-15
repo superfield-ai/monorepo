@@ -614,6 +614,7 @@ fn cover_declared_volumes(
         Ok(prepared) => {
             cfg.docker_args.extend(prepared.docker_args);
             dirs.0.extend(prepared.ephemeral_dirs);
+            dirs.0.extend(prepared.holds);
         }
         Err(why) => eprintln!(
             "warning: could not cover declared volume(s) {}: {why}",

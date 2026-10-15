@@ -69,6 +69,8 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         &[
             "cache",
             "cache_budget_bytes",
+            "cache_sweep_idle_days",
+            "cache_sweep_keep_runs",
             "capabilities",
             "command",
             "cpu_headroom",
