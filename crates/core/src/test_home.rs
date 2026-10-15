@@ -41,6 +41,11 @@ pub fn scratch_home() -> PathBuf {
 /// emits. `CARGO_HOME` and `RUSTUP_HOME` are pinned to the real ones first so a
 /// test that runs cargo still finds its toolchain; the scratch `.gitconfig`
 /// gives git the commit identity the operator's config used to supply.
+///
+/// `tests-never-mutate-process-env`: one of the two places in the workspace
+/// allowed past the `std::env::set_var` ban in `clippy.toml`, because it runs
+/// before `main` and so before any thread that could read the environment.
+#[allow(clippy::disallowed_methods)]
 pub fn install_scratch_home() {
     let real = std::env::var_os(REAL_HOME_ENV).or_else(|| std::env::var_os("HOME"));
     let Some(real) = real else {
@@ -183,6 +188,89 @@ macro_rules! scratch_home_ctor {
             forge_scratch_home_ctor
         };
     };
+}
+
+/// Set fixed environment variables in the calling test binary before `main`,
+/// for a test whose subject reads the process environment itself (an
+/// `env://` credential, a scrubbed API key).
+///
+/// `tests-never-mutate-process-env`: `std::env::set_var` once the harness has
+/// started its threads is undefined behaviour — another thread's `getenv` can
+/// read the environment block while it is reallocated, which is how a CI run
+/// died with `realloc(): invalid next size`. An `.init_array` constructor runs
+/// before any thread exists, so this is the second place the `clippy.toml`
+/// ban is allowed. Use a variable no other test in the binary reads; a value
+/// that must differ between tests goes to a child process through
+/// `Command::env`, or through [`rerun_with_env`].
+///
+/// ```ignore
+/// #[cfg(test)]
+/// forge_core::pre_main_env!("MY_TEST_TOKEN" => "env-value");
+/// ```
+#[macro_export]
+macro_rules! pre_main_env {
+    ($($key:expr => $value:expr),+ $(,)?) => {
+        const _: () = {
+            #[used]
+            #[link_section = ".init_array"]
+            static FORGE_PRE_MAIN_ENV: extern "C" fn() = {
+                #[allow(clippy::disallowed_methods)]
+                extern "C" fn forge_pre_main_env() {
+                    $( ::std::env::set_var($key, $value); )+
+                }
+                forge_pre_main_env
+            };
+        };
+    };
+}
+
+/// Set in the child [`rerun_with_env`] starts, to the test it re-runs.
+pub const RERUN_ENV: &str = "FORGE_TEST_RERUN";
+
+/// Whether this process is the child [`rerun_with_env`] started for `test`.
+pub fn is_rerun_of(test: &str) -> bool {
+    std::env::var(RERUN_ENV).as_deref() == Ok(test)
+}
+
+/// Run `test` again, alone, in a child copy of this test binary with `envs`
+/// set on the child only (`None` removes the variable from the child),
+/// optionally in `cwd`; panic unless the child ran exactly that test and it
+/// passed.
+///
+/// For a test whose subject inherits the process environment (git spawned by
+/// a save, an agent's `run_ci`) and that needs a value the rest of the binary
+/// must not see. The child branches on [`is_rerun_of`]. `test` is the path
+/// libtest prints, without the crate name (`plan::tests::some_test`).
+pub fn rerun_with_env(test: &str, envs: &[(&str, Option<&std::ffi::OsStr>)], cwd: Option<&Path>) {
+    let exe = std::env::current_exe().expect("a test binary knows its own path");
+    let mut command = std::process::Command::new(&exe);
+    command
+        .args([test, "--exact", "--test-threads", "1", "--nocapture"])
+        .env(RERUN_ENV, test)
+        .stdin(std::process::Stdio::null());
+    for (key, value) in envs {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    // Never the inherited cwd: another test thread may have
+    // `set_current_dir`'d this process into a scratch dir and deleted it,
+    // and the child's `current_dir()` would then fail with NotFound. The test
+    // binary's own directory always exists.
+    let fallback = exe.parent().map(Path::to_path_buf);
+    if let Some(cwd) = cwd.map(Path::to_path_buf).or(fallback) {
+        command.current_dir(cwd);
+    }
+    let out = command
+        .output()
+        .expect("the test binary must be re-runnable");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "the re-run of {test} failed or ran nothing:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[cfg(test)]

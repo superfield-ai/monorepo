@@ -25,58 +25,54 @@
 // before any test thread starts; see `forge_core::test_home`.
 forge_core::scratch_home_ctor!();
 
-use forge_ci::lazy_spawn::ensure_flowd_reachable;
+use forge_ci::lazy_spawn::{ensure_flowd_reachable_with, SpawnInputs, SpawnOutcome};
 use forge_core::bound::{self, BoundError, RunStepArgs};
 use forge_core::SandboxConfig;
+use std::ffi::OsString;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
-/// Serializes every test in this file, all of which set process-global
-/// `$FLOWD_BIN`/`$FLOWD_CONFIG`/`$PATH` — see `EnvVarGuard`'s own doc
-/// comment for why a shared mutex is needed rather than just careful
-/// save/restore (`std::env::set_var` is process-global; `cargo test` runs a
-/// file's tests in parallel threads by default).
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct EnvVarGuard {
-    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+/// The variables these tests vary — `$FLOWD_BIN`, `$FLOWD_CONFIG`, `$PATH`,
+/// `$FLOWD_PROFILE`, `$FLOWD_ENDPOINT` — laid over the process environment
+/// and read through [`SpawnInputs::from_lookup`], the same resolution
+/// [`ensure_flowd_reachable`] runs on the real environment.
+/// `tests-never-mutate-process-env`: these used to be `std::env::set_var`
+/// behind a file-wide mutex, which serialized this file's tests against each
+/// other but not against every other thread in the binary reading the
+/// environment — undefined behaviour, and a `realloc(): invalid next size`
+/// abort in CI.
+struct EnvOverlay {
+    vars: Vec<(&'static str, Option<OsString>)>,
 }
 
-impl EnvVarGuard {
-    fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
-        let mut saved = Vec::new();
-        for (key, value) in vars {
-            saved.push((*key, std::env::var_os(key)));
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
-        EnvVarGuard { saved }
+impl EnvOverlay {
+    fn set(&mut self, key: &'static str, value: Option<impl Into<OsString>>) {
+        self.vars.retain(|(k, _)| *k != key);
+        self.vars.push((key, value.map(Into::into)));
     }
-}
 
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..) {
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
+    fn inputs(&self) -> SpawnInputs {
+        SpawnInputs::from_lookup(|key| match self.vars.iter().find(|(k, _)| *k == key) {
+            Some((_, value)) => value.clone(),
+            None => std::env::var_os(key),
+        })
+    }
+
+    fn ensure_flowd_reachable(&self, socket_path: &Path) -> SpawnOutcome {
+        ensure_flowd_reachable_with(socket_path, &self.inputs())
     }
 }
 
 /// No `$FLOWD_BIN` override, and `$PATH` trimmed to `/usr/bin:/bin` — so
 /// resolution cannot find this host's own installed `/usr/local/bin/flowd`
 /// (a real, live binary on the development host these tests were written
-/// against). Not an empty `$PATH`: unrelated code in this crate's other
-/// tests may run concurrently in a different thread and still needs to
-/// spawn `git`/`sh`/`ssh-keygen` by bare name — this file's own `ENV_LOCK`
-/// only serializes *these* tests against each other, not against every test
-/// in the crate.
-fn blank_flowd_bin_and_path() -> EnvVarGuard {
-    EnvVarGuard::set(&[("FLOWD_BIN", None), ("PATH", Some("/usr/bin:/bin"))])
+/// against). Only the spawn inputs see the trimmed `$PATH`; nothing else in
+/// the process does.
+fn blank_flowd_bin_and_path() -> EnvOverlay {
+    let mut env = EnvOverlay { vars: Vec::new() };
+    env.set("FLOWD_BIN", None::<OsString>);
+    env.set("PATH", Some("/usr/bin:/bin"));
+    env
 }
 
 /// `CARGO_BIN_EXE_fake_flowd_fixture` is built at `target/debug/...` under
@@ -166,14 +162,13 @@ fn run_step_args<'a>(
 /// in-process fake.
 #[test]
 fn auto_spawn_brings_up_a_cold_socket_and_the_caller_gets_a_real_answer() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _env = blank_flowd_bin_and_path();
+    let mut env = blank_flowd_bin_and_path();
 
     let dir = scratch_dir("auto-spawn");
-    std::env::set_var("FLOWD_BIN", fixture_binary(&dir));
+    env.set("FLOWD_BIN", Some(fixture_binary(&dir)));
     let socket_path = dir.join("flowd.sock");
     let config_path = fixture_config(&dir, &socket_path, 60, None);
-    std::env::set_var("FLOWD_CONFIG", &config_path);
+    env.set("FLOWD_CONFIG", Some(&config_path));
 
     let sandbox = SandboxConfig {
         image: "ci:1".to_string(),
@@ -181,7 +176,7 @@ fn auto_spawn_brings_up_a_cold_socket_and_the_caller_gets_a_real_answer() {
     };
     let commands = vec!["true".to_string()];
     let workdir = PathBuf::from("/tmp");
-    ensure_flowd_reachable(&socket_path);
+    env.ensure_flowd_reachable(&socket_path);
     let result = bound::run_step(
         run_step_args(&sandbox, &commands, &workdir, "auto-spawn-run"),
         &socket_path,
@@ -195,8 +190,6 @@ fn auto_spawn_brings_up_a_cold_socket_and_the_caller_gets_a_real_answer() {
         ),
         Err(e) => panic!("expected the auto-spawned fixture to answer, got {e:?}"),
     }
-
-    std::env::remove_var("FLOWD_CONFIG");
 }
 
 /// Systemd-coexistence (criterion 6): something is already listening
@@ -205,8 +198,7 @@ fn auto_spawn_brings_up_a_cold_socket_and_the_caller_gets_a_real_answer() {
 /// only if) it were ever actually invoked: it must not exist afterwards.
 #[test]
 fn an_already_listening_socket_never_triggers_a_second_spawn() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _env = blank_flowd_bin_and_path();
+    let mut env = blank_flowd_bin_and_path();
 
     let dir = scratch_dir("no-second-spawn");
     let socket_path = dir.join("flowd.sock");
@@ -218,18 +210,16 @@ fn an_already_listening_socket_never_triggers_a_second_spawn() {
     // answers a real `run_step` itself.
     let _live = UnixListener::bind(&socket_path).unwrap();
 
-    std::env::set_var("FLOWD_BIN", fixture_binary(&dir));
+    env.set("FLOWD_BIN", Some(fixture_binary(&dir)));
     let config_path = fixture_config(&dir, &socket_path, 60, Some(&marker));
-    std::env::set_var("FLOWD_CONFIG", &config_path);
+    env.set("FLOWD_CONFIG", Some(&config_path));
 
-    ensure_flowd_reachable(&socket_path);
+    env.ensure_flowd_reachable(&socket_path);
     assert!(bound::refuse_if_unreachable(&socket_path, "forgectl ci-exec").is_ok());
     assert!(
         !marker.exists(),
         "auto-spawn must not run when the socket already answers"
     );
-
-    std::env::remove_var("FLOWD_CONFIG");
 }
 
 /// The race test (criterion 5 / lazy-spawn.md §4): several clients hit a
@@ -243,19 +233,20 @@ fn an_already_listening_socket_never_triggers_a_second_spawn() {
 /// names the *same* winning pid.
 #[test]
 fn race_n_clients_against_a_cold_socket_exactly_one_process_serves_them_all() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _env = blank_flowd_bin_and_path();
+    let mut env = blank_flowd_bin_and_path();
 
     let dir = scratch_dir("race");
-    std::env::set_var("FLOWD_BIN", fixture_binary(&dir));
+    env.set("FLOWD_BIN", Some(fixture_binary(&dir)));
     let socket_path = std::sync::Arc::new(dir.join("flowd.sock"));
     let config_path = fixture_config(&dir, &socket_path, 60, None);
-    std::env::set_var("FLOWD_CONFIG", &config_path);
+    env.set("FLOWD_CONFIG", Some(&config_path));
 
+    let env = std::sync::Arc::new(env);
     const N: usize = 8;
     let handles: Vec<_> = (0..N)
         .map(|i| {
             let socket_path = std::sync::Arc::clone(&socket_path);
+            let env = std::sync::Arc::clone(&env);
             std::thread::spawn(move || {
                 let sandbox = SandboxConfig {
                     image: "ci:1".to_string(),
@@ -264,7 +255,7 @@ fn race_n_clients_against_a_cold_socket_exactly_one_process_serves_them_all() {
                 let commands = vec!["true".to_string()];
                 let workdir = PathBuf::from("/tmp");
                 let run_id = format!("race-run-{i}");
-                ensure_flowd_reachable(&socket_path);
+                env.ensure_flowd_reachable(&socket_path);
                 bound::run_step(
                     run_step_args(&sandbox, &commands, &workdir, &run_id),
                     &socket_path,
@@ -291,8 +282,6 @@ fn race_n_clients_against_a_cold_socket_exactly_one_process_serves_them_all() {
         "every client must have been served by the same single winning \
          process, got distinct answers: {answers:?}"
     );
-
-    std::env::remove_var("FLOWD_CONFIG");
 }
 
 /// Criterion "no binary anywhere": with `$FLOWD_BIN`/`$PATH` resolving to
@@ -302,8 +291,7 @@ fn race_n_clients_against_a_cold_socket_exactly_one_process_serves_them_all() {
 /// case (`docs/technical/daemon.md` §4).
 #[test]
 fn no_binary_anywhere_still_gets_the_unchanged_fixed_refusal() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _env = blank_flowd_bin_and_path();
+    let env = blank_flowd_bin_and_path();
 
     let socket_path = scratch_dir("no-binary").join("flowd.sock");
     let sandbox = SandboxConfig {
@@ -312,7 +300,7 @@ fn no_binary_anywhere_still_gets_the_unchanged_fixed_refusal() {
     };
     let commands = vec!["true".to_string()];
     let workdir = PathBuf::from("/tmp");
-    ensure_flowd_reachable(&socket_path);
+    env.ensure_flowd_reachable(&socket_path);
     let err = bound::run_step(
         run_step_args(&sandbox, &commands, &workdir, "no-binary-run"),
         &socket_path,
@@ -331,18 +319,16 @@ fn no_binary_anywhere_still_gets_the_unchanged_fixed_refusal() {
 
 #[test]
 fn isolated_profile_never_auto_spawns() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let scratch = scratch_dir("isolated-never-spawns");
     std::fs::create_dir_all(&scratch).unwrap();
     let binary = fixture_binary(&scratch);
     let socket_path = scratch.join("flowd.sock");
 
-    let _env = EnvVarGuard::set(&[
-        ("FLOWD_BIN", Some(binary.to_str().unwrap())),
-        ("FLOWD_PROFILE", Some("isolated")),
-    ]);
+    let mut env = EnvOverlay { vars: Vec::new() };
+    env.set("FLOWD_BIN", Some(&binary));
+    env.set("FLOWD_PROFILE", Some("isolated"));
 
-    ensure_flowd_reachable(&socket_path);
+    env.ensure_flowd_reachable(&socket_path);
     assert!(
         !socket_path.exists(),
         "isolated service profile must NEVER auto-spawn from client"
@@ -351,21 +337,19 @@ fn isolated_profile_never_auto_spawns() {
 
 #[test]
 fn external_authority_endpoint_never_auto_spawns() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let scratch = scratch_dir("external-never-spawns");
     std::fs::create_dir_all(&scratch).unwrap();
     let binary = fixture_binary(&scratch);
     let socket_path = scratch.join("flowd.sock");
 
-    let _env = EnvVarGuard::set(&[
-        ("FLOWD_BIN", Some(binary.to_str().unwrap())),
-        (
-            "FLOWD_ENDPOINT",
-            Some("https://remote-authority.example.com:7443"),
-        ),
-    ]);
+    let mut env = EnvOverlay { vars: Vec::new() };
+    env.set("FLOWD_BIN", Some(&binary));
+    env.set(
+        "FLOWD_ENDPOINT",
+        Some("https://remote-authority.example.com:7443"),
+    );
 
-    ensure_flowd_reachable(&socket_path);
+    env.ensure_flowd_reachable(&socket_path);
     assert!(
         !socket_path.exists(),
         "external authority endpoint must NEVER be auto-spawned locally"

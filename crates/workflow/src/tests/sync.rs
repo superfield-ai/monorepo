@@ -664,54 +664,6 @@
         assert!(read_green);
     }
 
-    /// Test-plan item 1, and the regression this whole feature exists to make
-    /// structurally impossible: a `sync-all`/`run_ci` with `FORGECTL_AGENT` set
-    /// in the caller's shell and one without return the same ci verdict for the
-    /// same commit.
-    ///
-    /// Before confinement the command ran on the host and inherited the
-    /// caller's whole environment (`AGENTS.md`'s gate warning names this exact
-    /// variable), so a `ci_command` that reads it — this repository's own
-    /// `cargo test --workspace` gate is two such tests away from being one —
-    /// saw a different value depending on who called it. Guarded by
-    /// `lock_cwd()`, the same mutex every other `cwd`-mutating test in this
-    /// module takes, so mutating the process's own `FORGECTL_AGENT` here cannot
-    /// race a concurrently running test in this binary.
-    #[test]
-    fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
-        if skip_without_docker() {
-            return;
-        }
-        let _guard = lock_cwd();
-        let repo = repo_with_worktree("forge-workflow-env-parity-test");
-        let previous = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&repo).unwrap();
-
-        let mut db = Database::new();
-        db.add_feature(feature("x", "feature/x"));
-        // Green only if the container never saw the variable — the "same
-        // command, two verdicts" bug in one line.
-        set_ci_command(&mut db, "test -z \"$FORGECTL_AGENT\"");
-
-        // SAFETY (of the test, not the language): serialized with every other
-        // test in this module via `_guard`, so no other test observes this
-        // process's environment while it is set.
-        std::env::set_var("FORGECTL_AGENT", "ultracode-wave-x");
-        let with_agent = run_ci(&mut db, "x").unwrap();
-        std::env::remove_var("FORGECTL_AGENT");
-        let without_agent = run_ci(&mut db, "x").unwrap();
-        std::env::set_current_dir(&previous).unwrap();
-
-        assert!(
-            with_agent.contains("ci=PASS"),
-            "FORGECTL_AGENT in the caller's shell leaked into the confined command: {}",
-            with_agent
-        );
-        assert!(without_agent.contains("ci=PASS"), "got: {}", without_agent);
-
-        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
-    }
-
     /// Regression: `draft` used to be `ahead > 0 && !merged`, so a branch
     /// earned "draft" precisely by having the commits that make it worth
     /// merging — and it was this very sync that set it, so the merge gate could

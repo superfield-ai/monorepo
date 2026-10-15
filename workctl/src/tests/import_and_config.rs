@@ -201,8 +201,7 @@
     /// otherwise be written to the database in plaintext.
     #[test]
     fn an_echoed_credential_is_redacted_before_it_is_stored() {
-        // SAFETY: single-threaded within this test; the value is not a real secret.
-        unsafe { std::env::set_var("WORKCTL_TEST_SECRET", "sk-not-a-real-secret-1234") };
+        // Set before main by `pre_main_env!` in `main.rs`; not a real secret.
         let names = vec!["WORKCTL_TEST_SECRET".to_string()];
 
         let reply = "auth ok using sk-not-a-real-secret-1234 for the call";
@@ -217,8 +216,6 @@
             "got: {}",
             out
         );
-
-        unsafe { std::env::remove_var("WORKCTL_TEST_SECRET") };
     }
 
     #[test]
@@ -234,10 +231,9 @@
     /// far more often than it would hide anything.
     #[test]
     fn redaction_skips_values_too_short_to_be_secrets() {
-        unsafe { std::env::set_var("WORKCTL_TEST_SHORT", "ab") };
+        // `WORKCTL_TEST_SHORT=ab`, set before main by `pre_main_env!`.
         let out = redact_secrets("a table about absolutes", &["WORKCTL_TEST_SHORT".into()]);
         assert_eq!(out, "a table about absolutes");
-        unsafe { std::env::remove_var("WORKCTL_TEST_SHORT") };
     }
 
     /// Only the image is required; the confinement knobs all have defaults.

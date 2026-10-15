@@ -88,12 +88,20 @@ fn prefetch_db(
     (db, store)
 }
 
-/// `None` only on a host with no docker, with a visible skip line. Else the
-/// pinned image is present (pulled by digest, or the test fails) and the
-/// job uid is returned. As root, the fixture tree is handed to `nobody`
-/// (65534), the trunk pattern, and git is told to trust it. Call with the
-/// cwd lock held: it sets process environment.
-fn prepare_prefetch_e2e(image: &str, root: &Path) -> Option<u32> {
+/// `None` when the caller has nothing left to do: a host with no docker,
+/// with a visible skip line, or — as root — after the test has been re-run
+/// in a child that trusts the fixture tree. Else the pinned image is present
+/// (pulled by digest, or the test fails) and the job uid is returned. As
+/// root, the fixture tree is handed to `nobody` (65534), the trunk pattern,
+/// and git is told to trust it.
+///
+/// `tests-never-mutate-process-env`: that trust (`safe.directory=*` through
+/// `GIT_CONFIG_*`) used to be `std::env::set_var` on this process, read by
+/// every other test thread's git while it was being written. It now goes to a
+/// child copy of this one test through `Command::env`
+/// ([`forge_core::test_home::rerun_with_env`]), which runs the whole test and
+/// whose pass the parent requires.
+fn prepare_prefetch_e2e(image: &str, root: &Path, test: &str) -> Option<u32> {
     if skip_without_docker() {
         eprintln!("skipped: no docker");
         return None;
@@ -104,17 +112,21 @@ fn prepare_prefetch_e2e(image: &str, root: &Path) -> Option<u32> {
     if me != 0 {
         return Some(me);
     }
-    sh(root, "chown -R 65534:65534 .");
-    std::env::set_var("GIT_CONFIG_COUNT", "1");
-    std::env::set_var("GIT_CONFIG_KEY_0", "safe.directory");
-    std::env::set_var("GIT_CONFIG_VALUE_0", "*");
-    Some(65534)
-}
-
-fn forget_git_trust() {
-    for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
-        std::env::remove_var(key);
+    if !forge_core::test_home::is_rerun_of(test) {
+        forge_core::test_home::rerun_with_env(
+            test,
+            &[
+                ("GIT_CONFIG_COUNT", Some("1".as_ref())),
+                ("GIT_CONFIG_KEY_0", Some("safe.directory".as_ref())),
+                ("GIT_CONFIG_VALUE_0", Some("*".as_ref())),
+            ],
+            // Not the inherited cwd: another test may have deleted it.
+            Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
+        );
+        return None;
     }
+    sh(root, "chown -R 65534:65534 .");
+    Some(65534)
 }
 
 /// `run_ci` runs prefetch, verify and job: `cargo fetch --locked` fills a
@@ -140,7 +152,11 @@ fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
     .unwrap();
     std::fs::write(wt.join("Cargo.lock"), FIXTURE_LOCK).unwrap();
     sh(&wt, "printf 'target\\n' > .gitignore && git add -A && git commit -qm fixture");
-    let Some(uid) = prepare_prefetch_e2e(PREFETCH_RUST_IMAGE, repo.parent().unwrap()) else {
+    let Some(uid) = prepare_prefetch_e2e(
+        PREFETCH_RUST_IMAGE,
+        repo.parent().unwrap(),
+        "tests::run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home",
+    ) else {
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
         return;
     };
@@ -173,7 +189,6 @@ fn run_ci_prefetches_then_builds_offline_against_a_read_only_cargo_home() {
     let output = db.features["x"].ci_output.clone().unwrap_or_default();
     let record = recorded_ci(&db, &store);
     std::env::set_current_dir(&previous).unwrap();
-    forget_git_trust();
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 
     assert!(msg.contains("ci=PASS"), "{msg}\n{output}");
@@ -191,7 +206,11 @@ fn run_ci_with_a_wrong_digest_is_red_and_the_job_does_not_start() {
     let _guard = lock_cwd();
     let repo = repo_with_worktree("forge-workflow-prefetch-digest");
     let wt = repo.join("../wt-x");
-    if prepare_prefetch_e2e(PREFETCH_ALPINE_IMAGE, repo.parent().unwrap()).is_none() {
+    if prepare_prefetch_e2e(
+        PREFETCH_ALPINE_IMAGE,
+        repo.parent().unwrap(),
+        "tests::run_ci_with_a_wrong_digest_is_red_and_the_job_does_not_start",
+    ).is_none() {
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
         return;
     }
@@ -212,7 +231,6 @@ fn run_ci_with_a_wrong_digest_is_red_and_the_job_does_not_start() {
     let record = recorded_ci(&db, &store);
     let job_ran = wt.join("ran-job").exists();
     std::env::set_current_dir(&previous).unwrap();
-    forget_git_trust();
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 
     assert!(msg.contains("ci=FAIL"), "{msg}");
