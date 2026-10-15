@@ -52,15 +52,20 @@ fn a_root_under_the_real_home_is_refused() {
     forge_core::build_cleanup::refuse_real_worktrees(&support::scratch_home(), &real);
 }
 
-/// The spawned binary trips the same guard: `build-cleanup`-style callers in
-/// a child that was handed the real `HOME` die instead of sweeping it.
+/// The spawned binary trips the same guard. The child's "real home" is a
+/// scratch dir standing in for it (`FORGECTL_TEST_REAL_HOME` and `HOME` both
+/// point there, with its own `tmp/superfield-worktrees`), so even with the
+/// guard defeated the sweep can only ever list scratch.
 #[test]
 fn a_child_given_the_real_home_panics_before_sweeping() {
+    let fake_real = support::scratch_home().join("fake-real-home");
+    std::fs::create_dir_all(fake_real.join("tmp/superfield-worktrees")).unwrap();
     let repo = support::scratch_home().join("guard-repo");
     std::fs::create_dir_all(&repo).unwrap();
     let out = support::forgectl()
         .current_dir(&repo)
-        .env("HOME", real_home())
+        .env("HOME", &fake_real)
+        .env("FORGECTL_TEST_REAL_HOME", &fake_real)
         .args(["ci", "build-cleanup", "--dry-run"])
         .output()
         .unwrap();
