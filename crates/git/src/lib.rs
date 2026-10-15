@@ -466,14 +466,20 @@ pub fn git_worktree_prune() {
 
 pub fn git_worktree_create(path: &str, branch: &str, base: &str) -> bool {
     let out = run("git", &["worktree", "add", path, "-b", branch, base]);
-    if !out.exit_ok {
+    if out.exit_ok {
+        record_worktree(path);
+    } else {
         println!("git_worktree_create error: {}", out.stderr);
     }
     out.exit_ok
 }
 
 pub fn git_worktree_attach(path: &str, branch: &str) -> bool {
-    run("git", &["worktree", "add", path, branch]).exit_ok
+    let ok = run("git", &["worktree", "add", path, branch]).exit_ok;
+    if ok {
+        record_worktree(path);
+    }
+    ok
 }
 
 /// Create a linked worktree at `path` whose checkout is limited to `patterns`.
@@ -498,6 +504,7 @@ pub fn git_worktree_add_sparse(
     if !added.exit_ok {
         return Err(added.stderr.trim().to_string());
     }
+    record_worktree(path);
     let mut set = vec!["sparse-checkout", "set", "--no-cone", "--"];
     set.extend(patterns.iter().map(|p| p.as_str()));
     let set = run_in("git", &set, Some(path));
@@ -1017,6 +1024,56 @@ fn sweep_dead_scratch_dirs_1e26de7f() {
         if has_pid && !belongs_to_us && all_pids_dead {
             let _ = std::fs::remove_dir_all(entry.path());
         }
+    }
+}
+
+/// `build-cleanup-scope-own-repo-only`: whether the checkout at `dir` has
+/// uncommitted or untracked changes. A checkout git cannot answer for counts
+/// as dirty, so its build output is kept.
+pub fn worktree_dirty(dir: &std::path::Path) -> bool {
+    let Some(d) = dir.to_str() else {
+        return true;
+    };
+    let r = run_in(
+        "git",
+        &["status", "--porcelain", "--untracked-files=all"],
+        Some(d),
+    );
+    !r.exit_ok || !r.stdout.trim().is_empty()
+}
+
+/// This checkout's git common dir, absolute.
+pub fn git_common_dir() -> Option<std::path::PathBuf> {
+    let r = run(
+        "git",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    r.exit_ok
+        .then(|| std::path::PathBuf::from(r.stdout.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The ledger of worktrees forgectl created, in the repo's common dir; the
+/// same name as `forge_core::build_cleanup::WORKTREE_LEDGER`, which reads it
+/// as proof a removed worktree's leftover `target/` is this repo's own.
+const WORKTREE_LEDGER: &str = "forgectl-worktrees";
+
+/// Append `path` (made absolute) to `common`'s worktree ledger.
+pub fn record_worktree_in(common: &std::path::Path, path: &std::path::Path) {
+    use std::io::Write;
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(common.join(WORKTREE_LEDGER))
+    {
+        let _ = writeln!(f, "{}", path.display());
+    }
+}
+
+fn record_worktree(path: &str) {
+    if let Some(common) = git_common_dir() {
+        record_worktree_in(&common, std::path::Path::new(path));
     }
 }
 
@@ -1759,6 +1816,35 @@ mod trunk_reach_tests {
         std::fs::write(dir.join(file), file).unwrap();
         git(dir, &["add", file]);
         git(dir, &["commit", "-q", "-m", file]);
+    }
+
+    /// `build-cleanup-scope-own-repo-only`: `worktree_dirty` sees an edit
+    /// and an untracked file, and the ledger records a worktree path.
+    #[test]
+    fn worktree_dirty_and_the_worktree_ledger() {
+        let base: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-scratch")
+            .join(format!("wt-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let repo = std::fs::canonicalize(&base).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        commit(&repo, "a");
+        assert!(!worktree_dirty(&repo));
+        std::fs::write(repo.join("a"), "edited").unwrap();
+        assert!(worktree_dirty(&repo), "an edit is dirty");
+        git(&repo, &["checkout", "-q", "--", "a"]);
+        std::fs::write(repo.join("new"), "x").unwrap();
+        assert!(worktree_dirty(&repo), "an untracked file is dirty");
+        assert!(
+            worktree_dirty(&repo.join("missing")),
+            "unanswerable is dirty"
+        );
+        let common = repo.join(".git");
+        record_worktree_in(&common, &repo);
+        let ledger = std::fs::read_to_string(common.join(WORKTREE_LEDGER)).unwrap();
+        assert_eq!(ledger, format!("{}\n", repo.display()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// `superfield-build-cleanup`: the real git queries against real
