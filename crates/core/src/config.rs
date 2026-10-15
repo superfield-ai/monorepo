@@ -88,10 +88,6 @@ pub(crate) const GLOBAL_CONFIG_DISPLAY: &str = "~/.config/forgectl/config.yaml";
 /// way ssh keeps a key beside the identity that uses it.
 const DEFAULT_NODE_KEY_NAME: &str = "node.key";
 
-/// Where flowd listens when no layer names a socket —
-/// `docs/technical/daemon.md` §5.1's own default, repeated here as the value
-/// [`Config::flowd_socket`] falls back to.
-pub const DEFAULT_FLOWD_SOCKET: &str = "/run/flowd/flowd.sock";
 pub const DEFAULT_FLOWD_ENDPOINT: &str = "https://127.0.0.1:7443";
 pub const DEFAULT_FLOWD_INSTALLATION: &str = "installation-42";
 
@@ -578,8 +574,8 @@ impl Default for GlobalConfig {
 
 /// Where this node's flowd listens — `docs/technical/daemon.md` §4: "the
 /// real caller reads it from wherever this process's own config keeps it."
-/// Empty `socket` means the daemon.md-documented default,
-/// `/run/flowd/flowd.sock` — see [`Config::flowd_socket`]'s resolution.
+/// Empty `socket` means the same-user default,
+/// `$XDG_RUNTIME_DIR/flowd/flowd.sock` — see [`FlowdLayout::user`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FlowdSection {
     #[serde(default)]
@@ -1034,6 +1030,11 @@ fn default_state_dir(xdg_state_home: Option<&OsStr>, home: Option<&OsStr>) -> Op
     Some(home.join(".local").join("state").join("forgectl"))
 }
 
+// --- flowd's path layout ---
+
+/// Lives in [`crate::flowd_layout`]; re-exported so callers name it here.
+pub use crate::flowd_layout::{FlowdLayout, XdgEnv, NO_USER_LAYOUT_REFUSAL};
+
 // --- Resolution ---
 
 /// The resolved view every consumer reads: one value per key, each stamped
@@ -1178,7 +1179,7 @@ impl Default for Config {
             log_retention_days: Resolved::default_of(0),
             log_grep_horizon_days: Resolved::default_of(default_grep_horizon_days()),
             log_compress_beyond_horizon: Resolved::default_of(false),
-            flowd_socket: Resolved::default_of(PathBuf::from(DEFAULT_FLOWD_SOCKET)),
+            flowd_socket: Resolved::default_of(PathBuf::new()),
             flowd_endpoint: Resolved::default_of(DEFAULT_FLOWD_ENDPOINT.to_string()),
             flowd_installation: Resolved::default_of(DEFAULT_FLOWD_INSTALLATION.to_string()),
             flowd_trust_file: Resolved::default_of(None),
@@ -1476,6 +1477,11 @@ pub fn resolve_from_process(flags: &Overrides) -> Result<Config, String> {
     if !config.node_key_path.is_set() {
         if let Some(dir) = global_path.as_deref().and_then(Path::parent) {
             config.node_key_path.value = dir.join(DEFAULT_NODE_KEY_NAME);
+        }
+    }
+    if !config.flowd_socket.is_set() {
+        if let Some(layout) = FlowdLayout::user_from_process() {
+            config.flowd_socket.value = layout.socket;
         }
     }
     if !config.state_dir.is_set() {
@@ -1984,4 +1990,9 @@ where
 #[cfg(test)]
 mod tests {
     include!("config_tests/resolution.rs");
+}
+
+#[cfg(test)]
+mod flowd_layout_tests {
+    include!("config_tests/flowd_layout.rs");
 }

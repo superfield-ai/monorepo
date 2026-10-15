@@ -263,7 +263,7 @@ fn spawn_inputs(binary: Option<PathBuf>, config_path: PathBuf, poll_secs: u64) -
         binary,
         profile: None,
         endpoint: None,
-        config_path,
+        config_path: Ok(config_path),
         poll_timeout: Duration::from_secs(poll_secs),
     }
 }

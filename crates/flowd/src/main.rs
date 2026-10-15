@@ -10,7 +10,13 @@ use forge_flowd::server::{self, ServerRoots};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
+/// With no `--config`, flowd reads the same-user config
+/// (`$XDG_CONFIG_HOME/flowd/config.yaml`, `flowd-xdg-default-paths`). The
+/// system config is reached only by naming it with `--config`. With no
+/// `HOME` or XDG directory there is no default, and flowd refuses by name.
+fn default_config_path() -> Result<PathBuf, String> {
+    forge_core::config::FlowdLayout::user_from_process_or_refuse().map(|l| l.config)
+}
 
 fn main() -> ExitCode {
     let startup_start = std::time::Instant::now();
@@ -77,13 +83,22 @@ fn main() -> ExitCode {
         println!("       flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
         println!();
         println!("Options:");
-        println!("      --config <path>  Config file to load [default: {DEFAULT_CONFIG_PATH}]");
+        println!(
+            "      --config <path>  Config file to load [default: {}]",
+            default_config_path().map_or_else(|e| e, |p| p.display().to_string())
+        );
         println!("  -V, --version        Print version");
         println!("  -h, --help           Print help");
         return ExitCode::SUCCESS;
     }
 
-    let config_path = parse_config_path(args.into_iter());
+    let config_path = match parse_config_path(args.into_iter()) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // policy.yaml is config.yaml's sibling — see
     // `forge_flowd::selfcheck`'s doc comment on why this is derived rather
@@ -91,7 +106,7 @@ fn main() -> ExitCode {
     let policy_path = config_path
         .parent()
         .map(|dir| dir.join("policy.yaml"))
-        .unwrap_or_else(|| PathBuf::from("/etc/flowd/policy.yaml"));
+        .unwrap_or_else(|| config_path.with_file_name("policy.yaml"));
 
     // The self-check's path table needs cache_root/log_root, which live in
     // config.yaml — so config.yaml must parse before the table can even be
@@ -125,7 +140,7 @@ fn main() -> ExitCode {
         .run_root
         .parent()
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/run/flowd"));
+        .unwrap_or_else(|| config.socket.with_file_name(""));
     forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
 
     let entries = match real_paths(
@@ -209,7 +224,10 @@ fn main() -> ExitCode {
     let durable_dir = config
         .durable_root
         .clone()
-        .unwrap_or_else(|| PathBuf::from("/var/lib/flowd/durable"));
+        .or_else(|| forge_flowd::config::default_layout().map(|l| l.durable_root))
+        // `load_flowd_config` already refused a config that left a root unset
+        // with no user layout to default it from.
+        .unwrap_or_default();
 
     if durable_dir.starts_with(&config.run_root) || config.run_root.starts_with(&durable_dir) {
         eprintln!(
@@ -910,7 +928,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `flowd --config <path>`; defaults to `/etc/flowd/config.yaml`. No other
+/// `flowd --config <path>`; defaults to the same-user config
+/// (`$XDG_CONFIG_HOME/flowd/config.yaml`). No other
 /// flags — a socket-path override belongs to config.yaml, not the CLI
 /// (criterion 2's "configuration, not a constant" applies to flowd's own
 /// side too).
@@ -923,7 +942,13 @@ fn bootstrap_command(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let rest = &args[1..];
-    let config_path = parse_config_path(rest.iter().cloned());
+    let config_path = match parse_config_path(rest.iter().cloned()) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("flowd: bootstrap: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let out = rest
         .iter()
         .position(|a| a == "--out")
@@ -960,7 +985,13 @@ fn grants_command(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let rest = &args[1..];
-    let config_path = parse_config_path(rest.iter().cloned());
+    let config_path = match parse_config_path(rest.iter().cloned()) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("flowd: cannot read config: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let token = rest
         .iter()
         .position(|a| a == "--session-token")
@@ -1019,18 +1050,18 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "--help" || a == "-h")
 }
 
-fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
+fn parse_config_path(args: impl Iterator<Item = String>) -> Result<PathBuf, String> {
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if arg == "--config" {
             if let Some(path) = args.next() {
-                return PathBuf::from(path);
+                return Ok(PathBuf::from(path));
             }
         } else if let Some(path) = arg.strip_prefix("--config=") {
-            return PathBuf::from(path);
+            return Ok(PathBuf::from(path));
         }
     }
-    PathBuf::from(DEFAULT_CONFIG_PATH)
+    default_config_path()
 }
 
 /// Opt-in revocation listener: nothing is opened unless `revocation_listen`
@@ -1095,9 +1126,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_the_standard_config_path() {
-        let path = parse_config_path(std::iter::empty());
-        assert_eq!(path, PathBuf::from(DEFAULT_CONFIG_PATH));
+    fn defaults_to_the_same_user_config_path() {
+        let path = parse_config_path(std::iter::empty()).unwrap();
+        let user = forge_core::config::FlowdLayout::user_from_process().unwrap();
+        assert_eq!(path, user.config);
+        assert_ne!(path, forge_core::config::FlowdLayout::system().config);
     }
 
     #[test]
@@ -1108,7 +1141,8 @@ mod tests {
                 "/scratch/etc/flowd/config.yaml".to_string(),
             ]
             .into_iter(),
-        );
+        )
+        .unwrap();
         assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
     }
 
@@ -1116,7 +1150,8 @@ mod tests {
     fn accepts_equals_form_config_flag() {
         let path = parse_config_path(
             vec!["--config=/scratch/etc/flowd/config.yaml".to_string()].into_iter(),
-        );
+        )
+        .unwrap();
         assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
     }
 }

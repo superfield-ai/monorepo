@@ -343,6 +343,23 @@ Not replaced: the older per-step `flowd watchdog --record <path>` supervisor (`W
 
 ## 5. Configuration
 
+### 5.0 Default paths: the same-user layout (`flowd-xdg-default-paths`)
+
+flowd runs as the invoking user by default; root is an explicit opt-in. With no `--config`, flowd, `forgectl` and lazy-spawn all resolve the same XDG layout (`forge_core::config::FlowdLayout::user`). An XDG variable counts only when set, non-empty and absolute; otherwise the spec default applies.
+
+| What | Default |
+|---|---|
+| `config.yaml`, `policy.yaml` | `$XDG_CONFIG_HOME/flowd/` (`~/.config/flowd/`) |
+| `socket` | `$XDG_RUNTIME_DIR/flowd/flowd.sock` |
+| `run_root` | `$XDG_RUNTIME_DIR/flowd/runs` |
+| `cache_root` | `$XDG_CACHE_HOME/flowd` (`~/.cache/flowd`) |
+| `log_root` | `$XDG_STATE_HOME/flowd/log` (`~/.local/state/flowd/log`) |
+| `repos_root`, `context_root`, `durable_root` | `$XDG_STATE_HOME/flowd/{repos,context,durable}` |
+
+With no `XDG_RUNTIME_DIR` (the spec names no default for it), the socket and run records fall back to `$XDG_STATE_HOME/flowd/run/`, so nothing leaves `HOME`. `forgectl`'s `flowd.socket` defaults to the same socket. Lazy-spawn passes `$FLOWD_CONFIG` when set, else the user `config.yaml`, whether or not it exists; it never falls back to the system config.
+
+The system tree shown in §5.1, §5.2 and §9 is the **protected** install profile's layout and is reached only explicitly: pass `--config` at the system `config.yaml` (and `FLOWD_CONFIG` for lazy-spawn clients). A config that declares `profile: protected` fills every root it leaves unset from the system tree instead of the user layout. A process with no absolute `HOME` and no XDG variables has no user tree. flowd, `flowd grants`, `flowd bootstrap` and lazy-spawn then refuse by name ("no HOME or XDG directories to put flowd's files under; pass --config <file> (or set FLOWD_CONFIG)"), as does loading any config that leaves a root unset. They never fall back to the system tree. The `forgectl` client socket stays unset rather than defaulting to the system socket.
+
 ### 5.1 `/etc/flowd/config.yaml`
 
 ```yaml
