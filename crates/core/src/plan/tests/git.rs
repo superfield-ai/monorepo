@@ -56,28 +56,6 @@
         assert_eq!(spawn_count(), before);
     }
 
-    /// The repository variables this test sets, removed again however the
-    /// test ends.
-    struct InheritedEnv([&'static str; 3]);
-
-    impl InheritedEnv {
-        fn set(pairs: [(&'static str, std::path::PathBuf); 3]) -> Self {
-            let names = pairs.each_ref().map(|(name, _)| *name);
-            for (name, value) in pairs {
-                std::env::set_var(name, value);
-            }
-            InheritedEnv(names)
-        }
-    }
-
-    impl Drop for InheritedEnv {
-        fn drop(&mut self) {
-            for name in self.0 {
-                std::env::remove_var(name);
-            }
-        }
-    }
-
     /// `-C <dir>` is not enough on its own, and the environment that proves it
     /// is the one a git hook hands us.
     ///
@@ -95,6 +73,21 @@
     /// other call in this module implicitly asks.
     #[test]
     fn an_inherited_git_dir_cannot_redirect_a_call() {
+        const TEST: &str = "plan::git::tests::an_inherited_git_dir_cannot_redirect_a_call";
+        const AIMED_AT: &str = "FORGECTL_TEST_AIMED_AT";
+        // Child mode: the call, under the inherited environment the parent
+        // gave this process alone, and the assertion on what it answered.
+        if crate::test_home::is_rerun_of(TEST) {
+            let aimed_at =
+                PathBuf::from(std::env::var_os(AIMED_AT).expect("the parent names the repo"));
+            let answered = output(&aimed_at, &["rev-parse", "--absolute-git-dir"])
+                .expect("rev-parse must work in a repository");
+            assert!(
+                answered.starts_with(aimed_at.to_str().unwrap()),
+                "`-C` was overridden by the inherited environment: {answered}"
+            );
+            return;
+        }
         let _guard = crate::plan::test_support::lock_process_env();
         let root =
             { sweep_dead_scratch_dirs_2fee9c72(); std::env::temp_dir() }.join(format!("forgectl-plan-git-shim-env-{}", std::process::id()));
@@ -106,25 +99,21 @@
             output(dir, &["init", "-q", "."]).unwrap();
         }
 
-        // Removed on the way out by a guard rather than by the three lines
-        // that used to follow the call, because these are *process*-global and
-        // a panic between setting and unsetting them leaks them into every
-        // later git in the run — including the ones that build fixtures for
-        // other tests, which would then be built in the repository named here
-        // instead of the one they name. The mutex above stops two tests
-        // overlapping; only this stops one test poisoning the rest.
-        let planted = InheritedEnv::set([
-            ("GIT_DIR", inherited.join(".git")),
-            ("GIT_WORK_TREE", inherited.clone()),
-            ("GIT_INDEX_FILE", inherited.join(".git/index")),
-        ]);
-        let answered = output(&aimed_at, &["rev-parse", "--absolute-git-dir"]);
-        drop(planted);
-
-        let answered = answered.expect("rev-parse must work in a repository");
-        assert!(
-            answered.starts_with(aimed_at.to_str().unwrap()),
-            "`-C` was overridden by the inherited environment: {answered}"
+        // `tests-never-mutate-process-env`: the variables go to a child
+        // copy of this test through `Command::env`. They used to be set on
+        // this process, where every other test thread's git — including the
+        // ones building other tests' fixtures — read them while they were.
+        let git_dir = inherited.join(".git");
+        let index = inherited.join(".git/index");
+        crate::test_home::rerun_with_env(
+            TEST,
+            &[
+                ("GIT_DIR", Some(git_dir.as_os_str())),
+                ("GIT_WORK_TREE", Some(inherited.as_os_str())),
+                ("GIT_INDEX_FILE", Some(index.as_os_str())),
+                (AIMED_AT, Some(aimed_at.as_os_str())),
+            ],
+            None,
         );
 
         let _ = std::fs::remove_dir_all(&root);

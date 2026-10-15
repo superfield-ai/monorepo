@@ -17,54 +17,19 @@ use forge_core::FlowExpect;
         crate::test_flowd::start_with_no_grants()
     }
 
-    /// `flowd-lazy-spawn`: `crate::lazy_spawn::ensure_flowd_reachable` now
-    /// runs before every `bound::run_step`/`refuse_if_unreachable` call this
-    /// crate makes, including from tests that build a deliberately
-    /// unreachable socket path on purpose (below). Without this guard, such
-    /// a test would resolve and spawn whatever real `flowd` this host has
-    /// installed off `$PATH` (or a `$FLOWD_BIN` left over from another
-    /// test/session) as a side effect of running a unit test — harmless on
-    /// a host where that binary's self-check happens to fail fast for an
-    /// unrelated reason (as it does on the host this feature was developed
-    /// on: `/etc/flowd/config.yaml` is unreadable to this uid), but not a
-    /// property any test here should depend on. Mirrors
-    /// `crates/ci/tests/lazy_spawn.rs`'s own `blank_flowd_bin_and_path`.
-    struct EnvGuard {
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl EnvGuard {
-        fn blank_flowd_bin_and_path() -> Self {
-            // `concurrent-ci-runs-killed-together`: set, not unset. An unset
-            // FLOWD_BIN let `resolve_flowd_binary` fall through to this
-            // repository's own target/release/flowd, and the test spawned a
-            // real daemon on the real run_root.
-            let vars: &[(&str, Option<&str>)] = &[
-                ("FLOWD_BIN", Some("/nonexistent/forge-ci-tests/flowd")),
-                ("PATH", Some("/usr/bin:/bin")),
-            ];
-            let mut saved = Vec::new();
-            for (key, value) in vars {
-                saved.push((*key, std::env::var_os(key)));
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-            EnvGuard { saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.saved.drain(..) {
-                match value {
-                    Some(v) => std::env::set_var(key, v),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
+    // `flowd-lazy-spawn`: `crate::lazy_spawn::ensure_flowd_reachable` now
+    // runs before every `bound::run_step`/`refuse_if_unreachable` call this
+    // crate makes, including from tests that build a deliberately
+    // unreachable socket path on purpose (below). Without a guard, such a
+    // test could resolve and spawn whatever real `flowd` this host has.
+    //
+    // `concurrent-ci-runs-killed-together`: an explicit `FLOWD_BIN` that is
+    // unusable resolves to no binary at all, `$PATH` and the repo-root
+    // release build included. `tests-never-mutate-process-env`: so it is set
+    // once for this whole test binary before `main`, rather than swapped in
+    // and out around one test with `std::env::set_var` while other threads
+    // read the environment.
+    forge_core::pre_main_env!("FLOWD_BIN" => "/nonexistent/forge-ci-tests/flowd");
 
     fn scratch(name: &str) -> PathBuf {
         let dir = { sweep_dead_scratch_dirs_86384463(); std::env::temp_dir() }.join(format!(
@@ -181,7 +146,10 @@ use forge_core::FlowExpect;
     /// unconfined and not a panic.
     #[test]
     fn a_confined_step_is_refused_by_name_when_flowd_is_unreachable() {
-        let _env = EnvGuard::blank_flowd_bin_and_path();
+        assert_eq!(
+            std::env::var("FLOWD_BIN").as_deref(),
+            Ok("/nonexistent/forge-ci-tests/flowd")
+        );
         let mut step = run_step("fetch", &["true"]);
         step.container = Some("alpine:3".to_string());
         let socket = crate::test_flowd::unreachable_socket();

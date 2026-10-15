@@ -606,6 +606,7 @@ dependencies = [
  "forge-core",
  "forge-flowd-protocol",
  "prost",
+ "prost-build",
  "serde_json",
  "tokio",
  "tokio-stream",

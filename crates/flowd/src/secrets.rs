@@ -389,6 +389,13 @@ fn sweep_dead_scratch_dirs_14c0f7e3() {
 mod tests {
     use super::*;
 
+    // `tests-never-mutate-process-env`: the env-sourced secrets these tests
+    // resolve, set before any test thread starts rather than by the tests.
+    forge_core::pre_main_env!(
+        "FLOWD_SECRETS_TEST_ENV_TOKEN" => "env-value",
+        "FLOWD_SECRETS_TEST_EXPIRY_TOKEN" => "v",
+    );
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = {
             sweep_dead_scratch_dirs_14c0f7e3();
@@ -640,11 +647,6 @@ mod tests {
 
     #[test]
     fn a_granted_secret_resolves_from_an_env_var() {
-        // SAFETY (test-only): no other test in this process reads or writes
-        // this exact name concurrently.
-        unsafe {
-            std::env::set_var("FLOWD_SECRETS_TEST_ENV_TOKEN", "env-value");
-        }
         let grants = vec![SecretGrant {
             name: "npm-token".to_string(),
             step: String::new(),
@@ -656,9 +658,6 @@ mod tests {
         }];
         let resolved = resolve("publish", "ctl", &["npm-token".to_string()], &grants).unwrap();
         assert_eq!(resolved[0].value, "env-value");
-        unsafe {
-            std::env::remove_var("FLOWD_SECRETS_TEST_ENV_TOKEN");
-        }
     }
 
     #[test]
@@ -792,7 +791,6 @@ mod tests {
 
     #[test]
     fn an_unexpired_secret_grant_is_honored_and_an_expired_one_is_refused() {
-        std::env::set_var("FLOWD_SECRETS_TEST_EXPIRY_TOKEN", "v");
         let req = ["npm-token".to_string()];
         let grants = env_grant(Some("2030-01-01T00:00:00Z"));
         let ok = resolve_at("publish", "ctl", &req, &grants, T2030 - 1).unwrap();
@@ -805,7 +803,6 @@ mod tests {
 
     #[test]
     fn a_secret_grant_with_no_expiry_never_expires_and_a_bad_date_fails_closed() {
-        std::env::set_var("FLOWD_SECRETS_TEST_EXPIRY_TOKEN", "v");
         let req = ["npm-token".to_string()];
         assert!(resolve_at("publish", "ctl", &req, &env_grant(None), u64::MAX / 2).is_ok());
         assert!(resolve_at("publish", "ctl", &req, &env_grant(Some("later")), 0).is_err());

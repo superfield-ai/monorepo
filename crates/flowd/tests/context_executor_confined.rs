@@ -7,6 +7,9 @@
 // `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
 // before any test thread starts; see `forge_core::test_home`.
 forge_core::scratch_home_ctor!();
+// `tests-never-mutate-process-env`: the ambient variable that must not be
+// forwarded, in this process's environment from before any test thread.
+forge_core::pre_main_env!("CTX_EXEC_AMBIENT_SECRET" => "ambient-value");
 
 use flowd_authority::context_ops::executor::*;
 use flowd_authority::context_ops::*;
@@ -291,8 +294,12 @@ fn only_granted_credentials_reach_the_environment_and_never_the_retained_output(
     if !have_image() {
         return;
     }
-    // A variable in this process's environment must not be forwarded.
-    std::env::set_var("CTX_EXEC_AMBIENT_SECRET", "ambient-value");
+    // A variable in this process's environment must not be forwarded; it is
+    // set before main by `pre_main_env!`.
+    assert_eq!(
+        std::env::var("CTX_EXEC_AMBIENT_SECRET").as_deref(),
+        Ok("ambient-value")
+    );
     let b = Bench::new("env");
     let mut grants = Grants::default();
     grants

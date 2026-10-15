@@ -29,6 +29,9 @@ use std::process::Command;
 #[link_section = ".init_array"]
 static SCRATCH_HOME_CTOR: extern "C" fn() = scratch_home_ctor;
 
+// `tests-never-mutate-process-env`: allowed past the `clippy.toml` ban on
+// `std::env::set_var` because it runs before `main`, before any thread exists.
+#[allow(clippy::disallowed_methods)]
 extern "C" fn scratch_home_ctor() {
     let real = std::env::var_os("FORGECTL_TEST_REAL_HOME").or_else(|| std::env::var_os("HOME"));
     let Some(real) = real else {

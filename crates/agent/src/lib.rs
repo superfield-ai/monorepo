@@ -496,6 +496,10 @@ mod tests {
     use super::*;
     use forge_core::RegisteredVendor;
 
+    // `tests-never-mutate-process-env`: the key a login-profile vendor must
+    // never see, in this process's environment from before any test thread.
+    forge_core::pre_main_env!("ANTHROPIC_API_KEY" => "sk-should-not-leak");
+
     fn vendor(
         binary: &str,
         args: &[&str],
@@ -563,7 +567,10 @@ mod tests {
         let bin = dir.join("fake-claude");
         std::fs::write(&bin, "#!/bin/sh\necho \"key=[$ANTHROPIC_API_KEY]\"\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var("ANTHROPIC_API_KEY", "sk-should-not-leak");
+        assert_eq!(
+            std::env::var("ANTHROPIC_API_KEY").as_deref(),
+            Ok("sk-should-not-leak")
+        );
         let mut v = vendor(
             bin.to_str().unwrap(),
             &[],
@@ -574,7 +581,6 @@ mod tests {
         let with_profile = invoke(&v, "", &InvokeOptions::default()).unwrap();
         v.id = "no-profile-vendor".to_string();
         let without = invoke(&v, "", &InvokeOptions::default()).unwrap();
-        std::env::remove_var("ANTHROPIC_API_KEY");
         assert_eq!(with_profile.reply, "key=[]");
         assert!(without.reply.contains("sk-should-not-leak"));
     }

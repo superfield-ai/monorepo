@@ -679,7 +679,23 @@
     /// race a concurrently running test in this binary.
     #[test]
     fn sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set() {
+        const TEST: &str =
+            "tests::sync_all_returns_the_same_ci_verdict_with_or_without_forgectl_agent_set";
         if skip_without_docker() {
+            return;
+        }
+        // `tests-never-mutate-process-env`: the caller's `FORGECTL_AGENT` is
+        // set (and removed) on a child copy of this test through
+        // `Command::env`, never with `std::env::set_var` on this process
+        // while other test threads read its environment. Each child runs
+        // `run_ci` once and asserts PASS; the parent requires both to pass.
+        if !forge_core::test_home::is_rerun_of(TEST) {
+            forge_core::test_home::rerun_with_env(
+                TEST,
+                &[("FORGECTL_AGENT", Some("ultracode-wave-x".as_ref()))],
+                None,
+            );
+            forge_core::test_home::rerun_with_env(TEST, &[("FORGECTL_AGENT", None)], None);
             return;
         }
         let _guard = lock_cwd();
@@ -693,21 +709,15 @@
         // command, two verdicts" bug in one line.
         set_ci_command(&mut db, "test -z \"$FORGECTL_AGENT\"");
 
-        // SAFETY (of the test, not the language): serialized with every other
-        // test in this module via `_guard`, so no other test observes this
-        // process's environment while it is set.
-        std::env::set_var("FORGECTL_AGENT", "ultracode-wave-x");
-        let with_agent = run_ci(&mut db, "x").unwrap();
-        std::env::remove_var("FORGECTL_AGENT");
-        let without_agent = run_ci(&mut db, "x").unwrap();
+        let agent = std::env::var("FORGECTL_AGENT").ok();
+        let verdict = run_ci(&mut db, "x").unwrap();
         std::env::set_current_dir(&previous).unwrap();
 
         assert!(
-            with_agent.contains("ci=PASS"),
-            "FORGECTL_AGENT in the caller's shell leaked into the confined command: {}",
-            with_agent
+            verdict.contains("ci=PASS"),
+            "FORGECTL_AGENT={agent:?} in the caller's shell changed the confined command's verdict: {}",
+            verdict
         );
-        assert!(without_agent.contains("ci=PASS"), "got: {}", without_agent);
 
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

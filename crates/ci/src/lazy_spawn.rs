@@ -37,7 +37,7 @@
 //! stay in `forge-core` — neither one is the kind of I/O the architectural
 //! boundary is about.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -86,12 +86,29 @@ pub struct SpawnInputs {
 impl SpawnInputs {
     /// Read the inputs from the process environment, as the CLI does.
     pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var_os(key))
+    }
+
+    /// The same resolution as [`SpawnInputs::from_env`], reading each
+    /// variable through `lookup` instead of the process environment
+    /// (`tests-never-mutate-process-env`: a test overlays the variables it
+    /// cares about rather than calling `std::env::set_var`, which is
+    /// undefined behaviour once the harness has started its threads).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let text = |key: &str| lookup(key).and_then(|v| v.into_string().ok());
         SpawnInputs {
-            binary: resolve_flowd_binary_from_env(),
-            profile: std::env::var("FLOWD_PROFILE").ok(),
-            endpoint: std::env::var("FLOWD_ENDPOINT").ok(),
-            config_path: resolve_flowd_config_path_from_env(),
-            poll_timeout: spawn_poll_timeout_from_env(),
+            binary: resolve_flowd_binary_from(
+                lookup("FLOWD_BIN").as_deref(),
+                lookup("PATH").as_deref(),
+            ),
+            profile: text("FLOWD_PROFILE"),
+            endpoint: text("FLOWD_ENDPOINT"),
+            config_path: resolve_flowd_config_path(
+                lookup("FLOWD_CONFIG").as_deref(),
+                lookup("XDG_CONFIG_HOME").as_deref(),
+                lookup("HOME").as_deref(),
+            ),
+            poll_timeout: spawn_poll_timeout(text("FLOWD_SPAWN_TIMEOUT_SECS").as_deref()),
         }
     }
 }
@@ -234,11 +251,8 @@ fn poll_until_reachable(socket_path: &Path, timeout: Duration) -> bool {
 /// `daemon.md` §4's full fixed-refusal timeout). Configurable via
 /// `$FLOWD_SPAWN_TIMEOUT_SECS` — a few seconds is reasonable for a `--release`
 /// binary starting cold; unset defaults to 5.
-fn spawn_poll_timeout_from_env() -> Duration {
-    let secs = std::env::var("FLOWD_SPAWN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(5);
+fn spawn_poll_timeout(value: Option<&str>) -> Duration {
+    let secs = value.and_then(|s| s.parse::<u64>().ok()).unwrap_or(5);
     Duration::from_secs(secs)
 }
 
@@ -335,15 +349,12 @@ fn spawn_flowd_detached(binary: &Path, config_path: &Path) -> std::io::Result<()
         .map(|_child| ())
 }
 
-fn resolve_flowd_binary_from_env() -> Option<PathBuf> {
-    let flowd_bin = std::env::var_os("FLOWD_BIN").map(PathBuf::from);
+fn resolve_flowd_binary_from(
+    flowd_bin: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
     let root = git_repo_root();
-    let path_var = std::env::var_os("PATH");
-    forge_core::bound::resolve_flowd_binary(
-        flowd_bin.as_deref(),
-        root.as_deref(),
-        path_var.as_deref(),
-    )
+    forge_core::bound::resolve_flowd_binary(flowd_bin.map(Path::new), root.as_deref(), path_var)
 }
 
 /// `git rev-parse --show-toplevel` from the current directory — the same
@@ -383,18 +394,9 @@ fn git_repo_root() -> Option<PathBuf> {
 /// `--config` reads, so a spawned daemon and its client agree by
 /// construction. The system config is never a fallback: a protected install
 /// names it through `$FLOWD_CONFIG`. With no `HOME` or XDG directory at all
-/// there is no default, and the spawn is refused by name.
-fn resolve_flowd_config_path_from_env() -> Result<PathBuf, String> {
-    resolve_flowd_config_path(
-        std::env::var_os("FLOWD_CONFIG").as_deref(),
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-}
-
-/// The pure decision behind [`resolve_flowd_config_path_from_env`], with the
-/// environment reads passed in — process environment is global mutable
-/// state and untestable in a parallel suite.
+/// there is no default, and the spawn is refused by name. The environment
+/// reads are passed in: process environment is global mutable state and
+/// untestable in a parallel suite.
 fn resolve_flowd_config_path(
     flowd_config: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
