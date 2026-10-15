@@ -1,3 +1,8 @@
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 
 use forge_core::{CacheMount, GateVerdict, SandboxConfig};

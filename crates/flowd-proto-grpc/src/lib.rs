@@ -1,6 +1,11 @@
 //! gRPC server and protocol implementation for flowd v2.
 #![allow(clippy::result_large_err)]
 
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 pub mod pb {
     include!("pb/flowd.v2.rs");
     include!("pb/services.rs");

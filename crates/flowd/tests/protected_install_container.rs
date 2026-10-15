@@ -13,6 +13,10 @@
 //! hardening flags, and push over real ssh (the image has no sshd; the
 //! protected destination is a bare repository owned by `flowd`).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 mod protected_install_support;
 
 use forge_flowd_client::{

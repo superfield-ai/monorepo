@@ -4,6 +4,10 @@
 //! credentials are redacted from what leaves it. Skipped where Docker or the
 //! `alpine:3` image is missing.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::context_ops::executor::*;
 use flowd_authority::context_ops::*;
 use forge_flow_model::types::StepConclusion;

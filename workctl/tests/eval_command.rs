@@ -1,6 +1,10 @@
 //! `workctl eval` end to end, through the real binary. Fake executor only: no
 //! model, no network, no plan store. Every path is a scratch directory.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

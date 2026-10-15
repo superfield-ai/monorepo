@@ -8,6 +8,10 @@
 //! `profile: protected` written into its config, refuses to start before it
 //! ever reaches docker — the self-check and qualification both run first.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

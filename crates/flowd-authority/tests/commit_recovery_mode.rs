@@ -2,6 +2,10 @@
 //! is ambiguous. The store refuses all admissions until a reopen reconciles
 //! the record exactly once.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::durable::{
     arm_fault, disarm_faults, AdmissionRecord, DurableError, FaultKind, FaultPoint, RecoveryMarker,
     RECOVERY_MARKER_FILE,

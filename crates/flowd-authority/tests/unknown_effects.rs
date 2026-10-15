@@ -2,6 +2,10 @@
 //! unknown, never a failure to retry. The operation is parked with the owning
 //! system named and does not run again until that system reconciles it.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::context_ops::*;
 use forge_flow_model::types::StepConclusion;
 use std::path::PathBuf;

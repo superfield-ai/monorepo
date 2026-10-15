@@ -5,6 +5,11 @@
 //! for what flowd is; this crate's module doc comments say what
 //! `flowd-bound-scaffold` specifically ported/built/deferred.
 
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 pub mod attempt_state;
 pub mod bootstrap;
 pub mod capability;

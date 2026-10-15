@@ -21,3 +21,5 @@ bytes = "1"
 tonic-build = "0.12"
 
 [dev-dependencies]
+# `workctl-flowd-tests-never-touch-real-home`: the scratch-HOME test constructor.
+forge-core = { path = "../core" }

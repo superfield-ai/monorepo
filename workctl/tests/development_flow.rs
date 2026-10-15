@@ -9,6 +9,10 @@
 //! A dry run spawns no agent and claims nothing, so none of this needs Docker
 //! or a live vendor; it runs in plain `cargo test --workspace`.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

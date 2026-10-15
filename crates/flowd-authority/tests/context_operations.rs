@@ -4,6 +4,10 @@
 //! separate capacity pools, the §7.2 state machine, and recovery that never
 //! invents an output.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use flowd_authority::context_ops::*;
 use flowd_authority::durable::{arm_fault, disarm_faults, Boundary, FaultKind};
 use forge_flow_model::types::StepConclusion;

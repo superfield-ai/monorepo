@@ -1,6 +1,10 @@
 //! `adopt-merged-external-evidence`: `GateAction::AdoptMerged` crosses the
 //! gRPC boundary as its own enum value rather than decaying to another action.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_flowd_proto_grpc::pb;
 use forge_flowd_protocol::GateAction;
 

@@ -75,7 +75,7 @@ impl FlowdLayout {
         let runtime_dir = xdg_dir(env.runtime_dir)
             .map(|dir| dir.join("flowd"))
             .unwrap_or_else(|| state_dir.join("run"));
-        Some(Self {
+        let layout = Self {
             config: config_dir.join("config.yaml"),
             policy: config_dir.join("policy.yaml"),
             socket: runtime_dir.join("flowd.sock"),
@@ -85,7 +85,23 @@ impl FlowdLayout {
             repos_root: state_dir.join("repos"),
             context_root: state_dir.join("context"),
             durable_root: state_dir.join("durable"),
-        })
+        };
+        // `workctl-flowd-tests-never-touch-real-home`: under a test run, a
+        // layout that reaches the operator's live flowd tree panics here, in
+        // the test process and in any flowd it spawned.
+        for path in [
+            &layout.config,
+            &layout.policy,
+            &layout.socket,
+            &layout.run_root,
+            &layout.log_root,
+            &layout.repos_root,
+            &layout.context_root,
+            &layout.durable_root,
+        ] {
+            crate::test_home::guard_path(path);
+        }
+        Some(layout)
     }
 
     /// The system tree of a `protected` install (`docs/technical/daemon.md`
