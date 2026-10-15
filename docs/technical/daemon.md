@@ -401,6 +401,9 @@ capability_grants:
 # step that is granted network; a boolean grant with no matching entry
 # refuses through the same missing-grant path as an ungranted secret.
 network_grants:
+  # `project:` (optional, ci-docker-test-lane), as on capability_grants: an
+  # entry naming a project applies only to that project's runs, and another
+  # project's run of the same step is refused by name. Absent = every project.
   - step: ""
     # proxy: omit this to use flowd's own self-provisioned proxy (the
     # default, and the only path that needs no host setup at all — flowd

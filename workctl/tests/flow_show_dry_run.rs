@@ -70,6 +70,7 @@ impl ScratchFlowd {
             // required too, or the "granted" step would refuse on a missing
             // `network_grants` entry instead of proving a real grant.
             network_grants: vec![forge_flowd::network::NetworkGrant {
+                project: String::new(),
                 step: "granted".to_string(),
                 proxy: Some(String::new()),
                 allow: vec![],

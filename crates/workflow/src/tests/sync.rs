@@ -23,6 +23,7 @@
                 matches!(g.capability, forge_flowd::capability::ContainerCapability::Network)
             })
             .map(|g| forge_flowd::network::NetworkGrant {
+                project: String::new(),
                 step: g.step.clone(),
                 // `Some("")`, not `None` — `NetworkGrant::proxy` is now
                 // optional (`flowd-network-egress-self-provisioned`), where

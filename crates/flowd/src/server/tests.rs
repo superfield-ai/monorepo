@@ -212,6 +212,7 @@ fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_ne
     }];
     let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
     let network_grant = NetworkGrant {
+        project: String::new(),
         step: String::new(),
         proxy: Some("http://forgectl-egress-proxy:3128".to_string()),
         allow: vec!["index.crates.io".to_string()],
@@ -384,6 +385,7 @@ fn a_capability_with_no_container_is_refused() {
             expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
@@ -480,6 +482,7 @@ fn regression_a_granted_capability_with_no_confining_container_still_refuses() {
             expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
@@ -672,6 +675,7 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
     let with_grant = node_grants_with_network(
         capability_grants,
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://example-proxy.invalid:3128".to_string()),
             allow: vec![],
@@ -736,6 +740,7 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
             expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some(format!("http://{proxy_name}:8080")),
             allow: vec![],
@@ -922,6 +927,7 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
         expires_at: None,
     }];
     let network_grants = vec![NetworkGrant {
+        project: String::new(),
         step: String::new(),
         proxy: Some("http://proxy:3128".to_string()),
         allow: vec![],
@@ -1379,6 +1385,7 @@ fn a_granted_dry_run_request_answers_would_run_with_the_built_sandbox() {
             expires_at: None,
         }],
         vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],

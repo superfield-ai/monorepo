@@ -29,6 +29,7 @@ fn fx(source_exists: bool) -> Fx {
             expires_at: None,
         }],
         network_grants: vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],

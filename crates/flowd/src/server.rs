@@ -746,7 +746,11 @@ fn resolve_run_step_for(
     // ungranted capability, never reaching as far as "is there a container
     // to grant it in at all".
     let network_grant = if granted.network() {
-        match network::resolve(&request.step_id, &grants.network_grants) {
+        match network::resolve_for_project(
+            &request.step_id,
+            &request.project,
+            &grants.network_grants,
+        ) {
             Ok(grant) => Some(grant),
             Err(reason) => return RunStepResponse::Refused { reason, fix: None },
         }

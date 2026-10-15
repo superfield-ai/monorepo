@@ -41,6 +41,7 @@ fn wiring(runner: Arc<dyn CommandRunner>) -> Arc<EgressWiring> {
 
 fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
     NetworkGrant {
+        project: String::new(),
         step: step.to_string(),
         proxy: None,
         allow: allow.iter().map(|s| s.to_string()).collect(),
