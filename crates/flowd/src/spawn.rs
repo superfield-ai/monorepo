@@ -891,7 +891,16 @@ mod tests {
             session_token: None,
         };
         let me = Command::new("id").arg("-u").output().unwrap();
-        let expected_uid = if String::from_utf8_lossy(&me.stdout).trim() == "0" {
+        // Inside a `docker_api` job (ctl's CI lane) every child runs as the
+        // proxy's isolated uid, 65534. The workspace is opened to it here as
+        // the leaf-per-bind ACL will open it in the lane.
+        let child = forge_sandbox::backend::docker_api_child().expect("valid child env");
+        let expected_uid = if let Some((child_uid, _)) = child {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(child_uid, 65534);
+            child_uid
+        } else if String::from_utf8_lossy(&me.stdout).trim() == "0" {
             // ctl's own CI runs as root: a root-owned workspace is refused by
             // name, then handed to `nobody` so the job runs unprivileged.
             let refused = run_step_commands(

@@ -543,3 +543,18 @@ fn refuses_unknown_namespace_mode() {
         "unknown-namespace-mode"
     );
 }
+
+#[test]
+fn refuses_uid_other() {
+    for user in ["1000", "1003:1003", "65534:1000", "1000:65534", "65533"] {
+        let mut b = cli_body();
+        b["User"] = json!(user);
+        assert_eq!(rule_of(&b), "uid-other", "{user}");
+    }
+    for user in ["", "65534", "65534:65534"] {
+        let mut b = cli_body();
+        b["User"] = json!(user);
+        let plan = check_container_create(&b, &scope()).expect(user);
+        assert_eq!(plan.body["User"], "65534:65534", "{user}");
+    }
+}

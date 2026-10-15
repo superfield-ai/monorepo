@@ -251,9 +251,6 @@ pub fn check_container_create(body: &Value, scope: &RunScope) -> Result<CreatePl
             }
             "User" => {
                 check_user(value)?;
-                if !is_empty(value) {
-                    out.insert(key.clone(), value.clone());
-                }
             }
             "Labels" => {
                 check_labels(value)?;
@@ -277,8 +274,10 @@ pub fn check_container_create(body: &Value, scope: &RunScope) -> Result<CreatePl
             why: "every child names an allowlisted image".into(),
         });
     }
-    out.entry("User")
-        .or_insert_with(|| Value::String(format!("{CHILD_UID}:{CHILD_GID}")));
+    out.insert(
+        "User".into(),
+        Value::String(format!("{CHILD_UID}:{CHILD_GID}")),
+    );
     stamp_labels(&mut out, scope);
     if !out.contains_key("HostConfig") {
         let host = check_host_config(&Value::Object(Map::new()), scope, &mut binds)?;
@@ -356,6 +355,13 @@ pub fn check_user(value: &Value) -> Result<(), Refusal> {
         uid_n == 0 || gid.is_some_and(|g| g.parse::<u64>() == Ok(0)),
         || format!("user '{user}'"),
         "a child never runs as root",
+    )?;
+    deny(
+        "uid-other",
+        uid_n != u64::from(CHILD_UID)
+            || gid.is_some_and(|g| g.parse::<u64>() != Ok(u64::from(CHILD_GID))),
+        || format!("user '{user}'"),
+        "every child runs as 65534:65534, an isolated uid that owns nothing on the host",
     )
 }
 

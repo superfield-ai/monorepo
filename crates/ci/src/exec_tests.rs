@@ -632,6 +632,17 @@ use forge_core::FlowExpect;
     /// refused by name; the workspace is then handed to `nobody` (65534) so
     /// the job runs unprivileged. Returns the uid the job must run as.
     fn unprivileged_workspace(dir: &std::path::Path, refused: impl FnOnce() -> String) -> u32 {
+        // Inside a `docker_api` job (ctl's CI lane) every child runs as the
+        // proxy's isolated uid, 65534. The workspace is opened to it here as
+        // the leaf-per-bind ACL will open it in the lane.
+        if let Some((child_uid, _)) =
+            forge_sandbox::backend::docker_api_child().expect("valid child env")
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(child_uid, 65534);
+            return child_uid;
+        }
         let me = std::process::Command::new("id").arg("-u").output().unwrap();
         let me: u32 = String::from_utf8_lossy(&me.stdout).trim().parse().unwrap();
         if me != 0 {
