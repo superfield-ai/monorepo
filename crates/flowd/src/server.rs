@@ -430,6 +430,16 @@ fn bind_run_secrets(
     Ok(())
 }
 
+/// The slot the client says this run holds (`slot_custody::SLOT_CLAIM_KEY`),
+/// read from the request frame beside the `run_step` fields.
+fn slot_claim(frame: &[u8]) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_slice(frame).ok()?;
+    value
+        .get(forge_core::slot_custody::SLOT_CLAIM_KEY)?
+        .as_str()
+        .map(PathBuf::from)
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     grants: &NodeGrants,
@@ -508,10 +518,24 @@ fn handle_connection(
                                 fix: None,
                             })
                         } else {
-                            encode(&resolve_run_step_for(request, grants, roots, uid, pid))
+                            encode(&resolve_run_step_for(
+                                request,
+                                grants,
+                                roots,
+                                uid,
+                                pid,
+                                slot_claim(&frame),
+                            ))
                         }
                     } else {
-                        encode(&resolve_run_step_for(request, grants, roots, uid, pid))
+                        encode(&resolve_run_step_for(
+                            request,
+                            grants,
+                            roots,
+                            uid,
+                            pid,
+                            slot_claim(&frame),
+                        ))
                     }
                 }
                 Err(e) => encode(&RunStepResponse::Error {
@@ -659,7 +683,7 @@ fn resolve_run_step(
     roots: &ServerRoots,
     uid: u32,
 ) -> RunStepResponse {
-    resolve_run_step_for(request, grants, roots, uid, 0)
+    resolve_run_step_for(request, grants, roots, uid, 0, None)
 }
 
 /// [`resolve_run_step`] for a caller whose pid is known: `client_pid` is
@@ -671,6 +695,7 @@ fn resolve_run_step_for(
     roots: &ServerRoots,
     uid: u32,
     client_pid: u32,
+    claim: Option<PathBuf>,
 ) -> RunStepResponse {
     // `ci-run-records-empty-sha`: a project run is recorded in the ledger
     // under its sha, and gate verdicts are read by it, so a request without
@@ -1088,7 +1113,7 @@ fn resolve_run_step_for(
     // `flowd-orphaned-steps-counted`: hold the client's slot from here until
     // this function returns — after the container has exited and the ledger
     // line below is written — whether or not the client is still alive.
-    let custody = crate::step_custody::take_for_client(client_pid, &request);
+    let custody = crate::step_custody::take_for_client(client_pid, claim.as_deref(), &request);
     let spawned = crate::spawn::run_step_commands(
         &request,
         &sandbox,

@@ -57,6 +57,7 @@ impl Drop for Slot {
         // the field is unused. A failure is nothing to report — the file is
         // about to be closed, which releases the lock anyway.
         let _ = self.file.unlock();
+        forge_core::slot_custody::note_released(&self.path);
     }
 }
 
@@ -113,6 +114,7 @@ pub fn acquire_with_reservation(
                 continue;
             }
             Ok(()) => {
+                forge_core::slot_custody::note_held(&path);
                 let mut slot = Slot { index, path, file };
                 // Best effort, and after the lock: the pid is for a human
                 // reading the directory, and a slot that could not be
