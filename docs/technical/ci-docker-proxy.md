@@ -374,6 +374,22 @@ path to host services. A defeat test shows that, from the job and from a
 child, the host's bridge IP and every flowd and proxy host port or socket
 are unreachable.
 
+Measured on docker 29.1.3 (2026-10-15): `--internal` alone is not enough.
+The bridge still gets a gateway address on the host, and a container on it
+reached a test listener bound to `0.0.0.0` through that gateway. So every
+internal network the proxy creates, the run network included, also sets
+`com.docker.network.bridge.gateway_mode_ipv4=isolated`, which leaves the host
+with no address on the bridge, and `EnableIPv6=false`. With both, the job
+and a child reach neither the run gateway, nor the docker0 gateway, nor the
+host's own address, and outside DNS fails
+(`crates/flowd/src/docker_api/run_network_tests.rs`). flowd's and the
+proxy's sockets are host paths that are never mounted, so no container sees
+them.
+
+Residual: a network created under a `network` grant is not internal, and its
+children can reach host ports through its gateway. That grant is already a
+decision to let the run reach the network.
+
 ### Temporary directories
 
 Tests create scratch directories under `std::env::temp_dir()` and bind them

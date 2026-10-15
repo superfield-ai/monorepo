@@ -745,6 +745,10 @@ pub fn check_volume_create(body: &Value, scope: &RunScope) -> Result<Value, Refu
     Ok(Value::Object(out))
 }
 
+/// The bridge driver option that keeps an internal network's gateway off
+/// the host (docker 28 and later).
+pub const ISOLATED_GATEWAY_OPTION: &str = "com.docker.network.bridge.gateway_mode_ipv4";
+
 /// `POST /networks/create`. `internal` is forced unless the run holds a
 /// `network` grant.
 pub fn check_network_create(
@@ -755,7 +759,13 @@ pub fn check_network_create(
     let mut out = Map::new();
     for (key, v) in body.as_object().into_iter().flatten() {
         match key.as_str() {
-            "Name" | "CheckDuplicate" | "EnableIPv6" | "EnableIPv4" => {
+            "EnableIPv6" => deny(
+                "network-option",
+                !is_empty(v),
+                || "network EnableIPv6".into(),
+                "an IPv6 gateway is one more address on the host",
+            )?,
+            "Name" | "CheckDuplicate" | "EnableIPv4" => {
                 out.insert(key.clone(), v.clone());
             }
             "Internal" => {}
@@ -793,6 +803,17 @@ pub fn check_network_create(
     let internal = !egress_granted || body.get("Internal").and_then(Value::as_bool) == Some(true);
     out.insert("Internal".into(), Value::Bool(internal));
     out.insert("Driver".into(), "bridge".into());
+    out.insert("EnableIPv6".into(), Value::Bool(false));
+    if internal {
+        // `--internal` alone still gives the bridge a gateway address on the
+        // host, and a child reaches every host service listening on it
+        // (measured on docker 29.1.3). Isolated gateway mode puts no address
+        // on the host side at all.
+        out.insert(
+            "Options".into(),
+            serde_json::json!({ ISOLATED_GATEWAY_OPTION: "isolated" }),
+        );
+    }
     stamp_labels(&mut out, scope);
     Ok(Value::Object(out))
 }

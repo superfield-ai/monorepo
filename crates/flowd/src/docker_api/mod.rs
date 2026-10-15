@@ -14,6 +14,9 @@ pub mod engine;
 pub mod ownership;
 #[cfg(test)]
 mod ownership_tests;
+pub mod run_network;
+#[cfg(test)]
+mod run_network_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
