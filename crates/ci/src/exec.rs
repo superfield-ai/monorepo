@@ -572,14 +572,14 @@ fn sweep_stopped_cost_containers() {
             let _ = remove_container(&container_id);
         }
     }
-    // And the volumes an older build's `rm -f` left behind: dangling and
-    // docker-labeled anonymous, never a named one. On its own thread so a
+    // And dangling volumes carrying forge's own `forge.owned` label; an
+    // unlabeled volume is somebody else's and is never touched. On its own thread so a
     // backlog never delays the run this call precedes.
     std::thread::spawn(|| {
-        let sweep = forge_sandbox::sweep_dangling_anonymous_volumes();
+        let sweep = forge_sandbox::sweep_dangling_owned_volumes();
         if sweep.removed > 0 {
             eprintln!(
-                "forgectl: removed {} dangling anonymous docker volume(s) ({} bytes)",
+                "forgectl: removed {} dangling flowd-owned docker volume(s) ({} bytes)",
                 sweep.removed, sweep.bytes
             );
         }

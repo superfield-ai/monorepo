@@ -19,10 +19,19 @@
 //!   the path wins, because it counts as cover.
 //! - **Disposal.** [`container_rm_args`] is the one spelling of container
 //!   removal: `rm -f -v`, so a volume that was created anyway goes with the
-//!   container. [`sweep_dangling_anonymous_volumes`] catches the ones an
-//!   older build already left: dangling, *and* carrying docker's own
-//!   `com.docker.volume.anonymous` label — a named volume is somebody's
-//!   data and is never touched.
+//!   container. [`sweep_dangling_owned_volumes`] reclaims the dangling
+//!   volumes that carry [`OWNED_VOLUME_LABEL`] — and nothing else.
+//!
+//! Never delete others' work (`flowd-reconcile-owned-resources-only`). The
+//! sweep used to take every dangling volume docker labeled anonymous, which
+//! on a shared host is other projects' and tools' volumes too (k3s, a
+//! nested dind of somebody else's). Docker's anonymous label says only how
+//! a volume was made, not whose it is. So the sweep now filters on a label
+//! only this workspace writes: a volume it creates carries it
+//! ([`owned_volume_create_args`]), an anonymous one it cannot label is
+//! prevented (above) or removed with its container by `rm -v`, and an
+//! unlabeled volume is never a candidate. There is no `docker volume prune`
+//! anywhere.
 
 use std::path::Path;
 use std::process::Command;
@@ -31,6 +40,46 @@ use std::process::Command;
 /// declaration or a bare `-v /path`. The sweep filters on it so a volume a
 /// person made on purpose, by name, is never a candidate.
 pub const ANONYMOUS_VOLUME_LABEL: &str = "com.docker.volume.anonymous";
+
+/// The label every volume flowd or forgectl CI creates carries, and the only
+/// thing that makes a volume a sweep candidate.
+pub const OWNED_VOLUME_LABEL: &str = "forge.owned";
+
+/// The `docker` argv that creates a volume this workspace owns: it carries
+/// [`OWNED_VOLUME_LABEL`], so a sweep may reclaim it once dangling. Any
+/// code that makes a volume goes through this.
+pub fn owned_volume_create_args(name: &str) -> Vec<String> {
+    vec![
+        "volume".to_string(),
+        "create".to_string(),
+        "--label".to_string(),
+        format!("{OWNED_VOLUME_LABEL}=true"),
+        name.to_string(),
+    ]
+}
+
+/// The `docker volume ls` argv the sweep lists candidates with: dangling
+/// *and* carrying [`OWNED_VOLUME_LABEL`]. `name`, when not empty, narrows
+/// it further to volumes whose name contains it (docker's substring match).
+pub fn owned_volume_ls_args(name: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "volume",
+        "ls",
+        "-q",
+        "--filter",
+        "dangling=true",
+        "--filter",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect();
+    args.push(format!("label={OWNED_VOLUME_LABEL}"));
+    if !name.is_empty() {
+        args.push("--filter".to_string());
+        args.push(format!("name={name}"));
+    }
+    args
+}
 
 /// The `docker` argv that removes a container and its anonymous volumes.
 /// `-v` is the whole point: without it docker keeps the volume, by design.
@@ -154,7 +203,7 @@ fn normalize(path: &str) -> String {
     }
 }
 
-/// What [`sweep_dangling_anonymous_volumes`] did.
+/// What [`sweep_dangling_owned_volumes`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VolumeSweep {
     /// Volumes removed.
@@ -166,20 +215,18 @@ pub struct VolumeSweep {
 }
 
 /// Remove every volume that is dangling (no container references it) *and*
-/// labeled anonymous by docker. Nothing else is a candidate: a named volume,
-/// dangling or not, is left alone, and a volume a running container holds
-/// is not dangling. Silent when docker is absent.
-pub fn sweep_dangling_anonymous_volumes() -> VolumeSweep {
+/// carries [`OWNED_VOLUME_LABEL`]. An unlabeled volume — anonymous or named,
+/// ours by origin or somebody else's — is never a candidate. Silent when
+/// docker is absent.
+pub fn sweep_dangling_owned_volumes() -> VolumeSweep {
+    sweep_dangling_owned_volumes_named("")
+}
+
+/// [`sweep_dangling_owned_volumes`] narrowed to names containing `name`, so
+/// a test can sweep exactly the volumes it planted and nothing on the host.
+pub fn sweep_dangling_owned_volumes_named(name: &str) -> VolumeSweep {
     let listed = Command::new("docker")
-        .args([
-            "volume",
-            "ls",
-            "-q",
-            "--filter",
-            "dangling=true",
-            "--filter",
-            &format!("label={ANONYMOUS_VOLUME_LABEL}"),
-        ])
+        .args(owned_volume_ls_args(name))
         .output();
     let Ok(listed) = listed else {
         return VolumeSweep::default();
@@ -324,11 +371,10 @@ mod tests {
     }
 
     /// The disposal half against a real daemon: a `VOLUME` image run and
-    /// removed through [`container_rm_args`] leaves no volume behind, and
-    /// the sweep removes a dangling anonymous volume while leaving a named
-    /// one. Skipped where this host has no docker.
+    /// removed through [`container_rm_args`] leaves no volume behind.
+    /// Skipped where this host has no docker.
     #[test]
-    fn real_docker_rm_v_disposes_and_sweep_spares_named_volumes() {
+    fn real_docker_rm_v_disposes_the_anonymous_volume() {
         if !crate::docker_available() {
             eprintln!("skipping: no docker on this host");
             return;
@@ -394,40 +440,90 @@ mod tests {
             "rm -f -v must remove the anonymous volume"
         );
 
-        // Sweep: a dangling anonymous volume goes, a dangling named one stays.
-        let created = Command::new("docker")
-            .args(["create", &tag, "true"])
-            .output()
-            .unwrap();
-        let id = String::from_utf8_lossy(&created.stdout).trim().to_string();
-        let dangling = volume_of(&id);
-        assert!(Command::new("docker")
-            .args(["rm", "-f", &id])
-            .status()
-            .unwrap()
-            .success());
-        assert!(
-            volume_exists(&dangling),
-            "plain rm -f leaves it — the bug this test guards"
-        );
-        let named = format!("forge-sandbox-voltest-named-{}", std::process::id());
-        assert!(Command::new("docker")
-            .args(["volume", "create", &named])
-            .status()
-            .unwrap()
-            .success());
-
-        let sweep = sweep_dangling_anonymous_volumes();
-
-        let dangling_gone = !volume_exists(&dangling);
-        let named_kept = volume_exists(&named);
-        let _ = Command::new("docker")
-            .args(["volume", "rm", &named])
-            .status();
         let _ = Command::new("docker").args(["rmi", &tag]).status();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(dangling_gone, "{sweep:?}");
-        assert!(named_kept, "a named volume is never swept: {sweep:?}");
-        assert!(sweep.removed >= 1, "{sweep:?}");
+    }
+
+    #[test]
+    fn the_sweep_lists_only_owned_dangling_volumes() {
+        let args = owned_volume_ls_args("");
+        assert!(args.contains(&format!("label={OWNED_VOLUME_LABEL}")));
+        assert!(args.contains(&"dangling=true".to_string()));
+        assert!(!args.iter().any(|a| a.contains(ANONYMOUS_VOLUME_LABEL)));
+        assert!(!args.iter().any(|a| a == "prune"));
+        assert!(owned_volume_ls_args("x").contains(&"name=x".to_string()));
+        assert!(owned_volume_create_args("v").contains(&format!("{OWNED_VOLUME_LABEL}=true")));
+    }
+
+    /// Never delete others' work: against a real daemon, a dangling volume
+    /// without [`OWNED_VOLUME_LABEL`] survives the sweep — even one that
+    /// carries docker's anonymous label, which is what the old sweep took —
+    /// while a dangling owned one is reclaimed. Every volume here carries
+    /// this test's unique name prefix, the sweep is narrowed to it, and the
+    /// cleanup removes only those names. Skipped where there is no docker.
+    #[test]
+    fn real_docker_sweep_reclaims_owned_and_spares_unlabeled_volumes() {
+        if !crate::docker_available() {
+            eprintln!("skipping: no docker on this host");
+            return;
+        }
+        let prefix = format!(
+            "forge-sandbox-ownedtest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let foreign = format!("{prefix}-foreign");
+        let foreign_anon = format!("{prefix}-foreign-anon");
+        let owned = format!("{prefix}-owned");
+        let exists = |name: &str| -> bool {
+            Command::new("docker")
+                .args(["volume", "inspect", name])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        let ok = |args: Vec<String>| {
+            Command::new("docker")
+                .args(&args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        assert!(ok(s(&["volume", "create", &foreign])));
+        assert!(ok(s(&[
+            "volume",
+            "create",
+            "--label",
+            ANONYMOUS_VOLUME_LABEL,
+            &foreign_anon
+        ])));
+        assert!(ok(owned_volume_create_args(&owned)));
+
+        let sweep = sweep_dangling_owned_volumes_named(&prefix);
+
+        let foreign_kept = exists(&foreign);
+        let foreign_anon_kept = exists(&foreign_anon);
+        let owned_gone = !exists(&owned);
+        for name in [&foreign, &foreign_anon, &owned] {
+            if exists(name) {
+                let _ = Command::new("docker").args(["volume", "rm", name]).output();
+            }
+        }
+        assert!(
+            foreign_kept,
+            "an unlabeled volume is never swept: {sweep:?}"
+        );
+        assert!(
+            foreign_anon_kept,
+            "docker's anonymous label is not ownership: {sweep:?}"
+        );
+        assert!(
+            owned_gone,
+            "a dangling owned volume is reclaimed: {sweep:?}"
+        );
+        assert_eq!(sweep.removed, 1, "{sweep:?}");
     }
 }
