@@ -11,7 +11,7 @@ use super::server::{socket_path, sweep_orphans, Proxy, ProxyConfig, Quotas};
 use super::{RunScope, LABEL_FLOWD, LABEL_RUN};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn docker_ready() -> bool {
@@ -102,15 +102,19 @@ fn start(r: &Run, quotas: Quotas, job_uid: u32) -> Proxy {
         egress_granted: false,
         quotas,
         engine: Engine::from_env(),
+        binds_dir: Some(r.run_dir.join("b")),
         ancestry_stop: Some(r.base.clone()),
         strip_isolation: false,
     })
     .expect("proxy starts")
 }
 
+/// The docker CLI as the job, bounded so a proxy bug cannot hang the suite.
+/// 120 s, not less: under a loaded host a plain `docker run` has taken
+/// over 20 s.
 fn job(p: &Proxy, args: &[&str]) -> Output {
     Command::new("timeout")
-        .arg("20")
+        .arg("120")
         .arg("docker")
         .env("DOCKER_HOST", format!("unix://{}", p.socket().display()))
         .args(args)
@@ -427,6 +431,15 @@ fn reconcile_sweeps_a_dead_flowds_objects_and_spares_another_flowds() {
     drop(p);
     // Another flowd's object, same run label shape, different instance.
     let other_run = format!("px-{}-other", std::process::id());
+    struct RemoveVolume(String);
+    impl Drop for RemoveVolume {
+        fn drop(&mut self) {
+            let _ = Command::new("docker")
+                .args(["volume", "rm", &self.0])
+                .output();
+        }
+    }
+    let _other_guard = RemoveVolume(format!("pxo-{}", std::process::id()));
     let other = Command::new("docker")
         .args(["volume", "create", "--label", "forge.owned=1"])
         .args(["--label", &format!("{LABEL_FLOWD}=another-flowd")])
@@ -444,10 +457,6 @@ fn reconcile_sweeps_a_dead_flowds_objects_and_spares_another_flowds() {
     assert!(leaked.is_empty(), "{leaked:?}");
     assert_eq!(objects_of(&r.scope.run_id), 0);
     assert_eq!(objects_of(&other_run), 1, "another flowd's object survives");
-    let _ = Command::new("docker")
-        .args(["volume", "rm", &format!("pxo-{}", std::process::id())])
-        .output();
-    let _ = Path::new("");
 }
 
 /// A daemon that drops the isolated gateway option (simulated) gets the
@@ -466,6 +475,7 @@ fn a_job_network_the_daemon_did_not_isolate_is_refused_and_removed() {
         egress_granted: false,
         quotas: Quotas::default(),
         engine: Engine::from_env(),
+        binds_dir: Some(r.run_dir.join("b")),
         ancestry_stop: Some(r.base.clone()),
         strip_isolation: true,
     })

@@ -56,6 +56,10 @@ pub enum ContainerCapability {
     /// asks for it here, and only runs privileged when this node's operator
     /// has separately, out of band, granted it.
     NestedContainers,
+    /// `ci-docker-test-lane`: the step's job reaches docker only through a
+    /// per-run proxy socket flowd serves (`docs/technical/ci-docker-proxy.md`).
+    /// A boolean grant, resolved like `network`.
+    DockerApi,
 }
 
 impl ContainerCapability {
@@ -69,6 +73,7 @@ impl ContainerCapability {
         ContainerCapability::Image(String::new()),
         ContainerCapability::DockerArg(String::new()),
         ContainerCapability::NestedContainers,
+        ContainerCapability::DockerApi,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -77,6 +82,7 @@ impl ContainerCapability {
             ContainerCapability::Image(_) => "image",
             ContainerCapability::DockerArg(_) => "docker_arg",
             ContainerCapability::NestedContainers => "nested_containers",
+            ContainerCapability::DockerApi => "docker_api",
         }
     }
 
@@ -89,6 +95,7 @@ impl ContainerCapability {
             "image" => Some(ContainerCapability::Image(String::new())),
             "docker_arg" => Some(ContainerCapability::DockerArg(String::new())),
             "nested_containers" => Some(ContainerCapability::NestedContainers),
+            "docker_api" => Some(ContainerCapability::DockerApi),
             _ => None,
         }
     }
@@ -118,6 +125,7 @@ impl Serialize for ContainerCapability {
         match self {
             ContainerCapability::Network => serializer.serialize_str("network"),
             ContainerCapability::NestedContainers => serializer.serialize_str("nested_containers"),
+            ContainerCapability::DockerApi => serializer.serialize_str("docker_api"),
             ContainerCapability::Image(image) => {
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry("image", image)?;
@@ -146,6 +154,7 @@ impl<'de> Deserialize<'de> for ContainerCapability {
             Repr::Name(name) if name == "nested_containers" => {
                 Ok(ContainerCapability::NestedContainers)
             }
+            Repr::Name(name) if name == "docker_api" => Ok(ContainerCapability::DockerApi),
             Repr::Name(name) => Err(serde::de::Error::custom(format!(
                 "unknown capability '{name}' (known: {})",
                 known_capability_names()
@@ -220,6 +229,13 @@ impl Granted {
         self.capabilities
             .iter()
             .any(|c| matches!(c, ContainerCapability::NestedContainers))
+    }
+
+    /// Whether `docker_api` was requested and granted.
+    pub fn docker_api(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|c| matches!(c, ContainerCapability::DockerApi))
     }
 
     /// The granted image, if any. `daemon.md` §6.3: "`image` granted →

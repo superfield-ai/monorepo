@@ -43,4 +43,9 @@ if [ "$executed" -lt 0 ]; then
     executed=0
 fi
 
-printf '{"collected":%s,"executed":%s}\n' "$collected" "$executed" >"$FORGECTL_CI_REPORT"
+# `ci-docker-test-lane`: the tests that do not run in the docker_api lane are
+# named, with their reasons, in the log and in the report. Empty elsewhere.
+here=$(dirname "$0")
+"$here/not-run-in-ci.sh"
+not_run=$("$here/not-run-in-ci.sh" --json)
+printf '{"collected":%s,"executed":%s,"not_run":%s}\n' "$collected" "$executed" "$not_run" >"$FORGECTL_CI_REPORT"

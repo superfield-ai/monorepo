@@ -947,6 +947,102 @@ Fine as they are, and why:
 - The other 90 are synchronous. Each reads its bind sources after the run
   returns.
 
+## The server and flowd's wiring, as built (2026-10-15)
+
+Code: `crates/flowd/src/docker_api/{server,http,wiring}.rs`. Tests:
+`server_tests.rs`, `wiring_tests.rs`, `crates/flowd/src/server/docker_api_tests.rs`,
+`tests/ci_not_run_report.rs`. Defeats: `scripts/defeat-docker-api-server.sh`
+and `scripts/defeat-docker-api-wiring.sh`.
+
+### Node config
+
+```yaml
+docker_api:
+  images:
+    alpine:3: alpine@sha256:<64 hex>
+  egress_projects: [ctl]
+  binds_root: /drive2/home/lucas/.forge-binds
+capability_grants:
+  - capability: docker_api
+    step: gates
+```
+
+- `images` values must be pinned by digest. A tag is refused at config load.
+- `binds_root` is where bound directories move while a child uses them.
+  Building the wiring showed it cannot be `<run_root>`. The run root is a
+  tmpfs (`RuntimeDirectory`), and worktrees live on disk, so every move
+  would be `EXDEV`, which is refused, never copied. So it is its own key.
+  It must be on the worktrees' filesystem, with every ancestor `0755` or
+  stricter and owned by flowd or root. On this host `~/tmp` and `~/.local`
+  are `0775`, so `~/.forge-binds` (parent `~`, `0750`) is a valid choice.
+  Unset: every bind is refused by name (`binds-unconfigured`).
+
+### What a `docker_api` step gets
+
+flowd starts these before the job container and removes them after it,
+however it exits:
+
+- The run network `forge-ci-<run-id>`: internal, isolated gateway, checked
+  with `verify_isolated`.
+- The proxy, whose socket is `<run_root>/<run-id>/docker-api/docker-api.sock`
+  (directory `0700`, socket `0600`).
+- `.forge-tmp` in the worktree, which is the job's `TMPDIR`.
+- Job argv additions:
+  - `-v <socket>:/forge/docker-api.sock:ro`
+  - `-e DOCKER_HOST=unix:///forge/docker-api.sock`
+  - `-e TMPDIR=/workspace/.forge-tmp`
+  - `-e FORGE_DOCKER_API_CHILD=65534:65534`
+  - the run network. With a `network` grant, the job keeps its egress
+    network and joins the run network with a second `--network`.
+- After the job: teardown (containers, networks, volumes by the run label),
+  then the run network, then the binds directory once it is empty. Then
+  run-summary lines go on stderr: requests, refusals, measured peaks, the
+  granted-network warning, and anything leaked or kept.
+- At flowd start: `reconcile_at_startup` sweeps this instance's objects
+  (scoped by `forge.ci.flowd`) and returns or reports every ledgered bind
+  under `binds_root`.
+
+### Behaviour found while building
+
+- **One request per connection.** Every response closes the connection,
+  and the docker CLI reconnects.
+- **Wait headers go out at once.** The docker CLI does not start a
+  container until the headers of its `wait` arrive. So the proxy sends
+  `200` headers immediately. It writes the body only after the container's
+  binds have returned. A job therefore never reads a source still in a
+  leaf.
+- **When binds return.** A container's binds return when its `wait`
+  answers (which `docker run`, even `-d`, issues), when it is removed, or
+  at teardown. A container whose binds have returned is refused a second
+  `start` (`restart-with-binds`).
+- **A label collision, fixed.** The volume sweep that flowd's reconcile
+  and every forgectl CI run do (`sweep_dangling_owned_volumes`) takes any
+  dangling volume labelled `forge.owned`. A job's named volume is dangling
+  between its creation and its first mount, so a concurrent run's sweep
+  could delete it. The sweep now spares every volume carrying
+  `forge.ci.run`, which the proxy's teardown and reconcile own.
+- **Child caps are per child.** Each child is capped at the job's own
+  share. Several children together can exceed it. That is a residual
+  resource risk, bounded by the container quota.
+
+### Tests that do not run in the lane
+
+`ci/not-run-in-ci.tsv` names them, with reasons. `ci/not-run-in-ci.sh`
+prints them to the run log, and `ci/write-test-report.sh` adds them as
+`not_run` to the CI report. Both happen only when the job runs in the lane
+(`FORGE_DOCKER_API_CHILD` set), because outside it those tests run.
+
+| Tests | Count | Reason |
+|---|---|---|
+| restore-ownership tests | 3 | retired with root-in-container CI |
+| protected-install tests | 4 | they need root: "needs the root opt-in profile, not run in CI" |
+| the `docker build` test | 1 | `docker build` is refused; an open gap |
+
+The fifth test in `protected_install_container.rs`,
+`the_container_scenario_refuses_to_run_outside_a_container`, needs no root
+and runs everywhere, so it is not listed. `tests/ci_not_run_report.rs`
+checks that every listed test exists.
+
 ## Open questions
 
 1. The 3 rewrites above change how a test signals its child, not what it

@@ -169,6 +169,8 @@ pub struct NodeGrants {
     /// grant lists (`daemon.md` §5.2's "re-read from disk on every request"
     /// applied to the whole grant surface).
     pub secret_grants: Vec<SecretGrant>,
+    /// `ci-docker-test-lane`: the node's `docker_api:` config.
+    pub docker_api: crate::docker_api::DockerApiNodeConfig,
 }
 
 /// How long [`serve`]'s accept loop sleeps between non-blocking `accept()`
@@ -1131,6 +1133,36 @@ fn resolve_run_step_for(
         },
         _ => None,
     };
+    // `ci-docker-test-lane`: a granted `docker_api` step gets its own proxy,
+    // run network and TMPDIR before it starts, and loses them after it
+    // exits, however it exits (`docs/technical/ci-docker-proxy.md`).
+    let docker_api_run = if granted.docker_api() {
+        match crate::docker_api::wiring::DockerApiRun::start(
+            crate::docker_api::wiring::Prepare {
+                run_id: &request.run_id,
+                project: &request.project,
+                flowd_instance: crate::reconcile::instance_id(),
+                node: &grants.docker_api,
+                run_dir: &run_dir,
+                workdir,
+                job_uid: uid,
+                egress_granted: granted.network(),
+                engine: crate::docker_api::engine::Engine::from_env(),
+            },
+            &mut sandbox,
+        ) {
+            Ok(run) => Some(run),
+            Err(reason) => {
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return RunStepResponse::Refused {
+                    reason: format!("step '{}' docker_api: {reason}", request.step_id),
+                    fix: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
     // `flowd-orphaned-steps-counted`: hold the client's slot from here until
     // this function returns — after the container has exited and the ledger
@@ -1143,6 +1175,7 @@ fn resolve_run_step_for(
         &label,
         crate::output::DEFAULT_MAX_OUTPUT_BYTES,
     );
+    let docker_api_report = docker_api_run.map(|run| run.finish());
     let _ = std::fs::remove_dir_all(&run_dir);
 
     let spawned = match spawned {
@@ -1174,6 +1207,15 @@ fn resolve_run_step_for(
             crate::output::OUTPUT_LIMIT_EXCEEDED,
             crate::output::DEFAULT_MAX_OUTPUT_BYTES
         ));
+    }
+    if let Some(report) = &docker_api_report {
+        for line in crate::docker_api::wiring::summary_lines(report) {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
     }
     if let Some(warning) = cache_warning {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
@@ -1318,6 +1360,8 @@ pub(crate) fn run_ledger_line(
 mod bind_race_tests;
 #[cfg(test)]
 mod cancel_tests;
+#[cfg(test)]
+mod docker_api_tests;
 #[cfg(test)]
 mod egress_wiring_tests;
 #[cfg(test)]

@@ -24,6 +24,9 @@ mod run_network_tests;
 pub mod server;
 #[cfg(test)]
 mod server_tests;
+pub mod wiring;
+#[cfg(test)]
+mod wiring_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -81,6 +84,44 @@ pub struct RunScope {
     /// from a grant or a project's own file. A granted network's children
     /// can reach host ports through its gateway, so this list is short.
     pub egress_projects: BTreeSet<String>,
+}
+
+/// The node's `docker_api:` section of flowd's config.yaml. Node config
+/// only: a project's own files never add to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerApiNodeConfig {
+    /// The reference a test writes (`alpine:3`) to its pinned reference
+    /// (`alpine@sha256:<64 hex>`).
+    #[serde(default)]
+    pub images: BTreeMap<String, String>,
+    /// Projects whose runs may create a non-internal network.
+    #[serde(default)]
+    pub egress_projects: Vec<String>,
+    /// Where bound directories are moved while a child uses them: on the
+    /// same filesystem as the worktrees, with every ancestor 0755 or
+    /// stricter and owned by flowd or root. Unset: binds are refused.
+    #[serde(default)]
+    pub binds_root: Option<PathBuf>,
+}
+
+impl DockerApiNodeConfig {
+    /// Every allowlisted image must be pinned by digest.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, pinned) in &self.images {
+            let digest = pinned
+                .split_once("@sha256:")
+                .map(|(_, d)| d)
+                .unwrap_or_default();
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "docker_api.images.{name} is '{pinned}', which is not pinned by digest \
+                     (name@sha256:<64 hex>)"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The facts a run's summary reports about its docker objects.

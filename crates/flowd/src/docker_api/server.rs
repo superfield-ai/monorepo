@@ -59,6 +59,11 @@ pub struct ProxyConfig {
     pub egress_granted: bool,
     pub quotas: Quotas,
     pub engine: Engine,
+    /// `<binds_root>/<run-id>`: where bound directories are moved. It must
+    /// be on the same filesystem as the job's workspace, with every ancestor
+    /// 0755 or stricter and owned by flowd or root (node config
+    /// `docker_api.binds_root`). `None`: every bind is refused by name.
+    pub binds_dir: Option<PathBuf>,
     /// Tests only: where the binder's ancestry check stops.
     #[cfg(test)]
     pub ancestry_stop: Option<PathBuf>,
@@ -82,7 +87,7 @@ struct Counts {
 
 struct Inner {
     scope: RunScope,
-    binder: Binder,
+    binder: Option<Binder>,
     /// Container id to the bind sources (host paths) it holds.
     container_binds: BTreeMap<String, Vec<PathBuf>>,
     started: BTreeSet<String>,
@@ -138,13 +143,23 @@ impl Proxy {
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
         let tmpdir_root = cfg.scope.bind_root.clone();
-        #[cfg(test)]
-        let binder = match &cfg.ancestry_stop {
-            Some(stop) => Binder::open_until(&cfg.run_dir, &tmpdir_root, cfg.job_uid, stop),
-            None => Binder::open(&cfg.run_dir, &tmpdir_root, cfg.job_uid),
-        }?;
-        #[cfg(not(test))]
-        let binder = Binder::open(&cfg.run_dir, &tmpdir_root, cfg.job_uid)?;
+        let binder = match &cfg.binds_dir {
+            None => None,
+            Some(dir) => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| e.to_string())?;
+                #[cfg(test)]
+                let b = match &cfg.ancestry_stop {
+                    Some(stop) => Binder::open_until(dir, &tmpdir_root, cfg.job_uid, stop),
+                    None => Binder::open(dir, &tmpdir_root, cfg.job_uid),
+                }?;
+                #[cfg(not(test))]
+                let b = Binder::open(dir, &tmpdir_root, cfg.job_uid)?;
+                Some(b)
+            }
+        };
         let shared = Arc::new(Shared {
             #[cfg(test)]
             strip_isolation: cfg.strip_isolation,
@@ -214,7 +229,11 @@ impl Proxy {
         let sources: Vec<PathBuf> = inner.container_binds.values().flatten().cloned().collect();
         inner.container_binds.clear();
         for src in sources {
-            if let Err(e) = release_all(&mut inner.binder, &src) {
+            let result = match inner.binder.as_mut() {
+                Some(b) => release_all(b, &src),
+                None => Ok(()),
+            };
+            if let Err(e) = result {
                 inner.report.bind_problems.push(e);
             }
         }
@@ -740,7 +759,11 @@ fn by_ref(
             if kind == Kind::Container {
                 let sources = inner.container_binds.remove(&id).unwrap_or_default();
                 for src in sources {
-                    if let Err(e) = inner.binder.release(&src) {
+                    let result = match inner.binder.as_mut() {
+                        Some(b) => b.release(&src),
+                        None => Ok(()),
+                    };
+                    if let Err(e) = result {
                         inner.report.bind_problems.push(e);
                     }
                 }
@@ -815,15 +838,29 @@ fn create_container(
     let mut bound = Vec::new();
     {
         let mut inner = shared.inner.lock().unwrap();
+        if !plan.binds.is_empty() && inner.binder.is_none() {
+            return Err(refusal(
+                "binds-unconfigured",
+                "a bind mount",
+                "this node sets no docker_api.binds_root, so no directory can be bound",
+            ));
+        }
         for b in &plan.binds {
-            match inner.binder.bind(&b.source) {
+            match inner
+                .binder
+                .as_mut()
+                .expect("checked above")
+                .bind(&b.source)
+            {
                 Ok(leaf) => {
                     leaves.insert(b.source.clone(), leaf);
                     bound.push(b.source.clone());
                 }
                 Err(r) => {
                     for src in &bound {
-                        let _ = inner.binder.release(src);
+                        if let Some(b) = inner.binder.as_mut() {
+                            let _ = b.release(src);
+                        }
                     }
                     return Err(r);
                 }
@@ -854,7 +891,9 @@ fn create_container(
         }
     } else {
         for src in &bound {
-            let _ = inner.binder.release(src);
+            if let Some(b) = inner.binder.as_mut() {
+                let _ = b.release(src);
+            }
         }
     }
     drop(inner);

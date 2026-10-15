@@ -136,6 +136,7 @@ fn sweep_dead_scratch_dirs() {
 /// some future change reads it even when unused.
 pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
     NodeGrants {
+        docker_api: Default::default(),
         capability_grants,
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),
@@ -147,6 +148,7 @@ pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants
 /// `flowd-secrets`.
 fn node_grants_with_secrets(secret_grants: Vec<SecretGrant>) -> NodeGrants {
     NodeGrants {
+        docker_api: Default::default(),
         capability_grants: vec![],
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),
@@ -163,6 +165,7 @@ fn node_grants_with_network(
     egress_network: &str,
 ) -> NodeGrants {
     NodeGrants {
+        docker_api: Default::default(),
         capability_grants,
         network_grants,
         egress_network: egress_network.to_string(),
@@ -913,6 +916,7 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
         ..Default::default()
     }];
     let grants = NodeGrants {
+        docker_api: Default::default(),
         capability_grants,
         network_grants,
         egress_network: "forgectl-egress".to_string(),
