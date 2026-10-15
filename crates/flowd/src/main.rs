@@ -238,6 +238,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // `flowd-durable-store-open-failure-loud`: an unopenable durable root is
+    // a named refusal, checked here before the socket is bound. The store was
+    // once opened with `.ok()`, and a host whose default durable root did not
+    // exist ran with no durable store from install until 2026-10-15 without
+    // a word. There is no opt-out: sessions, idempotency, revocation and
+    // crash recovery all live in that store, so a flowd without it is not a
+    // degraded flowd but a different one nobody asked for.
+    if let Err(message) = probe_durable_root(&durable_dir) {
+        eprintln!("flowd: refusing to start: {message}");
+        return ExitCode::FAILURE;
+    }
+
     // `flowd-secrets` criterion 11's other half: every `SecretSource::EnvVar`
     // must name a variable present in flowd's own environment right now —
     // checked here, alongside the rest of the self-check, before anything
@@ -643,13 +655,20 @@ fn main() -> ExitCode {
         }
     };
 
-    let durable = forge_flowd_proto_grpc::DurableStore::create_or_open(
+    let durable = match forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_dir,
         &installation,
         forge_flowd_proto_grpc::DurableConfig::with_control_plane(config.control_plane.clone()),
-    )
-    .ok()
-    .map(std::sync::Arc::new);
+    ) {
+        Ok(store) => Some(std::sync::Arc::new(store)),
+        Err(e) => {
+            eprintln!(
+                "flowd: refusing to start: {}",
+                durable_root_failure(&durable_dir, &e.to_string())
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     // `revoke-everywhere-wiring`: the authority flowd serves, over
     // `log_root/revocation-state.json` with the production effects. The run
     // path reads the same state file, so an applied order refuses the next
@@ -1089,6 +1108,28 @@ fn start_revocation_listener(
         )
     });
     forge_core::revocation_net::Listener::spawn(listener, key, handler).map(Some)
+}
+
+/// The refusal for a durable root flowd cannot open: the path, the error,
+/// and the two ways to fix it.
+fn durable_root_failure(dir: &std::path::Path, error: &str) -> String {
+    format!(
+        "durable store: cannot open durable_root {}: {error}. Create that directory \
+         (writable by flowd's uid), or set `durable_root:` in config.yaml to one that is.",
+        dir.display()
+    )
+}
+
+/// Creates `dir` if absent and proves it is a writable directory, without
+/// opening the store itself (that runs crash recovery, which only the
+/// socket's owner may do).
+fn probe_durable_root(dir: &std::path::Path) -> Result<(), String> {
+    let fail = |e: std::io::Error| durable_root_failure(dir, &e.to_string());
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let probe = dir.join(format!(".flowd-probe-{}", std::process::id()));
+    std::fs::write(&probe, b"").map_err(fail)?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 #[cfg(test)]
