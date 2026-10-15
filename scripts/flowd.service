@@ -1,29 +1,22 @@
 [Unit]
-Description=flowd — operator grants, confinement and gate authority for forgectl/workctl
-Requires=docker.service
-After=docker.service
+Description=flowd — operator grants, confinement and gate authority for forgectl/workctl (same-user)
+# The default install (scripts/install-flowd.sh, no --profile) puts this unit
+# in ~/.config/systemd/user/ and runs flowd as the invoking user: no root, no
+# separate account, no capabilities. With no --config, flowd reads the
+# same-user XDG layout (docs/technical/daemon.md §5.0). The protected
+# system unit is scripts/flowd-system.service and is installed only by
+# --profile protected --reason <why>.
 
 [Service]
-User=flowd
-Group=flowd
-SupplementaryGroups=docker
-# flowd-secrets §6.4: chowning a granted secret's per-run file to the
-# caller's own uid (so the confined --user <uid>:<gid> container can read
-# it) needs CAP_CHOWN; flowd is otherwise fully unprivileged.
-CapabilityBoundingSet=CAP_CHOWN
-AmbientCapabilities=CAP_CHOWN
+# %t is $XDG_RUNTIME_DIR: the socket and run records live in %t/flowd.
 RuntimeDirectory=flowd
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=no
-EnvironmentFile=-/etc/flowd/env          # 0600 flowd:flowd; EnvVar secret sources
-ExecStart=/usr/local/bin/flowd --config /etc/flowd/config.yaml
-Restart=no                                # a failed self-check is for the operator to see
+ExecStart=%h/.local/bin/flowd
+Restart=no
 KillMode=mixed
-TimeoutStopSec=900                        # let a running step finish
+TimeoutStopSec=900
 NoNewPrivileges=yes
-ProtectSystem=strict
-ReadWritePaths=/var/lib/flowd /var/log/flowd /run/flowd
-ProtectHome=read-only                     # worktrees under /home are bind-mounted by dockerd, not read by flowd
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

@@ -66,7 +66,7 @@ fn dry_run(args: &[&str]) -> Vec<String> {
 
 #[test]
 fn protected_dry_run_plans_account_groups_custody_paths_and_units() {
-    let plan = dry_run(&["--profile", "protected"]);
+    let plan = dry_run(&["--profile", "protected", "--reason", "shared CI host"]);
     assert_eq!(plan[0], "plan: profile protected");
     for expected in [
         "plan: group flowd-clients system",

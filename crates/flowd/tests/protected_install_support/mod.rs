@@ -740,7 +740,7 @@ impl Install {
         open_docker_socket_to_group();
         let output = run(Command::new("bash")
             .arg(repo_root().join("scripts/install-flowd.sh"))
-            .args(["--profile", "protected", "--prefix"])
+            .args(["--profile", "protected", "--reason", "itest", "--prefix"])
             .arg(&prefix)
             .arg("--binary")
             .arg(flowd_bin()));

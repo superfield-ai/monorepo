@@ -1,49 +1,49 @@
 #!/usr/bin/env bash
 #
-# Install flowd under one of two named install profiles
-# (docs/technical/daemon.md §9, `protected-install-profile`):
+# Install flowd as the invoking user (the default), or under one of two
+# explicit opt-in profiles (docs/technical/daemon.md §5.0 and §9).
 #
-#   --profile protected (default): the `flowd` system user, the `flowd` and
-#       `flowd-clients` groups, every path §3 lists with the ownership and
-#       mode listed there (key custody under /etc/flowd), the built `flowd`
-#       binary, the systemd unit, and the flowd-watchdog binary + unit. Root only.
-#   --profile developer: the same-user path lazy-spawn.md §8 calls
-#       dogfooding. No account, no root: the §3 layout is created under
-#       --prefix (required), owned by the invoking user, and flowd's own
-#       startup qualification will report `developer` for it by design.
+#   (default) --profile user: no root, no sudo, no prefix. flowd, forgectl
+#       and workctl go to ~/.local/bin; config.yaml and policy.yaml to
+#       $XDG_CONFIG_HOME/flowd; cache to $XDG_CACHE_HOME/flowd; logs, repos
+#       and state to $XDG_STATE_HOME/flowd; the socket lives in
+#       $XDG_RUNTIME_DIR/flowd (else $XDG_STATE_HOME/flowd/run). A systemd
+#       --user unit goes to $XDG_CONFIG_HOME/systemd/user/flowd.service and
+#       runs %h/.local/bin/flowd. Every path is under HOME or an XDG
+#       directory, owned by the invoking user (`flowd-same-user-install`).
+#   --profile developer --prefix DIR: the §3 system table mirrored under
+#       DIR, owned by the invoking user, no unit. For tests.
+#   --profile protected --reason TEXT: the `flowd` system user, the `flowd`
+#       and `flowd-clients` groups, the §3 table, the system unit
+#       (scripts/flowd-system.service) and the watchdog. Root only, and
+#       only with a named reason: root is never the default.
 #
 # Usage:
-#     sudo scripts/install-flowd.sh
-#     sudo scripts/install-flowd.sh --binary target/release/flowd
-#     sudo scripts/install-flowd.sh --prefix /tmp/flowd-scratch   # testing
-#     scripts/install-flowd.sh --profile developer --prefix ~/.local/flowd
-#     scripts/install-flowd.sh --dry-run [--profile ...]   # print the plan
+#     scripts/install-flowd.sh                       # same-user install
+#     scripts/install-flowd.sh --binary target/release/flowd
+#     scripts/install-flowd.sh --dry-run             # print the plan
+#     scripts/install-flowd.sh --profile developer --prefix ~/scratch
+#     sudo scripts/install-flowd.sh --profile protected --reason "shared CI host"
 #
-# --dry-run prints every account, directory, file, mode and unit the chosen
-# profile would create, as `plan: <kind> <path> <owner:group> <mode>` lines,
-# and changes nothing; it needs neither root nor a built binary.
+# --dry-run prints every path the chosen profile would create, as
+# `plan: <kind> <path> <owner:group> <mode>` lines, and changes nothing; it
+# needs neither root nor a built binary.
 #
-# --prefix redirects every absolute path in §3's table under PREFIX (e.g.
-# PREFIX/etc/flowd instead of /etc/flowd) without changing who owns them —
-# ownership is always the real `flowd`/`root`/`flowd-clients` principals,
-# because flowd's own self-check (crates/flowd/src/selfcheck.rs) resolves
-# those by name via NSS (getpwnam/getgrnam) regardless of where the files
-# it is checking happen to sit. This is what lets this feature's test plan
-# ("run scripts/install-flowd.sh on a scratch prefix and assert every path
-# ... exists with the listed owner and mode") exercise the real install
-# logic without touching the machine's real /etc, /run, /var — root is
-# still required (creating/chowning to the flowd user needs it), but the
-# real filesystem is not.
+# The default install runs `systemctl --user daemon-reload` when systemctl is
+# on PATH (skip with --no-systemctl) and never enables or starts the unit:
+# that is `systemctl --user enable --now flowd`, printed at the end.
 #
-# Idempotent: re-running after a partial or previous install only creates
-# what is missing and never overwrites an existing config.yaml/policy.yaml.
+# Idempotent: re-running only creates what is missing and never overwrites
+# an existing config.yaml/policy.yaml.
 
 set -euo pipefail
 
 PREFIX=""
 BINARY=""
-PROFILE="protected"
+PROFILE="user"
+REASON=""
 DRY_RUN=0
+SYSTEMCTL=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -55,8 +55,20 @@ while [[ $# -gt 0 ]]; do
             PROFILE="${1#--profile=}"
             shift
             ;;
+        --reason)
+            REASON="$2"
+            shift 2
+            ;;
+        --reason=*)
+            REASON="${1#--reason=}"
+            shift
+            ;;
         --dry-run)
             DRY_RUN=1
+            shift
+            ;;
+        --no-systemctl)
+            SYSTEMCTL=0
             shift
             ;;
         --prefix)
@@ -76,7 +88,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            sed -n '2,30p' "$0"
+            sed -n '2,37p' "$0"
             exit 0
             ;;
         *)
@@ -87,15 +99,25 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
-    protected|developer) ;;
+    user|protected|developer) ;;
     *)
-        echo "install-flowd.sh: unknown --profile '$PROFILE' (expected 'protected' or 'developer')" >&2
+        echo "install-flowd.sh: unknown --profile '$PROFILE' (expected 'user', 'protected' or 'developer')" >&2
         exit 2
         ;;
 esac
 
+if [[ "$PROFILE" == "protected" && -z "${REASON// /}" ]]; then
+    echo "install-flowd.sh: --profile protected is an explicit opt-in: it needs root and a system account, so it requires --reason \"<why this host cannot run flowd as the invoking user>\"" >&2
+    exit 2
+fi
+
+if [[ "$PROFILE" == "user" && -n "$PREFIX" ]]; then
+    echo "install-flowd.sh: the default (user) install takes no --prefix; it writes only under HOME and the XDG directories" >&2
+    exit 2
+fi
+
 if [[ "$PROFILE" == "developer" && -z "$PREFIX" ]]; then
-    echo "install-flowd.sh: --profile developer requires --prefix (it never touches /etc, /run, /var)" >&2
+    echo "install-flowd.sh: --profile developer requires --prefix (it never touches the system tree)" >&2
     exit 2
 fi
 
@@ -108,6 +130,145 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -z "$BINARY" ]]; then
     BINARY="${REPO_ROOT}/target/release/flowd"
 fi
+
+log() { echo "install-flowd.sh: $*"; }
+
+# --- the default: same-user install under HOME and XDG (§5.0) ---
+#
+# The paths mirror forge_core::config::FlowdLayout::user, which flowd itself
+# resolves with no --config; tests/flowd_same_user_install.rs compares this
+# plan against that resolver so the two cannot drift. An XDG variable counts
+# only when set, non-empty and absolute.
+
+if [[ "$PROFILE" == "user" ]]; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+        echo "install-flowd.sh: refusing to run the same-user install as root; run it as the user flowd should run as (root is only --profile protected --reason ...)" >&2
+        exit 1
+    fi
+    if [[ "${HOME:-}" != /* ]]; then
+        echo "install-flowd.sh: HOME is unset or not absolute; the same-user install has nowhere to go" >&2
+        exit 1
+    fi
+    xdg() { if [[ "${1:-}" == /* ]]; then echo "$1"; else echo "$2"; fi; }
+    CONFIG_HOME="$(xdg "${XDG_CONFIG_HOME:-}" "${HOME}/.config")"
+    CACHE_HOME="$(xdg "${XDG_CACHE_HOME:-}" "${HOME}/.cache")"
+    STATE_HOME="$(xdg "${XDG_STATE_HOME:-}" "${HOME}/.local/state")"
+    U_BIN="${HOME}/.local/bin"
+    U_CONFIG="${CONFIG_HOME}/flowd"
+    U_STATE="${STATE_HOME}/flowd"
+    U_CACHE="${CACHE_HOME}/flowd"
+    if [[ "${XDG_RUNTIME_DIR:-}" == /* ]]; then
+        U_RUN="${XDG_RUNTIME_DIR}/flowd"
+    else
+        U_RUN="${U_STATE}/run"
+    fi
+    U_UNIT_DIR="${CONFIG_HOME}/systemd/user"
+    OWNER="$(id -un):$(id -gn)"
+    BIN_SRC="$(dirname "$BINARY")"
+
+    # kind mode path (path last, so it may hold spaces) — one table drives both the dry run and the install.
+    PLAN=(
+        "binary 0755 ${U_BIN}/flowd"
+        "binary 0755 ${U_BIN}/forgectl"
+        "binary 0755 ${U_BIN}/workctl"
+        "dir 0700 ${U_CONFIG}"
+        "file 0600 ${U_CONFIG}/config.yaml"
+        "file 0600 ${U_CONFIG}/policy.yaml"
+        "dir 0700 ${U_CONFIG}/secrets"
+        "dir 0700 ${U_RUN}"
+        "dir 0700 ${U_RUN}/runs"
+        "dir 0700 ${U_CACHE}"
+        "dir 0700 ${U_STATE}"
+        "dir 0700 ${U_STATE}/repos"
+        "dir 0750 ${U_STATE}/log"
+        "dir 0750 ${U_STATE}/log/ci"
+        "file 0600 ${U_STATE}/log/gate-audit.jsonl"
+        "file 0600 ${U_STATE}/log/runs.jsonl"
+        "unit 0644 ${U_UNIT_DIR}/flowd.service"
+    )
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "plan: profile user"
+        echo "plan: user $(id -un) (same-user; no account created, no root)"
+        for entry in "${PLAN[@]}"; do
+            read -r kind mode path <<<"$entry"
+            echo "plan: ${kind} ${path} ${OWNER} ${mode}"
+        done
+        exit 0
+    fi
+
+    for tool in flowd forgectl workctl; do
+        if [[ ! -x "${BIN_SRC}/${tool}" ]]; then
+            echo "install-flowd.sh: no built binary at '${BIN_SRC}/${tool}' — run \`cargo release-all\` first, or pass --binary DIR/flowd beside forgectl and workctl" >&2
+            exit 1
+        fi
+    done
+
+    for entry in "${PLAN[@]}"; do
+        read -r kind mode path <<<"$entry"
+        case "$kind" in
+            dir)
+                mkdir -p "$path"
+                chmod "$mode" "$path"
+                ;;
+            binary)
+                mkdir -p "$(dirname "$path")"
+                install -m "$mode" "${BIN_SRC}/$(basename "$path")" "$path"
+                ;;
+            unit)
+                mkdir -p "$(dirname "$path")"
+                install -m "$mode" "${REPO_ROOT}/scripts/flowd.service" "$path"
+                ;;
+            file)
+                mkdir -p "$(dirname "$path")"
+                if [[ ! -e "$path" ]]; then
+                    case "$(basename "$path")" in
+                        config.yaml)
+                            cat > "$path" <<'EOF'
+# flowd node configuration — docs/technical/daemon.md §5.0/§5.1.
+# Seeded by scripts/install-flowd.sh (same-user install). Every root is
+# left unset so flowd resolves the same-user XDG layout itself; add
+# capability_grants (and push/network/secret grants) before any step is
+# granted anything.
+profile: developer
+capability_grants: []
+EOF
+                            ;;
+                        policy.yaml)
+                            printf '# flowd gate policy — docs/technical/daemon.md §5.2.\ngate: []\n' > "$path"
+                            ;;
+                        *)
+                            : > "$path"
+                            ;;
+                    esac
+                fi
+                chmod "$mode" "$path"
+                ;;
+        esac
+        log "${kind} ${path} (${OWNER} ${mode})"
+    done
+    if [[ -x "${BIN_SRC}/flowd-watchdog" ]]; then
+        install -m 0755 "${BIN_SRC}/flowd-watchdog" "${U_BIN}/flowd-watchdog"
+        log "binary ${U_BIN}/flowd-watchdog (${OWNER} 0755)"
+    fi
+
+    if [[ "$SYSTEMCTL" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload || log "warning: systemctl --user daemon-reload failed; run it yourself"
+    fi
+
+    cat <<EOF
+install-flowd.sh: install complete (profile: user, no root).
+
+Next steps:
+  1. Make sure ${U_BIN} is on PATH.
+  2. Bootstrap the operator credential once, as yourself:
+         flowd bootstrap operator --out ${U_CONFIG}/operator.token
+  3. systemctl --user enable --now flowd
+     flowd's first log line names the active profile ("developer": same uid).
+EOF
+    exit 0
+fi
+
 if [[ "$DRY_RUN" -eq 0 && ! -x "$BINARY" ]]; then
     echo "install-flowd.sh: no built binary at '$BINARY' — run \`cargo build --release -p forge-flowd\` first, or pass --binary PATH" >&2
     exit 1
@@ -332,7 +493,7 @@ log "gate-audit.jsonl and runs.jsonl at ${VARLOG_DIR} (flowd:flowd 0600)"
 
 if [[ "$PROFILE" == "protected" ]]; then
     mkdir -p "$UNIT_DIR"
-    install -o "$ROOT_UID" -g "$ROOT_GID" -m 0644 "${REPO_ROOT}/scripts/flowd.service" \
+    install -o "$ROOT_UID" -g "$ROOT_GID" -m 0644 "${REPO_ROOT}/scripts/flowd-system.service" \
         "${UNIT_DIR}/flowd.service"
     log "unit at ${UNIT_DIR}/flowd.service (root:root 0644)"
     WATCHDOG_BIN_SRC="$(dirname "$BINARY")/flowd-watchdog"
