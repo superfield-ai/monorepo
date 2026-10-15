@@ -1255,8 +1255,9 @@ pub mod egress;
 pub mod identity;
 pub mod volumes;
 pub use volumes::{
-    container_rm_args, declared_volumes, sweep_dangling_anonymous_volumes, uncovered_volume_paths,
-    VolumeSweep, ANONYMOUS_VOLUME_LABEL,
+    container_rm_args, declared_volumes, owned_volume_create_args, owned_volume_ls_args,
+    sweep_dangling_owned_volumes, sweep_dangling_owned_volumes_named, uncovered_volume_paths,
+    VolumeSweep, ANONYMOUS_VOLUME_LABEL, OWNED_VOLUME_LABEL,
 };
 
 #[cfg(test)]

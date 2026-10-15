@@ -268,17 +268,17 @@ pub fn reconcile_orphans_in_instance(
             .map_err(|e| format!("cannot create {}: {}", run_root.display(), e))?;
     }
 
-    // Volumes are not per instance — docker labels an anonymous one only as
-    // anonymous — but a dangling one belongs to no running container of
-    // anybody's, and a named one is never touched, so this sweep is safe
-    // from any instance. Off the reconcile thread: a node with a backlog
+    // Volumes: only dangling ones carrying forge's own `forge.owned` label
+    // (`flowd-reconcile-owned-resources-only`). Docker's anonymous label is
+    // not ownership — other projects' volumes carry it too — so an unlabeled
+    // volume is never touched, and there is no prune. Off the reconcile thread: a node with a backlog
     // (12,800 here, before this feature) would otherwise hold the daemon's
     // first request for as long as `docker volume rm` takes.
     std::thread::spawn(|| {
-        let volumes = forge_sandbox::sweep_dangling_anonymous_volumes();
+        let volumes = forge_sandbox::sweep_dangling_owned_volumes();
         if volumes.removed > 0 {
             eprintln!(
-                "flowd: reconcile: removed {} dangling anonymous docker volume(s) ({} bytes)",
+                "flowd: reconcile: removed {} dangling flowd-owned docker volume(s) ({} bytes)",
                 volumes.removed, volumes.bytes
             );
         }
