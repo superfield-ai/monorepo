@@ -78,6 +78,7 @@ pub fn write_job_evidence_result(
             profile: None,
             job_evidence: Some(evidence),
             sandbox: None,
+            prefetch: None,
         },
     )?;
     Ok(true)

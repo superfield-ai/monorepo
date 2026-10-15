@@ -68,6 +68,7 @@
                             key: "v1".to_string(),
                             paths: vec!["/cache".to_string()],
                             ephemeral: false,
+                            read_only: false,
                         }],
                     },
                 ],

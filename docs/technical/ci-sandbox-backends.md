@@ -307,3 +307,10 @@ Decided on 2026-10-14:
 4. "Pinned toolchain per run" became "CI image pinned by digest", built as
    a refusal (above).
 5. The refusal is opt-in until `ci-docker-test-lane`, and loud meanwhile.
+
+## Prefetch, then a network-less job
+
+A declared project may add `ci.prefetch`: a networked, verified fetch into
+its caches before the job, which then runs with `--network=none` and those
+caches read-only. See `docs/technical/ci-prefetch.md`
+(`flowd-ci-prefetch-step`).

@@ -125,6 +125,11 @@ impl Database {
         &self.config.ci_cache.value
     }
 
+    /// `ci.prefetch` (`flowd-ci-prefetch-step`).
+    pub fn ci_prefetch(&self) -> &[crate::ci_prefetch::PrefetchEntry] {
+        &self.config.ci_prefetch.value
+    }
+
     /// The `ci.profiles` list as this invocation's config resolved it
     /// (`ci-docs-only-profile`). The sync path pins the list to trunk's own
     /// `.forgectl.yaml` instead (`forge_workflow::scope`); this is the

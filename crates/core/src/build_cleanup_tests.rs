@@ -216,6 +216,7 @@ fn only_merged_and_removed_worktree_targets_are_cleaned() {
         key: String::new(),
         paths: vec!["/workspace/target".into()],
         ephemeral: false,
+        read_only: false,
     }];
     for wt in [&merged, &live] {
         crate::cache::prepare_mounts_in(&cache_root, "ci", &mounts, wt, "/workspace").unwrap();

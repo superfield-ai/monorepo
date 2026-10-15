@@ -156,6 +156,10 @@ pub struct StepResultFile {
     /// not evidence of an unprivileged run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<crate::ci_backend::SandboxRecord>,
+    /// The verified prefetch set (`flowd-ci-prefetch-step`). Left out when
+    /// the project declares no `ci.prefetch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<crate::ci_prefetch::PrefetchRecord>,
 }
 
 /// Read the result recorded for exactly `key` and `step`, if there is one.
@@ -423,6 +427,7 @@ mod tests {
             profile: None,
             job_evidence: None,
             sandbox: None,
+            prefetch: None,
         }
     }
 
@@ -640,6 +645,7 @@ mod tests {
                 profile: None,
                 job_evidence: None,
                 sandbox: None,
+                prefetch: None,
             },
         )
         .expect("write node A's second, config-real record");

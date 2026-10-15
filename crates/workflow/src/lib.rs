@@ -78,6 +78,7 @@ pub(crate) fn ci_step_record(
         profile: profile.map(str::to_string),
         job_evidence: None,
         sandbox: ci.cost.sandbox.clone(),
+        prefetch: None,
     }
 }
 
@@ -628,7 +629,39 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         exit_code: None,
         interrupted: false,
     };
-    for command in &commands_to_run {
+    // `flowd-ci-prefetch-step`: the networked prefetch and its verify run
+    // first. A failure is a red run, and the job never starts.
+    let mut prefetch_record: Option<forge_core::ci_prefetch::PrefetchRecord> = None;
+    let mut job_ready = true;
+    if !db.ci_prefetch().is_empty() {
+        let prefetch_sandbox = with_override(sandbox.clone(), run_dir);
+        let run = forge_ci::prefetch::PrefetchRun {
+            entries: db.ci_prefetch(),
+            cache: &cache,
+            dir: run_dir.map(std::path::Path::new),
+            sandbox: &prefetch_sandbox,
+            flowd_socket: &flowd_socket,
+            cache_root: Some(&cache_root),
+            project: &project,
+            sha: &ctx_sha,
+            workflow_hash: &workflow_hash,
+        };
+        match run.run() {
+            Ok((record, log)) => {
+                ci.stdout.push_str(&log);
+                cache = forge_ci::prefetch::job_cache(db.ci_prefetch(), &cache);
+                prefetch_record = Some(record);
+            }
+            Err(failure) => {
+                ci.stdout.push_str(&failure.stdout);
+                ci.stderr.push_str(&failure.stderr);
+                ci.stderr.push_str(&format!("{}\n", failure.message));
+                ci.green = false;
+                job_ready = false;
+            }
+        }
+    }
+    for command in commands_to_run.iter().filter(|_| job_ready) {
         let sandbox = with_override(sandbox.clone(), run_dir);
         let one = forge_ci::run_ci_script_in_with_grants(
             command,
@@ -699,17 +732,17 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 serde_json::to_value(r).unwrap_or_default(),
             ));
         }
-        note(log.event(
-            "run_end",
-            ended_at,
-            serde_json::json!({
-                "green": ci.green,
-                "duration_secs": ended_at.saturating_sub(started_at),
-                "worktree": worktree,
-                "selection": selection,
-                "profile": profile.as_ref().map(|p| p.name.clone()),
-            }),
-        ));
+        let mut run_end = serde_json::json!({
+            "green": ci.green,
+            "duration_secs": ended_at.saturating_sub(started_at),
+            "worktree": worktree,
+            "selection": selection,
+            "profile": profile.as_ref().map(|p| p.name.clone()),
+        });
+        if let Some(record) = &prefetch_record {
+            run_end["prefetch"] = serde_json::to_value(record).unwrap_or_default();
+        }
+        note(log.event("run_end", ended_at, run_end));
         // A scoped run's cost is not the default command's cost, and the
         // estimate for the default is keyed by it, so only unscoped runs
         // feed that history.
@@ -794,7 +827,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
             };
             let receipt_key = forge_ci::receipt_producer::node_key("forgectl-local");
             let repo_dir = std::env::current_dir().unwrap_or_default();
-            let record = ci_step_record(
+            let mut record = ci_step_record(
                 &store,
                 &key,
                 &ci,
@@ -804,6 +837,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 profile.as_ref().map(|p| p.name.as_str()),
                 (receipt_key.as_ref(), &repo_dir, &trunk),
             );
+            record.prefetch = prefetch_record.clone();
             if let Err(why) = forge_core::plan::results::write_step_result(&store, &record) {
                 log_note.push_str(&format!(" ci-result-write-failed({})", why));
             }
@@ -1047,4 +1081,5 @@ mod tests {
     include!("tests/adopted_evidence.rs");
     include!("tests/empty_sha.rs");
     include!("tests/rustc_cache.rs");
+    include!("tests/prefetch.rs");
 }

@@ -468,6 +468,7 @@ pub(crate) fn ran_record(
         profile: None,
         job_evidence: None,
         sandbox: report.cost.sandbox.clone(),
+        prefetch: None,
     }
 }
 

@@ -110,6 +110,7 @@ fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_adds_the_store() {
         key: String::new(),
         paths: vec![STORE_PATH.into()],
         ephemeral: false,
+        read_only: false,
     }];
     provision(&wrapper(), &root, &mut SandboxConfig::default(), &mut cache).unwrap();
     assert_eq!(cache.len(), 1);
