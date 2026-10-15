@@ -98,3 +98,7 @@ defeat "release path stops the ancestry walk early" $B "$FL" the_release_path_al
 defeat "parent re-opened by path instead of the held fd" $B "$FL" \
   a_parent_swapped_for_a_symlink_after_the_check_does_not_redirect \
   '            reopen_parent_by_path: false,' '            reopen_parent_by_path: true,'
+defeat "binds_root ancestry not checked at startup" $B "$FL" the_binds_root_is_made_at_startup \
+  '    walk_ancestry(root, stop, me).map_err(|e| {' \
+  '    let _ = (stop, me);
+    Ok::<(), String>(()).map_err(|e: String| {'

@@ -503,3 +503,29 @@ fn without_the_held_parent_the_same_swap_hits_the_planted_directory() {
         events(&f)
     );
 }
+
+/// flowd makes a missing binds_root at 0755 and accepts it when the
+/// ancestry is clean; it refuses by name when an ancestor is group-writable,
+/// and when the path is relative.
+#[test]
+fn the_binds_root_is_made_at_startup_and_refused_on_dirty_ancestry() {
+    use super::binds::prepare_binds_root_for_test;
+    let f = fixture("binds-root");
+    let root = f.base.join("forge-binds");
+    assert!(!root.exists());
+    prepare_binds_root_for_test(&root, &f.base).expect("clean ancestry");
+    let mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    // Present already: accepted again, unchanged.
+    prepare_binds_root_for_test(&root, &f.base).unwrap();
+    std::fs::set_permissions(&f.base, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let err = prepare_binds_root_for_test(&f.base.join("other-binds"), &f.base).unwrap_err();
+    assert!(
+        err.contains("flowd refuses to start") && err.contains("binds_root"),
+        "{err}"
+    );
+    assert!(err.contains(&f.base.display().to_string()), "{err}");
+    std::fs::set_permissions(&f.base, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = prepare_binds_root_for_test(Path::new("relative/binds"), &f.base).unwrap_err();
+    assert!(err.contains("not an absolute path"), "{err}");
+}

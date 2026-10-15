@@ -334,7 +334,7 @@ on the allowlist until a test needs it.
     images:
       alpine:3: alpine@sha256:<digest>
       busybox:1.36: busybox@sha256:<digest>
-      curlimages/curl:latest: curlimages/curl@sha256:<digest>
+      curlimages/curl:8.17.0: curlimages/curl@sha256:<digest>
   ```
   The key is the reference the tests write. The value is the pinned
   reference the proxy substitutes. A reference that is itself
@@ -449,7 +449,7 @@ injection above.
 | GET, HEAD | `/_ping` | every command | CLI version negotiation | none | none |
 | GET | `/version` | `docker version`, `--version` probes | `docker_available()` and the probes in 9 test files | none | none |
 | GET | `/info` | `docker info` | `profile_limits::probe_docker` | none | answered by the proxy from a stub holding the server version, OS and architecture only; dockerd is not asked |
-| GET | `/images/{name}/json` | `docker image inspect`, `docker inspect` | image presence probes (`alpine:3`, `curlimages/curl:latest`), `declared_volumes` | name on the image allowlist | name rewritten to the pinned digest |
+| GET | `/images/{name}/json` | `docker image inspect`, `docker inspect` | image presence probes (`alpine:3`, `curlimages/curl:8.17.0`), `declared_volumes` | name on the image allowlist | name rewritten to the pinned digest |
 | POST | `/containers/create` | `docker run`, `docker create` | every sandbox and step spawn | all create checks | image, user, labels, `no-new-privileges`, limits, bind sources |
 | POST | `/containers/{id}/start` | `docker run`, `docker start` | same | owned | none |
 | POST | `/containers/{id}/attach` (hijacked) | `docker run` without `-d`, with `-i` | `forge_sandbox` runs steps attached with stdin | owned; query keys `stream,stdin,stdout,stderr,logs` | none |
@@ -510,7 +510,7 @@ Everything else is refused by name. That includes, explicitly:
 | `--privileged` run under the `nested_containers` grant | `crates/ci/src/exec_tests.rs:1179` (`nested_containers_grant_lets_an_arbitrary_step_image_self_bootstrap_its_own_engine`) | **Rewrite as a refusal test**, as `ci-sandbox-backends.md` already plans. Under the proxy the create is also refused, so either layer proves it. |
 | The 5 protected-install tests | `crates/flowd/tests/protected_install_container.rs` | **Keep out of the job.** They need real root to create system users. Report them as "needs the root opt-in profile, not run in CI" (criterion 6). |
 | Children with an unset user | `crates/ci/src/workflow_tests.rs:486`, `network_egress_self_provisioning.rs:251`, `crates/flowd/src/server/scratch_proxy_tests.rs:38`, `workctl/src/tests/loop_and_sandbox.rs:1910` | **Allow, rewritten.** The proxy sets the job uid. These children sleep, wait for a signal or listen on port 8080, none of which needs root. |
-| Images by tag | `alpine:3`, `busybox:1.36`, `curlimages/curl:latest`, the CI image | **Allow narrowly.** Through the node allowlist, rewritten to a digest. |
+| Images by tag | `alpine:3`, `busybox:1.36`, `curlimages/curl:8.17.0`, the CI image | **Allow narrowly.** Through the node allowlist, rewritten to a digest. |
 | Egress from a child | `exec_tests.rs` capability tests, `network_egress_self_provisioning.rs` | **Allow narrowly.** Only when the run holds the `network` grant, and only on a run-owned network. |
 | `exec`, `commit`, `cp`, a `docker.sock` bind | none found in a docker-gated test | Refused. `secret_identity_wiring_tests.rs:47` names `docker.sock` only as config data it asserts is stripped. It is not docker-gated and sends nothing. |
 

@@ -129,6 +129,12 @@ fn main() -> ExitCode {
     // `ci-docker-test-lane`: a flowd that died mid-run left its docker_api
     // objects and bound directories; this instance's are swept and returned
     // before anything new can start (`docs/technical/ci-docker-proxy.md`).
+    if let Some(root) = &config.docker_api.binds_root {
+        if let Err(message) = forge_flowd::docker_api::binds::prepare_binds_root(root) {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    }
     if forge_sandbox::docker_available() {
         for line in forge_flowd::docker_api::wiring::reconcile_at_startup(
             &forge_flowd::docker_api::engine::Engine::from_env(),

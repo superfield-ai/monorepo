@@ -149,6 +149,47 @@ pub fn check_ancestry(path: &Path, owner: u32) -> Result<(), String> {
     walk_ancestry(path, Path::new("/"), owner)
 }
 
+/// flowd startup: make `docker_api.binds_root` if it is missing (the leaf
+/// only, at 0755; its parent must already exist), then refuse by name
+/// unless every directory up to `/` is clean. Never made by hand.
+pub fn prepare_binds_root(root: &Path) -> Result<(), String> {
+    prepare_binds_root_until(root, Path::new("/"))
+}
+
+fn prepare_binds_root_until(root: &Path, stop: &Path) -> Result<(), String> {
+    if !root.is_absolute() {
+        return Err(format!(
+            "flowd refuses to start: docker_api.binds_root {} is not an absolute path",
+            root.display()
+        ));
+    }
+    if !root.exists() {
+        std::fs::create_dir(root).map_err(|e| {
+            format!(
+                "flowd refuses to start: cannot create docker_api.binds_root {}: {e}",
+                root.display()
+            )
+        })?;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("flowd refuses to start: {}: {e}", root.display()))?;
+    }
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    walk_ancestry(root, stop, me).map_err(|e| {
+        format!(
+            "flowd refuses to start: docker_api.binds_root {}: {e}",
+            root.display()
+        )
+    })
+}
+
+/// [`prepare_binds_root`] with the ancestry walk stopping at `stop`. Tests
+/// only.
+#[cfg(test)]
+pub(crate) fn prepare_binds_root_for_test(root: &Path, stop: &Path) -> Result<(), String> {
+    prepare_binds_root_until(root, stop)
+}
+
 /// [`check_ancestry`] stopping at `stop`: tests only, because this host's
 /// scratch ancestors are `0775`.
 #[cfg(test)]
