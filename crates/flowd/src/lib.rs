@@ -15,6 +15,7 @@ pub mod context_publication;
 pub mod context_purge;
 pub mod context_service;
 pub mod control_plane;
+pub mod docker_api;
 pub mod egress_enforcement;
 pub mod egress_policy;
 pub mod egress_wiring;

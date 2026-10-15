@@ -1,0 +1,88 @@
+//! The CI docker API proxy (`ci-docker-test-lane`,
+//! `docs/technical/ci-docker-proxy.md`).
+//!
+//! flowd serves one unix socket per `docker_api` run. The job reaches docker
+//! only through it, never through the real `docker.sock`. This module is the
+//! policy half: what a request may ask for, what is forced or rewritten, and
+//! what is refused by name. The transport half (socket, forwarding,
+//! teardown) builds on it.
+
+pub mod create_policy;
+#[cfg(test)]
+mod create_policy_tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+/// The uid and gid every child container runs as. Never the host user's
+/// uid: a child is a second set of untrusted processes, and 65534 owns
+/// nothing on the host.
+pub const CHILD_UID: u32 = 65534;
+/// See [`CHILD_UID`].
+pub const CHILD_GID: u32 = 65534;
+
+/// The label every object the proxy creates carries.
+pub const LABEL_OWNED: &str = "forge.owned";
+/// The run an object belongs to. The ownership fact.
+pub const LABEL_RUN: &str = "forge.ci.run";
+/// The project an object belongs to, for operators and teardown queries.
+pub const LABEL_PROJECT: &str = "forge.ci.project";
+/// The flowd instance that created it, so a second flowd never reaps the
+/// first's runs.
+pub const LABEL_FLOWD: &str = "forge.ci.flowd";
+/// The prefix a job may never set itself.
+pub const RESERVED_LABEL_PREFIX: &str = "forge.";
+
+/// The resource share of the job. A child never exceeds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildLimits {
+    /// Bytes.
+    pub memory: i64,
+    /// Billionths of a CPU.
+    pub nano_cpus: i64,
+    /// Processes.
+    pub pids: i64,
+}
+
+/// Everything the policy needs to know about one run.
+#[derive(Debug, Clone)]
+pub struct RunScope {
+    pub run_id: String,
+    pub project: String,
+    pub flowd_instance: String,
+    /// Reference a test writes (`alpine:3`) to the pinned reference the
+    /// proxy substitutes (`alpine@sha256:...`). From node config only.
+    pub images: BTreeMap<String, String>,
+    pub limits: ChildLimits,
+    /// Ids and names of containers this run created.
+    pub containers: BTreeSet<String>,
+    /// Names of volumes this run created.
+    pub volumes: BTreeSet<String>,
+    /// Ids and names of networks this run owns, its job network included.
+    pub networks: BTreeSet<String>,
+    /// The host path of the job's `TMPDIR`. Bind sources must be under it.
+    pub bind_root: PathBuf,
+}
+
+/// A refusal. Its text is what the job's docker CLI prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// A stable short tag, one per rule, for logs and tests.
+    pub rule: &'static str,
+    /// What was refused, in the job's own words.
+    pub what: String,
+    /// Why.
+    pub why: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "forge docker proxy refuses {}: {} (docs/technical/ci-docker-proxy.md)",
+            self.what, self.why
+        )
+    }
+}
+
+impl std::error::Error for Refusal {}
