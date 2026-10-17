@@ -100,6 +100,44 @@ pub struct TestPg {
     pub host: &'static str,
     pub port: u16,
     pub password: String,
+    /// The harness marker: a random token this process wrote into the cluster at start and keeps only in memory.
+    token: String,
+}
+
+/// The superuser's role setting that carries the harness marker (`alter role`, because `alter system` refuses a
+/// custom name the server has not seen). Every connection testpg makes reads it first.
+const MARKER_SETTING: &str = "melt.harness_token";
+
+/// Connect, then prove the cluster is one this harness started. A Postgres with no marker (the demo's, or any other
+/// the environment could name) and one with another process's marker are refused, and the error says which.
+fn connect_checked(opts: &ConnectOptions, token: &str) -> Result<Connection, String> {
+    let mut c = Connection::connect(opts).map_err(|e| e.to_string())?;
+    let rows = c
+        .query(
+            &format!("select current_setting('{MARKER_SETTING}', true)"),
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+    let found = rows
+        .rows
+        .first()
+        .and_then(|r| r[0].clone())
+        .unwrap_or_default();
+    if found.is_empty() {
+        return Err(format!(
+            "refused: the Postgres at {}:{} was not started by this test harness (it has no {MARKER_SETTING} marker). \
+             testpg only talks to a cluster it started itself",
+            opts.host, opts.port
+        ));
+    }
+    if found != token {
+        return Err(format!(
+            "refused: the Postgres at {}:{} carries another process's {MARKER_SETTING} marker, not this harness's. \
+             testpg only talks to a cluster it started itself",
+            opts.host, opts.port
+        ));
+    }
+    Ok(c)
 }
 
 /// A fresh password from the operating system's randomness, through `getrandom`.
@@ -191,6 +229,7 @@ impl TestPg {
             host: "127.0.0.1",
             port,
             password,
+            token: random_password().map_err(|e| StartError::Unavailable(e.to_string()))?,
         };
         pg.wait_ready(READY_LIMIT)?;
         Ok(pg)
@@ -273,6 +312,7 @@ impl TestPg {
                 host: "127.0.0.1",
                 port,
                 password: password.clone(),
+                token: random_password().map_err(|e| StartError::Unavailable(e.to_string()))?,
             };
             match t.wait_ready(READY_LIMIT) {
                 Ok(()) => return Ok(t),
@@ -312,13 +352,23 @@ impl TestPg {
         }
     }
 
-    /// Make [`STATEMENT_TIMEOUT`] the cluster's default, and wait until a new session sees it.
+    /// Make [`STATEMENT_TIMEOUT`] the cluster's default and write the harness marker, and wait until a new session
+    /// sees the timeout. The marker is written here, before any caller gets the cluster, so no checked connection exists yet.
     fn set_statement_timeout(&self) -> Result<(), StartError> {
         let secs = STATEMENT_TIMEOUT.as_secs();
         let fail = |e: String| StartError::NotReady(format!("statement_timeout: {e}"));
-        self.psql(&format!("alter system set statement_timeout = '{secs}s'"))
-            .map_err(fail)?;
-        self.psql("select pg_reload_conf()").map_err(fail)?;
+        let raw = |sql: &str| -> Result<(), String> {
+            let mut c = Connection::connect(&self.options()).map_err(|e| e.to_string())?;
+            c.batch_execute(sql).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        raw(&format!("alter system set statement_timeout = '{secs}s'")).map_err(fail)?;
+        raw(&format!(
+            "alter role {USER} set {MARKER_SETTING} = '{}'",
+            self.token
+        ))
+        .map_err(fail)?;
+        raw("select pg_reload_conf()").map_err(fail)?;
         let want = format!("{}min", secs / 60);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -518,7 +568,7 @@ impl TestPg {
     /// Run SQL as the superuser. For test setup only. Like `psql -tAc`, the output is the last statement's rows,
     /// one per line, with columns joined by `|` and a NULL shown as nothing.
     pub fn psql(&self, sql: &str) -> Result<String, String> {
-        let mut c = Connection::connect(&self.options()).map_err(|e| e.to_string())?;
+        let mut c = connect_checked(&self.options(), &self.token)?;
         let rows = c.batch_execute(sql).map_err(|e| e.to_string())?;
         Ok(rows
             .rows
@@ -594,6 +644,8 @@ pub struct SharedPg {
     pub host: &'static str,
     pub port: u16,
     pub password: String,
+    /// The harness marker of the cluster, checked on every connection.
+    token: String,
     /// Names are unique inside the cluster, which is one process's.
     next: std::sync::atomic::AtomicU64,
     /// Template databases already built, by key. Also serialises `create database`, which locks its template.
@@ -618,6 +670,7 @@ pub fn shared() -> &'static SharedPg {
             host: pg.host,
             port: pg.port,
             password: pg.password.clone(),
+            token: pg.token.clone(),
             next: std::sync::atomic::AtomicU64::new(0),
             templates: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
@@ -648,7 +701,7 @@ impl SharedPg {
 
     /// Run SQL as the superuser on the cluster's maintenance database. For test setup only, as [`TestPg::psql`].
     pub fn psql(&self, sql: &str) -> Result<String, String> {
-        let mut c = Connection::connect(&self.options(DATABASE)).map_err(|e| e.to_string())?;
+        let mut c = self.connect_to(DATABASE)?;
         let rows = c.batch_execute(sql).map_err(|e| e.to_string())?;
         Ok(rows
             .rows
@@ -672,8 +725,14 @@ impl SharedPg {
             .and_then(TestPg::process_id)
     }
 
+    /// A connection to `database` that first proves the cluster is the harness's own.
+    fn connect_to(&self, database: &str) -> Result<Connection, String> {
+        connect_checked(&self.options(database), &self.token)
+    }
+
     fn admin(&self) -> Connection {
-        Connection::connect(&self.options(DATABASE)).expect("connect to the shared test cluster")
+        self.connect_to(DATABASE)
+            .unwrap_or_else(|e| panic!("connect to the shared test cluster: {e}"))
     }
 
     /// Roles belong to the cluster, not to a database. A test that creates one (the platform seed does, and so does
@@ -718,7 +777,8 @@ impl SharedPg {
                     .batch_execute(&format!("create database {name} template template0"))
                     .expect("create the template database");
                 {
-                    let mut c = Connection::connect(&self.options(&name))
+                    let mut c = self
+                        .connect_to(&name)
                         .expect("connect to the template database");
                     build(&mut c);
                     // The connection closes here: a template cannot be copied while anyone is connected to it.
@@ -754,7 +814,9 @@ impl TestDb {
     /// A new connection to this database. Keep the `TestDb` alive while it is used: dropping the `TestDb` drops the
     /// database with `force`, which ends the connection.
     pub fn connect(&self) -> Connection {
-        Connection::connect(&self.options()).expect("connect to the test database")
+        self.cluster
+            .connect_to(&self.name)
+            .expect("connect to the test database")
     }
 
     pub fn host(&self) -> &'static str {
@@ -773,7 +835,7 @@ impl TestDb {
 impl Drop for TestDb {
     fn drop(&mut self) {
         // Best effort: the cluster goes when the process does. `force` ends any session a test left open.
-        if let Ok(mut c) = Connection::connect(&self.cluster.options(DATABASE)) {
+        if let Ok(mut c) = self.cluster.connect_to(DATABASE) {
             let _ = c.batch_execute(&format!(
                 "drop database if exists {} with (force)",
                 self.name
