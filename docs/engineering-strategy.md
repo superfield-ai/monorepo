@@ -192,7 +192,7 @@ The Blueprint commit is local to the `blueprint` repository. Pushing it notifies
 
 `workctl` drives the Claude Code CLI as its vendor, using `--vendor claude`. It does not use Claude API access or an API token. The CLI authenticates with the developer's own login, and no API key is set in the environment or in repository secrets. This applies to the development harness only. The Forge's own evaluation workflow, `eval-tier2-nightly.yml`, is separate product code that reads `SF_LLM_API_KEY`. That secret is not set, so the nightly workflow currently has no key.
 
-The ctl binaries and the installed ctl build are described under "Running the loop unattended" in section 5. The `claude` vendor preset runs `claude -p --output-format json --dangerously-skip-permissions`, so an unattended run has no permission prompts. Until `sandboxed-cli-login` lands, a sandboxed run cannot reach the CLI login, and an unsandboxed run needs a human watching.
+The ctl binaries on `PATH` are described under "Running the loop unattended" in section 5. The `claude` vendor preset runs `claude -p --output-format json --dangerously-skip-permissions`, so an unattended run has no permission prompts. Until `sandboxed-cli-login` lands, a sandboxed run cannot reach the CLI login, and an unsandboxed run needs a human watching.
 
 ```text
 Platform customer outcome
@@ -212,13 +212,13 @@ Rules that keep the loop honest:
 - A lost outcome is `Unknown`, never success.
 - Status comes from git and CI. Never set it by hand. `forgectl set-status` accepts only `wontfix`.
 - Never skip or `#[ignore]` a failing test unless a feature in the plan tracks it.
-- The monorepo runs the ctl build installed in `~/.local/bin`. A Platform milestone closes only when the ctl changes it needs are promoted and installed, and every change it needed is on the monorepo trunk.
+- The loop runs the ctl binaries on `PATH`. A Platform milestone closes only when the ctl changes it needs are promoted by ctl, and every change it needed is on the monorepo trunk.
 - Keep `platform/tests/git_roundtrip.sh` green through every change.
 - **CI evidence counts only from a run on the branch's own caught-up commit.** A run on an older commit, or on a branch that has not merged trunk, proves nothing about the merge. Evidence from 10 October 2026: run `20261010T021849Z` compiled `melt-runtime-restart-recovery` against main's `melt-runtime` through the shared target cache.
 - **A lost run is not a verdict.** If flowd drops the connection, the container exits 137, or no report arrives, the outcome is `Unknown`. Rerun it with `forgectl run-ci <id>`. Never read a lost run as red or green. Evidence from 11 October 2026: flowd exited on its idle timeout at 04:07 with a CI run in flight.
 - **A worker's local evidence is advisory.** It runs under the developer's uid with no protected runner. The worker records it in the feature's handoff as an "Execution record": what it ran, the commit, and the result. The gate's CI run decides, not the worker's report.
 - **A harness defect goes to ctl's `consumer-findings` group, with evidence.** The evidence is the run id, the log lines, and the root cause in ctl's code. ctl is the only owner of ctl. This repository does not patch it.
-- **Restart flowd after a ctl install.** forgectl refuses to work while the running flowd is older than the client. Restart the daemon after you reinstall ctl.
+- **Replace a stale flowd after ctl ships a new binary.** forgectl refuses to work while the running flowd is older than the client. Stop the old daemon with `pkill -f .local/bin/flowd` when no CI run is in flight. The next client spawns the new build.
 - **A failed backup never interrupts work.** Pushing trunk and feature branches to GitHub is a backup. A missing push key, a refused push, or a down network must not block a merge, park a feature, or stop `workctl run`. The merge lands on local trunk, the push stays pending, and `forgectl backup` retries it. ctl's spec says the same (`docs/technical/daemon.md` section 9.2). ctl build `018a8f1` contains `merge-lands-without-push-credential`, so `merge-feature` lands the merge even when the push key is unusable and leaves the push pending for `forgectl backup`. flowd's push key does not load on this host. So every merge here uses `merge-feature --no-push`, and trunk is pushed by hand with `git push origin main` when the network allows.
 
 ### What CI evidence covers
@@ -314,7 +314,7 @@ What the first run taught, and how to repeat it:
 
 - **Config on trunk first.** The gate is pinned to trunk's CI definition, so `.forgectl.yaml` and `ci/Dockerfile` had to land on trunk in a bootstrap commit before any feature could pass. ctl's `consumer-first-gate` covers this.
 - **Run from the main checkout.** `sync-all` run from a feature worktree records its pass under that branch's config, and `merge-feature` then refuses the feature. Run `sync-all` only from the main checkout, once trunk has the config.
-- **flowd must be running.** CI runs through flowd. Start the per-user daemon with `nohup setsid ~/.local/bin/flowd --config ~/.config/flowd/config.yaml &`. It listens on `/tmp/lucas-flowd/flowd.sock`. Stop it by killing that process.
+- **flowd starts on demand.** CI runs through flowd. No service manager starts it. A client spawns the `flowd` on `PATH` when it needs the daemon, as `lazy-spawn.md` in ctl sections 2 and 3 describes. The daemon exits after 30 minutes idle. Never enable a `flowd.service` unit on this host.
 - **Merge without pushing.** flowd's push key is unusable here, so use `merge-feature <id> --no-push` and push trunk with git.
 - **Trunk setting.** `set-default-branch` needs a flowd client, so `trunk: 'main'` was written into `.forgectl.yaml` by hand.
 
@@ -322,10 +322,8 @@ What the first run taught, and how to repeat it:
 
 Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all built, so `workctl` may now drive this repository. One feature, `platform-discovery-document`, went from claim to a local merge through `workctl work` with CI and review passing. Evidence is advisory, because flowd runs under the developer's uid. At the time CI reported no test counts. It does since `ci-switch-to-ci-mode`, as section 4 describes under "What CI evidence covers". How to run it:
 
-- **Binaries.** The loop runs `forgectl`, `workctl`, and `flowd` from `~/.local/bin`. Never run them from `~/superfield/ctl/target/release`. ctl's own loop rebuilds that folder at will. In one session the binaries there moved from `018a8f1` to `d435a20`. Put `~/.local/bin` and `~/.bun/bin` on the `PATH`. Or point at forgectl with `FORGECTL_BIN=~/.local/bin/forgectl`. `source scripts/dev-env.sh` does both. It refuses a missing or dirty binary.
-- **Installed ctl build.** ctl's `scripts/install-release.sh` copies `forgectl`, `workctl`, `flowd`, and `forge-rustc-cache` into `~/.local/bin`. It refuses root and any destination outside `$HOME`. It refuses a release that `scripts/check-release.sh` finds stale against trunk. Build first from ctl's clean trunk with `cargo release-all && cargo release-rustc-cache`, then run the installer. The monorepo keeps no pin file. The loop uses whatever build `~/.local/bin` holds, so reinstall after each ctl promotion.
-- **Refreshing ctl.** Run `git -C ~/superfield/ctl fetch` to see new commits. Update ctl's trunk only from a clean checkout. Then rebuild and reinstall as above. Restart flowd afterwards, as the flowd item below says.
-- **flowd.** It runs as the systemd user unit `~/.config/systemd/user/flowd.service`, under the developer's own uid, with `Restart=always`. Its `ExecStart` must run `%h/.local/bin/flowd`, never ctl's own target folder. After a ctl install, run `systemctl --user restart flowd`. Enable linger so it survives logout. Its push key does not load, so it cannot push to GitHub.
+- **Binaries.** The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`. Never run them from `~/superfield/ctl/target/release`. ctl's own loop rebuilds that folder at will. In one session the binaries there moved from `018a8f1` to `d435a20`. Put the ctl binary folder and `~/.bun/bin` on the `PATH`. `source scripts/dev-env.sh` checks the binaries and sets `FORGECTL_BIN`.
+- **flowd.** It runs only on demand, under the developer's own uid. It is the `flowd` on `PATH`, never ctl's own target folder. This host has no systemd unit for it and no linger. Its push key does not load, so it cannot push to GitHub.
 - **Worktrees.** Every worktree lives under `~/tmp/superfield-worktrees/monorepo/`. `workctl work` creates `wt-<id>` there. Never create a worktree inside or beside the repository.
 - **Login.** `workctl` reads `~/.claude/.credentials.json`. It is a symlink to the login under `~/.claude-lg`.
 - **Flow.** `develop-feature` is a registered workctl flow that implements one feature to its acceptance criteria, runs `scripts/ci-gates.sh fast`, and commits. Its definition is `ci/workctl-flows/develop-feature.yaml`. Register it with `workctl flow register develop-feature --file ci/workctl-flows/develop-feature.yaml`.

@@ -167,7 +167,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Before using `forgectl` or `workctl`, install ctl's release binaries into `~/.local/bin`. From a clean ctl trunk, run `cargo release-all && cargo release-rustc-cache`, then `bash scripts/install-release.sh`. Then source the environment script. It points `FORGECTL_BIN` and `PATH` at `~/.local/bin`. It fails with a message when a binary is missing or dirty.
+Before using `forgectl` or `workctl`, put ctl's `forgectl`, `workctl`, and `flowd` binaries on `PATH`. This repository does not build or install them. Then source the environment script. It checks the binaries and points `FORGECTL_BIN` at the one on `PATH`.
 
 ```bash
 source scripts/dev-env.sh
