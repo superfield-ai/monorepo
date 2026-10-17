@@ -155,7 +155,10 @@ fn peer_not_on_the_allow_list_is_refused() {
 fn late_request_from_a_refused_peer_still_gets_the_typed_refusal() {
     let daemon = Daemon::start(own_uid().wrapping_add(1));
     let mut client = daemon.client();
-    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        client.wait_readable(TIMEOUT).unwrap(),
+        "the refusal was not readable"
+    );
     match client.create_key() {
         Err(CcsdError::Refused(Refusal::Unauthorized)) => {}
         other => panic!("expected the typed Unauthorized refusal, got {other:?}"),

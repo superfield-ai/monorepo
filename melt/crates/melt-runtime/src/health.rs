@@ -12,10 +12,15 @@ pub enum Probe {
     Http { port: u16, path: String },
     /// A TCP connect to `127.0.0.1:<port>` inside the container.
     Tcp { port: u16 },
-    /// A Postgres startup handshake to `127.0.0.1:<port>` inside the container. The server must answer with an
-    /// authentication request. A server that still starts up answers `57P03` and is not healthy. A plain TCP
-    /// probe passes as soon as the socket is bound, which is before Postgres accepts logins.
-    Postgres { port: u16 },
+    /// A real Postgres login to `127.0.0.1:<port>` inside the container. The server must verify the supplied
+    /// credential; a server that still starts up answers `57P03` and is not healthy.
+    Postgres {
+        port: u16,
+        user: String,
+        database: String,
+        password: String,
+        password_file: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,8 +72,14 @@ pub(crate) fn probe_once(c: &Container, check: &HealthCheck) -> Result<(), Strin
         Probe::Tcp { port } => c
             .tcp_connect(*port, check.timeout)
             .map_err(|e| e.to_string()),
-        Probe::Postgres { port } => c
-            .postgres_ready(*port, check.timeout)
+        Probe::Postgres {
+            port,
+            user,
+            database,
+            password,
+            ..
+        } => c
+            .postgres_ready(*port, user, database, password, check.timeout)
             .map_err(|e| e.to_string()),
     }
 }
@@ -76,6 +87,7 @@ pub(crate) fn probe_once(c: &Container, check: &HealthCheck) -> Result<(), Strin
 /// The Postgres startup handshake over an open stream. Sends a protocol 3.0 startup message for `postgres` and reads
 /// the first reply. An authentication request (`R`) means the server accepts logins. An error response (`E`) is
 /// unhealthy and carries its SQLSTATE, for example `57P03` while the server starts up.
+#[cfg(test)]
 pub(crate) fn postgres_handshake<S: std::io::Read + std::io::Write>(
     mut s: S,
 ) -> Result<(), String> {
