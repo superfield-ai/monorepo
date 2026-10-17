@@ -681,6 +681,17 @@ pub fn shared() -> &'static SharedPg {
     })
 }
 
+/// The roles and databases of one test in the shared cluster. Roles and databases belong to the cluster, not to a
+/// database, so tests that run at once in one cluster must not share a name. A scope hands out names that end in its own
+/// suffix ([`Scope::name`]). Dropping it drops every database and role of the cluster that ends in that suffix, which
+/// is idempotent: names that are already gone, from a test that crashed halfway, are skipped.
+///
+/// It derefs to the cluster, so `scope.host`, `scope.port`, `scope.password` and `scope.psql(..)` work as on a [`TestPg`].
+pub struct Scope {
+    cluster: &'static SharedPg,
+    pub suffix: String,
+}
+
 /// A database of the shared cluster, owned by one test. Dropping it drops the database.
 pub struct TestDb {
     cluster: &'static SharedPg,
@@ -761,6 +772,44 @@ impl SharedPg {
         format!("{stem}_{}_{n}", std::process::id())
     }
 
+    /// A new scope with a suffix no other scope of this process has.
+    pub fn scope(&'static self) -> Scope {
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Scope {
+            cluster: self,
+            suffix: format!("s{}x{n}", std::process::id()),
+        }
+    }
+
+    /// Drop every database and role whose name ends in `_<suffix>`. Safe to repeat.
+    pub fn drop_suffixed(&self, suffix: &str) {
+        let Ok(mut c) = Connection::connect(&self.options(DATABASE)) else {
+            return;
+        };
+        let like = format!("%\\_{suffix}");
+        for (catalog, column, drop) in [
+            ("pg_database", "datname", "database"),
+            ("pg_roles", "rolname", "role"),
+        ] {
+            let found = c.query(
+                &format!("select {column} from {catalog} where {column} like $1"),
+                &[Some(like.as_str())],
+            );
+            for row in found.map(|r| r.rows).unwrap_or_default() {
+                let name = row[0].clone().unwrap_or_default();
+                let Ok(quoted) = melt_pg::escape::quote_ident(&name) else {
+                    continue;
+                };
+                let force = if drop == "database" {
+                    " with (force)"
+                } else {
+                    ""
+                };
+                let _ = c.batch_execute(&format!("drop {drop} if exists {quoted}{force}"));
+            }
+        }
+    }
+
     /// An empty database.
     pub fn database(&'static self) -> TestDb {
         self.database_from_template_name("template0", "t")
@@ -802,6 +851,32 @@ impl SharedPg {
             cluster: self,
             name,
         }
+    }
+}
+
+impl Scope {
+    /// `stem` made unique to this scope: `app_rw` becomes `app_rw_s123x4`.
+    pub fn name(&self, stem: &str) -> String {
+        format!("{stem}_{}", self.suffix)
+    }
+}
+
+impl std::ops::Deref for Scope {
+    type Target = SharedPg;
+    fn deref(&self) -> &SharedPg {
+        self.cluster
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        self.cluster.drop_suffixed(&self.suffix);
+    }
+}
+
+impl fmt::Debug for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Scope {{ suffix: {} }}", self.suffix)
     }
 }
 

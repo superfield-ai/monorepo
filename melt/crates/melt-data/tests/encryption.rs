@@ -3,15 +3,15 @@
 use melt_core::Redacted;
 use melt_cred::kms::{Kms, KmsError};
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_data::registry::{Accessor, DataError, Registry};
 use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use serde_json::{from_str, json, Value};
 use std::sync::Arc;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -23,14 +23,14 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     kms: Arc<Kms>,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -40,11 +40,13 @@ impl Env {
         })
         .unwrap();
         apply_app(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
         )
         .unwrap();
         apply_audit(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
         )
         .unwrap();
         Env {
@@ -56,11 +58,27 @@ impl Env {
     fn registry(&self, kms: Option<Arc<Kms>>) -> Registry {
         let audit_kms = Arc::new(Kms::new(vec![(1, [4u8; 32])]).unwrap());
         let audit = Arc::new(AuditLog::new(
-            Pool::new(opts(&self.pg, "audit_w", "pw", "superfield_audit"), 2),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("audit_w"),
+                    "pw",
+                    &self.pg.name("superfield_audit"),
+                ),
+                2,
+            ),
             audit_kms,
         ));
         let r = Registry::new(
-            Pool::new(opts(&self.pg, "app_rw", "pw", "superfield_app"), 3),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("app_rw"),
+                    "pw",
+                    &self.pg.name("superfield_app"),
+                ),
+                3,
+            ),
             audit,
         );
         match kms {
@@ -70,7 +88,13 @@ impl Env {
     }
 
     fn admin(&self) -> Connection {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_app")).unwrap()
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
     }
 
     fn raw(&self, id: &str) -> Value {
