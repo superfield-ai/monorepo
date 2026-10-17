@@ -135,12 +135,29 @@ mod release_gate_tests {
 
     fn fake_binary(dir: &std::path::Path, name: &str, banner: &str) {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\necho '{banner}'\n")).unwrap();
+        let temp = dir.join(format!(
+            ".{name}.tmp-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .unwrap();
+        use std::io::Write;
+        file.write_all(format!("#!/bin/sh\necho '{banner}'\n").as_bytes())
+            .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                .unwrap();
         }
+        file.sync_all().unwrap();
+        drop(file);
+        std::fs::rename(&temp, &path).unwrap();
+        std::fs::File::open(dir).unwrap().sync_all().unwrap();
     }
 
     #[test]

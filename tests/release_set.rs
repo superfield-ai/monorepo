@@ -36,14 +36,11 @@ fn head() -> String {
 
 /// A fake binary whose `--version` prints a banner stamped with `stamp`.
 fn fake(dir: &Path, name: &str, stamp: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join(name);
-    std::fs::write(
+    crate::support::write_executable_atomic(
         &p,
-        format!("#!/bin/sh\necho \"{name} 0.1.0 ({stamp}) · by superfield.co\"\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!("#!/bin/sh\necho \"{name} 0.1.0 ({stamp}) · by superfield.co\"\n").as_bytes(),
+    );
 }
 
 fn check(dir: &Path) -> (bool, String) {

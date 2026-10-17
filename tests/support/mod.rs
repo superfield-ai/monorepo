@@ -10,6 +10,44 @@ pub mod lib_helpers;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Install an executable test fixture atomically. Writing directly to a path
+/// that another test process may exec can leave that process with ETXTBSY
+/// while the writer still has the file open. Keep the write fd on a sibling,
+/// fsync it, close it, and only then publish the executable with rename.
+pub fn write_executable_atomic(path: &std::path::Path, contents: &[u8]) {
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().expect("executable fixture needs a parent");
+    std::fs::create_dir_all(parent).unwrap();
+    let temp = parent.join(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .unwrap();
+    file.write_all(contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::rename(&temp, path).unwrap();
+    // Make the publication durable too; this is cheap for test fixtures and
+    // keeps the helper's ordering explicit on filesystems with delayed dirs.
+    File::open(parent).unwrap().sync_all().unwrap();
+}
+
 /// `tests-never-touch-real-home`: runs before `main` — before the harness has
 /// started a single test thread — and points `HOME` and every XDG base
 /// directory of this test process at a pid-stamped scratch home.

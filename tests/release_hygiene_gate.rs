@@ -58,16 +58,10 @@ fn fake_release_binary(project: &Path, name: &str, sha: &str) {
     let dir = project.join("target").join("release");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
-    std::fs::write(
+    crate::support::write_executable_atomic(
         &path,
-        format!("#!/bin/sh\necho '{name} 0.0.0 ({sha}) · by test'\n"),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        format!("#!/bin/sh\necho '{name} 0.0.0 ({sha}) · by test'\n").as_bytes(),
+    );
 }
 
 #[test]
