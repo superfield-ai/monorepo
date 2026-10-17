@@ -198,10 +198,13 @@ fn a_runtime_that_cannot_enforce_a_hard_limit_refuses_the_profile_not_the_limit(
         .unwrap_err();
     assert!(matches!(err, ProtocolError::PolicyDenied(_)), "{err}");
     let text = err.to_string();
-    assert!(text.contains("ci-small refused"), "{text}");
+    assert!(text.contains("execution profile ci-small is unavailable on this host"), "{text}");
     assert!(text.contains("pids_max=512"), "{text}");
     assert!(text.contains("workspace_bytes=10737418240"), "{text}");
     assert!(text.contains("weaker developer profile"), "{text}");
+    assert!(text.contains("Only runs that explicitly name ci-small are affected"), "{text}");
+    assert!(text.contains("runs that do not name this profile are unaffected"), "{text}");
+    assert!(text.contains("execution_profiles:` in config.yaml"), "{text}");
     assert!(h.runner.calls().is_empty(), "nothing ran under weaker limits");
 
     // The pure decision, for both hard limits separately.
@@ -225,6 +228,21 @@ fn a_runtime_that_cannot_enforce_a_hard_limit_refuses_the_profile_not_the_limit(
 }
 
 #[test]
+fn refusal_can_name_configured_consumers_without_calling_all_ci_unavailable() {
+    let caps = RuntimeCapabilities::none("docker info could not run: daemon unavailable");
+    let err = crate::profile_limits::admit_with_consumers(
+        &ExecutionProfiles::default(),
+        "ci-small",
+        &caps,
+        &["ctl".to_string(), "monorepo".to_string()],
+    )
+    .unwrap_err();
+    assert!(err.contains("configured consumers: ctl, monorepo"), "{err}");
+    assert!(err.contains("Only runs that explicitly name ci-small are affected"), "{err}");
+    assert!(err.contains("Configure a separately named weaker developer profile"), "{err}");
+}
+
+#[test]
 fn runtime_capabilities_follow_the_docker_decision_table() {
     let c = RuntimeCapabilities::from_docker_facts("overlayfs", "2", false, "", "rw,relatime");
     assert!(c.pids_limit && !c.storage_quota, "{c:?}");
@@ -240,6 +258,10 @@ fn runtime_capabilities_follow_the_docker_decision_table() {
     assert!(c.storage_quota && c.pids_limit);
     let none = RuntimeCapabilities::none("docker info failed");
     assert!(!none.pids_limit && !none.storage_quota);
+    let unknown_fs = RuntimeCapabilities::from_docker_facts("overlayfs", "2", false, "", "rw");
+    assert!(unknown_fs
+        .detail
+        .contains("backing filesystem unavailable (Docker did not report Backing Filesystem)"));
     let mounts = "/dev/a / ext4 rw 0 0\n/dev/b /var/lib/docker xfs rw,prjquota 0 0\n";
     assert_eq!(
         crate::profile_limits::mount_options_for(mounts, Path::new("/var/lib/docker/overlay2")),

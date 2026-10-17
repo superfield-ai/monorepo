@@ -442,6 +442,7 @@ push:
 # key, a zero, a connect/TLS budget larger than the deadline, or a recheck
 # interval over 1000 ms is a load-time refusal naming the key. Per-attempt
 # retained output is NOT here: it is `execution_profiles[].output_retained_bytes`.
+
 control_plane:
   control_rpc_deadline_secs: 5          # server wraps every control handler; client sends it as grpc-timeout
   connect_timeout_secs: 3               # TCP connect, inside the deadline
@@ -472,6 +473,23 @@ control_plane:
 # Where the context service keeps namespace stores and its operation runtime.
 context_root: /var/lib/flowd/context
 ```
+
+## Unavailable execution profiles
+
+At startup flowd checks each configured named execution profile against the
+limits the local runtime can actually enforce. If a hard limit is unavailable,
+flowd reports the profile as unavailable, names the unenforceable dimensions
+and the runtime evidence, and suggests configuring a separately named weaker
+developer profile under `execution_profiles:` in `config.yaml`. The diagnostic
+also lists registered project consumers when policy provides them. This is a
+profile-specific refusal: only runs that explicitly name the unavailable
+profile are affected; runs that do not name it remain eligible.
+
+When Docker does not report its backing filesystem, flowd says so explicitly
+(`backing filesystem unavailable (Docker did not report Backing Filesystem)`)
+rather than displaying an ambiguous `?`. Operators should resolve the Docker
+storage and cgroup configuration before selecting the affected profile for a
+protected run.
 
 **Upgrade note — `network_grants` is a fail-closed migration, not a bug.**
 Before `flowd-network-egress`, a bare `capability_grants: [{capability:
