@@ -49,7 +49,6 @@ const FORBIDDEN: &[&str] = &[
     "forge-workflow",
     "forge-agent",
     "forge-sandbox",
-    "forge-supervisor",
     "forge-flowd",
     "forge-flowd-protocol",
     "forge-flowd-client",

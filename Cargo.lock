@@ -659,15 +659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-supervisor"
-version = "0.3.0"
-dependencies = [
- "forge-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "forge-workflow"
 version = "0.3.0"
 dependencies = [
