@@ -927,6 +927,15 @@ pub(super) fn execute(
                 println!("{}", note);
             }
             let reasons = db.check_merge_ready(&id);
+            if let Some(feature) = db.features.get(&id) {
+                println!(
+                    "{}: CI collected={} executed={} skipped={}",
+                    id,
+                    feature.ci_tests_collected,
+                    feature.ci_tests_executed,
+                    feature.ci_tests_skipped
+                );
+            }
             // `ci-docs-only-profile`: the verdict names which CI profile the
             // recorded result came from, so a light run is never mistaken
             // for the full command.

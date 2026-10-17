@@ -141,6 +141,8 @@ pub struct DerivedFeature {
     #[serde(default)]
     pub ci_tests_executed: u32,
     #[serde(default)]
+    pub ci_tests_skipped: u32,
+    #[serde(default)]
     pub ci_head_sha: Option<String>,
     #[serde(default)]
     pub ci_run_id: Option<String>,
@@ -189,6 +191,7 @@ impl Default for DerivedFeature {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             ci_output: None,
@@ -216,6 +219,7 @@ impl DerivedFeature {
             ci_interrupted: feature.ci_interrupted,
             ci_tests_collected: feature.ci_tests_collected,
             ci_tests_executed: feature.ci_tests_executed,
+            ci_tests_skipped: feature.ci_tests_skipped,
             ci_head_sha: feature.ci_head_sha.clone(),
             ci_run_id: feature.ci_run_id.clone(),
             ci_output: feature.ci_output.clone(),

@@ -95,6 +95,7 @@
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,

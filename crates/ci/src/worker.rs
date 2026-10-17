@@ -462,6 +462,7 @@ pub(crate) fn ran_record(
         conclusion: report.conclusion.clone(),
         tests_collected: 0,
         tests_executed: 0,
+        tests_skipped: 0,
         recorded_at: now,
         receipt,
         selection: Vec::new(),

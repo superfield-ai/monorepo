@@ -47,5 +47,8 @@ fi
 # named, with their reasons, in the log and in the report. Empty elsewhere.
 here=$(dirname "$0")
 "$here/not-run-in-ci.sh"
-not_run=$("$here/not-run-in-ci.sh" --json)
-printf '{"collected":%s,"executed":%s,"not_run":%s}\n' "$collected" "$executed" "$not_run" >"$FORGECTL_CI_REPORT"
+skipped=$("$here/not-run-in-ci.sh" --json)
+# Every skipped test comes from the committed TSV. Keeping the full entries
+# lets the gate name the test and reason, while the client counts them for
+# show-feature/check-merge-ready.
+printf '{"collected":%s,"executed":%s,"skipped":%s}\n' "$collected" "$executed" "$skipped" >"$FORGECTL_CI_REPORT"
