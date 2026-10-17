@@ -12,11 +12,10 @@ Search the canonical documents before you ask the owner anything. Ask only when 
 
 ## The loop
 
-Run every command from the repository root. The loop runs the pinned ctl release, never ctl's working build.
+Run every command from the repository root. The loop runs the ctl release binaries in `~/.local/bin`, installed from ctl's clean trunk. It never runs ctl's `target/` folder.
 
 ```sh
-bash scripts/ctl-pin.sh              # builds the tag in ctl.pin, prints the bin folder
-export PATH=~/tmp/ctl-pins/bin:~/.bun/bin:$PATH
+export PATH=~/.local/bin:~/.bun/bin:$PATH
 forgectl show-plan                   # what is ready, in pick order
 forgectl show-feature <id>           # criteria, test plan, handoff
 workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox --timeout 3600
@@ -40,7 +39,7 @@ docker run --rm --privileged -e FORGE_NESTED_CONTAINERS=1 -v "$PWD:$PWD" -w "$PW
 
 - Run up to three CI runs at once, and merge each one in turn. A run counts only if its base is current trunk at merge time. Rerun a lost run with `forgectl run-ci <id>`. See "What CI evidence covers" in section 4.
 - Keep disk above 40 GB. Delete a merged branch's cache partition and worktree `target/` through a container. Give a parallel worker a private `CARGO_TARGET_DIR`. See "Running the loop unattended" in section 5.
-- To move the ctl pin, follow "Pinned ctl build" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
+- To install or refresh ctl's binaries, follow "Installed ctl build" in [docs/engineering-strategy.md](docs/engineering-strategy.md) section 5.
 - Plan edits run with `FORGECTL_CAPS=spec,plan,replan`. Run `forgectl show-capabilities` to see what you hold.
 
 ## Harness defects
@@ -53,16 +52,16 @@ Until the fix lands, note the workaround in the feature's handoff in this plan. 
 
 All in [docs/engineering-strategy.md](docs/engineering-strategy.md) unless noted.
 
-| Topic                                                         | Canonical section                                      |
-| ------------------------------------------------------------- | ------------------------------------------------------ |
-| The plan as the only tracker, GitHub as a mirror              | Section 3, and "Two forgectl instances" in section 4   |
-| Where `ctl` and `blueprint` live, and why we never edit them  | Section 3                                              |
-| Licensing and the closed `platform/` directory                | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
-| Buy versus build: the procedure every dependency choice uses  | "Buy versus build" in section 3, and section 8         |
-| Database schema                                               | "Database migration policy"                            |
-| Advisory evidence, status, skipped tests, and failed backups  | "Rules that keep the loop honest" in section 4         |
-| What the `fast` and `ci` gates run, and what CI skips         | "What CI evidence covers" in section 4                 |
-| Who merges, and what the owner decides                        | "Roles" in section 4                                   |
-| What each forgectl capability allows, and who grants `gate`   | "Capabilities" in section 4                            |
-| ctl binaries, the pinned ctl build, flowd, and worktree paths | "Running the loop unattended" in section 5             |
-| Handoffs and the five questions every feature answers         | Section 7                                              |
+| Topic                                                            | Canonical section                                      |
+| ---------------------------------------------------------------- | ------------------------------------------------------ |
+| The plan as the only tracker, GitHub as a mirror                 | Section 3, and "Two forgectl instances" in section 4   |
+| Where `ctl` and `blueprint` live, and why we never edit them     | Section 3                                              |
+| Licensing and the closed `platform/` directory                   | "Licensing" in section 3, and [LICENSE.md](LICENSE.md) |
+| Buy versus build: the procedure every dependency choice uses     | "Buy versus build" in section 3, and section 8         |
+| Database schema                                                  | "Database migration policy"                            |
+| Advisory evidence, status, skipped tests, and failed backups     | "Rules that keep the loop honest" in section 4         |
+| What the `fast` and `ci` gates run, and what CI skips            | "What CI evidence covers" in section 4                 |
+| Who merges, and what the owner decides                           | "Roles" in section 4                                   |
+| What each forgectl capability allows, and who grants `gate`      | "Capabilities" in section 4                            |
+| ctl binaries, the installed ctl build, flowd, and worktree paths | "Running the loop unattended" in section 5             |
+| Handoffs and the five questions every feature answers            | Section 7                                              |

@@ -79,10 +79,6 @@ check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
 
-step "ctl pin"
-# The pin parses, and the candidate rule holds on a synthetic tag set. It needs git only, never ctl.
-check bash tests/ctl-pin-selftest.sh
-
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
 # tampered one is refused, and a defeat run without the check installs it.
