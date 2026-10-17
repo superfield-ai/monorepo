@@ -502,6 +502,21 @@ limits on the innermost spawn is.
 
 ## Per-step build caches
 
+### Disposable storage ownership and reclamation
+
+Disposable volume covers and ephemeral cache mounts use the managed CI
+storage root (`FORGE_CI_STORAGE_ROOT`, then `$XDG_STATE_HOME/forgectl/ci-storage`)
+and carry a `.forge-storage-record.json` ownership record. Persistent mounts
+remain content keyed and partitioned by checkout, project, and trust profile;
+their writable state is never shared between concurrent runs. The record is
+kept when deletion fails, including the path and retry count, so flowd startup
+reconciliation can retry it and inventory can report the bytes. Reclamation
+only considers records whose owner token is no longer live and never follows
+symlinks or removes unmarked legacy data. Operators can inspect records with
+`forge_core::cache::storage_inventory` and retry recognized stale trees with
+`reclaim_storage`; unknown `$TMPDIR/forge-ci-volumes` contents are reported
+and preserved.
+
 **Status: adopted 2026-09, implemented by `ci-build-cache-capability`.** The
 network capability above answers "how does a step reach the network at all,"
 but the actual gate this repository has been failing on —

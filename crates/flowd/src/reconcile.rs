@@ -284,6 +284,25 @@ pub fn reconcile_orphans_in_instance(
         }
     });
 
+    // Disposable bind mounts are recorded under the managed CI storage root.
+    // Reconcile them after a killed client/daemon; records that cannot be
+    // removed remain in inventory for a later retry.
+    let pending = forge_core::cache::reclaim_storage(&forge_core::cache::managed_storage_root());
+    for record in pending {
+        eprintln!(
+            "flowd: reconcile: CI storage cleanup pending for {} (attempt {}): {}",
+            record.path.display(),
+            record.attempts,
+            record.last_error.as_deref().unwrap_or("unknown error")
+        );
+    }
+    // One bounded compatibility sweep for the old untracked temp location.
+    // It only removes directories carrying a dead `.forge-run` marker.
+    let legacy = std::env::temp_dir().join("forge-ci-volumes");
+    for failure in forge_core::cache::reclaim_legacy_run_dirs(&legacy) {
+        eprintln!("flowd: reconcile: legacy CI storage cleanup pending: {failure}");
+    }
+
     Ok(report)
 }
 
