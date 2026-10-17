@@ -4,9 +4,9 @@
 use melt_auth::challenge::{apply, ChallengeError, ChallengeStore, PUBLIC_KEY_LEN};
 use melt_auth::token::generate_signing_key;
 use melt_core::Redacted;
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,7 @@ use std::sync::{Arc, Barrier};
 const CCSD_SIGN_DOMAIN: &[u8] = b"ccsd-proof-of-possession-v1\0";
 const NOW: u64 = 1_800_000_000;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -29,14 +29,14 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     clock: Arc<AtomicU64>,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -45,8 +45,11 @@ impl Env {
             roles,
         })
         .unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap())
-            .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
         Env {
             pg,
             clock: Arc::new(AtomicU64::new(NOW)),
@@ -56,7 +59,12 @@ impl Env {
     fn store(&self) -> ChallengeStore {
         let clock = self.clock.clone();
         ChallengeStore::new(Pool::new(
-            opts(&self.pg, "app_rw", "pw", "superfield_app"),
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
             8,
         ))
         .with_clock(move || clock.load(Ordering::SeqCst))

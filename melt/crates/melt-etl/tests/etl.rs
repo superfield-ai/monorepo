@@ -2,7 +2,7 @@
 
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_etl::reconcile::{
     check_against_source, check_run, mark_reprocessed, quarantined, quarantined_raw, read_payload,
 };
@@ -12,13 +12,13 @@ use melt_etl::{
     SourceError, Status, VecSource,
 };
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use std::sync::Arc;
 use std::time::Duration;
 
 const KEY_ID: &str = "etl-raw";
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -30,14 +30,14 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     kms: Arc<Kms>,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -46,8 +46,11 @@ impl Env {
             roles,
         })
         .unwrap();
-        apply(&mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap())
-            .unwrap();
+        apply(
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap(),
+        )
+        .unwrap();
         Env {
             pg,
             kms: Arc::new(Kms::new(vec![(1, [9u8; 32])]).unwrap()),
@@ -55,11 +58,23 @@ impl Env {
     }
 
     fn app(&self) -> Connection {
-        Connection::connect(&opts(&self.pg, "app_rw", "pw", "superfield_app")).unwrap()
+        Connection::connect(&opts(
+            &self.pg,
+            &self.pg.name("app_rw"),
+            "pw",
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
     }
 
     fn admin(&self) -> Connection {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_app")).unwrap()
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
     }
 
     fn run_with(
@@ -832,7 +847,12 @@ fn only_one_runner_works_a_stream_at_a_time() {
     let env = Env::new();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (go_tx, go_rx) = std::sync::mpsc::channel();
-    let pg = opts(&env.pg, "app_rw", "pw", "superfield_app");
+    let pg = opts(
+        &env.pg,
+        &env.pg.name("app_rw"),
+        "pw",
+        &env.pg.name("superfield_app"),
+    );
     let kms = env.kms.clone();
     let first = std::thread::spawn(move || {
         let mut conn = Connection::connect(&pg).unwrap();
@@ -938,7 +958,12 @@ fn the_database_refuses_to_move_the_cursor_backward_even_if_something_else_moved
         .run_with(
             &mut src,
             cfg_batch(10),
-            &mut Interloper(opts(&env.pg, USER, &env.pg.password, "superfield_app")),
+            &mut Interloper(opts(
+                &env.pg,
+                USER,
+                &env.pg.password,
+                &env.pg.name("superfield_app"),
+            )),
         )
         .unwrap_err();
     assert!(matches!(e, EtlError::Invariant(_)), "{e}");

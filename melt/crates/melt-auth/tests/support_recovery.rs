@@ -11,9 +11,9 @@ use melt_auth::token::{generate_signing_key, IssueRequest, Issuer, TokenKind, Ve
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +22,7 @@ const HOUR: u64 = 3600;
 const DELAY: u64 = 24 * HOUR;
 const WINDOW: u64 = 72 * HOUR;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -62,7 +62,7 @@ impl Devices for FakeDevices {
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     issuer: Arc<Issuer>,
     clock: Arc<AtomicU64>,
     devices: Arc<FakeDevices>,
@@ -70,8 +70,8 @@ struct Env {
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -81,13 +81,15 @@ impl Env {
         })
         .unwrap();
         let mut app =
-            Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap();
+            Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap();
         apply_auth(&mut app).unwrap();
         apply(&mut app).unwrap();
         apply_support(&mut app).unwrap();
         apply_support(&mut app).expect("applying twice is a no-op");
         apply_audit(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
         )
         .unwrap();
         Env {
@@ -102,12 +104,28 @@ impl Env {
     }
 
     fn pool(&self) -> Pool {
-        Pool::new(opts(&self.pg, "app_rw", "pw", "superfield_app"), 8)
+        Pool::new(
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
+            8,
+        )
     }
 
     fn audit(&self) -> Arc<AuditLog> {
         Arc::new(AuditLog::new(
-            Pool::new(opts(&self.pg, "audit_w", "pw", "superfield_audit"), 2),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("audit_w"),
+                    "pw",
+                    &self.pg.name("superfield_audit"),
+                ),
+                2,
+            ),
             Arc::new(Kms::new(vec![(1, [6u8; 32])]).unwrap()),
         ))
     }
@@ -182,25 +200,35 @@ impl Env {
     }
 
     fn audit_actions(&self) -> Vec<String> {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_audit"))
-            .unwrap()
-            .query(
-                "select action || ':' || actor_id from audit_log order by id",
-                &[],
-            )
-            .unwrap()
-            .rows
-            .into_iter()
-            .filter_map(|r| r[0].clone())
-            .collect()
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_audit"),
+        ))
+        .unwrap()
+        .query(
+            "select action || ':' || actor_id from audit_log order by id",
+            &[],
+        )
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|r| r[0].clone())
+        .collect()
     }
 
     fn count(&self, sql: &str) -> i64 {
-        Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_app"))
-            .unwrap()
-            .query(sql, &[])
-            .unwrap()
-            .rows[0][0]
+        Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
+        .query(sql, &[])
+        .unwrap()
+        .rows[0][0]
             .clone()
             .unwrap()
             .parse()
@@ -616,7 +644,12 @@ fn if_the_audit_store_is_down_nothing_is_opened_approved_cancelled_or_completed(
     let good = env.support();
     let id = open(&env, &good);
     good.approve(&env.approver("bob"), &id).unwrap();
-    let mut dead = opts(&env.pg, "audit_w", "pw", "superfield_audit");
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
     dead.port = 1;
     let blind = env.support_with(Arc::new(AuditLog::new(
         Pool::new(dead, 1),
@@ -689,7 +722,7 @@ fn racing_finishers_produce_exactly_one_grant() {
     svc.approve(&env.approver("carol"), &id).unwrap();
     env.advance_to(NOW + DELAY);
     // Slow the claim so every finisher gets past the early checks before the first one commits.
-    Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app"))
+    Connection::connect(&opts(&env.pg, USER, &env.pg.password, &env.pg.name("superfield_app")))
         .unwrap()
         .batch_execute(
             "create function slow_claim() returns trigger language plpgsql as $$ begin perform pg_sleep(0.6); return new; end $$;
@@ -712,8 +745,13 @@ fn racing_finishers_produce_exactly_one_grant() {
     assert_eq!(env.count("select count(*)::text from recovery_grants"), 1);
     assert_eq!(env.devices.revoked.lock().unwrap().len(), 1);
     // One "completed" entry for the one grant. The finishers that lost the claim are recorded as denied.
-    let mut audit =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut audit = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let completed = |c: &mut Connection, result: &str| -> i64 {
         c.query(
             "select count(*)::text from audit_log where action = 'recovery.support.completed' and result = $1",

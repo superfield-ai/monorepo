@@ -2,14 +2,14 @@
 
 use melt_core::Redacted;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_data::registry::{Accessor, DataError, Registry};
 use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use serde_json::{from_str as parse, json, Value};
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
@@ -20,8 +20,8 @@ fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
     }
 }
 
-fn registry(pg: &TestPg) -> Registry {
-    let roles = default_roles()
+fn registry(pg: &Scope) -> Registry {
+    let roles = default_roles_for(&pg.suffix)
         .into_iter()
         .map(|r| (r, Redacted::new("pw".to_string())))
         .collect();
@@ -30,19 +30,29 @@ fn registry(pg: &TestPg) -> Registry {
         roles,
     })
     .unwrap();
-    apply_app(&mut Connection::connect(&opts(pg, USER, &pg.password, "superfield_app")).unwrap())
-        .unwrap();
+    apply_app(
+        &mut Connection::connect(&opts(pg, USER, &pg.password, &pg.name("superfield_app")))
+            .unwrap(),
+    )
+    .unwrap();
     apply_audit(
-        &mut Connection::connect(&opts(pg, USER, &pg.password, "superfield_audit")).unwrap(),
+        &mut Connection::connect(&opts(pg, USER, &pg.password, &pg.name("superfield_audit")))
+            .unwrap(),
     )
     .unwrap();
     let kms = std::sync::Arc::new(melt_cred::kms::Kms::new(vec![(1, [3u8; 32])]).unwrap());
     let audit = std::sync::Arc::new(AuditLog::new(
-        Pool::new(opts(pg, "audit_w", "pw", "superfield_audit"), 2),
+        Pool::new(
+            opts(pg, &pg.name("audit_w"), "pw", &pg.name("superfield_audit")),
+            2,
+        ),
         kms,
     ));
     Registry::new(
-        Pool::new(opts(pg, "app_rw", "pw", "superfield_app"), 3),
+        Pool::new(
+            opts(pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+            3,
+        ),
         audit,
     )
 }
@@ -55,7 +65,7 @@ const CUSTOMER: &str = r#"{"type":"object","required":["name"],"properties":{"na
 
 #[test]
 fn validated_create_get_update() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let reg = registry(&pg);
     reg.register_type(
         &Accessor::system("schema-test"),
@@ -106,7 +116,8 @@ fn validated_create_get_update() {
         reg.create(&who(), "ghost", &parse::<Value>("{}").unwrap(), None),
         Err(DataError::UnknownType(_))
     ));
-    let mut admin = Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap();
+    let mut admin =
+        Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap();
     assert_eq!(
         admin
             .query("select count(*)::int from entities", &[])
@@ -156,7 +167,7 @@ fn validated_create_get_update() {
 
 #[test]
 fn schemas_melt_cannot_enforce_are_never_stored() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let reg = registry(&pg);
     let e = reg
         .register_type(
@@ -176,7 +187,7 @@ fn schemas_melt_cannot_enforce_are_never_stored() {
 
 #[test]
 fn sensitive_types_are_refused_until_encryption_exists() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let reg = registry(&pg);
     reg.register_type(
         &Accessor::system("schema-test"),
@@ -213,7 +224,8 @@ fn sensitive_types_are_refused_until_encryption_exists() {
         .as_deref(),
         Some("23514")
     );
-    let mut admin = Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap();
+    let mut admin =
+        Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap();
     assert_eq!(
         admin
             .query("select count(*)::int from entities", &[])
@@ -227,7 +239,7 @@ fn sensitive_types_are_refused_until_encryption_exists() {
 
 #[test]
 fn hostile_strings_are_data() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let reg = registry(&pg);
     reg.register_type(
         &Accessor::system("schema-test"),
