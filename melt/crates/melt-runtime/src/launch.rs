@@ -1243,19 +1243,31 @@ impl Container {
         })?
     }
 
-    /// A Postgres startup handshake to `127.0.0.1:<port>` inside the container. Healthy when the server answers with
-    /// an authentication request (`R`). An error response carries its SQLSTATE in the error, so `57P03` (starting
-    /// up) reads as unhealthy with its reason. No credentials are sent.
-    pub fn postgres_ready(&self, port: u16, timeout: Duration) -> Result<()> {
+    /// A real Postgres login to `127.0.0.1:<port>` inside the container, verified with the supplied credential.
+    pub fn postgres_ready(
+        &self,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<()> {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let user = user.to_owned();
+        let database = database.to_owned();
+        let password = password.to_owned();
         self.in_netns(move || {
-            let s = TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))?;
-            s.set_read_timeout(Some(timeout))
-                .and_then(|()| s.set_write_timeout(Some(timeout)))
-                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))?;
-            crate::health::postgres_handshake(s)
-                .map_err(|m| Error::Unhealthy(format!("postgres {addr}: {m}")))
+            let options = melt_pg::ConnectOptions {
+                host: "127.0.0.1".into(),
+                port,
+                user,
+                password: melt_core::Redacted::new(password),
+                database,
+                timeout: Some(timeout),
+            };
+            melt_pg::Connection::connect(&options)
+                .map(|_| ())
+                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))
         })?
     }
 

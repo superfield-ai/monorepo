@@ -148,7 +148,13 @@ impl TestPg {
             "testpg",
             image,
             HealthCheck {
-                probe: Probe::Postgres { port: SERVER_PORT },
+                probe: Probe::Postgres {
+                    port: SERVER_PORT,
+                    user: USER.into(),
+                    database: DATABASE.into(),
+                    password: password.clone(),
+                    password_file: String::new(),
+                },
                 timeout: Duration::from_secs(2),
                 interval: Duration::from_millis(200),
                 deadline: READY_LIMIT,

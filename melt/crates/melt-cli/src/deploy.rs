@@ -84,6 +84,7 @@ pub struct Workload {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthSpec {
     pub probe: Probe,
+    pub password_secret: Option<String>,
     pub timeout_ms: u64,
     pub interval_ms: u64,
     pub deadline_secs: u64,
@@ -328,6 +329,15 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
         Some(_) => return Err(format!("{what}: secrets must be a mapping")),
     }
+    if let Some(h) = &health {
+        if let Some(secret) = &h.password_secret {
+            if !secrets.contains_key(secret) {
+                return Err(format!(
+                    "{what}: health password_secret {secret:?} is not listed in secrets"
+                ));
+            }
+        }
+    }
     let mut volumes = BTreeMap::new();
     match f.get("volumes") {
         None => {}
@@ -399,7 +409,15 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
         }
         Some("pg") => {
             hf.get("path");
-            Probe::Postgres { port }
+            Probe::Postgres {
+                port,
+                user: hf.string("user")?.unwrap_or_else(|| "postgres".into()),
+                database: hf.string("database")?.unwrap_or_else(|| "postgres".into()),
+                password: String::new(),
+                password_file: hf
+                    .string("password_secret")?
+                    .ok_or_else(|| format!("{what}: a pg health check needs password_secret"))?,
+            }
         }
         _ => return Err(format!("{what}: health kind must be http, tcp or pg")),
     };
@@ -410,8 +428,13 @@ fn parse_health(what: &str, h: &Value) -> Result<HealthSpec, String> {
     if interval_ms == 0 || timeout_ms == 0 || deadline_secs == 0 {
         return Err(format!("{what}: health timings must be above zero"));
     }
+    let password_secret = match &probe {
+        Probe::Postgres { password_file, .. } => Some(password_file.clone()),
+        _ => None,
+    };
     Ok(HealthSpec {
         probe,
+        password_secret,
         timeout_ms,
         interval_ms,
         deadline_secs,
@@ -510,14 +533,40 @@ impl Workload {
         m
     }
 
-    fn service_spec(&self, root: &Path) -> ServiceSpec {
+    fn service_spec(&self, root: &Path) -> Result<ServiceSpec, String> {
         let health = match &self.health {
-            Some(h) => HealthCheck {
-                probe: h.probe.clone(),
-                timeout: Duration::from_millis(h.timeout_ms),
-                interval: Duration::from_millis(h.interval_ms),
-                deadline: Duration::from_secs(h.deadline_secs),
-            },
+            Some(h) => {
+                let probe = match &h.probe {
+                    Probe::Postgres {
+                        port,
+                        user,
+                        database,
+                        password_file,
+                        ..
+                    } => Probe::Postgres {
+                        port: *port,
+                        user: user.clone(),
+                        database: database.clone(),
+                        password: fs::read_to_string(self.secrets_dir(root).join(password_file))
+                            .map_err(|e| {
+                                format!(
+                                    "{}: cannot read health secret {password_file}: {e}",
+                                    self.name
+                                )
+                            })?
+                            .trim_end()
+                            .into(),
+                        password_file: password_file.clone(),
+                    },
+                    other => other.clone(),
+                };
+                HealthCheck {
+                    probe,
+                    timeout: Duration::from_millis(h.timeout_ms),
+                    interval: Duration::from_millis(h.interval_ms),
+                    deadline: Duration::from_secs(h.deadline_secs),
+                }
+            }
             // A job has no gate: it is run, not deployed.
             None => HealthCheck::http(1, "/"),
         };
@@ -534,7 +583,7 @@ impl Workload {
         s.stop_grace = Duration::from_secs(self.stop_grace_secs);
         s.user = self.user.clone();
         s.mounts = self.mounts(root);
-        s
+        Ok(s)
     }
 
     /// Give the workload its host directories: each volume, and the secrets directory with a copy of each secret,
@@ -628,7 +677,7 @@ impl Workload {
                 "probe": match &h.probe {
                     Probe::Http { port, path } => json!({"http": [port, path]}),
                     Probe::Tcp { port } => json!({"tcp": port}),
-                    Probe::Postgres { port } => json!({"pg": port}),
+                    Probe::Postgres { port, user, database, password_file, .. } => json!({"pg": [port, user, database, password_file]}),
                 },
                 "timeout_ms": h.timeout_ms,
                 "interval_ms": h.interval_ms,
@@ -873,7 +922,7 @@ fn ensure_image(rt: &Runtime, w: &Workload, out: &mut Vec<String>) -> Result<(),
 /// Run one job to the end. Success is exit code 0 within its time limit.
 fn run_job(rt: &Runtime, root: &Path, job: &Workload) -> Result<(), String> {
     job.prepare(root)?;
-    let spec = job.service_spec(root);
+    let spec = job.service_spec(root)?;
     let container = rt
         .run(&spec)
         .map_err(|e| format!("job {}: cannot start: {e}", job.name))?;
@@ -987,7 +1036,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let mut failure: Option<String> = None;
     for (i, _) in &changed {
         let w = &spec.services[*i];
-        let target = w.service_spec(&spec.root);
+        let target = w.service_spec(&spec.root)?;
         if w.network == Network::Host
             && observe(rt, &w.name).is_some_and(|o| o.health != Health::Stopped)
         {
@@ -1036,7 +1085,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
                     if w.network == Network::Host || old.network == Network::Host {
                         let _ = rt.stop(&w.name);
                     }
-                    match rt.deploy(&old.service_spec(&spec.root)) {
+                    match rt.deploy(&old.service_spec(&spec.root)?) {
                         Ok(d) => lines.push(format!("{}: rolled back to {}", w.name, d.digest)),
                         Err(e) => {
                             stuck.push(w.name.clone());
@@ -1234,17 +1283,28 @@ mod tests {
 
     #[test]
     fn a_pg_health_check_parses() {
-        let pg = spec_text("").replace(
-            "kind: http, port: 8080, path: /healthz",
-            "kind: pg, port: 7001",
-        );
+        let pg = spec_text("")
+            .replace(
+                "kind: http, port: 8080, path: /healthz",
+                "kind: pg, port: 7001, user: app, database: app, password_secret: db-password",
+            )
+            .replace(
+                "    health:",
+                "    secrets: {db-password: /tmp/db-password}\n    health:",
+            );
         assert_eq!(
             Spec::parse(&pg).unwrap().services[0]
                 .health
                 .as_ref()
                 .unwrap()
                 .probe,
-            Probe::Postgres { port: 7001 }
+            Probe::Postgres {
+                port: 7001,
+                user: "app".into(),
+                database: "app".into(),
+                password: String::new(),
+                password_file: "db-password".into(),
+            }
         );
     }
 
