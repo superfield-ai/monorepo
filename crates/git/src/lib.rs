@@ -1071,9 +1071,30 @@ pub fn record_worktree_in(common: &std::path::Path, path: &std::path::Path) {
     }
 }
 
+/// Record the branch head before `merge-feature` deletes the branch.  The
+/// tab-separated suffix is deliberately append-only and remains compatible
+/// with the original path-only ledger format.
+pub fn record_merged_worktree_in(common: &std::path::Path, path: &std::path::Path, head: &str) {
+    use std::io::Write;
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(common.join(WORKTREE_LEDGER))
+    {
+        let _ = writeln!(f, "{}\t{}", path.display(), head);
+    }
+}
+
 fn record_worktree(path: &str) {
     if let Some(common) = git_common_dir() {
         record_worktree_in(&common, std::path::Path::new(path));
+    }
+}
+
+pub fn record_merged_worktree(path: &str, head: &str) {
+    if let Some(common) = git_common_dir() {
+        record_merged_worktree_in(&common, std::path::Path::new(path), head);
     }
 }
 

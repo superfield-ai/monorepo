@@ -160,12 +160,19 @@ pub(crate) fn classify_checkout(dir: &std::path::Path) -> forge_core::build_clea
     }
 }
 
+fn recorded_head_merged(head: &str) -> bool {
+    ["main", "master"]
+        .into_iter()
+        .any(|trunk| forge_git::git_is_ancestor(head, trunk))
+}
+
 /// `build-cleanup-scope-own-repo-only`: what `forge_core::build_cleanup`
 /// asks of git, answered by forge-git.
 pub(crate) fn build_cleanup_probe() -> forge_core::build_cleanup::Probe<'static> {
     forge_core::build_cleanup::Probe {
         classify: &classify_checkout,
         dirty: &forge_git::worktree_dirty,
+        recorded_head_merged: &recorded_head_merged,
         now: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
