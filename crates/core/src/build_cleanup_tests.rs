@@ -28,10 +28,14 @@ fn now() -> u64 {
 fn dirty(dir: &Path) -> bool {
     forge_git::worktree_dirty(dir)
 }
+fn recorded_head_merged(_head: &str) -> bool {
+    true
+}
 fn probe() -> Probe<'static> {
     Probe {
         classify: &classify,
         dirty: &dirty,
+        recorded_head_merged: &recorded_head_merged,
         now: now(),
     }
 }
@@ -147,7 +151,7 @@ fn only_merged_and_removed_worktree_targets_are_cleaned() {
     // forgectl's ledger still shows this repo created it.
     std::fs::write(
         fx.scope.common_dir.join(WORKTREE_LEDGER),
-        format!("{}\n", removed.display()),
+        format!("{}\t{}\n", removed.display(), "merged-head"),
     )
     .unwrap();
     std::fs::remove_file(removed.join(".git")).unwrap();

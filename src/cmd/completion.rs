@@ -232,6 +232,7 @@ fn land_locally(
     branch: &str,
     trunk: &str,
 ) -> Result<(), CommandOutcome> {
+    let branch_head = forge_git::git_head_sha(branch);
     let current = forge_git::git_current_branch().unwrap_or_default();
     if current != trunk {
         let r = forge_git::run("git", &["checkout", trunk]);
@@ -266,6 +267,9 @@ fn land_locally(
     // database regardless of which worktree, if any, still reflects
     // it. See `git_branch_delete_freeing_worktree`'s own doc.
     let worktree = worktree_of(branch);
+    if let (Some(path), Some(head)) = (worktree.as_deref(), branch_head.as_deref()) {
+        forge_git::record_merged_worktree(path, head);
+    }
     let _ = forge_git::git_branch_delete_freeing_worktree(branch);
     println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
     reclaim_cache_after_merge(db, worktree.as_deref());
@@ -518,6 +522,9 @@ pub(super) fn execute(
             // stubborn branch, is almost always why this delete would
             // otherwise fail.
             let worktree = worktree_of(&branch);
+            if let (Some(path), Some(head)) = (worktree.as_deref(), gated_sha.as_deref()) {
+                forge_git::record_merged_worktree(path, head);
+            }
             let _ = forge_git::git_branch_delete_freeing_worktree(&branch);
             println!("Merged {} ({}) into {}. Branch deleted.", id, branch, trunk);
             reclaim_cache_after_merge(db, worktree.as_deref());

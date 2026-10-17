@@ -21,7 +21,8 @@
 //!   recorded it: a `<common>/worktrees/*/gitdir` entry names it (git keeps
 //!   it until a prune), or the ledger `<common>/forgectl-worktrees`
 //!   ([`WORKTREE_LEDGER`]) that forgectl appends to on every worktree it
-//!   creates lists it.
+//!   creates lists it.  A merged worktree record also carries the branch head
+//!   SHA; that lets a deleted branch be proved merged by ancestry.
 //!
 //! Without that proof the target is kept and listed as "cannot prove
 //! ownership". Even with it, a target is kept while a build may be running in
@@ -174,9 +175,25 @@ fn recorded_by_repo(dir: &Path, common: &Path) -> bool {
     meta || std::fs::read_to_string(common.join(WORKTREE_LEDGER))
         .map(|t| {
             t.lines()
+                .map(|l| l.split_once('\t').map_or(l, |(p, _)| p))
                 .any(|l| !l.trim().is_empty() && same(Path::new(l.trim())))
         })
         .unwrap_or(false)
+}
+
+/// Return the branch head recorded for `dir`, if its ledger entry includes
+/// one.  The original ledger format was one path per line, so those entries
+/// remain valid ownership records but have no ancestry proof.
+fn recorded_worktree_head(dir: &Path, common: &Path) -> Option<String> {
+    let same = |p: &Path| p == dir || p.canonicalize().ok().as_deref() == Some(dir);
+    std::fs::read_to_string(common.join(WORKTREE_LEDGER))
+        .ok()?
+        .lines()
+        .filter_map(|line| {
+            let (path, head) = line.split_once('\t')?;
+            same(Path::new(path.trim())).then(|| head.trim().to_string())
+        })
+        .find(|head| !head.is_empty())
 }
 
 /// What git can show about the branch checked out at a checkout.
@@ -201,10 +218,14 @@ pub type Classify<'a> = &'a dyn Fn(&Path) -> MergeState;
 /// (`forge_git::worktree_dirty`); an unanswerable checkout must say `true`.
 pub type Dirty<'a> = &'a dyn Fn(&Path) -> bool;
 
+/// Whether a recorded, deleted worktree head is reachable from trunk.
+pub type RecordedHeadMerged<'a> = &'a dyn Fn(&str) -> bool;
+
 /// The questions a pass asks that forge-core cannot answer itself.
 pub struct Probe<'a> {
     pub classify: Classify<'a>,
     pub dirty: Dirty<'a>,
+    pub recorded_head_merged: RecordedHeadMerged<'a>,
     /// Unix seconds now, for the in-use guard.
     pub now: u64,
 }
@@ -338,7 +359,10 @@ pub fn scan(scope: &Scope, probe: &Probe) -> (Vec<StaleTarget>, Vec<KeptTarget>)
                 }
             }
         } else if recorded_by_repo(&worktree, common) {
-            Ok(Reason::Removed)
+            match recorded_worktree_head(&worktree, common) {
+                Some(head) if !(probe.recorded_head_merged)(&head) => Err(Kept::NoOwnershipProof),
+                _ => Ok(Reason::Removed),
+            }
         } else {
             Err(Kept::NoOwnershipProof)
         };
