@@ -273,6 +273,127 @@ pub struct PreparedMounts {
 /// later given the same pid.
 pub const RUN_MARKER: &str = ".forge-run";
 
+/// Durable ownership record for disposable CI storage.  The record lives
+/// inside the owned directory, so a sweep can prove both ownership and the
+/// exact deletion boundary before touching anything.
+pub const STORAGE_RECORD: &str = ".forge-storage-record.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct StorageRecord {
+    pub run_id: String,
+    pub owner: String,
+    pub path: PathBuf,
+    pub state: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+/// The managed root used for disposable CI storage.  Callers may configure
+/// it explicitly; the default is per-user state, never the global temp root.
+pub fn managed_storage_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("FORGE_CI_STORAGE_ROOT") {
+        return PathBuf::from(root);
+    }
+    if let Some(root) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(root).join("forgectl/ci-storage");
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".local/state/forgectl/ci-storage")
+}
+
+fn write_storage_record(path: &Path) -> std::io::Result<()> {
+    let record = StorageRecord {
+        run_id: path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("run")
+            .to_string(),
+        owner: current_owner_token(),
+        path: path.to_path_buf(),
+        state: "live".to_string(),
+        attempts: 0,
+        last_error: None,
+    };
+    std::fs::write(
+        path.join(STORAGE_RECORD),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+}
+
+/// Inventory only positively identified, marker-bearing disposable trees.
+/// Symlinks are never followed.
+pub fn storage_inventory(root: &Path) -> Vec<StorageRecord> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let record_path = dir.join(STORAGE_RECORD);
+        if let Ok(text) = std::fs::read_to_string(&record_path) {
+            if let Ok(record) = serde_json::from_str::<StorageRecord>(&text) {
+                if record.path == dir {
+                    out.push(record);
+                }
+            }
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Reclaim dead disposable trees.  A failure remains recorded with its
+/// exact path and error, making a later reconciliation retryable.
+pub fn reclaim_storage(root: &Path) -> Vec<StorageRecord> {
+    let mut pending = Vec::new();
+    for mut record in storage_inventory(root) {
+        if record.state == "live" && owner_token_alive(&record.owner) {
+            continue;
+        }
+        match std::fs::remove_dir_all(&record.path) {
+            Ok(()) => {}
+            Err(error) => {
+                record.state = "pending".to_string();
+                record.attempts = record.attempts.saturating_add(1);
+                record.last_error = Some(error.to_string());
+                let _ = std::fs::write(
+                    record.path.join(STORAGE_RECORD),
+                    serde_json::to_vec_pretty(&record).unwrap(),
+                );
+                pending.push(record);
+            }
+        }
+    }
+    pending
+}
+
+/// Recover pre-record disposable trees from the former
+/// `$TMPDIR/forge-ci-volumes` location.  Only directories carrying the old
+/// run marker and owned by a dead process qualify; unmarked temp data is
+/// intentionally left untouched.
+pub fn reclaim_legacy_run_dirs(root: &Path) -> Vec<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut failures = Vec::new();
+    for dir in orphaned_run_dirs(&run_dirs(root, now)) {
+        if let Err(error) = remove_run_dir(dir) {
+            failures.push(format!("{}: {error}", dir.path.display()));
+        }
+    }
+    failures
+}
+
 fn process_start_ticks(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name is parenthesised and may contain spaces; fields
@@ -399,14 +520,28 @@ pub struct EphemeralDirs(pub Vec<PathBuf>);
 impl Drop for EphemeralDirs {
     fn drop(&mut self) {
         for d in &self.0 {
-            // `ci-cache-target-sweep`: holder files ride here too.
+            // `ci-cache-target-sweep`: holder files ride here too. Keep a
+            // durable record when the directory is blocked; reconciliation
+            // can then retry and report the exact path.
             if d.is_dir() {
-                let _ = std::fs::remove_dir_all(d);
+                if std::fs::remove_dir_all(d).is_err() {
+                    let _ = mark_storage_pending(d);
+                }
             } else {
                 let _ = std::fs::remove_file(d);
             }
         }
     }
+}
+
+fn mark_storage_pending(path: &Path) -> std::io::Result<()> {
+    let record_path = path.join(STORAGE_RECORD);
+    let text = std::fs::read_to_string(&record_path)?;
+    let mut record: StorageRecord = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    record.state = "pending".to_string();
+    record.attempts = record.attempts.saturating_add(1);
+    record.last_error = Some("cleanup failed; retained for reconciliation".to_string());
+    std::fs::write(record_path, serde_json::to_vec_pretty(&record).unwrap())
 }
 
 /// `ci-cache-partitions-reclaimed`: the file inside a per-checkout partition
@@ -706,7 +841,10 @@ pub fn prepare_mounts_in(
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            if std::fs::create_dir_all(&base).is_ok() && write_run_marker(&base).is_ok() {
+            if std::fs::create_dir_all(&base).is_ok()
+                && write_run_marker(&base).is_ok()
+                && write_storage_record(&base).is_ok()
+            {
                 prepared.ephemeral_dirs.push(base.clone());
             }
         } else if mount_is_in_workdir(mount, container_workdir) && !per_checkout {
@@ -851,6 +989,47 @@ mod tests {
             ephemeral: false,
             read_only: false,
         }
+    }
+
+    #[test]
+    fn storage_inventory_reclaims_only_marked_dead_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "forge-storage-records-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dead = root.join("dead");
+        let live = root.join("live");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        let record = |path: &Path, owner: &str| {
+            let value = StorageRecord {
+                run_id: path.file_name().unwrap().to_string_lossy().into_owned(),
+                owner: owner.to_string(),
+                path: path.to_path_buf(),
+                state: "live".to_string(),
+                attempts: 0,
+                last_error: None,
+            };
+            std::fs::write(
+                path.join(STORAGE_RECORD),
+                serde_json::to_vec(&value).unwrap(),
+            )
+            .unwrap();
+        };
+        record(&dead, "0.0");
+        record(&live, &current_owner_token());
+        std::fs::write(root.join("unmarked"), b"keep").unwrap();
+        assert_eq!(storage_inventory(&root).len(), 2);
+        let pending = reclaim_storage(&root);
+        assert!(pending.is_empty());
+        assert!(!dead.exists());
+        assert!(live.exists());
+        assert!(root.join("unmarked").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -609,7 +609,10 @@ fn cover_declared_volumes(
         return dirs;
     }
     let mounts = cache::volume_cover_mounts(uncovered);
-    let root = std::env::temp_dir().join("forge-ci-volumes");
+    // Disposable volume covers belong to the same managed, durable storage
+    // root as cache mounts.  Keeping this out of `$TMPDIR` makes ownership
+    // discoverable after a killed client and lets flowd reconcile it.
+    let root = cache::managed_storage_root();
     match cache::prepare_mounts_in(&root, "ci", &mounts, workdir, forge_sandbox::STABLE_WORKDIR) {
         Ok(prepared) => {
             cfg.docker_args.extend(prepared.docker_args);
