@@ -228,10 +228,37 @@ fn main() -> ExitCode {
             capabilities.storage_quota,
             capabilities.detail
         );
+        // Policy projects are the only configured consumers of a named
+        // profile. Include their ids in a refusal so an operator can fix the
+        // affected registrations without mistaking it for a node-wide CI
+        // outage. A missing policy has no consumers to report here; the
+        // normal policy checks below still diagnose that condition.
+        let consumers_by_profile = forge_flowd::config::load_policy_config(&policy_path)
+            .ok()
+            .map(|policy| {
+                policy.projects.into_iter().fold(
+                    std::collections::HashMap::<String, Vec<String>>::new(),
+                    |mut by_profile, project| {
+                        by_profile
+                            .entry(project.execution_profile)
+                            .or_default()
+                            .push(project.project_id);
+                        by_profile
+                    },
+                )
+            })
+            .unwrap_or_default();
         for name in execution_profiles.names() {
-            if let Err(why) =
-                forge_flowd::profile_limits::admit(&execution_profiles, name, &capabilities)
-            {
+            let consumers = consumers_by_profile
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Err(why) = forge_flowd::profile_limits::admit_with_consumers(
+                &execution_profiles,
+                name,
+                &capabilities,
+                consumers,
+            ) {
                 eprintln!("flowd: {why}");
             }
         }
