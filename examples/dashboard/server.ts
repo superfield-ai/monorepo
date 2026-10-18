@@ -13,7 +13,7 @@
  */
 
 import { resolve, join, basename } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import {
   parseTestTotals,
   dedupeCiFailures,
@@ -89,7 +89,73 @@ function resolveProjects(): Project[] {
   return [makeProject(REPO_ROOT)];
 }
 
+const USAGE = `Usage: bun examples/dashboard/server.ts [options] [repo-path...]
+
+Serve a live dashboard of one or more forgectl plans.
+
+Arguments:
+  repo-path    a repository with a forgectl plan; repeat for several.
+               Default: $DASHBOARD_REPOS (colon-separated), else this repo.
+               The server exits 1 before listening if any path is missing
+               or has no plan (forgectl tree-status reports why).
+
+Options:
+  -h, --help   print this help and exit
+
+Environment:
+  PORT           listen port (default 8787)
+  HOST           listen address (default 0.0.0.0; 127.0.0.1 keeps it local)
+  POLL_MS        how often to re-read the plan (default 5000)
+  FORGECTL_BIN   the forgectl binary to run
+  DASHBOARD_REPOS  colon-separated repo paths, used when none are given
+
+Endpoints: / (dashboard), /events (SSE), /api/plan, /healthz
+`;
+
+if (Bun.argv.slice(2).some((a) => a === "--help" || a === "-h")) {
+  console.log(USAGE);
+  process.exit(0);
+}
+
+/**
+ * Why `root` cannot be served, or null when it can. Asks forgectl itself:
+ * `tree-status --porcelain` prints `applicable 1` only where it finds a plan,
+ * and otherwise a `reason` line such as `no-database`.
+ */
+function projectProblem(project: Project): string | null {
+  if (!existsSync(project.root) || !statSync(project.root).isDirectory()) {
+    return "no such directory";
+  }
+  let proc;
+  try {
+    proc = Bun.spawnSync([project.binary, "tree-status", "--porcelain"], {
+      cwd: project.root,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+  } catch (err: any) {
+    return `cannot run ${project.binary}: ${err?.message ?? err}`;
+  }
+  const out = proc.stdout.toString();
+  if (/^applicable 1$/m.test(out)) return null;
+  const reason = out.match(/^reason (.+)$/m)?.[1];
+  if (reason) return `no forgectl plan here (${reason})`;
+  const err = proc.stderr.toString().trim().split("\n").pop();
+  return `forgectl tree-status failed (exit ${proc.exitCode})${err ? `: ${err}` : ""}`;
+}
+
 const projects = resolveProjects();
+
+const unservable = projects
+  .map((p) => [p, projectProblem(p)] as const)
+  .filter(([, problem]) => problem !== null);
+if (unservable.length > 0) {
+  for (const [p, problem] of unservable) {
+    console.error(`error: ${p.root}: ${problem}`);
+  }
+  console.error("Run with --help for usage.");
+  process.exit(1);
+}
 const projectMap = new Map(projects.map((p) => [p.id, p]));
 
 function getProject(id?: string | null): Project | undefined {
