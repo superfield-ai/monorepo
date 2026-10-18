@@ -344,6 +344,15 @@ Done means:
 
 One prerequisite stays. Platform's protected flowd migration waits on its ctl release. Evidence stays advisory until protected execution is proven.
 
+**Manual gate, owner decision 18 October 2026.** No feature can pass `forgectl run-ci` today. The sandbox refuses the unpinned `rust:1.98` image. The lane has no egress, so `bunx prettier` fails. The integration tests pull `postgres:16` and Greenmail, which also needs egress. The registry that fixes the last one cannot pass the full gate either, so the gate cannot fix itself. Until `ci-local-oci-registry` merges, the coordinator gates by hand:
+
+1. Merge trunk into the feature branch.
+2. In the feature worktree, run `bash scripts/ci-gates.sh fast` and `cargo test` for every package the branch touches, with a private `CARGO_TARGET_DIR`.
+3. Write an "Execution record" in the handoff: the commit, the commands, and the pass counts. Name the tests that need root, which fail outside the CI image by design.
+4. Run `forgectl set-ci <id> --green true --collected N --executed N`, then `set-review`, then `check-merge-ready` and `merge-feature <id> --no-push`.
+
+This evidence is advisory, the same as all evidence here. The exception ends when `ci-local-oci-registry` merges. After that, every feature passes `forgectl run-ci` again.
+
 Pick order after CI, replanned 18 October 2026. Priority ranks hold this order:
 
 1. CI first, from -3100 to -2150. This band also holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts.
