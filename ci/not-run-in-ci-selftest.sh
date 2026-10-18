@@ -23,6 +23,7 @@ skips=$(FORGE_DOCKER_API_CHILD=65534:65534 ci/not-run-in-ci.sh --skip-args | gre
 [ "$skips" -eq "$entries" ] || { echo "lane skips $skips of $entries" >&2; exit 1; }
 json=$(FORGE_DOCKER_API_CHILD=65534:65534 ci/not-run-in-ci.sh --json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 [ "$json" -eq "$entries" ] || { echo "lane reports $json of $entries" >&2; exit 1; }
-[ -z "$(ci/not-run-in-ci.sh)" ] || { echo "outside the lane the list must be empty" >&2; exit 1; }
-[ "$(ci/not-run-in-ci.sh --json)" = '[]' ] || { echo "outside the lane the report must be []" >&2; exit 1; }
+# The job itself runs in the lane, so "outside" must unset the marker it inherits.
+[ -z "$(env -u FORGE_DOCKER_API_CHILD ci/not-run-in-ci.sh)" ] || { echo "outside the lane the list must be empty" >&2; exit 1; }
+[ "$(env -u FORGE_DOCKER_API_CHILD ci/not-run-in-ci.sh --json)" = '[]' ] || { echo "outside the lane the report must be []" >&2; exit 1; }
 echo "not-run-in-ci selftest: OK ($entries tests)"

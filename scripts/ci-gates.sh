@@ -64,6 +64,12 @@ step "licensing policy"
 check python3 scripts/check-licenses.py --selftest
 check python3 scripts/check-licenses.py
 
+step "no run-time downloads"
+# The docker lane's job has no egress. No script these gates run may call bunx, npx, curl, or wget
+# unless it declares ci.prefetch or ci.loopback (scripts/check-ci-offline.py).
+check python3 scripts/check-ci-offline.py --selftest
+check python3 scripts/check-ci-offline.py
+
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh
 check bash tests/coverage-truth-selftest.sh
