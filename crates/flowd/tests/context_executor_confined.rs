@@ -15,7 +15,7 @@ use flowd_authority::context_ops::executor::*;
 use flowd_authority::context_ops::*;
 use forge_flow_model::types::StepConclusion;
 use forge_flowd::context_executor::ConfinedCommandExecutor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,6 +115,18 @@ impl Bench {
         inputs: Vec<StepInput>,
         grants: &Grants,
     ) -> Result<StepRun, RunError> {
+        self.run_with(script, budget, inputs, grants, |e| e)
+    }
+
+    /// [`Self::run`], with the executor adjusted by `tune` first.
+    fn run_with(
+        &self,
+        script: &str,
+        budget: StepBudget,
+        inputs: Vec<StepInput>,
+        grants: &Grants,
+        tune: impl FnOnce(ConfinedCommandExecutor) -> ConfinedCommandExecutor,
+    ) -> Result<StepRun, RunError> {
         let def = OperationDefinition {
             definition_id: "confined".into(),
             definition_revision: "r1".into(),
@@ -156,13 +168,13 @@ impl Bench {
             )
             .unwrap();
         let lease = self.rt.lease(adm.operation_id, "exec", 600, NOW).unwrap();
-        let exec = Arc::new(ConfinedCommandExecutor::new(
+        let exec = Arc::new(tune(ConfinedCommandExecutor::new(
             CAPABILITY,
             "alpine:3",
             "sh",
             &["-c", script],
             &self.dir.join("scratch"),
-        ));
+        )));
         let mut runner = StepRunner::new(&self.rt, &self.store, &self.policy);
         runner.grace = Duration::from_secs(10);
         runner.run_step(
@@ -530,4 +542,113 @@ fn the_adapter_redacts_credentials_from_its_own_error_text_before_anything_else_
     );
     assert!(!text.contains("tok-direct-1234"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A docker client that refuses the first `fail_rms` removes, counting every
+/// remove in `<dir>/rm-count`, and passes everything else to the real one.
+/// `context-executor-ignores-docker-errors`: on a loaded daemon a remove
+/// fails or lands early; this makes that happen on cue, with no load.
+fn flaky_docker(dir: &Path, fail_rms: u32) -> PathBuf {
+    let real = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v docker"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let count = dir.join("rm-count");
+    let client = dir.join("flaky-docker");
+    std::fs::write(
+        &client,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = rm ]; then\n\
+               n=$(cat '{count}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{count}'\n\
+               if [ $n -le {fail_rms} ]; then echo 'flaky: refusing rm' >&2; exit 1; fi\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            count = count.display(),
+            real = real.trim(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755)).unwrap();
+    client
+}
+
+fn rm_count(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join("rm-count"))
+        .map(|s| s.trim().parse().unwrap())
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_refused_remove_is_retried_until_the_container_is_gone() {
+    if !have_image() {
+        eprintln!("skipping: docker or alpine:3 unavailable");
+        return;
+    }
+    let b = Bench::new("rm-retried");
+    let client = flaky_docker(&b.dir, 1);
+    let run = b
+        .run_with(
+            "echo ok",
+            budget(),
+            snapshot(b"x"),
+            &Grants::default(),
+            |e| e.with_docker_client(&client),
+        )
+        .unwrap();
+    assert_eq!(candidate_text(&b, &run).trim(), "ok");
+    assert!(rm_count(&b.dir) >= 2, "the refused remove was retried");
+    assert_eq!(leftover_containers(), 0);
+}
+
+#[test]
+fn a_remove_refused_past_the_deadline_fails_the_step_by_name() {
+    if !have_image() {
+        eprintln!("skipping: docker or alpine:3 unavailable");
+        return;
+    }
+    let b = Bench::new("rm-refused");
+    let client = flaky_docker(&b.dir, u32::MAX);
+    let run = b
+        .run_with(
+            "echo ok",
+            budget(),
+            snapshot(b"x"),
+            &Grants::default(),
+            |e| {
+                e.with_docker_client(&client)
+                    .with_cleanup_deadline(Duration::from_millis(500))
+            },
+        )
+        .unwrap();
+    let text = format!("{run:?}");
+    assert!(
+        text.contains("cleanup failed: container ctx-exec-") && text.contains("was not removed"),
+        "{text}"
+    );
+    assert!(
+        !matches!(
+            run,
+            StepRun::Reported {
+                retained: Some(_),
+                ..
+            }
+        ),
+        "{text}"
+    );
+    // The real client cleans up what the refusing one would not.
+    let ids = Command::new("docker")
+        .args(["ps", "-aq", "--filter"])
+        .arg(format!("name=ctx-exec-{}-", std::process::id()))
+        .output()
+        .unwrap();
+    for id in String::from_utf8_lossy(&ids.stdout).split_whitespace() {
+        let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
+    }
+    assert_eq!(leftover_containers(), 0);
 }
