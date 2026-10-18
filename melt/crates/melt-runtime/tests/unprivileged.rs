@@ -899,6 +899,126 @@ fn a_service_reaches_its_images_files_by_absolute_path_and_never_the_hosts() {
     assert_eq!(fs::read(dir.join("tmp/abs-test")).unwrap(), b"x");
 }
 
+/// The `Name:` field of `/proc/<pid>/status`.
+fn proc_status(pid: i32, name: &str) -> String {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The supervisor runs outside the service's seccomp filter, so a service that could trace it or write its memory
+/// could run any system call its own filter refuses. It must not be able to, and as root with the tier capped it
+/// must hold no capability either. Yama's `ptrace_scope` 1 already stops an attach by a non-ancestor here, so this
+/// also checks the two defences that hold where Yama is 0 or absent: the supervisor is not dumpable, and it has its
+/// own seccomp filter. Under `CAP_SYS_PTRACE` neither holds, so the capability drop is the defence for root.
+#[test]
+fn the_service_cannot_attach_to_or_write_its_supervisor_and_holds_no_capability() {
+    let Some(host) = Host::new("sup") else {
+        return;
+    };
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let d = host.rt().deploy(&spec("sup-hello", &image, port)).unwrap();
+    // SAFETY: geteuid takes no arguments.
+    let root = unsafe { libc::geteuid() } == 0;
+
+    let info = host.get("sup-hello", port, "/info");
+    let field = |k: &str| {
+        info.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("{k} missing: {info}"))
+            .to_string()
+    };
+    for k in ["cap_eff", "cap_prm", "cap_inh", "cap_amb"] {
+        assert_eq!(field(k), "0000000000000000", "{k}: {info}");
+    }
+    if root {
+        assert_eq!(field("cap_bnd"), "0000000000000000", "{info}");
+    }
+
+    let r = host.get("sup-hello", port, "/supervisor");
+    let sup: i32 = report_field(&r, "supervisor").parse().unwrap();
+    assert_ne!(sup, d.pid);
+    assert_eq!(proc_status(sup, "Name"), "melt-paths", "{r}");
+    for k in ["attach", "seize", "vm_writev"] {
+        assert!(
+            report_field(&r, k).starts_with("error "),
+            "the service could {k} its supervisor: {r}"
+        );
+    }
+    assert_eq!(report_field(&r, "vm_writev"), "error 1", "{r}");
+    // The supervisor runs under its own filter, and holds no capability.
+    assert_eq!(proc_status(sup, "Seccomp"), "2");
+    assert_eq!(proc_status(sup, "Seccomp_filters"), "1");
+    assert_eq!(proc_status(sup, "NoNewPrivs"), "1");
+    for k in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(proc_status(sup, k), "0000000000000000", "{k}");
+    }
+    if root {
+        assert_eq!(proc_status(sup, "CapBnd"), "0000000000000000");
+    } else {
+        // The files under /proc/<pid> of a process that is not dumpable are owned by root, and its environment
+        // cannot be read by its own user.
+        assert_eq!(
+            fs::metadata(format!("/proc/{sup}/status")).unwrap().uid(),
+            0
+        );
+        assert!(fs::read(format!("/proc/{sup}/environ")).is_err());
+        // SAFETY: getuid takes no arguments.
+        let me = unsafe { libc::getuid() };
+        assert_eq!(
+            fs::metadata(format!("/proc/{}/status", d.pid))
+                .unwrap()
+                .uid(),
+            me
+        );
+    }
+    // The supervisor still works after the attack.
+    assert_eq!(host.get("sup-hello", port, "/write/tmp/after"), "ok");
+}
+
+/// Calls the supervisor must not change or wait on: an executable FIFO the service makes, which a blocking open
+/// would wait on forever and so stop every traced process, and an `openat2` whose absolute path is read from its
+/// directory descriptor (`RESOLVE_IN_ROOT`) or refused (`RESOLVE_BENEATH`).
+#[test]
+fn the_supervisor_never_waits_on_a_fifo_and_leaves_rooted_openat2_alone() {
+    let Some(host) = Host::new("odd") else {
+        return;
+    };
+    let (digest, _) = host.add(&absolute_image(&host));
+    let port = free_port();
+    host.rt().deploy(&spec("odd-hello", &digest, port)).unwrap();
+
+    // The kernel refuses to exec a FIFO with EACCES. The supervisor must not hang on it first.
+    assert_eq!(host.get("odd-hello", port, "/fifo-exec"), "error 13");
+    assert_eq!(
+        host.get("odd-hello", port, "/read/etc/os-release"),
+        "ID=melt-fixture",
+        "the supervisor still serves after the FIFO"
+    );
+
+    // With no resolve flag the absolute path is an image path, as for openat.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/none/etc/os-release"),
+        "ID=melt-fixture"
+    );
+    // RESOLVE_IN_ROOT reads `/etc/os-release` inside the descriptor's directory, so it stays as written.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/in-root/etc/os-release"),
+        "in-jail"
+    );
+    // RESOLVE_BENEATH refuses an absolute path with EXDEV, translated or not.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/beneath/etc/os-release"),
+        "error 18"
+    );
+}
+
 #[test]
 fn an_image_whose_user_is_not_root_runs_without_weak_isolation() {
     let Some(host) = Host::new("user") else {

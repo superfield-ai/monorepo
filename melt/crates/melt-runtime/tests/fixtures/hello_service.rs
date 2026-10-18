@@ -19,6 +19,13 @@
 //! - `/hook/<path>` and `/hook-rel/<path>`: write `$TMPDIR/hook`, a `#!/bin/sh` script that runs
 //!   `HELLO_REPORT=1 /<path>`, as Platform writes its Git hook at run time, then start it by its absolute path, or as
 //!   `./hook` from `$TMPDIR`. They answer as `/spawn` does.
+//! - `/supervisor`: attacks this process's tracer, the path supervisor: `PTRACE_ATTACH`, `PTRACE_SEIZE`, and a
+//!   `process_vm_writev` of its own bytes back into it. Answers `supervisor=<pid>`, then `attach=`, `seize=`, and
+//!   `vm_writev=`, each `ok` or `error <errno>`.
+//! - `/fifo-exec`: makes `$TMPDIR/fifo`, a FIFO with every execute bit, and starts it. Answers as `/spawn` does.
+//! - `/openat2/<resolve>/<path>`: writes `$TMPDIR/jail/<path>` (`in-jail`), and opens the absolute path `/<path>`
+//!   with `openat2` from a descriptor of `$TMPDIR/jail`, with `resolve` `none`, `in-root` (`RESOLVE_IN_ROOT`), or
+//!   `beneath` (`RESOLVE_BENEATH`). Answers the file's text, or `error <errno>`.
 //!
 //! `HELLO_REPORT=1` makes it print what it was started as and exit: `argv0=`, `exe=` (`current_exe()`), the files
 //! of the C library and the dynamic loader mapped into it (`libc=`, `loader=`, or `none` when static), and the
@@ -53,6 +60,145 @@ extern "C" {
     fn popen(command: *const std::ffi::c_char, mode: *const std::ffi::c_char) -> *mut std::ffi::c_void;
     fn pclose(stream: *mut std::ffi::c_void) -> i32;
     fn fread(buf: *mut u8, size: usize, n: usize, stream: *mut std::ffi::c_void) -> usize;
+    fn ptrace(request: i32, ...) -> i64;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn process_vm_readv(pid: i32, local: *const IoVec, nl: u64, remote: *const IoVec, nr: u64, flags: u64) -> isize;
+    fn process_vm_writev(pid: i32, local: *const IoVec, nl: u64, remote: *const IoVec, nr: u64, flags: u64) -> isize;
+    fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+    fn sigprocmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *mut u8,
+    len: usize,
+}
+
+const PTRACE_ATTACH: i32 = 16;
+const PTRACE_DETACH: i32 = 17;
+const PTRACE_SEIZE: i32 = 0x4206;
+const PTRACE_INTERRUPT: i32 = 0x4207;
+const WALL: i32 = 0x4000_0000;
+/// The same number on x86_64 and aarch64.
+const SYS_OPENAT2: i64 = 437;
+
+/// Attack the supervisor, which is this process's tracer. Each attempt that works is undone at once.
+fn supervisor() -> String {
+    let Ok(sup) = status_field("TracerPid").parse::<i32>() else {
+        return "no TracerPid".into();
+    };
+    if sup == 0 {
+        return "not traced".into();
+    }
+    let result = |r: i64| if r == 0 { "ok".to_string() } else { format!("error {}", errno()) };
+    let mut out = format!("supervisor={sup}\n");
+    // A stop of a process this one traces sends it SIGCHLD. This process is itself traced by the supervisor, so
+    // that signal would stop it until the stopped supervisor resumes it, which never happens. Blocked, the signal
+    // waits until the supervisor is detached again.
+    let mut chld = [0u64; 16];
+    chld[0] = 1 << (17 - 1); // SIGCHLD
+    let mut old = [0u64; 16];
+    // SAFETY: both sets are full-size sigset_t buffers.
+    unsafe { sigprocmask(0, &chld, &mut old) }; // SIG_BLOCK
+    for (name, req) in [("attach", PTRACE_ATTACH), ("seize", PTRACE_SEIZE)] {
+        // SAFETY: plain ptrace requests on a pid, with no pointers.
+        let r = unsafe { ptrace(req, sup, 0usize, 0usize) };
+        out += &format!("{name}={}\n", result(r));
+        if r == 0 {
+            // SAFETY: as above. A detach needs the supervisor stopped: ATTACH stops it, and a SEIZE is interrupted.
+            // Left attached, it would stop at its next signal and wait for this process forever.
+            unsafe {
+                if req == PTRACE_SEIZE {
+                    ptrace(PTRACE_INTERRUPT, sup, 0usize, 0usize);
+                }
+                waitpid(sup, std::ptr::null_mut(), WALL);
+                ptrace(PTRACE_DETACH, sup, 0usize, 0usize);
+            }
+        }
+    }
+    // A writable address of the supervisor when its maps can be read, else any address: the permission check
+    // comes before the address is used. Its own bytes are read and written back, so a write that works changes
+    // nothing.
+    let maps = std::fs::read_to_string(format!("/proc/{sup}/maps")).unwrap_or_default();
+    let addr = maps
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some("rw-p"))
+        .and_then(|l| l.split('-').next())
+        .and_then(|a| usize::from_str_radix(a, 16).ok())
+        .unwrap_or(0x10000);
+    let mut word = [0u8; 8];
+    let local = IoVec { base: word.as_mut_ptr(), len: 8 };
+    let remote = IoVec { base: addr as *mut u8, len: 8 };
+    // SAFETY: both iovecs describe 8 bytes; the local one is `word`.
+    let r = unsafe {
+        let _ = process_vm_readv(sup, &local, 1, &remote, 1, 0);
+        process_vm_writev(sup, &local, 1, &remote, 1, 0)
+    };
+    out += &format!("vm_writev={}\n", if r == 8 { "ok".to_string() } else { format!("error {}", errno()) });
+    // SAFETY: as above. SIG_SETMASK restores the old mask.
+    unsafe { sigprocmask(2, &old, std::ptr::null_mut()) };
+    out
+}
+
+/// Make an executable FIFO in `$TMPDIR` and start it.
+fn fifo_exec() -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| ".".into());
+    let path = format!("{tmp}/fifo");
+    let _ = std::fs::remove_file(&path);
+    let c = std::ffi::CString::new(path.clone()).unwrap();
+    // SAFETY: a NUL-terminated path.
+    if unsafe { mkfifo(c.as_ptr(), 0o755) } != 0 {
+        return format!("mkfifo: error {}", errno());
+    }
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)) {
+        return format!("chmod: {e}");
+    }
+    spawn(std::process::Command::new(&path))
+}
+
+/// `openat2` of the absolute path `/<path>` from a descriptor of `$TMPDIR/jail`.
+fn openat2(spec: &str) -> String {
+    use std::os::fd::AsRawFd;
+    let Some((mode, path)) = spec.split_once('/') else {
+        return "bad request".into();
+    };
+    let resolve: u64 = match mode {
+        "none" => 0,
+        "beneath" => 0x08,
+        "in-root" => 0x10,
+        _ => return "bad resolve".into(),
+    };
+    let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| ".".into());
+    let jail = std::path::Path::new(&tmp).join("jail");
+    let inside = jail.join(path);
+    if let Err(e) = std::fs::create_dir_all(inside.parent().unwrap()).and_then(|()| std::fs::write(&inside, "in-jail")) {
+        return format!("write {}: {e}", inside.display());
+    }
+    let dir = match std::fs::File::open(&jail) {
+        Ok(d) => d,
+        Err(e) => return format!("open {}: {e}", jail.display()),
+    };
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow { flags: 0o2000000, mode: 0, resolve }; // O_RDONLY | O_CLOEXEC
+    let abs = std::ffi::CString::new(format!("/{path}")).unwrap();
+    // SAFETY: a NUL-terminated path and an open_how of the size passed.
+    let fd = unsafe { syscall(SYS_OPENAT2, dir.as_raw_fd() as i64, abs.as_ptr(), &how as *const OpenHow, 24usize) };
+    if fd < 0 {
+        return format!("error {}", errno());
+    }
+    // SAFETY: the kernel just returned this descriptor, and nothing else owns it.
+    let mut f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd as i32) };
+    let mut text = String::new();
+    match f.read_to_string(&mut text) {
+        Ok(_) => text.trim().to_string(),
+        Err(e) => format!("read: {e}"),
+    }
 }
 
 fn errno() -> i32 {
@@ -243,6 +389,15 @@ fn route(path: &str) -> (u16, String) {
     if let Some(spec) = path.strip_prefix("/stat-time/") {
         return (200, stat_time(spec));
     }
+    if path == "/supervisor" {
+        return (200, supervisor());
+    }
+    if path == "/fifo-exec" {
+        return (200, fifo_exec());
+    }
+    if let Some(spec) = path.strip_prefix("/openat2/") {
+        return (200, openat2(spec));
+    }
     if path == "/spawn-self" {
         return (
             200,
@@ -408,6 +563,9 @@ fn info() -> String {
         ("cgroup", read("/proc/self/cgroup")),
         ("cap_eff", status_field("CapEff")),
         ("cap_bnd", status_field("CapBnd")),
+        ("cap_prm", status_field("CapPrm")),
+        ("cap_inh", status_field("CapInh")),
+        ("cap_amb", status_field("CapAmb")),
         ("no_new_privs", status_field("NoNewPrivs")),
     ];
     lines

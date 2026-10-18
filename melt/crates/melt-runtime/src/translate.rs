@@ -21,6 +21,10 @@
 //! The supervisor never runs `exec`, so it needs no binary of its own. It runs after `fork` in a process that had
 //! other threads, so it allocates nothing: fixed buffers on its stack, and the [`Table`] built before the `fork`.
 //! It is a translation aid, not a boundary. The kernel runs every call under the service's Landlock rules.
+//!
+//! The supervisor must never widen the service's bounds, and the service is untrusted. So the supervisor is not
+//! dumpable from its first instruction, which keeps a process without `CAP_SYS_PTRACE` from attaching to it or
+//! writing its memory, and it runs under its own seccomp program ([`supervisor_filter`]) once it is attached.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -233,12 +237,13 @@ pub(crate) fn available() -> std::result::Result<(), String> {
     }
     match std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
         Err(_) => Ok(()),
+        // Scope 2 lets only a holder of CAP_SYS_PTRACE attach. The tier drops every capability, even as root with
+        // the tier capped, so 2 forbids the supervisor too.
         Ok(v) => match v.trim() {
             "0" | "1" => Ok(()),
-            "2" if crate::sys::geteuid() == 0 => Ok(()),
             other => Err(format!(
                 "absolute image paths are not translated: kernel.yama.ptrace_scope is {other}, which forbids \
-                 an ordinary user to trace its own service; an absolute image path fails with EACCES"
+                 a process without capabilities to trace its own service; an absolute image path fails with EACCES"
             )),
         },
     }
@@ -317,19 +322,96 @@ pub(crate) fn filter() -> Result<BpfProgram> {
     f.try_into().map_err(bad)
 }
 
+/// The `ptrace` requests the supervisor makes once it is attached. Every other request, such as `PTRACE_ATTACH`
+/// or `PTRACE_SEIZE` of another process, kills it.
+#[cfg(target_arch = "x86_64")]
+const SUPERVISOR_PTRACE: &[u64] = &[
+    2,      // PTRACE_PEEKDATA
+    5,      // PTRACE_POKEDATA
+    7,      // PTRACE_CONT
+    12,     // PTRACE_GETREGS
+    13,     // PTRACE_SETREGS
+    0x4208, // PTRACE_LISTEN
+];
+
+/// The supervisor's own seccomp program, installed once it is attached: exactly the calls it makes from then on,
+/// and `ptrace` only with [`SUPERVISOR_PTRACE`]. Any other call kills it, and `PTRACE_O_EXITKILL` then kills the
+/// service. It never calls `process_vm_writev`, `execve`, `socket`, or `ptrace` to attach. Built before the `fork`.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn supervisor_filter() -> Result<BpfProgram> {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+    use std::collections::BTreeMap;
+    let bad =
+        |e: seccompiler::BackendError| Error::Invalid(format!("supervisor seccomp filter: {e}"));
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    for nr in [
+        libc::SYS_wait4,
+        libc::SYS_waitid,
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_close,
+        libc::SYS_open,
+        libc::SYS_openat,
+        libc::SYS_access,
+        libc::SYS_faccessat,
+        libc::SYS_faccessat2,
+        libc::SYS_fstat,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_restart_syscall,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+    ] {
+        rules.insert(nr, Vec::new());
+    }
+    let ptrace = SUPERVISOR_PTRACE
+        .iter()
+        .map(|req| {
+            let c = SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, *req)
+                .map_err(bad)?;
+            SeccompRule::new(vec![c]).map_err(bad)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    rules.insert(libc::SYS_ptrace, ptrace);
+    let f = SeccompFilter::new(
+        rules,
+        SeccompAction::KillProcess,
+        SeccompAction::Allow,
+        TargetArch::x86_64,
+    )
+    .map_err(bad)?;
+    f.try_into().map_err(bad)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn supervisor_filter() -> Result<BpfProgram> {
+    Err(Error::Unsupported(format!(
+        "no path supervisor for {}",
+        std::env::consts::ARCH
+    )))
+}
+
+/// The address `len` bytes below `top`, or `None` when that would pass address 0. The supervisor then leaves the
+/// path as it was.
+fn below(top: u64, len: u64) -> Option<u64> {
+    top.checked_sub(len)
+}
+
 /// Start the supervisor of the calling process and wait until it is attached. Called between `fork` and `exec`,
-/// after Landlock and before seccomp.
+/// after Landlock and before seccomp. `own` is [`supervisor_filter`], which the supervisor installs once it is
+/// attached and before the service runs on.
 ///
 /// # Safety
 ///
 /// Only between `fork` and `exec`, in the child: it forks, and the supervisor never returns.
 #[cfg(target_arch = "x86_64")]
-pub(crate) unsafe fn start(table: &Table) -> io::Result<()> {
-    trace::start(table)
+pub(crate) unsafe fn start(table: &Table, own: &BpfProgram) -> io::Result<()> {
+    trace::start(table, own)
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub(crate) unsafe fn start(_table: &Table) -> io::Result<()> {
+pub(crate) unsafe fn start(_table: &Table, _own: &BpfProgram) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
@@ -337,7 +419,8 @@ pub(crate) unsafe fn start(_table: &Table) -> io::Result<()> {
 mod trace {
     //! The supervisor. Every function here runs after `fork` and allocates nothing.
 
-    use super::{Table, CALLS, PATH_MAX};
+    use super::{below, Table, CALLS, PATH_MAX};
+    use seccompiler::BpfProgram;
     use std::io;
 
     const PTRACE_PEEKDATA: libc::c_long = 2;
@@ -357,8 +440,11 @@ mod trace {
     const PTRACE_EVENT_STOP: i32 = 128;
     const PR_SET_PTRACER: libc::c_int = 0x5961_6d61;
     const SYS_CLOSE_RANGE: libc::c_long = 436;
-    /// Below the stack pointer, past the 128-byte red zone, with room to spare.
+    /// Below the stack pointer, past the 128-byte red zone, with room to spare. A signal frame that the kernel
+    /// builds there while the call is restarted (`SA_RESTART`) overwrites the path: see "What still escapes".
     const BELOW_STACK: u64 = 256;
+    /// `openat2`'s `struct open_how`: `resolve` is its third 8-byte field.
+    const OPEN_HOW_RESOLVE: u64 = 16;
 
     fn ptrace(req: libc::c_long, pid: i32, addr: u64, data: u64) -> libc::c_long {
         // SAFETY: the raw ptrace call reads or writes only the tracee, and `data` for PEEKDATA and GETREGS is a
@@ -411,7 +497,7 @@ mod trace {
         }
     }
 
-    pub(super) unsafe fn start(table: &Table) -> io::Result<()> {
+    pub(super) unsafe fn start(table: &Table, own: &BpfProgram) -> io::Result<()> {
         let tracee = libc::getpid();
         let mut up = [0i32; 2];
         let mut down = [0i32; 2];
@@ -426,9 +512,16 @@ mod trace {
         }
         let middle = libc::fork();
         if middle == 0 {
+            // Not dumpable before the supervisor exists: it inherits this from its first instruction. A process
+            // without CAP_SYS_PTRACE can then neither attach to it nor read or write its memory, whatever Yama says.
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                let msg = -errno();
+                write_all(up[1], &msg.to_ne_bytes());
+                libc::_exit(0);
+            }
             let g = libc::fork();
             if g == 0 {
-                supervise(tracee, up[1], down[0], table);
+                supervise(tracee, up[1], down[0], table, own);
             }
             let msg = if g < 0 { -errno() } else { g };
             write_all(up[1], &msg.to_ne_bytes());
@@ -463,7 +556,10 @@ mod trace {
 
     /// The supervisor's whole life. It keeps only its two pipes, attaches, and then serves stops until no
     /// traced process is left.
-    unsafe fn supervise(tracee: i32, up: i32, down: i32, table: &Table) -> ! {
+    unsafe fn supervise(tracee: i32, up: i32, down: i32, table: &Table, own: &BpfProgram) -> ! {
+        if libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            libc::_exit(1);
+        }
         let (lo, hi) = if up < down { (up, down) } else { (down, up) };
         if lo > 0 {
             libc::syscall(SYS_CLOSE_RANGE, 0u32, (lo - 1) as u32, 0u32);
@@ -506,7 +602,18 @@ mod trace {
             | PTRACE_O_TRACEEXEC
             | PTRACE_O_EXITKILL;
         let r = ptrace(PTRACE_SEIZE, tracee, 0, options as u64);
-        let answer: i32 = if r == 0 { 0 } else { errno() };
+        let mut answer: i32 = if r == 0 { 0 } else { errno() };
+        // Its own filter, before the service runs on: no_new_privs is already set, so no capability is needed.
+        if answer == 0 {
+            if let Err(e) = seccompiler::apply_filter(own) {
+                answer = match e {
+                    seccompiler::Error::Seccomp(e) | seccompiler::Error::Prctl(e) => {
+                        e.raw_os_error().unwrap_or(libc::EPERM)
+                    }
+                    _ => libc::EINVAL,
+                };
+            }
+        }
         write_all(up, &answer.to_ne_bytes());
         libc::close(up);
         libc::close(down);
@@ -647,10 +754,18 @@ mod trace {
         }
     }
 
-    /// Write `s` with a NUL below `*scratch`, and move `*scratch` down past it. The address, or `None`.
+    /// Write `s` with a NUL below `*scratch`, and move `*scratch` down past it. The address, or `None`, also when
+    /// the room below `*scratch` runs out.
     fn push(pid: i32, scratch: &mut u64, s: &[u8]) -> Option<u64> {
-        *scratch -= ((s.len() / 8 + 1) * 8) as u64;
-        write_path(pid, *scratch, s).then_some(*scratch)
+        let at = below(*scratch, ((s.len() / 8 + 1) * 8) as u64)?;
+        *scratch = at;
+        write_path(pid, at, s).then_some(at)
+    }
+
+    /// The 8-byte word at `addr` in the tracee.
+    fn peek(pid: i32, addr: u64) -> Option<u64> {
+        let mut w: u64 = 0;
+        (ptrace(PTRACE_PEEKDATA, pid, addr, &mut w as *mut u64 as u64) == 0).then_some(w)
     }
 
     fn rewrite(pid: i32, table: &Table, b: &mut Buffers) {
@@ -663,9 +778,20 @@ mod trace {
         let Some((_, args)) = CALLS.iter().find(|(n, _)| *n == nr) else {
             return;
         };
+        if nr == libc::SYS_openat2 {
+            // RESOLVE_IN_ROOT reads an absolute path from the directory descriptor, and RESOLVE_BENEATH refuses
+            // it. Either way the path is not a path from `/`, so it stays as written. An unreadable `open_how`
+            // also stays: the kernel fails the call with EFAULT.
+            let how = regs.rdx;
+            match how.checked_add(OPEN_HOW_RESOLVE).and_then(|a| peek(pid, a)) {
+                Some(r) if r & (libc::RESOLVE_IN_ROOT | libc::RESOLVE_BENEATH) == 0 => {}
+                _ => return,
+            }
+        }
         let exec = nr == libc::SYS_execve || nr == libc::SYS_execveat;
         let original = regs;
-        let mut scratch = regs.rsp.wrapping_sub(BELOW_STACK) & !15;
+        // 0 when the stack pointer is too low: every push below it then fails, and the paths stay.
+        let mut scratch = below(regs.rsp, BELOW_STACK).map_or(0, |a| a & !15);
         let mut changed = false;
         // For an exec: the file the kernel will open, as a host path.
         let mut file_len = 0;
@@ -799,7 +925,12 @@ mod trace {
             if libc::faccessat(libc::AT_FDCWD, name, libc::X_OK, libc::AT_EACCESS) != 0 {
                 return false;
             }
-            let fd = libc::open(name, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY);
+            // O_NONBLOCK: an executable FIFO that the service made passes the X_OK check, and a blocking open would
+            // wait for a writer forever, which would stop every traced process. The file type is checked next.
+            let fd = libc::open(
+                name,
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NONBLOCK,
+            );
             if fd < 0 {
                 return false;
             }
@@ -863,8 +994,10 @@ mod trace {
         };
         let script_at = arg(original, path_idx);
         let entries = 2 + u64::from(opt_at.is_some()) + argc.saturating_sub(1) + 1;
-        *scratch -= 8 * entries;
-        let array = *scratch;
+        let Some(array) = below(*scratch, 8 * entries) else {
+            return false;
+        };
+        *scratch = array;
         let mut at = array;
         let mut put = |w: u64| {
             let ok = ptrace(PTRACE_POKEDATA, pid, at, w) == 0;
@@ -877,10 +1010,9 @@ mod trace {
         }
         ok &= put(script_at);
         for i in 1..argc {
-            let mut w: u64 = 0;
-            if ptrace(PTRACE_PEEKDATA, pid, old + 8 * i, &mut w as *mut u64 as u64) != 0 {
+            let Some(w) = peek(pid, old + 8 * i) else {
                 return false;
-            }
+            };
             ok &= put(w);
         }
         ok &= put(0);
@@ -1083,5 +1215,27 @@ mod tests {
     fn the_filter_compiles() {
         let p = filter().unwrap();
         assert!(!p.is_empty() && p.len() < 4096);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_supervisors_own_filter_compiles_and_never_allows_attach_or_memory_writes() {
+        let p = supervisor_filter().unwrap();
+        assert!(!p.is_empty() && p.len() < 4096);
+        for req in [
+            libc::PTRACE_ATTACH as u64,
+            libc::PTRACE_SEIZE as u64,
+            libc::PTRACE_POKEUSER as u64,
+        ] {
+            assert!(!SUPERVISOR_PTRACE.contains(&req), "{req}");
+        }
+    }
+
+    #[test]
+    fn scratch_space_that_would_pass_address_zero_is_refused() {
+        assert_eq!(below(4096, 256), Some(3840));
+        assert_eq!(below(256, 256), Some(0));
+        assert_eq!(below(255, 256), None);
+        assert_eq!(below(0, 8), None);
     }
 }
