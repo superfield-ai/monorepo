@@ -623,6 +623,7 @@ fn handle_connection(
         Ok(env) if env.kind == wire::SERVER_INFO_KIND => encode(&wire::ServerInfoResponse {
             build_version: env!("CARGO_PKG_VERSION").to_string(),
             build_commit: forge_core::GIT_COMMIT.to_string(),
+            flowd_inputs: forge_core::FLOWD_INPUTS.to_string(),
         }),
         // `ci-run-outlives-submitter`: read-only, like `server_info`. A run
         // whose submitter died still has its line here, and a client adopts it

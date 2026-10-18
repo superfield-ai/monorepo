@@ -358,6 +358,11 @@ pub mod wire {
     pub struct ServerInfoResponse {
         pub build_version: String,
         pub build_commit: String,
+        /// `flowd-stale-check-by-input-hash`: [`crate::FLOWD_INPUTS`] of the
+        /// answering daemon. Absent from a daemon that predates the field,
+        /// and empty when its build could not state it.
+        #[serde(default)]
+        pub flowd_inputs: String,
     }
 
     /// `ci-run-outlives-submitter`: the request kind that asks flowd for the
