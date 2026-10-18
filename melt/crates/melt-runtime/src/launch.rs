@@ -25,6 +25,7 @@ use crate::seccomp::{self, Programs};
 use crate::store::{ImageStore, ResolvedImage};
 use crate::sys::{self, cstr, WaitStatus};
 use crate::unpack::ensure_layer;
+use crate::unpriv::Tier;
 use crate::users;
 
 /// Which network namespace the container gets.
@@ -258,7 +259,9 @@ pub struct Container {
     pidfd: OwnedFd,
     start_time: u64,
     adopted: bool,
-    cgroup: Cgroup,
+    /// None on the unprivileged tier when the host delegates no cgroup to the user.
+    cgroup: Option<Cgroup>,
+    tier: Tier,
     dir: PathBuf,
     network: Network,
     exit: Mutex<Option<Exit>>,
@@ -319,7 +322,8 @@ pub(crate) fn launch(
                     pidfd,
                     start_time,
                     adopted: false,
-                    cgroup,
+                    cgroup: Some(cgroup),
+                    tier: Tier::Root,
                     dir: dir.clone(),
                     network: spec.network,
                     exit: Mutex::new(None),
@@ -1023,6 +1027,33 @@ struct CapData {
 }
 
 impl Container {
+    /// A container the unprivileged launcher started: its process, identified by a pidfd.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        id: String,
+        pid: i32,
+        pidfd: OwnedFd,
+        start_time: u64,
+        cgroup: Option<Cgroup>,
+        tier: Tier,
+        dir: PathBuf,
+        network: Network,
+    ) -> Container {
+        Container {
+            id,
+            pid,
+            pidfd,
+            start_time,
+            adopted: false,
+            cgroup,
+            tier,
+            dir,
+            network,
+            exit: Mutex::new(None),
+            cleaned: Mutex::new(false),
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -1032,8 +1063,18 @@ impl Container {
         self.pid
     }
 
+    /// The container's cgroup. Empty when it has none: an unprivileged-tier service on a host that delegates no
+    /// cgroup to the user.
     pub fn cgroup(&self) -> &Path {
-        self.cgroup.path()
+        self.cgroup
+            .as_ref()
+            .map(|c| c.path())
+            .unwrap_or(Path::new(""))
+    }
+
+    /// The launcher tier that started this container.
+    pub fn tier(&self) -> Tier {
+        self.tier
     }
 
     pub fn network(&self) -> Network {
@@ -1089,6 +1130,7 @@ impl Container {
             start_time: self.start_time,
             boot_id: sys::boot_id()?,
             network: self.network,
+            tier: self.tier,
         })
     }
 
@@ -1143,6 +1185,7 @@ impl Container {
     pub fn put_file(&self, path: &str, bytes: &[u8], mode: u32, uid: u32, gid: u32) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        self.needs_proc_root("put_file")?;
         if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
             return Err(Error::Invalid(format!(
                 "path {path:?} must be absolute with no .."
@@ -1167,6 +1210,7 @@ impl Container {
 
     /// Read a file out of the container's root through `/proc/<pid>/root`, with the caveat of [`Container::put_file`].
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        self.needs_proc_root("read_file")?;
         if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
             return Err(Error::Invalid(format!(
                 "path {path:?} must be absolute with no .."
@@ -1179,6 +1223,17 @@ impl Container {
             )));
         }
         Ok(fs::read(format!("/proc/{}/root{path}", self.pid))?)
+    }
+
+    /// The unprivileged tier has no mount namespace, so `/proc/<pid>/root` is the host's root, not the service's.
+    fn needs_proc_root(&self, what: &str) -> Result<()> {
+        if self.tier == Tier::Unprivileged {
+            return Err(Error::Unsupported(format!(
+                "{what} needs the service's own root, which the unprivileged tier does not have; the {} tier refuses it",
+                self.tier
+            )));
+        }
+        Ok(())
     }
 
     /// Run `f` inside the container's network namespace, on a short-lived thread.
@@ -1291,7 +1346,11 @@ impl Container {
             }
             sleep(Duration::from_millis(20));
         }
-        if !self.cgroup.kill() {
+        if !self.cgroup.as_ref().is_some_and(|c| c.kill()) {
+            if self.tier == Tier::Unprivileged {
+                // The service leads its own process group, so this takes its children too.
+                let _ = sys::kill(-self.pid, libc::SIGKILL);
+            }
             let _ = sys::pidfd_send_signal(&self.pidfd, libc::SIGKILL);
         }
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1315,12 +1374,14 @@ impl Container {
             return Ok(());
         }
         // Once PID 1 is gone the kernel kills the rest of the PID namespace. Wait for the cgroup to empty.
-        self.cgroup.remove().map_err(|e| {
-            Error::Host(format!(
-                "cgroup {} did not empty ({e})",
-                self.cgroup.path().display()
-            ))
-        })?;
+        if let Some(cg) = &self.cgroup {
+            cg.remove().map_err(|e| {
+                Error::Host(format!(
+                    "cgroup {} did not empty ({e})",
+                    cg.path().display()
+                ))
+            })?;
+        }
         fs::remove_dir_all(&self.dir)?;
         *cleaned = true;
         Ok(())
@@ -1337,6 +1398,9 @@ pub(crate) struct ContainerRecord {
     pub start_time: u64,
     pub boot_id: String,
     pub network: Network,
+    /// The tier that started it. A record from before tiers existed reads as the root tier.
+    #[serde(default)]
+    pub tier: Tier,
 }
 
 /// What a later runtime found for a recorded container.
@@ -1371,30 +1435,39 @@ fn populated(cgroup: &Path) -> bool {
 /// Verify a recorded container against the kernel and adopt it. The record's PID is accepted only when the
 /// process is in the container's cgroup and has the recorded start time in this boot, checked again after a pidfd
 /// pins the process, so a reused number is never adopted.
-pub(crate) fn adopt(record: &ContainerRecord, cgroup_root: &Path, containers: &Path) -> Adoption {
+pub(crate) fn adopt(
+    record: &ContainerRecord,
+    cgroup_root: Option<&Path>,
+    containers: &Path,
+) -> Adoption {
     if !valid_id(&record.id) || record.pid <= 1 {
         return Adoption::Refused(format!(
             "the record names container {:?} with PID {}, which no runtime would write",
             record.id, record.pid
         ));
     }
-    let cgroup = cgroup_root.join(&record.id);
+    let cgroup = cgroup_root.map(|r| r.join(&record.id));
     let dir = containers.join(&record.id);
+    let plain = record.tier == Tier::Unprivileged;
+    // A plain service may have no cgroup. Then its start time in this boot is what names it.
+    let cg_dir = cgroup.as_deref().filter(|c| !plain || c.is_dir());
     match sys::boot_id() {
         Ok(b) if b == record.boot_id => {}
         Ok(_) => return Adoption::Dead("the host rebooted since the container started".into()),
         Err(e) => return Adoption::Refused(format!("cannot read the boot id ({e})")),
     }
-    let same =
-        |pid: i32| in_cgroup(&cgroup, pid) && sys::start_time(pid).ok() == Some(record.start_time);
+    let same = |pid: i32| {
+        cg_dir.is_none_or(|c| in_cgroup(c, pid))
+            && sys::start_time(pid).ok() == Some(record.start_time)
+    };
     if !same(record.pid) {
-        return if !populated(&cgroup) {
+        return if cg_dir.is_none_or(|c| !populated(c)) {
             Adoption::Dead("PID 1 ended while the runtime was down".into())
         } else {
             Adoption::Refused(format!(
                 "PID {} is not the container's PID 1: it is not in {} with start time {}, so the number was reused or the record is foreign",
                 record.pid,
-                cgroup.display(),
+                cg_dir.map(|c| c.display().to_string()).unwrap_or_default(),
                 record.start_time
             ))
         };
@@ -1413,7 +1486,8 @@ pub(crate) fn adopt(record: &ContainerRecord, cgroup_root: &Path, containers: &P
         pidfd,
         start_time: record.start_time,
         adopted: true,
-        cgroup: Cgroup::existing(cgroup),
+        cgroup: cg_dir.map(|c| Cgroup::existing(c.to_path_buf())),
+        tier: record.tier,
         dir,
         network: record.network,
         exit: Mutex::new(None),

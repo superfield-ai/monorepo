@@ -7,6 +7,8 @@
 //! - `/exists/<path>`: `yes` or `no`.
 //! - `/read/<path>`: the file's text, or `error: ...`.
 //! - `/write/<path>`: writes one byte, and answers `ok` or `error <errno>`.
+//! - `/bind/<port>`: binds `127.0.0.1:<port>` (0 asks for any), and answers `ok <port>` or `error <errno>`.
+//! - `/connect/<port>`: connects to `127.0.0.1:<port>`, and answers `ok` or `error <errno>`.
 //!
 //! Two variables make it a one-shot job. `HELLO_WRITE=<path>` writes one byte to the path first, and `HELLO_EXIT=<n>`
 //! then exits with that code instead of serving.
@@ -114,6 +116,12 @@ fn route(path: &str) -> (u16, String) {
     if let Some(p) = path.strip_prefix("/write") {
         return (200, write_result(p));
     }
+    if let Some(p) = path.strip_prefix("/bind/") {
+        return (200, bind_result(p));
+    }
+    if let Some(p) = path.strip_prefix("/connect/") {
+        return (200, connect_result(p));
+    }
     if path == "/syscall/get_mempolicy" {
         // Allowed by the kernel to anyone, refused by the default seccomp filter.
         // SAFETY: null pointers and zero lengths ask only for the policy mode, which is not written.
@@ -152,6 +160,29 @@ fn read(p: &str) -> String {
 fn write_result(p: &str) -> String {
     match std::fs::write(p, b"x") {
         Ok(()) => "ok".into(),
+        Err(e) => format!("error {}", e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+fn bind_result(p: &str) -> String {
+    let Ok(port) = p.parse::<u16>() else {
+        return "bad port".into();
+    };
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => format!("ok {}", l.local_addr().map(|a| a.port()).unwrap_or(0)),
+        Err(e) => format!("error {}", e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+fn connect_result(p: &str) -> String {
+    let Ok(port) = p.parse::<u16>() else {
+        return "bad port".into();
+    };
+    match TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    ) {
+        Ok(_) => "ok".into(),
         Err(e) => format!("error {}", e.raw_os_error().unwrap_or(0)),
     }
 }

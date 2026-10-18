@@ -184,9 +184,11 @@ The launcher runs the probe on a short-lived thread that `setns(2)`s into the co
 
 ## Privileges
 
-The launcher needs root with `CAP_SYS_ADMIN`, cgroup v2, and the `memory`, `pids`, and `cpu` controllers delegated to the cgroup root it is given. `Runtime::open` checks each and fails with a message that names the missing one. The tests that launch containers run as root in the privileged CI image, the way forgectl CI runs. Run as an ordinary user, they fail with a message that says how to run them. They never skip.
+There are three launcher tiers (`docs/design/runtime-unprivileged.md`). `Runtime::open` uses the first that works: root, then rootless (only if the host already allows it, not built yet), then unprivileged. It never requires the first two, and the unprivileged tier needs no root, no namespace, and no admin setup. The sections above describe the root tier.
 
-Rootless operation (a user namespace with an ID map) is not built. The open question "Does `melt-runtime` need rootless mode on day one?" in `docs/architecture.md` is still the owner's. A rootless mode adds a user namespace to the same launch, and changes nothing above it.
+The root tier needs root with `CAP_SYS_ADMIN`, cgroup v2, and the `memory`, `pids`, and `cpu` controllers delegated to the cgroup root it is given. `Runtime::open` checks each and fails with a message that names the missing one. The tests that launch containers run as root in the privileged CI image, the way forgectl CI runs. Run as an ordinary user, they fail with a message that says how to run them. They never skip.
+
+Rootless operation (a user namespace with an ID map) is not built; the tier probe skips it. The open question "Does `melt-runtime` need rootless mode on day one?" in `docs/architecture.md` is still the owner's. A rootless mode adds a user namespace to the same launch, and changes nothing above it.
 
 ## What was reused from fastenv, what was written, and why
 
@@ -226,7 +228,11 @@ Each has a line in `docs/deps.md`.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
 - veth networking and per-container network policy. They are still pending. `melt deploy` runs the services that talk to each other on the host network (`docs/design/deploy.md`). Published loopback ports are built (above), without a veth.
-- Rootless mode.
+- Rootless mode. The unprivileged tier is built (`unpriv.rs`, `landlock.rs`).
+
+## Unprivileged tier
+
+A service on this tier is a plain process of the invoking user: the merged layers are hard links into the user's cache, the entry binary runs under the image's own loader when it is dynamic, and `no_new_privs`, the same seccomp filter, a Landlock ruleset (files and TCP ports from the service spec) and a child cgroup of the user's delegated subtree confine it. The merged root is read-only to the service, because its files share inodes with the cache. The tier is a confinement aid, not a boundary, and `melt` prints that warning. `ServiceStatus::tier`, the service state file and `melt deploy`'s run record name the tier. See `docs/design/runtime-unprivileged.md`, "What was built", for the rules, the refusals, and `MELT_RUNTIME_TIER`.
 
 ## Mounts
 
@@ -262,3 +268,13 @@ The restart tests live in `crates/melt-runtime/tests/restart.rs`. A separate run
 - refuses a state file others can write and one with an unknown field, and refuses a second runtime on the same root.
 
 The tests that need no root live in `crates/melt-runtime/tests/image.rs`: reference parsing, a tag-only reference refused, layout import, a tampered layout blob refused, and a pull from an in-test registry, with a tampered blob and a token challenge, and over TLS with a test authority made by `openssl`.
+
+The unprivileged tier's tests live in `crates/melt-runtime/tests/unprivileged.rs` and `crates/melt-cli/tests/deploy_unprivileged.rs`. They run as an ordinary user, and as root with `MELT_RUNTIME_TIER=unprivileged` in the privileged CI image:
+
+- a service writes a rootfs file, creates one, and overwrites another, and each is refused with `EACCES` while the cache layer (a hard link of the same inode) is byte-for-byte and mtime unchanged;
+- the data directory and a read-write mount take writes, a read-only mount and the rest of the host refuse them, and the layer cache is unreadable;
+- a bind or connect to an undeclared TCP port, and a bind to port 0 when it is not declared, are refused, and declared ports work;
+- no_new_privs, two seccomp filters, the cgroup limits, and the shared namespaces are as described, the cgroup is removed on stop, and a later runtime adopts a running service;
+- a dynamic binary maps its libc from the image's tree, not the host's;
+- the tier probe order, the cap, the Landlock policy, the refusals, and the layer merge are unit tests in `unpriv.rs`;
+- `melt deploy` prints the warning, runs, and records the tier.
