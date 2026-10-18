@@ -44,7 +44,7 @@ Each row is the **single canonical owner** of its design topic.
 | Plan store: the plan as a git repo, nodes as peers | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) | adopted |
 | Store formats: which format for which kind of state | [`technical/store-formats.md`](technical/store-formats.md) | decision record |
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
-| CI node OCI registry: digest-pinned images for jobs with no egress | [`technical/ci-node-oci-registry.md`](technical/ci-node-oci-registry.md) | proposal — design for `ci-node-oci-registry`, nothing implemented |
+| Node OCI registry, optionally hosted by flowd, for CI jobs with no egress, docker and FastEnv | [`technical/ci-node-oci-registry.md`](technical/ci-node-oci-registry.md) | proposal — design for `ci-node-oci-registry`, nothing implemented |
 | Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
 | Phase-2 delivery plan (the roadmap's rationale and phases; the live, ordered work list is `forgectl show-plan`) | [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) | plan, proposed |
 | contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl; §17 maps R1–R10/O1–O9 to plan features (amended 2026-10-09) |

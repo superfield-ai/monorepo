@@ -1,7 +1,12 @@
-# CI node OCI registry: images for jobs with no egress
+# Node OCI registry: digest-pinned images hosted by flowd
 
 Status: proposed, 2026-10-18 (`ci-node-oci-registry-design`). The build is
 `ci-node-oci-registry`, which depends on this note being accepted.
+
+flowd optionally hosts one OCI registry per node. One store and one
+verifier serve three kinds of client: CI jobs with no egress, the node's
+docker daemons, and FastEnv. CI with no egress is the case that forced the
+design, so it is stated first, but nothing here is CI-only.
 
 ## The problem
 
@@ -31,10 +36,25 @@ From the monorepo owner (2026-10-18), restated:
    in the job as a substitute for the registry.
 5. FastEnv fetches from the same registry later.
 
-Added here: the registry opens no egress. The job reaches the registry and
-nothing else that it could not reach before.
+Added here, from the operator (2026-10-18):
+
+6. flowd is the registry's *optional* host. A node without it loses
+   nothing it has today.
+7. docker can pull from it too, so the node's images come from one place.
+
+And: the registry opens no egress. A job reaches the registry and nothing
+else that it could not reach before.
 
 ## Decisions
+
+### Optional, and off by default
+
+The registry exists only when flowd's node config has an `oci_registry:`
+section. Without one nothing listens, no run gets a registry container, and
+a project that lists `ci.oci_registry.images` is refused before its job
+starts: `this node hosts no OCI registry (oci_registry: is not in flowd's
+config)`. Turning it on is a config edit by the node's owner and a flowd
+restart, nothing else.
 
 ### What it is
 
@@ -97,10 +117,45 @@ oci_registry:
 So content enters only by an operator's pinned digest, on the host, verified
 on the way in. A job can never add, replace or delete anything.
 
+### Who reaches it, and how
+
+| Client | Where it runs | Endpoint |
+|---|---|---|
+| A CI job with no egress | an isolated per-run network | a per-run registry container: `http://forge-registry:5000` |
+| docker on the node, and flowd's own docker_api image prefetch | the host | flowd's loopback listener: `127.0.0.1:<port>` |
+| FastEnv | the host | the same loopback listener |
+| ctl's nested dockerd in CI | a granted egress network | a follow-up (see "How it fits") |
+
+Every endpoint is the same server code over the same store, read-only.
+
+### The host listener: docker and FastEnv
+
+flowd serves the registry on `127.0.0.1:<port>` (`oci_registry.listen`,
+default `127.0.0.1:5005`), loopback only, never a routable address.
+
+- docker treats a registry on `127.0.0.0/8` as allowed over plain HTTP with
+  no `insecure-registries` entry, so the node's docker pulls with no daemon
+  config: `docker pull 127.0.0.1:5005/library/postgres@sha256:<index>`.
+  docker pulls the index, then the platform manifest, then the blobs, all by
+  digest, which is all this server answers. It must send the headers docker
+  checks: `Content-Type` of the stored media type and
+  `Docker-Content-Digest`.
+- flowd's docker_api allowlist prefetch (`ci-docker-proxy.md`, "Image
+  allowlist and digest pinning") pulls from this listener when the image is
+  in the store, so a CI run needs no egress to Docker Hub even on the host
+  side. An `images` value in `docker_api:` may name an `oci_registry:` entry
+  instead of repeating its digest.
+- FastEnv uses the same listener, with any OCI client.
+
+Any local user can read from the listener. That is acceptable because it
+serves only images the node owner pinned, and it accepts no write.
+
 ### How a job with no egress reaches it
 
-flowd starts one registry container per `docker_api` run, attached only to
-that run's internal network, next to the proxy it already starts:
+The run network's isolated gateway gives the host no address on the bridge,
+so a job cannot reach the host listener, by design. flowd starts one
+registry container per `docker_api` run instead, attached only to that
+run's internal network, next to the proxy it already starts:
 
 - Image: a pinned base image with `forge-oci-serve` mounted read-only, the
   way the rustc cache wrapper is mounted (`universal-isolation.md`). The
@@ -134,13 +189,6 @@ Verification happens twice, and either is enough to refuse:
   digest they asked for, and melt does. The defeat runs below prove the
   server half alone, so a client that skips the check is still protected.
 
-### FastEnv
-
-FastEnv runs on the host, not in a CI job. It reads the same store through
-the same binary, served on a unix socket under flowd's run root that only
-flowd's client group can open. One store, one fill path, one verifier, and
-two ways to reach it.
-
 ## How it fits the neighbouring work
 
 - `docker-proxy-granted-egress-via-flowd-proxy`: that feature closes the
@@ -150,13 +198,12 @@ two ways to reach it.
   closes.
 - `no-root-assumptions`: nothing here runs as root or needs a root-owned
   path. The store is flowd-owned under its cache root, the container runs as
-  65534, and FastEnv's socket is under flowd's own run root.
+  65534, and the host listener binds an unprivileged loopback port.
 - ctl's own CI: ctl's tests pull `alpine:3` through the nested dockerd of the
   `nested_containers` lane, which is why the node grants ctl's CI egress to
-  Docker Hub today (2026-10-18). Pointing that nested dockerd at this
-  registry as a mirror would let that grant go. It is a follow-up, not part
-  of `ci-node-oci-registry`: it needs the mirror reachable from the nested
-  lane, which this design does not give it.
+  Docker Hub today (2026-10-18). A per-run registry container on that
+  lane's network, given to the nested dockerd as `--registry-mirror`, would
+  let that grant go. It is a follow-up, not part of `ci-node-oci-registry`.
 
 ## Alternatives rejected
 
@@ -168,10 +215,14 @@ two ways to reach it.
   checkout, so the first run still needs egress.
 - **A pull-through proxy to Docker Hub.** It needs egress, which the lane
   exists to deny, and trusts whatever the upstream serves at fetch time.
-- **Serve from flowd's host process over TCP.** The run network's isolated
-  gateway gives the host no address on the bridge, by design, so the job
-  cannot reach a host listener. Weakening that isolation to reach one would
-  undo the defeat test that proves it.
+- **Only a host listener, for every client.** The run network's isolated
+  gateway gives the host no address on the bridge, by design, so a CI job
+  cannot reach a host listener. Weakening that isolation would undo the
+  defeat test that proves it. The host listener serves host clients only.
+- **Only per-run containers, for every client.** docker and FastEnv would
+  then need a container started for them, and a port or network to reach
+  it. The loopback listener is simpler for clients that are already on the
+  host.
 - **Serve through a mounted unix socket.** It would need melt and every other
   client to speak HTTP over a unix socket. Few OCI clients do.
 - **Run the standard `registry:2` image.** It accepts pushes, serves tags and
@@ -199,6 +250,14 @@ two ways to reach it.
    refused before the job starts, by name.
 8. **Teardown.** After the run, kill or success, no registry container
    remains, and startup reconcile removes one left by a crash.
+9. **docker pulls from the host listener.** `docker pull
+   127.0.0.1:<port>/library/postgres@sha256:<index>` succeeds with no
+   docker daemon config. The same pull by tag is refused.
+10. **Loopback only.** The listener does not answer on any non-loopback
+    address of the host.
+11. **Off by default.** With no `oci_registry:` section, nothing listens, no
+    run gets a registry container, and a project that lists
+    `ci.oci_registry.images` is refused by name.
 
 ## Settled with the monorepo (2026-10-18)
 
