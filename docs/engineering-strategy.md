@@ -350,7 +350,7 @@ One prerequisite stays. Platform's protected flowd migration waits on its ctl re
 1. Merge trunk into the feature branch.
 2. In the feature worktree, run `bash scripts/ci-gates.sh fast` and `cargo test` for every package the branch touches, with a private `CARGO_TARGET_DIR`.
 3. Write an "Execution record" in the handoff: the commit, the commands, and the pass counts. Name the tests that need root, which fail outside the CI image by design.
-4. Merge the branch into main with `git merge --no-ff -m "merge: <id>"`. Then run `forgectl adopt-merged <id> --commit <merge sha> --ci-exit 0`. `set-ci` cannot stand in for a run: it keeps the commit of the last real run, so `check-merge-ready` reports `ci-stale`.
+4. Merge the branch into main with `git merge --no-ff -m "merge: <id>"`. Check `git merge-base --is-ancestor <branch> <merge sha>` first. Then run `forgectl adopt-merged <id> --commit <merge sha> --ci-exit 0`. adopt-merged checks only that the commit is on trunk, so it records a commit without the work if the merge failed. ctl's `adopt-merged-requires-branch-tip` fixes that. `set-ci` cannot stand in for a run: it keeps the commit of the last real run, so `check-merge-ready` reports `ci-stale`.
 
 This evidence is advisory, the same as all evidence here. The exception ends when `ci-local-oci-registry` merges. After that, every feature passes `forgectl run-ci` again.
 
