@@ -361,7 +361,10 @@ impl Runtime {
     }
 
     /// Kill and remove containers of `name` that no runtime tracks: leftovers of a refused record or of a crash
-    /// during deploy. Only cgroups under this runtime's own cgroup root, named by this runtime, are touched.
+    /// during deploy. Only cgroups under this runtime's own cgroup root, named by this runtime, are touched. On the
+    /// unprivileged tier every runtime of the user shares one delegated cgroup, so a cgroup counts as this runtime's
+    /// only when its container directory is under this runtime's root. Otherwise another runtime's service of the
+    /// same name would be killed.
     fn sweep(&self, name: &str, keep: Option<&str>) {
         let Some(cgroups) = self.container_cgroups() else {
             return;
@@ -372,6 +375,9 @@ impl Runtime {
         for e in entries.flatten() {
             let id = e.file_name().to_string_lossy().into_owned();
             if Some(id.as_str()) == keep || !belongs(name, &id) || !e.path().is_dir() {
+                continue;
+            }
+            if self.tier == Tier::Unprivileged && !self.root.join("containers").join(&id).is_dir() {
                 continue;
             }
             let cg = Cgroup::existing(e.path());

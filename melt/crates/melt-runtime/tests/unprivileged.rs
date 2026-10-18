@@ -582,12 +582,8 @@ fn libs_of(bin: &Path) -> Vec<(String, Vec<u8>)> {
     libs
 }
 
-#[test]
-fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
-    let Some(host) = Host::new("loader") else {
-        return;
-    };
-    // Build the hello service dynamically linked, and put its libraries and loader into the image.
+/// The hello service built dynamically linked, compiled once per test binary.
+fn dynamic_hello(host: &Host) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_service.rs");
     let out_dir = host.dir.join("dyn");
     fs::create_dir_all(&out_dir).unwrap();
@@ -608,22 +604,56 @@ fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
         .status()
         .unwrap();
     assert!(st.success());
+    bin
+}
+
+/// An image of the dynamic hello service as `/bin/hello` (the entry) and `/bin/helper` (a second program), the host's
+/// `/bin/sh` as the image's shell, a script `/bin/script.sh` that runs `helper` through that shell, and the libraries
+/// and loader they need. The loader sits only at `/lib/<triple>`, not at the `/lib64` path the programs name.
+fn dynamic_image(host: &Host) -> Image {
+    let bin = dynamic_hello(host);
     let triple = if cfg!(target_arch = "aarch64") {
         "aarch64-linux-gnu"
     } else {
         "x86_64-linux-gnu"
     };
+    let hello = fs::read(&bin).unwrap();
     let mut entries = vec![
-        file("bin/hello", &fs::read(&bin).unwrap(), 0o755),
+        file("bin/hello", &hello, 0o755),
+        file("bin/helper", &hello, 0o755),
+        file("bin/sh", &fs::read("/bin/sh").unwrap(), 0o755),
+        file("bin/script.sh", b"#!/bin/sh\nexec helper\n", 0o755),
         file("tmp/.keep", b"", 0o644),
     ];
-    for (name, bytes) in libs_of(&bin) {
-        entries.push(file(&format!("lib/{triple}/{name}"), &bytes, 0o755));
+    let mut seen = std::collections::HashSet::new();
+    for (name, bytes) in libs_of(&bin)
+        .into_iter()
+        .chain(libs_of(Path::new("/bin/sh")))
+    {
+        if seen.insert(name.clone()) {
+            entries.push(file(&format!("lib/{triple}/{name}"), &bytes, 0o755));
+        }
     }
     let mut image = Image::new(vec![entries]);
     image.entrypoint = vec!["/bin/hello".into()];
     image.env = vec!["PATH=/bin".into()];
-    let (digest, _) = host.add(&image);
+    image
+}
+
+/// The `key=value` lines of a `HELLO_REPORT` answer.
+fn report_field<'a>(report: &'a str, key: &str) -> &'a str {
+    report
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("no {key} in {report}"))
+}
+
+#[test]
+fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
+    let Some(host) = Host::new("loader") else {
+        return;
+    };
+    let (digest, _) = host.add(&dynamic_image(&host));
     let port = free_port();
     host.rt().deploy(&spec("hello", &digest, port)).unwrap();
     let tree = host.container_dir("hello").join("root");
@@ -642,4 +672,152 @@ fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
             .any(|l| l.contains("libc.so.6") && !l.contains(&tree.display().to_string())),
         "a host libc is mapped too"
     );
+}
+
+#[test]
+fn a_service_starts_another_program_of_its_image_with_the_images_loader_and_libraries() {
+    let Some(host) = Host::new("exec") else {
+        return;
+    };
+    let (digest, layers) = host.add(&dynamic_image(&host));
+    let port = free_port();
+    host.rt()
+        .deploy(&spec("exec-hello", &digest, port))
+        .unwrap();
+    let tree = host.container_dir("exec-hello").join("root");
+    let in_tree = |p: &str| p.starts_with(&format!("{}/", tree.display()));
+
+    // A second dynamic program, found through PATH, as Platform runs `git`.
+    let r = host.get("exec-hello", port, "/spawn/helper");
+    assert!(r.starts_with("exit=0\n"), "spawn helper: {r}");
+    assert_eq!(report_field(&r, "argv0"), "helper", "{r}");
+    assert_eq!(
+        Path::new(report_field(&r, "exe")),
+        tree.join("bin/helper"),
+        "{r}"
+    );
+    for key in ["libc", "loader"] {
+        let f = report_field(&r, key);
+        assert!(in_tree(f), "{key} must be the image's, not the host's: {r}");
+    }
+
+    // The program's own path starts it again the same way, as Platform starts its worker.
+    let r = host.get("exec-hello", port, "/spawn-self");
+    assert!(r.starts_with("exit=0\n"), "spawn current_exe: {r}");
+    assert_eq!(Path::new(report_field(&r, "exe")), tree.join("bin/hello"));
+    assert!(in_tree(report_field(&r, "libc")), "{r}");
+
+    // A script runs under the image's shell, which starts an image program in turn.
+    let r = host.get("exec-hello", port, "/spawn/script.sh");
+    assert!(r.starts_with("exit=0\n"), "spawn script.sh: {r}");
+    assert!(in_tree(report_field(&r, "libc")), "{r}");
+    assert_eq!(Path::new(report_field(&r, "exe")), tree.join("bin/helper"));
+
+    // The rewritten programs are copies. The layer cache still holds the image's own bytes.
+    let cached = host.cache_layers().join(layers[0].hex());
+    for name in ["bin/hello", "bin/helper", "bin/script.sh"] {
+        let (c, t) = (
+            fs::metadata(cached.join(name)).unwrap(),
+            fs::metadata(tree.join(name)).unwrap(),
+        );
+        assert_ne!(
+            c.ino(),
+            t.ino(),
+            "{name} must be a copy, not the cache's inode"
+        );
+    }
+    assert_eq!(
+        fs::read(cached.join("bin/hello")).unwrap(),
+        fs::read(dynamic_hello(&host)).unwrap(),
+        "the cache layer was changed"
+    );
+    assert_eq!(
+        fs::read(cached.join("bin/script.sh")).unwrap(),
+        b"#!/bin/sh\nexec helper\n"
+    );
+    // A file that needs nothing stays a hard link to the cache.
+    let lib = format!(
+        "lib/{}-linux-gnu/libc.so.6",
+        if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        }
+    );
+    assert_eq!(
+        fs::metadata(cached.join(&lib)).unwrap().ino(),
+        fs::metadata(tree.join(&lib)).unwrap().ino()
+    );
+}
+
+#[test]
+fn an_image_whose_user_is_not_root_runs_without_weak_isolation() {
+    let Some(host) = Host::new("user") else {
+        return;
+    };
+    let mut image = hello_image("a");
+    image.user = "app".into();
+    let (digest, _) = host.add(&image);
+    let port = free_port();
+    let mut s = spec("exec-hello", &digest, port);
+    s.weak_isolation_ok = false;
+    s.network = melt_runtime::Network::Host;
+    host.rt().deploy(&s).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        host.rt().status("exec-hello").unwrap().health,
+        Health::Healthy
+    );
+    // It runs as the invoking user: the tier never assumes root.
+    let info = host.get("exec-hello", port, "/info");
+    // SAFETY: getuid takes no arguments.
+    assert_eq!(
+        info.lines().find_map(|l| l.strip_prefix("uid=")),
+        Some(unsafe { libc::getuid() }.to_string().as_str())
+    );
+    // A numeric user, as `USER 1000:1000` writes it, runs the same.
+    host.rt().stop("exec-hello").unwrap();
+    let mut image = hello_image("b");
+    image.user = "1000:1000".into();
+    let (digest, _) = host.add(&image);
+    let mut s = spec("exec-hello", &digest, free_port());
+    s.weak_isolation_ok = false;
+    s.network = melt_runtime::Network::Host;
+    host.rt().deploy(&s).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_runtime_never_kills_another_runtimes_service_of_the_same_name() {
+    // Every runtime of this user shares the delegated cgroup on this tier. A deploy sweeps leftovers of its own
+    // service name, and must leave a service of that name that another runtime started.
+    let Some(host) = Host::new("two") else {
+        return;
+    };
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let first = host.rt().deploy(&spec("two-hello", &image, port)).unwrap();
+    let other = Runtime::open(RuntimeConfig {
+        root: host.dir.join("runtime-2"),
+        cgroup_root: PathBuf::from("/sys/fs/cgroup/unused-by-this-tier"),
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    other
+        .store()
+        .import_layout(
+            &host.layout,
+            &write_image(&host.layout, &hello_image("a")).reference("two-hello"),
+        )
+        .unwrap();
+    let port2 = free_port();
+    other.deploy(&spec("two-hello", &image, port2)).unwrap();
+    other.stop("two-hello").unwrap();
+    assert!(
+        Path::new(&format!("/proc/{}", first.pid)).exists(),
+        "the other runtime killed this runtime's service"
+    );
+    assert_eq!(
+        host.rt().status("two-hello").unwrap().health,
+        Health::Healthy
+    );
+    assert_eq!(host.get("two-hello", port, "/healthz"), "ok\n");
+    drop(other);
 }

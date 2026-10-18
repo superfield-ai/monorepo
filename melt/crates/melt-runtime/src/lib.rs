@@ -17,6 +17,7 @@ mod launch;
 mod plain;
 mod reference;
 mod registry;
+mod retarget;
 mod seccomp;
 mod seccomp_profile;
 mod service;

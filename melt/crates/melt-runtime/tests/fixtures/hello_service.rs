@@ -9,6 +9,12 @@
 //! - `/write/<path>`: writes one byte, and answers `ok` or `error <errno>`.
 //! - `/bind/<port>`: binds `127.0.0.1:<port>` (0 asks for any), and answers `ok <port>` or `error <errno>`.
 //! - `/connect/<port>`: connects to `127.0.0.1:<port>`, and answers `ok` or `error <errno>`.
+//! - `/spawn/<name>`: starts `<name>` (found through `PATH`) with `HELLO_REPORT=1`, and answers `exit=<code>` and
+//!   its output, or `error <errno>` when it cannot start.
+//! - `/spawn-self`: the same for this program's own path (`current_exe()`), the way a service starts its worker.
+//!
+//! `HELLO_REPORT=1` makes it print what it was started as and exit: `argv0=`, `exe=` (`current_exe()`), and the
+//! files of the C library and the dynamic loader mapped into it (`libc=`, `loader=`, or `none` when static).
 //!
 //! Two variables make it a one-shot job. `HELLO_WRITE=<path>` writes one byte to the path first, and `HELLO_EXIT=<n>`
 //! then exits with that code instead of serving.
@@ -47,6 +53,10 @@ fn main() {
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         signal(15, on_term);
+    }
+    if std::env::var("HELLO_REPORT").as_deref() == Ok("1") {
+        print!("{}", report());
+        std::process::exit(0);
     }
     if let Ok(path) = std::env::var("HELLO_WRITE") {
         std::fs::write(&path, b"x").unwrap_or_else(|e| panic!("HELLO_WRITE {path}: {e}"));
@@ -122,6 +132,18 @@ fn route(path: &str) -> (u16, String) {
     if let Some(p) = path.strip_prefix("/connect/") {
         return (200, connect_result(p));
     }
+    if let Some(name) = path.strip_prefix("/spawn/") {
+        return (200, spawn(std::process::Command::new(name)));
+    }
+    if path == "/spawn-self" {
+        return (
+            200,
+            match std::env::current_exe() {
+                Ok(me) => spawn(std::process::Command::new(me)),
+                Err(e) => format!("current_exe: {e}"),
+            },
+        );
+    }
     if path == "/syscall/get_mempolicy" {
         // Allowed by the kernel to anyone, refused by the default seccomp filter.
         // SAFETY: null pointers and zero lengths ask only for the policy mode, which is not written.
@@ -149,6 +171,36 @@ fn route(path: &str) -> (u16, String) {
         return (200, info());
     }
     (404, "not found\n".into())
+}
+
+fn spawn(mut cmd: std::process::Command) -> String {
+    match cmd.env("HELLO_REPORT", "1").output() {
+        Ok(out) => format!(
+            "exit={}\n{}{}",
+            out.status.code().map_or("signal".to_string(), |c| c.to_string()),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(e) => format!("error {}", e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+fn report() -> String {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mapped = |needle: &str| {
+        maps.lines()
+            .filter_map(|l| l.split_whitespace().nth(5))
+            .find(|f| f.rsplit('/').next().is_some_and(|n| n.starts_with(needle)))
+            .unwrap_or("none")
+            .to_string()
+    };
+    format!(
+        "argv0={}\nexe={}\nlibc={}\nloader={}\n",
+        std::env::args().next().unwrap_or_default(),
+        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|e| format!("error: {e}")),
+        mapped("libc.so"),
+        mapped("ld-linux"),
+    )
 }
 
 fn read(p: &str) -> String {
