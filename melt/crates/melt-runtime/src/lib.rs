@@ -25,6 +25,7 @@ mod state;
 mod store;
 mod sys;
 mod testrt;
+mod translate;
 mod unpack;
 mod unpriv;
 mod users;

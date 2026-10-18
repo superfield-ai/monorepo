@@ -15,7 +15,9 @@
 //!    entry binary, and every program it starts, then runs straight from the tree with the image's loader, and
 //!    `/proc/self/exe` is the program itself.
 //! 4. Between `fork` and `exec`: join a child of the user's delegated cgroup, set `no_new_privs`, apply Landlock
-//!    (files and TCP ports), then the seccomp filter that the root tier installs.
+//!    (files and TCP ports), start the path supervisor ([`crate::translate`]), then the seccomp filter that the root
+//!    tier installs and the program that stops each path system call for the supervisor. An absolute image path a
+//!    program computes while it runs, such as `/usr/lib/git-core/git-http-backend`, then names the tree's file.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -277,7 +279,11 @@ fn merge_dir(src: &Path, dst: &Path, rel: &Path, copy: &[String], top: bool) -> 
             merge_dir(&from, &to, &sub, copy, false)?;
         } else if ft.is_symlink() {
             remove_any(&to)?;
-            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            // A link of the image is followed inside the tree: an absolute target is made relative to the link's
+            // directory, and `..` never climbs above the root. The link is a new file, so the cache is unchanged.
+            let target = fs::read_link(&from)?;
+            let target = crate::translate::contained_link(&sub, &target).unwrap_or(target);
+            std::os::unix::fs::symlink(target, &to)?;
         } else {
             remove_any(&to)?;
             if under_copy(&sub, copy) || fs::hard_link(&from, &to).is_err() {
@@ -391,6 +397,8 @@ pub(crate) struct Launch<'a> {
     pub containers: &'a Path,
     pub cache: &'a Path,
     pub cgroups: Option<&'a Path>,
+    /// Start the path supervisor ([`crate::translate`]). `false` where the host does not allow it.
+    pub translate_paths: bool,
 }
 
 pub(crate) fn launch(l: Launch<'_>) -> Result<Container> {
@@ -551,6 +559,27 @@ fn start(
         reason: e.to_string(),
     })?;
     let programs = seccomp::default_programs()?;
+    // The path supervisor's table and filter: everything it reads after the fork is built here.
+    let paths = if l.translate_paths {
+        let mut pass = vec![
+            layout.data.clone(),
+            layout.tmp.clone(),
+            PathBuf::from("/proc"),
+            PathBuf::from("/dev"),
+        ];
+        let mut binds = vec![(PathBuf::from("/tmp"), layout.tmp.clone())];
+        for m in &l.spec.mounts {
+            pass.push(m.source.clone());
+            binds.push((PathBuf::from(&m.target), m.source.clone()));
+        }
+        Some((
+            crate::translate::Table::new(root, &pass, &binds),
+            crate::translate::filter()?,
+            crate::translate::supervisor_filter()?,
+        ))
+    } else {
+        None
+    };
     let cgroup = match l.cgroups {
         Some(root) => Cgroup::create(root, &l.id, &l.spec.limits).ok(),
         None => None,
@@ -584,8 +613,18 @@ fn start(
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // After the cgroup write, and before the supervisor forks, so it holds none either.
+            drop_capabilities()?;
             landlock::restrict(ruleset_fd)?;
-            for prog in [&programs.allow, &programs.clone3] {
+            // After Landlock, so the supervisor is inside the service's domain. Before the service's seccomp, so
+            // no path call stops before it is attached. The supervisor installs its own filter once attached.
+            if let Some((table, _, own)) = &paths {
+                crate::translate::start(table, own)?;
+            }
+            for prog in [&programs.allow, &programs.clone3]
+                .into_iter()
+                .chain(paths.as_ref().map(|(_, f, _)| f))
+            {
                 seccompiler::apply_filter(prog)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
@@ -634,6 +673,118 @@ fn start(
         dir.to_path_buf(),
         Network::Host,
     ))
+}
+
+/// `struct __user_cap_header_struct` of `capget(2)`.
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+/// `struct __user_cap_data_struct` of `capget(2)`. Version 3 takes two: capabilities 0 to 31, then 32 to 63.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const CAP_VERSION_3: u32 = 0x2008_0522;
+const CAP_SETPCAP: u32 = 8;
+
+/// The calling process's effective, permitted, and inheritable sets.
+unsafe fn capget() -> std::io::Result<[CapData; 2]> {
+    let mut h = CapHeader {
+        version: CAP_VERSION_3,
+        pid: 0,
+    };
+    let mut d = [CapData::default(); 2];
+    if libc::syscall(libc::SYS_capget, &mut h as *mut CapHeader, d.as_mut_ptr()) != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(d)
+}
+
+/// Drop every capability the calling process holds, between `fork` and `exec`, and check that none is left. The
+/// tier never runs with capabilities: root with the tier capped by `MELT_RUNTIME_TIER` would otherwise keep all of
+/// them, and `CAP_SYS_PTRACE` alone would let the service attach to its supervisor.
+///
+/// As root (or with `CAP_SETPCAP`): the bounding set is emptied, `SECBIT_NOROOT` and `SECBIT_NO_CAP_AMBIENT_RAISE`
+/// are set and locked, so no later `exec` gives root its capabilities back. Then, for every caller that holds one,
+/// the ambient set is cleared and the effective, permitted, and inheritable sets are set to empty. An ordinary user
+/// holds none, and its bounding set cannot be changed without `CAP_SETPCAP`; `no_new_privs` keeps it from gaining
+/// any at `exec`. Allocates nothing.
+///
+/// # Safety
+///
+/// Only between `fork` and `exec`, in the child.
+unsafe fn drop_capabilities() -> std::io::Result<()> {
+    let err = std::io::Error::last_os_error;
+    let held = capget()?;
+    let root = libc::geteuid() == 0;
+    let any = held
+        .iter()
+        .any(|d| d.effective | d.permitted | d.inheritable != 0);
+    if !root && !any {
+        return Ok(());
+    }
+    let bounding = root || held[0].effective & (1 << CAP_SETPCAP) != 0;
+    if bounding {
+        let bits = libc::SECBIT_NOROOT
+            | libc::SECBIT_NOROOT_LOCKED
+            | libc::SECBIT_NO_CAP_AMBIENT_RAISE
+            | libc::SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
+        if libc::prctl(libc::PR_SET_SECUREBITS, bits as libc::c_ulong, 0, 0, 0) != 0 {
+            return Err(err());
+        }
+        for cap in 0..64 {
+            if libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0) != 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+                    // Past the last capability this kernel knows.
+                    break;
+                }
+                return Err(err());
+            }
+        }
+    }
+    if libc::prctl(
+        libc::PR_CAP_AMBIENT,
+        libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+        0,
+        0,
+        0,
+    ) != 0
+    {
+        return Err(err());
+    }
+    let mut h = CapHeader {
+        version: CAP_VERSION_3,
+        pid: 0,
+    };
+    let none = [CapData::default(); 2];
+    if libc::syscall(libc::SYS_capset, &mut h as *mut CapHeader, none.as_ptr()) != 0 {
+        return Err(err());
+    }
+    // Check, rather than trust: nothing in any set.
+    let left = capget()?;
+    let mut clean = left
+        .iter()
+        .all(|d| d.effective | d.permitted | d.inheritable == 0);
+    if bounding {
+        for cap in 0..64 {
+            match libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0) {
+                0 => {}
+                1 => clean = false,
+                _ => break,
+            }
+        }
+    }
+    if !clean {
+        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

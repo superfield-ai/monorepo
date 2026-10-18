@@ -123,6 +123,8 @@ pub struct Runtime {
     /// The unprivileged tier: the user's delegated cgroup, if there is one, and the layer cache.
     plain_cgroups: Option<PathBuf>,
     plain_cache: PathBuf,
+    /// The unprivileged tier: whether a supervisor translates absolute image paths into the tree.
+    plain_paths: bool,
     store: ImageStore,
     services: Mutex<HashMap<String, Running>>,
     /// Services whose state file this runtime refused to read.
@@ -216,7 +218,7 @@ impl Runtime {
         }
         fs::create_dir_all(&root)?;
         let mut notes = chosen.skipped;
-        let (mut plain_cgroups, mut plain_cache) = (None, PathBuf::new());
+        let (mut plain_cgroups, mut plain_cache, mut plain_paths) = (None, PathBuf::new(), false);
         match tier {
             Tier::Root => {
                 // The magic is a c_long on some targets and a c_uint on others.
@@ -235,6 +237,10 @@ impl Runtime {
                 let (cgroups, note) = unpriv::delegated_cgroups();
                 plain_cgroups = cgroups;
                 notes.extend(note);
+                match crate::translate::available() {
+                    Ok(()) => plain_paths = true,
+                    Err(why) => notes.push(why),
+                }
             }
             Tier::Rootless => {
                 return Err(Error::Unsupported(
@@ -253,6 +259,7 @@ impl Runtime {
             notes,
             plain_cgroups,
             plain_cache,
+            plain_paths,
             store,
             services: Mutex::new(HashMap::new()),
             unreadable: HashMap::new(),
@@ -419,6 +426,7 @@ impl Runtime {
                 containers: &self.root.join("containers"),
                 cache: &self.plain_cache,
                 cgroups: self.plain_cgroups.as_deref(),
+                translate_paths: self.plain_paths,
             });
         }
         launch(

@@ -19,11 +19,13 @@
 # melt's own launcher (root, cgroup v2, no Docker), CCSD and sf are built by cargo
 # inside the run, and Chromium comes from CDP_CHROME_BIN. A missing launcher,
 # Docker, Postgres, or Chromium is a test failure.
+# sharp runs in `ci` with its default features: it is git-backed and needs no
+# database. Its postgres feature's tests stay out (sharp-retire-postgres-modules).
 # wham's host-side crates (ui-core, wham-core, wham-elements, wham-ui) and the
 # cdp-runner unit tests run in `ci`. They need no database and no browser. The
 # cdp-runner browser tests (wham/crates/cdp-runner/tests) stay out until Chromium
 # is wired into the CI image.
-# The older Forge crates (crates/*, the rest of wham, and studio apart from chord-server-rs)
+# The older Forge crates (crates/* apart from sharp, the rest of wham, and studio apart from chord-server-rs)
 # are left out of `ci` on
 # purpose. Their database tests return early, or are #[ignore]d, when
 # DATABASE_URL, initdb, or a pgvector image is absent, so a green run there
@@ -186,6 +188,8 @@ for p in meta["packages"]:
     elif os.path.dirname(rel) == os.path.join("studio", "chord-server-rs"):
         print(p["name"])
     elif p["name"] in ("ui-core", "wham-core", "wham-elements", "wham-ui") and rel.split(os.sep)[0] == "wham":
+        print(p["name"])
+    elif p["name"] == "sharp" and os.path.dirname(rel) == os.path.join("crates", "sharp"):
         print(p["name"])
 ')
   if [ "${#packages[@]}" -eq 0 ]; then
