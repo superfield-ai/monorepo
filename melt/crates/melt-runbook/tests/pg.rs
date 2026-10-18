@@ -77,8 +77,6 @@ struct Lab {
 
 impl Lab {
     fn new(tag: &str) -> Lab {
-        static SECRETS: std::sync::Once = std::sync::Once::new();
-        SECRETS.call_once(|| std::env::set_var("CUTOVER_TOKEN", "test-cutover-secret"));
         let dir =
             std::env::temp_dir().join(format!("melt-runbook-pg-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -110,6 +108,11 @@ impl Lab {
                 max_output: 4096,
             },
             operator: "test-operator".into(),
+            // The cutover steps declare `cutover-token`. The node's secret store would put it in the environment.
+            process_env: Box::new(|k| match k {
+                "CUTOVER_TOKEN" => Some("test-cutover-secret".into()),
+                _ => std::env::var(k).ok(),
+            }),
         }
     }
 }

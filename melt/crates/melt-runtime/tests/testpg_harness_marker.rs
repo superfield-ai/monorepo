@@ -2,10 +2,12 @@
 //!
 //! The proof is a random token the harness writes into the cluster at start (`melt.harness_token`) and keeps in memory.
 //! Every connection `shared()`, `TestDb` and `TestPg` make reads it first. This is its own test binary, and one test,
-//! because it tampers with its cluster's marker on purpose.
+//! because it tampers with its cluster's marker on purpose. The test runs in a child process that has the demo's
+//! connection settings in its environment.
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
+use melt_runtime::testchild::in_child;
 use melt_runtime::testpg::{self, shared};
 
 fn raw(pg: &testpg::SharedPg) -> Connection {
@@ -49,12 +51,16 @@ fn panic_text(f: impl FnOnce() + std::panic::UnwindSafe) -> Option<String> {
 #[test]
 fn testpg_refuses_a_cluster_without_the_harness_marker_and_ignores_the_environment() {
     // The demo's port and a connection string in the environment change nothing: testpg starts its own cluster.
-    std::env::set_var(
-        "DATABASE_URL",
-        "postgres://postgres@127.0.0.1:54329/postgres",
-    );
-    std::env::set_var("PGPORT", "54329");
-    std::env::set_var("PGHOST", "127.0.0.1");
+    if !in_child(|c| {
+        c.env(
+            "DATABASE_URL",
+            "postgres://postgres@127.0.0.1:54329/postgres",
+        )
+        .env("PGPORT", "54329")
+        .env("PGHOST", "127.0.0.1");
+    }) {
+        return;
+    }
     let pg = shared();
     assert_ne!(
         pg.port, 54329,

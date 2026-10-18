@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The monorepo's gates in one command.
 #
-#   scripts/ci-gates.sh fast   lints, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
+#   scripts/ci-gates.sh fast   lints, dependency audit, doc checks, installer selftest, formatting, clippy, cargo check, melt check (default)
 #   scripts/ci-gates.sh docs   fast without rustfmt, clippy, and cargo check, plus the tests that read documents
 #   scripts/ci-gates.sh ci     fast, plus the integration tests (the forgectl CI command)
 #   scripts/ci-gates.sh full   fast, plus cargo test for the whole workspace (developer host)
@@ -73,6 +73,13 @@ step "no run-time downloads"
 # unless it declares ci.prefetch or ci.loopback (scripts/check-ci-offline.py).
 check python3 scripts/check-ci-offline.py --selftest
 check python3 scripts/check-ci-offline.py
+
+step "dependency audit"
+# cargo audit on Cargo.lock, offline, at the cargo-audit version and advisory-db revision ci/Dockerfile
+# pins. It reads the lockfile only, so it runs in every mode. A missing or stale database, an expired
+# or unused entry in ci/cargo-audit-ignore.toml, and any unreviewed advisory fail.
+check python3 scripts/check-cargo-audit.py --selftest
+check python3 scripts/check-cargo-audit.py
 
 step "coverage truth"
 check bash scripts/check-coverage-truth.sh
