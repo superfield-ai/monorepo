@@ -1,6 +1,6 @@
 # Unprivileged service launch
 
-Status: design approved by the owner on 13 October 2026 with the decisions below. Built by `melt-runtime-unprivileged` (13 October 2026): `Runtime::open` probes the tiers, and the unprivileged launcher is `crates/melt-runtime/src/unpriv.rs` with `landlock.rs`. See "What was built".
+Status: design approved by the owner on 13 October 2026 with the decisions below. Built by `melt-runtime-unprivileged` (13 October 2026): `Runtime::open` probes the tiers, and the unprivileged launcher is `crates/melt-runtime/src/unpriv.rs` with `landlock.rs`, `retarget.rs`, and `translate.rs`. See "What was built".
 
 ## Why
 
@@ -35,7 +35,7 @@ For each service the launcher:
 ## What isolation is lost against namespaces
 
 - No PID namespace. The service can see other processes of the same user in `/proc`. It cannot signal them if seccomp denies `kill` on foreign pids, but it can read their `/proc` entries.
-- No mount namespace. The service sees the host filesystem paths that Landlock allows, at their real paths. It does not get its own `/`, so absolute paths in the image's config need rewriting or an environment hook.
+- No mount namespace. The service does not get its own `/`. A path supervisor moves the absolute image paths its programs use into the tree ("Absolute image paths"). The host paths that Landlock allows stay reachable at their real paths.
 - No network namespace. Landlock limits TCP bind and connect by port, not by address. UDP, Unix sockets and ICMP are not covered by ABI v4 network rules. Seccomp denies what it can.
 - No UTS or IPC namespace. Host names and SysV/POSIX IPC are shared.
 - No user remap. The service runs as the invoking user, whatever user the image names, so it can read that user's files wherever Landlock allows. A program that insists on switching uid or dropping privileges fails at that step, because the invoking user cannot.
@@ -109,9 +109,73 @@ The service runs as the invoking user. An image's `User` and a spec's `user` do 
 
 ### Not covered by this mechanism
 
-- A program started by an absolute image path, such as `/usr/bin/git`, is the host's file at that path, because there is no mount namespace. Landlock refuses it. Programs found through `PATH` work.
-- A program that runs `/bin/sh` by its absolute path, such as `system()` and `popen()` in glibc, gets the host's shell, which Landlock refuses.
-- A library with an absolute `DT_RPATH` entry is moved into the tree, but a library loaded by `dlopen` with an absolute host path is the host's file, and Landlock refuses it.
+This mechanism changes files, not paths a program computes while it runs. Those are covered by "Absolute image paths" below (`melt-runtime-unprivileged-absolute-paths`): a program started by an absolute image path such as `/usr/bin/git`, the `/bin/sh` that `system()` and `popen()` run, a library that `dlopen` loads by an absolute path, and a file read by an absolute path.
+
+## Absolute image paths
+
+Design and build of `melt-runtime-unprivileged-absolute-paths` (18 October 2026), under the owner decisions of 13 and 18 October.
+
+### The problem
+
+There is no mount namespace, so a path that a program computes while it runs is a host path. `retarget` fixes the paths written in files: loader paths, library paths, and `#!` lines. It cannot fix a path a program builds at run time. Platform's worker starts `git-http-backend` from `git --exec-path`, which is `/usr/lib/git-core` (`platform/src/worker.rs`, `run_backend`). That is the host's directory, and Landlock refuses it with `EACCES`. Git starts its own helpers the same way. `system()` and `popen()` run `/bin/sh`. Git reads `/etc/gitconfig`. A symbolic link with an absolute target names a host file. In each case the kernel opens the host's file. Landlock refuses it, so the program fails. A host file is never used in place of the image's file, but the program does not work.
+
+The rule is general: a program in a container can start any program of that container (owner decision, 18 October 2026). So the fix is general too. Setting `GIT_EXEC_PATH` in Platform fixes only Git's helpers, and only for Platform. It is not used, not even as a stopgap, because the general mechanism below covers it.
+
+### Choices weighed
+
+Each choice is measured by its cost per system call, what goes around it, its time-of-check-to-time-of-use (TOCTOU) risk, and whether it works with Landlock and the seccomp filter.
+
+1. **PRoot, bought.** A program that runs the service under `ptrace` and rewrites every path argument. Cost: two context switches and a few `ptrace` calls for each system call it stops, about the same as choice 3. Nothing goes around it, because it works at the system call boundary. TOCTOU: it writes the new path into the tracee's memory, and another thread of the tracee can change it before the kernel reads it. It works under Landlock and seccomp. Refused. It is a second program with its own model of the file system (bindings, its own `/proc` emulation, its own loader handling), which overlaps `retarget`. It is GPL-2.0 C, so melt would ship a host binary per CPU, which the 18 October entry already refused for shims. Step 3 of the buy-versus-build procedure decides: the tier's isolation is a hard part, so it is built.
+2. **seccomp user notification (`SECCOMP_RET_USER_NOTIF`) with a supervisor.** The supervisor cannot change a system call's arguments. It can only answer for the call, or let the kernel run it unchanged. For `open` it can open the file itself and hand the descriptor over (`SECCOMP_IOCTL_NOTIF_ADDFD`), which has no TOCTOU risk. For `execve` it can do nothing: the process must start the new program itself, from the path in its own memory. `stat`, `readlink`, and `access` would have to be emulated in full, with their results written back into the tracee. Writing to a descendant's memory needs `ptrace` rights anyway, which Yama gives only to an ancestor. Refused: it cannot start a program, which is the case that blocks Platform.
+3. **A `ptrace` supervisor, built, stopped only by a seccomp filter.** Chosen. See "The mechanism". Cost: 7 to 16 µs for each path system call (see "Cost"). Every other system call costs nothing extra. Static programs and raw system calls do not go around it, because the stop is at the system call boundary. `io_uring` would go around it, but the seccomp filter already refuses `io_uring_setup`. TOCTOU: as in choice 1. It works with Landlock and seccomp. The supervisor runs inside the service's own Landlock domain.
+4. **An `LD_PRELOAD` shim** that wraps the `open` and `exec` families in the C library. Cost: almost nothing per call. Static programs (Go, for example) and raw system calls go around it. So do glibc's own internal calls: `system()` and `popen()` start `/bin/sh` through internal symbols that a shim cannot wrap. A program that clears its children's environment drops it, unless `retarget` writes it into each program as a `DT_NEEDED`. Melt would build and ship a shared library for each CPU and each C library. No TOCTOU risk, and it works with Landlock and seccomp. Refused for the holes and the shipping.
+5. **Rewrite known paths.** For example `GIT_EXEC_PATH` for Git, or `/bin/sh` inside the C library. A string in a binary cannot grow, and the tree's path is longer than `/bin/sh`. Each new program would need a new rule. Refused as the mechanism.
+
+Buy versus build (`docs/engineering-strategy.md` section 3): step 1, the supervisor holds no state and no schema. Step 2 does not apply. Step 3 decides: this is the isolation of the tier, one of the hard parts, so it is built in melt. No new crate is imported: the system calls go through `libc`, and the filter is compiled by `seccompiler`, both already bought. Step 7 places it in `melt-runtime`. Step 8: `docs/decisions.md`, 18 October 2026.
+
+### The mechanism
+
+Two parts. A static pass fixes the links in the tree. A supervisor fixes the paths that programs compute.
+
+**Links.** When the layers are merged (`unpriv::merge`), a symbolic link with an absolute target gets a relative target that reaches the same image path from the link's own directory. `/etc/alternatives/editor -> /usr/bin/vim` becomes `../../usr/bin/vim`. A relative target that climbs above the image root is clamped at the root, as the kernel clamps `..` at `/`. The tree's links are new files, never links into the layer cache, so the cache is not changed. The kernel then follows every link of the image inside the tree, for any program, static or dynamic.
+
+**Paths.** Each service gets one supervisor process. Between `fork` and `exec` the service starts it, after Landlock and before seccomp:
+
+1. The service forks twice, so the supervisor is not its child. A program that waits for any child never waits for it.
+2. The service names the supervisor with `PR_SET_PTRACER`, so Yama (`kernel.yama.ptrace_scope` 1, Ubuntu's default) lets it attach. The supervisor attaches with `PTRACE_SEIZE`. Every child, thread, and `vfork` of the service is then traced by inheritance, with no further check.
+3. The service installs one more seccomp program. It returns `SECCOMP_RET_TRACE` for each system call that takes a path, such as `openat`, `execve`, `newfstatat`, `readlink`, `statx`, and `unlinkat`, and allows every other call. The existing filters still decide first: a call they refuse stays refused.
+4. At each stop the supervisor reads the path arguments from the tracee. A relative path is left alone. An absolute path is translated and written below the tracee's stack pointer, past the red zone, and the argument register is pointed at it. The kernel then runs the call on the new path, under the service's Landlock rules.
+
+The translation of an absolute path, first match wins:
+
+- **Host paths stay host paths.** The tree, the service's data and tmp directories, each mount's source, `/proc`, and `/dev`. The service gets these as host paths in its environment (`HOME`, `TMPDIR`, `MELT_ROOT`, `MELT_MOUNT_*`, `PATH`), and `/proc/self/exe` names the tree. So a path the service got from the tier, or from the kernel, works again unchanged.
+- **Binds.** A mount's target goes to its source, as in a mount namespace. `/tmp` goes to the service's tmp directory, as the root tier mounts a tmpfs there.
+- **Everything else is an image path**, and goes into the tree: `/usr/lib/git-core/git-http-backend` becomes `<tree>/usr/lib/git-core/git-http-backend`. A path whose `..` would climb above `/` is clamped at `/` first.
+
+The supervisor is a fork of the launcher. It never runs `exec`, so it needs no binary of its own on any CPU. It runs after `fork` in a process that had other threads, so it allocates nothing: it uses fixed buffers on its stack, and the translation table built before the `fork`. It is inside the service's Landlock domain and cgroup, and in its process group, so `cgroup.kill` or the group `SIGKILL` of a stop ends it too. It ignores `SIGTERM`, `SIGINT`, and `SIGHUP`, so a graceful stop reaches only the service. It exits when the last traced process is gone. It attaches with `PTRACE_O_EXITKILL`, so if it dies, every traced process is killed. A traced process whose supervisor is gone could not run a path call anyway: the filter's `SECCOMP_RET_TRACE` with no tracer fails the call with `ENOSYS`. It fails closed, never onto a host file.
+
+It runs on x86_64. On another CPU, and where Yama forbids an ordinary user to trace its own service (`ptrace_scope` 2 or 3), `Runtime::open` adds a note (`absolute image paths are not translated: ...`) and services start without the supervisor. Absolute image paths then fail with `EACCES`, as before this feature. They never reach a host file.
+
+### Cost
+
+Measured on the development host (Linux 6.8, x86_64, 16 cpus at a load average of 10 to 14, release build) with the fixture service's `/stat-time` route, which calls `stat` 20,000 times. Without the supervisor a call takes about 0.5 µs. With it, a call that stops and changes nothing, such as one on `/proc/self`, takes about 7 µs. A call whose path is translated, such as `/etc/os-release`, takes about 16 µs. Most of that is `PTRACE_POKEDATA`, one call for each 8 bytes of the tree's path. `process_vm_writev` would be one call, but Yama refuses it to a supervisor that is not an ancestor of the tracee. A program start that loads ten libraries makes about fifty path calls, mostly on tree paths that stop and change nothing, so it costs well under a millisecond more. The supervisor adds one process per service. System calls that take no path, such as `read`, `write`, `poll`, and `futex`, pass through the BPF filter and never stop.
+
+### What a program sees
+
+- An absolute image path works for every path system call, in every program of the image, static or dynamic, and in every child, thread, and shell it starts.
+- `system()` and `popen()` run the image's `/bin/sh`, which runs with the image's loader and libraries.
+- A path the kernel returns, such as `getcwd()`, `/proc/self/exe`, or `readlink`, is a host path in the tree, as before. Passing it back in works, because the tree is a host path that stays a host path.
+- An image path that happens to start with a host path of the tier, such as the tree's own path, names the host's file. The tree lives under the user's cache directory, so this needs an image that holds that directory.
+
+### What still escapes
+
+- A path in a structure, not an argument: a Unix socket address in `bind` or `connect`, and the target text of `symlink`. A symbolic link the service makes at run time, with an absolute target, names a host file. Landlock refuses that file.
+- A path the kernel opens by itself: a `#!` line of a script the service writes at run time names the host's interpreter, and Landlock refuses it. Platform's `pre-receive` hook is such a script (`#!/bin/sh`). The scripts of the image itself are rewritten by `retarget`.
+- A program that starts a child with `CLONE_UNTRACED`. The child is not traced, so its path calls fail with `ENOSYS`.
+- `..` after a host path is not translated: `<data>/../../x` is a host path, and Landlock decides it. `..` after a directory link that climbs higher than the link's own place may leave the tree, and Landlock then refuses the file.
+- The stack write fails when the tracee's stack has no room below its pointer. The supervisor then leaves the path as it was, and Landlock refuses the host file. A thread's stack is mapped in full, and the main stack has at least 128 KiB below its starting point, so this needs a nearly full stack.
+- TOCTOU. Another thread of the tracee can change the rewritten path between the supervisor's write and the kernel's read. That reaches only what Landlock allows the service anyway. The supervisor is a translation aid, not a boundary. Landlock and seccomp stay the confinement.
+- `io_uring` would carry paths past the supervisor. The seccomp filter refuses `io_uring_setup`.
 
 ## What was built
 
@@ -119,10 +183,11 @@ The service runs as the invoking user. An image's `User` and a spec's `user` do 
 - The unprivileged probe needs Landlock ABI 4 (Linux 6.7, for TCP rules) and a seccomp filter for the CPU. An older kernel makes the tier unavailable, and `Runtime::open` names that.
 - Layers are unpacked once per digest into `<cache>/layers/<hex>` (`$XDG_CACHE_HOME/melt`, as `testpg` does), with whiteouts kept as marker files. The merged tree is `containers/<id>/root`. A file is a hard link into the cache, and a file under an image volume (`Volumes` in the image configuration) is copied. When the file system refuses a link the file is copied.
 - Landlock handles every file right and both TCP rights. The tree gets read and execute only. Write rights go to `containers/<id>/data` (also `HOME`), `containers/<id>/tmp` (`TMPDIR`), the image's volume paths, and read-write mounts. A read-only mount gets read. `/proc` is readable and four `/dev` files are usable. Ports are the health probe's port and `ServiceSpec::tcp_ports` (0 allows a random port), for bind and connect alike.
-- Mounts are not remapped to their target path, because there is no mount namespace. The service reads the host source path from `MELT_MOUNT_<TARGET>` (`/run/secrets` is `MELT_MOUNT_RUN_SECRETS`).
+- Mounts are not mounted at their target path, because there is no mount namespace. The path supervisor moves a path under a mount's target to the mount's source for every path system call ("Absolute image paths"). The service can also read the host source path from `MELT_MOUNT_<TARGET>` (`/run/secrets` is `MELT_MOUNT_RUN_SECRETS`), which works where the supervisor is not available.
+- Each service gets a path supervisor (`translate.rs`, `melt-runtime-unprivileged-absolute-paths`), and each link of the image with an absolute target is made relative when the layers are merged. `Runtime::notes` says so when the host does not allow the supervisor (a CPU other than x86_64, or Yama `ptrace_scope` 2 or 3 for an ordinary user).
 - A spec the tier cannot honour is refused by name: a private network. `ServiceSpec::weak_isolation_ok` accepts it. A `user` override and an image user other than root are not refused (owner decisions, 18 October 2026; `melt-runtime-unprivileged-exec`): the service runs as the invoking user. `melt deploy` sets it, and prints the warning. A writable root (`read_only_root: false`) is always refused, because the tree shares inodes with the cache.
 - The tier is in `services/<name>.json` and in the container record (a runtime of another tier does not adopt it), in `ServiceStatus::tier`, and in each `deployments.jsonl` line of `melt deploy` (`tier`). `melt deploy` and `melt deploy status` print `launcher tier:` and the weak-isolation warning. The deploy spec takes `ports: [..]` for `tcp_ports`.
 - The cgroup is a child of the user's delegated cgroup, joined before Landlock and seccomp are applied. Every runtime of the user shares that cgroup, so the sweep of a service's leftovers touches only cgroups whose container directory is under the runtime's own root (`melt-runtime-unprivileged-exec`). Before that, a deploy killed another runtime's service of the same name. When it cannot be made, services run without limits, and `Runtime::notes` and the warning say `no cgroup limits`.
 - `put_file` and `read_file` are refused on this tier, because they go through `/proc/<pid>/root`, which is the host's root here.
 
-Not covered: the cases listed under "Not covered by this mechanism" above. UDP, Unix sockets, and ICMP are not limited by Landlock ABI 4. The tier was run on Ubuntu 24.04 (Linux 6.8, Landlock ABI 4, cgroup v2 with cpu, memory and pids delegated) as uid 1003 and as root with the tier capped.
+Not covered: the cases listed under "What still escapes" above. UDP, Unix sockets, and ICMP are not limited by Landlock ABI 4. The tier was run on Ubuntu 24.04 (Linux 6.8, Landlock ABI 4, cgroup v2 with cpu, memory and pids delegated) as uid 1003 and as root with the tier capped.

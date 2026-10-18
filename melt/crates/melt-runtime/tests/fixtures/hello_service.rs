@@ -12,9 +12,14 @@
 //! - `/spawn/<name>`: starts `<name>` (found through `PATH`) with `HELLO_REPORT=1`, and answers `exit=<code>` and
 //!   its output, or `error <errno>` when it cannot start.
 //! - `/spawn-self`: the same for this program's own path (`current_exe()`), the way a service starts its worker.
+//! - `/spawn-abs/<path>`: the same for the absolute path `/<path>`, as Git starts its helpers from its exec path.
+//! - `/system/<path>` and `/popen/<path>`: run `HELLO_REPORT=1 /<path>` through the C library's `system()` or
+//!   `popen()`, which start `/bin/sh`. They answer `status=<n>` and the program's output, or `error <errno>`.
+//! - `/stat-time/<n>/<path>`: `stat` the path `n` times and answer the mean nanoseconds per call.
 //!
-//! `HELLO_REPORT=1` makes it print what it was started as and exit: `argv0=`, `exe=` (`current_exe()`), and the
-//! files of the C library and the dynamic loader mapped into it (`libc=`, `loader=`, or `none` when static).
+//! `HELLO_REPORT=1` makes it print what it was started as and exit: `argv0=`, `exe=` (`current_exe()`), the files
+//! of the C library and the dynamic loader mapped into it (`libc=`, `loader=`, or `none` when static), and the
+//! program and C library of the process that started it (`parent_exe=`, `parent_libc=`).
 //!
 //! Two variables make it a one-shot job. `HELLO_WRITE=<path>` writes one byte to the path first, and `HELLO_EXIT=<n>`
 //! then exits with that code instead of serving.
@@ -41,6 +46,68 @@ extern "C" {
     fn syscall(number: i64, ...) -> i64;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
     fn __errno_location() -> *mut i32;
+    fn system(command: *const std::ffi::c_char) -> i32;
+    fn popen(command: *const std::ffi::c_char, mode: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn pclose(stream: *mut std::ffi::c_void) -> i32;
+    fn fread(buf: *mut u8, size: usize, n: usize, stream: *mut std::ffi::c_void) -> usize;
+}
+
+fn errno() -> i32 {
+    // SAFETY: errno is thread-local and always readable.
+    unsafe { *__errno_location() }
+}
+
+/// `system()` on `HELLO_REPORT=1 <program>`, its output kept in `$TMPDIR`. The trailing `exit` keeps the shell
+/// from replacing itself with the program, so the program's parent is the shell.
+fn run_system(program: &str) -> String {
+    let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| ".".into());
+    let out = format!("{tmp}/system.out");
+    let _ = std::fs::remove_file(&out);
+    let cmd = std::ffi::CString::new(format!("HELLO_REPORT=1 {program} > {out} 2>&1; exit $?")).unwrap();
+    // SAFETY: a NUL-terminated command.
+    let status = unsafe { system(cmd.as_ptr()) };
+    // glibc answers as if the shell exited 127 when it cannot start the shell, and leaves errno set.
+    if status < 0 || status == 127 << 8 {
+        return format!("error {}", errno());
+    }
+    format!("status={}\n{}", status, std::fs::read_to_string(&out).unwrap_or_default())
+}
+
+/// `popen()` on `HELLO_REPORT=1 <program>`, with its output read back.
+fn run_popen(program: &str) -> String {
+    let cmd = std::ffi::CString::new(format!("HELLO_REPORT=1 {program}; exit $?")).unwrap();
+    // SAFETY: NUL-terminated command and mode.
+    let f = unsafe { popen(cmd.as_ptr(), c"r".as_ptr()) };
+    if f.is_null() {
+        return format!("error {}", errno());
+    }
+    let mut text = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: the buffer holds 4096 bytes, and f is an open stream.
+        let n = unsafe { fread(buf.as_mut_ptr(), 1, buf.len(), f) };
+        if n == 0 {
+            break;
+        }
+        text.extend_from_slice(&buf[..n]);
+    }
+    // SAFETY: f came from popen.
+    let status = unsafe { pclose(f) };
+    format!("status={}\n{}", status, String::from_utf8_lossy(&text))
+}
+
+/// The mean nanoseconds of `n` calls of `stat` on `path`.
+fn stat_time(spec: &str) -> String {
+    let Some((n, path)) = spec.split_once('/') else {
+        return "bad request".into();
+    };
+    let n: u32 = n.parse().unwrap_or(1).max(1);
+    let path = format!("/{path}");
+    let start = std::time::Instant::now();
+    for _ in 0..n {
+        let _ = std::fs::metadata(&path);
+    }
+    format!("{}", start.elapsed().as_nanos() / u128::from(n))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -135,6 +202,18 @@ fn route(path: &str) -> (u16, String) {
     if let Some(name) = path.strip_prefix("/spawn/") {
         return (200, spawn(std::process::Command::new(name)));
     }
+    if let Some(p) = path.strip_prefix("/spawn-abs") {
+        return (200, spawn(std::process::Command::new(p)));
+    }
+    if let Some(p) = path.strip_prefix("/system") {
+        return (200, run_system(p));
+    }
+    if let Some(p) = path.strip_prefix("/popen") {
+        return (200, run_popen(p));
+    }
+    if let Some(spec) = path.strip_prefix("/stat-time/") {
+        return (200, stat_time(spec));
+    }
     if path == "/spawn-self" {
         return (
             200,
@@ -194,12 +273,22 @@ fn report() -> String {
             .unwrap_or("none")
             .to_string()
     };
+    let ppid = std::os::unix::process::parent_id();
+    let parent_maps = std::fs::read_to_string(format!("/proc/{ppid}/maps")).unwrap_or_default();
+    let parent_libc = parent_maps
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(5))
+        .find(|f| f.rsplit('/').next().is_some_and(|n| n.starts_with("libc.so")))
+        .unwrap_or("none")
+        .to_string();
     format!(
-        "argv0={}\nexe={}\nlibc={}\nloader={}\n",
+        "argv0={}\nexe={}\nlibc={}\nloader={}\nparent_exe={}\nparent_libc={}\n",
         std::env::args().next().unwrap_or_default(),
         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|e| format!("error: {e}")),
         mapped("libc.so"),
         mapped("ld-linux"),
+        std::fs::read_link(format!("/proc/{ppid}/exe")).map(|p| p.display().to_string()).unwrap_or_else(|e| format!("error: {e}")),
+        parent_libc,
     )
 }
 

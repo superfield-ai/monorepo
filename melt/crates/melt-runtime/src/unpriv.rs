@@ -15,7 +15,9 @@
 //!    entry binary, and every program it starts, then runs straight from the tree with the image's loader, and
 //!    `/proc/self/exe` is the program itself.
 //! 4. Between `fork` and `exec`: join a child of the user's delegated cgroup, set `no_new_privs`, apply Landlock
-//!    (files and TCP ports), then the seccomp filter that the root tier installs.
+//!    (files and TCP ports), start the path supervisor ([`crate::translate`]), then the seccomp filter that the root
+//!    tier installs and the program that stops each path system call for the supervisor. An absolute image path a
+//!    program computes while it runs, such as `/usr/lib/git-core/git-http-backend`, then names the tree's file.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -277,7 +279,11 @@ fn merge_dir(src: &Path, dst: &Path, rel: &Path, copy: &[String], top: bool) -> 
             merge_dir(&from, &to, &sub, copy, false)?;
         } else if ft.is_symlink() {
             remove_any(&to)?;
-            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            // A link of the image is followed inside the tree: an absolute target is made relative to the link's
+            // directory, and `..` never climbs above the root. The link is a new file, so the cache is unchanged.
+            let target = fs::read_link(&from)?;
+            let target = crate::translate::contained_link(&sub, &target).unwrap_or(target);
+            std::os::unix::fs::symlink(target, &to)?;
         } else {
             remove_any(&to)?;
             if under_copy(&sub, copy) || fs::hard_link(&from, &to).is_err() {
@@ -401,6 +407,8 @@ pub(crate) struct Launch<'a> {
     pub containers: &'a Path,
     pub cache: &'a Path,
     pub cgroups: Option<&'a Path>,
+    /// Start the path supervisor ([`crate::translate`]). `false` where the host does not allow it.
+    pub translate_paths: bool,
 }
 
 pub(crate) fn launch(l: Launch<'_>) -> Result<Container> {
@@ -561,6 +569,26 @@ fn start(
         reason: e.to_string(),
     })?;
     let programs = seccomp::default_programs()?;
+    // The path supervisor's table and filter: everything it reads after the fork is built here.
+    let paths = if l.translate_paths {
+        let mut pass = vec![
+            layout.data.clone(),
+            layout.tmp.clone(),
+            PathBuf::from("/proc"),
+            PathBuf::from("/dev"),
+        ];
+        let mut binds = vec![(PathBuf::from("/tmp"), layout.tmp.clone())];
+        for m in &l.spec.mounts {
+            pass.push(m.source.clone());
+            binds.push((PathBuf::from(&m.target), m.source.clone()));
+        }
+        Some((
+            crate::translate::Table::new(root, &pass, &binds),
+            crate::translate::filter()?,
+        ))
+    } else {
+        None
+    };
     let cgroup = match l.cgroups {
         Some(root) => Cgroup::create(root, &l.id, &l.spec.limits).ok(),
         None => None,
@@ -595,7 +623,15 @@ fn start(
                 return Err(std::io::Error::last_os_error());
             }
             landlock::restrict(ruleset_fd)?;
-            for prog in [&programs.allow, &programs.clone3] {
+            // After Landlock, so the supervisor is inside the service's domain. Before seccomp, so it is not
+            // filtered, and so no path call stops before it is attached.
+            if let Some((table, _)) = &paths {
+                crate::translate::start(table)?;
+            }
+            for prog in [&programs.allow, &programs.clone3]
+                .into_iter()
+                .chain(paths.as_ref().map(|(_, f)| f))
+            {
                 seccompiler::apply_filter(prog)
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
