@@ -17,7 +17,8 @@
 //! `meta.json`, which the wrapper refreshes on every hit.
 
 use crate::cache::{
-    checkout_partitions, dir_bytes, orphaned_run_dirs, remove_partition, run_dirs, same_checkout,
+    checkout_partitions, dir_bytes, newest_mtime_secs, orphaned_run_dirs, remove_partition,
+    remove_partition_dir, run_dirs, same_checkout, unmarked_partitions,
 };
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,11 @@ pub const IN_USE_GUARD_SECS: u64 = 15 * 60;
 pub enum Kind {
     OrphanRunDir,
     CheckoutPartition,
+    /// `cache-reclaim-never-strips-marker`: a per-checkout partition with
+    /// `p0` and no marker. Its checkout is unknown, so it is never reclaimed
+    /// as dead, but it still counts against the budget and may be evicted
+    /// when idle like any other partition.
+    UnmarkedPartition,
     StoreEntry,
 }
 
@@ -39,6 +45,7 @@ impl Kind {
         match self {
             Kind::OrphanRunDir => "orphaned run directory",
             Kind::CheckoutPartition => "per-checkout partition",
+            Kind::UnmarkedPartition => "unmarked per-checkout partition",
             Kind::StoreEntry => "compile-store entry",
         }
     }
@@ -157,6 +164,18 @@ pub fn candidates(cache_root: &Path, now: u64, guard_secs: u64) -> Vec<Candidate
             kind: Kind::CheckoutPartition,
             bytes: p.bytes,
             idle_secs: p.idle_secs,
+        });
+    }
+    for p in unmarked_partitions(cache_root) {
+        let idle = newest_mtime_secs(&p.path)
+            .map(|t| now.saturating_sub(t))
+            .unwrap_or(0);
+        out.push(Candidate {
+            protected: idle < guard_secs,
+            path: p.path,
+            kind: Kind::UnmarkedPartition,
+            bytes: p.bytes,
+            idle_secs: idle,
         });
     }
     for (path, used) in store_entries(cache_root) {
@@ -396,6 +415,8 @@ pub fn enforce(
         swept_bytes: 0,
     };
     let mut queue = candidates(cache_root, now, guard_secs).into_iter();
+    // What could not be removed, by name, for the refusal.
+    let mut stuck: Vec<String> = Vec::new();
     loop {
         let over_budget = out.used_after > budget;
         let low_disk = out.free_after.is_some_and(|f| f < floor);
@@ -404,7 +425,19 @@ pub fn enforce(
         }
         let next = queue.by_ref().find(|c| !c.protected);
         let Some(c) = next else {
-            let why = if over_budget {
+            let why = if over_budget && !stuck.is_empty() {
+                format!(
+                    "cache budget exceeded: {} of {} bytes used under {} after evicting {} entries \
+                     ({} bytes); {} could not be removed: {}",
+                    out.used_after,
+                    budget,
+                    cache_root.display(),
+                    out.evicted.len(),
+                    out.evicted_bytes(),
+                    stuck.len(),
+                    stuck.join("; ")
+                )
+            } else if over_budget {
                 format!(
                     "cache budget exceeded: {} of {} bytes used under {} after evicting {} entries \
                      ({} bytes); everything left is in use or was used within the last {} minutes. \
@@ -428,7 +461,16 @@ pub fn enforce(
             };
             return Err((why, out));
         };
-        if remove_tree(&c.path).is_ok() {
+        let removed = match c.kind {
+            Kind::CheckoutPartition | Kind::UnmarkedPartition => remove_partition_dir(&c.path),
+            _ => remove_tree(&c.path)
+                .map_err(|e| format!("could not remove {}: {e}", c.path.display())),
+        };
+        if let Err(why) = removed {
+            stuck.push(why);
+            continue;
+        }
+        {
             out.used_after = out.used_after.saturating_sub(c.bytes);
             out.free_after = free();
             out.evicted.push(Evicted {
@@ -807,5 +849,123 @@ mod tests {
         assert!(why.contains("ci.min_free_disk_bytes"), "{why}");
         assert!(!dead.exists(), "the reclaim ran before the refusal");
         assert_eq!(out.evicted.len(), 1, "{out:?}");
+    }
+
+    /// A file this process cannot remove, the way a root-owned file in a
+    /// nested-container build is: its directory is made read-only.
+    /// `None` as root, which ignores the mode and could remove it anyway.
+    fn unremovable(dir: &Path) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: root removes any file, so nothing here is unremovable");
+            return None;
+        }
+        let locked = dir.join("p0/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("rootish"), vec![1u8; 8 * 1024]).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        Some(locked)
+    }
+
+    fn unlock(locked: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755));
+    }
+
+    #[test]
+    fn a_failed_removal_keeps_the_marker_so_the_partition_stays_listed() {
+        let (now, st) = now_pair();
+        let cache = root("marker-kept");
+        let gone = cache.join("no-such-checkout");
+        let dir = partition(&cache, "per-checkout-aaaa", &gone, 16, 3600, st);
+        let Some(locked) = unremovable(&dir) else {
+            return;
+        };
+
+        let (freed, failed) = reclaim_dead(&cache, now, 0, None, &|_| false);
+        assert!(freed.is_empty(), "{freed:?}");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed[0].contains("rootish") && failed[0].contains("owner uid"),
+            "{}",
+            failed[0]
+        );
+        assert!(failed[0].contains("its marker is kept"), "{}", failed[0]);
+        assert!(dir.join(crate::cache::CHECKOUT_MARKER).is_file());
+        assert_eq!(checkout_partitions(&cache, now).len(), 1, "still listed");
+
+        // Defeat run: the old removal takes the marker before it fails.
+        let marker_first = cache.join("marker-first");
+        let old = partition(&marker_first, "per-checkout-bbbb", &gone, 16, 3600, st);
+        let locked_old = unremovable(&old).unwrap();
+        assert!(std::fs::remove_dir_all(&old).is_err());
+        assert!(
+            !old.join(crate::cache::CHECKOUT_MARKER).exists(),
+            "remove_dir_all strips it"
+        );
+        assert!(
+            checkout_partitions(&marker_first, now).is_empty(),
+            "and the partition vanishes"
+        );
+
+        unlock(&locked);
+        unlock(&locked_old);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn an_idle_unmarked_partition_is_evicted_under_budget_pressure() {
+        let (now, st) = now_pair();
+        let cache = root("unmarked-evicted");
+        let old = cache.join("proj/trust/ci/target/per-checkout-0123456789abcdef");
+        std::fs::create_dir_all(old.join("p0")).unwrap();
+        let blob = old.join("p0/blob");
+        std::fs::write(&blob, vec![1u8; 64 * 1024]).unwrap();
+        set_mtime(&blob, 3600, st);
+        for dir in [old.join("p0"), old.clone()] {
+            std::fs::File::open(&dir)
+                .unwrap()
+                .set_modified(st - std::time::Duration::from_secs(3600))
+                .unwrap();
+        }
+
+        let outcome = enforce(&cache, 1, 0, &|| None, now, GUARD).expect("fits after eviction");
+        assert!(!old.exists(), "{:?}", outcome.evicted);
+        assert_eq!(outcome.evicted[0].kind, Kind::UnmarkedPartition);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// Defeat run for the above: one used within the guard is in use.
+    #[test]
+    fn a_recently_used_unmarked_partition_is_not_evicted() {
+        let (now, _) = now_pair();
+        let cache = root("unmarked-recent");
+        let fresh = cache.join("proj/trust/ci/target/per-checkout-fedcba9876543210");
+        std::fs::create_dir_all(fresh.join("p0")).unwrap();
+        std::fs::write(fresh.join("p0/blob"), vec![1u8; 64 * 1024]).unwrap();
+        assert!(enforce(&cache, 1, 0, &|| None, now, GUARD).is_err());
+        assert!(fresh.exists());
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn the_budget_refusal_names_what_it_could_not_remove() {
+        let (now, st) = now_pair();
+        let cache = root("refusal-names");
+        let live = cache.join("still-here");
+        std::fs::create_dir_all(&live).unwrap();
+        let dir = partition(&cache, "per-checkout-cccc", &live, 32, 3600, st);
+        let Some(locked) = unremovable(&dir) else {
+            return;
+        };
+        let (why, _) = enforce(&cache, 1, 0, &|| None, now, GUARD).unwrap_err();
+        assert!(why.contains("could not be removed"), "{why}");
+        assert!(
+            why.contains("per-checkout-cccc") && why.contains("rootish"),
+            "{why}"
+        );
+        assert!(!why.contains("everything left is in use"), "{why}");
+        unlock(&locked);
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }
