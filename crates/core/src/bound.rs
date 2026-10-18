@@ -51,10 +51,9 @@
 //!   own `server::bind` wraps it (adding the socket's mode/group); this
 //!   crate's own test fixture (`src/bin/fake_flowd_fixture.rs`) uses it
 //!   directly.
-//! - [`resolve_flowd_binary`]: §3's three-tier decision (`$FLOWD_BIN` →
-//!   `<repo-root>/target/release/flowd` → `flowd` on `$PATH`, `target/debug`
-//!   excluded at every position) — pure, given the three inputs already
-//!   read.
+//! - [`resolve_flowd_binary`]: §3's decision (`$FLOWD_BIN` → `flowd` on
+//!   `$PATH`, any cargo build under `target/` excluded at every position) —
+//!   pure, given the two inputs already read.
 //!
 //! The actual orchestration — connect, and on failure resolve a binary
 //! (spawning `git rev-parse --show-toplevel` to find `repo_root`), spawn

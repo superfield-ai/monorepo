@@ -32,13 +32,9 @@ const HEARTBEAT_MS = 15_000;
 
 // ---------------------------------------------------------------- project setup
 
-/** Resolve the forgectl binary for a given repo root. */
-function resolveBinaryFor(root: string): string {
-  const explicit = Bun.env.FORGECTL_BIN;
-  if (explicit) return explicit;
-  const release = join(root, "target", "release", "forgectl");
-  if (existsSync(release)) return release;
-  return Bun.which("forgectl") ?? "forgectl";
+/** Resolve the forgectl binary: `$FORGECTL_BIN`, else the installed one on PATH. */
+function resolveBinaryFor(_root: string): string {
+  return Bun.env.FORGECTL_BIN || (Bun.which("forgectl") ?? "forgectl");
 }
 
 interface Project {

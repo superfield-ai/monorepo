@@ -1,8 +1,9 @@
-//! `release-hygiene-gate`, at the command surface: `claim` refuses while a
-//! promoted binary under the project's `target/release` reports a commit
-//! other than trunk's, names the binary and the promotion command, and
-//! `--allow-stale-release` claims anyway with the override recorded where
-//! `show-feature` shows it. Real binary, scratch project and store.
+//! `release-hygiene-gate`, at the command surface, as amended by
+//! `path-binaries-only-code`: no binary is compared with trunk at claim
+//! time. A `target/release` build at another commit used to refuse every
+//! claim after every merge; work on a branch must not halt because the
+//! install or a build is behind trunk. Real binary, scratch project and
+//! store.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -65,7 +66,7 @@ fn fake_release_binary(project: &Path, name: &str, sha: &str) {
 }
 
 #[test]
-fn claim_refuses_while_a_release_binary_is_stale_and_records_the_override() {
+fn a_release_build_behind_trunk_never_refuses_a_claim() {
     let root = scratch("stale-binary");
     let project = root.join("proj");
     std::fs::create_dir_all(&project).unwrap();
@@ -78,7 +79,6 @@ fn claim_refuses_while_a_release_binary_is_stale_and_records_the_override() {
     std::fs::write(project.join(".gitignore"), "target/\n").unwrap();
     git(&project, &["add", "-A"]);
     git(&project, &["commit", "-qm", "init"]);
-    let head = git(&project, &["rev-parse", "--short", "HEAD"]);
     let store = root.join("proj.plan");
 
     for id in ["a", "b", "c"] {
@@ -101,45 +101,17 @@ fn claim_refuses_while_a_release_binary_is_stale_and_records_the_override() {
         );
     }
 
-    // A promoted forgectl built at another commit: refused by name.
-    fake_release_binary(&project, "forgectl", "0ldsha0");
-    let out = forgectl(&project, &store, &["claim", "a"]);
-    let text = stdout(&out);
-    assert!(!out.status.success(), "{text}");
-    assert!(text.contains("release binaries differ from main"), "{text}");
-    assert!(text.contains("forgectl: built at 0ldsha0"), "{text}");
-    assert!(text.contains("cargo release-all"), "{text}");
-    assert!(text.contains("--allow-stale-release"), "{text}");
-    assert!(!text.contains("Claimed a for"), "{text}");
+    // A forgectl under target/release built at another commit, dirty too.
+    fake_release_binary(&project, "forgectl", "0ldsha0-dirty");
+    for args in [&["claim", "a"][..], &["select-next", "--claim"][..]] {
+        let out = forgectl(&project, &store, args);
+        let text = stdout(&out);
+        assert!(out.status.success(), "{args:?}: {text}");
+        assert!(text.contains("Claimed"), "{args:?}: {text}");
+        assert!(!text.contains("release binaries differ"), "{text}");
+        assert!(!text.contains("--allow-stale-release"), "{text}");
+    }
     let shown = stdout(&forgectl(&project, &store, &["show-feature", "a"]));
-    assert!(shown.contains("Claim: none"), "{shown}");
-
-    // The override claims and is recorded where show-feature shows it.
-    let out = forgectl(&project, &store, &["claim", "a", "--allow-stale-release"]);
-    let text = stdout(&out);
-    assert!(out.status.success(), "{text}");
-    assert!(text.contains("Claimed a for"), "{text}");
-    let shown = stdout(&forgectl(&project, &store, &["show-feature", "a"]));
-    assert!(
-        shown.contains("Claim override (--allow-stale-release): release binaries differ"),
-        "{shown}"
-    );
-
-    // Promoted at trunk's commit: nothing refused, no override recorded.
-    fake_release_binary(&project, "forgectl", &head);
-    let out = forgectl(&project, &store, &["claim", "b"]);
-    let text = stdout(&out);
-    assert!(out.status.success(), "{text}");
-    assert!(text.contains("Claimed b for"), "{text}");
-    assert!(!text.contains("release binaries differ"), "{text}");
-    let shown = stdout(&forgectl(&project, &store, &["show-feature", "b"]));
     assert!(!shown.contains("Claim override"), "{shown}");
-
-    // select-next --claim goes through the same gate.
-    fake_release_binary(&project, "forgectl", "0ldsha0");
-    let out = forgectl(&project, &store, &["select-next", "--claim"]);
-    let text = stdout(&out);
-    assert!(text.contains("release binaries differ from main"), "{text}");
-    assert!(!text.contains("Claimed c for"), "{text}");
     let _ = std::fs::remove_dir_all(&root);
 }

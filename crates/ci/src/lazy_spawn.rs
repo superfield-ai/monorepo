@@ -31,7 +31,7 @@
 //! a bare `connect`, still the same fixed refusal on failure.
 //!
 //! [`resolve_flowd_binary`](forge_core::bound::resolve_flowd_binary) (the
-//! pure three-tier decision, no I/O) and
+//! pure two-tier decision, no I/O) and
 //! [`claim_unix_socket`](forge_core::bound::claim_unix_socket) (the
 //! bind()-as-mutex primitive, socket syscalls only, no process spawn) both
 //! stay in `forge-core` — neither one is the kind of I/O the architectural
@@ -353,28 +353,7 @@ fn resolve_flowd_binary_from(
     flowd_bin: Option<&OsStr>,
     path_var: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    let root = git_repo_root();
-    forge_core::bound::resolve_flowd_binary(flowd_bin.map(Path::new), root.as_deref(), path_var)
-}
-
-/// `git rev-parse --show-toplevel` from the current directory — the same
-/// resolution `forgectl`'s own binary lookup uses for its position 2
-/// (`plugins/forgectl/skills/demo-loop/SKILL.md`, "Binary resolution"). Goes
-/// through [`forge_git::run_in`] rather than a bare `Command::new("git")`:
-/// `forge-git` is this codebase's one declared owner of git-spawning
-/// (`docs/architecture.md`'s dependency table), and this crate already uses
-/// it elsewhere for the same reason.
-fn git_repo_root() -> Option<PathBuf> {
-    let result = forge_git::run_in("git", &["rev-parse", "--show-toplevel"], None);
-    if !result.exit_ok {
-        return None;
-    }
-    let trimmed = result.stdout.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(trimmed))
-    }
+    forge_core::bound::resolve_flowd_binary(flowd_bin.map(Path::new), path_var)
 }
 
 /// Which `config.yaml` to hand a freshly auto-spawned flowd via `--config`

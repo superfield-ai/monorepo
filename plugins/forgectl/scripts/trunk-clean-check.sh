@@ -77,25 +77,20 @@ esac
 
 cd "${CLAUDE_PROJECT_DIR:-$PWD}" 2>/dev/null || exit 0
 
-# Resolution matches the /forgectl:demo-loop command exactly: $FORGECTL_BIN, then
-# <repo-root>/target/release/forgectl, then forgectl on PATH. The release path
-# is a probe, not an assumption that the host repo is cargo-built — if it is
-# absent, resolution just falls through. target/debug is excluded at every
-# position: preferring a repo-local build under active edit is what made a
-# half-built binary able to break the very workflow used to fix it.
+# Resolution matches the /forgectl:demo-loop command exactly: $FORGECTL_BIN,
+# then forgectl on PATH. No build under the repo's target/ is a candidate,
+# release or debug: both are work in progress, and preferring a repo-local
+# build under active edit is what made a half-built binary able to break the
+# very workflow used to fix it. Only an installed release drives work.
 #
 # `forgectl` used to also answer to a short name, `fctl`, and this ladder used
 # to check for it at every rung. That name is retired: an operator with an old
 # `fctl` still on PATH, or `$FORGECTL_BIN` pointing at one, needs to reinstall
-# or rebuild so a binary named `forgectl` exists at one of the positions below
-# — this hook no longer looks for the old name anywhere.
+# so a binary named `forgectl` exists at one of the positions below — this
+# hook no longer looks for the old name anywhere.
 resolve_forgectl() {
   if [ -n "${FORGECTL_BIN:-}" ] && [ -x "$FORGECTL_BIN" ]; then
     printf '%s' "$FORGECTL_BIN"; return 0
-  fi
-  root="$(git rev-parse --show-toplevel 2>/dev/null)"
-  if [ -x "${root:-.}/target/release/forgectl" ]; then
-    printf '%s' "${root:-.}/target/release/forgectl"; return 0
   fi
   command -v forgectl 2>/dev/null && return 0
   return 1
