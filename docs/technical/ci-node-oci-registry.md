@@ -1,0 +1,192 @@
+# CI node OCI registry: images for jobs with no egress
+
+Status: proposed, 2026-10-18 (`ci-node-oci-registry-design`). The build is
+`ci-node-oci-registry`, which depends on this note being accepted.
+
+## The problem
+
+A `docker_api` CI job runs on a per-run internal network with no egress
+(`ci-docker-proxy.md`, "Network reach of the job itself"). Some tests fetch
+OCI images themselves, not through docker. The monorepo's melt `testpg` pulls
+`postgres:16` and `testmail` pulls Greenmail into melt's own launcher store
+(`melt/crates/melt-runtime/src/plain.rs`), which starts empty every run. With
+no egress those pulls fail, so no monorepo feature can pass `run-ci`, and the
+fix itself cannot pass the gate either.
+
+The docker_api lane's image allowlist does not cover this. flowd pulls
+allowlisted images into the node's docker daemon before the job starts, and
+the job uses them through the docker API proxy. melt is not a docker client:
+it speaks the OCI distribution protocol to a registry.
+
+## Requirements
+
+From the monorepo owner (2026-10-18), restated:
+
+1. A job with no egress fetches OCI images by digest from a registry on the
+   node.
+2. Every manifest and blob is verified against its digest. A tampered one is
+   refused, and the job fails.
+3. No root and no admin setup on the node.
+4. Images are not baked into the CI image, prefetched into the job, or kept
+   in the job as a substitute for the registry.
+5. FastEnv fetches from the same registry later.
+
+Added here: the registry opens no egress. The job reaches the registry and
+nothing else that it could not reach before.
+
+## Decisions
+
+### What it is
+
+A pull-only, digest-only OCI distribution server, `forge-oci-serve`, built
+by this workspace. It answers these endpoints and nothing else:
+
+- `GET /v2/`
+- `GET`/`HEAD /v2/<name>/manifests/sha256:<digest>`
+- `GET`/`HEAD /v2/<name>/blobs/sha256:<digest>`
+
+A manifest by tag gets `404` with the body `pull by digest`. Every write
+method gets `405`. There is no catalog, no tag list and no auth, because
+there is nothing to protect but content that is already pinned.
+
+### Where the content lives
+
+A content-addressed store owned by flowd's uid, under flowd's cache root:
+`<cache_root>/oci/blobs/sha256/<digest>`, the OCI image-layout shape. Manifests
+and blobs are both blobs. No root: the store is a directory flowd already
+owns.
+
+### How images first get in
+
+Node config names them, in the shape the docker_api allowlist already uses:
+
+```yaml
+oci_registry:
+  images:
+    postgres:16: docker.io/library/postgres@sha256:<64 hex>
+    greenmail/standalone:2.1: docker.io/greenmail/standalone@sha256:<64 hex>
+```
+
+- A value must be pinned by digest. A tag is refused at config load, by
+  name, as `docker_api.images` already does.
+- flowd fills the store from the host, which has egress, when it loads the
+  config: it fetches each manifest by its pinned digest and every blob that
+  manifest (or index) names. It verifies each against its digest before the
+  file moves into the store. A fetch that fails leaves nothing in the store
+  and is reported at startup and in `peer-status`.
+- `forgectl registry sync` asks flowd to repeat that fill, for an operator
+  who added an image without restarting flowd.
+- The committed `.forgectl.yaml` may list the images a project needs
+  (`ci.oci_registry.images: [...]`), so a missing one is refused before the
+  job starts, by name. It cannot add an image the node lacks, the same rule
+  as `ci.docker_api.images`.
+
+So content enters only by an operator's pinned digest, on the host, verified
+on the way in. A job can never add, replace or delete anything.
+
+### How a job with no egress reaches it
+
+flowd starts one registry container per `docker_api` run, attached only to
+that run's internal network, next to the proxy it already starts:
+
+- Image: a pinned base image with `forge-oci-serve` mounted read-only, the
+  way the rustc cache wrapper is mounted (`universal-isolation.md`). The
+  binary is static, so the base image's libc does not matter.
+- The store is mounted read-only. The container runs as `65534:65534`, with
+  `--read-only`, `--cap-drop=ALL` and `no-new-privileges`.
+- It is a run object: stamped with the run label, removed at teardown, swept
+  at startup reconcile, exactly like the run network.
+- The job gets `FORGE_OCI_REGISTRY=http://forge-registry:5000` and the
+  network alias `forge-registry`. That variable is the endpoint the monorepo
+  points `testpg` and `testmail` at.
+
+The run network stays internal with the isolated gateway
+(`run_network::verify_isolated`). The registry container has no other
+network, so it is not a route out. The job gains exactly one reachable
+address, and that address serves only bytes already pinned on the node.
+
+Plain HTTP on that network is deliberate. TLS would protect the transport
+from a party that does not exist on an isolated per-run bridge, while the
+digests already protect the content end to end.
+
+### Digest verification
+
+Verification happens twice, and either is enough to refuse:
+
+- `forge-oci-serve` hashes the whole blob before it sends a header. On a
+  mismatch it answers `500` with no body and logs
+  `refused: content does not match sha256:<digest>`. Reading a blob twice
+  costs disk time only, on a store that sees a few hundred megabytes per run.
+- The client checks digests too. OCI clients verify a blob against the
+  digest they asked for, and melt does. The defeat runs below prove the
+  server half alone, so a client that skips the check is still protected.
+
+### FastEnv
+
+FastEnv runs on the host, not in a CI job. It reads the same store through
+the same binary, served on a unix socket under flowd's run root that only
+flowd's client group can open. One store, one fill path, one verifier, and
+two ways to reach it.
+
+## How it fits the neighbouring work
+
+- `docker-proxy-granted-egress-via-flowd-proxy`: that feature closes the
+  route from a *granted* network's children to host ports. The registry adds
+  no granted network and no gateway. It sits on the internal, isolated run
+  network only, so it neither depends on that fix nor reopens what it
+  closes.
+- `no-root-assumptions`: nothing here runs as root or needs a root-owned
+  path. The store is flowd-owned under its cache root, the container runs as
+  65534, and FastEnv's socket is under flowd's own run root.
+- ctl's own CI: ctl's tests pull `alpine:3` through the nested dockerd of the
+  `nested_containers` lane, which is why the node grants ctl's CI egress to
+  Docker Hub today (2026-10-18). Pointing that nested dockerd at this
+  registry as a mirror would let that grant go. It is a follow-up, not part
+  of `ci-node-oci-registry`: it needs the mirror reachable from the nested
+  lane, which this design does not give it.
+
+## Alternatives rejected
+
+- **Bake images into the CI image.** The owner ruled it out. It also ties
+  every image bump to a CI image rebuild and its cache.
+- **Prefetch into the job.** Ruled out by the owner. It also gives the job a
+  writable copy it could alter before the test reads it.
+- **An in-job cache.** Ruled out by the owner. It also starts empty on every
+  checkout, so the first run still needs egress.
+- **A pull-through proxy to Docker Hub.** It needs egress, which the lane
+  exists to deny, and trusts whatever the upstream serves at fetch time.
+- **Serve from flowd's host process over TCP.** The run network's isolated
+  gateway gives the host no address on the bridge, by design, so the job
+  cannot reach a host listener. Weakening that isolation to reach one would
+  undo the defeat test that proves it.
+- **Serve through a mounted unix socket.** It would need melt and every other
+  client to speak HTTP over a unix socket. Few OCI clients do.
+- **Run the standard `registry:2` image.** It accepts pushes, serves tags and
+  carries a large surface. A read-only, digest-only server of a few hundred
+  lines is easier to audit and to defeat-test.
+
+## Defeat runs `ci-node-oci-registry` must pass
+
+1. **Pull and run.** A `docker_api` job with no egress fetches a pinned image
+   from `$FORGE_OCI_REGISTRY` and runs it.
+2. **Tampered blob.** Corrupt one stored layer. The same job fails, and the
+   server log names the digest. Restore it, and the job passes again.
+3. **Tampered blob, client not checking.** Fetch the corrupted layer with a
+   client that does not verify (`curl`). It gets `500` and no body, so the
+   server half holds alone.
+4. **By tag.** Request the manifest by tag. Refused with `404 pull by digest`.
+5. **No egress.** From the same job, a request to any other host fails, and a
+   request through the registry container to an outside host fails.
+6. **No writes.** `PUT`, `POST`, `PATCH` and `DELETE` to `/v2/...` are
+   refused with `405`. The store is unchanged afterwards.
+7. **Not on the node.** A project that lists an image the node lacks is
+   refused before the job starts, by name.
+8. **Teardown.** After the run, kill or success, no registry container
+   remains, and startup reconcile removes one left by a crash.
+
+## Open questions
+
+1. melt's launcher must accept a registry host and plain HTTP. If it accepts
+   only `https://` hosts, the monorepo side needs a flag for this endpoint.
+2. Multi-arch images: the fill fetches the platform this node runs, named by
+   the index. Should it fetch every platform an index lists instead?
