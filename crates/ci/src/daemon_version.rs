@@ -13,6 +13,14 @@
 //! client cannot place (a newer one, an unrelated one, a stamp with no
 //! commit) proceeds with a note rather than a refusal — the one case this
 //! module is sure about is the one that bit.
+//!
+//! `flowd-stale-check-by-input-hash`: commits are only a proxy for code. A
+//! client built after a client-only change (1fda0eb touched only
+//! `crates/workflow`) has a newer commit than a daemon running identical
+//! flowd code, and used to be refused until a pointless restart. Both builds
+//! now carry [`forge_core::FLOWD_INPUTS`], a fingerprint of flowd's own
+//! inputs; equal fingerprints are the same daemon code whatever the commits
+//! say. A fingerprint missing on either side falls back to ancestry.
 
 use std::path::Path;
 
@@ -21,6 +29,9 @@ use std::path::Path;
 pub enum Staleness {
     /// Same build commit (ignoring `-dirty`/`-unknown` suffixes).
     Same,
+    /// Different commits, same flowd inputs: the daemon runs the code this
+    /// client would start.
+    SameInputs { daemon: String, client: String },
     /// The daemon's commit is a strict ancestor of the client's.
     Older { daemon: String, client: String },
     /// The daemon predates the field entirely: it reported no commit.
@@ -38,15 +49,24 @@ pub fn bare_commit(stamp: &str) -> &str {
         .trim_end_matches("-unknown")
 }
 
-/// Compare the client's own build stamp with what the daemon reported.
+/// One build's identity as the stale check reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct Build<'a> {
+    /// The build commit stamp, `-dirty`/`-unknown` allowed.
+    pub commit: &'a str,
+    /// [`forge_core::FLOWD_INPUTS`], empty when unknown.
+    pub flowd_inputs: &'a str,
+}
+
+/// Compare the client's own build with what the daemon reported.
 /// `is_ancestor(a, b)` answers "is `a` an ancestor of `b`" for this checkout.
 pub fn staleness(
-    client: &str,
-    daemon: &str,
+    client: Build<'_>,
+    daemon: Build<'_>,
     is_ancestor: impl Fn(&str, &str) -> bool,
 ) -> Staleness {
-    let c = bare_commit(client);
-    let d = bare_commit(daemon);
+    let c = bare_commit(client.commit);
+    let d = bare_commit(daemon.commit);
     if d.is_empty() {
         return Staleness::Unreported {
             client: c.to_string(),
@@ -54,6 +74,12 @@ pub fn staleness(
     }
     if c == d || c.starts_with(d) || d.starts_with(c) {
         return Staleness::Same;
+    }
+    if !client.flowd_inputs.is_empty() && client.flowd_inputs == daemon.flowd_inputs {
+        return Staleness::SameInputs {
+            daemon: d.to_string(),
+            client: c.to_string(),
+        };
     }
     if is_ancestor(d, c) {
         Staleness::Older {
@@ -72,7 +98,7 @@ pub fn staleness(
 /// caller (`forgectl sync-all`, `forgectl ci-exec`) for the message.
 pub fn refusal(verdict: &Staleness, command: &str) -> Option<String> {
     match verdict {
-        Staleness::Same | Staleness::Unplaced { .. } => None,
+        Staleness::Same | Staleness::SameInputs { .. } | Staleness::Unplaced { .. } => None,
         Staleness::Older { daemon, client } => Some(format!(
             "{command}: the running flowd is build {daemon}, older than this client's build \
              {client}; it would execute this run with code trunk has already moved past. \
@@ -102,10 +128,20 @@ pub fn refuse_if_daemon_stale(
     command: &str,
 ) -> Result<Staleness, String> {
     let reported = forge_core::bound::server_info(socket, command).map_err(|e| e.to_string())?;
-    let daemon = reported.map(|r| r.build_commit).unwrap_or_default();
-    let verdict = staleness(forge_core::GIT_COMMIT, &daemon, |a, b| {
-        git_is_ancestor(repo, a, b)
-    });
+    let (daemon_commit, daemon_inputs) = reported
+        .map(|r| (r.build_commit, r.flowd_inputs))
+        .unwrap_or_default();
+    let verdict = staleness(
+        Build {
+            commit: forge_core::GIT_COMMIT,
+            flowd_inputs: forge_core::FLOWD_INPUTS,
+        },
+        Build {
+            commit: &daemon_commit,
+            flowd_inputs: &daemon_inputs,
+        },
+        |a, b| git_is_ancestor(repo, a, b),
+    );
     match refusal(&verdict, command) {
         Some(why) => Err(why),
         None => Ok(verdict),
@@ -143,6 +179,7 @@ pub(crate) mod test_support {
                     Some(commit) => serde_json::to_vec(&wire::ServerInfoResponse {
                         build_version: "0.0.0".into(),
                         build_commit: commit.clone(),
+                        flowd_inputs: String::new(),
                     })
                     .unwrap(),
                     None => serde_json::to_vec(&wire::RunStepResponse::Error {
@@ -165,9 +202,74 @@ mod tests {
     use super::test_support::fake_daemon;
     use super::*;
 
+    /// A build with no inputs fingerprint: the ancestry-only case.
+    fn b(commit: &str) -> Build<'_> {
+        Build {
+            commit,
+            flowd_inputs: "",
+        }
+    }
+
+    fn with_inputs<'a>(commit: &'a str, flowd_inputs: &'a str) -> Build<'a> {
+        Build {
+            commit,
+            flowd_inputs,
+        }
+    }
+
+    /// The case that halted work: a client-only promotion moves the client's
+    /// commit past the daemon's while flowd's inputs stay put.
+    #[test]
+    fn an_older_commit_with_the_same_flowd_inputs_is_not_refused() {
+        let v = staleness(
+            with_inputs("bbbbbbb", "f1f1f1"),
+            with_inputs("aaaaaaa", "f1f1f1"),
+            |a, b| a == "aaaaaaa" && b == "bbbbbbb",
+        );
+        assert_eq!(
+            v,
+            Staleness::SameInputs {
+                daemon: "aaaaaaa".into(),
+                client: "bbbbbbb".into()
+            }
+        );
+        assert_eq!(refusal(&v, "forgectl sync-all"), None);
+    }
+
+    /// Defeat run for the above: change flowd's inputs and the same two
+    /// commits are refused again.
+    #[test]
+    fn different_flowd_inputs_on_an_older_commit_are_refused() {
+        let v = staleness(
+            with_inputs("bbbbbbb", "f2f2f2"),
+            with_inputs("aaaaaaa", "f1f1f1"),
+            |a, b| a == "aaaaaaa" && b == "bbbbbbb",
+        );
+        assert!(matches!(v, Staleness::Older { .. }), "{v:?}");
+        assert!(refusal(&v, "forgectl sync-all").is_some());
+    }
+
+    /// An unknown fingerprint on either side is not evidence of anything:
+    /// the ancestry check decides, as before the field existed.
+    #[test]
+    fn a_missing_fingerprint_on_either_side_falls_back_to_ancestry() {
+        let older = |a: &str, b: &str| a == "aaaaaaa" && b == "bbbbbbb";
+        for (client, daemon) in [("f1", ""), ("", "f1"), ("", "")] {
+            let v = staleness(
+                with_inputs("bbbbbbb", client),
+                with_inputs("aaaaaaa", daemon),
+                older,
+            );
+            assert!(
+                matches!(v, Staleness::Older { .. }),
+                "{client:?}/{daemon:?}: {v:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_older_daemon_is_refused_naming_both_shas_and_the_restart_command() {
-        let v = staleness("bbbbbbb", "aaaaaaa", |a, b| {
+        let v = staleness(b("bbbbbbb"), b("aaaaaaa"), |a, b| {
             a == "aaaaaaa" && b == "bbbbbbb"
         });
         assert_eq!(
@@ -186,20 +288,23 @@ mod tests {
     fn the_same_commit_proceeds_whatever_the_dirty_suffix_says() {
         let never = |_: &str, _: &str| panic!("ancestry is not consulted for equal commits");
         assert_eq!(
-            staleness("abc1234-dirty", "abc1234", never),
+            staleness(b("abc1234-dirty"), b("abc1234"), never),
             Staleness::Same
         );
         assert_eq!(
-            staleness("abc1234", "abc1234-unknown", never),
+            staleness(b("abc1234"), b("abc1234-unknown"), never),
             Staleness::Same
         );
-        assert_eq!(staleness("abc1234", "abc1234def", never), Staleness::Same);
+        assert_eq!(
+            staleness(b("abc1234"), b("abc1234def"), never),
+            Staleness::Same
+        );
         assert!(refusal(&Staleness::Same, "x").is_none());
     }
 
     #[test]
     fn a_daemon_that_reports_no_commit_predates_the_field_and_is_refused() {
-        let v = staleness("abc1234", "", |_, _| false);
+        let v = staleness(b("abc1234"), b(""), |_, _| false);
         assert_eq!(
             v,
             Staleness::Unreported {
@@ -213,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_newer_or_unrelated_daemon_is_not_refused() {
-        let v = staleness("aaaaaaa", "bbbbbbb", |_, _| false);
+        let v = staleness(b("aaaaaaa"), b("bbbbbbb"), |_, _| false);
         assert!(matches!(v, Staleness::Unplaced { .. }));
         assert!(refusal(&v, "x").is_none());
     }
@@ -235,11 +340,11 @@ mod tests {
             return; // not a git checkout (a source tarball): nothing to assert
         }
         assert!(matches!(
-            staleness(&head, &prev, |a, b| git_is_ancestor(&repo, a, b)),
+            staleness(b(&head), b(&prev), |a, b| git_is_ancestor(&repo, a, b)),
             Staleness::Older { .. }
         ));
         assert!(matches!(
-            staleness(&prev, &head, |a, b| git_is_ancestor(&repo, a, b)),
+            staleness(b(&prev), b(&head), |a, b| git_is_ancestor(&repo, a, b)),
             Staleness::Unplaced { .. }
         ));
     }
