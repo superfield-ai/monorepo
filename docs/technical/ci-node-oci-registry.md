@@ -45,9 +45,21 @@ by this workspace. It answers these endpoints and nothing else:
 - `GET`/`HEAD /v2/<name>/manifests/sha256:<digest>`
 - `GET`/`HEAD /v2/<name>/blobs/sha256:<digest>`
 
-A manifest by tag gets `404` with the body `pull by digest`. Every write
-method gets `405`. There is no catalog, no tag list and no auth, because
-there is nothing to protect but content that is already pinned.
+`<name>` is the image's upstream repository path, so a client keeps the
+reference it already has and swaps only the host: `postgres:16` pinned at
+`docker.io/library/postgres@sha256:ca0b...` is served at
+`/v2/library/postgres/manifests/sha256:ca0b...`. A digest is served only
+under the repository whose pin reached it (the pinned manifest, an index's
+child manifests, and their blobs); asked for under any other name, it is
+`404`. A manifest by tag gets `404` with the body `pull by digest`. Every
+write method gets `405`. There is no catalog, no tag list and no auth,
+because there is nothing to protect but content that is already pinned.
+
+A pinned digest may be a multi-arch index, as both of the monorepo's pins
+are. The registry serves the index unchanged, plus the child manifest for
+each platform it holds and that manifest's blobs. A child the store does not
+hold is `404`, so a client on another platform fails by name rather than
+getting the wrong image.
 
 ### Where the content lives
 
@@ -70,9 +82,10 @@ oci_registry:
 - A value must be pinned by digest. A tag is refused at config load, by
   name, as `docker_api.images` already does.
 - flowd fills the store from the host, which has egress, when it loads the
-  config: it fetches each manifest by its pinned digest and every blob that
-  manifest (or index) names. It verifies each against its digest before the
-  file moves into the store. A fetch that fails leaves nothing in the store
+  config: it fetches each manifest by its pinned digest. For an index it
+  fetches the child manifest for the node's own platform (`linux/amd64`
+  here) and, for each manifest, every blob it names. It verifies each
+  against its digest before the file moves into the store. A fetch that fails leaves nothing in the store
   and is reported at startup and in `peer-status`.
 - `forgectl registry sync` asks flowd to repeat that fill, for an operator
   who added an image without restarting flowd.
@@ -167,8 +180,11 @@ two ways to reach it.
 
 ## Defeat runs `ci-node-oci-registry` must pass
 
-1. **Pull and run.** A `docker_api` job with no egress fetches a pinned image
-   from `$FORGE_OCI_REGISTRY` and runs it.
+1. **Pull and run.** A `docker_api` job with no egress fetches a pinned
+   multi-arch image by its index digest, under its upstream repository path,
+   from `$FORGE_OCI_REGISTRY`, and runs it.
+1a. **Wrong name.** The same digest asked for under another repository path
+   is `404`.
 2. **Tampered blob.** Corrupt one stored layer. The same job fails, and the
    server log names the digest. Restore it, and the job passes again.
 3. **Tampered blob, client not checking.** Fetch the corrupted layer with a
@@ -184,9 +200,17 @@ two ways to reach it.
 8. **Teardown.** After the run, kill or success, no registry container
    remains, and startup reconcile removes one left by a crash.
 
-## Open questions
+## Settled with the monorepo (2026-10-18)
 
-1. melt's launcher must accept a registry host and plain HTTP. If it accepts
-   only `https://` hosts, the monorepo side needs a flag for this endpoint.
-2. Multi-arch images: the fill fetches the platform this node runs, named by
-   the index. Should it fetch every platform an index lists instead?
+- melt's launcher already fetches by digest from a plain-HTTP registry
+  (`Trust::PlainHttp` in `melt-runtime/src/registry.rs`) and checks every
+  byte against its digest. The monorepo's `ci-local-oci-registry` points it
+  at `$FORGE_OCI_REGISTRY`, stripping the scheme for `Registry::new`, so the
+  variable keeps its `http://`.
+- The two pins today are multi-arch indexes,
+  `library/postgres@sha256:ca0bd484cb98bf4b24eb1010e73fb3fcbd6714d240fbc1a10eea5b7dbecb641d`
+  and
+  `greenmail/standalone@sha256:d6db42a4fc258fec0948b1ae7b579fd06947cc92087c162ec0597972a6c36850`.
+  Serving the index and the node's own platform child answers the
+  multi-arch question; fetching every platform an index lists would store
+  images no job on this node can run.
