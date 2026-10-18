@@ -206,6 +206,11 @@ pub struct FlowdConfig {
     /// `docker_api` runs (`docs/technical/ci-docker-proxy.md`).
     #[serde(default)]
     pub docker_api: crate::docker_api::DockerApiNodeConfig,
+    /// `ci-node-oci-registry`: the optional node registry. Absent (the
+    /// default) means none: nothing listens and no run gets one
+    /// (`docs/technical/ci-node-oci-registry.md`).
+    #[serde(default)]
+    pub oci_registry: Option<crate::oci_registry::OciRegistryNodeConfig>,
     /// `merge-feature`'s push credential and identity (§5.1, §7.1). `None`
     /// means this node cannot perform `merge-feature` at all — `crate::gate`
     /// refuses naming that, rather than guessing at a remote.
@@ -601,6 +606,11 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
         .docker_api
         .validate()
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(registry) = &config.oci_registry {
+        registry
+            .validate()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     crate::profile_limits::ExecutionProfiles::from_config(&config.execution_profiles)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     config

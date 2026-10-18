@@ -563,6 +563,7 @@ dependencies = [
  "forge-flowd-proto-grpc",
  "forge-flowd-protocol",
  "forge-git",
+ "forge-oci",
  "forge-sandbox",
  "forge-uds",
  "libc",

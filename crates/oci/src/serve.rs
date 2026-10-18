@@ -105,6 +105,27 @@ pub fn answer(registry: &Registry, method: &str, path: &str) -> Answer {
 
 fn handle(stream: TcpStream, registry: &Registry) -> std::io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    // A client that tries TLS first (docker does, even for a loopback
+    // registry) sends a handshake record, which starts with 0x16. Answering
+    // it in plain HTTP is what tells the client "this server speaks HTTP",
+    // and docker then retries over HTTP for a registry on 127.0.0.0/8.
+    // Waiting for a request line instead would hang until the client gave up.
+    let mut first = [0u8; 1];
+    if stream.peek(&mut first)? == 1 && first[0] == 0x16 {
+        let mut out = stream;
+        out.write_all(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        out.flush()?;
+        // Closing with the hello still unread would reset the connection and
+        // could discard the answer before the client reads it. Half-close,
+        // then drain what the client sent, briefly.
+        out.shutdown(std::net::Shutdown::Write)?;
+        out.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        let mut sink = [0u8; 4096];
+        while matches!(out.read(&mut sink), Ok(n) if n > 0) {}
+        return Ok(());
+    }
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -324,6 +345,29 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("\r\n\r\nlayer bytes"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A TLS hello gets a plain HTTP answer at once, not a hang.
+    #[test]
+    fn a_tls_hello_gets_a_plain_http_answer() {
+        let f = fixture("tls");
+        let root = f.root.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || serve(listener, Arc::new(f.registry)));
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        s.write_all(&[0x16, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5])
+            .unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        assert!(
+            resp.starts_with(b"HTTP/1.1 400"),
+            "{}",
+            String::from_utf8_lossy(&resp)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
