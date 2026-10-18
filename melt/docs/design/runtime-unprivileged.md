@@ -58,6 +58,12 @@ For each service the launcher:
 - `melt deploy` works on this tier. Untrusted images get the same warning.
 - Merged layers must never let a service corrupt the cache. Landlock makes the merged root read-only except the service's own data and volume directories. A test has the service try to write a root file and shows it refused. The defeat run removes that rule and shows the write lands. Files that a service may write are copied, not hard-linked, as a second line of defence.
 
+## Owner decisions (18 October 2026)
+
+- A program in a container can start another program of that same container. On this tier, every program the service starts runs with the image's own loader and libraries, never the host's. The mechanism is a design choice for `melt-runtime-unprivileged-exec`, such as small static shims in the tree that start each program through the image loader. Allowing the host loader is ruled out.
+- The tier never assumes it starts with root. Root inside the container would change nothing on this tier.
+- A root container user is a bad pattern. An image that names a non-root user is the normal case, and the tier must run it rather than refuse it.
+
 ## What was built
 
 - `Runtime::open` calls the tier probe. Root (euid 0) wins. Otherwise rootless is tried, and then unprivileged. The rootless launcher (`melt-runtime-rootless`) is not part of this build, so its probe says so and the order falls through to the unprivileged tier. `Runtime::tier`, `Runtime::notes` (why a better tier was not used, and limits the host cannot give) and `Runtime::warning` report the choice. `MELT_RUNTIME_TIER` (`root`, `rootless`, or `unprivileged`) caps the tier. It only lowers the choice. The tests use it to run this tier as root in the privileged CI image.
