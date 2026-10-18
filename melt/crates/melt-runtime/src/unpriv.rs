@@ -377,20 +377,10 @@ fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
     env.push((k.to_string(), v.to_string()));
 }
 
-/// An environment variable name for a mount target: `/run/secrets` is `MELT_MOUNT_RUN_SECRETS`.
+/// An environment variable name for a mount target: `/run/secrets` is `MELT_MOUNT_RUN_SECRETS`. The rule is
+/// `melt_core::mount::var`, which a service uses to find the mount again.
 fn mount_var(target: &str) -> String {
-    let body: String = target
-        .trim_matches('/')
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("MELT_MOUNT_{body}")
+    melt_core::mount::var(target)
 }
 
 pub(crate) struct Launch<'a> {

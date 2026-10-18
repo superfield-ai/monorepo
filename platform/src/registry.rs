@@ -10,7 +10,8 @@ use crate::pairing::State;
 use crate::seed::{recorded_version, SCHEMA_VERSION};
 
 /// A secret setting. `<KEY>_FILE` names a file that holds it, which is how `melt deploy` hands one over: a
-/// read-only mount, never an environment variable. The file's last line break is dropped. Setting both `<KEY>` and
+/// read-only mount, never an environment variable. A path under a mount is read at its host path when the launcher
+/// tier has no mount namespace (`melt_core::mount`). The file's last line break is dropped. Setting both `<KEY>` and
 /// `<KEY>_FILE` is refused, and so is an empty or unreadable file. `Ok(None)` means neither is set.
 pub fn secret_env(key: &str) -> Result<Option<String>, String> {
     secret_from(key, |k| std::env::var(k).ok())
@@ -25,7 +26,8 @@ fn secret_from(key: &str, get: impl Fn(&str) -> Option<String>) -> Result<Option
         (Some(v), None) => Ok(Some(v)),
         (None, None) => Ok(None),
         (None, Some(path)) => {
-            let text = std::fs::read_to_string(&path)
+            let host = melt_core::mount::host_path(std::path::Path::new(&path), &get);
+            let text = std::fs::read_to_string(&host)
                 .map_err(|e| format!("{key}_FILE: cannot read {path}: {e}"))?;
             let value = text.strip_suffix('\n').unwrap_or(&text);
             if value.is_empty() {

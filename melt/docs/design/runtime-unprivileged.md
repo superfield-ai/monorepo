@@ -112,6 +112,9 @@ The service runs as the invoking user. An image's `User` and a spec's `user` do 
 - A program started by an absolute image path, such as `/usr/bin/git`, is the host's file at that path, because there is no mount namespace. Landlock refuses it. Programs found through `PATH` work.
 - A program that runs `/bin/sh` by its absolute path, such as `system()` and `popen()` in glibc, gets the host's shell, which Landlock refuses.
 - A library with an absolute `DT_RPATH` entry is moved into the tree, but a library loaded by `dlopen` with an absolute host path is the host's file, and Landlock refuses it.
+- A symbolic link in the image with an absolute target names the host's file, so a library reached through one fails with "cannot open shared object file". Distribution images write relative links. Platform's deploy test writes its image that way (`platform-deploy-test-unprivileged`, 18 October 2026).
+- A file a program reads by an absolute image path is the host's file. Git reads `/etc/gitconfig`. Where the host has one, Landlock refuses it and Git stops with "unknown error occurred while reading the configuration files". Platform's worker sets `GIT_CONFIG_NOSYSTEM=1`.
+- Git starts its helpers from its compiled-in exec path, which `git --exec-path` prints as `/usr/lib/git-core`. That is the host's directory. Platform runs `git-http-backend` from that path (`platform/src/worker.rs`, `run_backend`), so the start fails with `EACCES`, and Platform's deploy test cannot pass on this tier (`platform-deploy-test-unprivileged`, blocked 18 October 2026).
 
 ## What was built
 

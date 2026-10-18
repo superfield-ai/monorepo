@@ -457,7 +457,14 @@ async fn create(config: &Config, owner: &str, name: &str, tenant: Option<&str>) 
     match tokio::task::spawn_blocking(move || reg.register(&o, &n, t.as_deref())).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => return 409,
-        _ => return 500,
+        Ok(Err(e)) => {
+            eprintln!("repo.create {owner}/{name}: registry: {e}");
+            return 500;
+        }
+        Err(e) => {
+            eprintln!("repo.create {owner}/{name}: registry task: {e}");
+            return 500;
+        }
     }
     let status = create_on_disk(config, owner, name).await;
     if status != 201 {
@@ -481,7 +488,8 @@ async fn create_on_disk(config: &Config, owner: &str, name: &str) -> u16 {
         .arg(&repo)
         .output()
         .await;
-    if !matches!(init, Ok(o) if o.status.success()) {
+    if let Some(why) = failed(init) {
+        eprintln!("repo.create {owner}/{name}: git init: {why}");
         return 500;
     }
     // git-http-backend otherwise disables receive-pack for unauthenticated CGI.
@@ -491,10 +499,25 @@ async fn create_on_disk(config: &Config, owner: &str, name: &str) -> u16 {
         .args(["config", "http.receivepack", "true"])
         .output()
         .await;
-    if matches!(cfg, Ok(o) if o.status.success()) {
-        201
-    } else {
-        500
+    match failed(cfg) {
+        None => 201,
+        Some(why) => {
+            eprintln!("repo.create {owner}/{name}: git config: {why}");
+            500
+        }
+    }
+}
+
+/// Why a Git command failed, with its own words, or `None` when it succeeded.
+fn failed(out: std::io::Result<std::process::Output>) -> Option<String> {
+    match out {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(format!(
+            "{}: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Some(e.to_string()),
     }
 }
 
@@ -721,6 +744,8 @@ async fn run_backend(
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("GIT_PROJECT_ROOT", config.root.join("repos"))
         .env("GIT_HTTP_EXPORT_ALL", "1")
+        // No system Git configuration, as for every Git the worker runs (`run_api` in main.rs).
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("PATH_INFO", path)
         .env("REQUEST_METHOD", method)
         .env("QUERY_STRING", query)
@@ -739,14 +764,18 @@ async fn run_backend(
     if !git_protocol.is_empty() {
         cmd.env("GIT_PROTOCOL", git_protocol);
     }
-    let Ok(mut child) = cmd
+    let mut child = match cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-    else {
-        return Ran::Failed(responder, 502, b"backend failed to start");
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("git backend {}: {e}", config.git_backend.display());
+            return Ran::Failed(responder, 502, b"backend failed to start");
+        }
     };
     let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Ran::Failed(responder, 502, b"backend pipes unavailable");
