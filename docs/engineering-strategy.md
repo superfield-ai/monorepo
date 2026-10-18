@@ -222,6 +222,7 @@ Rules that keep the loop honest:
 - A lost outcome is `Unknown`, never success.
 - Status comes from git and CI. Never set it by hand. `forgectl set-status` accepts only `wontfix`.
 - Never skip or `#[ignore]` a failing test unless a feature in the plan tracks it.
+- **No test changes the process environment.** `std::env::set_var` and `remove_var` race every other thread of the test binary that reads the environment. That is undefined behaviour, and ctl traced heap corruption in its own test binaries to it. A test passes a variable to a child `Command::env`, a function parameter, or a small injected reader. A test whose code reads the real environment runs in a child test process through `melt_runtime::testchild::in_child`. The workspace `clippy.toml` lists both calls under `disallowed-methods`, so the `fast` gate's clippy step fails if one comes back. Decided by `monorepo-tests-never-mutate-process-env`.
 - The loop runs the ctl binaries on `PATH`. A Platform milestone closes only when the ctl changes it needs are promoted by ctl, and every change it needed is on the monorepo trunk.
 - Keep `platform/tests/git_roundtrip.sh` green through every change.
 - **CI evidence counts only from a run on the branch's own caught-up commit.** A run on an older commit, or on a branch that has not merged trunk, proves nothing about the merge. Evidence from 10 October 2026: run `20261010T021849Z` compiled `melt-runtime-restart-recovery` against main's `melt-runtime` through the shared target cache.

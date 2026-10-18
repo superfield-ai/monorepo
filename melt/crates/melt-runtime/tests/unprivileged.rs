@@ -6,7 +6,8 @@
 //! `unprivileged` (each test sets it), so the same tier is exercised there too. Landlock confines root as well.
 //! None of them skips.
 //!
-//! Tests share the process environment (the layer cache is `XDG_CACHE_HOME`), so they run one at a time.
+//! Each test runs in a child process with its own environment (the layer cache is `XDG_CACHE_HOME`, and the tier is
+//! capped by `MELT_RUNTIME_TIER`), and they run one at a time.
 
 mod support;
 
@@ -18,6 +19,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use melt_runtime::testchild::in_child;
 use melt_runtime::{
     Digest, Error, Exit, Health, HealthCheck, Mount, Runtime, RuntimeConfig, ServiceSpec, Tier,
     TIER_CAP,
@@ -33,30 +35,51 @@ struct Host {
     root: PathBuf,
     layout: PathBuf,
     runtime: Option<Runtime>,
-    _guard: MutexGuard<'static, ()>,
+}
+
+/// The scratch directory a test named `tag` uses: `~/tmp/melt-unpriv-<tag>-<pid of the parent test process>`.
+fn scratch(tag: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").expect("HOME");
+    PathBuf::from(home)
+        .join("tmp")
+        .join(format!("melt-unpriv-{tag}-{}", std::process::id()))
+}
+
+/// The scratch directory of this child process: the parent of the layer cache its parent gave it.
+fn child_scratch() -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME").expect("XDG_CACHE_HOME");
+    PathBuf::from(cache).parent().unwrap().to_path_buf()
+}
+
+/// Run the calling test in a child process, one at a time, whose environment `configure` sets. `true` in the child.
+fn in_child_alone(configure: impl FnOnce(&mut Command)) -> bool {
+    let _one: MutexGuard<'static, ()> = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    in_child(configure)
 }
 
 impl Host {
-    fn new(tag: &str) -> Host {
-        let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
-        let home = std::env::var_os("HOME").expect("HOME");
-        let dir = PathBuf::from(home)
-            .join("tmp")
-            .join(format!("melt-unpriv-{tag}-{}", std::process::id()));
+    /// In the parent test process, runs the calling test in a child capped to the unprivileged tier, with its own
+    /// layer cache and no `MELT_TEST_RUNTIME_ROOT`, and returns `None`. In the child, returns the host.
+    fn new(tag: &str) -> Option<Host> {
+        let cache = scratch(tag).join("cache");
+        if !in_child_alone(|c| {
+            c.env_remove("MELT_TEST_RUNTIME_ROOT")
+                .env("XDG_CACHE_HOME", &cache)
+                .env(TIER_CAP, "unprivileged");
+        }) {
+            return None;
+        }
+        let dir = child_scratch();
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("cache")).unwrap();
-        std::env::remove_var("MELT_TEST_RUNTIME_ROOT");
-        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
-        std::env::set_var(TIER_CAP, "unprivileged");
         let mut h = Host {
             root: dir.join("runtime"),
             layout: dir.join("layout"),
             dir,
             runtime: None,
-            _guard: guard,
         };
         h.runtime = Some(h.open());
-        h
+        Some(h)
     }
 
     fn open(&self) -> Runtime {
@@ -107,7 +130,6 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         drop(self.runtime.take());
-        std::env::remove_var(TIER_CAP);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -127,19 +149,20 @@ fn spec(name: &str, image: &Digest, port: u16) -> ServiceSpec {
 
 #[test]
 fn a_non_root_user_gets_the_unprivileged_tier_with_no_setting_at_all() {
-    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     // SAFETY: geteuid takes no arguments.
     if unsafe { libc::geteuid() } == 0 {
         // Root takes the first tier, which the launcher tests cover. The order itself is a unit test.
         return;
     }
-    let dir = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .join("tmp")
-        .join(format!("melt-unpriv-probe-{}", std::process::id()));
+    let cache = scratch("probe").join("cache");
+    if !in_child_alone(|c| {
+        c.env_remove(TIER_CAP).env("XDG_CACHE_HOME", &cache);
+    }) {
+        return;
+    }
+    let dir = child_scratch();
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("cache")).unwrap();
-    std::env::remove_var(TIER_CAP);
-    std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
     let rt = Runtime::open(RuntimeConfig {
         root: dir.join("runtime"),
         cgroup_root: PathBuf::from("/sys/fs/cgroup/melt"),
@@ -167,7 +190,9 @@ fn a_non_root_user_gets_the_unprivileged_tier_with_no_setting_at_all() {
 
 #[test]
 fn a_service_runs_warns_and_records_its_tier() {
-    let host = Host::new("tier");
+    let Some(host) = Host::new("tier") else {
+        return;
+    };
     assert_eq!(host.rt().tier(), Tier::Unprivileged);
     let w = host.rt().warning().unwrap();
     assert!(w.contains("isolation is weak"), "{w}");
@@ -212,7 +237,9 @@ fn a_service_runs_warns_and_records_its_tier() {
 
 #[test]
 fn what_the_tier_cannot_give_is_refused_by_name() {
-    let host = Host::new("refuse");
+    let Some(host) = Host::new("refuse") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let mut s = spec("hello", &image, free_port());
     s.weak_isolation_ok = false;
@@ -240,7 +267,9 @@ fn what_the_tier_cannot_give_is_refused_by_name() {
 
 #[test]
 fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
-    let host = Host::new("rofs");
+    let Some(host) = Host::new("rofs") else {
+        return;
+    };
     let (image, layers) = host.add(&hello_image("a"));
     let port = free_port();
     host.rt().deploy(&spec("hello", &image, port)).unwrap();
@@ -319,7 +348,9 @@ fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
 
 #[test]
 fn volumes_and_mounts_are_writable_and_a_read_only_mount_is_not() {
-    let host = Host::new("mounts");
+    let Some(host) = Host::new("mounts") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let vol = host.dir.join("vol");
@@ -360,7 +391,9 @@ fn volumes_and_mounts_are_writable_and_a_read_only_mount_is_not() {
 
 #[test]
 fn tcp_is_confined_to_the_declared_ports() {
-    let host = Host::new("tcp");
+    let Some(host) = Host::new("tcp") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let (allowed, refused) = (free_port(), free_port());
@@ -397,7 +430,9 @@ fn tcp_is_confined_to_the_declared_ports() {
 
 #[test]
 fn port_zero_declared_lets_the_service_ask_for_a_random_port() {
-    let host = Host::new("port0");
+    let Some(host) = Host::new("port0") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let mut s = spec("hello", &image, port);
@@ -409,7 +444,9 @@ fn port_zero_declared_lets_the_service_ask_for_a_random_port() {
 
 #[test]
 fn limits_apply_in_the_delegated_cgroup_or_the_runtime_says_why_not() {
-    let host = Host::new("cgroup");
+    let Some(host) = Host::new("cgroup") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let mut s = spec("hello", &image, port);
@@ -454,7 +491,9 @@ fn limits_apply_in_the_delegated_cgroup_or_the_runtime_says_why_not() {
 
 #[test]
 fn stop_ends_the_service_and_removes_everything_it_made() {
-    let host = Host::new("stop");
+    let Some(host) = Host::new("stop") else {
+        return;
+    };
     let (image, layers) = host.add(&hello_image("a"));
     let port = free_port();
     let d = host.rt().deploy(&spec("hello", &image, port)).unwrap();
@@ -472,7 +511,9 @@ fn stop_ends_the_service_and_removes_everything_it_made() {
 
 #[test]
 fn a_later_runtime_adopts_a_running_service_and_stops_it() {
-    let host = Host::new("adopt");
+    let Some(host) = Host::new("adopt") else {
+        return;
+    };
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
     let mut host = host;
@@ -493,7 +534,9 @@ fn a_later_runtime_adopts_a_running_service_and_stops_it() {
 
 #[test]
 fn a_replacement_waits_for_health_and_a_bad_one_leaves_the_old_running() {
-    let host = Host::new("replace");
+    let Some(host) = Host::new("replace") else {
+        return;
+    };
     let (a, _) = host.add(&hello_image("a"));
     let (b, _) = host.add(&hello_image("b"));
     let port = free_port();
@@ -541,7 +584,9 @@ fn libs_of(bin: &Path) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn a_dynamic_binary_starts_with_the_images_own_loader_and_libraries() {
-    let host = Host::new("loader");
+    let Some(host) = Host::new("loader") else {
+        return;
+    };
     // Build the hello service dynamically linked, and put its libraries and loader into the image.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_service.rs");
     let out_dir = host.dir.join("dyn");
