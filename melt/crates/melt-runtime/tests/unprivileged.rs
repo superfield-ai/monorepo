@@ -220,7 +220,8 @@ fn a_service_runs_warns_and_records_its_tier() {
     for kind in ["pid", "mnt", "net", "user"] {
         assert_eq!(ns(kind), mine(kind), "no {kind} namespace on this tier");
     }
-    // no_new_privs and the root tier's seccomp filters (two programs) are on.
+    // no_new_privs and the root tier's seccomp filters (two programs) are on, with the program that stops path
+    // system calls for the path supervisor (three in all).
     let status = host.get("hello", port, "/read/proc/self/status");
     assert!(status.contains("NoNewPrivs:\t1"), "{status}");
     assert_eq!(
@@ -230,7 +231,7 @@ fn a_service_runs_warns_and_records_its_tier() {
     assert_eq!(
         info.lines()
             .find_map(|l| l.strip_prefix("seccomp_filters=")),
-        Some("2")
+        Some("3")
     );
     assert_eq!(host.get("hello", port, "/syscall/get_mempolicy"), "errno 1");
 }
@@ -328,16 +329,33 @@ fn a_service_cannot_write_the_merged_root_and_the_cache_layer_is_unchanged() {
         "ok"
     );
     assert_eq!(fs::read(&data).unwrap(), b"x");
+    // An absolute path the tier did not give the service is an image path, so it names no host file at all
+    // (ENOENT in the tree). Through the data directory, which the path supervisor leaves alone, the same host file
+    // is reached by the kernel, and Landlock refuses it. A link there points at this test's scratch directory.
     let outside = host.dir.join("outside");
     assert_eq!(
         host.get("hello", port, &format!("/write{}", outside.display())),
+        "error 2"
+    );
+    std::os::unix::fs::symlink(&host.dir, dir.join("data/escape")).unwrap();
+    let via_data = |p: &Path| {
+        let rel = p.strip_prefix(&host.dir).unwrap();
+        format!("{}", dir.join("data/escape").join(rel).display())
+    };
+    assert_eq!(
+        host.get("hello", port, &format!("/write{}", via_data(&outside))),
         "error 13"
     );
     assert!(!outside.exists());
-    let r = host.get("hello", port, &format!("/read{}", cached.display()));
+    let r = host.get("hello", port, &format!("/read{}", via_data(&cached)));
     assert!(
         r.starts_with("error:") && r.contains("Permission denied"),
         "the layer cache itself must not be readable: {r}"
+    );
+    let r = host.get("hello", port, &format!("/read{}", cached.display()));
+    assert!(
+        r.starts_with("error:") && r.contains("No such file"),
+        "the layer cache's absolute path is an image path: {r}"
     );
     // Reads of the image's own files work.
     assert_eq!(
@@ -747,6 +765,257 @@ fn a_service_starts_another_program_of_its_image_with_the_images_loader_and_libr
     assert_eq!(
         fs::metadata(cached.join(&lib)).unwrap().ino(),
         fs::metadata(tree.join(&lib)).unwrap().ino()
+    );
+}
+
+/// An image program at a path every host also has, so a path that reached the host would find the host's file
+/// there, and Landlock would refuse it with EACCES.
+const BOTH: &str = "/usr/bin/env";
+
+/// The dynamic image, plus what its programs reach by absolute path: a second program at [`BOTH`], an image file
+/// at a path the host also has (`/etc/os-release`) with the image's own text, and links with absolute targets to
+/// both.
+fn absolute_image(host: &Host) -> Image {
+    let mut image = dynamic_image(host);
+    let hello = image.layers[0]
+        .iter()
+        .find_map(|e| match e {
+            Entry::File(p, bytes, _) if p == "bin/hello" => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    image.layers[0].extend([
+        file(BOTH.trim_start_matches('/'), &hello, 0o755),
+        file("etc/os-release", b"ID=melt-fixture\n", 0o644),
+        Entry::Symlink("etc/link-os-release", "/etc/os-release"),
+        Entry::Symlink("usr/bin/alt-helper", BOTH),
+    ]);
+    image
+}
+
+#[test]
+fn a_service_reaches_its_images_files_by_absolute_path_and_never_the_hosts() {
+    let Some(host) = Host::new("abs") else {
+        return;
+    };
+    let (digest, _) = host.add(&absolute_image(&host));
+    let port = free_port();
+    host.rt().deploy(&spec("abs-hello", &digest, port)).unwrap();
+    let dir = host.container_dir("abs-hello");
+    let tree = dir.join("root");
+    let in_tree = |p: &str| p.starts_with(&format!("{}/", tree.display()));
+
+    let program = tree.join(BOTH.trim_start_matches('/'));
+    assert!(Path::new(BOTH).exists(), "the host has {BOTH} too");
+
+    // An image program by its absolute path, as Git starts git-http-backend from its exec path. It runs from the
+    // tree, with the image's loader and C library.
+    let r = host.get("abs-hello", port, &format!("/spawn-abs{BOTH}"));
+    assert!(r.starts_with("exit=0\n"), "exec {BOTH}: {r}");
+    assert_eq!(report_field(&r, "argv0"), BOTH, "{r}");
+    assert_eq!(Path::new(report_field(&r, "exe")), program, "{r}");
+    for key in ["libc", "loader"] {
+        assert!(in_tree(report_field(&r, key)), "{key} is the host's: {r}");
+    }
+    // The same through a link of the image whose target is absolute, by the image path and by the tree's path.
+    for via in [
+        "/usr/bin/alt-helper".to_string(),
+        tree.join("usr/bin/alt-helper").display().to_string(),
+    ] {
+        let r = host.get("abs-hello", port, &format!("/spawn-abs{via}"));
+        assert!(r.starts_with("exit=0\n"), "exec {via}: {r}");
+        assert_eq!(Path::new(report_field(&r, "exe")), program, "{r}");
+    }
+
+    // system() and popen() run the image's /bin/sh, with the image's C library, which starts the image's program
+    // by its absolute path in turn.
+    for route in ["system", "popen"] {
+        let r = host.get("abs-hello", port, &format!("/{route}{BOTH}"));
+        assert!(r.starts_with("status=0\n"), "{route}: {r}");
+        assert_eq!(
+            Path::new(report_field(&r, "parent_exe")),
+            tree.join("bin/sh"),
+            "{route} must run the image's shell: {r}"
+        );
+        assert!(in_tree(report_field(&r, "parent_libc")), "{route}: {r}");
+        assert_eq!(Path::new(report_field(&r, "exe")), program, "{route}: {r}");
+        assert!(in_tree(report_field(&r, "libc")), "{route}: {r}");
+    }
+
+    // A `#!/bin/sh` script the service writes at run time, as Platform writes its Git hook. The kernel reads that
+    // line itself, so the supervisor starts the image's shell with the script instead. By its absolute path, and
+    // as a relative path from the script's directory.
+    for route in ["hook", "hook-rel"] {
+        let r = host.get("abs-hello", port, &format!("/{route}{BOTH}"));
+        assert!(r.starts_with("exit=0\n"), "{route}: {r}");
+        assert_eq!(
+            Path::new(report_field(&r, "parent_exe")),
+            tree.join("bin/sh"),
+            "{route} must run the image's shell: {r}"
+        );
+        assert_eq!(Path::new(report_field(&r, "exe")), program, "{route}: {r}");
+    }
+
+    // An absolute read, and one through an absolute link: the image's file, not the host's at the same path.
+    let host_os_release = fs::read_to_string("/etc/os-release").unwrap();
+    assert_ne!(host_os_release.trim(), "ID=melt-fixture");
+    assert_eq!(
+        host.get("abs-hello", port, "/read/etc/os-release"),
+        "ID=melt-fixture"
+    );
+    for via in [
+        "/etc/link-os-release".to_string(),
+        tree.join("etc/link-os-release").display().to_string(),
+    ] {
+        assert_eq!(
+            host.get("abs-hello", port, &format!("/read{via}")),
+            "ID=melt-fixture",
+            "{via}"
+        );
+    }
+    // The tree's links are relative, so the kernel follows them inside the tree for any program.
+    assert_eq!(
+        fs::read_link(tree.join("etc/link-os-release")).unwrap(),
+        Path::new("os-release")
+    );
+    assert_eq!(
+        fs::read_link(tree.join("usr/bin/alt-helper")).unwrap(),
+        Path::new("env")
+    );
+
+    // A path the image does not have is missing, even where the host has a file there. No host file is used in
+    // its place.
+    assert!(Path::new("/usr/bin/true").exists());
+    assert_eq!(
+        host.get("abs-hello", port, "/spawn-abs/usr/bin/true"),
+        "error 2"
+    );
+    assert!(Path::new("/etc/passwd").exists());
+    let r = host.get("abs-hello", port, "/read/etc/passwd");
+    assert!(r.contains("No such file"), "{r}");
+
+    // `/tmp` is the service's own tmp directory, as the root tier mounts a tmpfs there.
+    assert_eq!(host.get("abs-hello", port, "/write/tmp/abs-test"), "ok");
+    assert_eq!(fs::read(dir.join("tmp/abs-test")).unwrap(), b"x");
+}
+
+/// The `Name:` field of `/proc/<pid>/status`.
+fn proc_status(pid: i32, name: &str) -> String {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_default()
+}
+
+/// The supervisor runs outside the service's seccomp filter, so a service that could trace it or write its memory
+/// could run any system call its own filter refuses. It must not be able to, and as root with the tier capped it
+/// must hold no capability either. Yama's `ptrace_scope` 1 already stops an attach by a non-ancestor here, so this
+/// also checks the two defences that hold where Yama is 0 or absent: the supervisor is not dumpable, and it has its
+/// own seccomp filter. Under `CAP_SYS_PTRACE` neither holds, so the capability drop is the defence for root.
+#[test]
+fn the_service_cannot_attach_to_or_write_its_supervisor_and_holds_no_capability() {
+    let Some(host) = Host::new("sup") else {
+        return;
+    };
+    let (image, _) = host.add(&hello_image("a"));
+    let port = free_port();
+    let d = host.rt().deploy(&spec("sup-hello", &image, port)).unwrap();
+    // SAFETY: geteuid takes no arguments.
+    let root = unsafe { libc::geteuid() } == 0;
+
+    let info = host.get("sup-hello", port, "/info");
+    let field = |k: &str| {
+        info.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or_else(|| panic!("{k} missing: {info}"))
+            .to_string()
+    };
+    for k in ["cap_eff", "cap_prm", "cap_inh", "cap_amb"] {
+        assert_eq!(field(k), "0000000000000000", "{k}: {info}");
+    }
+    if root {
+        assert_eq!(field("cap_bnd"), "0000000000000000", "{info}");
+    }
+
+    let r = host.get("sup-hello", port, "/supervisor");
+    let sup: i32 = report_field(&r, "supervisor").parse().unwrap();
+    assert_ne!(sup, d.pid);
+    assert_eq!(proc_status(sup, "Name"), "melt-paths", "{r}");
+    for k in ["attach", "seize", "vm_writev"] {
+        assert!(
+            report_field(&r, k).starts_with("error "),
+            "the service could {k} its supervisor: {r}"
+        );
+    }
+    assert_eq!(report_field(&r, "vm_writev"), "error 1", "{r}");
+    // The supervisor runs under its own filter, and holds no capability.
+    assert_eq!(proc_status(sup, "Seccomp"), "2");
+    assert_eq!(proc_status(sup, "Seccomp_filters"), "1");
+    assert_eq!(proc_status(sup, "NoNewPrivs"), "1");
+    for k in ["CapEff", "CapPrm", "CapInh", "CapAmb"] {
+        assert_eq!(proc_status(sup, k), "0000000000000000", "{k}");
+    }
+    if root {
+        assert_eq!(proc_status(sup, "CapBnd"), "0000000000000000");
+    } else {
+        // The files under /proc/<pid> of a process that is not dumpable are owned by root, and its environment
+        // cannot be read by its own user.
+        assert_eq!(
+            fs::metadata(format!("/proc/{sup}/status")).unwrap().uid(),
+            0
+        );
+        assert!(fs::read(format!("/proc/{sup}/environ")).is_err());
+        // SAFETY: getuid takes no arguments.
+        let me = unsafe { libc::getuid() };
+        assert_eq!(
+            fs::metadata(format!("/proc/{}/status", d.pid))
+                .unwrap()
+                .uid(),
+            me
+        );
+    }
+    // The supervisor still works after the attack.
+    assert_eq!(host.get("sup-hello", port, "/write/tmp/after"), "ok");
+}
+
+/// Calls the supervisor must not change or wait on: an executable FIFO the service makes, which a blocking open
+/// would wait on forever and so stop every traced process, and an `openat2` whose absolute path is read from its
+/// directory descriptor (`RESOLVE_IN_ROOT`) or refused (`RESOLVE_BENEATH`).
+#[test]
+fn the_supervisor_never_waits_on_a_fifo_and_leaves_rooted_openat2_alone() {
+    let Some(host) = Host::new("odd") else {
+        return;
+    };
+    let (digest, _) = host.add(&absolute_image(&host));
+    let port = free_port();
+    host.rt().deploy(&spec("odd-hello", &digest, port)).unwrap();
+
+    // The kernel refuses to exec a FIFO with EACCES. The supervisor must not hang on it first.
+    assert_eq!(host.get("odd-hello", port, "/fifo-exec"), "error 13");
+    assert_eq!(
+        host.get("odd-hello", port, "/read/etc/os-release"),
+        "ID=melt-fixture",
+        "the supervisor still serves after the FIFO"
+    );
+
+    // With no resolve flag the absolute path is an image path, as for openat.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/none/etc/os-release"),
+        "ID=melt-fixture"
+    );
+    // RESOLVE_IN_ROOT reads `/etc/os-release` inside the descriptor's directory, so it stays as written.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/in-root/etc/os-release"),
+        "in-jail"
+    );
+    // RESOLVE_BENEATH refuses an absolute path with EXDEV, translated or not.
+    assert_eq!(
+        host.get("odd-hello", port, "/openat2/beneath/etc/os-release"),
+        "error 18"
     );
 }
 
