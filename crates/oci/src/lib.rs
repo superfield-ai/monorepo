@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod digest;
+pub mod fill;
 pub mod manifest;
 pub mod serve;
 pub mod store;
