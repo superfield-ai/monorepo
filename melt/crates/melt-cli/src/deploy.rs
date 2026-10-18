@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use melt_runtime::{
     Digest, Exit, Health, HealthCheck, ImageRef, Limits, Mount, Network, Probe, Registry, Runtime,
-    RuntimeConfig, ServiceSpec, Trust,
+    RuntimeConfig, ServiceSpec, Tier, Trust,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -77,6 +77,9 @@ pub struct Workload {
     pub secrets: BTreeMap<String, PathBuf>,
     /// Volume name to the path where it appears in the container.
     pub volumes: BTreeMap<String, String>,
+    /// TCP ports the service may bind and connect to besides its health check's port. The unprivileged tier
+    /// confines the service to these (Landlock). Port 0 allows a random port. Other tiers ignore them.
+    pub ports: Vec<u16>,
     /// The entry as written in the spec, so the record of a release can be parsed again by the same code.
     raw: Value,
 }
@@ -360,6 +363,20 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         }
         Some(_) => return Err(format!("{what}: volumes must be a mapping")),
     }
+    let mut ports = Vec::new();
+    match f.get("ports") {
+        None => {}
+        Some(Value::Array(a)) => {
+            for v in a {
+                let p = v
+                    .as_u64()
+                    .filter(|p| *p <= 65535)
+                    .ok_or_else(|| format!("{what}: ports must be numbers from 0 to 65535"))?;
+                ports.push(p as u16);
+            }
+        }
+        Some(_) => return Err(format!("{what}: ports must be a list")),
+    }
     f.done()?;
     if (!secrets.is_empty() || !volumes.is_empty())
         && user.as_deref().is_some_and(|u| numeric_user(u).is_none())
@@ -385,6 +402,7 @@ fn parse_workload(entry: &Value, job: bool) -> Result<Workload, String> {
         timeout_secs: timeout_secs.unwrap_or(DEFAULT_JOB_TIMEOUT_SECS),
         secrets,
         volumes,
+        ports,
         raw: entry.clone(),
     })
 }
@@ -583,6 +601,9 @@ impl Workload {
         s.stop_grace = Duration::from_secs(self.stop_grace_secs);
         s.user = self.user.clone();
         s.mounts = self.mounts(root);
+        s.tcp_ports = self.ports.clone();
+        // `melt deploy` runs on any tier and prints the weak-isolation warning on the unprivileged one.
+        s.weak_isolation_ok = true;
         Ok(s)
     }
 
@@ -767,7 +788,7 @@ fn write_recorded(spec: &Spec, rec: &Recorded) -> Result<(), String> {
     fs::rename(&tmp, dir.join("current.json")).map_err(|e| format!("current.json: {e}"))
 }
 
-fn log_run(spec: &Spec, outcome: &str, changed: &[String], reason: Option<&str>) {
+fn log_run(spec: &Spec, tier: Tier, outcome: &str, changed: &[String], reason: Option<&str>) {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -775,6 +796,7 @@ fn log_run(spec: &Spec, outcome: &str, changed: &[String], reason: Option<&str>)
     let line = json!({
         "at": at,
         "release": spec.release,
+        "tier": tier.as_str(),
         "outcome": outcome,
         "services": changed,
         "reason": reason,
@@ -976,6 +998,8 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
     let mut lines: Vec<String> = Vec::new();
     let hold = open_runtime(spec)?;
     let rt = hold.rt();
+    lines.push(format!("launcher tier: {}", rt.tier()));
+    lines.extend(rt.warning());
     let recorded = read_recorded(spec)?;
 
     for w in spec.jobs.iter().chain(&spec.services) {
@@ -1017,7 +1041,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         match run_job(rt, &spec.root, job) {
             Ok(()) => lines.push(format!("job {}: done", job.name)),
             Err(e) => {
-                log_run(spec, "failed", &names, Some(&e));
+                log_run(spec, rt.tier(), "failed", &names, Some(&e));
                 lines.push(format!("error: {e}"));
                 lines.push("no service was changed".into());
                 return Ok(Report { code: 1, lines });
@@ -1104,7 +1128,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         } else {
             "failed"
         };
-        log_run(spec, outcome, &names, Some(&reason));
+        log_run(spec, rt.tier(), outcome, &names, Some(&reason));
         match (&recorded, stuck.is_empty()) {
             (Some(r), true) => lines.push(format!("release {} is back in place", r.release)),
             (None, true) => {
@@ -1127,7 +1151,7 @@ pub fn deploy(spec: &Spec) -> Result<Report, String> {
         );
     }
     write_recorded(spec, &rec)?;
-    log_run(spec, "deployed", &names, None);
+    log_run(spec, rt.tier(), "deployed", &names, None);
     lines.push(format!("release {} is running", spec.release));
     Ok(Report { code: 0, lines })
 }
@@ -1138,18 +1162,21 @@ pub fn status(spec: &Spec) -> Result<Vec<String>, String> {
     let rt = hold.rt();
     let recorded = read_recorded(spec)?;
     let mut lines = vec![format!(
-        "release {}",
+        "release {} (launcher tier: {})",
         recorded
             .as_ref()
             .map(|r| r.release.as_str())
-            .unwrap_or("(none)")
+            .unwrap_or("(none)"),
+        rt.tier()
     )];
+    lines.extend(rt.warning());
     for w in &spec.services {
         lines.push(match rt.status(&w.name) {
             Ok(s) => format!(
-                "{} {} pid={} current={} previous={}",
+                "{} {} tier={} pid={} current={} previous={}",
                 w.name,
                 format!("{:?}", s.health).to_ascii_lowercase(),
+                s.tier.map(|t| t.as_str()).unwrap_or("-"),
                 s.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
                 s.current
                     .map(|d| d.to_string())
@@ -1567,8 +1594,8 @@ mod tests {
                 & 0o777,
             0o600
         );
-        log_run(&spec, "deployed", &["web".into()], None);
-        log_run(&spec, "failed", &["web".into()], Some("boom"));
+        log_run(&spec, Tier::Root, "deployed", &["web".into()], None);
+        log_run(&spec, Tier::Root, "failed", &["web".into()], Some("boom"));
         let log = fs::read_to_string(dir.join("deploy/deployments.jsonl")).unwrap();
         let lines: Vec<Value> = log
             .lines()
