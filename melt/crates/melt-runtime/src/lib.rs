@@ -11,7 +11,9 @@
 mod cgroup;
 mod error;
 mod health;
+mod landlock;
 mod launch;
+mod plain;
 mod reference;
 mod registry;
 mod seccomp;
@@ -22,6 +24,7 @@ mod store;
 mod sys;
 mod testrt;
 mod unpack;
+mod unpriv;
 mod users;
 
 pub mod testmail;
@@ -34,3 +37,4 @@ pub use reference::{Digest, ImageRef, RefError};
 pub use registry::{Registry, Trust};
 pub use service::{Deployed, GcReport, Runtime, RuntimeConfig, ServiceSpec, ServiceStatus};
 pub use store::{ImageStore, ResolvedImage};
+pub use unpriv::{Tier, TIER_CAP};

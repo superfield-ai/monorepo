@@ -1,9 +1,9 @@
 //! Telemetry storage and export against real Postgres.
 
 use melt_core::{Config, Redacted};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use melt_telemetry::exporter::{Exporter, ExporterConfig, DISABLE_KEY};
 use melt_telemetry::model::{LogRow, Row, SpanRow};
 use melt_telemetry::store::{apply, Store};
@@ -11,20 +11,20 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 
-fn setup() -> TestPg {
-    let pg = start();
-    let roles = default_roles()
+fn setup() -> Scope {
+    let pg = shared().scope();
+    let roles = default_roles_for(&pg.suffix)
         .into_iter()
         .map(|r| (r, Redacted::new("pw".to_string())))
         .collect();
@@ -33,16 +33,19 @@ fn setup() -> TestPg {
         roles,
     })
     .unwrap();
-    apply(&mut admin(&pg), "app_rw").unwrap();
+    apply(&mut admin(&pg), &pg.name("app_rw")).unwrap();
     pg
 }
 
-fn admin(pg: &TestPg) -> Connection {
-    Connection::connect(&opts(pg, USER, &pg.password, "superfield_app")).unwrap()
+fn admin(pg: &Scope) -> Connection {
+    Connection::connect(&opts(pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap()
 }
 
-fn store(pg: &TestPg) -> Store {
-    Store::new(Pool::new(opts(pg, "app_rw", "pw", "superfield_app"), 2))
+fn store(pg: &Scope) -> Store {
+    Store::new(Pool::new(
+        opts(pg, &pg.name("app_rw"), "pw", &pg.name("superfield_app")),
+        2,
+    ))
 }
 
 fn span(n: u64) -> SpanRow {
@@ -75,7 +78,7 @@ fn log(n: u64) -> LogRow {
     }
 }
 
-fn count(pg: &TestPg, table: &str) -> i64 {
+fn count(pg: &Scope, table: &str) -> i64 {
     admin(pg)
         .query(&format!("select count(*)::text from episodes.{table}"), &[])
         .unwrap()
@@ -212,9 +215,15 @@ fn indexes_and_the_app_role_boundary() {
         assert!(idx.contains(needed), "missing {needed}: {idx}");
     }
     // Re-applying is a no-op.
-    apply(&mut admin(&pg), "app_rw").unwrap();
+    apply(&mut admin(&pg), &pg.name("app_rw")).unwrap();
     // The app role reads, writes, and deletes telemetry but cannot change the schema.
-    let mut app = Connection::connect(&opts(&pg, "app_rw", "pw", "superfield_app")).unwrap();
+    let mut app = Connection::connect(&opts(
+        &pg,
+        &pg.name("app_rw"),
+        "pw",
+        &pg.name("superfield_app"),
+    ))
+    .unwrap();
     store(&pg).write(&[Row::Span(span(3))]).unwrap();
     assert_eq!(
         app.query("select count(*)::text from episodes.spans", &[])
@@ -335,7 +344,10 @@ fn failed_writes_keep_the_rows_and_a_later_flush_delivers_them() {
     );
     // Break writes the way a real outage would: the app role loses INSERT.
     admin(&pg)
-        .batch_execute("revoke insert on episodes.spans from app_rw")
+        .batch_execute(&format!(
+            "revoke insert on episodes.spans from {}",
+            pg.name("app_rw")
+        ))
         .unwrap();
     for n in 1..=4 {
         ex.submit(Row::Span(span(n)));
@@ -345,7 +357,10 @@ fn failed_writes_keep_the_rows_and_a_later_flush_delivers_them() {
     assert_eq!(ex.stats().dropped, 0, "failed rows are kept, not dropped");
     // Restore and confirm every row arrives, once.
     admin(&pg)
-        .batch_execute("grant insert on episodes.spans to app_rw")
+        .batch_execute(&format!(
+            "grant insert on episodes.spans to {}",
+            pg.name("app_rw")
+        ))
         .unwrap();
     wait_for("the retry to land", || count(&pg, "spans") == 4);
     assert!(ex.flush(Duration::from_secs(20)));

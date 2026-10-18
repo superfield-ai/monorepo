@@ -8,7 +8,6 @@ mod common;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
 
 use common::browser::{call, Browser};
 use common::ccsd::Ccsd;
@@ -29,6 +28,10 @@ fn platform(pg: &TestPg) -> Command {
         .env("PLATFORM_DB_USER", USER)
         .env("PLATFORM_DB_PASSWORD", &pg.password)
         .env("PLATFORM_DB_NAME", DB)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
         .env_remove("PLATFORM_PUBLIC_ORIGIN")
         .stderr(Stdio::null());
     cmd
@@ -119,7 +122,7 @@ fn only_the_paired_browser_with_a_proven_key_opens_the_billing_page() {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     })
     .unwrap();
     db.batch_execute(&format!(
@@ -349,7 +352,7 @@ fn every_agent_in_a_tenant_opens_the_tenants_one_billing_page() {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     })
     .unwrap();
     let tenant = db

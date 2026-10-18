@@ -1,25 +1,24 @@
 //! Layer two against real Postgres, then used as the app role.
 
 use melt_core::Redacted;
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_data::schema::apply_app;
 use melt_pg::{ConnectOptions, Connection};
-use melt_runtime::testpg::{TestPg, DATABASE, USER};
-use std::time::Duration;
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 
-fn setup(pg: &TestPg) -> (Connection, Connection) {
-    let roles = default_roles()
+fn setup(pg: &Scope) -> (Connection, Connection) {
+    let roles = default_roles_for(&pg.suffix)
         .into_iter()
         .map(|r| (r, Redacted::new("pw".to_string())))
         .collect();
@@ -28,15 +27,22 @@ fn setup(pg: &TestPg) -> (Connection, Connection) {
         roles,
     })
     .unwrap();
-    let mut admin = Connection::connect(&opts(pg, USER, &pg.password, "superfield_app")).unwrap();
+    let mut admin =
+        Connection::connect(&opts(pg, USER, &pg.password, &pg.name("superfield_app"))).unwrap();
     apply_app(&mut admin).unwrap();
-    let app = Connection::connect(&opts(pg, "app_rw", "pw", "superfield_app")).unwrap();
+    let app = Connection::connect(&opts(
+        pg,
+        &pg.name("app_rw"),
+        "pw",
+        &pg.name("superfield_app"),
+    ))
+    .unwrap();
     (admin, app)
 }
 
 #[test]
 fn graph_tables_work_for_the_app_role_and_rerun_is_safe() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let (mut admin, mut app) = setup(&pg);
     apply_app(&mut admin).expect("second apply is a no-op");
 
@@ -146,11 +152,11 @@ fn graph_tables_work_for_the_app_role_and_rerun_is_safe() {
 
 #[test]
 fn other_roles_cannot_touch_the_graph() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let _ = setup(&pg);
     // analytics_w and audit_w cannot even connect to the app database.
-    for (u, _) in [("analytics_w", ()), ("audit_w", ())] {
-        let e = Connection::connect(&opts(&pg, u, "pw", "superfield_app"))
+    for u in [pg.name("analytics_w"), pg.name("audit_w")] {
+        let e = Connection::connect(&opts(&pg, &u, "pw", &pg.name("superfield_app")))
             .err()
             .unwrap();
         assert_eq!(e.sqlstate(), Some("42501"), "{u}");

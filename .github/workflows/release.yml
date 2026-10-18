@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 60
     container:
       # The same Rust toolchain as ci/Dockerfile. It ships a C linker and sha256sum.
-      image: rust:1.98
+      image: rust:1.98@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546
     defaults:
       run:
         shell: bash

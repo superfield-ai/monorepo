@@ -147,10 +147,18 @@ fn system_roots() -> std::result::Result<Vec<u8>, String> {
 /// by digest when it is not. Returns the digest.
 pub(crate) fn image(reference: &str) -> std::result::Result<Digest, String> {
     let shared = shared()?;
+    pull(shared.rt.store(), reference)
+}
+
+/// Make sure the image is in `store`, pulling it by digest when it is not. Used by the root path (the runtime's
+/// store) and the unprivileged path (`plain`, a store in the user's cache).
+pub(crate) fn pull(
+    store: &crate::store::ImageStore,
+    reference: &str,
+) -> std::result::Result<Digest, String> {
     let r = ImageRef::parse(reference).map_err(|e| format!("{reference}: {e}"))?;
     let digest = r.digest().clone();
     let _one_pull_at_a_time = PULL.lock().unwrap_or_else(|p| p.into_inner());
-    let store = shared.rt.store();
     if store.resolve(&digest).is_ok() {
         return Ok(digest);
     }

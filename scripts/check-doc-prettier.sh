@@ -22,6 +22,10 @@
 #   Run as a step in .github/workflows/doc-conformance.yml, which has NO paths
 #   filter and therefore executes on markdown-only PRs.
 #
+# PRETTIER
+#   The pinned prettier on PATH (scripts/pinned-prettier.sh, ci/prettier.version).
+#   The CI job has no egress, so this script never downloads prettier.
+#
 # USAGE
 #   scripts/check-doc-prettier.sh
 #   Exits 0 when all checked markdown is formatted; non-zero otherwise.
@@ -35,9 +39,12 @@ else
 fi
 cd "$ROOT"
 
+source scripts/pinned-prettier.sh
+require_pinned_prettier
+
 # Quoted globs are passed to Prettier so it resolves them (and so a zero-match
 # glob fails loudly instead of being silently skipped).
-bunx prettier --check \
+prettier --check \
   '*.md' \
   '.agents/*.md' \
   'docs/**/*.md' \
