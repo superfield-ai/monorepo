@@ -1397,6 +1397,8 @@ mod empty_sha_tests;
 #[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]
+mod oci_registry_tests;
+#[cfg(test)]
 mod release_tests;
 #[cfg(test)]
 mod revocation_tests;
