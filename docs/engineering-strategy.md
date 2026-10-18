@@ -236,7 +236,7 @@ Rules that keep the loop honest:
 
 Decided by the owner on 9 October 2026: CI runs Docker in Docker. The forgectl CI command is `bash scripts/ci-gates.sh ci`, set by `ci-switch-to-ci-mode`. It landed in two steps, because forgectl reads the CI definition from trunk ("Config on trunk first" in section 5). `ci-runs-integration-tests` put the `nested_containers` capability, the `ci-images` cache, the Docker-in-Docker image, and the `ci` mode on trunk. `ci-switch-to-ci-mode` then switched the command from `fast` to `ci`.
 
-`scripts/ci-gates.sh fast` runs lints, doc checks, formatting, clippy, and `cargo check`. It also runs the self-tests of its own check scripts, and `tests/install-selftest.sh` for `install.sh`. It runs no cargo test. CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only, so they cover no test at all. Integration tests then ran only on the developer's host.
+`scripts/ci-gates.sh fast` runs lints, doc checks, formatting, clippy, and `cargo check`. It also runs the self-tests of its own check scripts, and `tests/install-selftest.sh` for `install.sh`. It runs no cargo test. It also runs the dependency audit gate, described below. CI passes recorded before `ci-switch-to-ci-mode` ran `fast` only, so they cover no test at all. Integration tests then ran only on the developer's host.
 
 The `ci` command runs everything `fast` runs, then:
 
@@ -246,6 +246,15 @@ The `ci` command runs everything `fast` runs, then:
 - nexum's database tests, through `ci/nexum-db-tests.sh`, until the owner decision of 18 October 2026 takes them out ("What CI does not cover" below). It builds a pgvector database from the master seed and runs `cargo test -p nexum -- --include-ignored` with `NEXUM_REQUIRE_DB=1`, so a missing database fails. It first installs the governed embedding weights into `NEXUM_MODEL_DIR` with `scripts/fetch-embed-weights.sh`, which checks them against `models/embedding.sha256`. CI keeps that directory in the `embed-weights` cache, so only the first run fetches. No nexum test is skipped.
 - `platform/tests/git_roundtrip.sh`.
 - A test report. `ci/write-test-report.py` sums cargo's per-binary summaries and writes `{"collected": N, "executed": M}` to `FORGECTL_CI_REPORT`, so forgectl records test counts on the CI result. An `#[ignore]`d test counts as collected, never as executed.
+
+The dependency audit gate is `scripts/check-cargo-audit.py`, added by `monorepo-cargo-audit-gate`. It runs `cargo audit` on `Cargo.lock` with `--deny warnings`, so an advisory, an unmaintained crate, or an unsound crate fails it. It reads only the lockfile and needs no compile, so it runs in `fast`, and so in `ci` and `docs` too. The lane has no egress, so it never downloads:
+
+- `ci/Dockerfile` installs cargo-audit at the version `ci/cargo-audit.version` pins. It checks out the RustSec advisory database at the commit `ci/advisory-db.rev` pins, into `/opt/rustsec-advisory-db`. Both happen at image build time.
+- The gate runs `cargo audit --no-fetch --no-yanked`. It refuses by name a missing cargo-audit, one at another version, a missing database, one at another commit, and one whose pinned commit is more than 30 days old. A stale database is fixed by moving `ci/advisory-db.rev` to a current commit. The yanked check is off, because it needs the live crates.io index.
+- `ci/cargo-audit-ignore.toml` lists the accepted advisories. Each entry names the advisory, the crate, a reason, and a `review_by` date at most 180 days away. The gate fails on the day after an entry's review date. It also fails on an entry that matches no finding, so a fixed advisory leaves the list.
+- On a developer host the gate reads the database from `CARGO_AUDIT_DB`, or `~/.cache/superfield/rustsec-advisory-db`. The script's header gives the commands that install both pins.
+
+The first run, on 18 October 2026, removed `sqlx-mysql`, `sqlx-sqlite`, and `rsa` from `Cargo.lock`. Nothing here used MySQL, and sqlx's `mysql` feature was never on. sqlx's weak features `uuid`, `chrono`, `json`, `migrate`, and `any` still wrote those crates into the lockfile (rust-lang/cargo#10801). The workspace now turns off sqlx's default features and takes the Postgres column types from `sqlx-postgres`. It also bumped `anyhow` to 1.0.104 and `event-listener` to 5.4.2, the fixed versions. Six entries remain on the ignore list: three `zip` advisories under candle-core, and the unmaintained `bincode`, `paste`, and `ttf-parser`.
 
 How the run gets what the tests need:
 
@@ -283,7 +292,7 @@ The docs profile is the `ci.profiles` entry named `docs` in `.forgectl.yaml`. It
 
 The docs profile runs `bash scripts/ci-gates.sh docs`:
 
-- Every file check that `fast` runs, each with its selftest. These are product dependency boundaries, licensing, no run-time downloads, coverage truth, prettier on Markdown at the version `ci/prettier.version` pins, doc conformance, the CCSD design findings, Melt doc authority, and the seccomp profile.
+- Every file check that `fast` runs, each with its selftest. These are product dependency boundaries, licensing, no run-time downloads, the dependency audit, coverage truth, prettier on Markdown at the version `ci/prettier.version` pins, doc conformance, the CCSD design findings, Melt doc authority, and the seccomp profile.
 - `melt check`.
 - The tests whose code embeds a document with `include_str!`. `cargo test -p melt-cli` covers Melt's conformance ledger and its pull request template. Platform's vendor guard covers `platform/docs/billing.md`. The step fails when the set of Rust files that embed a document changes. A new reader must be added to the docs mode first.
 - A test report. `ci/write-test-report.py --checks N` adds the N checks the mode ran to the cargo test counts. Each check counts as collected and as executed. The first local run, on 10 October 2026, counted 18 checks and 70 tests. It reported 88 collected and 88 executed.
