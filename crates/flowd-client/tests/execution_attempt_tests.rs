@@ -41,7 +41,10 @@ fn make_client_config(port: u16, installation: &str, token: BearerToken) -> Flow
         ca_cert_pem: Some(ca_pem),
         tls_domain: Some("localhost".to_string()),
         bearer_token: Some(token),
-        request_timeout: Duration::from_secs(10),
+        // `flowd-client-tests-deadline-under-load`: a behaviour test's
+        // deadline, generous so host load cannot fail a correct run; the
+        // bound itself is proven in client_migration_tests.rs.
+        request_timeout: Duration::from_secs(120),
         stream_idle_timeout: Duration::from_secs(60),
         tls_config: None,
     }
