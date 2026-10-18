@@ -1,4 +1,6 @@
-FROM rust:1.98
+# rust:1.98, pinned by digest. forgectl refuses a CI image whose base can move under a verdict
+# (ctl docs/technical/ci-sandbox-backends.md).
+FROM rust:1.98@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546
 
 # The sandbox runs as the invoking host user's numeric uid. Give tools a
 # passwd entry through nss_wrapper instead of baking in one host's ids.
