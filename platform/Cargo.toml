@@ -23,6 +23,8 @@ gix-packetline = "0.21.4"
 hex = "0.4"
 http = "1"
 http-body-util = { version = "0.1", features = ["channel"] }
+# The worker asks the kernel to kill git-http-backend when the worker dies (`worker.rs`).
+libc = "0.2"
 melt-auth = { path = "../melt/crates/melt-auth" }
 melt-core = { path = "../melt/crates/melt-core" }
 melt-cred = { path = "../melt/crates/melt-cred" }
@@ -44,7 +46,6 @@ uuid = { version = "1.26.1", features = ["v4"] }
 [dev-dependencies]
 # The deploy test builds a Platform OCI image layout the way melt-runtime's launcher tests build theirs.
 flate2 = "1"
-libc = "0.2"
 tar = "0.4"
 # The pkt-line encoder, so unit tests build Git requests and reports.
 gix-packetline = { version = "0.21.4", features = ["blocking-io"] }

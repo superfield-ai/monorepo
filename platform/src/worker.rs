@@ -739,6 +739,7 @@ async fn run_backend(
     if !git_protocol.is_empty() {
         cmd.env("GIT_PROTOCOL", git_protocol);
     }
+    die_with_worker(&mut cmd);
     let Ok(mut child) = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -877,6 +878,35 @@ async fn drain_and_reap(
     let _ = feeder.await;
     let _ = reaper.await;
 }
+
+/// The kernel kills `git-http-backend` when the worker dies, however it dies.
+///
+/// The feeder stops a backend whose request breaks, and `kill_on_drop` stops it when the worker shuts down.
+/// Neither runs when the worker is killed outright. The backend's stdin then ends. With a `CONTENT_LENGTH`,
+/// Git 2.43's `git-http-backend` never checks for that end: it loops on empty reads at full CPU, forever,
+/// under init. `PR_SET_PDEATHSIG` closes that gap. It fires when the thread that spawned the backend exits.
+/// That is a runtime thread, which lives as long as the worker. Git's own children, such as `receive-pack`,
+/// do not inherit it. A push whose request is whole still finishes its ref update.
+#[cfg(target_os = "linux")]
+fn die_with_worker(cmd: &mut Command) {
+    let worker = std::process::id();
+    // SAFETY: the hook makes only async-signal-safe system calls, prctl and getppid, and allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The worker may have died before the signal was armed. Then the backend must not run.
+            if libc::getppid() as u32 != worker {
+                return Err(std::io::Error::other("the worker is gone"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn die_with_worker(_cmd: &mut Command) {}
 
 /// A push holds its owner's lock while it runs, with the room left under the size caps. `Ok(None)` for a
 /// request that is not a push. A push, or the advertisement that starts one, is refused once no room is

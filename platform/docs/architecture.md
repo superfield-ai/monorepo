@@ -169,12 +169,15 @@ This is the guarantee of the `platform-git-interrupted-push` feature. A connecti
 2. **A fetch changes nothing on the server.** `upload-pack` only reads the repository.
 3. **The edge reports a broken request as broken.** When the client's request body fails, the edge resets the QUIC stream. It never ends the stream as if the body were whole.
 4. **The worker stops Git on a broken request.** The request stream may fail, or end short of its `Content-Length`. The worker then stops `git-http-backend` at once. Without this step, `git-http-backend` spins on the missing bytes and never exits.
+   The worker may also die in the middle of a request, killed outright with no chance to clean up. The kernel then kills `git-http-backend` with it (`PR_SET_PDEATHSIG`). Without this, Git 2.43's `git-http-backend` sees its input end short of the `Content-Length`. It spins at full CPU, forever, as an orphan. Git's own children, such as `receive-pack`, are not killed this way. A push whose request is whole still finishes.
 5. **The worker lets Git finish once the request is whole.** The edge may stop reading the answer. The worker then reads the rest of Git's output and drops it. Git exits on its own. It is never killed in the middle of a ref update. Without this step, a fetch whose client left kept `pack-objects` blocked forever.
 6. **A retry works.** No lock file is left behind. After a QUIC partition, the edge opens a new connection to the worker. After the edge dies, a new server on the same data directory serves the same repositories.
 
 One limit remains. A crash of the host, or of `receive-pack` itself, is not a dropped connection. Without `--atomic`, Git updates each ref in its own transaction. Such a crash during the updates can leave some refs moved. A client that needs every ref or none across a crash pushes with `git push --atomic`.
 
 `tests/git_interrupted.rs` proves the guarantee with real `git`, the real edge, and the real worker. It breaks pushes and fetches at many byte offsets in each of the three places.
+
+Each server in that test runs in its own process group. The test kills the group on every exit path, a panic included, and asserts that no `git-http-backend` survives. A test killed from outside takes its server with it.
 
 ## Repository backup and restore
 

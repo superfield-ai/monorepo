@@ -194,9 +194,12 @@ SHARP=target/debug/sharp bash crates/sharp/tests/confound/run.sh --keep 04-renam
 ## Developing
 
 ```sh
-cargo test -p sharp                      # unit tests and the tool-free integration tests
-cargo test -p sharp -- --ignored         # tests that need cargo and rust-analyzer on PATH
+rustup component add rust-analyzer                         # once: the merge and scenario tests run it
+(cd crates/sharp/ts-bridge && bun install --frozen-lockfile) # once: the bridge's pinned typescript
+cargo test -p sharp                      # every test, none ignored
 cargo build -p sharp --features postgres # the legacy Postgres modules sf-cli and sf-loop link
 ```
+
+No test is ignored or skipped for a missing tool. A test that needs `cargo`, `rust-analyzer`, or `bun` with the bridge's `typescript` package checks for it first and fails by the tool's name. Install bun at the version [`ci/bun.version`](../../ci/bun.version) pins. The CI image (`ci/Dockerfile`) installs all of them at build time and sets `NODE_PATH` to its copy of `typescript`. The Postgres tests in `tests/postgres.rs` build only with `--features postgres` and stay ignored until `sharp-retire-postgres-modules` in the plan removes them.
 
 `gitlib.rs` is the one module that talks to gitoxide. Every other module goes through it. `grep -rn 'Command::new' src` must list only clap's builder, the gate command, the hooks, `cargo check`, and the language servers. Sharp never starts `git`.
