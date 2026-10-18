@@ -127,12 +127,13 @@ fn check_treats_dirty_and_missing_as_stale() {
 }
 
 #[test]
-fn agents_md_says_when_to_promote_workctl_and_flowd() {
+fn agents_md_says_how_to_install_and_restart_flowd() {
     let a = read("AGENTS.md");
     assert!(a.contains("cargo release-all"));
     assert!(a.contains("scripts/check-release.sh"));
+    assert!(a.contains("scripts/install-release.sh"));
     assert!(a.contains("workctl") && a.contains("flowd"));
-    assert!(a.contains("### Promoting workctl and flowd"));
+    assert!(a.contains("### Restarting flowd"));
 }
 
 #[test]

@@ -25,12 +25,14 @@ the worker to treat a present CI output as a retry.
 
 ## Register it locally
 
-From the repository root, against the plan store this checkout uses:
+From the repository root, against the plan store this checkout uses. Every
+command here is the installed binary on `PATH`, never a build under
+`target/` (`AGENTS.md`, "Which binary drives the work"):
 
 ```sh
-./target/release/workctl flow register monorepo-development \
+workctl flow register monorepo-development \
   --file flows/monorepo-development.yaml
-./target/release/workctl flow show monorepo-development
+workctl flow show monorepo-development
 ```
 
 Registration is a plan-store commit like any other mutation. Re-register after
@@ -44,7 +46,7 @@ nothing, starts no execution and spawns no agent, so it is safe against the
 real plan store:
 
 ```sh
-./target/release/workctl work --dry-run --no-worktree \
+workctl work --dry-run --no-worktree \
   --vendor claude --flow monorepo-development \
   --feature <feature-id>
 ```
@@ -59,7 +61,7 @@ literal braces.
 One feature, one attempt, then let forgectl observe git and CI:
 
 ```sh
-FORGECTL_AGENT=<name> ./target/release/workctl work \
+FORGECTL_AGENT=<name> workctl work \
   --vendor claude --flow monorepo-development \
   --feature <feature-id> --sync --timeout 1800 --max-steps 25
 ```
@@ -73,7 +75,7 @@ The agent sandbox does not carry the host Rust toolchain, so the worker's
 own checks are best effort and it is told to say which ones it could not
 run. The gates that count are the host's.
 
-## Host gates and promotion
+## Host gates and release
 
 After a worker commits, the operator runs the three gates from `AGENTS.md`
 directly on the host, in the feature worktree:
@@ -87,41 +89,35 @@ env -u FORGECTL_AGENT cargo fmt --all -- --check
 Then record what git and CI say, check readiness and merge:
 
 ```sh
-FORGECTL_AGENT=<name> ./target/release/forgectl sync-all <feature-id>
-./target/release/forgectl check-merge-ready <feature-id>
-FORGECTL_AGENT=<name> ./target/release/forgectl merge-feature <feature-id>
+FORGECTL_AGENT=<name> forgectl sync-all <feature-id>
+forgectl check-merge-ready <feature-id>
+FORGECTL_AGENT=<name> forgectl merge-feature <feature-id>
 ```
 
-After a merge that touched Rust, promote the dogfood binaries and confirm
-they match trunk:
-
-```sh
-cargo release-all
-scripts/check-release.sh
-```
-
-If that merge completed a plan group, `merge-feature` prints a `release:`
+A merge does not change the installed binaries. They move only with a
+release. If that merge completed a plan group, `merge-feature` prints a `release:`
 line naming the group and the tag command; `show-plan` keeps listing it
 under `RELEASE DUE` until the tag exists on trunk. That merge is a release,
-and a release is five steps in this order (`AGENTS.md`, "The release
+and a release is six steps in this order (`AGENTS.md`, "The release
 cycle"): bump every crate manifest's `version` and commit it on trunk,
-promote, restart flowd, tag, push.
+build, install, restart flowd, tag, push.
 
 ```sh
 # 1. bump: edit every `version = "..."` under crates/, workctl/ and the root
 #    Cargo.toml together, then refresh the lockfile and commit
 cargo metadata --format-version 1 --offline >/dev/null
 git commit -am "Bump every workspace crate to <version>"
-# 2. promote and 3. restart the executor
-cargo release-all && scripts/check-release.sh
+# 2. build, 3. install, 4. restart the executor
+cargo release-all && cargo release-rustc-cache && scripts/check-release.sh
+scripts/install-release.sh
 systemctl --user restart flowd
-# 4. tag: the group on its last branch head, trunk on the bump commit
-./target/release/forgectl release-tag <group> <YYYY.MM.DD> --sha <commit>
+# 5. tag: the group on its last branch head, trunk on the bump commit
+forgectl release-tag <group> <YYYY.MM.DD> --sha <commit>
 # or, on a node whose flowd withholds the push credential:
 git tag -a <group>/v<YYYY.MM.DD> <commit> -m "<group>: <YYYY.MM.DD>"
 git tag -a v<version> -m "forgectl, workctl, flowd <version>"
-# 5. push
-./target/release/forgectl backup
+# 6. push
+forgectl backup
 git push origin v<version>
 ```
 
