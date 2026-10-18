@@ -634,12 +634,12 @@ fn a_service_starts_another_program_of_its_image_with_the_images_loader_and_libr
     let host = Host::new("exec");
     let (digest, layers) = host.add(&dynamic_image(&host));
     let port = free_port();
-    host.rt().deploy(&spec("hello", &digest, port)).unwrap();
-    let tree = host.container_dir("hello").join("root");
+    host.rt().deploy(&spec("exec-hello", &digest, port)).unwrap();
+    let tree = host.container_dir("exec-hello").join("root");
     let in_tree = |p: &str| p.starts_with(&format!("{}/", tree.display()));
 
     // A second dynamic program, found through PATH, as Platform runs `git`.
-    let r = host.get("hello", port, "/spawn/helper");
+    let r = host.get("exec-hello", port, "/spawn/helper");
     assert!(r.starts_with("exit=0\n"), "spawn helper: {r}");
     assert_eq!(report_field(&r, "argv0"), "helper", "{r}");
     assert_eq!(
@@ -653,13 +653,13 @@ fn a_service_starts_another_program_of_its_image_with_the_images_loader_and_libr
     }
 
     // The program's own path starts it again the same way, as Platform starts its worker.
-    let r = host.get("hello", port, "/spawn-self");
+    let r = host.get("exec-hello", port, "/spawn-self");
     assert!(r.starts_with("exit=0\n"), "spawn current_exe: {r}");
     assert_eq!(Path::new(report_field(&r, "exe")), tree.join("bin/hello"));
     assert!(in_tree(report_field(&r, "libc")), "{r}");
 
     // A script runs under the image's shell, which starts an image program in turn.
-    let r = host.get("hello", port, "/spawn/script.sh");
+    let r = host.get("exec-hello", port, "/spawn/script.sh");
     assert!(r.starts_with("exit=0\n"), "spawn script.sh: {r}");
     assert!(in_tree(report_field(&r, "libc")), "{r}");
     assert_eq!(Path::new(report_field(&r, "exe")), tree.join("bin/helper"));
@@ -708,24 +708,24 @@ fn an_image_whose_user_is_not_root_runs_without_weak_isolation() {
     image.user = "app".into();
     let (digest, _) = host.add(&image);
     let port = free_port();
-    let mut s = spec("hello", &digest, port);
+    let mut s = spec("exec-hello", &digest, port);
     s.weak_isolation_ok = false;
     s.network = melt_runtime::Network::Host;
     host.rt().deploy(&s).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(host.rt().status("hello").unwrap().health, Health::Healthy);
+    assert_eq!(host.rt().status("exec-hello").unwrap().health, Health::Healthy);
     // It runs as the invoking user: the tier never assumes root.
-    let info = host.get("hello", port, "/info");
+    let info = host.get("exec-hello", port, "/info");
     // SAFETY: getuid takes no arguments.
     assert_eq!(
         info.lines().find_map(|l| l.strip_prefix("uid=")),
         Some(unsafe { libc::getuid() }.to_string().as_str())
     );
     // A numeric user, as `USER 1000:1000` writes it, runs the same.
-    host.rt().stop("hello").unwrap();
+    host.rt().stop("exec-hello").unwrap();
     let mut image = hello_image("b");
     image.user = "1000:1000".into();
     let (digest, _) = host.add(&image);
-    let mut s = spec("hello", &digest, free_port());
+    let mut s = spec("exec-hello", &digest, free_port());
     s.weak_isolation_ok = false;
     s.network = melt_runtime::Network::Host;
     host.rt().deploy(&s).unwrap_or_else(|e| panic!("{e}"));
