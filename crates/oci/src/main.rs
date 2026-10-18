@@ -22,7 +22,11 @@ fn main() {
                 Err(e) => fail(&e),
             },
             ("--version", _) => {
-                println!("forge-oci-serve {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "forge-oci-serve {} ({}) · by superfield.co",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("FORGE_GIT_COMMIT")
+                );
                 return;
             }
             (other, _) => fail(&format!("unknown or incomplete argument {other}")),

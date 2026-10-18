@@ -29,6 +29,10 @@ pub struct OciRegistryNodeConfig {
     /// The platform an index's child is chosen for. Default `linux/amd64`.
     #[serde(default = "default_platform")]
     pub platform: String,
+    /// The static `forge-oci-serve` a run's registry container runs. Unset:
+    /// the one installed next to flowd (`scripts/install-release.sh`).
+    #[serde(default)]
+    pub server: Option<PathBuf>,
 }
 
 fn default_listen() -> String {
@@ -133,6 +137,7 @@ mod tests {
             images: [("postgres:16".to_string(), pinned())].into(),
             listen: default_listen(),
             platform: default_platform(),
+            server: None,
         };
         assert!(c.validate().is_ok());
         c.images
@@ -174,6 +179,7 @@ mod tests {
             .into(),
             listen: "127.0.0.1:0".into(),
             platform: default_platform(),
+            server: None,
         };
         let store = Store::new(&root);
         let lines = fill_all(&config, &store);

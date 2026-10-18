@@ -212,3 +212,145 @@ fn a_killed_docker_api_job_leaves_nothing_behind() {
         "teardown runs however the job exits"
     );
 }
+
+/// `ci-node-oci-registry`: a static `forge-oci-serve`, built the way
+/// `cargo release-rustc-cache` builds it, in a target directory of its own.
+fn static_oci_server() -> std::path::PathBuf {
+    static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let target = root.join("target/oci-static-flowd-tests");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = Command::new(cargo)
+            .current_dir(&root)
+            .args(["build", "--locked", "--offline", "-p", "forge-oci"])
+            .args(["--target", "x86_64-unknown-linux-gnu", "--config"])
+            .arg("target.x86_64-unknown-linux-gnu.rustflags=['-C', 'target-feature=+crt-static']")
+            .arg("--target-dir")
+            .arg(&target)
+            .env_remove("RUSTC_WRAPPER")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        target.join("x86_64-unknown-linux-gnu/debug/forge-oci-serve")
+    })
+    .clone()
+}
+
+/// A tiny image in a store: an index naming one amd64 manifest, its config
+/// and one layer. Returns (index, layer).
+fn stock(store: &forge_oci::Store) -> (forge_oci::Digest, forge_oci::Digest) {
+    use forge_oci::Digest;
+    let put = |bytes: &[u8]| {
+        let d = Digest::of(bytes);
+        store.put_verified(&d, bytes).unwrap();
+        d
+    };
+    let config = put(b"{\"architecture\":\"amd64\",\"os\":\"linux\"}");
+    let layer = put(b"layer bytes for the registry e2e");
+    let manifest = put(
+        serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config.as_str(), "size": 1},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": layer.as_str(), "size": 1}],
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let index = put(
+        serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": manifest.as_str(), "size": 1, "platform": {"os": "linux", "architecture": "amd64"}}],
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    (index, layer)
+}
+
+/// The run's registry, from a job with no egress: by digest under the pinned
+/// path it is served and verifies; by tag, under another path, a write, or
+/// any other host, it is not. `tamper` corrupts the stored layer first.
+fn registry_run(tag: &str, tamper: bool) -> (Option<i32>, String, String) {
+    let (f, roots, mut grants, mut request) = fixture(tag);
+    let store = forge_oci::Store::new(&crate::oci_registry::store_root(&roots.cache_root));
+    let (index, layer) = stock(&store);
+    if tamper {
+        std::fs::write(store.path_of(&layer), b"tampered").unwrap();
+    }
+    grants.oci_registry = Some(crate::oci_registry::OciRegistryNodeConfig {
+        images: [(
+            "fake:1".to_string(),
+            format!("docker.io/library/fake@{index}"),
+        )]
+        .into(),
+        server: Some(static_oci_server()),
+        ..Default::default()
+    });
+    request.commands = vec![format!(
+        "u=\"$FORGE_OCI_REGISTRY/v2/library/fake\"; t=\"$TMPDIR\"; \
+         echo endpoint=$FORGE_OCI_REGISTRY; \
+         wget -qO $t/m \"$u/manifests/{index}\" && sha256sum $t/m | grep -q {ih} && echo index-ok; \
+         wget -qO $t/b \"$u/blobs/{layer}\" && sha256sum $t/b | grep -q {lh} && echo layer-ok; \
+         wget -qO- \"$u/manifests/1\" >/dev/null 2>&1 || echo tag-refused; \
+         wget -qO- \"$FORGE_OCI_REGISTRY/v2/library/other/blobs/{layer}\" >/dev/null 2>&1 || echo name-refused; \
+         wget -qO- --post-data=x \"$u/blobs/{layer}\" >/dev/null 2>&1 || echo write-refused; \
+         wget -T 3 -qO- http://example.com >/dev/null 2>&1 || echo no-egress; \
+         true",
+        ih = index.hex(),
+        lh = layer.hex(),
+    )];
+    let me = unsafe { libc::getuid() };
+    let out = match resolve_run_step(request, &grants, &roots, me) {
+        RunStepResponse::Ran {
+            exit_code,
+            stdout,
+            stderr,
+            ..
+        } => (exit_code, stdout, stderr),
+        other => panic!("expected Ran, got {other:?}"),
+    };
+    assert_eq!(
+        objects_of(&f.run_id),
+        0,
+        "the registry container goes with the run"
+    );
+    out
+}
+
+#[test]
+fn a_job_with_no_egress_fetches_pinned_content_from_the_run_registry() {
+    if !ready() {
+        return;
+    }
+    let (code, stdout, stderr) = registry_run("reg", false);
+    assert_eq!(code, Some(0), "stdout={stdout} stderr={stderr}");
+    for want in [
+        "endpoint=http://forge-registry:5000",
+        "index-ok",
+        "layer-ok",
+        "tag-refused",
+        "name-refused",
+        "write-refused",
+        "no-egress",
+    ] {
+        assert!(stdout.contains(want), "{want}: {stdout} {stderr}");
+    }
+}
+
+/// Defeat run: the same job, with the stored layer corrupted, gets no layer.
+#[test]
+fn a_tampered_layer_never_reaches_the_job() {
+    if !ready() {
+        return;
+    }
+    let (_, stdout, stderr) = registry_run("regt", true);
+    assert!(stdout.contains("index-ok"), "{stdout} {stderr}");
+    assert!(!stdout.contains("layer-ok"), "{stdout} {stderr}");
+}

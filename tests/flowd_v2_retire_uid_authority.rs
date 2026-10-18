@@ -459,6 +459,7 @@ fn test_configuration_and_deployment_isolation() {
     // 3. validate_flowd_config
     let mut cfg = FlowdConfig {
         docker_api: Default::default(),
+        oci_registry: None,
         socket: PathBuf::from("/run/flowd.sock"),
         egress_network: "forgectl-egress".to_string(),
         cache_root: PathBuf::from("/var/cache/flowd"),

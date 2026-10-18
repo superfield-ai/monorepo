@@ -21,6 +21,7 @@ fn grants(dir: &std::path::Path) -> NodeGrants {
     std::fs::write(&path, "s3cr3t").unwrap();
     NodeGrants {
         docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: vec![],
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),

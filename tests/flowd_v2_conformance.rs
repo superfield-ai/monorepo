@@ -145,6 +145,7 @@ fn test_absence_of_superseded_security_and_operational_assumptions() {
 
     let cfg = FlowdConfig {
         docker_api: Default::default(),
+        oci_registry: None,
         socket: PathBuf::from("/run/flowd.sock"),
         egress_network: "forgectl-egress".to_string(),
         cache_root: PathBuf::from("/var/cache/flowd"),

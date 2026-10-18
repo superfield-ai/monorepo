@@ -52,6 +52,7 @@ fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
 fn node(grants: Vec<NetworkGrant>) -> NodeGrants {
     NodeGrants {
         docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: vec![CapabilityGrant {
             project: String::new(),
             capability: ContainerCapability::Network,

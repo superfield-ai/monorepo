@@ -41,10 +41,20 @@ case "$(ldd "$wrel/forge-rustc-cache" 2>&1)" in
   *"statically linked"*) ;;
   *) echo "refusing $wrel/forge-rustc-cache: it is not statically linked; build it with: cargo release-rustc-cache" >&2; exit 1 ;;
 esac
+# `ci-node-oci-registry`: forge-oci-serve is optional. flowd mounts it into a
+# run's registry container only on a node whose config has `oci_registry:`,
+# so it is installed when it was built, and must be static like the wrapper.
+extra=""
+if [ -e "$wrel/forge-oci-serve" ]; then
+  case "$(ldd "$wrel/forge-oci-serve" 2>&1)" in
+    *"statically linked"*) extra="forge-oci-serve" ;;
+    *) echo "refusing $wrel/forge-oci-serve: it is not statically linked; build it with: cargo release-rustc-cache" >&2; exit 1 ;;
+  esac
+fi
 mkdir -p "$dest"
-for bin in forgectl workctl flowd forge-rustc-cache; do
+for bin in forgectl workctl flowd forge-rustc-cache $extra; do
   src="$rel/$bin"
-  [ "$bin" = forge-rustc-cache ] && src="$wrel/$bin"
+  case "$bin" in forge-rustc-cache|forge-oci-serve) src="$wrel/$bin" ;; esac
   tmp="$(mktemp "$dest/.$bin.XXXXXX")"
   cp "$src" "$tmp"
   chmod 0755 "$tmp"

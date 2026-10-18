@@ -22,6 +22,7 @@ fn fx(source_exists: bool) -> Fx {
     }
     let grants = NodeGrants {
         docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: vec![CapabilityGrant {
             project: String::new(),
             capability: ContainerCapability::Network,

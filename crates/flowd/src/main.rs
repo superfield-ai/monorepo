@@ -674,6 +674,7 @@ fn main() -> ExitCode {
                 egress_network: c.egress_network,
                 secret_grants: c.secret_grants,
                 docker_api: c.docker_api,
+                oci_registry: c.oci_registry,
             })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");
