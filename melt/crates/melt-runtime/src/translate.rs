@@ -13,6 +13,10 @@
 //! - The supervisor reads each path argument of a stopped call. An absolute path that [`Table::translate`] maps is
 //!   written below the tracee's stack pointer, and the argument register is pointed at it. A relative path, and a
 //!   host path the tier gave the service, are left alone.
+//! - At an exec of a script whose `#!` line names an absolute image path, which the kernel would read by itself,
+//!   the supervisor starts the tree's interpreter with the script instead, with the arguments the kernel gives.
+//!
+//! [`contained_link`] makes each link of the image follow inside the tree, when the layers are merged.
 //!
 //! The supervisor never runs `exec`, so it needs no binary of its own. It runs after `fork` in a process that had
 //! other threads, so it allocates nothing: fixed buffers on its stack, and the [`Table`] built before the `fork`.
@@ -128,13 +132,26 @@ impl Table {
         }
     }
 
+    /// Whether `path` is a host path of the tier: at or under one, or one of its ancestors other than `/`. The
+    /// ancestors stay host paths because `realpath()` (Rust's `canonicalize`) runs `readlink` on each ancestor of
+    /// a path, such as `/home` and `/home/user` for the data directory.
+    fn host(&self, path: &[u8]) -> bool {
+        let mut trimmed = path;
+        while trimmed.len() > 1 && trimmed.ends_with(b"/") {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        }
+        self.pass
+            .iter()
+            .any(|p| under(path, p) || (trimmed != b"/" && under(p, trimmed)))
+    }
+
     /// The host path for `path` (no NUL), written to `out`, or `None` when the path stays as it is: a relative
     /// path, a host path of the tier, or a result too long for the kernel. Allocates nothing.
     pub(crate) fn translate(&self, path: &[u8], out: &mut [u8; PATH_MAX]) -> Option<usize> {
         if path.first() != Some(&b'/') || path.len() >= PATH_MAX {
             return None;
         }
-        if self.pass.iter().any(|p| under(path, p)) {
+        if self.host(path) {
             return None;
         }
         let mut clamped = [0u8; PATH_MAX];
@@ -144,7 +161,7 @@ impl Table {
         } else {
             path
         };
-        if self.pass.iter().any(|p| under(path, p)) {
+        if self.host(path) {
             return None;
         }
         let (prefix, rest): (&[u8], &[u8]) = match self.binds.iter().find(|(t, _)| under(path, t)) {
@@ -500,8 +517,7 @@ mod trace {
     }
 
     unsafe fn serve(table: &Table) -> ! {
-        let mut path = [0u8; PATH_MAX];
-        let mut out = [0u8; PATH_MAX];
+        let mut bufs = Buffers::new();
         loop {
             let mut status = 0;
             let pid = libc::waitpid(-1, &mut status, libc::__WALL);
@@ -518,7 +534,7 @@ mod trace {
             let sig = libc::WSTOPSIG(status);
             let mut inject = 0;
             match status >> 16 {
-                PTRACE_EVENT_SECCOMP => rewrite(pid, table, &mut path, &mut out),
+                PTRACE_EVENT_SECCOMP => rewrite(pid, table, &mut bufs),
                 PTRACE_EVENT_STOP => {
                     if matches!(
                         sig,
@@ -562,6 +578,12 @@ mod trace {
 
     /// The NUL-terminated string at `addr` in the tracee, into `buf`, if it is an absolute path that fits.
     fn read_path(pid: i32, addr: u64, buf: &mut [u8; PATH_MAX]) -> Option<usize> {
+        read_str(pid, addr, buf, true)
+    }
+
+    /// The NUL-terminated string at `addr` in the tracee, into `buf`, if it fits. With `absolute`, only a string
+    /// that starts with `/`: the first word read tells, so a relative path costs one call.
+    fn read_str(pid: i32, addr: u64, buf: &mut [u8; PATH_MAX], absolute: bool) -> Option<usize> {
         let mut n = 0;
         let mut at = addr & !7;
         let mut skip = (addr & 7) as usize;
@@ -574,7 +596,7 @@ mod trace {
                 if b == 0 {
                     return Some(n);
                 }
-                if (n == 0 && b != b'/') || n == PATH_MAX - 1 {
+                if (absolute && n == 0 && b != b'/') || n == PATH_MAX - 1 {
                     return None;
                 }
                 buf[n] = b;
@@ -608,7 +630,30 @@ mod trace {
         true
     }
 
-    fn rewrite(pid: i32, table: &Table, path: &mut [u8; PATH_MAX], out: &mut [u8; PATH_MAX]) {
+    /// The fixed buffers the supervisor works in, made once on its stack.
+    pub(super) struct Buffers {
+        path: [u8; PATH_MAX],
+        out: [u8; PATH_MAX],
+        file: [u8; PATH_MAX + 1],
+    }
+
+    impl Buffers {
+        fn new() -> Buffers {
+            Buffers {
+                path: [0; PATH_MAX],
+                out: [0; PATH_MAX],
+                file: [0; PATH_MAX + 1],
+            }
+        }
+    }
+
+    /// Write `s` with a NUL below `*scratch`, and move `*scratch` down past it. The address, or `None`.
+    fn push(pid: i32, scratch: &mut u64, s: &[u8]) -> Option<u64> {
+        *scratch -= ((s.len() / 8 + 1) * 8) as u64;
+        write_path(pid, *scratch, s).then_some(*scratch)
+    }
+
+    fn rewrite(pid: i32, table: &Table, b: &mut Buffers) {
         // SAFETY: user_regs_struct is plain integers.
         let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
         if ptrace(PTRACE_GETREGS, pid, 0, &mut regs as *mut _ as u64) != 0 {
@@ -618,30 +663,265 @@ mod trace {
         let Some((_, args)) = CALLS.iter().find(|(n, _)| *n == nr) else {
             return;
         };
+        let exec = nr == libc::SYS_execve || nr == libc::SYS_execveat;
+        let original = regs;
         let mut scratch = regs.rsp.wrapping_sub(BELOW_STACK) & !15;
         let mut changed = false;
+        // For an exec: the file the kernel will open, as a host path.
+        let mut file_len = 0;
         for &i in args.iter() {
             let ptr = arg(&regs, i);
             if ptr == 0 {
                 continue;
             }
-            let Some(n) = read_path(pid, ptr, path) else {
+            let Some(n) = read_path(pid, ptr, &mut b.path) else {
                 continue;
             };
-            let Some(m) = table.translate(&path[..n], out) else {
-                continue;
-            };
-            scratch -= ((m / 8 + 1) * 8) as u64;
-            if !write_path(pid, scratch, &out[..m]) {
-                continue;
+            match table.translate(&b.path[..n], &mut b.out) {
+                Some(m) => {
+                    let Some(at) = push(pid, &mut scratch, &b.out[..m]) else {
+                        continue;
+                    };
+                    set_arg(&mut regs, i, at);
+                    changed = true;
+                    b.file[..m].copy_from_slice(&b.out[..m]);
+                    file_len = m;
+                }
+                None => {
+                    b.file[..n].copy_from_slice(&b.path[..n]);
+                    file_len = n;
+                }
             }
-            set_arg(&mut regs, i, scratch);
-            changed = true;
+        }
+        if exec {
+            if file_len == 0 {
+                file_len = relative_exec(pid, &original, nr, b);
+            }
+            if file_len > 0
+                && script(
+                    pid,
+                    &mut regs,
+                    &original,
+                    table,
+                    nr,
+                    file_len,
+                    &mut scratch,
+                    b,
+                )
+            {
+                changed = true;
+            }
         }
         if changed {
             ptrace(PTRACE_SETREGS, pid, 0, &regs as *const _ as u64);
         }
     }
+
+    /// For an exec of a relative path, the file through `/proc/<pid>/cwd` (or the directory descriptor of
+    /// `execveat`), into `b.file`. Returns its length, or 0.
+    fn relative_exec(pid: i32, regs: &libc::user_regs_struct, nr: i64, b: &mut Buffers) -> usize {
+        let (ptr, dirfd) = if nr == libc::SYS_execve {
+            (regs.rdi, libc::AT_FDCWD)
+        } else {
+            (regs.rsi, regs.rdi as i32)
+        };
+        let Some(n) = read_str(pid, ptr, &mut b.path, false) else {
+            return 0;
+        };
+        if n == 0 || b.path[0] == b'/' {
+            return 0;
+        }
+        let mut len = 0;
+        let mut put = |s: &[u8], f: &mut [u8; PATH_MAX + 1]| {
+            if len + s.len() < PATH_MAX {
+                f[len..len + s.len()].copy_from_slice(s);
+            }
+            len += s.len();
+        };
+        let mut digits = [0u8; 12];
+        put(b"/proc/", &mut b.file);
+        put(decimal(pid as i64, &mut digits), &mut b.file);
+        if dirfd == libc::AT_FDCWD {
+            put(b"/cwd/", &mut b.file);
+        } else {
+            put(b"/fd/", &mut b.file);
+            put(decimal(dirfd as i64, &mut digits), &mut b.file);
+            put(b"/", &mut b.file);
+        }
+        put(&b.path[..n], &mut b.file);
+        if len >= PATH_MAX {
+            0
+        } else {
+            len
+        }
+    }
+
+    fn decimal(mut v: i64, buf: &mut [u8; 12]) -> &[u8] {
+        if v < 0 {
+            return b"-1";
+        }
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                return &buf[i..];
+            }
+        }
+    }
+
+    /// An exec of a script whose `#!` line names an absolute image path. The kernel reads that line itself and
+    /// would open the host's interpreter, so the call is changed to start the tree's interpreter with the script
+    /// as its argument, the way the kernel would: `argv` becomes the interpreter as written, its one optional
+    /// argument, the path the caller passed, and the caller's `argv[1..]`. Only a file the caller may execute is
+    /// treated so. Returns whether `regs` changed.
+    #[allow(clippy::too_many_arguments)]
+    fn script(
+        pid: i32,
+        regs: &mut libc::user_regs_struct,
+        original: &libc::user_regs_struct,
+        table: &Table,
+        nr: i64,
+        file_len: usize,
+        scratch: &mut u64,
+        b: &mut Buffers,
+    ) -> bool {
+        let (path_idx, argv_idx) = if nr == libc::SYS_execve {
+            (0, 1)
+        } else {
+            (1, 2)
+        };
+        b.file[file_len] = 0;
+        let name = b.file.as_ptr().cast::<libc::c_char>();
+        // SAFETY: `name` is NUL-terminated, and every buffer passed is ours and large enough.
+        let n = unsafe {
+            if libc::faccessat(libc::AT_FDCWD, name, libc::X_OK, libc::AT_EACCESS) != 0 {
+                return false;
+            }
+            let fd = libc::open(name, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY);
+            if fd < 0 {
+                return false;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            let regular =
+                libc::fstat(fd, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG;
+            let n = if regular {
+                libc::read(fd, b.path.as_mut_ptr().cast(), super::BINPRM)
+            } else {
+                -1
+            };
+            libc::close(fd);
+            n
+        };
+        if n <= 0 {
+            return false;
+        }
+        let head = &b.path[..n as usize];
+        let Some((interp, opt)) = super::shebang(head) else {
+            return false;
+        };
+        let Some(m) = table.translate(interp, &mut b.out) else {
+            return false;
+        };
+        // The caller's argv[1..], read back word by word below.
+        let old = arg(original, argv_idx);
+        let mut argc: u64 = 0;
+        if old != 0 {
+            loop {
+                let mut w: u64 = 0;
+                if ptrace(
+                    PTRACE_PEEKDATA,
+                    pid,
+                    old + 8 * argc,
+                    &mut w as *mut u64 as u64,
+                ) != 0
+                {
+                    return false;
+                }
+                if w == 0 {
+                    break;
+                }
+                argc += 1;
+                if argc > 1 << 16 {
+                    return false;
+                }
+            }
+        }
+        let Some(new_path) = push(pid, scratch, &b.out[..m]) else {
+            return false;
+        };
+        let Some(argv0) = push(pid, scratch, interp) else {
+            return false;
+        };
+        let opt_at = match opt {
+            Some(o) => match push(pid, scratch, o) {
+                Some(a) => Some(a),
+                None => return false,
+            },
+            None => None,
+        };
+        let script_at = arg(original, path_idx);
+        let entries = 2 + u64::from(opt_at.is_some()) + argc.saturating_sub(1) + 1;
+        *scratch -= 8 * entries;
+        let array = *scratch;
+        let mut at = array;
+        let mut put = |w: u64| {
+            let ok = ptrace(PTRACE_POKEDATA, pid, at, w) == 0;
+            at += 8;
+            ok
+        };
+        let mut ok = put(argv0);
+        if let Some(o) = opt_at {
+            ok &= put(o);
+        }
+        ok &= put(script_at);
+        for i in 1..argc {
+            let mut w: u64 = 0;
+            if ptrace(PTRACE_PEEKDATA, pid, old + 8 * i, &mut w as *mut u64 as u64) != 0 {
+                return false;
+            }
+            ok &= put(w);
+        }
+        ok &= put(0);
+        if !ok {
+            return false;
+        }
+        set_arg(regs, path_idx, new_path);
+        set_arg(regs, argv_idx, array);
+        true
+    }
+}
+
+/// The kernel reads this many bytes of a script for its `#!` line.
+const BINPRM: usize = 256;
+
+/// The interpreter and its one optional argument of a `#!` line, as the kernel reads them: after `#!`, blanks are
+/// skipped, the interpreter runs to the next blank, and the rest of the line, trimmed, is one argument. `None`
+/// for a file that is not a script, or a line the kernel would refuse.
+fn shebang(head: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    let rest = head.strip_prefix(b"#!")?;
+    let line = match rest.iter().position(|c| *c == b'\n') {
+        Some(end) => &rest[..end],
+        // The whole file was read, and it has no line break.
+        None if head.len() < BINPRM => rest,
+        None => return None,
+    };
+    let blank = |c: &u8| *c == b' ' || *c == b'\t';
+    let start = line.iter().position(|c| !blank(c))?;
+    let line = &line[start..];
+    let end = line.iter().position(blank).unwrap_or(line.len());
+    let (interp, tail) = line.split_at(end);
+    if interp.contains(&0) {
+        return None;
+    }
+    let tail = match tail.iter().position(|c| !blank(c)) {
+        Some(s) => &tail[s..],
+        None => &[],
+    };
+    let tail_end = tail.iter().rposition(|c| !blank(c)).map_or(0, |e| e + 1);
+    let arg = &tail[..tail_end];
+    Some((interp, (!arg.is_empty()).then_some(arg)))
 }
 
 #[cfg(test)]
@@ -705,6 +985,17 @@ mod tests {
     }
 
     #[test]
+    fn the_ancestors_of_a_host_path_stay_so_realpath_can_walk_them() {
+        for p in ["/c", "/c/", "/host"] {
+            assert_eq!(t(p), None, "{p}");
+        }
+        // Only the ancestors themselves: their other children are image paths, and so is `/`.
+        assert_eq!(t("/c/other").as_deref(), Some("/c/root/c/other"));
+        assert_eq!(t("/host/x").as_deref(), Some("/c/root/host/x"));
+        assert_eq!(t("/").as_deref(), Some("/c/root"));
+    }
+
+    #[test]
     fn binds_map_a_target_to_its_source_and_the_longest_wins() {
         assert_eq!(t("/tmp/x").as_deref(), Some("/c/tmp/x"));
         assert_eq!(t("/tmp").as_deref(), Some("/c/tmp"));
@@ -761,6 +1052,31 @@ mod tests {
             Some("../etc/passwd")
         );
         assert_eq!(link("a/b", ""), None);
+    }
+
+    #[test]
+    fn a_shebang_line_is_read_as_the_kernel_reads_it() {
+        let s = |h: &str| {
+            shebang(h.as_bytes()).map(|(i, a)| {
+                (
+                    String::from_utf8(i.to_vec()).unwrap(),
+                    a.map(|a| String::from_utf8(a.to_vec()).unwrap()),
+                )
+            })
+        };
+        assert_eq!(s("#!/bin/sh\nexec x\n"), Some(("/bin/sh".into(), None)));
+        assert_eq!(
+            s("#! /usr/bin/env  python3 -u \n"),
+            Some(("/usr/bin/env".into(), Some("python3 -u".into())))
+        );
+        assert_eq!(s("#!/bin/sh"), Some(("/bin/sh".into(), None)));
+        assert_eq!(s("#!\n"), None);
+        assert_eq!(s("\x7fELF"), None);
+        assert_eq!(
+            s(&format!("#!/{}", "a".repeat(300))),
+            None,
+            "no line break in the head"
+        );
     }
 
     #[test]

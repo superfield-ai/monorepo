@@ -16,6 +16,9 @@
 //! - `/system/<path>` and `/popen/<path>`: run `HELLO_REPORT=1 /<path>` through the C library's `system()` or
 //!   `popen()`, which start `/bin/sh`. They answer `status=<n>` and the program's output, or `error <errno>`.
 //! - `/stat-time/<n>/<path>`: `stat` the path `n` times and answer the mean nanoseconds per call.
+//! - `/hook/<path>` and `/hook-rel/<path>`: write `$TMPDIR/hook`, a `#!/bin/sh` script that runs
+//!   `HELLO_REPORT=1 /<path>`, as Platform writes its Git hook at run time, then start it by its absolute path, or as
+//!   `./hook` from `$TMPDIR`. They answer as `/spawn` does.
 //!
 //! `HELLO_REPORT=1` makes it print what it was started as and exit: `argv0=`, `exe=` (`current_exe()`), the files
 //! of the C library and the dynamic loader mapped into it (`libc=`, `loader=`, or `none` when static), and the
@@ -94,6 +97,26 @@ fn run_popen(program: &str) -> String {
     // SAFETY: f came from popen.
     let status = unsafe { pclose(f) };
     format!("status={}\n{}", status, String::from_utf8_lossy(&text))
+}
+
+/// Write a `#!/bin/sh` script that runs `program` into `$TMPDIR`, and start it.
+fn hook(program: &str, relative: bool) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = std::env::var("TMPDIR").unwrap_or_else(|_| ".".into());
+    let file = format!("{tmp}/hook");
+    let text = format!("#!/bin/sh\nHELLO_REPORT=1 {program}; exit $?\n");
+    if let Err(e) = std::fs::write(&file, text)
+        .and_then(|()| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)))
+    {
+        return format!("write {file}: {e}");
+    }
+    if relative {
+        let mut cmd = std::process::Command::new("./hook");
+        cmd.current_dir(&tmp);
+        spawn(cmd)
+    } else {
+        spawn(std::process::Command::new(&file))
+    }
 }
 
 /// The mean nanoseconds of `n` calls of `stat` on `path`.
@@ -210,6 +233,12 @@ fn route(path: &str) -> (u16, String) {
     }
     if let Some(p) = path.strip_prefix("/popen") {
         return (200, run_popen(p));
+    }
+    if let Some(p) = path.strip_prefix("/hook-rel") {
+        return (200, hook(p, true));
+    }
+    if let Some(p) = path.strip_prefix("/hook") {
+        return (200, hook(p, false));
     }
     if let Some(spec) = path.strip_prefix("/stat-time/") {
         return (200, stat_time(spec));

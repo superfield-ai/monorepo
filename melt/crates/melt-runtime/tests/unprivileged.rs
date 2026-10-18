@@ -842,6 +842,20 @@ fn a_service_reaches_its_images_files_by_absolute_path_and_never_the_hosts() {
         assert!(in_tree(report_field(&r, "libc")), "{route}: {r}");
     }
 
+    // A `#!/bin/sh` script the service writes at run time, as Platform writes its Git hook. The kernel reads that
+    // line itself, so the supervisor starts the image's shell with the script instead. By its absolute path, and
+    // as a relative path from the script's directory.
+    for route in ["hook", "hook-rel"] {
+        let r = host.get("abs-hello", port, &format!("/{route}{BOTH}"));
+        assert!(r.starts_with("exit=0\n"), "{route}: {r}");
+        assert_eq!(
+            Path::new(report_field(&r, "parent_exe")),
+            tree.join("bin/sh"),
+            "{route} must run the image's shell: {r}"
+        );
+        assert_eq!(Path::new(report_field(&r, "exe")), program, "{route}: {r}");
+    }
+
     // An absolute read, and one through an absolute link: the image's file, not the host's at the same path.
     let host_os_release = fs::read_to_string("/etc/os-release").unwrap();
     assert_ne!(host_os_release.trim(), "ID=melt-fixture");
