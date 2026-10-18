@@ -8,8 +8,9 @@
 #
 # Each step prints its name. The script stops at the first failure and exits
 # non-zero. `.forgectl.yaml` sets `ci` as the forgectl CI command. It runs in
-# the CI image under the nested_containers capability, so Docker comes from the
-# image's own inner dockerd (ci/docker-entrypoint.sh).
+# the CI image as an unprivileged uid under the docker_api capability, so Docker
+# comes from forgectl's per-run, policy-checked socket (DOCKER_HOST). Tests that
+# need root are skipped by name and listed (ci/not-run-in-ci.tsv).
 #
 # `ci` runs `cargo test` for every package under platform/, melt/, ccsd/, and
 # anomaly/, plus studio/chord-server-rs. chord-server-rs grades the pinned Chord
@@ -156,6 +157,7 @@ fi
 if [ "$mode" = "ci" ]; then
   step "integration test packages"
   python3 ci/write-test-report.py --selftest
+  bash ci/not-run-in-ci-selftest.sh
   mapfile -t packages < <(cargo metadata --no-deps --format-version 1 | python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin)
@@ -174,7 +176,7 @@ for p in meta["packages"]:
   printf '%s\n' "${packages[@]}"
 
   step "container engine"
-  # Under forgectl this is the CI image's own inner dockerd (ci/docker-entrypoint.sh).
+  # Under forgectl this is the per-run docker API proxy socket (DOCKER_HOST, capability docker_api).
   # `docker info` exits 0 even when no daemon answers. `docker version` does not.
   if ! docker version --format 'docker server {{.Server.Version}}'; then
     echo "the integration tests need a Docker daemon and none answers. They cannot be skipped." >&2
@@ -187,7 +189,16 @@ for p in meta["packages"]:
   trap 'rm -f "$test_log"' EXIT
   pkg_args=()
   for p in "${packages[@]}"; do pkg_args+=(-p "$p"); done
-  cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+  # In the docker_api lane the job is unprivileged. The launcher tests that need root are skipped by exact
+  # name, printed here, and listed in the CI report (ci/not-run-in-ci.tsv). Outside the lane the list is empty.
+  ci/not-run-in-ci.sh
+  skip_args=()
+  mapfile -t skip_args < <(ci/not-run-in-ci.sh --skip-args)
+  if [ "${#skip_args[@]}" -gt 0 ]; then
+    cargo test --no-fail-fast "${pkg_args[@]}" -- --exact "${skip_args[@]}" 2>&1 | tee "$test_log"
+  else
+    cargo test --no-fail-fast "${pkg_args[@]}" 2>&1 | tee "$test_log"
+  fi
 
   step "nexum database tests"
   # nexum's tests against a database built by the master seed. Its counts join the test report.
