@@ -714,14 +714,105 @@ pub fn reclaimable_partitions(
 
 /// Remove one partition directory; `Ok(bytes)` is what it held.
 pub fn remove_partition(part: &CheckoutPartition) -> Result<u64, String> {
-    std::fs::remove_dir_all(&part.path).map_err(|e| {
-        format!(
-            "could not remove cache partition {} ({e}); files written by a confined run as root \
-             need `ci-container-drops-root`'s image or a container to remove",
-            part.path.display()
-        )
-    })?;
+    remove_partition_dir(&part.path)?;
     Ok(part.bytes)
+}
+
+/// `cache-reclaim-never-strips-marker`: remove a partition directory with its
+/// checkout marker last. `remove_dir_all` used to take the user-owned marker
+/// first and then fail on a root-owned tree, which left a partition no
+/// listing could see again; on 2026-10-15 that stranded 160 GB of the
+/// monorepo's cache. Now a removal that fails stops with the marker in place,
+/// and the error names the first file it could not remove and who owns it.
+pub fn remove_partition_dir(dir: &Path) -> Result<(), String> {
+    let hint = "files written by a confined run as root need `ci-container-drops-root`'s \
+                image or a container to remove";
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("could not remove cache partition {}: {e}", dir.display()))?;
+    for e in entries.flatten() {
+        if e.file_name() == CHECKOUT_MARKER {
+            continue;
+        }
+        remove_entry(&e.path()).map_err(|why| {
+            format!(
+                "could not remove cache partition {}: {why}; its marker is kept, so it stays \
+                 listed; {hint}",
+                dir.display()
+            )
+        })?;
+    }
+    match std::fs::remove_file(dir.join(CHECKOUT_MARKER)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(blocked(&dir.join(CHECKOUT_MARKER), &e))
+        }
+        _ => {}
+    }
+    std::fs::remove_dir(dir).map_err(|e| blocked(dir, &e))
+}
+
+fn remove_entry(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| blocked(path, &e))?;
+    if meta.is_dir() {
+        let entries = std::fs::read_dir(path).map_err(|e| blocked(path, &e))?;
+        for e in entries.flatten() {
+            remove_entry(&e.path())?;
+        }
+        std::fs::remove_dir(path).map_err(|e| blocked(path, &e))
+    } else {
+        std::fs::remove_file(path).map_err(|e| blocked(path, &e))
+    }
+}
+
+/// `<path> (owner uid N; directory <parent> owner uid M, mode 0o...): <err>`.
+fn blocked(path: &Path, err: &std::io::Error) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let owner = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| format!("owner uid {}, mode {:o}", m.uid(), m.mode() & 0o7777))
+            .unwrap_or_else(|_| "owner unknown".to_string())
+    };
+    match path.parent() {
+        Some(parent) => format!(
+            "cannot remove {} ({}; directory {} {}): {err}",
+            path.display(),
+            owner(path),
+            parent.display(),
+            owner(parent)
+        ),
+        None => format!("cannot remove {} ({}): {err}", path.display(), owner(path)),
+    }
+}
+
+/// The newest modification time anywhere under `dir`, in seconds: an
+/// unmarked partition's last use, since it has no marker to say.
+pub fn newest_mtime_secs(dir: &Path) -> Option<u64> {
+    let mut newest = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let secs = std::fs::symlink_metadata(&d)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        newest = newest.max(secs);
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && !p.is_symlink() {
+                    stack.push(p);
+                } else {
+                    let s = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs());
+                    newest = newest.max(s);
+                }
+            }
+        }
+    }
+    newest
 }
 
 /// Allocated bytes below `dir`, not following symlinks.
