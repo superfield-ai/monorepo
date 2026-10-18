@@ -1,7 +1,10 @@
 # Node OCI registry: digest-pinned images hosted by flowd
 
-Status: proposed, 2026-10-18 (`ci-node-oci-registry-design`). The build is
-`ci-node-oci-registry`, which depends on this note being accepted.
+Status: built, 2026-10-18 (`ci-node-oci-registry`), from the design in
+`ci-node-oci-registry-design`. Two parts of the design are follow-ups, named
+where they appear: `forgectl registry sync` (`oci-registry-sync-command`)
+and the docker_api prefetch through the registry
+(`docker-api-images-from-node-registry`).
 
 flowd optionally hosts one OCI registry per node. One store and one
 verifier serve three kinds of client: CI jobs with no egress, the node's
@@ -107,8 +110,8 @@ oci_registry:
   here) and, for each manifest, every blob it names. It verifies each
   against its digest before the file moves into the store. A fetch that fails leaves nothing in the store
   and is reported at startup and in `peer-status`.
-- `forgectl registry sync` asks flowd to repeat that fill, for an operator
-  who added an image without restarting flowd.
+- Until `oci-registry-sync-command` lands, the fill runs only at flowd's
+  start, so a new pin needs a restart.
 - The committed `.forgectl.yaml` may list the images a project needs
   (`ci.oci_registry.images: [...]`), so a missing one is refused before the
   job starts, by name. It cannot add an image the node lacks, the same rule
@@ -140,11 +143,13 @@ default `127.0.0.1:5005`), loopback only, never a routable address.
   digest, which is all this server answers. It must send the headers docker
   checks: `Content-Type` of the stored media type and
   `Docker-Content-Digest`.
-- flowd's docker_api allowlist prefetch (`ci-docker-proxy.md`, "Image
-  allowlist and digest pinning") pulls from this listener when the image is
-  in the store, so a CI run needs no egress to Docker Hub even on the host
-  side. An `images` value in `docker_api:` may name an `oci_registry:` entry
-  instead of repeating its digest.
+- flowd's docker_api allowlist images should come from this listener too,
+  so a CI run needs no egress to Docker Hub even on the host side. That is
+  `docker-api-images-from-node-registry`: no code pulls `docker_api.images`
+  today (they must already be on the host, whatever `ci-docker-proxy.md`
+  says), and a pull from this listener stores the image under the
+  listener's repository name, which the proxy's substitution would not
+  find.
 - FastEnv uses the same listener, with any OCI client.
 
 Any local user can read from the listener. That is acceptable because it
@@ -273,3 +278,28 @@ Verification happens twice, and either is enough to refuse:
   Serving the index and the node's own platform child answers the
   multi-arch question; fetching every platform an index lists would store
   images no job on this node can run.
+
+## As built (2026-10-18)
+
+- `crates/oci` (`forge-oci`): the store, the access rules, the fill and
+  `forge-oci-serve`. A client that opens with a TLS hello gets a plain HTTP
+  `400` and a drain, because that is what makes docker fall back to HTTP for
+  a loopback registry; waiting for a request line hung docker until it gave
+  up.
+- `crates/flowd/src/oci_registry.rs`: the `oci_registry:` config (`images`,
+  `listen`, `platform`, and `server`, the static `forge-oci-serve` a run's
+  container runs, defaulting to the one installed next to flowd), the fill
+  at startup and the host listener.
+- `crates/flowd/src/docker_api/registry_container.rs`: the per-run
+  container, started after the proxy and before the job, torn down with the
+  run's labels.
+- `.forgectl.yaml` `ci.oci_registry.images` reaches flowd in the run's
+  sandbox config and is checked before anything starts.
+- `cargo release-rustc-cache` builds `forge-oci-serve` static, and
+  `scripts/install-release.sh` installs it when built.
+
+Defeat runs proven on this node: 1, 1a, 2, 3, 4, 5, 6, 8 and 11 by tests
+that run in CI; 9 by `host_docker_pulls_by_digest_from_the_loopback_listener_and_not_by_tag`,
+which needs egress and runs only when asked. 7 is the same check as 11 for
+a node that has a registry but lacks the name. 10 holds by construction: a
+non-loopback `listen` is refused at config load.
