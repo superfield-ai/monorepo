@@ -270,7 +270,7 @@ The docs profile is the `ci.profiles` entry named `docs` in `.forgectl.yaml`. It
 
 The docs profile runs `bash scripts/ci-gates.sh docs`:
 
-- Every file check that `fast` runs, each with its selftest. These are product dependency boundaries, licensing, coverage truth, prettier on Markdown, doc conformance, the CCSD design findings, Melt doc authority, and the seccomp profile.
+- Every file check that `fast` runs, each with its selftest. These are product dependency boundaries, licensing, no run-time downloads, coverage truth, prettier on Markdown at the version `ci/prettier.version` pins, doc conformance, the CCSD design findings, Melt doc authority, and the seccomp profile.
 - `melt check`.
 - The tests whose code embeds a document with `include_str!`. `cargo test -p melt-cli` covers Melt's conformance ledger and its pull request template. Platform's vendor guard covers `platform/docs/billing.md`. The step fails when the set of Rust files that embed a document changes. A new reader must be added to the docs mode first.
 - A test report. `ci/write-test-report.py --checks N` adds the N checks the mode ran to the cargo test counts. Each check counts as collected and as executed. The first local run, on 10 October 2026, counted 18 checks and 70 tests. It reported 88 collected and 88 executed.

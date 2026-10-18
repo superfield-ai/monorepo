@@ -38,6 +38,18 @@ ENV CDP_CHROME_BIN=/usr/bin/chromium
 # repository is developed against.
 RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v1.3.14"
 
+# Prettier is installed here, at the version ci/prettier.version pins. The CI
+# job has no egress, so scripts/check-doc-prettier.sh runs this binary and never
+# downloads. The image has no node, so the wrapper runs prettier under bun.
+COPY ci/prettier.version /opt/prettier/prettier.version
+RUN cd /opt/prettier \
+    && bun add --exact "prettier@$(cat prettier.version)" \
+    && printf '#!/bin/sh\nexec bun /opt/prettier/node_modules/prettier/bin/prettier.cjs "$@"\n' \
+        > /usr/local/bin/prettier \
+    && chmod 0755 /usr/local/bin/prettier \
+    && chmod -R a+rX /opt/prettier \
+    && test "$(prettier --version)" = "$(cat prettier.version)"
+
 # rust images ship rustc and cargo only. The gates need rustfmt and clippy.
 # Re-open the toolchain directories so any uid can write cache entries.
 RUN rustup component add rustfmt clippy \
