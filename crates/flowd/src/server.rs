@@ -1143,6 +1143,17 @@ fn resolve_run_step_for(
         },
         _ => None,
     };
+    // `ci-node-oci-registry`: images the project needs from the node
+    // registry, refused by name before a proxy, network or container exists.
+    if let Err(reason) =
+        crate::oci_registry::check_project_images(grants.oci_registry.as_ref(), &sandbox.oci_images)
+    {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return RunStepResponse::Refused {
+            reason: format!("step '{}' {reason}", request.step_id),
+            fix: None,
+        };
+    }
     // `ci-docker-test-lane`: a granted `docker_api` step gets its own proxy,
     // run network and TMPDIR before it starts, and loses them after it
     // exits, however it exits (`docs/technical/ci-docker-proxy.md`).

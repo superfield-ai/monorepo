@@ -1994,3 +1994,34 @@ fn a_slot_claim_is_ignored_by_the_request_parse_and_absent_means_no_claim() {
     serde_json::from_slice::<RunStepRequest>(&old_frame).unwrap();
     assert_eq!(slot_claim(&old_frame), None);
 }
+
+/// `ci-node-oci-registry`, defeat run 11 of the design: a project that lists
+/// `ci.oci_registry.images` on a node with no `oci_registry:` section is
+/// refused by name before anything runs.
+#[test]
+fn a_project_needing_registry_images_is_refused_on_a_node_without_a_registry() {
+    let request = base_request(
+        "ci",
+        vec![],
+        Some(SandboxConfig {
+            image: "ci:1".to_string(),
+            oci_images: vec!["postgres:16".to_string()],
+            ..Default::default()
+        }),
+    );
+    match resolve_run_step(
+        request,
+        &node_grants(vec![]),
+        &scratch_roots("no-registry"),
+        1000,
+    ) {
+        RunStepResponse::Refused { reason, .. } => {
+            assert!(
+                reason.contains("this node hosts no OCI registry"),
+                "{reason}"
+            );
+            assert!(reason.contains("postgres:16"), "{reason}");
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}

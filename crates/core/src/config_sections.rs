@@ -178,6 +178,12 @@ pub struct CiSection {
     /// next to forgectl into the CI container (`forge_ci::rustc_cache`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rustc_cache: bool,
+    /// `ci-node-oci-registry`: the node registry images this project's CI
+    /// needs, by the names the node's `oci_registry.images` gives them
+    /// (`docs/technical/ci-node-oci-registry.md`). It cannot add an image the
+    /// node lacks; a missing one refuses the run by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_registry: Option<CiOciRegistry>,
     /// Whether `check_merge_ready` blocks a feature whose test-execution
     /// evidence is unknown (`ci_tests_collected == 0`) — see
     /// [`crate::Config::ci_require_test_evidence`].
@@ -449,4 +455,12 @@ pub(crate) fn one() -> u32 {
 
 pub(crate) fn default_grep_horizon_days() -> u32 {
     30
+}
+
+/// `ci.oci_registry:` in `.forgectl.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiOciRegistry {
+    #[serde(default)]
+    pub images: Vec<String>,
 }

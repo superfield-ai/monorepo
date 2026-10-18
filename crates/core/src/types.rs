@@ -1223,6 +1223,11 @@ pub struct SandboxConfig {
     /// prefetch writes only into its cache mounts. Declared backend only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace_read_only: bool,
+    /// `ci-node-oci-registry`: `ci.oci_registry.images`, the node registry
+    /// images this project's CI needs. flowd refuses the run before it
+    /// starts when the node hosts no registry or lacks one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oci_images: Vec<String>,
 }
 
 impl SandboxConfig {

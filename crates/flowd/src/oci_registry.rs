@@ -83,6 +83,38 @@ impl OciRegistryNodeConfig {
     }
 }
 
+/// `ci.oci_registry.images` against what this node hosts: refused by name,
+/// before anything starts, when the node hosts no registry or lacks a name.
+pub fn check_project_images(
+    node: Option<&OciRegistryNodeConfig>,
+    wanted: &[String],
+) -> Result<(), String> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let Some(node) = node else {
+        return Err(format!(
+            "this node hosts no OCI registry (oci_registry: is not in flowd's config), and the \
+             project lists ci.oci_registry.images: {}",
+            wanted.join(", ")
+        ));
+    };
+    let missing: Vec<&str> = wanted
+        .iter()
+        .filter(|w| !node.images.contains_key(w.as_str()))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the node registry does not hold {} (ci.oci_registry.images); add each to \
+             oci_registry.images in flowd's config, pinned by digest",
+            missing.join(", ")
+        ))
+    }
+}
+
 /// The store's directory under flowd's cache root.
 pub fn store_root(cache_root: &Path) -> PathBuf {
     cache_root.join("oci")
@@ -214,5 +246,21 @@ mod tests {
             .args(["rmi", &by_digest])
             .output();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_images_are_refused_by_name_when_the_node_lacks_them() {
+        let wanted = vec!["postgres:16".to_string(), "greenmail:2".to_string()];
+        assert!(check_project_images(None, &[]).is_ok());
+        let none = check_project_images(None, &wanted).unwrap_err();
+        assert!(none.contains("this node hosts no OCI registry"), "{none}");
+        let node = OciRegistryNodeConfig {
+            images: [("postgres:16".to_string(), pinned())].into(),
+            ..Default::default()
+        };
+        let missing = check_project_images(Some(&node), &wanted).unwrap_err();
+        assert!(missing.contains("does not hold greenmail:2"), "{missing}");
+        assert!(!missing.contains("postgres:16"), "{missing}");
+        assert!(check_project_images(Some(&node), &wanted[..1]).is_ok());
     }
 }

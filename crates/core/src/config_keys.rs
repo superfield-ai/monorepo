@@ -82,6 +82,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
             "max_concurrent",
             "memory_headroom",
             "min_free_disk_bytes",
+            "oci_registry",
             "pessimistic_cpu_millicores",
             "pessimistic_disk_bytes",
             "pessimistic_memory_bytes",
@@ -100,6 +101,7 @@ pub(crate) const PROJECT_SECTIONS: &[(&str, &[&str])] = &[
         &["cache", "capabilities", "name", "run", "secrets"],
     ),
     ("ci.groups[]", &["command", "group"]),
+    ("ci.oci_registry", &["images"]),
     (
         "ci.prefetch[]",
         &[
