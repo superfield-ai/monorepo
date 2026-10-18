@@ -13,7 +13,9 @@ import tempfile
 import tomllib
 
 OPEN = "MIT OR Apache-2.0"
-SKIP_DIRS = {"target", "node_modules", ".git", "~", ".agents"}
+# .forge-tmp is forgectl's scratch space inside a checkout (bunx caches and test
+# temp files), never a product.
+SKIP_DIRS = {"target", "node_modules", ".git", "~", ".agents", ".forge-tmp"}
 # Manifests under these directories are test inputs, not products.
 FIXTURE_DIRS = {"tests", "fixtures", "scenarios", "e2e"}
 
@@ -109,6 +111,8 @@ def selftest():
         write("platform/Cargo.toml", '[package]\nname="p"\npublish=false\n')
         write("crates/a/tests/fixtures/x/Cargo.toml", '[package]\nname="fx"\n')
         assert check(tmp) == [], "fixture manifests must be exempt"
+        write(".forge-tmp/bunx-1-prettier/package.json", '{"name":"scratch"}')
+        assert check(tmp) == [], "forgectl scratch under .forge-tmp must be exempt"
         write("studio/package.json", '{"name":"s"}')
         assert len(check(tmp)) == 1, "unlicensed package.json must fail"
         write("studio/package.json", f'{{"license":"{OPEN}"}}')
