@@ -45,7 +45,7 @@ Each row is the **single canonical owner** of its design topic.
 | Store formats: which format for which kind of state | [`technical/store-formats.md`](technical/store-formats.md) | decision record |
 | CI cost accounting for the distributed fleet | [`technical/ci-cost-accounting.md`](technical/ci-cost-accounting.md) | canonical contract |
 | Grouping vs. scheduling (post-MVP: separated labels from the merge queue) | [`technical/grouping-vs-scheduling.md`](technical/grouping-vs-scheduling.md) | proposal, nothing implemented |
-| Phase-2 delivery plan (this repo's working roadmap) | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) | plan, proposed |
+| Phase-2 delivery plan (the roadmap's rationale and phases; the live, ordered work list is `forgectl show-plan`) | [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) | plan, proposed |
 | contextctl product scope (durable context, channels, knowledge governance, flowd-managed workflows) | [`contextctl/prd.md`](contextctl/prd.md) | proposal — broader target than the implemented assembler; peer of workctl; §17 maps R1–R10/O1–O9 to plan features (amended 2026-10-09) |
 | contextctl target architecture (JSONL authority, channels, projections, durable operations and application profiles) | [`contextctl/architecture.md`](contextctl/architecture.md) | proposal — implementation design and explicit flowd extensions, not current behavior; §15 module boundaries (amended 2026-10-09) |
 
@@ -67,7 +67,7 @@ mistakes it for the current contract.
 | [`technical/flowd.md`](technical/flowd.md) — original module-shaped design rationale | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) (its "Revision: flowd is a daemon" section) |
 | [`technical/capability-grants.md`](technical/capability-grants.md) — why `$FORGECTL_CAPS` was replaced | superseded for behaviour | [`technical/daemon.md`](technical/daemon.md) §2, §5.2, §7, §10 |
 | [`technical/unix-data-store.md`](technical/unix-data-store.md) — why the store is the filesystem | rationale for a decision already taken | [`technical/multimaster-forge.md`](technical/multimaster-forge.md) §1, [`technical/store-formats.md`](technical/store-formats.md) |
-| [`plan/phase-flowd.md`](plan/phase-flowd.md) — flowd phase reading order | superseded | [`../phase2-ctl-plan.md`](../phase2-ctl-plan.md) |
+| [`plan/phase-flowd.md`](plan/phase-flowd.md) — flowd phase reading order | superseded | [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md) |
 
 ## Research notes — evidence, not product contracts
 

@@ -42,4 +42,4 @@ Use read-only ephemeral secret delivery, remove it after confirmed runtime termi
 
 Test two authorities and a disconnected third; revocation reporting must remain incomplete until the third acknowledges or loses its freshness lease. A newly enrolled node must not resurrect a revoked grant. Verify plan-paired/untrusted executor receipts fail gates. Exercise claim-owner partition and epoch handover. Test two simultaneous egress policies, spoofed proxy identities, direct IP/IPv6 routes, DNS rebinding, allowed-host exfiltration assumptions, mismatched workspace ownership, and cleanup after authority crash. None of these tests may require real production secrets.
 
-Sources: [flowd risks](../../technical/flowd.md#open-questions-and-risks), [peer evidence](../../flowd-transports.md#72-evidence-across-equivalent-nodes), [MVP scope question](../../../phase2-ctl-plan.md#phase-4--mvp-gaps-now-settled-by-the-review).
+Sources: [flowd risks](../../technical/flowd.md#open-questions-and-risks), [peer evidence](../../flowd-transports.md#72-evidence-across-equivalent-nodes), [MVP scope question](../../plan/phase2-ctl-plan.md#phase-4--mvp-gaps-now-settled-by-the-review).

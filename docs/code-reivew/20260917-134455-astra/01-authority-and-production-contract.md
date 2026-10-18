@@ -42,4 +42,4 @@ Use the JCS normalization already selected in `docs/flowd-transports.md`; versio
 
 Exercise the installed daemon over real TLS with real execution, enrollment, cancel, restart and conditional push. The present `submit_run` handler still emits `output line i` in `crates/flowd-proto-grpc/src/lib.rs`; this is direct evidence that library tests alone cannot qualify the service. Require tests denying arbitrary host paths, Docker arguments, environment forwarding, caller-supplied success, altered manifests and worker credentials updating the protected ref. Transport benchmarks do not substitute for these tests.
 
-Sources: [v2 ownership and authorization](../../flowd-transports.md#5-proposed-ownership-and-interfaces), [phase-2 service gap](../../../phase2-ctl-plan.md#phase-5--flowd-v2-transport-hardening-re-ranked).
+Sources: [v2 ownership and authorization](../../flowd-transports.md#5-proposed-ownership-and-interfaces), [phase-2 service gap](../../plan/phase2-ctl-plan.md#phase-5--flowd-v2-transport-hardening-re-ranked).
