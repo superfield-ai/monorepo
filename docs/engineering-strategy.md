@@ -342,7 +342,14 @@ Done means:
 - A warm full run takes under 10 minutes, with no test weakened.
 - Wham and Sharp tests run in CI, and a dependency audit gate runs.
 
-Two prerequisites stay. Platform's protected flowd migration waits on its ctl release. Retiring GitHub Actions waits on the demo queue. Evidence stays advisory until protected execution is proven.
+One prerequisite stays. Platform's protected flowd migration waits on its ctl release. Evidence stays advisory until protected execution is proven.
+
+Pick order after CI, replanned 18 October 2026. Priority ranks hold this order:
+
+1. CI first, from -3100 to -2150. This band also holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts.
+2. The customer path, from -1500 to -800. It holds the Stage 3 gate, the Melt deploy work Platform needs, Stage 4 service requests, the FastEnv design phase, and the loop doc fixes. `platform-hosted-ingress-acceptance` stays parked as needs-operator until an owner says where its evidence runs.
+3. The rest of Melt, at rank 0.
+4. Work off the customer path, at rank 500: Blueprint, Wham, Studio, and Sharp phase 1 (section 2).
 
 ### Running the loop unattended
 
