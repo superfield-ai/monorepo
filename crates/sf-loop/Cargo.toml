@@ -17,6 +17,7 @@ sf-serve = { path = "../sf-serve" }
 # sf-loop calls merge_flow, which records episodes in Postgres (git-backed-design.md §14).
 sharp = { workspace = true, features = ["postgres"] }
 sqlx = { workspace = true }
+sqlx-postgres = { workspace = true }
 tokio = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = { workspace = true }

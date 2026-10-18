@@ -57,6 +57,23 @@ RUN cd /opt/prettier \
 RUN rustup component add rustfmt clippy \
     && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
 
+# The dependency audit gate (scripts/check-cargo-audit.py). The CI job has no egress, so the
+# cargo-audit version ci/cargo-audit.version pins and the RustSec advisory database at the revision
+# ci/advisory-db.rev pins are both fetched here, at build time. The gate runs cargo audit with
+# --no-fetch and refuses a database that is missing, at another revision, or stale. cargo-audit
+# builds in a throwaway CARGO_HOME so the image's registry cache stays as the layer above left it.
+COPY ci/cargo-audit.version ci/advisory-db.rev /opt/cargo-audit/
+RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \
+        cargo-audit --version "$(cat /opt/cargo-audit/cargo-audit.version)" \
+    && rm -rf /opt/cargo-audit/home \
+    && test "$(cargo audit --version | awk '{print $NF}')" = "$(cat /opt/cargo-audit/cargo-audit.version)" \
+    && git init -q /opt/rustsec-advisory-db \
+    && git -C /opt/rustsec-advisory-db fetch -q --depth 1 https://github.com/rustsec/advisory-db.git \
+        "$(cat /opt/cargo-audit/advisory-db.rev)" \
+    && git -C /opt/rustsec-advisory-db checkout -q FETCH_HEAD \
+    && test "$(git -C /opt/rustsec-advisory-db rev-parse HEAD)" = "$(cat /opt/cargo-audit/advisory-db.rev)" \
+    && chmod -R a+rX /opt/rustsec-advisory-db
+
 # The inner dockerd's storage. A volume sits on the host's filesystem, not on
 # this container's overlay root, so the inner daemon can use overlay2. Each
 # run gets a fresh anonymous volume, removed with the container.
