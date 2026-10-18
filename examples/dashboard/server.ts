@@ -110,6 +110,11 @@ Environment:
   DASHBOARD_REPOS  colon-separated repo paths, used when none are given
 
 Endpoints: / (dashboard), /events (SSE), /api/plan, /healthz
+
+Examples:
+  bun examples/dashboard/server.ts                     # this repo
+  bun examples/dashboard/server.ts ~/src/a ~/src/b     # two projects, one page
+  DASHBOARD_REPOS=~/src/a:~/src/b bun examples/dashboard/server.ts
 `;
 
 if (Bun.argv.slice(2).some((a) => a === "--help" || a === "-h")) {

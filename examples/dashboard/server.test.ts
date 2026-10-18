@@ -33,6 +33,8 @@ describe("--help", () => {
       expect(out).toContain("Usage: bun examples/dashboard/server.ts");
       expect(out).toContain("FORGECTL_BIN");
       expect(out).toContain("/healthz");
+      expect(out).toContain("server.ts ~/src/a ~/src/b");
+      expect(out).toContain("DASHBOARD_REPOS=~/src/a:~/src/b");
     });
   }
 
