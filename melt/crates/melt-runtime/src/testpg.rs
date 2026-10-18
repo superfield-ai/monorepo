@@ -6,8 +6,9 @@
 //! - root: a container started by melt-runtime's own launcher (no Docker CLI, no daemon), with its port published.
 //!   The entrypoint drops to the image's `postgres` user, as under Docker. This is the CI image's path.
 //! - any other user: a plain process of that user (`plain`). The image's layers are unpacked into the user's cache,
-//!   and `initdb` and `postgres` run directly under the image's own dynamic loader, with a data directory of their
-//!   own and a child of the user's delegated cgroup. No root, namespace, or admin setup is needed.
+//!   and `initdb` and `postgres` run directly, pointed at the image's own dynamic loader and libraries by the same
+//!   mechanism as the unprivileged tier (`retarget`), with a data directory of their own and a child of the user's
+//!   delegated cgroup. No root, namespace, or admin setup is needed.
 //!
 //! Readiness is a real login, so no Postgres client is needed on the host. Setup SQL goes through `melt-pg`.
 //! A test process that died leaves a server behind, and the next one that opens the runtime root removes it.
@@ -236,10 +237,10 @@ impl TestPg {
     }
 
     /// Run Postgres as a plain process of this user: `initdb` and `postgres` straight from the image's unpacked
-    /// layers, under the image's own loader. No entrypoint, no user switch.
+    /// layers, with the image's own loader and libraries. `initdb` starts `postgres` itself, and gets the same,
+    /// because every program of the image names them in its own headers. No entrypoint, no user switch.
     fn start_plain(password: String) -> Result<TestPg, StartError> {
-        let img =
-            plain::image(IMAGE, |img| img.wrap(POSTGRES_BIN)).map_err(StartError::Unavailable)?;
+        let img = plain::image(IMAGE, |_| Ok(())).map_err(StartError::Unavailable)?;
         // Another process may take the port between choosing it and Postgres binding it, so try a few times.
         let mut last = String::new();
         for _ in 0..5 {
@@ -248,12 +249,8 @@ impl TestPg {
             let pwfile = dir.0.join("pw");
             std::fs::write(&pwfile, &password)
                 .map_err(|e| StartError::Unavailable(e.to_string()))?;
-            // A uid with no passwd entry gets one from the image's libnss_wrapper. Caches made before this have a
-            // `postgres` script that ignores it, so the script is made again (atomic and safe to repeat).
+            // A uid with no passwd entry gets one from the image's libnss_wrapper.
             let identity = img.identity(&dir.0).map_err(StartError::Unavailable)?;
-            if identity.is_some() {
-                img.wrap(POSTGRES_BIN).map_err(StartError::Unavailable)?;
-            }
             // Collation and ctype come from the image's own locale files, found through LOCPATH.
             let env = |c: &mut std::process::Command| {
                 c.env("LANG", "C.UTF-8").env("TZ", "UTC");
@@ -288,7 +285,7 @@ impl TestPg {
             let _ = std::fs::remove_file(&pwfile);
             let port = plain::free_port().map_err(StartError::Unavailable)?;
             let mut pg = img
-                .command_as(&format!("{BIN_DIR}/postgres.real"), identity.as_ref())
+                .command_as(POSTGRES_BIN, identity.as_ref())
                 .map_err(StartError::Unavailable)?;
             pg.arg("-D").arg(&data);
             for (k, v) in [

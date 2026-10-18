@@ -10,14 +10,15 @@
 //! 2. [`merge`] the layers into one tree under the container directory. A file is a hard link to the cache, unless
 //!    the service may write it (an image volume), which is copied. Hard links share inodes with the cache, so the
 //!    tree must never be writable: the Landlock policy ([`policy_for`]) grants the tree read and execute only.
-//! 3. Start the entry binary with the image's own dynamic loader and `--library-path` into the tree (a static binary
-//!    runs directly).
+//! 3. Point every program of the tree at the image's own loader and libraries ([`crate::retarget`]): a dynamic
+//!    program's copy names the tree's loader in `PT_INTERP` and the tree's library directories in `DT_RPATH`. The
+//!    entry binary, and every program it starts, then runs straight from the tree with the image's loader, and
+//!    `/proc/self/exe` is the program itself.
 //! 4. Between `fork` and `exec`: join a child of the user's delegated cgroup, set `no_new_privs`, apply Landlock
 //!    (files and TCP ports), then the seccomp filter that the root tier installs.
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -350,8 +351,9 @@ pub(crate) fn policy_for(spec: &ServiceSpec, l: &Layout) -> Policy {
 
 /// What a spec asks for that this tier cannot give. Each is refused by name unless the caller accepted weak
 /// isolation (`ServiceSpec::weak_isolation_ok`). A writable root is refused always: the tree shares inodes with
-/// the cache.
-pub(crate) fn refusals(spec: &ServiceSpec, image_user: Option<&str>) -> Vec<String> {
+/// the cache. The user the image or the spec names is not refused: the tier never assumes root, the service runs
+/// as the invoking user, and a non-root image user is the normal case (owner decision, 18 October 2026).
+pub(crate) fn refusals(spec: &ServiceSpec) -> Vec<String> {
     let mut out = Vec::new();
     if !spec.read_only_root {
         out.push(
@@ -360,20 +362,8 @@ pub(crate) fn refusals(spec: &ServiceSpec, image_user: Option<&str>) -> Vec<Stri
                 .to_string(),
         );
     }
-    if !spec.weak_isolation_ok {
-        if spec.network == Network::Private {
-            out.push("a private network (no network namespace without root)".into());
-        }
-        if let Some(u) = &spec.user {
-            out.push(format!(
-                "user {u:?} (no user remap: the service runs as the invoking user)"
-            ));
-        }
-        if let Some(u) = image_user.filter(|u| !u.is_empty() && *u != "0" && *u != "root") {
-            out.push(format!(
-                "the image's user {u:?} (no user remap: the service runs as the invoking user)"
-            ));
-        }
+    if !spec.weak_isolation_ok && spec.network == Network::Private {
+        out.push("a private network (no network namespace without root)".into());
     }
     out
 }
@@ -381,31 +371,6 @@ pub(crate) fn refusals(spec: &ServiceSpec, image_user: Option<&str>) -> Vec<Stri
 // ---------------------------------------------------------------------------------------------------------------
 // Launch
 // ---------------------------------------------------------------------------------------------------------------
-
-/// Whether `bin` is a dynamically linked ELF (it has a `PT_INTERP` header), so it needs the image's loader.
-fn needs_loader(bin: &Path) -> bool {
-    let probe = || -> std::io::Result<bool> {
-        let mut f = File::open(bin)?;
-        let mut h = [0u8; 64];
-        f.read_exact(&mut h)?;
-        if &h[..4] != b"\x7fELF" || h[4] != 2 {
-            return Ok(false);
-        }
-        let phoff = u64::from_le_bytes(h[0x20..0x28].try_into().unwrap());
-        let phentsize = u16::from_le_bytes(h[0x36..0x38].try_into().unwrap()) as u64;
-        let phnum = u16::from_le_bytes(h[0x38..0x3a].try_into().unwrap()) as u64;
-        for i in 0..phnum.min(128) {
-            f.seek(SeekFrom::Start(phoff + i * phentsize))?;
-            let mut t = [0u8; 4];
-            f.read_exact(&mut t)?;
-            if u32::from_le_bytes(t) == 3 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-    probe().unwrap_or(false)
-}
 
 fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str) {
     env.retain(|(n, _)| n != k);
@@ -440,8 +405,7 @@ pub(crate) struct Launch<'a> {
 
 pub(crate) fn launch(l: Launch<'_>) -> Result<Container> {
     let process = l.image.process();
-    let image_user = process.and_then(|p| p.user().clone());
-    let refused = refusals(l.spec, image_user.as_deref());
+    let refused = refusals(l.spec);
     if !refused.is_empty() {
         return Err(Error::Refused {
             step: "choose the launcher tier",
@@ -496,6 +460,12 @@ fn start(
     }
     merge(layer_dirs, &layout.root, volumes)?;
     let root = &layout.root;
+    crate::retarget::tree(root).map_err(|e| {
+        Error::Invalid(format!(
+            "point the programs of image {} at its own loader: {e}",
+            l.image.digest
+        ))
+    })?;
 
     // The command line: the image's entrypoint and command, or the spec's arguments in place of the command.
     let mut argv: Vec<String> = process
@@ -569,16 +539,12 @@ fn start(
             argv[0], l.image.digest
         ))
     })?;
-    let mut cmd = if needs_loader(&entry) {
-        let loader = plain::find_loader(root).map_err(Error::Invalid)?;
-        let mut c = Command::new(loader);
-        c.arg("--library-path")
-            .arg(plain::library_path(root))
-            .arg(&entry);
-        c
-    } else {
-        Command::new(&entry)
-    };
+    // The entry runs straight from the tree: its own headers name the image's loader and libraries. An `argv[0]`
+    // with a slash is an image path, which is the entry's path in the tree here. A bare name stays as written.
+    let mut cmd = Command::new(&entry);
+    if !argv[0].contains('/') {
+        cmd.arg0(&argv[0]);
+    }
     cmd.args(&argv[1..]);
     cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     let workdir = process
@@ -834,17 +800,20 @@ mod tests {
     #[test]
     fn what_the_tier_cannot_give_is_refused_by_name_unless_accepted() {
         let s = spec();
-        let r = refusals(&s, None);
+        let r = refusals(&s);
         assert_eq!(r.len(), 1);
         assert!(r[0].contains("private network"));
+        // A user is never refused: the service runs as the invoking user, and a non-root user is the normal case.
         let mut s = spec();
+        s.network = Network::Host;
         s.user = Some("postgres".into());
-        assert_eq!(refusals(&s, Some("app")).len(), 3);
+        assert!(refusals(&s).is_empty(), "{:?}", refusals(&s));
+        s.network = Network::Private;
         s.weak_isolation_ok = true;
-        assert!(refusals(&s, Some("app")).is_empty());
+        assert!(refusals(&s).is_empty());
         s.read_only_root = false;
         assert!(
-            refusals(&s, None)[0].contains("writable root"),
+            refusals(&s)[0].contains("writable root"),
             "refused even when weak isolation is accepted"
         );
     }
