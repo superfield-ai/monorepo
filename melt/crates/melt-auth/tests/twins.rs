@@ -10,34 +10,33 @@ use melt_auth::twins::{apply as apply_twins, TwinError, TwinTokens, SCOPE_ISSUE}
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use std::sync::Arc;
-use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     issuer: Arc<Issuer>,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -47,11 +46,13 @@ impl Env {
         })
         .unwrap();
         let mut app =
-            Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap();
+            Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap();
         apply_auth(&mut app).unwrap();
         apply_twins(&mut app).unwrap();
         apply_audit(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
         )
         .unwrap();
         Env {
@@ -61,12 +62,28 @@ impl Env {
     }
 
     fn pool(&self) -> Pool {
-        Pool::new(opts(&self.pg, "app_rw", "pw", "superfield_app"), 6)
+        Pool::new(
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
+            6,
+        )
     }
 
     fn audit(&self) -> Arc<AuditLog> {
         Arc::new(AuditLog::new(
-            Pool::new(opts(&self.pg, "audit_w", "pw", "superfield_audit"), 2),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("audit_w"),
+                    "pw",
+                    &self.pg.name("superfield_audit"),
+                ),
+                2,
+            ),
             Arc::new(Kms::new(vec![(1, [6u8; 32])]).unwrap()),
         ))
     }
@@ -363,8 +380,13 @@ fn twin_management_is_audited_first_and_refused_when_the_audit_store_is_down() {
         )
         .unwrap();
     env.twins().teardown(&alice, "twin-1").unwrap();
-    let mut c =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_audit")).unwrap();
+    let mut c = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_audit"),
+    ))
+    .unwrap();
     let actions: Vec<String> = c
         .query("select action from audit_log order by id", &[])
         .unwrap()
@@ -374,7 +396,12 @@ fn twin_management_is_audited_first_and_refused_when_the_audit_store_is_down() {
         .collect();
     assert_eq!(actions, ["twin.issue", "twin.teardown"]);
 
-    let mut dead = opts(&env.pg, "audit_w", "pw", "superfield_audit");
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
     dead.port = 1;
     let blind = TwinTokens::new(
         env.pool(),
@@ -393,14 +420,19 @@ fn twin_management_is_audited_first_and_refused_when_the_audit_store_is_down() {
         blind.teardown(&alice, "twin-2"),
         Err(TwinError::AuditUnavailable(_))
     ));
-    let n = Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app"))
-        .unwrap()
-        .query(
-            "select count(*)::text from twin_tokens where twin_id = 'twin-2'",
-            &[],
-        )
-        .unwrap()
-        .rows[0][0]
+    let n = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap()
+    .query(
+        "select count(*)::text from twin_tokens where twin_id = 'twin-2'",
+        &[],
+    )
+    .unwrap()
+    .rows[0][0]
         .clone();
     assert_eq!(n.as_deref(), Some("0"), "nothing was minted");
 }
@@ -446,8 +478,13 @@ fn a_torn_down_twin_is_on_record_and_nothing_more_is_minted_for_it() {
             1800
         )
         .is_ok());
-    let mut admin =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut admin = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     let rows = admin
         .query("select twin_id, torn_down_by from twin_teardowns", &[])
         .unwrap()

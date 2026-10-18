@@ -337,7 +337,9 @@ pub(crate) fn policy_for(spec: &ServiceSpec, l: &Layout) -> Policy {
     }
     let mut ports: Vec<u16> = spec.tcp_ports.clone();
     match &spec.health.probe {
-        Probe::Http { port, .. } | Probe::Tcp { port } => ports.push(*port),
+        Probe::Http { port, .. } | Probe::Tcp { port } | Probe::Postgres { port, .. } => {
+            ports.push(*port)
+        }
     }
     ports.sort_unstable();
     ports.dedup();

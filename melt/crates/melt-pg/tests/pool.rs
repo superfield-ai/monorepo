@@ -2,23 +2,23 @@
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Pool, Pools};
-use melt_runtime::testpg::TestPg;
+use melt_runtime::testpg::{shared, Scope};
 use std::time::Duration;
 
-fn opts(pg: &TestPg, user: &str, password: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, password: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(password.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 
 #[test]
 fn pool_reuses_limits_and_drops_broken_connections() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 2);
     let wait = Duration::from_millis(300);
 
@@ -57,7 +57,7 @@ fn pool_reuses_limits_and_drops_broken_connections() {
 
 #[test]
 fn waiting_checkout_wakes_when_a_connection_returns() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
     let held = pool.get(Duration::from_secs(5)).unwrap();
     let p2 = pool.clone();
@@ -69,7 +69,7 @@ fn waiting_checkout_wakes_when_a_connection_returns() {
 
 #[test]
 fn returning_a_connection_rolls_back_an_open_transaction() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
     let wait = Duration::from_secs(5);
     let mut first = pool.get(wait).unwrap();
@@ -90,7 +90,7 @@ fn returning_a_connection_rolls_back_an_open_transaction() {
 
 #[test]
 fn checkout_replaces_a_connection_closed_while_idle() {
-    let pg = melt_runtime::testpg::start();
+    let pg = shared().scope();
     let pool = Pool::new(opts(&pg, "postgres", &pg.password, "postgres"), 1);
     let mut first = pool.get(Duration::from_secs(5)).unwrap();
     let pid = first
@@ -111,20 +111,27 @@ fn checkout_replaces_a_connection_closed_while_idle() {
 
 #[test]
 fn three_roles_on_three_databases() {
-    let pg = melt_runtime::testpg::start();
-    pg.psql("create role app_rw login password 'a'; create role analytics_w login password 'b'; create role audit_w login password 'c'").unwrap();
+    let pg = shared().scope();
+    let n = |stem: &str| pg.name(stem);
+    let (app, analytics, audit) = (n("app_rw"), n("analytics_w"), n("audit_w"));
+    let (app_db, analytics_db, audit_db) = (
+        n("superfield_app"),
+        n("superfield_analytics"),
+        n("superfield_audit"),
+    );
+    pg.psql(&format!("create role {app} login password 'a'; create role {analytics} login password 'b'; create role {audit} login password 'c'")).unwrap();
     for (db, owner) in [
-        ("superfield_app", "app_rw"),
-        ("superfield_analytics", "analytics_w"),
-        ("superfield_audit", "audit_w"),
+        (&app_db, &app),
+        (&analytics_db, &analytics),
+        (&audit_db, &audit),
     ] {
         pg.psql(&format!("create database {db} owner {owner}"))
             .unwrap();
     }
     let pools = Pools::new(
-        Pool::new(opts(&pg, "app_rw", "a", "superfield_app"), 2),
-        Pool::new(opts(&pg, "analytics_w", "b", "superfield_analytics"), 2),
-        Pool::new(opts(&pg, "audit_w", "c", "superfield_audit"), 2),
+        Pool::new(opts(&pg, &app, "a", &app_db), 2),
+        Pool::new(opts(&pg, &analytics, "b", &analytics_db), 2),
+        Pool::new(opts(&pg, &audit, "c", &audit_db), 2),
     )
     .unwrap();
     let wait = Duration::from_secs(5);
@@ -138,25 +145,24 @@ fn three_roles_on_three_databases() {
     };
     assert_eq!(
         who(&pools.app),
-        vec![Some("app_rw".into()), Some("superfield_app".into())]
+        vec![Some(app.clone()), Some(app_db.clone())]
     );
     assert_eq!(
         who(&pools.analytics),
-        vec![
-            Some("analytics_w".into()),
-            Some("superfield_analytics".into())
-        ]
+        vec![Some(analytics.clone()), Some(analytics_db.clone())]
     );
     assert_eq!(
         who(&pools.audit),
-        vec![Some("audit_w".into()), Some("superfield_audit".into())]
+        vec![Some(audit.clone()), Some(audit_db.clone())]
     );
 
     // A role cannot log in to another role's database once CONNECT is revoked from PUBLIC.
-    pg.psql("revoke connect on database superfield_audit from public")
-        .unwrap();
+    pg.psql(&format!(
+        "revoke connect on database {audit_db} from public"
+    ))
+    .unwrap();
     assert!(pools.app.get(wait).is_ok());
-    let cross = Pool::new(opts(&pg, "app_rw", "a", "superfield_audit"), 1);
+    let cross = Pool::new(opts(&pg, &app, "a", &audit_db), 1);
     let e = cross
         .get(wait)
         .err()

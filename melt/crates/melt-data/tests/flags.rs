@@ -2,36 +2,35 @@
 
 use melt_core::Redacted;
 use melt_data::flags::{apply, Approver, FlagError, Flags, RemovalBlock, SCOPE_WRITE};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 const T0: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     clock: Arc<AtomicU64>,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -41,7 +40,8 @@ impl Env {
         })
         .unwrap();
         let mut admin =
-            Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap();
+            Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap();
         apply(&mut admin).unwrap();
         apply(&mut admin).expect("applying twice is a no-op");
         Env {
@@ -53,7 +53,12 @@ impl Env {
     fn flags(&self) -> Flags {
         let clock = self.clock.clone();
         Flags::new(Pool::new(
-            opts(&self.pg, "app_rw", "pw", "superfield_app"),
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
             6,
         ))
         .with_clock(move || clock.load(Ordering::SeqCst))
@@ -64,7 +69,13 @@ impl Env {
     }
 
     fn app(&self) -> Connection {
-        Connection::connect(&opts(&self.pg, "app_rw", "pw", "superfield_app")).unwrap()
+        Connection::connect(&opts(
+            &self.pg,
+            &self.pg.name("app_rw"),
+            "pw",
+            &self.pg.name("superfield_app"),
+        ))
+        .unwrap()
     }
 }
 
@@ -327,8 +338,13 @@ fn a_reenabled_flag_can_be_rescheduled_and_old_complaints_no_longer_count() {
 fn a_table_made_before_the_new_events_existed_is_widened_without_losing_rows() {
     let env = Env::new();
     deprecate(&env, "kept");
-    let mut admin =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut admin = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     // The earlier release's narrower check.
     admin
         .batch_execute(
@@ -480,8 +496,13 @@ fn rows_are_never_deleted_and_history_is_append_only_for_every_role() {
         assert!(e.to_string().contains("append-only"), "{sql}: {e}");
     }
     // The owner is bound by the triggers too, since they run for everyone.
-    let mut admin =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut admin = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     assert!(admin.query("delete from feature_flag_events", &[]).is_err());
     assert_eq!(f.history("kept").unwrap(), vec!["created:alice"]);
     assert!(f.get("kept").unwrap().is_some());
@@ -512,8 +533,13 @@ fn a_change_and_its_event_succeed_or_fail_together() {
     let f = env.flags();
     deprecate(&env, "atomic");
     // Make the event insert fail, and see that the flag change rolls back with it.
-    let mut admin =
-        Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app")).unwrap();
+    let mut admin = Connection::connect(&opts(
+        &env.pg,
+        USER,
+        &env.pg.password,
+        &env.pg.name("superfield_app"),
+    ))
+    .unwrap();
     admin
         .batch_execute("alter table feature_flag_events add constraint refuse_disabled check (action <> 'disabled')")
         .unwrap();
@@ -589,7 +615,7 @@ fn racing_archives_succeed_once_and_leave_one_event() {
     env.flags().run_scheduled().unwrap();
     env.set_time(T0 + 61 * DAY);
     // Slow every update so all six pass the eligibility check before the first one commits.
-    Connection::connect(&opts(&env.pg, USER, &env.pg.password, "superfield_app"))
+    Connection::connect(&opts(&env.pg, USER, &env.pg.password, &env.pg.name("superfield_app")))
         .unwrap()
         .batch_execute(
             "create function slow_update() returns trigger language plpgsql as $$ begin perform pg_sleep(0.6); return new; end $$;

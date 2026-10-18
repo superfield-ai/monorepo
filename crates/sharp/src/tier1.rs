@@ -362,6 +362,22 @@ fn try_apply_renames_to_b(
     Some(apply_renames(b, renames))
 }
 
+/// The structural rung: a three-way merge of the file as lines, then, for
+/// Rust, as tokens, where the two sides' edits touch disjoint items
+/// (`textmerge.rs`). Adjacent edits, a reformat beside a value change, a
+/// trailing newline or CRLF change beside an edit, and an identical deletion
+/// beside an edit all merge here with no side's formatting lost.
+pub fn try_structural_merge(path: &str, base: &str, a: &str, b: &str) -> Option<String> {
+    use crate::textmerge::{merge, Level};
+    if let Some(m) = merge(base, a, b, Level::Lines) {
+        return Some(m);
+    }
+    if is_rust_path(path) {
+        return merge(base, a, b, Level::RustTokens);
+    }
+    None
+}
+
 /// Returns the semantic side's content if exactly one of A/B is a
 /// whitespace-equivalent reformat of base. Mirrors the TS
 /// `tryWhitespaceEquivalent`. Only Rust source is parseable here (the TS path

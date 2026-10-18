@@ -1298,6 +1298,34 @@ impl Container {
         })?
     }
 
+    /// A real Postgres login to `127.0.0.1:<port>` inside the container, verified with the supplied credential.
+    pub fn postgres_ready(
+        &self,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let user = user.to_owned();
+        let database = database.to_owned();
+        let password = password.to_owned();
+        self.in_netns(move || {
+            let options = melt_pg::ConnectOptions {
+                host: "127.0.0.1".into(),
+                port,
+                user,
+                password: melt_core::Redacted::new(password),
+                database,
+                timeout: Some(timeout),
+            };
+            melt_pg::Connection::connect(&options)
+                .map(|_| ())
+                .map_err(|e| Error::Unhealthy(format!("postgres {addr}: {e}")))
+        })?
+    }
+
     /// Stop the container: `SIGTERM` to PID 1, then after `grace` `cgroup.kill` (or `SIGKILL`). Reaps PID 1 and
     /// removes the cgroup and the container directory.
     pub fn stop(&self, grace: Duration) -> Result<Exit> {

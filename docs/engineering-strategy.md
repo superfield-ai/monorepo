@@ -16,6 +16,15 @@ We do this because the loop improves the tools, not because the tools are the be
 
 Evidence gathered on 30 September 2026 from the local repositories. Plan against this, not against the READMEs.
 
+Updated 18 October 2026. The table is the 30 September baseline. What changed since, from the plan:
+
+- `melt-http` and `melt-quic` are built (`melt-http-hyper`, `melt-quic`). Platform runs on them (`platform-on-melt`, 1 October 2026). Stage 1 exited.
+- CCSD has code: M0 and M1 shipped on 8 October 2026. Stage 2 exited on 9 October 2026.
+- `anomaly` is its own crate (the `anomaly` group, complete on 2 October 2026).
+- Stage 3 has 19 of 21 features merged, including `melt-oci-launcher` and `melt-manifests-deploy`. `platform-hosted-ingress-acceptance`, the release barrier, is open.
+- `ctl` is used from `PATH` and never pinned (owner decision 14 October 2026).
+- Since 17 October 2026 the plan works on CI first ("Now: CI first" in section 5).
+
 | Product                                     | Real today                                                                                                                                                                                                                                                                                                                                                                                                                                        | Not real yet                                                                                                                                                                                                                                                                                                         |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `platform`                                  | M0 local Git forge on `melt-http`, with its Git worker reached over `melt-quic` and a registry on `melt-pg`; round trip covered by `tests/git_roundtrip.sh`; static agent discovery document; contracts for onboarding, billing, UI                                                                                                                                                                                                               | Everything hosted. Work is tracked in the monorepo forgectl plan.                                                                                                                                                                                                                                                    |
@@ -39,11 +48,11 @@ Two conclusions follow. First, nothing in the suite is ready to host a customer,
 
 GitHub is a mirror only. `flowd` pushes trunk after a green ledger entry and pushes feature branches as backups. There are no pull requests and no issues. The forge is `forgectl`: its plan is the tracker, its claims and leases are the review queue, and `merge-feature` is the merge. With one forge and one trunk, a customer finding that changes two products must be one atomic merge, so the products that change together live in one repository. In the long term it holds code backups only. Some GitHub Actions CI runs in the short term, and nothing is kept in step with it: no required-checks mirror, no parity script, no bypass reporter. Branch protection is a convenience that may drift, and forgectl is the only gate of record.
 
-| Repository  | Holds                                                                                                                                                                     | Plan                                                  |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `monorepo`  | `melt`, `platform`, `chord` (normative contract), `studio` (Rust Chord server, client, Vamp), `ccsd`, `fastenv`, `anomaly`, `sharp`, `nexum`, `wham`, one Cargo workspace | One forgectl plan, one group per product              |
-| `ctl`       | `forgectl`, `workctl`, `flowd`                                                                                                                                            | Its own plan, released by tag, pinned by the monorepo |
-| `blueprint` | Rules, validator, audit model research                                                                                                                                    | Own repository and plan. Not mounted here.            |
+| Repository  | Holds                                                                                                                                                                     | Plan                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| `monorepo`  | `melt`, `platform`, `chord` (normative contract), `studio` (Rust Chord server, client, Vamp), `ccsd`, `fastenv`, `anomaly`, `sharp`, `nexum`, `wham`, one Cargo workspace | One forgectl plan, one group per product        |
+| `ctl`       | `forgectl`, `workctl`, `flowd`                                                                                                                                            | Its own plan, released by tag, used from `PATH` |
+| `blueprint` | Rules, validator, audit model research                                                                                                                                    | Own repository and plan. Not mounted here.      |
 
 `ctl` and `blueprint` are cloned beside this checkout, at `~/superfield/ctl` and `~/superfield/blueprint`. This repository's loop never edits their code. A change there is a feature in their own plan. `ctl` stays external because the harness must not live inside the tree it manages. A broken commit there would break the tool needed to fix it. `blueprint` stays external because it is consumed as rule data with its own research track. This repository holds no copy and no pointer. The Forge loop reads rules from a path in `BLUEPRINT_PATH`, and a missing file means empty rules. A future audit service will take Blueprint from a release artifact. Everything Melt compiles against, including `wham`, is inside the workspace.
 
@@ -192,7 +201,7 @@ The Blueprint commit is local to the `blueprint` repository. Pushing it notifies
 
 `workctl` drives the Claude Code CLI as its vendor, using `--vendor claude`. It does not use Claude API access or an API token. The CLI authenticates with the developer's own login, and no API key is set in the environment or in repository secrets. This applies to the development harness only. The Forge's own evaluation workflow, `eval-tier2-nightly.yml`, is separate product code that reads `SF_LLM_API_KEY`. That secret is not set, so the nightly workflow currently has no key.
 
-The ctl binaries and the pinned ctl build are described under "Running the loop unattended" in section 5. The `claude` vendor preset runs `claude -p --output-format json --dangerously-skip-permissions`, so an unattended run has no permission prompts. Until `sandboxed-cli-login` lands, a sandboxed run cannot reach the CLI login, and an unsandboxed run needs a human watching.
+The ctl binaries on `PATH` are described under "Running the loop unattended" in section 5. The `claude` vendor preset runs `claude -p --output-format json --dangerously-skip-permissions`, so an unattended run has no permission prompts. Until `sandboxed-cli-login` lands, a sandboxed run cannot reach the CLI login, and an unsandboxed run needs a human watching.
 
 ```text
 Platform customer outcome
@@ -208,17 +217,18 @@ Platform customer outcome
 Rules that keep the loop honest:
 
 - A design, a stub, or a canned gRPC reply is not implementation evidence.
-- `flowd` runs as a systemd user unit under the developer's own uid ("Running the loop unattended" in section 5). Evidence it produces is advisory only. Say so in every feature record.
+- `flowd` runs on demand under the developer's own uid, with no service unit ("Running the loop unattended" in section 5). Evidence it produces is advisory only. Say so in every feature record.
+- **No Superfield tooling needs root.** Owner rule 13 October 2026. Melt, the ctl binaries, CI jobs, and their tests run on a stock Linux host as an ordinary user with zero admin setup. Root is only an explicit opt-in. No config, socket, or scratch file lives under a root directory such as `/etc`, `/var`, `/run`, or `/tmp`.
 - A lost outcome is `Unknown`, never success.
 - Status comes from git and CI. Never set it by hand. `forgectl set-status` accepts only `wontfix`.
 - Never skip or `#[ignore]` a failing test unless a feature in the plan tracks it.
-- The monorepo pins `ctl` by release tag. A Platform milestone closes only when the pinned tags exist and every change it needed is on the monorepo trunk.
+- The loop runs the ctl binaries on `PATH`. A Platform milestone closes only when the ctl changes it needs are promoted by ctl, and every change it needed is on the monorepo trunk.
 - Keep `platform/tests/git_roundtrip.sh` green through every change.
 - **CI evidence counts only from a run on the branch's own caught-up commit.** A run on an older commit, or on a branch that has not merged trunk, proves nothing about the merge. Evidence from 10 October 2026: run `20261010T021849Z` compiled `melt-runtime-restart-recovery` against main's `melt-runtime` through the shared target cache.
 - **A lost run is not a verdict.** If flowd drops the connection, the container exits 137, or no report arrives, the outcome is `Unknown`. Rerun it with `forgectl run-ci <id>`. Never read a lost run as red or green. Evidence from 11 October 2026: flowd exited on its idle timeout at 04:07 with a CI run in flight.
 - **A worker's local evidence is advisory.** It runs under the developer's uid with no protected runner. The worker records it in the feature's handoff as an "Execution record": what it ran, the commit, and the result. The gate's CI run decides, not the worker's report.
 - **A harness defect goes to ctl's `consumer-findings` group, with evidence.** The evidence is the run id, the log lines, and the root cause in ctl's code. ctl is the only owner of ctl. This repository does not patch it.
-- **Pin ctl by release tag.** forgectl refuses to work while the running flowd is older than the client. Restart the daemon after you move the pin.
+- **Replace a stale flowd after ctl ships a new binary.** forgectl refuses to work while the running flowd is older than the client. Stop the old daemon with `pkill -f .local/bin/flowd` when no CI run is in flight. The next client spawns the new build.
 - **A failed backup never interrupts work.** Pushing trunk and feature branches to GitHub is a backup. A missing push key, a refused push, or a down network must not block a merge, park a feature, or stop `workctl run`. The merge lands on local trunk, the push stays pending, and `forgectl backup` retries it. ctl's spec says the same (`docs/technical/daemon.md` section 9.2). ctl build `018a8f1` contains `merge-lands-without-push-credential`, so `merge-feature` lands the merge even when the push key is unusable and leaves the push pending for `forgectl backup`. flowd's push key does not load on this host. So every merge here uses `merge-feature --no-push`, and trunk is pushed by hand with `git push origin main` when the network allows.
 
 ### What CI evidence covers
@@ -231,29 +241,29 @@ The `ci` command runs everything `fast` runs, then:
 
 - `cargo test` for every package under `platform/`, `melt/`, `ccsd/`, and `anomaly/`. That includes Platform's Postgres-backed tests, the Melt data, auth, credential, queue, and telemetry tests, and the CCSD daemon tests.
 - `cargo test -p chord-server-rs`. It checks `chord/` against its `runtimeVersion` 1 pin. It grades the four frozen verdict vectors. It needs no database and skips no test.
-- nexum's database tests, through `ci/nexum-db-tests.sh`. It builds a pgvector database from the master seed and runs `cargo test -p nexum -- --include-ignored` with `NEXUM_REQUIRE_DB=1`, so a missing database fails. It first installs the governed embedding weights into `NEXUM_MODEL_DIR` with `scripts/fetch-embed-weights.sh`, which checks them against `models/embedding.sha256`. CI keeps that directory in the `embed-weights` cache, so only the first run fetches. No nexum test is skipped.
+- nexum's database tests, through `ci/nexum-db-tests.sh`, until the owner decision of 18 October 2026 takes them out ("What CI does not cover" below). It builds a pgvector database from the master seed and runs `cargo test -p nexum -- --include-ignored` with `NEXUM_REQUIRE_DB=1`, so a missing database fails. It first installs the governed embedding weights into `NEXUM_MODEL_DIR` with `scripts/fetch-embed-weights.sh`, which checks them against `models/embedding.sha256`. CI keeps that directory in the `embed-weights` cache, so only the first run fetches. No nexum test is skipped.
 - `platform/tests/git_roundtrip.sh`.
 - A test report. `ci/write-test-report.py` sums cargo's per-binary summaries and writes `{"collected": N, "executed": M}` to `FORGECTL_CI_REPORT`, so forgectl records test counts on the CI result. An `#[ignore]`d test counts as collected, never as executed.
 
 How the run gets what the tests need:
 
-- **Docker.** `.forgectl.yaml` requests the `nested_containers` capability, and flowd's policy grants it to the `ci` step. Under that grant ctl's sandbox runs the step `--privileged` with `FORGE_NESTED_CONTAINERS=1`, and never mounts the host's `docker.sock`. `ci/docker-entrypoint.sh` then starts the image's own `dockerd` with its own storage in `/var/lib/forge-dind` and points `DOCKER_HOST` at it. It refuses to run if a host socket is mounted. Melt's `testpg` and `testmail` no longer use it: they start their servers on `melt-runtime`'s own launcher, as root in the same privileged container (`melt/docs/decisions.md`, 2026-10-12). The inner daemon stays for the tests that still need a Docker daemon, which are `sf-db`'s provisioner and replication tests, `fastenv`, and the `docker` tool check in `melt-cli`'s doctor and its tests. Docker in Docker therefore stays in CI, and the owner's decision of 9 October 2026 stands, until those no longer use Docker.
-- **Images.** Nothing primes them. The first test that needs `postgres:16` or Greenmail pulls it by digest into the launcher's store under the build's `target` directory, which is a per-checkout forgectl cache, so later runs on that checkout find it. The `ci-images` cache in `.forgectl.yaml` is unused now. Config is read from trunk first (section 5), so a later feature removes it.
+- **Docker.** `.forgectl.yaml` sets `ci.sandbox: [docker]` and requests the `docker_api` capability. It does not request `nested_containers`. Decided by `monorepo-ci-docker-proxy`. The step runs as an unprivileged uid. forgectl gives it a per-run, policy-checked socket and sets `DOCKER_HOST` to it, so the job never holds a root-equivalent grant. The proxy refuses privileged containers, host namespaces, binds outside the workspace, and unpinned images. The inner `dockerd` in `ci/docker-entrypoint.sh` starts only under `nested_containers`, so it does not start. Once this config is on trunk, the node's `nested_containers` grant for the monorepo is deleted. The 35 launcher tests that need root (`CAP_SYS_ADMIN`, per `melt-testpg-unprivileged-all-tests`) cannot run unprivileged. `ci/not-run-in-ci.tsv` names each one with its reason. In the lane `scripts/ci-gates.sh` skips them by exact name, prints them in the run log, and `ci/write-test-report.py` lists them as `not_run` in the CI report. Outside the lane they run. `melt-runtime-unprivileged` in the plan removes the list.
+- **Images.** Nothing primes them yet. In the docker_api lane the tests run as an unprivileged uid, so the launcher keeps images under `$XDG_CACHE_HOME/melt` or `$HOME/.cache/melt`, unless `MELT_TEST_RUNTIME_ROOT` names a store (`melt/crates/melt-runtime/src/plain.rs`). That store starts empty on every run. The job runs on an internal network with no egress, so a test that pulls `postgres:16` or Greenmail fails. Found 18 October 2026 by `monorepo-ci-docker-lane-offline`. Owner decision 18 October 2026: test images come from a thin, dumb local OCI registry on the node. Melt's launcher fetches from it, and FastEnv will too. It is not flowd's concern, so it is a crate in this repository. Images are not baked into the CI image, prefetched, or cached instead. The `ci-images` cache in `.forgectl.yaml` is unused.
 - **Binaries.** The `ccsd` daemon and the `sf` CLI the Platform tests run are built by cargo inside the CI run, into the CI's own target cache. Nothing is taken from the host.
 - **Chromium.** The image carries Debian's `chromium` and sets `CDP_CHROME_BIN`, for Platform's browser script tests.
 
-None of these tests skip. A test that cannot reach the launcher, the image registry (on the first run), Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
+None of these tests skip, except the named, reported list above for the docker_api lane. A test that cannot reach the launcher, the image registry (on the first run), Docker, Postgres, CCSD, or Chromium fails. The gate also fails before `cargo test` if no Docker daemon answers.
 
 What CI does not cover, and why:
 
-- The older Forge crates under `crates/` (`superfield`, `sf-*`, `sharp`, `nexum`, `fastenv`) and `wham` are not tested in CI. Their database tests return early when `DATABASE_URL`, `initdb`, or a pgvector image is missing, and many are `#[ignore]`d. A green run there would not prove they ran. `scripts/ci-gates.sh full` still runs `cargo test --workspace` on a developer host. Bringing a crate into CI needs a feature that removes its silent skips first.
+- The older Forge crates under `crates/` (`superfield`, `sf-*`, `sharp`, `fastenv`) and `wham` are not tested in CI. nexum's database tests leave the CI gate too (owner decision 18 October 2026). `ci/nexum-db-tests.sh` starts its database with the Docker CLI on a host port, which the docker_api lane cannot reach. `nexum-architecture-and-test-harness` tracks bringing them back on melt `testpg`. Their database tests return early when `DATABASE_URL`, `initdb`, or a pgvector image is missing, and many are `#[ignore]`d. A green run there would not prove they ran. `scripts/ci-gates.sh full` still runs `cargo test --workspace` on a developer host. Bringing a crate into CI needs a feature that removes its silent skips first.
 - `#[ignore]`d tests inside the CI package set are reported as collected, not executed.
 
 The first run of `ci` in the CI image, on 9 October 2026, executed 992 tests across 112 test binaries and found one test red on trunk: melt-runtime's `no_source_points_at_a_host_postgres` matched `5432` inside test data in `melt-telemetry` and `melt-cli`. The test data was changed and the guard was left as it is. Nothing is skipped by name.
 
 How the loop runs CI, decided 10 and 11 October 2026:
 
-- **One CI run per feature, merged serially.** Run `forgectl run-ci` for one feature at a time. Merge it before the next one starts. Reason: live runs share the host's cpus, memory, and disk. A branch that changes only documents runs the docs profile, described below.
+- **One CI run per feature, up to three at once.** `.forgectl.yaml` sets `ci.max_concurrent` to 3, decided by the owner on 14 October 2026. Three runs share the host's cpus, memory, and disk. A run counts only if its base is the current trunk at merge time. If trunk moved, rebase and run again. Never merge a stale run. Merges stay serial. If the cache budget refuses a run, stop and tell the owner. A branch that changes only documents runs the docs profile, described below.
 - **The target cache is per checkout.** `.forgectl.yaml` keys the `target` cache `per-${{ checkout }}`. Reason: every worktree mounts at `/workspace`, so a shared target let cargo's mtime freshness take another branch's crate for this one. Run `20261010T021849Z` is the evidence. A new worktree's first run is a cold build. forgectl reads CI settings from trunk, so the cache change merges first. Branches catch up to trunk afterwards.
 - **The CI container gets 4 cpus, 8g, and 4 cargo jobs.** `.forgectl.yaml` sets `--cpus=4`, `--memory=8g`, and `CARGO_BUILD_JOBS=4`. The host has 16 cpus and 62g. Reason: cargo sees every host cpu, and the cold per-checkout builds otherwise pass the run ceiling.
 
@@ -295,6 +305,8 @@ forgectl gates plan edits by capability. `spec` edits criteria, test plans, and 
 
 The whole sequence below is in this repository's forgectl plan as of 2 October 2026. Stages 2 to 6 each have a group (`stage-2-onboarding` to `stage-6-expert-model`) and every feature has dependency edges. Platform's own work sits in the `platform` group and in those stage groups. Work that belongs to `ctl` or `blueprint` is filed in their plans, not here. The `anomaly` group holds the telemetry work.
 
+Groups outside the stages: `sharp` (three phases), `wham`, `ui-kits`, `studio`, and `blueprint`. None is on the shortest path to a paying customer (section 2). Their CI coverage is part of "Now: CI first". `fastenv-design` is the design phase of Stage 4, item 2.
+
 Each stage names the customer outcome, the owning product for the gap, and the exit evidence. Stages are ordered by what unblocks the next stage, not by product ambition.
 
 ### Stage 0, now: consolidate and make the loop truthful
@@ -314,31 +326,49 @@ What the first run taught, and how to repeat it:
 
 - **Config on trunk first.** The gate is pinned to trunk's CI definition, so `.forgectl.yaml` and `ci/Dockerfile` had to land on trunk in a bootstrap commit before any feature could pass. ctl's `consumer-first-gate` covers this.
 - **Run from the main checkout.** `sync-all` run from a feature worktree records its pass under that branch's config, and `merge-feature` then refuses the feature. Run `sync-all` only from the main checkout, once trunk has the config.
-- **flowd must be running.** CI runs through flowd. Start the per-user daemon with `nohup setsid ~/tmp/ctl-pins/bin/flowd --config ~/.config/flowd/config.yaml &`. It listens on `/tmp/lucas-flowd/flowd.sock`. Stop it by killing that process.
+- **flowd starts on demand.** CI runs through flowd. No service manager starts it. A client spawns the `flowd` on `PATH` when it needs the daemon, as `lazy-spawn.md` in ctl sections 2 and 3 describes. The daemon exits after 30 minutes idle. Never enable a `flowd.service` unit on this host.
 - **Merge without pushing.** flowd's push key is unusable here, so use `merge-feature <id> --no-push` and push trunk with git.
 - **Trunk setting.** `set-default-branch` needs a flowd client, so `trunk: 'main'` was written into `.forgectl.yaml` by hand.
+
+### Now: CI first, decided 17 October 2026
+
+Owner decision 17 October 2026: fix monorepo CI before product expansion, hosted acceptance, Blueprint cleanup, or FastEnv implementation. The `ci-first` group holds the work. Negative priority ranks put it ahead of every other eligible feature, without breaking dependencies or live claims.
+
+Done means:
+
+- Postgres tests are isolated and reliable.
+- Runtime and deploy tests run unprivileged.
+- Container tests go through the Docker API proxy. CI runs with no root and no nested containers.
+- A warm full run takes under 10 minutes, with no test weakened.
+- Wham and Sharp tests run in CI, and a dependency audit gate runs.
+
+One prerequisite stays. Platform's protected flowd migration waits on its ctl release. Evidence stays advisory until protected execution is proven.
+
+Pick order after CI, replanned 18 October 2026. Priority ranks hold this order:
+
+1. CI first, from -3100 to -2150. This band also holds `wham-data-table`, which the Wham gate needs, and two fixes for flaky test hosts.
+2. The customer path, from -1500 to -800. It holds the Stage 3 gate, the Melt deploy work Platform needs, Stage 4 service requests, the FastEnv design phase, and the loop doc fixes. `platform-hosted-ingress-acceptance` stays parked as needs-operator until an owner says where its evidence runs.
+3. The rest of Melt, at rank 0.
+4. Work off the customer path, at rank 500: Blueprint, Wham, Studio, and Sharp phase 1 (section 2).
 
 ### Running the loop unattended
 
 Updated 2 October 2026. The `monorepo-consumer` features in ctl's plan are all built, so `workctl` may now drive this repository. One feature, `platform-discovery-document`, went from claim to a local merge through `workctl work` with CI and review passing. Evidence is advisory, because flowd runs under the developer's uid. At the time CI reported no test counts. It does since `ci-switch-to-ci-mode`, as section 4 describes under "What CI evidence covers". How to run it:
 
-- **Binaries.** The loop runs `forgectl`, `workctl`, and `flowd` from `~/tmp/ctl-pins/bin`. Never run them from `~/superfield/ctl/target/release`. ctl's own loop rebuilds that folder at will. In one session the binaries there moved from `018a8f1` to `d435a20`. Put `~/tmp/ctl-pins/bin` and `~/.bun/bin` on the `PATH`. Or point at forgectl with `FORGECTL_BIN=~/tmp/ctl-pins/bin/forgectl`. `source scripts/dev-env.sh` does both. It refuses a binary whose commit differs from the pin.
-- **Pinned ctl build.** The monorepo pins ctl by release tag. The file `ctl.pin` names the tag and its full commit SHA on one line. It is the only place the pin lives. On 10 October 2026 it names `v0.2.1` at commit `1002c31`. `bash scripts/ctl-pin.sh` clones that tag from `~/superfield/ctl` into `~/tmp/ctl-pins/<tag>`. It runs `cargo build --release --locked` there with its own target folder. It checks that each binary reports the pinned commit. Then it points the link `~/tmp/ctl-pins/bin` at that build's release folder. It refuses a name that is not a tag, such as a branch or a bare commit. It refuses a tag whose commit differs from the pin. It refuses a build folder at another commit or with local changes. `tests/ctl-pin-selftest.sh` checks these refusals in the `fast` gate.
-- **Choosing a pin.** ctl publishes a release tag per group, named `<group>/vYYYY.MM.DD`, and version tags such as `v0.2.0`. The owner does not cut them. The pin is the newest tag whose commit contains every other tag. `bash scripts/ctl-pin.sh --candidate` applies that rule and prints the tag. If no tag contains every other, the tags have diverged. Then the pin stays put until ctl tags a build that merges them.
-- **Moving the pin.** The coordinator checks ctl for new tags as the loop runs. Run `git -C ~/superfield/ctl fetch --tags` first. Then run `bash scripts/ctl-pin.sh --candidate`. If it names a newer tag, change the one line in `ctl.pin` to that tag and its full SHA. Run `bash scripts/ctl-pin.sh` to build it. flowd is one daemon shared with ctl's own loop, and ctl's loop restarts it onto ctl's promoted build. The pinned client works against a daemon of the same or a newer build. A newer client refuses an older daemon by name. Commit `ctl.pin` with a note on what the new build fixes.
-- **Pin history.** `v0.2.1` (`1002c31`) was set on 10 October 2026. It carries that night's CI fixes: the second-flowd kill, interrupted runs recorded as interrupted, flowd's idle exit, the per-checkout target cache, and the stale-daemon refusal. `v0.2.0` (`b9f52b8`) was set earlier the same day. It contains every ctl tag cut on 9 October 2026. Before tags existed the pin was a ctl commit built in ctl's own target folder. That was `b45af96` on 1 October 2026, `3359f70` on 2 October 2026, and `018a8f1` on 8 October 2026. `018a8f1` contains the `add-feature-comma-split`, `set-criteria-stale-legacy-checklist`, `ci-result-leaves-store-index-stale`, and `merge-lands-without-push-credential` fixes. At the `b45af96` build a plain `cargo build --release` built only `forgectl`. `flowd` was not rebuilt because a daemon ran from that binary.
-- **flowd.** It runs as the systemd user unit `~/.config/systemd/user/flowd.service`, under the developer's own uid, with `Restart=always`. Its `ExecStart` must run `%h/tmp/ctl-pins/bin/flowd`, never ctl's own target folder. After a pin moves, run `systemctl --user restart flowd`. Enable linger so it survives logout. Its push key does not load, so it cannot push to GitHub.
+- **Binaries.** The loop runs `forgectl`, `workctl`, and `flowd` from `PATH`. Never run them from `~/superfield/ctl/target/release`. ctl's own loop rebuilds that folder at will. In one session the binaries there moved from `018a8f1` to `d435a20`. Put the ctl binary folder and `~/.bun/bin` on the `PATH`. `source scripts/dev-env.sh` checks the binaries and sets `FORGECTL_BIN`.
+- **flowd.** It runs only on demand, under the developer's own uid. It is the `flowd` on `PATH`, never ctl's own target folder. This host has no systemd unit for it and no linger. Its push key does not load, so it cannot push to GitHub.
+- **flowd config is in the home directory, never in a root path.** This host runs flowd with `--config ~/.config/flowd/config.yaml`. Its policy, receipt key, push key, and secrets sit beside it. Its socket is `~/.local/state/flowd/run/flowd.sock`, and `~/.config/forgectl/config.yaml` points forgectl at it. Neither file lives under `/etc` or `/tmp`. Find the real path with `flowd --help`, never from an error message. ctl's docs and messages still name `/etc/flowd` for the system service, and that name is wrong on this host. The ctl feature `flowd-messages-name-loaded-config` fixes the messages. A grant needs `project: monorepo` as well as `step`, or flowd refuses to load the file. Reason: on 18 October 2026 forgectl's `docker_api` refusal named `/etc/flowd/config.yaml`, and the wrong path was repeated as fact.
 - **Worktrees.** Every worktree lives under `~/tmp/superfield-worktrees/monorepo/`. `workctl work` creates `wt-<id>` there. Never create a worktree inside or beside the repository.
 - **Login.** `workctl` reads `~/.claude/.credentials.json`. It is a symlink to the login under `~/.claude-lg`.
 - **Flow.** `develop-feature` is a registered workctl flow that implements one feature to its acceptance criteria, runs `scripts/ci-gates.sh fast`, and commits. Its definition is `ci/workctl-flows/develop-feature.yaml`. Register it with `workctl flow register develop-feature --file ci/workctl-flows/develop-feature.yaml`.
 - **One feature.** `workctl work --feature <id> --vendor claude --flow develop-feature --sync --no-sandbox` claims the feature and creates its worktree. It drives the agent through `develop-feature` and commits on the feature branch. `--sync` then runs the CI gates in the CI image through flowd and records the result on the feature. The coordinator reads the agent's reply, runs `forgectl check-merge-ready <id>`, then `forgectl merge-feature <id> --no-push`.
 - **Unattended run.** `workctl run --vendor claude --flow develop-feature --merge --no-sandbox` run under a supervisor. The `gate` capability it needs comes from flowd's policy, not from `FORGECTL_CAPS` ("Capabilities" in section 4). Use `--limit N` for a bounded trial.
-- **No host cargo test of the ctl workspace or forge-ci while a CI run is live.** Reason: a second flowd started by a ctl host test removed live CI containers on 10 October 2026. The stale-daemon refusal in the last item below closes that hole once the monorepo pins it.
-- **Keep disk above 40 GB.** Nothing collects cache partitions before ctl's prune is pinned. When a branch merges, delete its cache partition and its worktree `target/` at once, through a container. Reason: the disk reached 100% on 11 October 2026 from 30 GB per-checkout partitions.
+- **No host cargo test of the ctl workspace or forge-ci while a CI run is live.** Reason: a second flowd started by a ctl host test removed live CI containers on 10 October 2026. The stale-daemon refusal in the last item below closes that hole.
+- **Keep disk above 40 GB.** Nothing collects cache partitions yet. When a branch merges, delete its cache partition and its worktree `target/` at once, through a container. Reason: the disk reached 100% on 11 October 2026 from 30 GB per-checkout partitions.
 - **A parallel worker uses a private `CARGO_TARGET_DIR` and deletes it when done.** Reason: a shared target directory is the cause of the cross-branch artifact bug above, and a private one that is not deleted fills the disk.
-- **Release tags: one per completed plan group.** The tag is `<group>/vYYYY.MM.DD`, cut with `forgectl release-tag` at the group's last green commit. flowd's policy must grant `release-tag`, and the gate refuses without that entry. The by-hand fallback is "Cutting a release tag" in ctl's `AGENTS.md`. Reason: the monorepo pins ctl by tag, and the plan shows seven completed groups with no tag.
-- **What ctl has fixed, promoted at v0.2.1.** forgectl refuses a stale daemon. An interrupted run is recorded as interrupted. flowd's idle-exit bug is fixed. The CI cache default is per checkout. A cache prune exists. The pin above is still `018a8f1`. When the monorepo pins v0.2.1 or later, these workarounds can come out: the ban on a host ctl test during a live run, the manual deletion of cache partitions, and the rule to keep flowd's idle exit off. The rules on caught-up evidence and on lost runs stay.
-- **Disk bounds.** `.forgectl.yaml` sets `ci.cache_budget_bytes` to 64 GiB and `ci.min_free_disk_bytes` to 4 GiB, decided by the owner on 12 October 2026. The budget must cover one 7 GiB build directory per parallel checkout, so 12 GiB refused a fourth parallel run. They were unset, so ctl's 20 GiB defaults refused CI on a disk with 12 GiB free. One CI run writes about 17 GiB (a 7 GiB target plus the nested Docker data), so keep at least that free before a run. Scratch and worktrees live under `~/tmp`, never under `/tmp` or another root directory.
+- **Release tags: one per completed plan group.** The tag is `<group>/vYYYY.MM.DD`, cut with `forgectl release-tag` at the group's last green commit. flowd's policy must grant `release-tag`, and the gate refuses without that entry. The by-hand fallback is "Cutting a release tag" in ctl's `AGENTS.md`. Reason: a group's release is named by its tag, and the plan shows seven completed groups with no tag.
+- **What ctl has fixed, promoted at v0.2.1.** forgectl refuses a stale daemon. An interrupted run is recorded as interrupted. flowd's idle-exit bug is fixed. The CI cache default is per checkout. A cache prune exists. ctl is not pinned (owner decision 14 October 2026). The loop uses the build on `PATH`, which on 18 October 2026 is forgectl 0.4.0 at `ecf6d47`, later than v0.2.1. So these workarounds can come out: the ban on a host ctl test during a live run, the manual deletion of cache partitions, and the rule to keep flowd's idle exit off. The rules on caught-up evidence and on lost runs stay.
+- **Disk bounds.** `.forgectl.yaml` sets `ci.cache_budget_bytes` to 128 GiB and `ci.min_free_disk_bytes` to 4 GiB. The owner set 64 GiB on 12 October 2026 and raised it to 128 GiB on 14 October 2026 as a stopgap, because the cache held 62 GB and refused every CI run. The lasting fix is the ctl features superfield-build-cleanup and superfield-shared-compile-cache. The budget must cover one 7 GiB build directory per parallel checkout, so 12 GiB refused a fourth parallel run. They were unset, so ctl's 20 GiB defaults refused CI on a disk with 12 GiB free. One CI run writes about 17 GiB (a 7 GiB target plus the nested Docker data), so keep at least that free before a run. Scratch and worktrees live under `~/tmp`, never under `/tmp` or another root directory.
 - **Known gaps.** No sandbox image holds the `claude` CLI, so the agent runs unconfined. CI containers keep only stdout in forgectl's CI log. Trunk is pushed by hand because flowd's push key is unusable. Features that need an owner decision, such as `fastenv-open-decisions`, park as needs-operator.
 
 ### Stage 1: Platform becomes a Melt application
@@ -356,6 +386,8 @@ Owner: `melt`, then `platform`. Both are groups in the monorepo plan, so each it
 
 Exit: `bash platform/tests/git_roundtrip.sh` passes against a Platform binary that depends on Melt crates and not on Axum, with the API process reaching its Git worker over QUIC.
 
+Exit met 1 October 2026 by `platform-on-melt` (merge `82ff9a0`). Its criteria are this exit. The evidence is advisory.
+
 ### Stage 2: agent onboarding and identity, M1
 
 Owner: `ccsd`, then `melt`, then `platform`.
@@ -366,6 +398,8 @@ Owner: `ccsd`, then `melt`, then `platform`.
 4. CCSD's key operations have shipped, so Platform builds no local key store. A claim may be called CCSD-backed only once it uses a CCSD-held key and the signed Superfield CLI release verifies.
 
 Exit: a claimed agent authenticates with proof of possession. Replay, conflicting key, expired address, and lost-browser recovery are exercised.
+
+Exit met 9 October 2026 by `platform-onboarding-acceptance`. The `stage-2-onboarding` group is complete. The evidence is advisory.
 
 ### Stage 3: billing and hosted ingress, M1B and M2
 
@@ -384,6 +418,7 @@ Owner: `ctl` and `fastenv`.
 
 1. `flowd` v2 served for real: signed receipts, protected conditional push, separate uid install. Platform's own CI moves onto it first.
 2. FastEnv resumes from the monorepo crate, which is now the only copy. Settle OD-1 to OD-4, replace the placeholder eBPF program, and expose `fork`, `exec`, `diff`, `du` behind a service seam Platform can call.
+   Owner decision 14 October 2026: FastEnv is always rootless. Docker and FastEnv are mutually exclusive CI isolation backends. A project uses exactly one, naming both is a config error, and the run record names the one used. Docker is the CI focus now. FastEnv is redesigned, not patched, so the `fastenv-design` group comes before any implementation. The isolation-strength choice is still open and belongs to `fastenv-redesign-architecture`.
 3. Platform service requests with stable IDs, SHA pinning, and idempotent retries.
 
 Exit: a green result bound to SHA and workflow digest. An isolated task that completes, expires, and cannot reach another project.
@@ -428,8 +463,9 @@ A feature that cannot answer question 5 with "protected" is not a release featur
 
 - Claim the dogfood loop is active before Stage 0 exits.
 - Claim CCSD-backed identity before CCSD has code and a verified CLI release.
-- Depend on an unmerged branch or an untagged `ctl` revision as a release path.
+- Depend on an unmerged branch as a release path. An untagged `ctl` build on `PATH` is allowed for a release, the same as for the loop (owner decision 18 October 2026).
 - Open pull requests or issues on GitHub. The forge is `forgectl`; GitHub is a mirror.
+- Add or extend GitHub Actions workflows. Owner rule 14 October 2026: forgectl CI through flowd is the only CI. `monorepo-remove-gh-actions` retires the existing ones.
 - Copy a sibling's stub into Platform or Melt to close a milestone.
 - Rewrite TLS, cryptography, JSON, HTTP, QUIC, model inference, or another mature ubiquitous library. Buy small, own the layers above. "Buy versus build" in section 3 gives the reasons and the procedure.
 - Frame JavaScript UI frameworks as the alternative to Wham. Wham is the starting point.
