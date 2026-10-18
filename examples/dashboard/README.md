@@ -5,9 +5,16 @@ up, and which groups are blocked behind which. It is a read-only observer — it
 never mutates the plan.
 
 ```sh
-bun run examples/dashboard/server.ts
+bun run examples/dashboard/server.ts            # this repo
+bun run examples/dashboard/server.ts ../a ../b  # several repos
+bun run examples/dashboard/server.ts --help     # arguments, env vars, endpoints
 # → http://0.0.0.0:8787/
 ```
+
+Every repo path is checked before the server listens. A path that does not
+exist, or where `forgectl tree-status` finds no plan, stops the server with
+exit 1 and one `error: <path>: <reason>` line per bad path. It does not serve
+a dashboard for the paths that did resolve.
 
 ## Why this example exists
 
