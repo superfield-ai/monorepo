@@ -196,8 +196,7 @@ pub fn forward_raw(
     body: Option<&[u8]>,
     hijack: bool,
 ) -> Result<(), String> {
-    let mut daemon =
-        UnixStream::connect(socket).map_err(|e| format!("cannot reach docker: {e}"))?;
+    let mut daemon = forge_uds::connect(socket).map_err(|e| format!("cannot reach docker: {e}"))?;
     let body = body.unwrap_or_default();
     let mut head = format!("{method} {path_and_query} HTTP/1.1\r\nHost: docker\r\n");
     if hijack {

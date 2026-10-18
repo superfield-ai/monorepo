@@ -8,6 +8,8 @@ name = "workctl"
 path = "src/main.rs"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../crates/uds" }
 forge-core = { path = "../crates/core" }
 forge-flow = { path = "../crates/flow" }
 # For `RunExecutor`: the deterministic half of the shared step engine. workctl

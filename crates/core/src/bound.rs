@@ -656,14 +656,12 @@ enum ClaimStep {
 
 /// The bind-or-recover loop. The caller must hold the [`ClaimLock`].
 fn claim_locked(socket_path: &Path) -> Result<std::os::unix::net::UnixListener, ClaimStep> {
-    use std::os::unix::net::{UnixListener, UnixStream};
-
     const MAX_ATTEMPTS: u32 = 8;
     for _ in 0..MAX_ATTEMPTS {
-        match UnixListener::bind(socket_path) {
+        match forge_uds::bind(socket_path) {
             Ok(listener) => return Ok(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                match UnixStream::connect(socket_path) {
+                match forge_uds::connect(socket_path) {
                     Ok(_) => return Err(ClaimStep::Lost),
                     Err(_) => {
                         // Stale: nothing answers, the path still exists, and
@@ -783,9 +781,7 @@ pub fn run_step(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<RanStep, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
 
@@ -910,9 +906,7 @@ pub fn server_info(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<Option<wire::ServerInfoResponse>, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
     let payload = serde_json::to_vec(&wire::ServerInfoRequest {
@@ -953,9 +947,7 @@ pub fn dry_run(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<WouldRun, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
 
@@ -1048,9 +1040,7 @@ pub fn gate(
     socket_path: &Path,
     caller_command: &str,
 ) -> Result<GateOutcome, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
 
@@ -1097,8 +1087,7 @@ pub fn gate(
 /// its own connect call, so this is an optimization, not the only place the
 /// refusal can happen.
 pub fn refuse_if_unreachable(socket_path: &Path, caller_command: &str) -> Result<(), String> {
-    use std::os::unix::net::UnixStream;
-    match UnixStream::connect(socket_path) {
+    match forge_uds::connect(socket_path) {
         Ok(_) => Ok(()),
         Err(e) => Err(unreachable_message(socket_path, caller_command, &e)),
     }

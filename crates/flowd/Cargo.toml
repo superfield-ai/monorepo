@@ -12,6 +12,8 @@ name = "flowd"
 path = "src/main.rs"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
 # For `SandboxConfig`/`CacheMount`/`bound::wire` — the wire types this crate
 # shares with `crates/core/src/bound.rs`, and `cache::prepare_mounts` for
 # applying a run step's `cache:` mounts (`flowd-switch-run-executor` reuses

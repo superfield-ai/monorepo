@@ -229,7 +229,7 @@ pub fn render_table(generation: &str, rows: &[GrantEntry]) -> String {
 /// Client half: ask a running flowd for its grant inventory.
 pub fn fetch(socket: &Path, session_token: Option<String>) -> Result<GrantsListResponse, String> {
     use forge_core::bound::wire;
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+    let mut stream = forge_uds::connect(socket)
         .map_err(|e| format!("cannot reach flowd at {}: {e}", socket.display()))?;
     let request = GrantsListRequest {
         protocol: wire::PROTOCOL_VERSION,

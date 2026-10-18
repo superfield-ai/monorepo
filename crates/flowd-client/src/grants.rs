@@ -48,7 +48,7 @@ pub fn list_grants(
     socket: &Path,
     session_token: Option<&str>,
 ) -> Result<(String, Vec<GrantEntry>), String> {
-    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+    let mut stream = forge_uds::connect(socket)
         .map_err(|e| format!("cannot reach flowd at {}: {e}", socket.display()))?;
     let request = serde_json::json!({
         "protocol": PROTOCOL,

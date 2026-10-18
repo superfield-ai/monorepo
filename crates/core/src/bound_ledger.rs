@@ -16,9 +16,7 @@ pub fn ledger_verdict(
     workflow_hash: &str,
     caller_command: &str,
 ) -> Result<Option<wire::LedgerVerdictResponse>, BoundError> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+    let mut stream = forge_uds::connect(socket_path).map_err(|e| {
         BoundError::Unreachable(unreachable_message(socket_path, caller_command, &e))
     })?;
     let payload = serde_json::to_vec(&wire::LedgerVerdictRequest {
