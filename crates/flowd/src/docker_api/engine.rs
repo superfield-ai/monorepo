@@ -6,7 +6,6 @@
 //! a response ends at EOF; `Content-Length` and chunked bodies are both read.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 /// The socket of the real daemon. Only flowd holds it.
@@ -45,7 +44,7 @@ impl Engine {
         path_and_query: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<Response, String> {
-        let mut stream = UnixStream::connect(&self.socket)
+        let mut stream = forge_uds::connect(&self.socket)
             .map_err(|e| format!("cannot reach docker at {}: {e}", self.socket.display()))?;
         let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let mut head =

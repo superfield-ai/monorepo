@@ -53,6 +53,8 @@ name = "forgectl"
 path = "src/main.rs"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "crates/uds" }
 forge-core = { path = "crates/core" }
 forge-git = { path = "crates/git" }
 forge-ci = { path = "crates/ci" }

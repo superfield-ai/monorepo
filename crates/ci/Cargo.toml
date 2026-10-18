@@ -4,6 +4,8 @@ version = "0.4.0"
 edition = "2021"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
 forge-core = { path = "../core" }
 # For the flow surface a `run` step is written on: `ci-exec` is handed a step
 # definition in the same YAML dialect flows use, and `ci_command` desugars into

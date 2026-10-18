@@ -3,7 +3,6 @@
 //! fresh one each time it starts.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,7 +31,7 @@ impl WatchdogClient {
 
     /// Send one request and read its response.
     pub fn call(&self, request: &Request) -> Result<Response, String> {
-        let mut stream = UnixStream::connect(&self.socket)
+        let mut stream = forge_uds::connect(&self.socket)
             .map_err(|e| format!("watchdog at {} unreachable: {e}", self.socket.display()))?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));

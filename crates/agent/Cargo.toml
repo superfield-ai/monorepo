@@ -4,6 +4,8 @@ version = "0.4.0"
 edition = "2021"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
 forge-core = { path = "../core" }
 # For `apply_sandbox`/`CMD_PLACEHOLDER`: splicing a command into a wrapper
 # template at a `{cmd}` token never knew about prompts or vendors, so it now

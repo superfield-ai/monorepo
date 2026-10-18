@@ -91,7 +91,7 @@ pub fn release_gate_refusals(
                 refusals.push(lines.join("\n"));
             }
         }
-        if std::os::unix::net::UnixStream::connect(flowd_socket).is_ok() {
+        if forge_uds::connect(flowd_socket).is_ok() {
             if let Err(why) =
                 forge_ci::daemon_version::refuse_if_daemon_stale(flowd_socket, root, "forgectl claim")
             {

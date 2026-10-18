@@ -108,7 +108,7 @@ pub struct StatusInputs<'a> {
 /// Probe flowd's socket without sending it anything. There is no status
 /// request in the protocol, so a reachable socket is still "not queried".
 pub fn probe_flowd(socket: &Path) -> SourceHealth {
-    use std::os::unix::net::UnixStream;
+    
     if !socket.exists() {
         return SourceHealth {
             source: "flowd".into(),
@@ -116,7 +116,7 @@ pub fn probe_flowd(socket: &Path) -> SourceHealth {
             detail: format!("socket missing: {}", socket.display()),
         };
     }
-    match UnixStream::connect(socket) {
+    match forge_uds::connect(socket) {
         Ok(_) => SourceHealth {
             source: "flowd".into(),
             state: "not-queried".into(),

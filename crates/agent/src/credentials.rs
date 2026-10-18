@@ -425,7 +425,7 @@ fn fetch_ccsd(source: &CcsdSource) -> Result<Vec<u8>, String> {
     }
     #[cfg(unix)]
     {
-        if let Err(e) = std::os::unix::net::UnixStream::connect(&source.socket) {
+        if let Err(e) = forge_uds::connect(&source.socket) {
             return Err(format!("{name}: the ccsd daemon is unreachable: {e}"));
         }
     }

@@ -230,7 +230,7 @@ fn is_writable_by_caller(path: &Path) -> bool {
 }
 
 fn is_reachable(socket_path: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+    forge_uds::connect(socket_path).is_ok()
 }
 
 fn poll_until_reachable(socket_path: &Path, timeout: Duration) -> bool {

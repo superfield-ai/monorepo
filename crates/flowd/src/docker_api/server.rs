@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,7 +138,7 @@ impl Proxy {
             .map_err(|e| e.to_string())?;
         let socket = socket_path(&cfg.run_dir);
         let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket)
+        let listener = forge_uds::bind(&socket)
             .map_err(|e| format!("cannot bind {}: {e}", socket.display()))?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
@@ -216,7 +216,7 @@ impl Proxy {
     /// bound directory. What survives is named in the report.
     pub fn teardown(mut self) -> RunReport {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.socket);
+        let _ = forge_uds::connect(&self.socket);
         if let Some(h) = self.accept.take() {
             let _ = h.join();
         }

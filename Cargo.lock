@@ -459,6 +459,7 @@ name = "flowd-watchdog"
 version = "0.4.0"
 dependencies = [
  "forge-core",
+ "forge-uds",
  "serde",
  "serde_json",
  "tempfile",
@@ -476,6 +477,7 @@ version = "0.4.0"
 dependencies = [
  "forge-core",
  "forge-sandbox",
+ "forge-uds",
  "rustls",
  "rustls-pemfile 2.2.0",
  "rustls-pki-types",
@@ -496,6 +498,7 @@ dependencies = [
  "forge-flowd-protocol",
  "forge-git",
  "forge-sandbox",
+ "forge-uds",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -511,6 +514,7 @@ dependencies = [
  "forge-flow-model",
  "forge-flowd-protocol",
  "forge-git",
+ "forge-uds",
  "libc",
  "ring",
  "serde",
@@ -560,6 +564,7 @@ dependencies = [
  "forge-flowd-protocol",
  "forge-git",
  "forge-sandbox",
+ "forge-uds",
  "libc",
  "ring",
  "rustls",
@@ -583,6 +588,7 @@ dependencies = [
  "forge-flowd",
  "forge-flowd-proto-grpc",
  "forge-flowd-protocol",
+ "forge-uds",
  "rustls",
  "rustls-pemfile 1.0.4",
  "rustls-pki-types",
@@ -659,6 +665,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-uds"
+version = "0.4.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "forge-workflow"
 version = "0.4.0"
 dependencies = [
@@ -686,6 +699,7 @@ dependencies = [
  "forge-flowd-protocol",
  "forge-git",
  "forge-rustc-cache",
+ "forge-uds",
  "forge-workflow",
  "libc",
  "rustls",
@@ -2013,6 +2027,7 @@ dependencies = [
  "forge-flow",
  "forge-flowd",
  "forge-sandbox",
+ "forge-uds",
  "libc",
  "serde",
  "serde_json",
