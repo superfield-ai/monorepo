@@ -36,9 +36,24 @@ RUN apt-get update \
     && /usr/bin/chromium --version
 ENV CDP_CHROME_BIN=/usr/bin/chromium
 
-# Bun runs prettier for the document format check. Pinned to the version the
-# repository is developed against.
-RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v1.3.14"
+# Bun runs prettier for the document format check and Sharp's tsserver bridge.
+# ci/bun.version pins the version the repository is developed against.
+COPY ci/bun.version /opt/bun/bun.version
+RUN curl -fsSL https://bun.sh/install \
+        | BUN_INSTALL=/usr/local bash -s "bun-v$(cat /opt/bun/bun.version)" \
+    && test "$(bun --version)" = "$(cat /opt/bun/bun.version)"
+
+# Sharp's tsserver bridge (crates/sharp/ts-bridge) imports `typescript`. The CI
+# job has no egress, so the package is installed here at the version the
+# bridge's bun.lock pins. The source tree arrives as a bind mount without
+# node_modules, so NODE_PATH points bun at this copy. The bridge test runs bun
+# with --no-install and fails by name if the package does not resolve.
+COPY crates/sharp/ts-bridge/package.json crates/sharp/ts-bridge/bun.lock /opt/sharp-ts-bridge/
+RUN cd /opt/sharp-ts-bridge \
+    && bun install --frozen-lockfile \
+    && chmod -R a+rX /opt/sharp-ts-bridge \
+    && test -f node_modules/typescript/package.json
+ENV NODE_PATH=/opt/sharp-ts-bridge/node_modules
 
 # Prettier is installed here, at the version ci/prettier.version pins. The CI
 # job has no egress, so scripts/check-doc-prettier.sh runs this binary and never
@@ -53,8 +68,11 @@ RUN cd /opt/prettier \
     && test "$(prettier --version)" = "$(cat prettier.version)"
 
 # rust images ship rustc and cargo only. The gates need rustfmt and clippy.
+# Sharp's merge and scenario tests need rust-analyzer, at the same pinned
+# toolchain, and fail by name without it.
 # Re-open the toolchain directories so any uid can write cache entries.
-RUN rustup component add rustfmt clippy \
+RUN rustup component add rustfmt clippy rust-analyzer \
+    && rust-analyzer --version \
     && chmod -R a+rwX /usr/local/cargo /usr/local/rustup
 
 # The dependency audit gate (scripts/check-cargo-audit.py). The CI job has no egress, so the

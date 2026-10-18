@@ -9,13 +9,9 @@
 //! 2. **Compilation gate** — a merge whose output would not compile is refused
 //!    before it can be committed.
 //!
-//! Tests that require a live `rust-analyzer` and `cargo` are gated with
-//! `#[ignore]` so they do not break CI environments that lack those tools.
-//! Run them with:
-//!
-//! ```text
-//! cargo test -p sharp --test integration -- --ignored
-//! ```
+//! Tests that need `rust-analyzer` or `cargo` check for the tool first, through
+//! `support::require_tool`, and fail by name when it is absent. None is
+//! `#[ignore]`d. The CI image installs both tools at build time.
 //!
 //! The Postgres-backed episode and merge-flow tests live in `postgres.rs` and
 //! build only with `--features postgres` (`docs/git-backed-design.md` §14).
@@ -35,6 +31,9 @@ use sharp::cargo_check::{run_cargo_check, CheckResult};
 use sharp::semantic_merge::{semantic_merge_rust, three_way_merge, FileVersion, MergeOptions};
 use std::path::PathBuf;
 use tempfile::TempDir;
+
+mod support;
+use support::{require_cargo, require_rust_analyzer};
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -108,7 +107,7 @@ fn three_way_merge_conflict_markers_on_line_divergence() {
     );
 }
 
-// ── Semantic merge integration tests (require cargo + rust-analyzer) ─────────
+// ── Semantic merge integration tests (need cargo + rust-analyzer) ────────────
 
 /// **Differential test**: Sharp beats git on a Rust rename/edit fixture.
 ///
@@ -123,8 +122,9 @@ fn three_way_merge_conflict_markers_on_line_divergence() {
 /// 2. Propagate the rename to theirs' edit site.
 /// 3. Produce a merged file that compiles and uses the new name.
 #[tokio::test]
-#[ignore = "requires live rust-analyzer + cargo"]
 async fn sharp_beats_git_on_rename_edit_fixture() {
+    let rust_analyzer = require_rust_analyzer();
+    require_cargo();
     let base_src = r#"fn compute_value(x: i32) -> i32 {
     x * 2
 }
@@ -174,7 +174,7 @@ fn main() {
 
     let opts = MergeOptions {
         workspace_root: dir.path().to_path_buf(),
-        rust_analyzer_path: None,
+        rust_analyzer_path: Some(rust_analyzer),
         ra_timeout_ms: 90_000,
     };
 
@@ -213,8 +213,8 @@ fn main() {
 /// We directly synthesize a merge result with a type error and verify that
 /// `cargo check` detects it and the gate refuses the merge.
 #[tokio::test]
-#[ignore = "requires live cargo"]
 async fn non_compiling_merge_is_blocked() {
+    require_cargo();
     // Source with an intentional type error: passing a string where i32 expected.
     let bad_src = r#"fn add(a: i32, b: i32) -> i32 {
     a + b
@@ -250,8 +250,9 @@ fn main() {
 /// **Compilation gate via semantic_merge_rust**: a merge whose output would
 /// not compile is refused with `SharpError::MergeRefused`.
 #[tokio::test]
-#[ignore = "requires live rust-analyzer + cargo"]
 async fn semantic_merge_refuses_non_compiling_output() {
+    let rust_analyzer = require_rust_analyzer();
+    require_cargo();
     // ours deliberately introduces a type error.
     let base_src = "fn main() { let _x: i32 = 1; }\n";
     let ours_src = "fn main() { let _x: i32 = \"type error here\"; }\n";
@@ -274,7 +275,7 @@ async fn semantic_merge_refuses_non_compiling_output() {
 
     let opts = MergeOptions {
         workspace_root: dir.path().to_path_buf(),
-        rust_analyzer_path: None,
+        rust_analyzer_path: Some(rust_analyzer),
         ra_timeout_ms: 90_000,
     };
 
@@ -298,8 +299,8 @@ async fn semantic_merge_refuses_non_compiling_output() {
 /// Opens the rename fixture's `main.rs` and asks for references to the
 /// `compute_value` symbol.  Expects ≥ 2 locations (definition + call site).
 #[tokio::test]
-#[ignore = "requires live rust-analyzer"]
 async fn rust_analyzer_finds_rename_locations() {
+    let rust_analyzer = require_rust_analyzer();
     use sharp::rust_analyzer_client::{RustAnalyzerClient, RustAnalyzerClientOptions};
 
     let fixture_dir =
@@ -309,9 +310,9 @@ async fn rust_analyzer_finds_rename_locations() {
     let src = std::fs::read_to_string(&main_rs).expect("read fixture");
 
     let mut client = RustAnalyzerClient::new(RustAnalyzerClientOptions {
+        rust_analyzer_path: Some(rust_analyzer),
         workspace_root: fixture_dir.clone(),
         timeout_ms: 90_000,
-        ..Default::default()
     })
     .expect("create client");
 
@@ -451,8 +452,8 @@ fn main() {\n\
 /// Acceptance criterion: "A merge that would not compile is refused by the
 /// verification gate."
 #[tokio::test]
-#[ignore = "requires cargo on PATH"]
 async fn self_hosting_gate_compile_gate_refuses_bad_merge() {
+    require_cargo();
     use sharp::cargo_check::run_cargo_check;
     use tempfile::TempDir;
 
