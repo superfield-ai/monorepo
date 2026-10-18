@@ -634,7 +634,9 @@ fn a_service_starts_another_program_of_its_image_with_the_images_loader_and_libr
     let host = Host::new("exec");
     let (digest, layers) = host.add(&dynamic_image(&host));
     let port = free_port();
-    host.rt().deploy(&spec("exec-hello", &digest, port)).unwrap();
+    host.rt()
+        .deploy(&spec("exec-hello", &digest, port))
+        .unwrap();
     let tree = host.container_dir("exec-hello").join("root");
     let in_tree = |p: &str| p.starts_with(&format!("{}/", tree.display()));
 
@@ -712,7 +714,10 @@ fn an_image_whose_user_is_not_root_runs_without_weak_isolation() {
     s.weak_isolation_ok = false;
     s.network = melt_runtime::Network::Host;
     host.rt().deploy(&s).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(host.rt().status("exec-hello").unwrap().health, Health::Healthy);
+    assert_eq!(
+        host.rt().status("exec-hello").unwrap().health,
+        Health::Healthy
+    );
     // It runs as the invoking user: the tier never assumes root.
     let info = host.get("exec-hello", port, "/info");
     // SAFETY: getuid takes no arguments.
@@ -738,7 +743,7 @@ fn a_runtime_never_kills_another_runtimes_service_of_the_same_name() {
     let host = Host::new("two");
     let (image, _) = host.add(&hello_image("a"));
     let port = free_port();
-    let first = host.rt().deploy(&spec("hello", &image, port)).unwrap();
+    let first = host.rt().deploy(&spec("two-hello", &image, port)).unwrap();
     let other = Runtime::open(RuntimeConfig {
         root: host.dir.join("runtime-2"),
         cgroup_root: PathBuf::from("/sys/fs/cgroup/unused-by-this-tier"),
@@ -748,17 +753,20 @@ fn a_runtime_never_kills_another_runtimes_service_of_the_same_name() {
         .store()
         .import_layout(
             &host.layout,
-            &write_image(&host.layout, &hello_image("a")).reference("hello"),
+            &write_image(&host.layout, &hello_image("a")).reference("two-hello"),
         )
         .unwrap();
     let port2 = free_port();
-    other.deploy(&spec("hello", &image, port2)).unwrap();
-    other.stop("hello").unwrap();
+    other.deploy(&spec("two-hello", &image, port2)).unwrap();
+    other.stop("two-hello").unwrap();
     assert!(
         Path::new(&format!("/proc/{}", first.pid)).exists(),
         "the other runtime killed this runtime's service"
     );
-    assert_eq!(host.rt().status("hello").unwrap().health, Health::Healthy);
-    assert_eq!(host.get("hello", port, "/healthz"), "ok\n");
+    assert_eq!(
+        host.rt().status("two-hello").unwrap().health,
+        Health::Healthy
+    );
+    assert_eq!(host.get("two-hello", port, "/healthz"), "ok\n");
     drop(other);
 }
