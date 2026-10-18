@@ -7,6 +7,7 @@
 //!
 //! `testpg` and `testmail` are test helpers that start Postgres and Greenmail through this launcher, with a
 //! published loopback port and a named user. No Docker CLI is involved (`docs/decisions.md`, 2026-10-12).
+//! `testchild` runs one test again in a child process with its own environment, so no test changes its own.
 
 mod cgroup;
 mod error;
@@ -27,6 +28,7 @@ mod unpack;
 mod unpriv;
 mod users;
 
+pub mod testchild;
 pub mod testmail;
 pub mod testpg;
 
