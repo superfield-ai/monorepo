@@ -1,7 +1,7 @@
 # Phase: flowd
 
 > **Superseded.** The current delivery roadmap is
-> [`phase2-ctl-plan.md`](../../phase2-ctl-plan.md) at the repository root;
+> [`phase2-ctl-plan.md`](phase2-ctl-plan.md) in this directory;
 > this document is kept as the reading order and exit criteria for the flowd
 > phase it planned. See the [documentation index](../README.md) for the full
 > owner map.
