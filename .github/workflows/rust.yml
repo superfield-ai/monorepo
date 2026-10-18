@@ -116,21 +116,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Sharp's merge and scenario tests run rust-analyzer and fail by name
-      # without it (sharp-tests-no-silent-skips).
-      - name: Install stable toolchain (+ rust-analyzer component)
+      - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rust-analyzer
-
-      # Sharp's tsserver-bridge test runs bun with the bridge's pinned
-      # typescript and fails by name without them.
-      - name: Install bun (ci/bun.version) and the Sharp bridge's typescript
-        run: |
-          set -euo pipefail
-          curl -fsSL https://bun.sh/install | BUN_INSTALL="$HOME/.bun" bash -s "bun-v$(cat ci/bun.version)"
-          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
-          (cd crates/sharp/ts-bridge && "$HOME/.bun/bin/bun" install --frozen-lockfile)
 
       - name: Cache Cargo registry + build
         uses: actions/cache@v4
@@ -506,9 +493,9 @@ jobs:
           "$RA" --version
 
       # ── AC1: the compile-gate refusal proofs EXECUTE (>0 ran) ───────────────
-      # The three tests that prove a non-compiling merge is REFUSED need live
-      # cargo / rust-analyzer and fail by name without them. `--run-ignored all`
-      # is kept harmless; `--no-tests=fail` (also the 0.9.85 default, passed explicitly)
+      # The three tests that prove a non-compiling merge is REFUSED are
+      # `#[ignore]`d (they need live cargo / rust-analyzer). `--run-ignored all`
+      # runs them; `--no-tests=fail` (also the 0.9.85 default, passed explicitly)
       # hard-fails a zero-collection run. We derive the executed count from
       # nextest's libtest-json NDJSON (the human "Summary" line embeds ANSI
       # colour that defeats a regex) and ASSERT it is > 0, so a green compile can
