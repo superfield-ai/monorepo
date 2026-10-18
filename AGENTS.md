@@ -88,12 +88,13 @@ older than the client (`sync-all`/`run-ci`, since
 `flowd-stale-executor-refused`), and — since `release-hygiene-gate` — the
 start of the next feature. `claim`, `select-next --claim` and
 `select-batch --claim` refuse by name, with the command to run, while a
-complete group has no tag on trunk, while a built binary under
-`target/release` reports a commit other than trunk's (or `-dirty`), or
-while the running flowd is older than the client. `--allow-stale-release`
-is the one override; it is recorded on the claim and `show-feature` prints
-it, so an emergency claim is possible and visible. A repository with no
-`target/release` and no plan groups is unaffected.
+complete group has no tag on trunk, or while the running flowd is older
+than the client. They never compare an installed or built binary with
+trunk: the install need not match trunk between releases
+(`path-binaries-only-code`). `--allow-stale-release` is the one override;
+it is recorded on the claim and `show-feature` prints it, so an emergency
+claim is possible and visible. A repository with no plan groups and no
+running flowd is unaffected.
 
 The first release under this cycle was `v0.2.0` on 2026-10-10.
 
