@@ -89,6 +89,13 @@ flowd adopts the same shape:
 
 ## 3. Binary resolution for auto-spawn
 
+> **Operating rule, 2026-10-18.** Work is driven only by the installed
+> binaries on `PATH`, never by a build under `target/` (`AGENTS.md`, "Which
+> binary drives the work"). The repo-root `target/release/flowd` tier below
+> is the code's current behaviour, not the intended one: start flowd from the
+> installed binary, and treat a daemon spawned from `target/release` as a
+> defect to restart.
+
 The client resolves which `flowd` binary to spawn the same three-tier way
 `forgectl`'s own plugin resolves `forgectl` itself
 (`plugins/forgectl/skills/demo-loop/SKILL.md`, "Binary resolution"), so the

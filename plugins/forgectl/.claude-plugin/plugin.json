@@ -1,7 +1,7 @@
 {
   "name": "forgectl",
   "displayName": "forgectl",
-  "version": "0.33.21",
+  "version": "0.33.22",
   "description": "Local-first task planning for forgectl-managed repos: shared status/next/add/spec/replan/capture/done/backup/demo-loop skills plus a Stop hook that refuses to end a session with work the loop will not pick up. Private plugin \u2014 only discoverable through this repo's own local marketplace.",
   "author": {
     "name": "superfield"

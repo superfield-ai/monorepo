@@ -22,12 +22,13 @@ A save holds an `flock` on `<store>.write-lock` for the whole of its work, so tw
 
 The forge CLI lives in a **library** (`src/lib.rs`, exposing `run()`) with one thin binary over it: `forgectl` (`src/main.rs`). It used to ship a second, `fctl` (`src/bin/fctl.rs`), as a short alias; retired once every self-description the tool emits — the version banner, clap's usage output, every capability refusal — turned out to already say `forgectl`, so the alias was teaching agents a name the binary did not actually answer to.
 
-## Two Binaries, Two Jobs
+## Installed Binaries Drive the Work
 
-- `target/debug/forgectl` — the build **under test**. Changes go here. Rebuilt by every `cargo build`.
-- `target/release/forgectl` — the build **you dogfood with**. Drives the plan. Rebuilt only when you decide the tree is good enough.
+- `target/debug` and `target/release` hold builds **under test**. Tests run them; nothing drives the plan with them.
+- The installed release on `PATH` (`~/.local/bin`, written by `scripts/install-release.sh`) **drives the work**, for this repo and every other project on the node.
+- A newer build reaches `PATH` only through a release: version bump, build, install, flowd restart (`AGENTS.md`, "The release cycle").
 
-Binary resolution order: `$FORGECTL_BIN`, then `<repo-root>/target/release/forgectl`, then `forgectl` on `PATH`. Never `target/debug`.
+The plugin resolves `$FORGECTL_BIN`, then `forgectl` on `PATH`. It never resolves a build under `target/`.
 
 ## Motivation
 
