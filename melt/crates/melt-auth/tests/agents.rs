@@ -12,35 +12,34 @@ use melt_auth::token::{
 use melt_core::Redacted;
 use melt_cred::kms::Kms;
 use melt_data::audit::{apply_audit, AuditLog};
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::{ConnectOptions, Connection, Pool};
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use std::sync::Arc;
 use std::sync::Barrier;
-use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     }
 }
 
 struct Env {
-    pg: TestPg,
+    pg: Scope,
     issuer: Arc<Issuer>,
 }
 
 impl Env {
     fn new() -> Env {
-        let pg = start();
-        let roles = default_roles()
+        let pg = shared().scope();
+        let roles = default_roles_for(&pg.suffix)
             .into_iter()
             .map(|r| (r, Redacted::new("pw".to_string())))
             .collect();
@@ -50,11 +49,13 @@ impl Env {
         })
         .unwrap();
         let mut app =
-            Connection::connect(&opts(&pg, USER, &pg.password, "superfield_app")).unwrap();
+            Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_app")))
+                .unwrap();
         apply_auth(&mut app).unwrap();
         apply_agents(&mut app).unwrap();
         apply_audit(
-            &mut Connection::connect(&opts(&pg, USER, &pg.password, "superfield_audit")).unwrap(),
+            &mut Connection::connect(&opts(&pg, USER, &pg.password, &pg.name("superfield_audit")))
+                .unwrap(),
         )
         .unwrap();
         Env {
@@ -64,12 +65,28 @@ impl Env {
     }
 
     fn app_pool(&self) -> Pool {
-        Pool::new(opts(&self.pg, "app_rw", "pw", "superfield_app"), 6)
+        Pool::new(
+            opts(
+                &self.pg,
+                &self.pg.name("app_rw"),
+                "pw",
+                &self.pg.name("superfield_app"),
+            ),
+            6,
+        )
     }
 
     fn audit(&self) -> Arc<AuditLog> {
         Arc::new(AuditLog::new(
-            Pool::new(opts(&self.pg, "audit_w", "pw", "superfield_audit"), 2),
+            Pool::new(
+                opts(
+                    &self.pg,
+                    &self.pg.name("audit_w"),
+                    "pw",
+                    &self.pg.name("superfield_audit"),
+                ),
+                2,
+            ),
             Arc::new(Kms::new(vec![(1, [2u8; 32])]).unwrap()),
         ))
     }
@@ -119,9 +136,13 @@ impl Env {
     }
 
     fn audit_actions(&self) -> Vec<String> {
-        let mut c =
-            Connection::connect(&opts(&self.pg, USER, &self.pg.password, "superfield_audit"))
-                .unwrap();
+        let mut c = Connection::connect(&opts(
+            &self.pg,
+            USER,
+            &self.pg.password,
+            &self.pg.name("superfield_audit"),
+        ))
+        .unwrap();
         c.query(
             "select action || ':' || actor_id from audit_log order by id",
             &[],
@@ -520,7 +541,12 @@ fn if_the_audit_store_is_down_agent_management_is_refused_and_nothing_changes() 
     let id = good.register(&alice, "bot", &["reports:read"]).unwrap();
     let (tok, _) = good.issue_token(&alice, &id, 3600).unwrap();
 
-    let mut dead = opts(&env.pg, "audit_w", "pw", "superfield_audit");
+    let mut dead = opts(
+        &env.pg,
+        &env.pg.name("audit_w"),
+        "pw",
+        &env.pg.name("superfield_audit"),
+    );
     dead.port = 1;
     let blind = env.registry_with(Arc::new(AuditLog::new(
         Pool::new(dead, 1),

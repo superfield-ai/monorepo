@@ -13,6 +13,10 @@ fn platform(pg: &TestPg, db: &str, args: &[&str]) -> Output {
         .env("PLATFORM_DB_USER", USER)
         .env("PLATFORM_DB_PASSWORD", &pg.password)
         .env("PLATFORM_DB_NAME", db)
+        .env(
+            "PLATFORM_DB_TIMEOUT_SECS",
+            melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+        )
         .output()
         .unwrap()
 }

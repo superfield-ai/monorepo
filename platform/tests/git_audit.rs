@@ -51,7 +51,7 @@ fn app_role(pg: &TestPg, db: &str) -> Connection {
         user: USER.into(),
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
     })
     .unwrap()
 }
@@ -96,6 +96,10 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
             .env("PLATFORM_DB_USER", USER)
             .env("PLATFORM_DB_PASSWORD", &pg.password)
             .env("PLATFORM_DB_NAME", db)
+            .env(
+                "PLATFORM_DB_TIMEOUT_SECS",
+                melt_runtime::testpg::CLIENT_TIMEOUT.as_secs().to_string(),
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd
@@ -115,7 +119,8 @@ fn start_api(pg: &TestPg, db: &str) -> Api {
 
 fn http(port: u16, method: &str, path: &str, bearer: Option<&str>, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.set_read_timeout(Some(melt_runtime::testpg::CLIENT_TIMEOUT))
+        .unwrap();
     let auth = bearer
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
         .unwrap_or_default();
@@ -549,6 +554,10 @@ fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
     assert_eq!(rows[3].4["reason"], "bootstrap_token_required");
 
     // The audit store refuses the row. The refusal still answers, and soon.
+    let t = std::time::Instant::now();
+    let (status, _) = http(api.port, "GET", route, None, "");
+    assert_eq!(status, 401);
+    let baseline = t.elapsed();
     let mut c = app_role(&pg, db);
     c.batch_execute(
         "create function refuse_audit() returns trigger language plpgsql as $$
@@ -560,10 +569,13 @@ fn an_edge_refusal_leaves_a_denied_row_and_an_audit_failure_never_blocks_it() {
     let started = std::time::Instant::now();
     let (status, _) = http(api.port, "GET", route, None, "");
     assert_eq!(status, 401);
+    // The bound is measured, not fixed: a refusal whose audit write hangs would wait out the statement timeout,
+    // far above twenty healthy refusals, and a loaded host slows the baseline and the bound together.
+    let bound = (baseline * 20).max(Duration::from_secs(1));
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
+        started.elapsed() < bound,
+        "{:?} vs {bound:?}",
         started.elapsed()
     );
-    assert_eq!(edge_rows(&pg, db).len(), 4, "the failed write left no row");
+    assert_eq!(edge_rows(&pg, db).len(), 5, "the failed write left no row");
 }

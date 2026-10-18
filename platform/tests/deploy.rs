@@ -25,7 +25,6 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 use melt_core::Redacted;
 use melt_pg::{ConnectOptions, Connection};
@@ -351,7 +350,7 @@ impl Host {
             user: user.into(),
             password: Redacted::new(password.into()),
             database: database.into(),
-            timeout: Some(Duration::from_secs(30)),
+            timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
         }
     }
 
@@ -371,7 +370,7 @@ impl Host {
     fn db_service(&self, admin: &Path) -> String {
         let port = self.db_port;
         format!(
-            "  - name: db\n    image: {POSTGRES}\n    network: host\n    read_only_root: false\n    stop_grace_secs: 30\n    args: [postgres, -c, 'listen_addresses=127.0.0.1', -c, 'port={port}']\n    env:\n      PGPORT: '{port}'\n      POSTGRES_PASSWORD_FILE: /run/secrets/admin-password\n      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256\n    secrets: {{admin-password: {}}}\n    volumes: {{data: /var/lib/postgresql/data}}\n    health: {{kind: tcp, port: {port}, deadline_secs: 240}}\n",
+            "  - name: db\n    image: {POSTGRES}\n    network: host\n    read_only_root: false\n    stop_grace_secs: 30\n    args: [postgres, -c, 'listen_addresses=127.0.0.1', -c, 'port={port}']\n    env:\n      PGPORT: '{port}'\n      POSTGRES_PASSWORD_FILE: /run/secrets/admin-password\n      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256\n    secrets: {{admin-password: {}}}\n    volumes: {{data: /var/lib/postgresql/data}}\n    health: {{kind: pg, port: {port}, user: postgres, database: postgres, password_secret: admin-password, deadline_secs: 240}}\n",
             admin.display()
         )
     }
@@ -396,7 +395,9 @@ impl Host {
             "seed",
             digest,
             &format!(
-                "    args: [seed]\n    timeout_secs: 120\n    env:\n      HOME: /tmp\n{}    secrets: {{admin-password: {}}}\n",
+                // Let melt deploy use its job completion deadline. The seed command's own Postgres client
+                // deadline is the load-sensitive guard; this test must not add a shorter wall-clock limit.
+                "    args: [seed]\n    env:\n      HOME: /tmp\n{}    secrets: {{admin-password: {}}}\n",
                 self.db_env("postgres", "/run/secrets/admin-password"),
                 admin.display()
             ),
@@ -452,7 +453,8 @@ impl Drop for Host {
 
 fn request(port: u16, method: &str, path: &str, bearer: &str, body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.set_read_timeout(Some(melt_runtime::testpg::CLIENT_TIMEOUT))
+        .unwrap();
     let auth = if bearer.is_empty() {
         String::new()
     } else {
@@ -553,16 +555,6 @@ fn clone_and_read(base: &str, work: &Path, agent: &str, repo: &str, into: &str, 
     assert_eq!(fs::read_to_string(copy.join("README.md")).unwrap(), text);
 }
 
-fn wait_for_health(port: u16) {
-    for _ in 0..100 {
-        if request(port, "GET", "/health", "", "").0 == 200 {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    panic!("the deployed edge never answered /health");
-}
-
 #[test]
 fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_runtime() {
     let h = Host::new();
@@ -649,7 +641,6 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
     );
 
     // 4. Git through the deployed edge, and the registry row in the deployed database.
-    wait_for_health(h.edge_port);
     let agent = push_and_clone(&h.base(), h.edge_port, work.path(), "blank", "first\n");
     let mut conn =
         Connection::connect(&h.db_options("postgres", ADMIN_PASSWORD, "superfield_app")).unwrap();
@@ -700,7 +691,6 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         (state.as_str(), current.as_str()),
         ("healthy", image1.to_string().as_str())
     );
-    wait_for_health(h.edge_port);
     // The repositories were on the volume, so the old release still has them.
     clone_and_read(
         &h.base(),
@@ -722,7 +712,6 @@ fn platform_deploys_serves_git_rolls_back_a_bad_release_and_upgrades_on_melt_run
         (state.as_str(), current.as_str()),
         ("healthy", image2.to_string().as_str())
     );
-    wait_for_health(h.edge_port);
     clone_and_read(
         &h.base(),
         work.path(),

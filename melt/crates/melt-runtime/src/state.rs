@@ -23,6 +23,7 @@ use crate::launch::{ContainerRecord, Limits, Mount, Network};
 use crate::reference::Digest;
 use crate::service::ServiceSpec;
 use crate::sys;
+use crate::unpriv::Tier;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -42,13 +43,27 @@ pub(crate) struct State {
     /// Why no container runs, when a runtime found it dead or refused its record.
     #[serde(default)]
     pub note: Option<String>,
+    /// The launcher tier of the last deploy. A file from before tiers existed reads as none.
+    #[serde(default)]
+    pub tier: Option<Tier>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum ProbeRecord {
-    Http { port: u16, path: String },
-    Tcp { port: u16 },
+    Http {
+        port: u16,
+        path: String,
+    },
+    Tcp {
+        port: u16,
+    },
+    Postgres {
+        port: u16,
+        user: String,
+        database: String,
+        password_file: String,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -74,6 +89,10 @@ pub(crate) struct SpecRecord {
     /// The directories mounted into the container. The paths are recorded, never what the files hold.
     #[serde(default)]
     pub mounts: Vec<MountRecord>,
+    #[serde(default)]
+    pub tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub weak_isolation_ok: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -105,6 +124,18 @@ impl From<&ServiceSpec> for SpecRecord {
                     path: path.clone(),
                 },
                 Probe::Tcp { port } => ProbeRecord::Tcp { port: *port },
+                Probe::Postgres {
+                    port,
+                    user,
+                    database,
+                    password_file,
+                    ..
+                } => ProbeRecord::Postgres {
+                    port: *port,
+                    user: user.clone(),
+                    database: database.clone(),
+                    password_file: password_file.clone(),
+                },
             },
             probe_timeout_ms: ms(s.health.timeout),
             probe_interval_ms: ms(s.health.interval),
@@ -121,6 +152,8 @@ impl From<&ServiceSpec> for SpecRecord {
                     read_only: m.read_only,
                 })
                 .collect(),
+            tcp_ports: s.tcp_ports.clone(),
+            weak_isolation_ok: s.weak_isolation_ok,
         }
     }
 }
@@ -145,6 +178,31 @@ impl SpecRecord {
                         path: path.clone(),
                     },
                     ProbeRecord::Tcp { port } => Probe::Tcp { port: *port },
+                    ProbeRecord::Postgres {
+                        port,
+                        user,
+                        database,
+                        password_file,
+                    } => {
+                        let source = self
+                            .mounts
+                            .iter()
+                            .find(|m| m.target == "/run/secrets")
+                            .map(|m| PathBuf::from(&m.source).join(password_file))
+                            .ok_or_else(|| {
+                                Error::Service("Postgres health probe has no secrets mount".into())
+                            })?;
+                        let password = fs::read_to_string(source).map_err(|e| {
+                            Error::Service(format!("cannot read Postgres health secret: {e}"))
+                        })?;
+                        Probe::Postgres {
+                            port: *port,
+                            user: user.clone(),
+                            database: database.clone(),
+                            password: password.trim_end().into(),
+                            password_file: password_file.clone(),
+                        }
+                    }
                 },
                 timeout: Duration::from_millis(self.probe_timeout_ms),
                 interval: Duration::from_millis(self.probe_interval_ms),
@@ -162,6 +220,8 @@ impl SpecRecord {
                     read_only: m.read_only,
                 })
                 .collect(),
+            tcp_ports: self.tcp_ports.clone(),
+            weak_isolation_ok: self.weak_isolation_ok,
         })
     }
 }

@@ -29,9 +29,20 @@ ci:
       command: 'bash scripts/ci-gates.sh docs'
   # Both bounds were unset, so ctl's 20 GiB defaults applied: one CI run refused
   # to start on a disk with 12 GiB free. Set to what this machine can carry.
-  cache_budget_bytes: 68719476736
+  # Raised from 64 GiB to 128 GiB on 14 October 2026 by the owner: the cache held 62 GB and
+  # refused every CI run. A stopgap until superfield-build-cleanup and superfield-shared-compile-cache land in ctl.
+  # Raised from 128 GiB to 160 GiB on 15 October 2026 at the supervisor's request: the cache was one entry, a 126 GB
+  # CI target, so LRU eviction could not trim it and every run was refused ('cache budget exceeded'). A stopgap
+  # until ctl sweeps old artifacts inside one target.
+  cache_budget_bytes: 171798691840
+  # Three CI runs at once, decided by the owner on 14 October 2026. A run takes 4 cpus and 8g
+  # and the host has 16 cpus and 62g. One run at a time left 18 features about nine hours deep.
+  max_concurrent: 3
   min_free_disk_bytes: 4294967296
-  capabilities: ['network', 'nested_containers']
+  # `monorepo-ci-docker-proxy`: the container tests start containers through forgectl's per-run docker
+  # API proxy as an unprivileged uid. No root-equivalent nested_containers grant.
+  sandbox: [docker]
+  capabilities: ['network', 'docker_api']
   cache:
     - name: cargo-registry
       paths:

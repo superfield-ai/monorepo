@@ -1,0 +1,4 @@
+git = "wrong"
+sharp = "dilemma"
+check = 'test "$(ls migrations | grep -c "^0002_")" -eq 1'
+taxonomy = "C8"
