@@ -39,7 +39,10 @@ ci:
   # and the host has 16 cpus and 62g. One run at a time left 18 features about nine hours deep.
   max_concurrent: 3
   min_free_disk_bytes: 4294967296
-  capabilities: ['network', 'nested_containers']
+  # `monorepo-ci-docker-proxy`: the container tests start containers through forgectl's per-run docker
+  # API proxy as an unprivileged uid. No root-equivalent nested_containers grant.
+  sandbox: [docker]
+  capabilities: ['network', 'docker_api']
   cache:
     - name: cargo-registry
       paths:
