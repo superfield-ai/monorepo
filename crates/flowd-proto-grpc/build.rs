@@ -6,13 +6,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("cargo:rerun-if-changed={}", proto_file.display());
 
-    // Use system protoc if available
-    if std::env::var("PROTOC").is_err() && std::path::Path::new("/usr/local/bin/protoc").exists() {
-        std::env::set_var("PROTOC", "/usr/local/bin/protoc");
+    // Use the system protoc when `$PROTOC` names none. Handed to prost as a
+    // config value rather than by setting `$PROTOC` on this process
+    // (`tests-never-mutate-process-env`: `clippy.toml` bans
+    // `std::env::set_var` workspace-wide).
+    // The first `protoc` on `$PATH`, wherever the host keeps it, rather than
+    // a fixed install prefix.
+    let system_protoc = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("protoc"))
+            .find(|candidate| candidate.is_file())
+    });
+    let mut config = prost_build::Config::new();
+    if std::env::var("PROTOC").is_err() {
+        if let Some(protoc) = &system_protoc {
+            config.protoc_executable(protoc);
+        }
     }
 
-    let protoc_available =
-        std::env::var("PROTOC").is_ok() || std::path::Path::new("/usr/local/bin/protoc").exists();
+    let protoc_available = std::env::var("PROTOC").is_ok() || system_protoc.is_some();
 
     if protoc_available {
         std::fs::create_dir_all(&out_dir)?;
@@ -20,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build_server(true)
             .build_client(true)
             .out_dir(&out_dir)
-            .compile_protos(&[proto_file], &[proto_dir])?;
+            .compile_protos_with_config(config, &[proto_file], &[proto_dir])?;
 
         let generated_file = out_dir.join("flowd.v2.rs");
         if generated_file.exists() {

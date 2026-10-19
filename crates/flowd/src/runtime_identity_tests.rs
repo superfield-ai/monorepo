@@ -250,7 +250,7 @@ fn the_sweep_keeps_the_workspace_of_a_live_attempt_and_removes_the_rest() {
 fn the_sweep_leaves_a_live_attempts_container_alone_and_removes_a_dead_ones() {
     let docker = Command::new("docker").arg("version").output();
     if !docker.map(|o| o.status.success()).unwrap_or(false) {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let _lock = lock_real_flowd_starts();

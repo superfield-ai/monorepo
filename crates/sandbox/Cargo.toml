@@ -1,6 +1,6 @@
 [package]
 name = "forge-sandbox"
-version = "0.2.1"
+version = "0.6.0"
 edition = "2021"
 
 [dependencies]
@@ -12,3 +12,8 @@ edition = "2021"
 forge-core = { path = "../core" }
 # For reading a login file's expiry (`sandboxed-cli-login`).
 serde_json = "1"
+
+[dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
+# For openat2 in the bind-source experiment tests (`ci-docker-test-lane`).
+libc = "0.2"

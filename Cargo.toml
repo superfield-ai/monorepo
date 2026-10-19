@@ -24,7 +24,7 @@ debug = false
 
 [package]
 name = "forgectl"
-version = "0.2.1"
+version = "0.6.0"
 edition = "2021"
 # `forgectl-tests-fewer-binaries`: tests/*.rs are modules of three test
 # executables (binary, library, docs), not one executable each — 71 files
@@ -53,6 +53,8 @@ name = "forgectl"
 path = "src/main.rs"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "crates/uds" }
 forge-core = { path = "crates/core" }
 forge-git = { path = "crates/git" }
 forge-ci = { path = "crates/ci" }
@@ -62,7 +64,8 @@ forge-flow = { path = "crates/flow" }
 forge-flowd-protocol = { path = "crates/flowd-protocol" }
 forge-flowd-client = { path = "crates/flowd-client" }
 ctl-compat = { path = "crates/ctl-compat" }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+# `signal`: run-ci's stop notice (`forgectl-ci-cancel-command`).
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -71,6 +74,7 @@ serde-saphyr = "1"
 shlex = "1"
 
 [dev-dependencies]
+forge-test-skip = { path = "crates/test-skip" }
 # `forgectl ci-exec`/`ci-worker`/`run-ci`/`sync-all` now send confined run
 # steps to flowd (`flowd-switch-run-executor`) instead of resolving grants
 # in-process — this binary crate's own integration tests (`tests/*.rs`, which

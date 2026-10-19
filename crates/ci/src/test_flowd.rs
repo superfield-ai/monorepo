@@ -51,6 +51,7 @@ fn network_grants_mirroring(
             )
         })
         .map(|g| forge_flowd::network::NetworkGrant {
+            project: String::new(),
             step: g.step.clone(),
             // `Some(String::new())`, not `None`: `NetworkGrant::proxy` is
             // now optional (`flowd-network-egress-self-provisioned`), where
@@ -106,6 +107,9 @@ pub fn start(grants: Vec<forge_flowd::capability::CapabilityGrant>) -> PathBuf {
     let socket_path_for_serve = socket_path.clone();
     let network_grants = network_grants_mirroring(&grants);
     let node_grants = forge_flowd::server::NodeGrants {
+        config_path: Default::default(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: grants,
         network_grants,
         egress_network: "bridge".to_string(),

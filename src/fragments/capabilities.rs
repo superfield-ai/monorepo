@@ -105,8 +105,8 @@ pub const EVERY_FAMILY: &[Capability] = &[
 fn gate_token_retired_message() -> String {
     "FORGECTL_CAPS no longer recognizes 'gate' (exit 2): merge authority for set-ci, \
      set-review, merge-feature, set-default-branch and import moved behind flowd \
-     (flowd-gate-authority). Ask the operator to add an entry to /etc/flowd/policy.yaml \
-     (docs/technical/daemon.md section 5.2) instead of setting this variable."
+     (flowd-gate-authority). Ask the operator to add an entry to the policy.yaml beside \
+     flowd's --config (`flowd --help` shows the default; docs/technical/daemon.md section 5.2) instead of setting this variable."
         .to_string()
 }
 
@@ -311,6 +311,9 @@ capability_families! {
         SetCi,
         SetReview,
         MergeFeature,
+        // Declares a feature merged, the claim `merge-feature` makes, so
+        // flowd's policy decides it the same way.
+        AdoptMerged,
         ReleaseTag,
         SetDefaultBranch,
         Import,
@@ -361,6 +364,11 @@ capability_families! {
         // is exactly the "recording what actually happened to the disk" case
         // the ungated set is for.
         Ci,
+        // The host compile store: this node's own cache, never the plan.
+        Cache,
+        // The node OCI registry flowd hosts: asking flowd to fill pins its own
+        // config already names. Nothing here reads or writes the plan.
+        Registry,
         // Generating this node's own key and printing it: neither reshapes the
         // plan, and `node init` is the one command a caller holding no grant
         // at all has to be able to run — it is what gives that caller an
@@ -554,7 +562,8 @@ pub fn capability_footer_lines(granted: &[Capability], raw: Option<&str>) -> Vec
         GATE_MARKER
     ));
     out.push(
-        "  /etc/flowd/policy.yaml on every request. Ask the operator to add an entry there."
+        "  the policy.yaml beside its --config (`flowd --help` shows the default)\n  \
+         on every request. Ask the operator to add an entry there."
             .to_string(),
     );
     out
@@ -639,8 +648,8 @@ pub fn check_capability(
         };
         return Err(format!(
             "error: '{}' is governed by flowd's own policy, not $FORGECTL_CAPS\n  caller: {}\n  \
-             flowd checks /etc/flowd/policy.yaml on every request; ask the operator to add an \
-             entry there (docs/technical/daemon.md section 5.2)",
+             flowd checks the policy.yaml beside flowd's --config (`flowd --help` shows the default) \
+             on every request; ask the operator to add an entry there (docs/technical/daemon.md section 5.2)",
             command_name(command),
             caller,
         ));

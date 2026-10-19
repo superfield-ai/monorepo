@@ -62,8 +62,14 @@ pub fn record_event(path: &Path, line: &str) {
     }
 }
 
+/// `superfield-shared-compile-cache`: every line carries a fourth field, the
+/// pid of the cargo process that ran this wrapper, so one `cargo build` is
+/// one group in `forgectl cache status`. Readers fold the first three fields.
 fn event(store: &Path, line: &str) {
-    record_event(&events_path(store), line);
+    record_event(
+        &events_path(store),
+        &format!("{line}\t{}", std::os::unix::process::parent_id()),
+    );
 }
 
 fn rustc_version(rustc: &OsStr) -> Option<String> {
@@ -281,7 +287,11 @@ pub fn wrap(rustc: &OsStr, args: &[OsString]) -> i32 {
         rustc_version: version,
     };
     match store.insert(&key, &out_dir, &meta) {
-        Ok(bytes) => event(&store_dir, &format!("miss\t{}\t{bytes}", parsed.crate_name)),
+        Ok(bytes) => {
+            event(&store_dir, &format!("miss\t{}\t{bytes}", parsed.crate_name));
+            // The budget: throttled, lock-free for everyone who loses.
+            let _ = crate::evict::maybe_evict(&store_dir);
+        }
         Err(e) => event(
             &store_dir,
             &format!("pass\tstore-failed:{e}\t{}", parsed.crate_name),

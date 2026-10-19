@@ -29,6 +29,8 @@ use flow_engine::RunConfig;
 
 mod eval_cmd;
 mod execution_store;
+mod merge_gate;
+use merge_gate::MergeHold;
 use execution_store::{
     classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
 };
@@ -233,6 +235,11 @@ enum Commands {
         /// never grants this to itself. Off by default.
         #[arg(long)]
         merge: bool,
+        /// Let `--merge` take this feature although its explicit checklist has
+        /// open items. Names one feature; repeat the flag for each one the
+        /// operator accepts. An unfinished agent report still holds the merge.
+        #[arg(long = "override-checklist", value_name = "FEATURE")]
+        override_checklist: Vec<String>,
         #[arg(long)]
         no_worktree: bool,
         #[arg(long)]
@@ -519,6 +526,14 @@ enum VendorCommands {
         /// feeds a flow's --budget-usd
         #[arg(long)]
         usage_cost_field: Option<String>,
+        /// The agent CLI this vendor runs, when it is not the id: `claude`
+        /// for a vendor registered as `claude-sd`. Chooses the login profile.
+        #[arg(long)]
+        harness: Option<String>,
+        /// The `credentials:` entry this vendor logs in with, when it is not
+        /// the harness's own entry (`claude-sd` for `credentials.claude-sd`).
+        #[arg(long)]
+        login: Option<String>,
     },
     /// Register a vendor from a built-in preset
     Preset {
@@ -699,6 +714,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             flow,
             forge,
             merge,
+            override_checklist,
             no_worktree,
             no_sandbox,
             max_stalls,
@@ -721,6 +737,7 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
                 flow,
                 forge,
                 merge,
+                override_checklist,
                 worktree: !no_worktree,
                 allow_unsandboxed: no_sandbox,
                 max_steps,
@@ -788,6 +805,8 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
             error_field,
             usage_tokens_field,
             usage_cost_field,
+            harness,
+            login,
         } => {
             let delivery = match prompt_via {
                 PromptVia::Arg => PromptDelivery::Arg,
@@ -805,6 +824,11 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
                             db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field)
                         {
                             println!("Warning: failed to set usage fields for {}: {}", id, e);
+                        }
+                    }
+                    if harness.is_some() || login.is_some() {
+                        if let Err(e) = db.vendor_set_login(&id, harness, login) {
+                            println!("Warning: failed to set login for {}: {}", id, e);
                         }
                     }
                     CommandOutcome::changed()
@@ -1432,8 +1456,9 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
 /// Settings for one automatic flow run.
 struct AutoOptions<'a> {
     vendor_id: &'a str,
-    /// Resolved sandbox wrapper, or None when explicitly unconfined.
-    sandbox: Option<Vec<String>>,
+    /// Each vendor the run can reach under its own resolved wrapper, or None
+    /// when explicitly unconfined.
+    sandbox: Option<vendor_policy::VendorSandboxes>,
     max_steps: u32,
     timeout: u64,
     verbose: bool,
@@ -1600,14 +1625,18 @@ fn run_flow_auto_with_feature(
         target: None,
     };
 
+    // The flow's own `vendor:` field decides the vendor for this execution's
+    // steps, as it does everywhere else; the sandboxes cover that vendor.
+    let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
+    let spec = vendor_policy::effective_spec(db, &flow_id, vendor_id);
     let invoke_opts = forge_agent::InvokeOptions {
         timeout: Duration::from_secs(opts.timeout),
         cwd: opts.cwd.clone(),
-        sandbox: opts.sandbox.clone(),
+        sandbox: None,
     };
     let redact_names = db.sandbox.env.clone();
-    let resolved = match vendor_policy::resolve_policy(db, vendor_id) {
-        Ok(r) => r,
+    let resolved = match vendor_policy::resolve_policy(db, &spec) {
+        Ok(r) => r.with_sandboxes(opts.sandbox.clone()),
         Err(e) => {
             println!("{}", e);
             return CommandOutcome::refused();

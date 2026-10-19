@@ -11,6 +11,10 @@
 //! and other docker state this test must never touch (this feature's own
 //! safety note).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -37,7 +41,7 @@ fn root_available() -> bool {
 
 fn curl_image_available() -> bool {
     Command::new("docker")
-        .args(["image", "inspect", "curlimages/curl:latest"])
+        .args(["image", "inspect", "curlimages/curl:8.17.0"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -50,7 +54,7 @@ fn unique_suffix() -> String {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     )
 }
 
@@ -100,7 +104,8 @@ fn build_scratch_install_allowing(
         std::env::temp_dir()
     }
     .join(format!(
-        "flowd-self-provisioned-egress-itest-{suffix}-{name}"
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fsp-{suffix}-{name}"
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -202,7 +207,7 @@ fn network_grant_request(run_id: &str, command: &str) -> wire::RunStepRequest {
         capabilities: vec!["network".to_string()],
         secrets: vec![],
         sandbox: Some(forge_core::SandboxConfig {
-            image: "curlimages/curl:latest".to_string(),
+            image: "curlimages/curl:8.17.0".to_string(),
             ..Default::default()
         }),
         commands: vec![command.to_string()],
@@ -324,11 +329,11 @@ fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
 #[test]
 fn fresh_host_self_provisions_and_enforces_the_allowlist() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -425,15 +430,15 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
 #[test]
 fn a_confined_container_reaches_only_its_own_proxy_and_dns() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     if !root_available() {
-        eprintln!("skipping: installing the egress firewall rules needs root");
+        forge_test_skip::skipping!("installing the egress firewall rules needs root");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -502,11 +507,11 @@ fn a_confined_container_reaches_only_its_own_proxy_and_dns() {
 #[test]
 fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:latest not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -599,7 +604,7 @@ fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
 #[test]
 fn a_second_flowd_racing_the_first_never_attempts_its_own_proxy() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();

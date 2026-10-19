@@ -74,11 +74,14 @@ fn record_selection(db: &Database, store: &Path, selection: Vec<forge_core::ci_q
         conclusion: forge_core::StepConclusion::Success,
         tests_collected: 0,
         tests_executed: 0,
+        tests_skipped: 0,
         recorded_at: 1,
         receipt: None,
         selection,
         profile: None,
         job_evidence: None,
+        sandbox: None,
+        prefetch: None,
     };
     forge_core::plan::results::write_step_result(store, &record).expect("write result");
 }
@@ -326,6 +329,10 @@ fn a_docs_only_branch_runs_the_docs_profile_and_records_it_with_its_own_test_cou
     assert!(!wt.join("ran-full").exists(), "the full command did not");
     let record = recorded_ci(&db, &store);
     assert_eq!(record.profile.as_deref(), Some("docs"));
+    // `flowd-ci-sandbox-without-docker`: the recorded run names its tier.
+    let tier = record.sandbox.clone().expect("a confined run records its backend");
+    assert_eq!(tier.backend, "docker");
+    assert!(recorded_ci_sandbox_label(&db, "x").starts_with("sandbox=docker uid="));
     assert_eq!(record.tests_executed, 3, "the light profile reports its own count");
     assert_eq!(db.features["x"].ci_tests_executed, 3);
     assert_eq!(recorded_ci_profile(&db, "x").as_deref(), Some("docs"));
@@ -354,5 +361,46 @@ fn a_branch_touching_docs_and_anything_else_runs_the_full_command() {
     assert_eq!(record.profile, None);
     assert_eq!(record.tests_executed, 9);
     assert_eq!(recorded_ci_profile(&db, "x"), None);
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
+/// `flowd-ci-sandbox-without-docker`: `show-feature`'s CI line names the
+/// backend and job uid/gid of the recorded run, and says so when no record
+/// names one.
+#[test]
+fn the_recorded_sandbox_label_names_the_backend_and_the_job_uid() {
+    let (db, repo, store) = profiled_db("forge-workflow-sandbox-label", &["src/a.rs"]);
+    assert_eq!(recorded_ci_sandbox_label(&db, "x"), "sandbox=unrecorded");
+    let write = |sandbox| {
+        let record = forge_core::plan::results::StepResultFile {
+            format_version: forge_core::plan::results::RESULT_FORMAT_VERSION,
+            sha: db.features["x"].branch_sha.clone().unwrap(),
+            workflow: forge_core::plan::results::WORKFLOW_NAME.to_string(),
+            workflow_hash: db.config().ci_cost_workflow_hash(),
+            image: db.effective_ci_image().to_string(),
+            step: "ci".to_string(),
+            conclusion: forge_core::StepConclusion::Success,
+            tests_collected: 1,
+            tests_executed: 1,
+        tests_skipped: 0,
+            recorded_at: 1,
+            receipt: None,
+            selection: Vec::new(),
+            profile: None,
+            job_evidence: None,
+            sandbox,
+            prefetch: None,
+        };
+        forge_core::plan::results::write_step_result(&store, &record).unwrap();
+    };
+    write(Some(forge_core::ci_backend::SandboxRecord {
+        backend: "docker".to_string(),
+        uid: 1003,
+        gid: 1004,
+    }));
+    assert_eq!(
+        recorded_ci_sandbox_label(&db, "x"),
+        "sandbox=docker uid=1003 gid=1004"
+    );
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }

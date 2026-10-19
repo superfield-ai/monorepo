@@ -1,3 +1,8 @@
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 include!("harness.rs");
 include!("sandbox.rs");
 include!("forge_binary.rs");
@@ -74,9 +79,17 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    // `tests-never-mutate-process-env`: the variables the redaction tests read
+    // back, set before any test thread starts rather than by the tests.
+    forge_core::pre_main_env!(
+        "WORKCTL_TEST_SECRET" => "sk-not-a-real-secret-1234",
+        "WORKCTL_TEST_SHORT" => "ab",
+    );
+
     include!("tests/flow.rs");
     include!("tests/loop_and_sandbox.rs");
     include!("tests/credential_manager.rs");
+    include!("tests/vendor_logins.rs");
     include!("tests/import_and_config.rs");
     include!("tests/outcomes.rs");
     include!("tests/forge_binary.rs");

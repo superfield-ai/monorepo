@@ -21,12 +21,17 @@ fn fx(source_exists: bool) -> Fx {
         std::fs::write(&secret_source, "fake-value").unwrap();
     }
     let grants = NodeGrants {
+        config_path: Default::default(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
         }],
         network_grants: vec![NetworkGrant {
+            project: String::new(),
             step: String::new(),
             proxy: Some("http://proxy:3128".to_string()),
             allow: vec![],
@@ -81,7 +86,7 @@ fn request(network: bool, secrets: &[&str]) -> RunStepRequest {
         cache_root: None,
         run_id: "net-secret-run".to_string(),
         project: "ctl".to_string(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
         group: String::new(),

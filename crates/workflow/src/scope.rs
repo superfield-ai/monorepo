@@ -54,6 +54,24 @@ pub(crate) fn pinned_profiles(
 /// the result record the last run wrote: `Some(name)` for a light profile,
 /// `None` when the full command ran or no result is recorded.
 pub fn recorded_ci_profile(db: &Database, feature_id: &str) -> Option<String> {
+    recorded_ci_result(db, feature_id)?.profile
+}
+
+/// The backend and job uid/gid recorded for `feature_id`'s current branch
+/// head (`flowd-ci-sandbox-without-docker`), as `show-feature` prints it:
+/// `sandbox=docker uid=1003 gid=1003`, or `sandbox=unrecorded` when no
+/// result names one.
+pub fn recorded_ci_sandbox_label(db: &Database, feature_id: &str) -> String {
+    match recorded_ci_result(db, feature_id).and_then(|r| r.sandbox) {
+        Some(s) => format!("sandbox={} uid={} gid={}", s.backend, s.uid, s.gid),
+        None => "sandbox=unrecorded".to_string(),
+    }
+}
+
+fn recorded_ci_result(
+    db: &Database,
+    feature_id: &str,
+) -> Option<forge_core::plan::results::StepResultFile> {
     let f = db.features.get(feature_id)?;
     let sha = f.branch_sha.clone()?;
     let store = db.config().store_path.clone()?;
@@ -63,7 +81,7 @@ pub fn recorded_ci_profile(db: &Database, feature_id: &str) -> Option<String> {
         workflow_hash: db.config().ci_cost_workflow_hash(),
         image: db.effective_ci_image().to_string(),
     };
-    forge_core::plan::results::read_step_result(&store, &key, "ci")?.profile
+    forge_core::plan::results::read_step_result(&store, &key, "ci")
 }
 
 /// Files the branch changes relative to trunk (`trunk...sha`, the merge-base

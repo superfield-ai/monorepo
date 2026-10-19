@@ -8,6 +8,10 @@
 //! `profile: protected` written into its config, refuses to start before it
 //! ever reaches docker — the self-check and qualification both run first.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -66,7 +70,7 @@ fn dry_run(args: &[&str]) -> Vec<String> {
 
 #[test]
 fn protected_dry_run_plans_account_groups_custody_paths_and_units() {
-    let plan = dry_run(&["--profile", "protected"]);
+    let plan = dry_run(&["--profile", "protected", "--reason", "shared CI host"]);
     assert_eq!(plan[0], "plan: profile protected");
     for expected in [
         "plan: group flowd-clients system",
@@ -84,6 +88,8 @@ fn protected_dry_run_plans_account_groups_custody_paths_and_units() {
         "plan: unit /etc/systemd/system/flowd-watchdog.service root:root 0644",
         "plan: binary /usr/local/bin/flowd-watchdog root:root 0755",
         "plan: dir /var/lib/flowd/watchdog flowd:flowd 0700",
+        "plan: dir /var/lib/flowd/context flowd:flowd 0700",
+        "plan: dir /var/lib/flowd/durable flowd:flowd 0700",
     ] {
         assert!(
             plan.iter().any(|line| line == expected),
@@ -161,6 +167,8 @@ fn developer_install_lays_out_the_table_as_the_current_user() {
         ("etc/flowd/secrets", 0o700),
         ("etc/flowd/push-key", 0o600),
         ("var/lib/flowd/cache", 0o2770),
+        ("var/lib/flowd/context", 0o700),
+        ("var/lib/flowd/durable", 0o700),
         ("var/log/flowd/runs.jsonl", 0o600),
         ("var/log/flowd/gate-audit.jsonl", 0o600),
     ] {
@@ -171,6 +179,13 @@ fn developer_install_lays_out_the_table_as_the_current_user() {
     assert!(!prefix.join("etc/systemd/system/flowd.service").exists());
     let config = std::fs::read_to_string(prefix.join("etc/flowd/config.yaml")).unwrap();
     assert!(config.contains("\nprofile: developer\n"), "{config}");
+    // flowd refuses to start without its durable store: the seeded config
+    // names the roots the installer just laid out, never the host's.
+    for key in ["durable_root", "context_root", "repos_root"] {
+        let dir = key.trim_end_matches("_root");
+        let line = format!("\n{key}: {}/var/lib/flowd/{dir}\n", prefix.display());
+        assert!(config.contains(&line), "{line:?} in {config}");
+    }
 }
 
 /// The acceptance criterion that a label alone proves nothing: writing

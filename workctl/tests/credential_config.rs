@@ -7,6 +7,10 @@
 //! Every scenario runs the child with its own `HOME`, `XDG_CONFIG_HOME` and
 //! `CLAUDE_CONFIG_DIR`, so nothing here reads the operator's real login.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -316,7 +320,7 @@ fn a_vendor_without_a_login_profile_is_unaffected() {
         &[
             "vendor",
             "register",
-            "codex",
+            "opencode",
             "--binary",
             "false",
             "--prompt-via",
@@ -332,7 +336,7 @@ fn a_vendor_without_a_login_profile_is_unaffected() {
             "--no-worktree",
             "--no-sandbox",
             "--vendor",
-            "codex",
+            "opencode",
             "--flow",
             "one",
             "--feature",

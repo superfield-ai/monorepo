@@ -85,7 +85,10 @@ fn no_vendor_owns_a_materialized_workflow_copy() {
         );
     }
 
-    for name in SKILLS {
+    // demo-loop has no OpenCode command adapter: the OpenCode loop command and
+    // agent were retired with the plugin loop stopgap, and `workctl run` is the
+    // only loop. The demo skill stays reachable through Claude Code and Codex.
+    for name in SKILLS.into_iter().filter(|name| *name != "demo-loop") {
         let link = root()
             .join(".opencode/commands")
             .join(format!("forgectl-{name}.md"));
@@ -112,14 +115,6 @@ fn no_vendor_owns_a_materialized_workflow_copy() {
             link.display()
         );
     }
-
-    let adapter = std::fs::read_to_string(root().join("plugins/opencode/forgectl-demo-loop.md"))
-        .expect("OpenCode coordinator adapter");
-    assert!(
-        adapter.lines().count() < 12,
-        "adapter must remain metadata-only"
-    );
-    assert!(adapter.contains("canonical `demo-loop` skill"));
 }
 
 #[test]

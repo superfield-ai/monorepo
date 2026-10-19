@@ -1,9 +1,17 @@
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 
 use forge_core::{CacheMount, GateVerdict, SandboxConfig};
 
 pub mod capacity;
+pub(crate) mod ci_sandbox;
+pub mod cpu_cap;
 pub mod daemon_version;
+pub(crate) mod disk_size;
 pub mod exec;
 pub mod job_driver;
 pub mod job_evidence_producer;
@@ -11,7 +19,9 @@ pub mod job_evidence_writer;
 pub mod lazy_spawn;
 pub mod log;
 pub mod manifest;
+pub mod prefetch;
 pub mod receipt_producer;
+pub mod rustc_cache;
 pub mod slots;
 #[cfg(test)]
 pub(crate) mod test_flowd;
@@ -34,16 +44,22 @@ pub const CI_REPORT_ENV: &str = "FORGECTL_CI_REPORT";
 ///
 /// Deliberately the whole of the contract: two counts, nothing about a
 /// command's stdout format. A wrapper around `pytest`/`cargo test`/anything
-/// else writes this JSON object itself — `{"collected": N, "executed": M}` —
+/// else writes this JSON object itself — `{"collected": N, "executed": M,
+/// "skipped": [{"test": "...", "reason": "..."}]}` —
 /// which is what keeps parsing out of forgectl's business the way
 /// `crates/ci/src/lib.rs`'s original `run_review` doc comment (still true,
 /// see below) says it has to stay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 pub struct CiEvidence {
     #[serde(default)]
     pub collected: u32,
     #[serde(default)]
     pub executed: u32,
+    /// Tests deliberately omitted by the CI lane.  The producer must source
+    /// these from the repository's committed skip list; keeping the entries
+    /// (rather than only a count) makes the report auditable.
+    #[serde(default, alias = "not_run")]
+    pub skipped: Vec<forge_core::CiSkip>,
 }
 
 /// Read and parse a CI report file, if one is there.
@@ -89,6 +105,7 @@ pub struct CiResult {
     /// `Option` is needed here to say the same thing twice.
     pub tests_collected: u32,
     pub tests_executed: u32,
+    pub skipped: Vec<forge_core::CiSkip>,
     pub cost: exec::RunCost,
     /// The exit status of the command that decided the outcome; `None` when
     /// it ended without one (killed by a signal, or never spawned).
@@ -154,6 +171,7 @@ pub fn run_ci_script_in_with_grants(
             stderr: "no ci_command configured".to_string(),
             tests_collected: 0,
             tests_executed: 0,
+            skipped: Vec::new(),
             cost: exec::RunCost::default(),
             exit_code: None,
             interrupted: false,
@@ -196,6 +214,7 @@ pub fn run_ci_script_in_with_grants(
         stderr: output.stderr,
         tests_collected: evidence.collected,
         tests_executed: evidence.executed,
+        skipped: evidence.skipped,
         cost: output.cost,
         exit_code: output.exit_code,
         interrupted,
@@ -401,6 +420,19 @@ mod tests {
         );
         assert!(r.green, "{:?}", r.stderr);
         assert_eq!((r.tests_collected, r.tests_executed), (12, 11));
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_report_lists_skipped_tests_and_their_reasons() {
+        let r = run_ci_script(&format!(
+            "echo '{{\"collected\": 3, \"executed\": 2, \"skipped\":[{{\"test\":\"suite::needs_docker\",\"reason\":\"no docker\"}}]}}' > \"${}\"",
+            CI_REPORT_ENV
+        ), None);
+        assert!(r.green, "{:?}", r.stderr);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(r.skipped[0].test, "suite::needs_docker");
+        assert_eq!(r.skipped[0].reason, "no docker");
     }
 
     /// Criterion 2: the contract is with the report file, never with stdout —

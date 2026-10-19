@@ -22,6 +22,10 @@
 //! `bind_maps_a_lost_race_to_bind_error_lost_race_not_a_generic_io_error`
 //! and `bind_race_exactly_one_of_many_processes_worth_of_binders_wins`).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,12 +36,13 @@ fn scratch_socket_path(name: &str) -> PathBuf {
         std::env::temp_dir()
     }
     .join(format!(
-        "flowd-lazy-spawn-itest-{}-{}-{name}",
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fls-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("flowd.sock")
@@ -262,7 +267,7 @@ fn spawn_inputs(binary: Option<PathBuf>, config_path: PathBuf, poll_secs: u64) -
         binary,
         profile: None,
         endpoint: None,
-        config_path,
+        config_path: Ok(config_path),
         poll_timeout: Duration::from_secs(poll_secs),
     }
 }

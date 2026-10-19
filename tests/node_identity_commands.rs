@@ -12,7 +12,7 @@
 //! out here notices.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 /// A scratch root nothing else will touch.
 ///
@@ -42,7 +42,7 @@ fn scratch(name: &str) -> PathBuf {
 /// `node init`, which would otherwise mint this machine's real node identity as
 /// a side effect of `cargo test`.
 fn forgectl(root: &Path, agent: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_forgectl"));
+    let mut cmd = crate::support::forgectl();
     cmd.current_dir(root)
         .arg("--db")
         .arg(store_of(root))

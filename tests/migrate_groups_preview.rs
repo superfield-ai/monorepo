@@ -34,7 +34,7 @@ fn sh(dir: &Path, script: &str) {
 }
 
 fn run(dir: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .current_dir(dir)
         .arg("--db")
         .arg(store)

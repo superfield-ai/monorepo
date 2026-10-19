@@ -462,11 +462,14 @@ pub(crate) fn ran_record(
         conclusion: report.conclusion.clone(),
         tests_collected: 0,
         tests_executed: 0,
+        tests_skipped: 0,
         recorded_at: now,
         receipt,
         selection: Vec::new(),
         profile: None,
         job_evidence: None,
+        sandbox: report.cost.sandbox.clone(),
+        prefetch: None,
     }
 }
 
@@ -624,7 +627,7 @@ mod tests {
     #[test]
     fn a_lone_node_claims_and_runs_its_own_queued_job() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = code_repo("solo-repo");
@@ -737,7 +740,7 @@ mod tests {
     #[test]
     fn a_malformed_queue_entry_is_skipped_and_the_rest_of_the_fold_still_runs() {
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = code_repo("malformed-fold-repo");
@@ -1008,7 +1011,7 @@ mod tests {
         // execution is unavailable there; keep the placement test runnable
         // on Docker-capable hosts just like the single-node execution test.
         if !forge_sandbox::docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let repo = code_repo("two-node-capacity-repo");

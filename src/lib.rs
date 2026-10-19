@@ -269,6 +269,20 @@ pub enum Commands {
         id: String,
         status: FeatureStatus,
     },
+    /// Record a feature whose work merged outside forgectl (a PR in another
+    /// repo, say). Refuses unless `--commit` is on trunk and contains the
+    /// feature's local branch tip, when that branch exists. `--ci-exit` is
+    /// advisory evidence, never a block. `--replace <old>` swaps the merge
+    /// commit already recorded for `--commit`; `<old>` is kept as superseded.
+    AdoptMerged {
+        id: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long, allow_hyphen_values = true)]
+        ci_exit: Option<i32>,
+        #[arg(long)]
+        replace: Option<String>,
+    },
     /// Take a wontfix feature back out of the archive and into the active set.
     ///
     /// Its own verb rather than a widening of `set-status`, so that status
@@ -676,6 +690,20 @@ pub enum Commands {
     Ci {
         #[command(subcommand)]
         command: CiCommands,
+    },
+    /// The host compile store every superfield build shares
+    /// (`superfield-shared-compile-cache`, docs/technical/rustc-cache.md).
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
+    /// The node OCI registry flowd hosts (`oci_registry:` in its config).
+    ///
+    /// A group for the same reason `ci` and `cache` are: the registry is this
+    /// node's own store, and nothing here touches the plan.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommands,
     },
     /// This node's identity: the Ed25519 key whose fingerprint is the node id.
     ///
@@ -1412,6 +1440,23 @@ pub enum CiCommands {
         #[arg(long, value_name = "SECS")]
         idle_secs: Option<u64>,
     },
+    /// Delete the target/ of every worktree of this repo (its own folder
+    /// under ~/tmp/superfield-worktrees, never another repo's) whose branch
+    /// is merged or whose worktree is removed, and the CI cache partitions of
+    /// such checkouts. A live, unmerged, dirty, building or unprovable
+    /// worktree is never touched.
+    BuildCleanup {
+        /// List exactly what would be deleted, and delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Cancel a running CI run through flowd.
+    ///
+    /// `run_id` is the run id `run-ci` prints on its first line, or one full
+    /// step run id. Only the uid that submitted the run may cancel it, and
+    /// only from a repo of the same project. Reports stopping, already
+    /// finished, or unknown run.
+    Cancel { run_id: String },
     /// Show host capacity, reservations and which limit is in force.
     Capacity {
         /// Emit the same content as JSON.
@@ -1633,6 +1678,60 @@ pub enum RevokeAction {
 }
 
 /// The `forgectl node` group: this node's key, and what is built on it.
+/// `forgectl registry`: the node OCI registry flowd hosts.
+#[derive(Subcommand, Debug)]
+pub enum RegistryCommands {
+    /// Fill every `oci_registry.images` pin of flowd's config now, one line
+    /// per pin, without restarting flowd.
+    ///
+    /// A pin added to the config is served by the host listener and by new
+    /// runs as soon as its line reads `fetched` or `already held`. Exit status
+    /// is nonzero when any pin did not end held in full. Adding the first
+    /// `oci_registry:` section still needs one restart, since the listener is
+    /// bound at startup.
+    Sync,
+}
+
+/// `forgectl cache`: route host cargo builds through forge-rustc-cache and
+/// report on the store in `$XDG_CACHE_HOME/forge-rustc-cache`.
+#[derive(Subcommand, Debug)]
+pub enum CacheCommands {
+    /// Write the managed `.cargo/config.toml` at each root, so every cargo
+    /// build below it compiles through the shared store.
+    Enable {
+        /// A worktree folder to cover (repeatable). Default: this repo's own
+        /// `$HOME/tmp/superfield-worktrees/<repo>`. A checkout is always
+        /// refused.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// The wrapper to name. Default: forge-rustc-cache next to forgectl.
+        #[arg(long)]
+        wrapper: Option<PathBuf>,
+        /// Write even in a worktree folder holding something other than this
+        /// repo's worktrees. Never overrides the checkout refusal.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the managed config at each root (a file forgectl did not write
+    /// is left alone).
+    Disable {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+    },
+    /// The store's size, budget, hits and misses, and the recent builds.
+    Status {
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// How many recent builds to list.
+        #[arg(long, default_value_t = 10)]
+        builds: usize,
+    },
+    /// Set the store's size budget (`40G`, `512M`, bytes).
+    Budget { size: String },
+    /// Evict least recently used entries until the store fits its budget.
+    Evict,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum NodeCommands {
     /// Generate this node's Ed25519 key if it does not have one, and print it.
@@ -1890,6 +1989,7 @@ pub fn execute_command(
 include!("fragments/local_support.rs");
 include!("fragments/ci_support.rs");
 include!("fragments/ci_capacity_cli.rs");
+include!("fragments/rustc_cache_cli.rs");
 include!("fragments/job_evidence_cli.rs");
 include!("fragments/revoke_support.rs");
 include!("fragments/workflow_lint.rs");

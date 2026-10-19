@@ -29,15 +29,12 @@ fn files_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Every workflow the repository carries as a legacy fixture: the discovery
-/// directories at the repository root, plus the converter's own fixtures.
+/// Every workflow the repository carries as a legacy fixture: the `flows/`
+/// directory at the repository root, plus the converter's own fixtures (which
+/// hold the former .github/workflows/ci.yml as `github_actions_ci.yml`).
 fn all_fixtures() -> Vec<PathBuf> {
     let mut v = Vec::new();
-    for d in [
-        root().join(".github/workflows"),
-        root().join("flows"),
-        fixtures_dir("ok"),
-    ] {
+    for d in [root().join("flows"), fixtures_dir("ok")] {
         v.extend(files_in(&d));
     }
     v

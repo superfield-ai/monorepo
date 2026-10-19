@@ -13,6 +13,7 @@
 //! and cannot share protected credentials or effects that exceed the v2 session path.
 
 use serde::Deserialize;
+use std::path::Path;
 
 /// Re-affirm that ambient UID / SO_PEERCRED authority is retired in v2.
 pub fn is_uid_authority_retired_for_v2() -> bool {
@@ -84,6 +85,35 @@ pub fn match_policy(
     feature_id: &str,
     now: u64,
 ) -> PolicyOutcome {
+    match_policy_at(
+        entries,
+        Path::new(DEFAULT_POLICY_PATH),
+        uid,
+        project,
+        command,
+        feature_id,
+        now,
+    )
+}
+
+/// The system install's policy file, named only when the caller did not
+/// say which file the running daemon loaded.
+pub const DEFAULT_POLICY_PATH: &str = "/etc/flowd/policy.yaml";
+
+/// [`match_policy`], with every refusal and fix naming `policy_path`: the
+/// file this daemon actually read (`flowd-refusal-names-real-policy-path`).
+/// A `--user` flowd reads the `policy.yaml` beside its `--config`, and a
+/// refusal naming the system path sends the operator to edit a file the
+/// running daemon never reads.
+pub fn match_policy_at(
+    entries: &[PolicyEntry],
+    policy_path: &Path,
+    uid: u32,
+    project: &str,
+    command: &str,
+    feature_id: &str,
+    now: u64,
+) -> PolicyOutcome {
     let mut expired: Option<(usize, &str)> = None;
     for (idx, entry) in entries.iter().enumerate() {
         if entry.uid != uid {
@@ -123,21 +153,23 @@ pub fn match_policy(
             reason: format!(
                 "policy entry #{idx} for uid {uid} (project {project:?}, command \
                  '{command}') expired at {expires_at} — add a fresh entry to \
-                 /etc/flowd/policy.yaml"
+                 {}",
+                policy_path.display()
             ),
-            fix: fix_stanza(uid, project, command, feature_id),
+            fix: fix_stanza(policy_path, uid, project, command, feature_id),
         }),
         None => PolicyOutcome::Refused(PolicyRefusal {
             reason: format!(
-                "no /etc/flowd/policy.yaml entry allows uid {uid} to run '{command}' in \
+                "no {} entry allows uid {uid} to run '{command}' in \
                  project {project:?}{}",
+                policy_path.display(),
                 if feature_id.is_empty() {
                     String::new()
                 } else {
                     format!(" for feature '{feature_id}'")
                 }
             ),
-            fix: fix_stanza(uid, project, command, feature_id),
+            fix: fix_stanza(policy_path, uid, project, command, feature_id),
         }),
     }
 }
@@ -153,15 +185,22 @@ fn feature_matches(features: &[String], feature_id: &str) -> bool {
 
 /// The exact stanza the response's `fix` field prints — §5.2's own example
 /// shape.
-fn fix_stanza(uid: u32, project: &str, command: &str, feature_id: &str) -> String {
+fn fix_stanza(
+    policy_path: &Path,
+    uid: u32,
+    project: &str,
+    command: &str,
+    feature_id: &str,
+) -> String {
     let features = if feature_id.is_empty() {
         "[\"*\"]".to_string()
     } else {
         format!("[\"{feature_id}\"]")
     };
     format!(
-        "add to /etc/flowd/policy.yaml:\n  gate:\n    - uid: {uid}\n      project: {project}\n      \
-         commands: [{command}]\n      features: {features}\n"
+        "add to {}:\n  gate:\n    - uid: {uid}\n      project: {project}\n      \
+         commands: [{command}]\n      features: {features}\n",
+        policy_path.display()
     )
 }
 
@@ -425,6 +464,29 @@ mod tests {
                 assert!(r.fix.contains("uid: 1000"), "{}", r.fix);
                 assert!(r.fix.contains("project: ctl"), "{}", r.fix);
                 assert!(r.fix.contains("merge-feature"), "{}", r.fix);
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_daemon_refusal_names_the_policy_file_it_loaded() {
+        let loaded = Path::new("/home/op/.config/flowd/policy.yaml");
+        let outcome = match_policy_at(&[], loaded, 1000, "ctl", "merge-feature", "f1", 0);
+        match outcome {
+            PolicyOutcome::Refused(r) => {
+                assert!(
+                    r.reason.contains(&loaded.display().to_string()),
+                    "{}",
+                    r.reason
+                );
+                assert!(
+                    r.fix.starts_with(&format!("add to {}:", loaded.display())),
+                    "{}",
+                    r.fix
+                );
+                assert!(!r.reason.contains(DEFAULT_POLICY_PATH), "{}", r.reason);
+                assert!(!r.fix.contains(DEFAULT_POLICY_PATH), "{}", r.fix);
             }
             other => panic!("expected Refused, got {other:?}"),
         }

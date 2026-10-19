@@ -13,9 +13,24 @@ RUN apt-get update \
 # `ci/docker-entrypoint.sh` can bootstrap an inner, isolated daemon whenever
 # `forge_core::SandboxConfig::nested_containers` was granted for this run.
 # `iptables` is dockerd's own bridge-networking dependency.
+#
+# `ci-docker-test-lane`: Debian's docker.io is 26.1.5, and the docker API
+# proxy refuses any daemon before docker 28 (isolated internal networks need
+# `com.docker.network.bridge.gateway_mode_ipv4=isolated`, new in 28). So the
+# engine comes from Docker's static release at an exact version, and the
+# tarball is refused unless its sha256 matches the one written here.
+# Recorded in docs/dependencies.md.
+ARG DOCKER_VERSION=28.5.2
+ARG DOCKER_SHA256=ea90cfd12e1eeb12aa1c971741adb8bd4ed88e2a574eaac13f5029a1dbc6300d
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends docker.io docker-cli iptables \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends iptables ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/docker.tgz \
+        "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" \
+    && echo "${DOCKER_SHA256}  /tmp/docker.tgz" | sha256sum -c - \
+    && tar -xzf /tmp/docker.tgz --strip-components=1 -C /usr/local/bin \
+    && rm /tmp/docker.tgz \
+    && dockerd --version && docker --version
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 COPY ci/restore-ownership.sh /usr/local/bin/ci-restore-ownership
 # `rust-efficient-build-defaults`: the measured Rust build settings. The

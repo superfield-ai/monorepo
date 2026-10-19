@@ -41,6 +41,12 @@ pub struct ConfinedCommandExecutor {
     program: String,
     args: Vec<String>,
     scratch_root: PathBuf,
+    /// The docker client that kills and removes a run's container. Always
+    /// `docker` in production; [`Self::with_docker_client`] swaps it so a
+    /// test can make one call fail deterministically.
+    docker: PathBuf,
+    /// How long cleanup retries a refused kill or remove.
+    cleanup_deadline: Duration,
 }
 
 impl ConfinedCommandExecutor {
@@ -59,7 +65,24 @@ impl ConfinedCommandExecutor {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
             scratch_root: scratch_root.to_path_buf(),
+            docker: PathBuf::from("docker"),
+            cleanup_deadline: CLEANUP_DEADLINE,
         }
+    }
+
+    /// Kill and remove containers through `client` instead of `docker`.
+    /// For tests that need a kill or remove to fail on cue: the run itself
+    /// still starts through the sandbox's own `docker`.
+    pub fn with_docker_client(mut self, client: &Path) -> Self {
+        self.docker = client.to_path_buf();
+        self
+    }
+
+    /// Give up on a refused kill or remove after `deadline` instead of
+    /// [`CLEANUP_DEADLINE`], so a test of the failure path stays short.
+    pub fn with_cleanup_deadline(mut self, deadline: Duration) -> Self {
+        self.cleanup_deadline = deadline;
+        self
     }
 }
 
@@ -73,13 +96,92 @@ fn input_file_name(name: &str) -> Result<&str, ExecFailure> {
     Ok(name)
 }
 
-fn docker(args: &[&str]) {
-    let _ = Command::new("docker")
+/// How long cleanup keeps retrying a kill or remove that docker refused.
+/// A loaded daemon answers slowly or not at all for seconds; giving up
+/// sooner is what left containers behind (`context-executor-ignores-docker-errors`).
+const CLEANUP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// One docker call, its failure kept for the message.
+fn docker(client: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(client)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", client.display()))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(format!(
+            "docker {} exited {}: {}",
+            args.join(" "),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Whether a container named exactly `name` still exists, running or not.
+fn container_exists(client: &Path, name: &str) -> Result<bool, String> {
+    let filter = format!("name=^/{name}$");
+    docker(client, &["ps", "-aq", "--filter", &filter]).map(|ids| !ids.is_empty())
+}
+
+/// Whether the container named `name` is running. Absent counts as not.
+fn container_running(client: &Path, name: &str) -> Result<bool, String> {
+    let filter = format!("name=^/{name}$");
+    docker(client, &["ps", "-q", "--filter", &filter]).map(|ids| !ids.is_empty())
+}
+
+/// Kill the run's container and confirm it is no longer running. A kill
+/// that docker refuses, or that lands before the container exists, is
+/// retried until the container is seen stopped or the deadline passes.
+fn stop_container(client: &Path, name: &str, within: Duration) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + within;
+    let mut last = String::new();
+    loop {
+        if let Err(e) = docker(client, &["kill", name]) {
+            last = e;
+        }
+        match container_running(client, name) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(e) => last = e,
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "container {name} was still running after kill: {last}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Remove the run's container and confirm it is gone. A remove that docker
+/// refuses is retried until the container is seen absent or the deadline
+/// passes; the error names the container so nothing leaks silently.
+fn remove_container(client: &Path, name: &str, within: Duration) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + within;
+    let mut last = String::new();
+    loop {
+        if let Err(e) = docker(client, &["rm", "-f", "-v", name]) {
+            last = e;
+        }
+        match container_exists(client, name) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(e) => last = e,
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("container {name} was not removed: {last}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Remove the container, as one named failure.
+fn clean_up(client: &Path, name: &str, within: Duration) -> Result<(), ExecFailure> {
+    remove_container(client, name, within)
+        .map_err(|e| ExecFailure::Failed(format!("cleanup failed: {e}")))
 }
 
 impl StepExecutor for ConfinedCommandExecutor {
@@ -220,15 +322,17 @@ impl StepExecutor for ConfinedCommandExecutor {
                 Err(e) => break Err(e.to_string()),
             }
             if cancel.is_cancelled() {
-                docker(&["kill", &name]);
+                let stopped = stop_container(&self.docker, &name, self.cleanup_deadline);
                 let _ = child.wait();
-                docker(&["rm", "-f", &name]);
+                clean_up(&self.docker, &name, self.cleanup_deadline)?;
+                stopped.map_err(|e| ExecFailure::Failed(format!("cleanup failed: {e}")))?;
                 return Err(ExecFailure::Cancelled);
             }
             if over.load(Ordering::SeqCst) {
-                docker(&["kill", &name]);
+                let stopped = stop_container(&self.docker, &name, self.cleanup_deadline);
                 let _ = child.wait();
-                docker(&["rm", "-f", &name]);
+                clean_up(&self.docker, &name, self.cleanup_deadline)?;
+                stopped.map_err(|e| ExecFailure::Failed(format!("cleanup failed: {e}")))?;
                 return Err(ExecFailure::Budget(BudgetExceeded {
                     kind: BudgetKind::OutputBytes,
                     limit,
@@ -239,7 +343,7 @@ impl StepExecutor for ConfinedCommandExecutor {
         };
         let _ = err.join();
         let kept = out.join().unwrap_or_default();
-        docker(&["rm", "-f", &name]);
+        clean_up(&self.docker, &name, self.cleanup_deadline)?;
         // The reader stops at the budget, so the docker client can exit on a
         // broken pipe before the loop above noticed: the cause is the budget.
         if over.load(Ordering::SeqCst) {

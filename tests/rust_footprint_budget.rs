@@ -50,8 +50,8 @@ fn measure(fixture: &str, mode: &str, scratch: &Path) -> Option<HashMap<String, 
         .output()
         .expect("sh runs the footprint script");
     if out.status.code() == Some(3) {
-        eprintln!(
-            "skipping {fixture}/{mode}: {}",
+        forge_test_skip::skipping!(
+            "{fixture}/{mode}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
         return None;

@@ -24,7 +24,7 @@
 //! `forgectl` and hands over its path in `CARGO_BIN_EXE_forgectl`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -52,7 +52,7 @@ fn scratch(name: &str) -> PathBuf {
 /// refusal exits 3, which is not the failure being measured, and
 /// `FORGECTL_AGENT` because a claim is not either.
 fn forgectl(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .args(args)
         .current_dir(cwd)
         .env_remove("FORGECTL_DB")

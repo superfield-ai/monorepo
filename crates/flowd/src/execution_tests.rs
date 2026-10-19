@@ -754,7 +754,7 @@ fn cancellation_invalidates_the_attempt_and_releases_the_slot() {
 }
 
 #[test]
-fn cancellation_waits_for_a_running_step_before_releasing_its_workspace_and_slot() {
+fn cancelling_a_running_step_never_releases_its_workspace_or_slot_before_the_step_returns() {
     struct BlockingRunner {
         started: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -816,19 +816,19 @@ fn cancellation_waits_for_a_running_step_before_releasing_its_workspace_and_slot
     });
     started_rx.recv().unwrap();
 
+    // The cancel answers `RunningStep` (stopping) without waiting for the
+    // step (`flowd-cancel-rpc-times-out-under-load`); what it must not do
+    // is free the workspace or the slot while the step's code still runs.
     let cancel_engine = Arc::clone(&engine);
-    let (cancel_done_tx, cancel_done_rx) = mpsc::channel();
-    let cancel = std::thread::spawn(move || {
-        let result = cancel_engine.cancel_attempt(run_id);
-        cancel_done_tx.send(()).unwrap();
-        result
-    });
-    assert!(
-        cancel_done_rx
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .is_err(),
-        "cancellation must not finish while the owned step is running"
-    );
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    std::thread::spawn(move || cancel_tx.send(cancel_engine.cancel_attempt(run_id)).unwrap());
+    // Event awaited: the cancel's answer; 20 s is generous for a loaded host.
+    let answered = cancel_rx.recv_timeout(std::time::Duration::from_secs(20));
+    if answered.is_err() {
+        release_tx.send(()).unwrap();
+    }
+    let answered = answered.expect("timed out after 20s: the cancel waited for the running step");
+    assert_eq!(answered.unwrap(), AttemptStatus::RunningStep);
     assert!(Path::new(&first.workspace).exists());
     let busy = engine.begin(
         &begin_intent("ctl", &oid, vec![]),
@@ -841,7 +841,7 @@ fn cancellation_waits_for_a_running_step_before_releasing_its_workspace_and_slot
     // The step finished after the cancel was requested: its result is
     // discarded and the attempt ends cancelled (`execution_cancel.rs`).
     assert_eq!(run.join().unwrap().unwrap().attempt_status, AttemptStatus::Cancelled);
-    assert_eq!(cancel.join().unwrap().unwrap(), AttemptStatus::Cancelled);
+    assert_eq!(engine.cancel_attempt(run_id).unwrap(), AttemptStatus::Cancelled);
     assert!(!Path::new(&first.workspace).exists());
     std::fs::remove_dir_all(&root).ok();
 }

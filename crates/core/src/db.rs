@@ -96,6 +96,17 @@ impl Database {
         &self.config.ci_docker_args.value
     }
 
+    /// `ci.sandbox` (`flowd-ci-sandbox-without-docker`); empty means not
+    /// declared, which keeps the pre-backend path.
+    pub fn ci_sandbox(&self) -> &[String] {
+        &self.config.ci_sandbox.value
+    }
+
+    /// `ci.require`; empty means the first `ci.sandbox` entry.
+    pub fn ci_require(&self) -> &str {
+        &self.config.ci_require.value
+    }
+
     /// Container capabilities the desugared `ci.command` step requests
     /// beyond the default confined sandbox (`ci.capabilities`); empty by
     /// default, which is what keeps a project that has not opted in running
@@ -112,6 +123,11 @@ impl Database {
     /// `crate::cache`'s module doc.
     pub fn ci_cache(&self) -> &[crate::cache::CacheMount] {
         &self.config.ci_cache.value
+    }
+
+    /// `ci.prefetch` (`flowd-ci-prefetch-step`).
+    pub fn ci_prefetch(&self) -> &[crate::ci_prefetch::PrefetchEntry] {
+        &self.config.ci_prefetch.value
     }
 
     /// The `ci.profiles` list as this invocation's config resolved it
@@ -1185,12 +1201,15 @@ impl Database {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         };
         self.add_feature(feature);
         Ok(format!(
@@ -1642,9 +1661,9 @@ impl Database {
             .ok_or_else(|| format!("step {} not found", exec.state.current_step))?;
 
         let parsed: Option<serde_json::Value> = match step.expect {
-            crate::types::FlowExpect::Json => Some(
-                serde_json::from_str(response).map_err(|e| format!("JSON parse error: {}", e))?,
-            ),
+            crate::types::FlowExpect::Json => {
+                Some(forge_flow_model::json_reply::parse_json_reply(response)?.value)
+            }
             crate::types::FlowExpect::Text => None,
         };
 
@@ -1831,6 +1850,8 @@ impl Database {
                 error_field,
                 usage_tokens_field: None,
                 usage_cost_field: None,
+                harness: None,
+                login: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -1856,6 +1877,26 @@ impl Database {
         vendor.usage_cost_field = cost_field;
         vendor.updated_at = now_secs();
         Ok(format!("vendor {} usage fields updated", id))
+    }
+
+    /// Set which agent CLI a vendor runs and which `credentials:` entry it
+    /// logs in with (`workctl-vendor-login-profiles`). `None` clears either,
+    /// so the vendor runs the harness it is named after on the harness's own
+    /// login.
+    pub fn vendor_set_login(
+        &mut self,
+        id: &str,
+        harness: Option<String>,
+        login: Option<String>,
+    ) -> Result<String, String> {
+        let vendor = self
+            .vendors
+            .get_mut(id)
+            .ok_or_else(|| format!("vendor {} not found", id))?;
+        vendor.harness = harness;
+        vendor.login = login;
+        vendor.updated_at = now_secs();
+        Ok(format!("vendor {} login updated", id))
     }
 
     pub fn vendor_get(&self, id: &str) -> Option<&RegisteredVendor> {

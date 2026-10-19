@@ -129,6 +129,132 @@ impl InvokeOptions {
     }
 }
 
+/// A stop request for the vendor runs made by one worker thread.
+///
+/// The caller that gave up on a worker (an outer timeout, or a SIGTERM) asks
+/// it to stop through this token instead of abandoning the thread. Every
+/// `invoke` on that thread reads the token, so a request reaches the vendor
+/// and its container without a parameter threaded through the flow engine.
+#[derive(Debug, Default)]
+pub struct RuntimeCancel {
+    requested: std::sync::atomic::AtomicBool,
+    /// Vendor runs started under this token and not yet returned.
+    live_runs: std::sync::atomic::AtomicUsize,
+    unconfirmed: std::sync::Mutex<Option<String>>,
+}
+
+/// Marks one vendor run as live until it returns, whatever its outcome.
+pub struct RunGuard(std::sync::Arc<RuntimeCancel>);
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.0
+            .live_runs
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl RuntimeCancel {
+    pub fn request(&self) {
+        self.requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count a vendor run as live. Taken before `is_requested` is read, so a
+    /// stop requested by another thread is seen by either the run or the
+    /// waiter, never neither.
+    pub fn track_run(self: &std::sync::Arc<Self>) -> RunGuard {
+        self.live_runs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        RunGuard(std::sync::Arc::clone(self))
+    }
+
+    /// Whether a vendor run under this token has not yet returned.
+    pub fn has_live_run(&self) -> bool {
+        self.live_runs.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// Record that a vendor runtime may still be running because its stop
+    /// could not be confirmed. The first detail wins.
+    pub fn mark_unconfirmed(&self, detail: String) {
+        let mut slot = self.unconfirmed.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(detail);
+        }
+    }
+
+    /// The reason a vendor runtime may still be running, if any stop failed.
+    pub fn unconfirmed(&self) -> Option<String> {
+        self.unconfirmed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+thread_local! {
+    static RUNTIME_CANCEL: std::cell::RefCell<Option<std::sync::Arc<RuntimeCancel>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` on this thread with `cancel` as the stop token its vendor runs
+/// read. The previous token is restored afterwards, even on a panic.
+pub fn with_runtime_cancel<T>(cancel: std::sync::Arc<RuntimeCancel>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::sync::Arc<RuntimeCancel>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RUNTIME_CANCEL.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = RUNTIME_CANCEL.with(|slot| slot.replace(Some(cancel)));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn current_runtime_cancel() -> Option<std::sync::Arc<RuntimeCancel>> {
+    RUNTIME_CANCEL.with(|slot| slot.borrow().clone())
+}
+
+/// Confirm a docker sandbox container is gone. A failure is recorded on the
+/// run's stop token, so the caller knows a writer may still be running.
+fn confirm_stopped(
+    program: &str,
+    argv: &[String],
+    cancel: Option<&RuntimeCancel>,
+) -> Result<(), String> {
+    stop_named_sandbox(program, argv).inspect_err(|e| {
+        if let Some(cancel) = cancel {
+            cancel.mark_unconfirmed(e.clone());
+        }
+    })
+}
+
+/// `ETXTBSY` ("Text file busy") is the kernel refusing to exec a file some
+/// process still holds open for writing. A vendor binary written a moment ago
+/// hits it whenever any thread of this process forks between the write and
+/// the exec: the child inherits the writer's descriptor until it execs
+/// itself (`agent-test-fake-binary-etxtbsy`, seen failing CI on 2026-10-18).
+/// An upgrade of the vendor CLI mid-run is the same race. The file is
+/// complete and correct; only the unrelated holder has to let go, so this
+/// waits a bounded ~2 s for it instead of failing the run.
+fn spawn_past_text_file_busy(command: &mut Command) -> std::io::Result<std::process::Child> {
+    const ETXTBSY: i32 = 26;
+    let mut attempts = 0;
+    loop {
+        match command.spawn() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && attempts < 200 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Run a vendor CLI against a prompt and return its reply.
 ///
 /// `timeout` of zero waits indefinitely. On timeout the child is killed and the
@@ -146,6 +272,15 @@ pub fn invoke(
     let started = Instant::now();
     let args = render_args(vendor, prompt);
     let timeout = opts.timeout;
+    let cancel = current_runtime_cancel();
+    let _live = cancel.as_ref().map(|c| c.track_run());
+    // A run whose worker was already told to stop never starts a writer.
+    if cancel.as_ref().is_some_and(|c| c.is_requested()) {
+        return Err(format!(
+            "vendor {} not started: its run was cancelled",
+            vendor.id
+        ));
+    }
 
     if let Some(dir) = &opts.cwd {
         if !dir.is_dir() {
@@ -170,20 +305,34 @@ pub fn invoke(
     }
     // A vendor with a login profile runs on the CLI login, never an API key:
     // the variables that would bypass it are removed from the child.
-    if let Some(profile) = presets::auth_profile(&vendor.id) {
+    if let Some(profile) = presets::auth_profile(vendor.harness()) {
         for name in &profile.api_key_env {
             command.env_remove(name);
         }
     }
-    let mut child = command
+    // An unsandboxed run with a named login points the CLI at that login's
+    // directory, so it does not inherit the operator's own config directory.
+    // A sandboxed run gets the same effect from the mounted login instead.
+    if let (None, Some(login)) = (&opts.sandbox, vendor.login.as_deref()) {
+        let config = credentials::load_default(&credentials::process_env)?;
+        if let Some((name, dir)) = credentials::unsandboxed_login_env(
+            vendor.harness(),
+            login,
+            &config,
+            &credentials::process_env,
+        )? {
+            command.env(name, dir);
+        }
+    }
+    command
         .args(&argv)
         .stdin(match vendor.prompt_delivery {
             PromptDelivery::Stdin => Stdio::piped(),
             PromptDelivery::Arg => Stdio::null(),
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut child = spawn_past_text_file_busy(&mut command)
         .map_err(|e| format!("failed to spawn {}: {}", program, e))?;
 
     if vendor.prompt_delivery == PromptDelivery::Stdin {
@@ -230,19 +379,25 @@ pub fn invoke(
         {
             Some(status) => break status,
             None => {
-                if let Some(deadline) = deadline {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        timed_out = true;
-                        let status = child
-                            .wait()
-                            .map_err(|e| format!("failed to reap vendor: {}", e))?;
-                        // Killing `docker run` only kills the client. The
-                        // daemon can keep its container and every process in
-                        // it alive, including an agent editing the worktree.
-                        stop_named_sandbox(&program, &argv)?;
-                        break status;
+                let cancelled = cancel.as_ref().is_some_and(|c| c.is_requested());
+                let expired = deadline.is_some_and(|d| Instant::now() >= d);
+                if cancelled || expired {
+                    let _ = child.kill();
+                    let status = child
+                        .wait()
+                        .map_err(|e| format!("failed to reap vendor: {}", e))?;
+                    // Killing `docker run` only kills the client. The
+                    // daemon can keep its container and every process in
+                    // it alive, including an agent editing the worktree.
+                    confirm_stopped(&program, &argv, cancel.as_deref())?;
+                    if cancelled {
+                        return Err(format!(
+                            "vendor {} run was cancelled before it finished",
+                            vendor.id
+                        ));
                     }
+                    timed_out = true;
+                    break status;
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
@@ -256,7 +411,7 @@ pub fn invoke(
     if !status.success() && !timed_out {
         // A wrapper that failed while its container was still active must
         // not leave a writer behind for the policy's next retry.
-        stop_named_sandbox(&program, &argv)?;
+        confirm_stopped(&program, &argv, cancel.as_deref())?;
     }
 
     if timed_out {
@@ -345,7 +500,7 @@ fn stop_named_sandbox(program: &str, argv: &[String]) -> Result<(), String> {
         return Err("docker wrapper has --name without a value".to_string());
     };
     let removed = Command::new("docker")
-        .args(["container", "rm", "--force", name])
+        .args(forge_sandbox::container_rm_args(name))
         .output()
         .map_err(|e| format!("cannot stop sandbox container {name}: {e}"))?;
     if removed.status.success() {
@@ -496,6 +651,10 @@ mod tests {
     use super::*;
     use forge_core::RegisteredVendor;
 
+    // `tests-never-mutate-process-env`: the key a login-profile vendor must
+    // never see, in this process's environment from before any test thread.
+    forge_core::pre_main_env!("ANTHROPIC_API_KEY" => "sk-should-not-leak");
+
     fn vendor(
         binary: &str,
         args: &[&str],
@@ -511,6 +670,8 @@ mod tests {
             error_field: None,
             usage_tokens_field: None,
             usage_cost_field: None,
+            harness: None,
+            login: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -563,7 +724,10 @@ mod tests {
         let bin = dir.join("fake-claude");
         std::fs::write(&bin, "#!/bin/sh\necho \"key=[$ANTHROPIC_API_KEY]\"\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::env::set_var("ANTHROPIC_API_KEY", "sk-should-not-leak");
+        assert_eq!(
+            std::env::var("ANTHROPIC_API_KEY").as_deref(),
+            Ok("sk-should-not-leak")
+        );
         let mut v = vendor(
             bin.to_str().unwrap(),
             &[],
@@ -574,9 +738,66 @@ mod tests {
         let with_profile = invoke(&v, "", &InvokeOptions::default()).unwrap();
         v.id = "no-profile-vendor".to_string();
         let without = invoke(&v, "", &InvokeOptions::default()).unwrap();
-        std::env::remove_var("ANTHROPIC_API_KEY");
         assert_eq!(with_profile.reply, "key=[]");
         assert!(without.reply.contains("sk-should-not-leak"));
+    }
+
+    /// A second vendor of the same harness is scrubbed too: the login is
+    /// keyed on the harness, so `claude-sd` never runs with an API key.
+    #[test]
+    fn a_vendor_on_a_login_harness_never_sees_an_api_key_by_its_own_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("forge-agent-harness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-claude-sd");
+        std::fs::write(&bin, "#!/bin/sh\necho \"key=[$ANTHROPIC_API_KEY]\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut v = vendor(
+            bin.to_str().unwrap(),
+            &[],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        v.id = "claude-sd".to_string();
+        v.harness = Some("claude".to_string());
+        let run = invoke(&v, "", &InvokeOptions::default()).unwrap();
+        assert_eq!(run.reply, "key=[]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The race this retry exists for, made deterministic: the script is
+    /// still open for writing when `invoke` execs it, exactly as when another
+    /// test thread forks mid-write. The writer lets go after 100 ms.
+    #[test]
+    fn a_vendor_binary_still_open_for_writing_runs_once_released() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("forge-agent-etxtbsy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("busy-vendor");
+        let mut writer = std::fs::File::create(&bin).unwrap();
+        writer.write_all(b"#!/bin/sh\necho ran\n").unwrap();
+        writer.flush().unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            Command::new(&bin).output().unwrap_err().raw_os_error(),
+            Some(26),
+            "the open writer must make a plain exec fail with ETXTBSY"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(writer);
+        });
+        let v = vendor(
+            bin.to_str().unwrap(),
+            &[],
+            PromptDelivery::Arg,
+            VendorOutput::Text,
+        );
+        let result = invoke(&v, "", &InvokeOptions::default());
+        release.join().unwrap();
+        assert_eq!(result.unwrap().reply.trim(), "ran");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -588,7 +809,10 @@ mod tests {
             .all(|c| c.contains('.') && !c.ends_with('/')));
         assert!(p.api_key_env.contains(&"ANTHROPIC_API_KEY".to_string()));
         assert!(p.egress_hosts.contains(&"api.anthropic.com".to_string()));
-        assert!(presets::auth_profile("codex").is_none());
+        assert!(presets::auth_profile("opencode").is_none());
+        let codex = presets::auth_profile("codex").unwrap();
+        assert!(codex.api_key_env.contains(&"OPENAI_API_KEY".to_string()));
+        assert!(codex.egress_hosts.contains(&"api.openai.com".to_string()));
     }
 
     #[test]
@@ -860,6 +1084,82 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    /// A cancelled run must not keep writing once `invoke` has returned: the
+    /// vendor is killed and the caller only gets its result after that.
+    #[test]
+    fn a_cancelled_run_stops_its_vendor_before_returning() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-agent-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("marker");
+        let script = format!(
+            "while :; do echo x >> {}; sleep 0.02; done",
+            marker.display()
+        );
+        let v = vendor(
+            "sh",
+            &["-c", &script],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        let cancel = std::sync::Arc::new(RuntimeCancel::default());
+        let requester = std::sync::Arc::clone(&cancel);
+        let started = Instant::now();
+        let result = with_runtime_cancel(std::sync::Arc::clone(&cancel), || {
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    requester.request();
+                });
+                invoke(
+                    &v,
+                    "",
+                    &InvokeOptions::with_timeout(Duration::from_secs(60)),
+                )
+            })
+        });
+        assert!(result.unwrap_err().contains("was cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(cancel.unconfirmed(), None);
+        let after_return = std::fs::read(&marker).unwrap().len();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            std::fs::read(&marker).unwrap().len(),
+            after_return,
+            "vendor kept writing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker whose stop was already requested never spawns its vendor.
+    #[test]
+    fn a_run_on_a_cancelled_worker_never_starts() {
+        let dir = std::env::temp_dir().join(format!("forge-agent-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let script = format!("echo x > {}", marker.display());
+        let v = vendor(
+            "sh",
+            &["-c", &script],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        let cancel = std::sync::Arc::new(RuntimeCancel::default());
+        cancel.request();
+        let result = with_runtime_cancel(cancel, || {
+            invoke(&v, "", &InvokeOptions::with_timeout(Duration::from_secs(5)))
+        });
+        assert!(result.unwrap_err().contains("not started"));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A killed Docker client must not leave a container editing its bind
     /// mount. This uses a real local image and checks the marker after return.
     #[test]
@@ -872,7 +1172,7 @@ mod tests {
             .status()
             .is_ok_and(|status| status.success());
         if !available {
-            eprintln!("skipping Docker timeout integration: {image} is not installed");
+            forge_test_skip::skipping!("Docker timeout integration: {image} is not installed");
             return;
         }
         let stamp = std::time::SystemTime::now()
@@ -928,6 +1228,93 @@ mod tests {
             std::fs::read(&marker).unwrap(),
             before,
             "orphan container still writes"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A stop request against a live Docker vendor kills its client, removes
+    /// the container, and returns only after both. The container keeps
+    /// writing its bind mount until then, so the marker must stop growing.
+    /// Uses a real local image; skipped where it is not installed.
+    #[test]
+    fn cancelled_docker_vendor_stops_its_container_before_returning() {
+        let image = "alpine:3";
+        let available = Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !available {
+            forge_test_skip::skipping!("Docker cancel integration: {image} is not installed");
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "forge-agent-cancel-docker-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let name = format!("forge-agent-cancel-docker-{}-{stamp}", std::process::id());
+        let mut v = vendor(
+            "sh",
+            &[
+                "-c",
+                "i=0; while :; do i=$((i+1)); echo $i > /out/marker; sleep 0.05; done",
+            ],
+            PromptDelivery::Arg,
+            VendorOutput::Text,
+        );
+        v.id = "cancel-fixture".to_string();
+        let opts = InvokeOptions {
+            timeout: Duration::from_secs(120),
+            sandbox: Some(vec![
+                "docker".into(),
+                "run".into(),
+                "--rm".into(),
+                "-i".into(),
+                "--name".into(),
+                name.clone(),
+                "-v".into(),
+                format!("{}:/out", dir.display()),
+                image.into(),
+                "{cmd}".into(),
+            ]),
+            ..InvokeOptions::default()
+        };
+        let cancel = std::sync::Arc::new(RuntimeCancel::default());
+        let requester = std::sync::Arc::clone(&cancel);
+        let started = Instant::now();
+        let result = with_runtime_cancel(std::sync::Arc::clone(&cancel), || {
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    requester.request();
+                });
+                invoke(&v, "", &opts)
+            })
+        });
+        assert!(result.unwrap_err().contains("was cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_eq!(cancel.unconfirmed(), None);
+        let inspect = Command::new("docker")
+            .args(["container", "inspect", &name])
+            .output()
+            .unwrap();
+        assert!(
+            !inspect.status.success(),
+            "container {name} survived the cancel"
+        );
+        let marker = dir.join("marker");
+        let before = std::fs::read(&marker).expect("fixture wrote marker before cancel");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            before,
+            "container kept writing after return"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

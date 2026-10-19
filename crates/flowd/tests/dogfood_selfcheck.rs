@@ -22,6 +22,10 @@
 //! config — the one thing standing between "auto-spawn mechanism works" and
 //! "dogfooding this repo's own flowd actually works".
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -54,12 +58,13 @@ fn build_scratch_install(name: &str) -> ScratchInstall {
         std::env::temp_dir()
     }
     .join(format!(
-        "flowd-dogfood-selfcheck-itest-{}-{}-{name}",
+        // Short so the socket path fits `SUN_LEN` (107 bytes) under a long TMPDIR.
+        "fds-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
 

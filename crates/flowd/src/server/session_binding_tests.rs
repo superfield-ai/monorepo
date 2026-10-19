@@ -17,6 +17,9 @@ fn fx() -> Fx {
     std::fs::write(&secret, "fake").unwrap();
     std::fs::create_dir_all(dir.path().join("log")).unwrap();
     let grants = NodeGrants {
+        config_path: Default::default(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: vec![],
         network_grants: vec![],
         egress_network: "forgectl-egress".to_string(),
@@ -58,7 +61,7 @@ fn request(token: &str, secrets: &[&str]) -> RunStepRequest {
         cache_root: None,
         run_id: "bind-run".to_string(),
         project: "ctl".to_string(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
         group: String::new(),

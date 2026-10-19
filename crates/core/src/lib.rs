@@ -1,9 +1,13 @@
 pub mod access;
+pub mod adopt;
 pub mod barrier;
 pub mod bound;
+pub mod build_cleanup;
 pub mod cache;
 pub mod cache_budget;
 pub mod capability_names;
+pub mod ci_backend;
+pub mod ci_prefetch;
 pub mod ci_profile;
 pub mod ci_queue;
 pub mod claim_ack;
@@ -15,10 +19,14 @@ mod conditions {
 }
 pub mod config;
 mod config_keys;
+mod config_layers;
+mod config_sections;
 mod dag;
 mod db;
 pub mod executor_trust;
 pub mod exit;
+pub mod flowd_layout;
+pub mod flowd_unit;
 pub mod job_evidence_gate;
 mod lease_batch;
 pub mod migrate;
@@ -32,7 +40,10 @@ pub mod rank;
 pub mod revocation;
 pub mod revocation_net;
 pub mod roster;
+pub mod slot_custody;
 pub mod step;
+pub mod target_sweep;
+pub mod test_home;
 mod types;
 
 pub use barrier::{Barrier, BarrierCondition, Gated, Gates};
@@ -52,6 +63,12 @@ pub use types::*;
 /// when the tree had uncommitted changes, or `unknown` outside a checkout.
 /// Captured by `build.rs` at compile time.
 pub const GIT_COMMIT: &str = env!("FORGE_GIT_COMMIT");
+
+/// `flowd-stale-check-by-input-hash`: a fingerprint of every input the flowd
+/// binary is built from (its workspace crates and their lockfile slice), or
+/// empty when the build could not state it. Equal fingerprints mean the same
+/// flowd code whatever the two build commits are.
+pub const FLOWD_INPUTS: &str = env!("FORGE_FLOWD_INPUTS");
 
 /// One line identifying the running build, for `--version` and for the banner
 /// every invocation prints.
@@ -147,5 +164,178 @@ mod build_identity_tests {
             "auth: NOT ready \u{2014} checks-not-green"
         ));
         assert!(!is_version_banner(""));
+    }
+}
+
+/// `flowd-stale-check-by-input-hash`: the fingerprint `build.rs` bakes into
+/// [`FLOWD_INPUTS`], driven against scratch repositories shaped like this
+/// workspace. Each "keeps" case is paired with the defeat run beside it.
+#[cfg(test)]
+#[path = "../build/flowd_inputs.rs"]
+mod flowd_inputs;
+
+#[cfg(test)]
+mod flowd_inputs_tests {
+    use crate::flowd_inputs::flowd_inputs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const LOCK: &str = r#"version = 4
+
+[[package]]
+name = "clap"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1c1"
+
+[[package]]
+name = "forge-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "forge-flowd"
+version = "0.1.0"
+dependencies = [
+ "forge-core",
+ "serde",
+]
+
+[[package]]
+name = "forgectl"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "forge-flowd",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e5e"
+"#;
+
+    fn git(repo: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write(repo: &Path, rel: &str, text: &str) {
+        let path = repo.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn commit(repo: &Path, msg: &str) {
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", msg]);
+    }
+
+    fn scratch_repo(tag: &str) -> PathBuf {
+        let repo = std::env::temp_dir().join(format!("flowd-inputs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main", "."]);
+        git(&repo, &["config", "user.email", "t@example.invalid"]);
+        git(&repo, &["config", "user.name", "t"]);
+        write(
+            &repo,
+            "Cargo.toml",
+            "[package]\nname = \"forgectl\"\nversion = \"0.1.0\"\n",
+        );
+        write(&repo, "src/main.rs", "fn main() {}\n");
+        write(
+            &repo,
+            "crates/flowd/Cargo.toml",
+            "[package]\nname = \"forge-flowd\"\n",
+        );
+        write(&repo, "crates/flowd/src/lib.rs", "pub fn serve() {}\n");
+        write(
+            &repo,
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"forge-core\"\n",
+        );
+        write(&repo, "crates/core/src/lib.rs", "pub fn core() {}\n");
+        write(&repo, "Cargo.lock", LOCK);
+        commit(&repo, "init");
+        repo
+    }
+
+    #[test]
+    fn a_client_only_source_change_keeps_the_fingerprint_and_a_flowd_one_moves_it() {
+        let repo = scratch_repo("source");
+        let before = flowd_inputs(&repo).expect("a clean checkout states it");
+        write(
+            &repo,
+            "src/main.rs",
+            "fn main() { println!(\"client\"); }\n",
+        );
+        commit(&repo, "client only");
+        assert_eq!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+
+        // Defeat run: the same kind of edit inside a crate flowd is built from.
+        write(
+            &repo,
+            "crates/core/src/lib.rs",
+            "pub fn core() { /* changed */ }\n",
+        );
+        commit(&repo, "flowd input");
+        assert_ne!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_client_only_lock_change_keeps_the_fingerprint_and_a_flowd_one_moves_it() {
+        let repo = scratch_repo("lock");
+        let before = flowd_inputs(&repo).unwrap();
+        write(&repo, "Cargo.lock", &LOCK.replace("c1c1", "c2c2"));
+        commit(&repo, "bump clap, client only");
+        assert_eq!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+
+        // Defeat run: a registry package in flowd's closure moves.
+        write(
+            &repo,
+            "Cargo.lock",
+            &LOCK.replace("c1c1", "c2c2").replace("5e5e", "5f5f"),
+        );
+        commit(&repo, "bump serde");
+        assert_ne!(flowd_inputs(&repo).as_deref(), Some(before.as_str()));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn uncommitted_flowd_inputs_cannot_be_stated() {
+        let repo = scratch_repo("dirty");
+        assert!(flowd_inputs(&repo).is_some());
+        write(
+            &repo,
+            "crates/flowd/src/lib.rs",
+            "pub fn serve() { /* wip */ }\n",
+        );
+        assert_eq!(flowd_inputs(&repo), None);
+        // A dirty client crate says nothing about flowd.
+        git(&repo, &["checkout", "--", "crates/flowd/src/lib.rs"]);
+        write(&repo, "src/main.rs", "fn main() { /* wip */ }\n");
+        assert!(flowd_inputs(&repo).is_some());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn not_a_checkout_cannot_be_stated() {
+        let dir = std::env::temp_dir().join(format!("flowd-inputs-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(flowd_inputs(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -39,6 +39,12 @@ pub const CLAUDE_CREDENTIALS_FILE: &str = ".credentials.json";
 /// The variable the claude CLI reads its config directory from.
 pub const CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 
+/// The file the codex CLI keeps its ChatGPT login in, inside `$CODEX_HOME`.
+pub const CODEX_AUTH_FILE: &str = "auth.json";
+
+/// The variable the codex CLI reads its home directory from.
+pub const CODEX_HOME: &str = "CODEX_HOME";
+
 /// A CCSD daemon as the holder of a vendor login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CcsdSource {
@@ -308,59 +314,118 @@ pub struct ResolvedCredential {
     pub container_env: Vec<(String, String)>,
 }
 
-/// Resolve the login for `vendor_id` from the config and the environment.
-/// `None` for a vendor with no login profile.
+/// Where a harness's CLI keeps its login when nothing in the config names
+/// one: the variable that moves its config directory, the file inside it, and
+/// the directory it defaults to under the host HOME. `None` for a harness with
+/// no login profile.
+fn cli_layout(harness: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match harness {
+        "claude" => Some((CLAUDE_CONFIG_DIR, CLAUDE_CREDENTIALS_FILE, ".claude")),
+        "codex" => Some((CODEX_HOME, CODEX_AUTH_FILE, ".codex")),
+        _ => None,
+    }
+}
+
+/// Resolve the login for a vendor running `harness`, reading the
+/// `credentials:` entry `login` names. With no `login`, the entry is the
+/// harness's own name, so `credentials.claude` serves every `claude` vendor
+/// that names no login. `None` for a harness with no login profile.
+///
+/// A `login` that names no entry is refused before any container exists. A
+/// vendor with no `login` and no entry falls back to the CLI's own
+/// environment, then its default directory under the host HOME.
 pub fn resolve(
-    vendor_id: &str,
+    harness: &str,
+    login: Option<&str>,
     config: &CredentialConfig,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<ResolvedCredential>, String> {
-    if vendor_id != "claude" {
+    let Some((config_var, file_name, default_dir)) = cli_layout(harness) else {
         return Ok(None);
-    }
+    };
     let config_file = config
         .path
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "~/.config/workctl/config.yaml".to_string());
-    let mount_dir = format!("{}/.claude", forge_sandbox::LOGIN_HOME);
-    let container_env = vec![(CLAUDE_CONFIG_DIR.to_string(), mount_dir)];
-    if let Some(source) = config.vendors.get(vendor_id) {
+    let mount_dir = format!("{}/{}", forge_sandbox::LOGIN_HOME, default_dir);
+    let container_env = vec![(config_var.to_string(), mount_dir)];
+    let entry = login.unwrap_or(harness);
+    if let Some(source) = config.vendors.get(entry) {
         return Ok(Some(ResolvedCredential {
             source: source.clone(),
-            chosen_by: format!("credentials.{vendor_id} in {config_file}"),
+            chosen_by: format!("credentials.{entry} in {config_file}"),
             container_env,
         }));
     }
-    if let Some(dir) = env(CLAUDE_CONFIG_DIR).filter(|d| !d.is_empty()) {
+    if let Some(name) = login {
+        return Err(format!(
+            "login profile {name} is named by a vendor but has no credentials.{name} entry in \
+             {config_file}. Add credentials.{name} with a kind and path, or remove login: {name} \
+             from the vendor."
+        ));
+    }
+    if let Some(dir) = env(config_var).filter(|d| !d.is_empty()) {
         return Ok(Some(ResolvedCredential {
             source: CredentialSource::File {
-                path: Path::new(&dir).join(CLAUDE_CREDENTIALS_FILE),
+                path: Path::new(&dir).join(file_name),
             },
-            chosen_by: format!(
-                "${CLAUDE_CONFIG_DIR} (no credentials.{vendor_id} entry in {config_file})"
-            ),
+            chosen_by: format!("${config_var} (no credentials.{harness} entry in {config_file})"),
             container_env,
         }));
     }
     let home = env("HOME").ok_or_else(|| {
         format!(
-            "{vendor_id} login cannot be located: no credentials.{vendor_id} entry in {config_file}, \
-             ${CLAUDE_CONFIG_DIR} is unset and HOME is not set"
+            "{harness} login cannot be located: no credentials.{harness} entry in {config_file}, \
+             ${config_var} is unset and HOME is not set"
         )
     })?;
     Ok(Some(ResolvedCredential {
         source: CredentialSource::File {
-            path: Path::new(&home)
-                .join(".claude")
-                .join(CLAUDE_CREDENTIALS_FILE),
+            path: Path::new(&home).join(default_dir).join(file_name),
         },
         chosen_by: format!(
-            "the claude CLI default ~/.claude (no credentials.{vendor_id} entry in {config_file}, \
-             ${CLAUDE_CONFIG_DIR} unset)"
+            "the {harness} CLI default ~/{default_dir} (no credentials.{harness} entry in \
+             {config_file}, ${config_var} unset)"
         ),
         container_env,
     }))
+}
+
+/// The variable and host directory an unsandboxed run must export when its
+/// vendor names a login: the CLI then reads that login's directory, not the
+/// operator's own `$CLAUDE_CONFIG_DIR`. `None` when the vendor names no login.
+///
+/// The CLI only finds a file called by its own name in its config directory,
+/// so a login whose path is named otherwise is refused here rather than
+/// exporting a directory that does not hold it. A credential-manager login
+/// has no host file to point at, so it is refused too.
+pub fn unsandboxed_login_env(
+    harness: &str,
+    login: &str,
+    config: &CredentialConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<(String, String)>, String> {
+    let Some((config_var, file_name, _)) = cli_layout(harness) else {
+        return Ok(None);
+    };
+    let resolved = resolve(harness, Some(login), config, env)?
+        .ok_or_else(|| format!("{harness} has no login profile to export"))?;
+    match resolved.source {
+        CredentialSource::File { path } => {
+            if path.file_name().and_then(|n| n.to_str()) != Some(file_name) {
+                return Err(format!(
+                    "login {login} names {}, but an unsandboxed {harness} run reads {file_name} from its config directory. Name the file {file_name}, or run sandboxed.",
+                    path.display()
+                ));
+            }
+            let dir = path.parent().ok_or_else(|| format!("login {login} has no directory: {}", path.display()))?;
+            Ok(Some((config_var.to_string(), dir.display().to_string())))
+        }
+        _ => Err(format!(
+            "login {login} is held by a credential manager, which only a sandboxed run can receive. Run sandboxed, or use kind: file."
+        )),
+    }
 }
 
 /// A login fetched from a credential manager for one run. The file lives in
@@ -425,7 +490,7 @@ fn fetch_ccsd(source: &CcsdSource) -> Result<Vec<u8>, String> {
     }
     #[cfg(unix)]
     {
-        if let Err(e) = std::os::unix::net::UnixStream::connect(&source.socket) {
+        if let Err(e) = forge_uds::connect(&source.socket) {
             return Err(format!("{name}: the ccsd daemon is unreachable: {e}"));
         }
     }
@@ -441,15 +506,17 @@ fn fetch_ccsd(source: &CcsdSource) -> Result<Vec<u8>, String> {
 /// means there is no confined run to receive a fetched login, so a manager
 /// source is refused rather than written under the host HOME.
 pub fn prepare_login(
-    vendor_id: &str,
+    harness: &str,
+    login: Option<&str>,
     config: &CredentialConfig,
     env: &dyn Fn(&str) -> Option<String>,
     run_dir: Option<&Path>,
 ) -> Result<Option<PreparedLogin>, String> {
-    let Some(mut profile) = crate::presets::auth_profile(vendor_id) else {
+    let Some(mut profile) = crate::presets::auth_profile(harness) else {
         return Ok(None);
     };
-    let Some(resolved) = resolve(vendor_id, config, env)? else {
+    let entry = login.unwrap_or(harness);
+    let Some(resolved) = resolve(harness, login, config, env)? else {
         return Ok(Some(PreparedLogin {
             profile,
             fetched: None,
@@ -466,7 +533,7 @@ pub fn prepare_login(
         None => {
             let Some(run_dir) = run_dir else {
                 return Err(format!(
-                    "{vendor_id} login comes from a credential manager ({chosen}), which needs a confined \
+                    "{entry} login comes from a credential manager ({chosen}), which needs a confined \
                      run: the fetched login is written only into the run's sandbox mount, never under the \
                      host HOME. Configure the agent sandbox or use kind: file."
                 ));
@@ -481,6 +548,8 @@ pub fn prepare_login(
             (fetched.path.clone(), Some(fetched))
         }
     };
+    // Messages name the login entry, so two claude logins read apart.
+    profile.vendor = entry.to_string();
     profile.host_credential_files = vec![host_file];
     profile.container_env = resolved.container_env;
     profile.source_note = chosen;
@@ -530,25 +599,28 @@ fn write_fetched(
     Ok(lease)
 }
 
-/// The login profile for `vendor_id` with a `file` source resolved from the
-/// default config file and `env`. A manager source is refused here, since
-/// there is no run to receive it — use [`prepare_login`] with the run's
-/// login directory for that. `None` for a vendor with no profile.
+/// The login profile for a vendor running `harness` (and naming `login`, if
+/// any) with a `file` source resolved from the default config file and `env`.
+/// A manager source is refused here, since there is no run to receive it —
+/// use [`prepare_login`] with the run's login directory for that. `None` for
+/// a harness with no profile.
 pub fn auth_profile_for(
-    vendor_id: &str,
+    harness: &str,
+    login: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<forge_sandbox::AuthProfile>, String> {
     let config = load_default(env)?;
-    auth_profile_with(vendor_id, &config, env)
+    auth_profile_with(harness, login, &config, env)
 }
 
 /// [`auth_profile_for`] against an already-loaded config.
 pub fn auth_profile_with(
-    vendor_id: &str,
+    harness: &str,
+    login: Option<&str>,
     config: &CredentialConfig,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<forge_sandbox::AuthProfile>, String> {
-    Ok(prepare_login(vendor_id, config, env, None)?.map(|p| p.profile))
+    Ok(prepare_login(harness, login, config, env, None)?.map(|p| p.profile))
 }
 
 /// The real process environment, as the `env` closure these functions take.
@@ -610,7 +682,7 @@ mod tests {
             &env,
         )
         .unwrap();
-        let r = resolve("claude", &cfg, &env).unwrap().unwrap();
+        let r = resolve("claude", None, &cfg, &env).unwrap().unwrap();
         assert_eq!(
             r.source,
             CredentialSource::File {
@@ -642,7 +714,7 @@ mod tests {
             path: Some("/home/u/.config/workctl/config.yaml".into()),
             vendors: BTreeMap::new(),
         };
-        let r = resolve("claude", &cfg, &env).unwrap().unwrap();
+        let r = resolve("claude", None, &cfg, &env).unwrap().unwrap();
         assert_eq!(
             r.source.host_file(),
             Some(Path::new("/home/u/.claude-work/.credentials.json"))
@@ -662,7 +734,7 @@ mod tests {
     #[test]
     fn the_home_default_matches_the_claude_cli() {
         let env = env_of(&[("HOME", "/home/u")]);
-        let r = resolve("claude", &CredentialConfig::default(), &env)
+        let r = resolve("claude", None, &CredentialConfig::default(), &env)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -772,23 +844,203 @@ mod tests {
     }
 
     #[test]
-    fn a_vendor_without_a_profile_resolves_to_nothing() {
+    fn a_harness_without_a_profile_resolves_to_nothing() {
         let env = env_of(&[("HOME", "/home/u")]);
         assert_eq!(
-            resolve("codex", &CredentialConfig::default(), &env).unwrap(),
+            resolve("opencode", None, &CredentialConfig::default(), &env).unwrap(),
             None
         );
         assert!(
-            auth_profile_with("codex", &CredentialConfig::default(), &env)
+            auth_profile_with("opencode", None, &CredentialConfig::default(), &env)
                 .unwrap()
                 .is_none()
         );
     }
 
+    /// An unsandboxed run with a named login exports the directory that login
+    /// lives in, not the operator's own `$CLAUDE_CONFIG_DIR`. A login whose
+    /// file the CLI would not find under that directory is refused by name.
+    #[test]
+    fn an_unsandboxed_named_login_exports_its_own_directory() {
+        let env = env_of(&[
+            ("HOME", "/home/u"),
+            ("CLAUDE_CONFIG_DIR", "/home/u/.claude-sd"),
+        ]);
+        let cfg = two_claude_logins();
+        assert_eq!(
+            unsandboxed_login_env("claude", "claude-lg", &cfg, &env).unwrap(),
+            Some((
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "/home/u/.claude-lg".to_string()
+            ))
+        );
+        let codex = parse_config(
+            "credentials:\n  codex-work:\n    kind: file\n    path: /home/u/.codex-work/auth.json\n",
+            None,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            unsandboxed_login_env("codex", "codex-work", &codex, &env).unwrap(),
+            Some(("CODEX_HOME".to_string(), "/home/u/.codex-work".to_string()))
+        );
+        assert_eq!(
+            unsandboxed_login_env("opencode", "x", &cfg, &env).unwrap(),
+            None
+        );
+        let odd = parse_config(
+            "credentials:\n  claude-odd:\n    kind: file\n    path: /home/u/odd/login.json\n",
+            None,
+            &env,
+        )
+        .unwrap();
+        let err = unsandboxed_login_env("claude", "claude-odd", &odd, &env).unwrap_err();
+        assert!(err.contains("reads .credentials.json"), "{err}");
+    }
+
+    fn two_claude_logins() -> CredentialConfig {
+        parse_config(
+            "credentials:\n  claude-sd:\n    kind: file\n    path: ~/.claude-sd/.credentials.json\n  \
+             claude-lg:\n    kind: file\n    path: ~/.claude-lg/.credentials.json\n",
+            Some(Path::new("/home/u/.config/workctl/config.yaml")),
+            &env_of(&[("HOME", "/home/u")]),
+        )
+        .unwrap()
+    }
+
+    /// A vendor names its login; two logins of one harness resolve to two
+    /// host files, and the container sees the same config dir for both.
+    #[test]
+    fn a_named_login_picks_its_own_file_for_the_same_harness() {
+        let env = env_of(&[("HOME", "/home/u"), ("CLAUDE_CONFIG_DIR", "/cfgdir")]);
+        let cfg = two_claude_logins();
+        let sd = auth_profile_with("claude", Some("claude-sd"), &cfg, &env)
+            .unwrap()
+            .unwrap();
+        let lg = auth_profile_with("claude", Some("claude-lg"), &cfg, &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sd.vendor, "claude-sd");
+        assert_eq!(
+            sd.host_credential_files,
+            vec![PathBuf::from("/home/u/.claude-sd/.credentials.json")]
+        );
+        assert_eq!(
+            lg.host_credential_files,
+            vec![PathBuf::from("/home/u/.claude-lg/.credentials.json")]
+        );
+        assert_eq!(sd.container_env, lg.container_env);
+        assert_eq!(
+            sd.container_env,
+            vec![(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                format!("{}/.claude", forge_sandbox::LOGIN_HOME)
+            )]
+        );
+    }
+
+    /// Without a `login:` the harness's own entry is used, and a claude-named
+    /// entry never answers for plain `claude`.
+    #[test]
+    fn a_vendor_without_a_login_does_not_borrow_a_named_entry() {
+        let env = env_of(&[("HOME", "/home/u"), ("CLAUDE_CONFIG_DIR", "/cfgdir")]);
+        let r = resolve("claude", None, &two_claude_logins(), &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r.source,
+            CredentialSource::File {
+                path: "/cfgdir/.credentials.json".into()
+            }
+        );
+    }
+
+    /// A login that names no entry is refused by name, before any run.
+    #[test]
+    fn a_login_naming_a_missing_entry_is_refused_by_name() {
+        let env = env_of(&[("HOME", "/home/u")]);
+        let err = resolve("claude", Some("claude-work"), &two_claude_logins(), &env).unwrap_err();
+        assert!(err.contains("login profile claude-work"), "{err}");
+        assert!(err.contains("credentials.claude-work"), "{err}");
+    }
+
+    /// Codex through the same sandbox path as claude: `auth.json` is mounted
+    /// read-only under the login HOME, `CODEX_HOME` points the CLI at it, and
+    /// an API key set alongside the login is refused.
+    #[test]
+    fn codex_login_mounts_auth_json_and_refuses_an_api_key() {
+        let dir = scratch("codex-mount");
+        let auth = dir.join("auth.json");
+        std::fs::write(&auth, "{}").unwrap();
+        let home = dir.display().to_string();
+        let env = env_of(&[("HOME", "/home/u"), ("CODEX_HOME", home.as_str())]);
+        let profile = auth_profile_with("codex", None, &CredentialConfig::default(), &env)
+            .unwrap()
+            .unwrap();
+        let config = forge_core::SandboxConfig {
+            image: "alpine:3".into(),
+            ..Default::default()
+        };
+        let scoped =
+            forge_sandbox::apply_login_profile(&config, &profile, Path::new("/home/u"), &env, 0)
+                .unwrap();
+        let argv = forge_sandbox::docker_argv(&scoped, &dir, &[])
+            .unwrap()
+            .join(" ");
+        assert!(
+            argv.contains(&format!(
+                "-v {}:{}/.codex/auth.json:ro",
+                auth.display(),
+                forge_sandbox::LOGIN_HOME
+            )),
+            "{argv}"
+        );
+        assert!(
+            argv.contains(&format!(
+                "-e CODEX_HOME={}/.codex",
+                forge_sandbox::LOGIN_HOME
+            )),
+            "{argv}"
+        );
+
+        let keyed = env_of(&[
+            ("HOME", "/home/u"),
+            ("CODEX_HOME", home.as_str()),
+            ("OPENAI_API_KEY", "sk-test"),
+        ]);
+        let err =
+            forge_sandbox::apply_login_profile(&config, &profile, Path::new("/home/u"), &keyed, 0)
+                .unwrap_err();
+        assert!(err.contains("OPENAI_API_KEY"), "{err}");
+    }
+
+    /// Codex: `CODEX_HOME` picks the directory, the mount is `auth.json`
+    /// under the login HOME, and the CLI is pointed there.
+    #[test]
+    fn codex_resolves_auth_json_under_codex_home() {
+        let env = env_of(&[("HOME", "/home/u"), ("CODEX_HOME", "/cx")]);
+        let p = auth_profile_with("codex", None, &CredentialConfig::default(), &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.credential_paths, vec![".codex/auth.json".to_string()]);
+        assert_eq!(
+            p.host_credential_files,
+            vec![PathBuf::from("/cx/auth.json")]
+        );
+        assert_eq!(
+            p.container_env,
+            vec![(
+                "CODEX_HOME".to_string(),
+                format!("{}/.codex", forge_sandbox::LOGIN_HOME)
+            )]
+        );
+        assert!(p.api_key_env.contains(&"OPENAI_API_KEY".to_string()));
+    }
+
     #[test]
     fn the_resolved_profile_carries_the_host_file_env_and_source_note() {
         let env = env_of(&[("HOME", "/home/u"), ("CLAUDE_CONFIG_DIR", "/cfgdir")]);
-        let p = auth_profile_with("claude", &CredentialConfig::default(), &env)
+        let p = auth_profile_with("claude", None, &CredentialConfig::default(), &env)
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -876,6 +1128,7 @@ mod tests {
         let env = env_of(&[("HOME", home_s.as_str())]);
         let prepared = prepare_login(
             "claude",
+            None,
             &vault_config(&server.address),
             &env,
             Some(&run_dir),
@@ -930,7 +1183,8 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
-        let err = prepare_login("claude", &vault_config(&addr), &env, Some(&run_dir)).unwrap_err();
+        let err =
+            prepare_login("claude", None, &vault_config(&addr), &env, Some(&run_dir)).unwrap_err();
         assert!(
             err.contains(&format!("vault {addr} secret/agents/claude#credentials")),
             "{err}"
@@ -946,7 +1200,7 @@ mod tests {
                 token_env: None,
             };
         }
-        let err = prepare_login("claude", &cfg, &env, Some(&run_dir)).unwrap_err();
+        let err = prepare_login("claude", None, &cfg, &env, Some(&run_dir)).unwrap_err();
         assert!(err.contains("refused the read (HTTP 403)"), "{err}");
         assert!(!run_dir.exists());
         let _ = std::fs::remove_dir_all(run_dir.parent().unwrap());
@@ -956,7 +1210,8 @@ mod tests {
     fn a_managed_source_without_a_confined_run_is_refused() {
         let server = vault_double();
         let env = env_of(&[("HOME", "/home/u")]);
-        let err = auth_profile_with("claude", &vault_config(&server.address), &env).unwrap_err();
+        let err =
+            auth_profile_with("claude", None, &vault_config(&server.address), &env).unwrap_err();
         assert!(err.contains("needs a confined run"), "{err}");
         assert!(err.contains("never under the host HOME"), "{err}");
         assert!(err.contains("source kind vault"), "{err}");
@@ -978,7 +1233,7 @@ mod tests {
             path: None,
             vendors,
         };
-        let err = prepare_login("claude", &cfg, &env, Some(&dir.join("login"))).unwrap_err();
+        let err = prepare_login("claude", None, &cfg, &env, Some(&dir.join("login"))).unwrap_err();
         assert!(
             err.contains("ccsd") && err.contains("core.sock") && err.contains("unreachable"),
             "{err}"
@@ -986,7 +1241,8 @@ mod tests {
         #[cfg(unix)]
         {
             let _listener = std::os::unix::net::UnixListener::bind(dir.join("core.sock")).unwrap();
-            let err = prepare_login("claude", &cfg, &env, Some(&dir.join("login"))).unwrap_err();
+            let err =
+                prepare_login("claude", None, &cfg, &env, Some(&dir.join("login"))).unwrap_err();
             assert!(
                 err.contains("defines no secret-release message yet"),
                 "{err}"

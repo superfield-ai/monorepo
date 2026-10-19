@@ -101,8 +101,8 @@ cannot alter):
 | `/etc/flowd/secrets/` | `flowd:flowd` | `0700` | File-sourced secrets, each `0600` |
 | `/etc/flowd/push-key` | `flowd:flowd` | `0600` | SSH key for arbiter/`origin` trunk pushes |
 | `/var/lib/flowd/cache/` | `flowd:flowd-clients` | `2770` | Build caches (`CacheMount`), setgid so container-written files stay group-readable |
-| `/var/lib/flowd/operations/` | `flowd:flowd` | `0700` | Durable operation state checkpoints (atomic JSON files) |
-| `/var/lib/flowd/idempotency/` | `flowd:flowd` | `0700` | Durable idempotency associations (atomic JSON files) |
+| `/var/lib/flowd/durable/` | `flowd:flowd` | `0700` | `durable_root`: the durable store (`operations/`, `idempotency/`, `sessions/`, atomic JSON files). Laid out by the installer; flowd refuses to start, naming the path, when it cannot open it |
+| `/var/lib/flowd/context/` | `flowd:flowd` | `0700` | `context_root`: context service namespace stores and operation runtime |
 | `/var/lib/flowd/repos/<project>/` | `flowd:flowd` | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
 | `/var/log/flowd/gate-audit.jsonl` | `flowd:flowd` | `0600` | One line per gate request (§7.2) |
 | `/var/log/flowd/runs.jsonl` | `flowd:flowd` | `0600` | The run ledger (§7.3) |
@@ -215,7 +215,7 @@ answered with `Error{kind: "protocol", ...}` and nothing else is read.
 
 // ---- responses ----
 { "kind": "refused", "reason": "step 'push-image' requests secret 'registry-token' and no grant matches",
-  "fix": "add to /etc/flowd/config.yaml:\n  secret_grants:\n    - name: registry-token\n      project: ctl\n      step: push-image\n      source: {file: /etc/flowd/secrets/registry-token}" }
+  "fix": "add to ~/.config/flowd/config.yaml:\n  secret_grants:\n    - name: registry-token\n      project: ctl\n      step: push-image\n      source: {file: <path to the secret's file>}" }
 
 { "kind": "ran", "exit_code": 0, "stdout": "...", "stderr": "...",   // already scrubbed
   "duration_ms": 41200, "container_bytes": 1048576, "run_id": "..." }
@@ -343,6 +343,25 @@ Not replaced: the older per-step `flowd watchdog --record <path>` supervisor (`W
 
 ## 5. Configuration
 
+### 5.0 Default paths: the same-user layout (`flowd-xdg-default-paths`)
+
+flowd runs as the invoking user by default; root is an explicit opt-in. With no `--config`, flowd, `forgectl` and lazy-spawn all resolve the same XDG layout (`forge_core::config::FlowdLayout::user`). An XDG variable counts only when set, non-empty and absolute; otherwise the spec default applies.
+
+| What | Default |
+|---|---|
+| `config.yaml`, `policy.yaml` | `$XDG_CONFIG_HOME/flowd/` (`~/.config/flowd/`) |
+| `socket` | `$XDG_RUNTIME_DIR/flowd/flowd.sock` |
+| `run_root` | `$XDG_RUNTIME_DIR/flowd/runs` |
+| `cache_root` | `$XDG_CACHE_HOME/flowd` (`~/.cache/flowd`) |
+| `log_root` | `$XDG_STATE_HOME/flowd/log` (`~/.local/state/flowd/log`) |
+| `repos_root`, `context_root`, `durable_root` | `$XDG_STATE_HOME/flowd/{repos,context,durable}` |
+
+With no `XDG_RUNTIME_DIR` (the spec names no default for it), the socket and run records fall back to `$XDG_STATE_HOME/flowd/run/`, so nothing leaves `HOME`. `forgectl`'s `flowd.socket` defaults to the same socket. Lazy-spawn passes `$FLOWD_CONFIG` when set, else the user `config.yaml`, whether or not it exists; it never falls back to the system config.
+
+**Installing it** (`flowd-same-user-install`): `scripts/install-flowd.sh` with no arguments is the same-user install. It needs no root and no prefix: flowd, forgectl and workctl go to `~/.local/bin`, the table above is created owned by the invoking user, and `scripts/flowd.service` goes to `$XDG_CONFIG_HOME/systemd/user/flowd.service` (running `%h/.local/bin/flowd`, no `--config`). It runs `systemctl --user daemon-reload` and never enables or starts the unit; `--dry-run` lists only paths under `HOME` and the XDG directories. `flowd bootstrap operator` runs as the user who owns the config. The protected profile (`--profile protected`, system unit `scripts/flowd-system.service`) is an explicit opt-in that refuses without `--reason "<why>"`.
+
+The system tree shown in §5.1, §5.2 and §9 is the **protected** install profile's layout and is reached only explicitly: pass `--config` at the system `config.yaml` (and `FLOWD_CONFIG` for lazy-spawn clients). A config that declares `profile: protected` fills every root it leaves unset from the system tree instead of the user layout. A process with no absolute `HOME` and no XDG variables has no user tree. flowd, `flowd grants`, `flowd bootstrap` and lazy-spawn then refuse by name ("no HOME or XDG directories to put flowd's files under; pass --config <file> (or set FLOWD_CONFIG)"), as does loading any config that leaves a root unset. They never fall back to the system tree. The `forgectl` client socket stays unset rather than defaulting to the system socket.
+
 ### 5.1 `/etc/flowd/config.yaml`
 
 ```yaml
@@ -367,11 +386,24 @@ capability_grants:
     step: push-image
   - capability: { docker_arg: "--ulimit=nofile=65536" }
     step: ""
+  # `project:` (optional, ci-docker-test-lane) narrows a grant to runs of one
+  # project, matched against the run request's `project`; "" or absent = every
+  # project. Step ids repeat across projects (ctl's and monorepo's CI steps
+  # are both `ci`), so a grant meant for one project must name it. A
+  # docker_api grant with no project is refused at config load, by name. A
+  # project-named grant refuses another project's run by name. See
+  # docs/technical/ci-docker-proxy.md.
+  - capability: docker_api
+    step: ci
+    project: ctl
 
 # What granting `network` means (flowd-network-egress). Required for any
 # step that is granted network; a boolean grant with no matching entry
 # refuses through the same missing-grant path as an ungranted secret.
 network_grants:
+  # `project:` (optional, ci-docker-test-lane), as on capability_grants: an
+  # entry naming a project applies only to that project's runs, and another
+  # project's run of the same step is refused by name. Absent = every project.
   - step: ""
     # proxy: omit this to use flowd's own self-provisioned proxy (the
     # default, and the only path that needs no host setup at all — flowd
@@ -410,6 +442,7 @@ push:
 # key, a zero, a connect/TLS budget larger than the deadline, or a recheck
 # interval over 1000 ms is a load-time refusal naming the key. Per-attempt
 # retained output is NOT here: it is `execution_profiles[].output_retained_bytes`.
+
 control_plane:
   control_rpc_deadline_secs: 5          # server wraps every control handler; client sends it as grpc-timeout
   connect_timeout_secs: 3               # TCP connect, inside the deadline
@@ -440,6 +473,23 @@ control_plane:
 # Where the context service keeps namespace stores and its operation runtime.
 context_root: /var/lib/flowd/context
 ```
+
+## Unavailable execution profiles
+
+At startup flowd checks each configured named execution profile against the
+limits the local runtime can actually enforce. If a hard limit is unavailable,
+flowd reports the profile as unavailable, names the unenforceable dimensions
+and the runtime evidence, and suggests configuring a separately named weaker
+developer profile under `execution_profiles:` in `config.yaml`. The diagnostic
+also lists registered project consumers when policy provides them. This is a
+profile-specific refusal: only runs that explicitly name the unavailable
+profile are affected; runs that do not name it remain eligible.
+
+When Docker does not report its backing filesystem, flowd says so explicitly
+(`backing filesystem unavailable (Docker did not report Backing Filesystem)`)
+rather than displaying an ambiguous `?`. Operators should resolve the Docker
+storage and cgroup configuration before selecting the affected profile for a
+protected run.
 
 **Upgrade note — `network_grants` is a fail-closed migration, not a bug.**
 Before `flowd-network-egress`, a bare `capability_grants: [{capability:
@@ -633,6 +683,30 @@ via `RunExecutor::run_full_env_with_grants`):
 10. **Record.** Append one line to the run ledger (§7.3) and write the
     scrubbed per-run log under `log_root/ci/`.
 11. **Respond** `ran`.
+
+### 6.1 Slot custody (`flowd-orphaned-steps-counted`)
+
+**Root cause.** A node's slots are flock'd files that the client holds, so
+slot custody belonged to the client, not the daemon. When the client died,
+its lock died with it and the slot read as free, while flowd kept running
+the container that client had submitted. Two runs then held one slot: on
+2026-10-14 six CI containers ran at once on a node that reported 3/3 slots.
+
+**Fix.** flowd takes custody of the slot as it starts the container. It
+writes a custody record beside the slot and holds that record's lock until
+the container has exited and the ledger line is written. A slot is held
+when its file is locked or a live custody record names it. A dead client
+leaves an orphaned step, which keeps its slot until flowd ends it. The
+custody record is written while the client still holds the slot's lock, and
+the client is checked again after the write; a client that died in between
+is refused rather than run beside a new holder. Every client reads custody
+only after it holds the slot's lock, so two clients cannot both take the
+last slot.
+
+**Ending an orphan.** `forgectl ci cancel <run-id>` asks flowd's
+`cancel_run` request. flowd removes the container, writes the ledger line
+with `stopped_by` set to `cancelled`, and releases the custody last. The
+slot is free only after both.
 
 ## 7. Gate action
 
@@ -948,6 +1022,29 @@ commit, with the config file the merging side read. A run made from a
 feature worktree whose CI config differs from trunk records under the
 worktree's hash. The pinning is deliberate and is not weakened: merge from a
 checkout whose config matches the run, or re-run `sync-all` there.
+
+**Where the expected hash comes from.** `merge-feature` never trusts the
+`workflow_hash` in its request. flowd reads `.forgectl.yaml` at
+`args.expected_trunk_sha` from the caller's repo and computes the CI workflow
+hash from it (`crates/flowd/src/gate_trunk.rs`). A request that sends a
+different hash is refused, naming both hashes. A trunk flowd cannot read is
+refused too, so a branch that edits `ci.command` cannot pass with its own
+green run.
+
+The gate checks order is fixed. First, when `push:` is configured, flowd reads
+the destination's live `refs/heads/<trunk>` through the push remote. A value
+other than `args.expected_trunk_sha` is refused as a moved trunk, with the
+retest marker and "nothing was pushed", before any hash is computed. Only then
+does flowd compute the hash, so a trunk sha the caller's repo does not hold is
+never read for config.
+
+**Receipt finding (`gate-hash-from-trunk-config`).** The execution receipt's
+manifest does not bind `ci.command`. Its steps come from the registered gate
+workflow. The one exception is `policy_adoption.adopt_source_workflow` on a
+gate-eligible run: the manifest then takes its steps from the candidate's
+`ci.workflow`, which is a different field. The trunk-config hash check is the
+only binding of `ci.command`, so the protected-node narrowing to the developer
+profile does not apply.
 
 **Bootstrapping the first CI config.** The gate is pinned to trunk's CI
 definition, so a new repository has nothing to pin to. `forgectl bootstrap-ci

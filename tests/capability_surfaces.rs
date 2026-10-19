@@ -13,7 +13,7 @@
 //! against what comes out of stdout.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -39,7 +39,7 @@ fn scratch(name: &str) -> PathBuf {
 /// Run `forgectl --db <store> <args…>` in the posture this is all about: no
 /// `FORGECTL_CAPS` at all, which is the default grant.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -53,7 +53,7 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
 /// The same, under an explicit `$FORGECTL_CAPS` — the posture in which the
 /// default grant and the caller's grant are different things.
 fn forgectl_with_caps(store: &Path, caps: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)

@@ -11,7 +11,7 @@
 //! fails these exactly as loudly as one that errors outright.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use crate::support;
 
@@ -33,7 +33,7 @@ fn scratch(name: &str) -> PathBuf {
 /// Run `forgectl --db <store> <args…>`, capabilities defaulted so the
 /// commands under test are actually granted, unless a test overrides them.
 fn forgectl(store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)
@@ -45,7 +45,7 @@ fn forgectl(store: &Path, args: &[&str]) -> Output {
 }
 
 fn forgectl_with_caps(store: &Path, args: &[&str], caps: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .args(args)

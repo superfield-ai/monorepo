@@ -1,0 +1,142 @@
+# One compile store for every host build (`superfield-shared-compile-cache`)
+
+`forge-rustc-cache` (crates/rustc-cache) is a content-addressed rustc
+wrapper. CI has used it since `ci-rustc-content-cache`, and since
+`rustc-cache-provided-by-forgectl` a static build of it is installed next to
+forgectl. This page is how host builds — every superfield repo and every
+worktree on the node — compile through it as well.
+
+## The problem it answers
+
+Measured 2026-10-14: about 432 GB of cargo output on one node, 84 worktree
+target dirs of 7 to 11 GB each, nearly all of it the same dependencies
+compiled again per checkout. A shared `CARGO_TARGET_DIR` is not the fix:
+cargo locks a target dir per build, so parallel worktrees serialize, and its
+freshness check is mtimes plus a path fingerprint, which is how monorepo run
+20261010T021849Z compiled a branch's tests against main's `melt-runtime`.
+
+## Choice: a cargo config in this repo's worktree folder, written by forgectl
+
+`forgectl cache enable`, run inside a repo, writes one `.cargo/config.toml`
+in that repo's worktree folder `$HOME/tmp/superfield-worktrees/<repo>`.
+`--root` names other worktree folders explicitly. It never writes into a
+checkout.
+
+```toml
+# forge-rustc-cache: managed by `forgectl cache enable`; ...
+[build]
+rustc-wrapper = "/home/<user>/.local/bin/forge-rustc-cache"
+
+[env]
+FORGE_RUSTC_CACHE_DIR = "/home/<user>/.cache/forge-rustc-cache"
+```
+
+Why this and not the alternatives:
+
+- Cargo reads `.cargo/config.toml` from every ancestor of the directory it
+  runs in. One file in the repo's worktree folder covers every worktree that
+  will ever be created there, with no env hook that a fresh shell, an IDE or
+  an agent's Bash call could miss.
+- It sits above the worktrees, outside every git tree, so it is never
+  untracked state in a checkout and absolute host paths are fine.
+- An env hook in the worktree tooling covers only the shells that tooling
+  spawns. `~/.cargo/config.toml` would reach every project on the node.
+- `[env]` does not override a variable already set, so CI (which sets
+  `FORGE_RUSTC_CACHE_DIR` itself) and an explicit caller keep their store.
+
+**Scope, decided 2026-10-14.** `$HOME/tmp/superfield-worktrees` holds other
+people's projects, building under their own sessions. A config at that
+shared parent, or at `$HOME/superfield`, would silently put this wrapper
+into their builds. So:
+
+- `enable` is never run by `scripts/install-release.sh`; it is a per-repo,
+  explicit step.
+- The default root is only the current repo's worktree folder.
+- A checkout (any git working tree, including a single worktree) is refused
+  by name, even with `--force`. Decided 2026-10-14: an untracked config in a
+  checkout is invisible state; hiding it with `.git/info/exclude` would clash
+  silently the day the repo commits its own `.cargo/config.toml` (`git pull`
+  refuses to overwrite the untracked file); and workers build in worktrees
+  anyway. A trunk-checkout build compiles without the store.
+- Every other root is checked, from the filesystem: it must be a folder
+  whose every entry is a worktree of this repo (same git common dir). A
+  different repository, or any other project folder, is refused by name
+  unless `--force` is passed. `--force` covers foreign worktree folders,
+  never checkouts.
+
+Opting out is `forgectl cache disable` (removes only the files it wrote), or
+`RUSTC_WRAPPER= cargo build` for one build.
+
+Refusals, by name, so nothing breaks silently:
+
+- a checkout, always; a folder holding anything but this repo's worktrees,
+  without `--force` (above).
+- no `forge-rustc-cache` next to forgectl (or `--wrapper`): `enable` refuses
+  and writes nothing; a node without the wrapper never gets a config naming
+  one.
+- a `.cargo/config.toml` already at a root that forgectl did not write.
+- a store or root outside `$HOME`. Nothing here needs root.
+- `forgectl cache status` reports a config whose wrapper has since gone
+  missing (cargo itself would also fail loudly, naming the path).
+
+## The store: `$XDG_CACHE_HOME/forge-rustc-cache`
+
+One store per user, default `~/.cache/forge-rustc-cache`. It is the existing
+store (`store.rs`), not a second cache. Keys are what rustc reads: compiler
+version, normalised args, cwd, every dep-info input's content, the env rustc
+used, and every extern's content. Registry crates compile with their
+registry directory as cwd, so two worktrees at the same `Cargo.lock` share
+every dependency; workspace members key on their own checkout, so a hit
+never crosses checkouts with different inputs.
+
+Per-worktree target dirs stay, holding only what is cheap to regenerate:
+the restored libraries (hardlinks when uncompressed on one mount,
+decompressed copies otherwise), binaries, test harnesses and build-script
+outputs. Each worktree locks only its own target dir, so parallel builds
+never wait on each other; the store itself takes no lock to read or write.
+
+## Budget and eviction
+
+- Budget: `FORGE_RUSTC_CACHE_BUDGET` (for example `40G`), else the `budget`
+  file in the store (`forgectl cache budget 40G`), else 32 GiB.
+- Last use is the entry's `meta.json` mtime, touched on every hit.
+- Eviction removes the least recently used entries until the store fits.
+  An entry is first **renamed** out of `entries/` into `tmp/`, then deleted,
+  so a reader sees a whole entry or none: the same rule as insertion (write
+  into `tmp/`, rename into place). A reader that had found an entry just
+  before it moved fails its restore, counts `restore-failed`, and compiles
+  for real: a slower build, never a wrong one.
+- The wrapper runs eviction after a store, at most once a minute, and only
+  when it wins `evict.lock` (created with `O_EXCL`). A loser skips; nobody
+  waits. A lock older than ten minutes is a crashed evictor and is taken
+  over. `forgectl cache evict` runs it now.
+- Leftover `tmp/` directories older than an hour are removed by the same
+  pass.
+
+## Hits and misses per build
+
+Every event line carries a fourth field, the id of the cargo process that
+ran the wrapper, so one `cargo build` is one group. `forgectl cache status`
+prints the store's size against its budget, totals, and hits and misses for
+the most recent builds. `events.log` is rotated to `events.log.1` past 8 MiB
+by the eviction pass; appenders open it per line, so a rename loses nothing.
+CI still gets its own per-run file through `FORGE_RUSTC_CACHE_EVENTS`.
+
+## Regression guards
+
+- `crates/rustc-cache/tests/shared_host_store.rs`: two worktrees of one
+  commit, the second compiles no dependency; one changed dependency input is
+  rebuilt; the 20261010T021849Z shape (one checkout path, a branch's
+  `runtime` replacing main's) never restores main's artifact; parallel
+  worktree builds alongside a zero-budget evictor all succeed with the right
+  output; the config `forgectl cache enable` writes really routes cargo
+  through the wrapper.
+- `host::tests::a_root_holding_another_project_is_refused_unless_forced`:
+  real git worktrees; the shared parent, another repo and a plain project
+  folder are refused, this repo's worktree folder is not; a checkout (this
+  repo's, one worktree, another repo) is refused with and without `--force`.
+- `evict::tests::a_reader_paused_mid_eviction_sees_all_of_an_entry_or_none`:
+  a test-only pause point after the first file of an evicted entry is
+  removed; an in-place delete fails it (a reader restores 1 of 2 outputs).
+- `tests/rustc_cache_host.rs`: `forgectl cache enable|status|budget|disable`
+  against a fixture `HOME` and `XDG_CACHE_HOME`.

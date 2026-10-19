@@ -26,6 +26,7 @@
             // `forge: "true".into()` above.
             forge: "true".to_string(),
             merge: false,
+            override_checklist: Vec::new(),
             worktree: false,
             allow_unsandboxed: true,
             max_steps: 5,
@@ -384,8 +385,16 @@
     // --- Test plan items 4 and 6: a per-unit timeout stalls one feature,
     // and the supervisor moves on to (and completes) the other. ---
 
-    /// A fake forge whose `merge-feature <id>` sleeps well past the per-unit
-    /// timeout when `id == hang_for_id`, and answers immediately (as a real
+    /// The file whose appearance ends the hanging merge. The test creates it
+    /// only after `run_continuous` has returned, so a loop that returned at
+    /// all did so while the stuck merge was still running.
+    fn hang_release_path(store: &TempStore) -> std::path::PathBuf {
+        store.dir().join("release-hanging-merge")
+    }
+
+    /// A fake forge whose `merge-feature <id>` blocks until the release file
+    /// appears (capped at 120 s so a broken test leaves no orphan) when
+    /// `id == hang_for_id`, and answers immediately (as a real
     /// merge would) for anything else. Keyed on the feature id — the second
     /// merge-feature argument — rather than on which vendor is configured,
     /// since `run_continuous` takes one `--vendor` for the whole run and a
@@ -396,12 +405,16 @@
              case \"$1\" in\n\
              --version) exit 0 ;;\n\
              merge-feature)\n\
-             if [ \"$2\" = \"{hang}\" ]; then sleep 5; fi\n\
+             if [ \"$2\" = \"{hang}\" ]; then\n\
+             i=0\n\
+             while [ ! -e \"{release}\" ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i+1)); done\n\
+             fi\n\
              echo \"Merged $2 (feature/$2) into main. Branch deleted.\"\n\
              exit 0 ;;\n\
              esac\n\
              exit 0\n",
             hang = hang_for_id,
+            release = hang_release_path(store).display(),
         );
         let path = store.dir().join("hanging-merge-forge");
         std::fs::write(&path, script).unwrap();
@@ -483,14 +496,28 @@
         cfg.idle_timeout = Duration::from_millis(50);
         cfg.max_idle = Some(5);
 
+        let release = hang_release_path(&store);
         let started = std::time::Instant::now();
         let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| {
             events.push(e.clone());
         });
+        let elapsed = started.elapsed();
+        // Event that ends the hang: the release file. It does not exist yet,
+        // so the stuck merge is still blocked; a loop that joined the stuck
+        // worker would only have returned once the forge's 120 s cap ran out.
         assert!(
-            started.elapsed() < Duration::from_secs(4),
-            "a stalled unit must not block the loop for anywhere near the forge's 5s hang: {:?}",
-            started.elapsed()
+            !release.exists(),
+            "the release file must not exist before the loop returns"
+        );
+        std::fs::write(&release, b"").unwrap();
+        // Not blocking on the stalled unit is the property, so a bound
+        // stays: 60 s is generous for a loaded 16-cpu host running a 1 s
+        // unit timeout plus a few idle polls, and still half the 120 s a
+        // loop waiting on the stuck merge would take.
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "a stalled unit must not block the loop until the stuck merge's 120s cap: {:?}",
+            elapsed
         );
         assert!(
             events.iter().any(|e| matches!(
@@ -603,6 +630,111 @@
         assert!(
             db.features["auth"].claimed_by.is_none(),
             "nothing may have been claimed"
+        );
+    }
+
+    // --- `workctl-run-skips-parked-top-pick`: a parked first pick that is not
+    // yet due must not idle the loop while another feature is ready. ---
+
+    /// A second ready feature with no declared touchpoints. `select_batch`
+    /// never offers such a feature beside another pick, so it is only
+    /// reachable through the full pick order.
+    fn second_ready_feature() -> Feature {
+        Feature {
+            id: "billing".to_string(),
+            branch_name: "feature/billing".to_string(),
+            expected_touchpoints: Vec::new(),
+            ..ready_to_work_feature()
+        }
+    }
+
+    /// Park `auth` as a policy denial at `now`, with its probe a full hour out.
+    fn park_auth_for_policy(db_path: &std::path::Path, feature: &Feature, now: u64) {
+        let fp = refusal_fingerprint(Some(feature), ParkReason::PolicyDenied, "exit 3: denied");
+        ParkingStore::at(db_path)
+            .park(
+                "auth",
+                Some("exec-1".to_string()),
+                ParkReason::PolicyDenied,
+                fp,
+                now,
+                ParkReason::PolicyDenied.default_policy(1, 3_600),
+                Some("exit 3: denied".to_string()),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_parked_first_pick_not_yet_due_yields_the_next_ready_feature() {
+        let (_store, db_path) = bootstrapped_store("parking-skip-top-pick");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.add_feature(second_ready_feature());
+        db.save(&db_path).unwrap();
+        let db = Database::load(&db_path).unwrap();
+        let now = now_secs();
+        park_auth_for_policy(&db_path, &db.features["auth"], now);
+        let parking = ParkingStore::at(&db_path);
+
+        assert_eq!(
+            db.select_next(Some(TEST_CALLER), now).as_deref(),
+            Some("auth"),
+            "the parked feature must be the plan's first pick for this test to mean anything"
+        );
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, now, &HashMap::new(), &HashMap::new(), &ExecutionStore::at(&db_path), &parking),
+            Some("billing".to_string()),
+            "a parked, not-yet-due first pick must not hide the ready feature behind it"
+        );
+    }
+
+    #[test]
+    fn a_parked_first_pick_is_still_probed_when_due_and_not_starved() {
+        let (_store, db_path) = bootstrapped_store("parking-skip-probe-due");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.add_feature(second_ready_feature());
+        db.save(&db_path).unwrap();
+        let db = Database::load(&db_path).unwrap();
+        let parked_at = now_secs();
+        park_auth_for_policy(&db_path, &db.features["auth"], parked_at);
+        let parking = ParkingStore::at(&db_path);
+        let execs = ExecutionStore::at(&db_path);
+
+        let due = parked_at + 3_600;
+        assert_eq!(
+            pick_candidate(&db, TEST_CALLER, due, &HashMap::new(), &HashMap::new(), &execs, &parking),
+            Some("auth".to_string()),
+            "once its probe is due the parked feature is picked first again"
+        );
+    }
+
+    #[test]
+    fn run_dispatches_the_next_ready_feature_in_the_same_cycle_as_a_parked_first_pick() {
+        let (_store, db_path) = bootstrapped_store("parking-skip-same-cycle");
+        let mut db = Database::load(&db_path).unwrap();
+        db.add_feature(ready_to_work_feature());
+        db.add_feature(second_ready_feature());
+        db.save(&db_path).unwrap();
+        let db_now = Database::load(&db_path).unwrap();
+        park_auth_for_policy(&db_path, &db_now.features["auth"], now_secs());
+
+        let shutdown = AtomicBool::new(false);
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        let mut cfg = base_continuous_config("v");
+        cfg.limit = Some(1);
+        cfg.max_idle = Some(2);
+        let _ = run_continuous(&mut db, &db_path, cfg, TEST_CALLER, &shutdown, |e| events.push(e.clone()));
+
+        assert!(
+            events.iter().any(|e| matches!(e, ContinuousEvent::Dispatching { id } if id == "billing")),
+            "the ready feature must dispatch in the first cycle: {:?}",
+            events
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, ContinuousEvent::Dispatching { id } if id == "auth")),
+            "the parked feature is not due and must not dispatch: {:?}",
+            events
         );
     }
 
@@ -881,6 +1013,7 @@
             flow: "f".to_string(),
             forge,
             merge: true,
+            override_checklist: Vec::new(),
             worktree: false,
             allow_unsandboxed: true,
             max_steps: 1,
@@ -888,7 +1021,9 @@
             verbose: false,
             stall_timeout_secs: 300,
         };
+        // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
+        Database::new().save(&db_path).unwrap();
         assert!(
             attempt_merge(&cfg, &db_path, "auth").is_ok(),
             "a pending push must not park or stop the loop"
@@ -913,6 +1048,7 @@
             flow: "f".to_string(),
             forge,
             merge: true,
+            override_checklist: Vec::new(),
             worktree: false,
             allow_unsandboxed: true,
             max_steps: 1,
@@ -920,6 +1056,509 @@
             verbose: false,
             stall_timeout_secs: 300,
         };
+        // The merge gate reads the plan first. An empty plan holds nothing.
         let db_path = store.path().join("plan");
+        Database::new().save(&db_path).unwrap();
         assert!(attempt_merge(&cfg, &db_path, "auth").is_err());
+    }
+
+    // --- The merge gate (`merge_gate.rs`): what `run --merge` must not merge ---
+
+    /// Flow whose one step writes the agent's verdict to `report`, as the
+    /// development flow's final step does.
+    const REPORT_FLOW_YAML: &str = r#"
+name: report-flow
+steps:
+  - id: implement
+    prompt: "Implement the feature. Reply with the verdict JSON."
+    expect: json
+    output: report
+"#;
+
+    fn register_report_flow(db: &mut Database) {
+        let flow = forge_flow::parse_flow_yaml(REPORT_FLOW_YAML).unwrap();
+        let steps = flow.steps;
+        db.register_flow("report-flow", &flow.name, None, REPORT_FLOW_YAML, steps);
+    }
+
+    /// A feature forgectl calls merge-ready: green CI and a passing review on
+    /// its branch head, with no dependencies to hold it back.
+    fn green_feature() -> Feature {
+        Feature {
+            dependencies: Vec::new(),
+            draft: false,
+            mergeable: true,
+            branch_sha: Some("a".repeat(40)),
+            ci_checks_green: true,
+            ci_interrupted: false,
+            ci_tests_collected: 1,
+            ci_tests_executed: 1,
+            ci_head_sha: Some("a".repeat(40)),
+            review_verdict: forge_core::GateVerdict::Pass,
+            review_head_sha: Some("a".repeat(40)),
+            ..work_feature()
+        }
+    }
+
+    /// A forge whose `merge-feature` succeeds the way flowd does, and records
+    /// the id of every merge it is asked for.
+    fn recording_forge(store: &TempStore) -> (String, std::path::PathBuf) {
+        let calls = store.dir().join("merge-calls.log");
+        let body = format!(
+            "case \"$1\" in\n  merge-feature) echo \"$2\" >> '{}'; echo 'Merged auth (feature/auth) into main. Branch deleted.' ;;\n  *) exit 0 ;;\nesac",
+            calls.display()
+        );
+        (fake_forge(store, "forge", &body).display().to_string(), calls)
+    }
+
+    fn merge_calls(calls: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(calls)
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    fn merge_dispatch(forge: String, override_checklist: Vec<String>) -> DispatchConfig {
+        DispatchConfig {
+            vendor: "v".to_string(),
+            flow: "report-flow".to_string(),
+            forge,
+            merge: true,
+            override_checklist,
+            worktree: false,
+            allow_unsandboxed: true,
+            max_steps: 5,
+            timeout: 10,
+            verbose: false,
+            stall_timeout_secs: 300,
+        }
+    }
+
+    /// Record an attempt on `auth` whose flow finished with `report` in its
+    /// `report` variable, and save the plan.
+    fn attach_report(db: &mut Database, db_path: &std::path::Path, report: &str) {
+        let mut variables = std::collections::HashMap::new();
+        variables.insert(crate::merge_gate::REPORT_VARIABLE.to_string(), report.to_string());
+        db.flow_executions.insert(
+            "exec-report".to_string(),
+            forge_core::FlowExecution {
+                flow_id: "report-flow".to_string(),
+                state: forge_core::FlowState {
+                    current_step: "implement".to_string(),
+                    variables,
+                    executed: Vec::new(),
+                    done: true,
+                },
+                feedback: None,
+                budget: None,
+                spend: forge_core::Spend { tokens: 0, usd: 0.0 },
+                spin_check: None,
+                halted: None,
+                apply_to: None,
+                apply_var: None,
+                apply_draft: false,
+            },
+        );
+        db.save(db_path).unwrap();
+        crate::execution_store::ExecutionStore::at(db_path)
+            .record_started(crate::execution_store::ExecutionRecord {
+                feature_id: "auth".to_string(),
+                exec_id: "exec-report".to_string(),
+                owner: "workctl-test".to_string(),
+                worktree: None,
+                started_at: 0,
+                last_checkpoint_at: 0,
+                cooldown_until: None,
+                stalled: false,
+                runtime: None,
+                worker_dead_at: None,
+                stop: None,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_green_feature_whose_latest_report_is_not_done_is_not_merged() {
+        let store = TempStore::new("merge-gate-report-not-done");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        db.add_feature(green_feature());
+        attach_report(&mut db, &db_path, r#"{"done": false, "unmet": ["docs gate"]}"#);
+        assert!(
+            db.check_merge_ready("auth").is_empty(),
+            "forgectl must call the feature ready, or this proves nothing"
+        );
+
+        match attempt_merge(&merge_dispatch(forge, Vec::new()), &db_path, "auth") {
+            Err(DispatchOutcome::NoProgress(reason)) => {
+                assert!(reason.contains("not done") && reason.contains("docs gate"), "{reason}")
+            }
+            other => panic!("the merge should be held with its reason, got {other:?}"),
+        }
+        assert!(merge_calls(&calls).is_empty(), "merge-feature must not run");
+    }
+
+    #[test]
+    fn run_merge_on_a_green_feature_whose_round_reports_not_done_does_not_merge() {
+        let store = TempStore::new("merge-gate-run-round");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        register_report_flow(&mut db);
+        echo_vendor(&mut db, "v", r#"{"done": false, "unmet": ["docs gate"]}"#);
+        db.add_feature(green_feature());
+        // The last attempt left a not-done report, so the first dispatch
+        // sees the hold before any round and must run one more round.
+        attach_report(&mut db, &db_path, r#"{"done": false, "unmet": ["docs gate"]}"#);
+
+        let outcome = dispatch_one_unit(
+            db_path.clone(),
+            "auth".to_string(),
+            merge_dispatch(forge, Vec::new()),
+            "workctl-test".to_string(),
+        );
+        // Progressed is fine here: the round moved the branch, so the loop
+        // keeps working it. What must not happen is a merge.
+        assert!(
+            matches!(outcome, DispatchOutcome::Progressed | DispatchOutcome::NoProgress(_)),
+            "the round should finish and be held, not fail: {outcome:?}"
+        );
+        assert!(merge_calls(&calls).is_empty(), "merge-feature must not run");
+    }
+
+    #[test]
+    fn an_open_checklist_holds_a_green_merge_until_the_operator_names_the_feature() {
+        let store = TempStore::new("merge-gate-open-checklist");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        let mut feature = green_feature();
+        feature.checklist = vec![forge_core::ChecklistGroup {
+            id: "docs".to_string(),
+            title: "Docs".to_string(),
+            ordering: forge_core::ChecklistOrdering::Unordered,
+            items: vec![forge_core::ChecklistItem::new("docs-gate", "docs gate passes")],
+        }];
+        db.add_feature(feature);
+        db.save(&db_path).unwrap();
+
+        match dispatch_one_unit(
+            db_path.clone(),
+            "auth".to_string(),
+            merge_dispatch(forge.clone(), Vec::new()),
+            "workctl-test".to_string(),
+        ) {
+            DispatchOutcome::NoProgress(reason) => assert!(reason.contains("docs-gate"), "{reason}"),
+            other => panic!("the open item should hold the merge, got {other:?}"),
+        }
+        assert!(merge_calls(&calls).is_empty(), "no merge without the override");
+
+        let outcome = dispatch_one_unit(
+            db_path,
+            "auth".to_string(),
+            merge_dispatch(forge, vec!["auth".to_string()]),
+            "workctl-test".to_string(),
+        );
+        assert_eq!(outcome, DispatchOutcome::Progressed);
+        assert_eq!(merge_calls(&calls), vec!["auth".to_string()], "the named override merges once");
+    }
+
+    #[test]
+    fn a_green_feature_with_a_done_report_and_no_open_items_still_merges() {
+        let store = TempStore::new("merge-gate-done-report");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        db.add_feature(green_feature());
+        attach_report(&mut db, &db_path, r#"{"done": true, "unmet": []}"#);
+
+        assert!(attempt_merge(&merge_dispatch(forge, Vec::new()), &db_path, "auth").is_ok());
+        assert_eq!(merge_calls(&calls), vec!["auth".to_string()]);
+    }
+
+    /// Criteria set through `set-criteria` materialize a legacy group with every
+    /// item pending. That group is judged by the agent's report, so it must not
+    /// hold a green merge on its own.
+    #[test]
+    fn a_pending_legacy_criteria_group_does_not_hold_a_green_merge() {
+        let store = TempStore::new("merge-gate-legacy-group");
+        let (forge, calls) = recording_forge(&store);
+        let db_path = store.path();
+        let mut db = Database::new();
+        let mut feature = green_feature();
+        feature.checklist = vec![forge_core::legacy_checklist_group(&["login works".to_string()])];
+        db.add_feature(feature);
+        db.save(&db_path).unwrap();
+
+        let outcome = dispatch_one_unit(
+            db_path,
+            "auth".to_string(),
+            merge_dispatch(forge, Vec::new()),
+            "workctl-test".to_string(),
+        );
+        assert_eq!(outcome, DispatchOutcome::Progressed);
+        assert_eq!(merge_calls(&calls), vec!["auth".to_string()]);
+    }
+
+    /// A vendor that writes to `marker` until it is killed, run through the
+    /// real `invoke` path on whatever worker thread calls it.
+    fn writing_vendor(marker: &std::path::Path) -> forge_core::RegisteredVendor {
+        let script = format!("while :; do echo x >> {}; sleep 0.02; done", marker.display());
+        forge_core::RegisteredVendor {
+            id: "writer".to_string(),
+            binary: "sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            prompt_delivery: forge_core::PromptDelivery::Stdin,
+            output: forge_core::VendorOutput::Text,
+            error_field: None,
+            usage_tokens_field: None,
+            usage_cost_field: None,
+            harness: None,
+            login: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// Expiring the outer timeout must stop the vendor the worker started,
+    /// and the confirmed stop must be reached before the caller moves on:
+    /// the marker may not grow once the stop is confirmed.
+    #[test]
+    fn an_expired_worker_has_its_vendor_stopped_and_confirmed() {
+        let dir = std::env::temp_dir().join(format!("workctl-timeout-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let vendor = writing_vendor(&marker);
+        let shutdown = AtomicBool::new(false);
+        let outcome = run_with_timeout(std::time::Duration::from_millis(300), &shutdown, move || {
+            forge_agent::invoke(&vendor, "", &forge_agent::InvokeOptions::with_timeout(std::time::Duration::ZERO))
+                .map(|_| ())
+        });
+        let TimeoutOutcome::TimedOut(call) = outcome else {
+            panic!("the worker should have outlived its timeout");
+        };
+        assert!(call.await_stop(std::time::Duration::from_secs(20)).is_ok());
+        let settled = std::fs::read(&marker).unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(std::fs::read(&marker).unwrap().len(), settled, "vendor kept writing after confirmation");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shutdown during a dispatch takes the same path: a stop is requested,
+    /// and the run does not count the attempt as stopped until it is.
+    #[test]
+    fn a_shutdown_mid_dispatch_requests_the_stop_before_returning() {
+        let dir = std::env::temp_dir().join(format!("workctl-shutdown-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let vendor = writing_vendor(&marker);
+        let shutdown = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                shutdown.store(true, Ordering::SeqCst);
+            });
+            let outcome = run_with_timeout(std::time::Duration::from_secs(60), &shutdown, move || {
+                forge_agent::invoke(&vendor, "", &forge_agent::InvokeOptions::with_timeout(std::time::Duration::ZERO))
+                    .map(|_| ())
+            });
+            let TimeoutOutcome::Interrupted(call) = outcome else {
+                panic!("shutdown should interrupt the wait");
+            };
+            assert!(call.await_stop(std::time::Duration::from_secs(20)).is_ok());
+        });
+        let settled = std::fs::read(&marker).unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(std::fs::read(&marker).unwrap().len(), settled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop that was never confirmed is never reported as stopped, even
+    /// once the worker thread has ended. This is what keeps the claim held.
+    #[test]
+    fn an_unconfirmed_stop_is_never_reported_as_stopped() {
+        let cancel = std::sync::Arc::new(forge_agent::RuntimeCancel::default());
+        cancel.mark_unconfirmed("docker rm failed".to_string());
+        let call = AbandonedCall {
+            running: std::sync::Arc::new(AtomicBool::new(false)),
+            cancel,
+        };
+        assert!(call.stop_confirmed().is_err());
+        assert!(call.unconfirmed_reason().contains("docker rm failed"));
+        assert!(call.await_stop(std::time::Duration::from_millis(50)).is_err());
+    }
+
+    /// A vendor run that outlives the grace is not confirmed stopped, even
+    /// though the stop was requested.
+    #[test]
+    fn a_live_vendor_run_past_the_grace_is_not_confirmed() {
+        let cancel = std::sync::Arc::new(forge_agent::RuntimeCancel::default());
+        let _run = cancel.track_run();
+        let call = AbandonedCall {
+            running: std::sync::Arc::new(AtomicBool::new(true)),
+            cancel,
+        };
+        assert!(call.await_stop(std::time::Duration::from_millis(50)).is_err());
+        assert!(call.cancel.is_requested());
+    }
+
+    /// A worker stuck in non-vendor work has no runtime to confirm, so the
+    /// wait does not hold the run open for it.
+    #[test]
+    fn a_stuck_worker_without_a_vendor_run_is_not_waited_on() {
+        let call = AbandonedCall {
+            running: std::sync::Arc::new(AtomicBool::new(true)),
+            cancel: std::sync::Arc::new(forge_agent::RuntimeCancel::default()),
+        };
+        let started = std::time::Instant::now();
+        assert!(call.await_stop(std::time::Duration::from_secs(30)).is_ok());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(call.cancel.is_requested());
+    }
+
+    /// An unconfirmed runtime stop parks the feature durably with its claim
+    /// held. The stop error is on the parking record, and the feature is not
+    /// eligible to resume at once, so no retry or CI sync follows the refusal.
+    #[test]
+    fn an_unconfirmed_runtime_is_parked_durably_and_keeps_its_claim() {
+        let store = TempStore::new("cont-unconfirmed-park");
+        let db_path = store.path();
+        let now = now_secs();
+        let mut db = Database::new();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let parking = ParkingStore::at(&db_path);
+        let ctx = ParkCtx { db: &db, execs: &execs, parking: &parking, base_secs: 60, probe_secs: 60 };
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        park_unconfirmed(&ctx, "auth", "docker rm failed: injected", now, &mut |e| events.push(e.clone()));
+
+        let parked = parking.get("auth").unwrap().expect("the refusal is durable");
+        assert_eq!(parked.reason, ParkReason::Unknown);
+        assert!(parked.evidence.as_deref().unwrap_or_default().contains("docker rm failed: injected"));
+        assert!(events.iter().any(|e| matches!(e, ContinuousEvent::Parked { id, .. } if id == "auth")));
+        let (_, trigger) = parking_trigger(&db, &parking, "auth", now).expect("parked");
+        assert!(trigger.is_none(), "a parked refusal must not resume at once");
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(), Some(TEST_CALLER));
+    }
+
+    /// Restart against a stale runtime: the dead worker's container still
+    /// answers to a live owner, so it cannot be stopped. The claim must stay
+    /// held and the feature parked, with the container left in place.
+    #[test]
+    fn a_dead_worker_whose_container_cannot_be_stopped_keeps_its_claim_parked() {
+        let image = "alpine:3";
+        let available = std::process::Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !available {
+            forge_test_skip::skipping!("Docker startup reconcile: {image} is not installed");
+            return;
+        }
+        let (store, db_path) = bootstrapped_store("cont-restart-live-owner");
+        let worktree = std::env::temp_dir().join(format!("workctl-restart-live-{}", std::process::id()));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let name = agent_container_name(&worktree);
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let pid = std::process::id();
+        let started = process_start_time(pid).unwrap();
+        let run = std::process::Command::new("docker")
+            .args(["run", "-d", "--name", &name, "--label", &format!("workctl.owner_pid={pid}"),
+                   "--label", &format!("workctl.owner_start={started}"), image, "sleep", "30"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+
+        let now = now_secs();
+        let mut db = Database::load(&db_path).unwrap();
+        db.sandbox.image = "agent:1".to_string();
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let mut rec = record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now);
+        rec.worktree = Some(worktree.display().to_string());
+        execs.record_started(rec).unwrap();
+
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |_| {});
+
+        let parked = ParkingStore::at(&db_path).get("auth").unwrap().expect("parked, not released");
+        assert_eq!(parked.reason, ParkReason::Unknown);
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(), Some(TEST_CALLER));
+        let still_there = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+        assert!(still_there.status.success(), "a live owner's container must not be removed");
+
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let _ = std::fs::remove_dir_all(&worktree);
+        drop(store);
+    }
+
+    /// Restart against a stale runtime with an orphaned container: cleanup
+    /// runs before the dead worker's claim is released, so the container is
+    /// gone by the time anything else could be dispatched.
+    #[test]
+    fn an_orphaned_container_is_stopped_before_a_dead_workers_claim_is_released() {
+        let image = "alpine:3";
+        let available = std::process::Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !available {
+            forge_test_skip::skipping!("Docker startup reconcile: {image} is not installed");
+            return;
+        }
+        let (store, db_path) = bootstrapped_store("cont-restart-orphan");
+        let worktree = std::env::temp_dir().join(format!("workctl-restart-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let name = agent_container_name(&worktree);
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let run = std::process::Command::new("docker")
+            .args(["run", "-d", "--name", &name, "--label", "workctl.owner_pid=4294967295",
+                   "--label", "workctl.owner_start=dead", image, "sleep", "30"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+
+        let now = now_secs();
+        let mut db = Database::load(&db_path).unwrap();
+        db.sandbox.image = "agent:1".to_string();
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let mut rec = record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now);
+        rec.worktree = Some(worktree.display().to_string());
+        execs.record_started(rec).unwrap();
+
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |_| {});
+
+        let gone = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+        assert!(!gone.status.success(), "orphan {name} survived reconciliation");
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by, None);
+        assert!(ParkingStore::at(&db_path).get("auth").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&worktree);
+        drop(store);
     }

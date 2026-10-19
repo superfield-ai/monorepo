@@ -161,6 +161,10 @@ pub struct ServerRoots {
 /// the whole grant surface, not only `capability_grants`).
 #[derive(Debug, Clone, Default)]
 pub struct NodeGrants {
+    /// The config file this daemon loaded (`--config`, or its default
+    /// layout). A refusal that tells the operator where to add a grant
+    /// names this path, never a fixed root path (`flowd-messages-name-loaded-config`).
+    pub config_path: std::path::PathBuf,
     pub capability_grants: Vec<CapabilityGrant>,
     pub network_grants: Vec<NetworkGrant>,
     pub egress_network: String,
@@ -169,6 +173,11 @@ pub struct NodeGrants {
     /// grant lists (`daemon.md` §5.2's "re-read from disk on every request"
     /// applied to the whole grant surface).
     pub secret_grants: Vec<SecretGrant>,
+    /// `ci-docker-test-lane`: the node's `docker_api:` config.
+    pub docker_api: crate::docker_api::DockerApiNodeConfig,
+    /// `ci-node-oci-registry`: the node registry, when this node hosts one.
+    /// A `docker_api` run then gets a registry container on its network.
+    pub oci_registry: Option<crate::oci_registry::OciRegistryNodeConfig>,
 }
 
 /// How long [`serve`]'s accept loop sleeps between non-blocking `accept()`
@@ -430,6 +439,16 @@ fn bind_run_secrets(
     Ok(())
 }
 
+/// The slot the client says this run holds (`slot_custody::SLOT_CLAIM_KEY`),
+/// read from the request frame beside the `run_step` fields.
+fn slot_claim(frame: &[u8]) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_slice(frame).ok()?;
+    value
+        .get(forge_core::slot_custody::SLOT_CLAIM_KEY)?
+        .as_str()
+        .map(PathBuf::from)
+}
+
 fn handle_connection(
     mut stream: UnixStream,
     grants: &NodeGrants,
@@ -508,10 +527,24 @@ fn handle_connection(
                                 fix: None,
                             })
                         } else {
-                            encode(&resolve_run_step(request, grants, roots, uid))
+                            encode(&resolve_run_step_for(
+                                request,
+                                grants,
+                                roots,
+                                uid,
+                                pid,
+                                slot_claim(&frame),
+                            ))
                         }
                     } else {
-                        encode(&resolve_run_step(request, grants, roots, uid))
+                        encode(&resolve_run_step_for(
+                            request,
+                            grants,
+                            roots,
+                            uid,
+                            pid,
+                            slot_claim(&frame),
+                        ))
                     }
                 }
                 Err(e) => encode(&RunStepResponse::Error {
@@ -591,18 +624,67 @@ fn handle_connection(
                 }),
             }
         }
+        // `oci-registry-sync-command`: fill every pin the config names now. The
+        // config is this connection's fresh read, and the listener is the one
+        // this process serves, so a pin added since startup is served next.
+        Ok(env) if env.kind == wire::REGISTRY_SYNC_KIND => {
+            match serde_json::from_slice::<wire::RegistrySyncRequest>(&frame) {
+                Ok(_) => encode(&crate::oci_registry::answer_sync(
+                    grants.oci_registry.as_ref(),
+                    crate::oci_registry::HOST_REGISTRY.get(),
+                )),
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed registry_sync request: {e}"),
+                }),
+            }
+        }
         // `flowd-stale-executor-refused`: which build is answering. The same
         // stamps as the `--version` banner, so a client can refuse a daemon
         // older than itself by name instead of running on it unawares.
         Ok(env) if env.kind == wire::SERVER_INFO_KIND => encode(&wire::ServerInfoResponse {
             build_version: env!("CARGO_PKG_VERSION").to_string(),
             build_commit: forge_core::GIT_COMMIT.to_string(),
+            flowd_inputs: forge_core::FLOWD_INPUTS.to_string(),
         }),
+        // `ci-run-outlives-submitter`: read-only, like `server_info`. A run
+        // whose submitter died still has its line here, and a client adopts it
+        // from this answer instead of reading the 0600 file itself.
+        Ok(env) if env.kind == wire::LEDGER_VERDICT_KIND => {
+            match serde_json::from_slice::<wire::LedgerVerdictRequest>(&frame) {
+                Ok(request) => encode(&crate::ledger::verdict_for(
+                    &roots.log_root,
+                    &request.project,
+                    &request.sha,
+                    &request.workflow_hash,
+                )),
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed ledger_verdict request: {e}"),
+                }),
+            }
+        }
+        // `forgectl-ci-cancel-command`: cancel one live v1 run. The peer uid
+        // is the authority; the request names the caller's project.
+        Ok(env) if env.kind == wire::CANCEL_RUN_KIND => {
+            match serde_json::from_slice::<wire::CancelRunRequest>(&frame) {
+                Ok(request) => encode(&crate::run_cancel::resolve(
+                    &request,
+                    uid,
+                    crate::revocation::live_runs(),
+                    &roots.log_root,
+                )),
+                Err(e) => encode(&RunStepResponse::Error {
+                    error_kind: "protocol".to_string(),
+                    message: format!("malformed cancel_run request: {e}"),
+                }),
+            }
+        }
         Ok(env) => encode(&RunStepResponse::Error {
             error_kind: "protocol".to_string(),
             message: format!(
                 "unknown request kind '{}' (this flowd implements: run_step, gate, grants_list, \
-                 server_info)",
+                 server_info, ledger_verdict, cancel_run)",
                 env.kind
             ),
         }),
@@ -615,16 +697,62 @@ fn handle_connection(
 /// remove, record, respond. Stops at the first refusal — see the module doc
 /// for the exact order, preserved from `ci_exec`'s guard ordering
 /// (criterion 2).
+/// Why `sha` cannot name the commit a run is recorded under, or `None` when
+/// it is a 40-hex git sha (or empty where `required` is false).
+fn invalid_run_sha(sha: &str, required: bool) -> Option<String> {
+    if sha.is_empty() && !required {
+        return None;
+    }
+    if sha.is_empty() {
+        return Some(
+            "refused: run_step request has an empty sha; a run must name the 40-hex commit it runs"
+                .to_string(),
+        );
+    }
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(format!(
+            "refused: run_step request sha '{sha}' is not a 40-hex commit sha"
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
 fn resolve_run_step(
     request: RunStepRequest,
     grants: &NodeGrants,
     roots: &ServerRoots,
     uid: u32,
 ) -> RunStepResponse {
-    let granted = match capability::resolve(
+    resolve_run_step_for(request, grants, roots, uid, 0, None)
+}
+
+/// [`resolve_run_step`] for a caller whose pid is known: `client_pid` is
+/// whose slot flowd takes custody of while the container runs
+/// (`crate::step_custody`). `0` takes no custody.
+fn resolve_run_step_for(
+    request: RunStepRequest,
+    grants: &NodeGrants,
+    roots: &ServerRoots,
+    uid: u32,
+    client_pid: u32,
+    claim: Option<PathBuf>,
+) -> RunStepResponse {
+    // `ci-run-records-empty-sha`: a project run is recorded in the ledger
+    // under its sha, and gate verdicts are read by it, so a request without
+    // a real one is refused before anything is written. A project-less step
+    // (a workctl agent step) and a dry run record no verdict; an empty sha
+    // stays allowed there, a malformed one never is.
+    let sha_required = !request.dry_run && !request.project.is_empty();
+    if let Some(reason) = invalid_run_sha(&request.sha, sha_required) {
+        return RunStepResponse::Refused { reason, fix: None };
+    }
+    let granted = match capability::resolve_for_project(
         &request.step_id,
+        &request.project,
         &request.capabilities,
         &grants.capability_grants,
+        &grants.config_path,
     ) {
         Ok(granted) => granted,
         Err(reason) => {
@@ -642,7 +770,12 @@ fn resolve_run_step(
     // ungranted capability, never reaching as far as "is there a container
     // to grant it in at all".
     let network_grant = if granted.network() {
-        match network::resolve(&request.step_id, &grants.network_grants) {
+        match network::resolve_for_project(
+            &request.step_id,
+            &request.project,
+            &grants.network_grants,
+            &grants.config_path,
+        ) {
             Ok(grant) => Some(grant),
             Err(reason) => return RunStepResponse::Refused { reason, fix: None },
         }
@@ -698,7 +831,13 @@ fn resolve_run_step(
     let now = crate::control_plane::unix_now();
     // Registered before the check so a revocation either finds this run or
     // the check below sees the denial; cleared on every return.
-    let live = crate::revocation::live_runs().register(&request.run_id, &request.secrets);
+    // `forgectl-ci-cancel-command`: the submitting uid and project are the
+    // only caller `cancel_run` lets stop this run.
+    let live = crate::revocation::live_runs().register_owned(
+        &request.run_id,
+        &request.secrets,
+        Some((uid, request.project.clone())),
+    );
     for name in &request.secrets {
         if let Err(reason) = crate::revocation::check_delivery(
             &revocation_state,
@@ -717,6 +856,7 @@ fn resolve_run_step(
             &request.project,
             &request.secrets,
             &grants.secret_grants,
+            &grants.config_path,
         ) {
             Ok(resolved) => resolved,
             Err(SecretResolveError::Refused(reason)) => {
@@ -851,7 +991,24 @@ fn resolve_run_step(
     // `ci-ephemeral-target-partitions`: per-run cache directories go when this
     // function returns, by any path, including the early refusals below.
     let mut ephemeral_dirs = forge_core::cache::EphemeralDirs::default();
-    let cache_warning = if request.cache.is_empty() {
+    // `ci-volumes-disposed-and-deduped`: every `VOLUME` the image declares
+    // that no `cache:` entry or operator flag already covers gets an
+    // ephemeral mount of its own, so docker never creates an anonymous
+    // volume for it. A step's explicit `cache:` entry at the path wins.
+    let declared_volumes = forge_sandbox::declared_volumes(&sandbox.image);
+    let cache_paths_as_mounts: Vec<String> = request
+        .cache
+        .iter()
+        .flat_map(|m| m.paths.iter().map(|p| format!("cache:{p}")))
+        .collect();
+    let uncovered_volumes = forge_sandbox::uncovered_volume_paths(
+        &declared_volumes,
+        &sandbox.docker_args,
+        &cache_paths_as_mounts,
+    );
+    let mut cache_mounts = request.cache.clone();
+    cache_mounts.extend(forge_core::cache::volume_cover_mounts(&uncovered_volumes));
+    let cache_warning = if cache_mounts.is_empty() {
         None
     } else if let Some(cache_root) = request.cache_root.as_deref().map(Path::new) {
         // `secret-identity-delivery`: caches are partitioned by project and
@@ -875,7 +1032,7 @@ fn resolve_run_step(
         let prepared = match forge_core::cache::prepare_mounts_in(
             &partition,
             &request.step_id,
-            &request.cache,
+            &cache_mounts,
             workdir,
             forge_sandbox::STABLE_WORKDIR,
         ) {
@@ -890,11 +1047,11 @@ fn resolve_run_step(
         sandbox.docker_args.extend(prepared.docker_args);
         cache_partitions = prepared.partitions;
         ephemeral_dirs.0.extend(prepared.ephemeral_dirs);
+        ephemeral_dirs.0.extend(prepared.holds);
         // `ci-container-drops-root`: the image's entrypoint restores the
         // caller's ownership of these paths when its command had to run as
         // root (see ci/docker-entrypoint.sh).
-        let cache_paths: Vec<&str> = request
-            .cache
+        let cache_paths: Vec<&str> = cache_mounts
             .iter()
             .flat_map(|m| m.paths.iter().map(String::as_str))
             .collect();
@@ -906,6 +1063,12 @@ fn resolve_run_step(
         }
         (!prepared.warnings.is_empty()).then(|| prepared.warnings.join("; "))
     } else {
+        // No state root to serve the cover from: a tmpfs still keeps docker
+        // from creating an anonymous volume, and it costs nothing to dispose.
+        for path in &uncovered_volumes {
+            sandbox.docker_args.push("--tmpfs".into());
+            sandbox.docker_args.push(path.clone());
+        }
         Some(format!(
             "step '{}' declares cache: but no cache_root was configured for this run — \
              running without a persistent cache",
@@ -1002,14 +1165,83 @@ fn resolve_run_step(
         },
         _ => None,
     };
+    // `ci-node-oci-registry`: images the project needs from the node
+    // registry, refused by name before a proxy, network or container exists.
+    if let Err(reason) = crate::oci_registry::check_project_images(
+        grants.oci_registry.as_ref(),
+        &forge_oci::Store::new(&crate::oci_registry::store_root(&roots.cache_root)),
+        &sandbox.oci_images,
+    ) {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return RunStepResponse::Refused {
+            reason: format!("step '{}' {reason}", request.step_id),
+            fix: None,
+        };
+    }
+    // `ci-docker-test-lane`: a granted `docker_api` step gets its own proxy,
+    // run network and TMPDIR before it starts, and loses them after it
+    // exits, however it exits (`docs/technical/ci-docker-proxy.md`).
+    let docker_api_run = if granted.docker_api() {
+        match crate::docker_api::wiring::DockerApiRun::start(
+            crate::docker_api::wiring::Prepare {
+                run_id: &request.run_id,
+                project: &request.project,
+                flowd_instance: crate::reconcile::instance_id(),
+                node: &grants.docker_api,
+                run_dir: &run_dir,
+                workdir,
+                job_uid: uid,
+                egress_granted: granted.network(),
+                engine: crate::docker_api::engine::Engine::from_env(),
+                registry: grants.oci_registry.as_ref().map(|r| {
+                    let store = crate::oci_registry::store_root(&roots.cache_root);
+                    crate::docker_api::wiring::RegistrySetup {
+                        pins: r.stocked_pins(&forge_oci::Store::new(&store)),
+                        store,
+                        host: r.listen.clone(),
+                        server: r.server.clone(),
+                    }
+                }),
+            },
+            &mut sandbox,
+        ) {
+            Ok(run) => Some(run),
+            Err(reason) => {
+                let _ = std::fs::remove_dir_all(&run_dir);
+                return RunStepResponse::Refused {
+                    reason: format!("step '{}' docker_api: {reason}", request.step_id),
+                    fix: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
     let label = format!("{}={}", crate::reconcile::RUN_LABEL_KEY, request.run_id);
-    let spawned = crate::spawn::run_step_commands(
+    // `flowd-orphaned-steps-counted`: hold the client's slot from here until
+    // this function returns — after the container has exited and the ledger
+    // line below is written — whether or not the client is still alive.
+    let custody = match crate::step_custody::take_for_client(client_pid, claim.as_deref(), &request)
+    {
+        Ok(custody) => custody,
+        Err(reason) => {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return RunStepResponse::Refused { reason, fix: None };
+        }
+    };
+    let connect_networks = docker_api_run
+        .as_ref()
+        .map(|run| run.connect_networks().to_vec())
+        .unwrap_or_default();
+    let spawned = crate::spawn::run_step_commands_connected(
         &request,
         &sandbox,
         workdir,
         &label,
         crate::output::DEFAULT_MAX_OUTPUT_BYTES,
+        &connect_networks,
     );
+    let docker_api_report = docker_api_run.map(|run| run.finish());
     let _ = std::fs::remove_dir_all(&run_dir);
 
     let spawned = match spawned {
@@ -1042,6 +1274,15 @@ fn resolve_run_step(
             crate::output::DEFAULT_MAX_OUTPUT_BYTES
         ));
     }
+    if let Some(report) = &docker_api_report {
+        for line in crate::docker_api::wiring::summary_lines(report) {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
+    }
     if let Some(warning) = cache_warning {
         if !stderr.is_empty() && !stderr.ends_with('\n') {
             stderr.push('\n');
@@ -1049,7 +1290,7 @@ fn resolve_run_step(
         stderr.push_str(&format!("warning: {}\n", warning));
     }
 
-    let ledger_line = run_ledger_line(
+    let mut ledger_line = run_ledger_line(
         &request,
         uid,
         spawned.exit_code,
@@ -1057,9 +1298,16 @@ fn resolve_run_step(
         granted.network(),
         roots.profile,
     );
+    // `forgectl-ci-cancel-command`: a run an operator cancelled is recorded
+    // as cancelled (`stopped_by`), never as a plain failure.
+    ledger_line.stopped_by = live.stopped_by();
     if let Err(e) = crate::ledger::append(&roots.log_root, &ledger_line) {
         eprintln!("flowd: could not append to the run ledger: {e}");
     }
+    // The container has exited and its ledger line is written: release the
+    // slot now, in order, before the response is built or sent, so a client
+    // whose run has returned never finds its own slot still in custody.
+    drop(custody);
 
     RunStepResponse::Ran {
         exit_code: spawned.exit_code,
@@ -1069,6 +1317,7 @@ fn resolve_run_step(
         container_bytes: spawned.container_bytes,
         failed_command: spawned.failed_command,
         cache_partitions,
+        sandbox: spawned.sandbox,
     }
 }
 
@@ -1080,7 +1329,7 @@ fn resolve_run_step(
 /// `resolve_run_step`, already refused otherwise via `crate::network::resolve`
 /// before reaching this function) — pushes `HTTP_PROXY`/`HTTPS_PROXY` into
 /// `docker_args` as literal env, the same `-e NAME=value` idiom
-/// `forge_sandbox::docker_argv` already uses for `HOME=/tmp`.
+/// `forge_sandbox::docker_argv` already uses for `HOME=/home/forge-login`.
 /// `image` granted replaces `image`; `docker_arg` granted appends to
 /// `docker_args`; `nested_containers` granted (`sandbox-docker-in-docker`,
 /// ported into `capability.rs` by `flowd-switch-run-executor`) sets
@@ -1176,13 +1425,25 @@ pub(crate) fn run_ledger_line(
 #[cfg(test)]
 mod bind_race_tests;
 #[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
+mod docker_api_tests;
+#[cfg(test)]
 mod egress_wiring_tests;
 #[cfg(test)]
+mod empty_sha_tests;
+#[cfg(test)]
+mod granted_capability_tests;
+#[cfg(test)]
 mod grants_inventory_tests;
+#[cfg(test)]
+mod oci_registry_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
 mod revocation_tests;
+#[cfg(test)]
+mod scratch_proxy_tests;
 #[cfg(test)]
 mod secret_network_tests;
 #[cfg(test)]

@@ -9,6 +9,10 @@
 //! A dry run spawns no agent and claims nothing, so none of this needs Docker
 //! or a live vendor; it runs in plain `cargo test --workspace`.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -214,6 +218,25 @@ fn assert_fully_rendered(prompt: &str) {
             "missing {expected:?} in:\n{prompt}"
         );
     }
+    assert_json_reply_overrides_style(prompt);
+}
+
+/// The headless agent also loads the operator's response-style rules, which
+/// ask for short prose and a closing summary. The machine-read reply must say
+/// the JSON format wins over those, so a round is not counted unclean.
+fn assert_json_reply_overrides_style(prompt: &str) {
+    for expected in [
+        "this reply is machine-read. This JSON format overrides",
+        "any response-style or summary instruction you have loaded,",
+        "required closing summary sentence.",
+        "Prose may appear only inside",
+        "the \"notes\" field.",
+    ] {
+        assert!(
+            prompt.contains(expected),
+            "missing {expected:?} in:\n{prompt}"
+        );
+    }
 }
 
 #[test]
@@ -307,8 +330,8 @@ fn an_unknown_placeholder_fails_the_dry_run_by_name() {
     // Appending to the block scalar only works if the prompt is the last
     // key; make sure the edit landed inside the prompt, not after `output`.
     let text = text.replace(
-        "    expect: text\n    output: report\n      Owner: {{feature.owner}}\n",
-        "      Owner: {{feature.owner}}\n    expect: text\n    output: report\n",
+        "    expect: json\n    output: report\n      Owner: {{feature.owner}}\n",
+        "      Owner: {{feature.owner}}\n    expect: json\n    output: report\n",
     );
     let broken = fx.root.join("broken.yaml");
     std::fs::write(&broken, text).expect("write broken flow");

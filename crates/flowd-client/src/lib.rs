@@ -4,6 +4,11 @@
 //! only on the protocol crate, gRPC carrier crate, and TLS primitives, carrying no
 //! plan, vendor, or server-side credential dependencies.
 
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 pub use forge_flowd_proto_grpc::ControlPlaneBudgets;
 use forge_flowd_protocol::{
     AttemptStatus, BearerToken, CancelResult, ExecutionSpec, ExecutionState, GateAction,
@@ -337,9 +342,23 @@ impl From<tokio_rustls::rustls::Error> for ClientError {
     }
 }
 
+/// Prefix of the named refusal for tonic's transport deadline
+/// (`TimeoutExpired`, surfaced as `CANCELLED: Timeout expired`), fired by
+/// the channel-wide `request_timeout` or the call's `grpc-timeout` header,
+/// on either end.
+pub const TRANSPORT_DEADLINE: &str = "flowd client request deadline exceeded";
+
+/// tonic's message for its own deadline layer firing.
+const TONIC_TIMEOUT_EXPIRED: &str = "Timeout expired";
+
 impl From<tonic::Status> for ClientError {
     fn from(s: tonic::Status) -> Self {
         let msg = s.message().to_string();
+        if s.code() == tonic::Code::Cancelled && msg == TONIC_TIMEOUT_EXPIRED {
+            return ClientError::BudgetExceeded(format!(
+                "{TRANSPORT_DEADLINE}: the channel request_timeout or this call's grpc-timeout elapsed before flowd replied (tonic: {msg})"
+            ));
+        }
         if msg.starts_with(redirect_guard::REFUSAL_PREFIX) {
             return ClientError::RedirectRefused(msg);
         }
@@ -518,6 +537,17 @@ impl GrpcFlowdClient {
     {
         let deadline = self.control_plane.control_rpc_deadline();
         match tokio::time::timeout(deadline, fut).await {
+            // tonic's own deadline layer enforces this call's `grpc-timeout`
+            // (set from the same budget by `control_request`) on both ends
+            // and can fire a hair before the timer here. Its bare
+            // `Timeout expired` is this budget, so it is named as such.
+            Ok(Err(ClientError::BudgetExceeded(msg))) if msg.starts_with(TRANSPORT_DEADLINE) => {
+                Err(ClientError::BudgetExceeded(format!(
+                    "{} exceeded: no reply within {} s (tonic: Timeout expired)",
+                    forge_flowd_proto_grpc::budgets::key_name("control_rpc_deadline_secs"),
+                    self.control_plane.control_rpc_deadline_secs
+                )))
+            }
             Ok(result) => result,
             Err(_) => Err(ClientError::BudgetExceeded(format!(
                 "{} exceeded: no reply within {} s",
@@ -1461,6 +1491,39 @@ mod tests {
         }
         let request = client.control_request(forge_flowd_proto_grpc::pb::GetServerInfoRequest {});
         assert!(request.metadata().get("grpc-timeout").is_some());
+    }
+
+    /// tonic's bare `Timeout expired` is never surfaced as is: outside a
+    /// control call it names the transport deadline, and inside one it
+    /// names `control_plane.control_rpc_deadline_secs`
+    /// (`flowd-cancel-rpc-times-out-under-load`).
+    #[tokio::test]
+    async fn tonic_timeout_expired_names_the_deadline_that_fired() {
+        let bare = || ClientError::from(tonic::Status::cancelled("Timeout expired"));
+        match bare() {
+            ClientError::BudgetExceeded(msg) => {
+                assert!(msg.starts_with(TRANSPORT_DEADLINE), "{msg}")
+            }
+            other => panic!("expected the named transport deadline, got {other:?}"),
+        }
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let client = GrpcFlowdClient::new_with_installation(channel, None, None);
+        let err = client
+            .within_control_deadline(async { Err::<(), _>(bare()) })
+            .await
+            .unwrap_err();
+        match err {
+            ClientError::BudgetExceeded(msg) => assert!(
+                msg.starts_with("control_plane.control_rpc_deadline_secs exceeded"),
+                "{msg}"
+            ),
+            other => panic!("expected the named control deadline, got {other:?}"),
+        }
+        // A cancel the server meant stays a cancel.
+        assert!(matches!(
+            ClientError::from(tonic::Status::cancelled("cancelled by operator")),
+            ClientError::Protocol(ProtocolError::Cancelled(_))
+        ));
     }
 
     /// The server's named deadline keeps its key on the way through the

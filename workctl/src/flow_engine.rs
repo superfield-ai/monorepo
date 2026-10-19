@@ -65,7 +65,9 @@ pub struct TargetContext {
 #[derive(Clone, Default)]
 pub struct RunConfig {
     pub vendor_id: String,
-    pub sandbox: Option<Vec<String>>,
+    /// Each vendor the run can reach under its own wrapper; `None` when the
+    /// run is unconfined.
+    pub sandbox: Option<vendor_policy::VendorSandboxes>,
     pub timeout: u64,
     pub verbose: bool,
     /// Per-execution step-count backstop — unchanged in spirit from the
@@ -231,12 +233,16 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         }
         let flow_id = db.flow_executions.get(exec_id).map(|e| e.flow_id.clone()).unwrap_or_default();
         let spec = db.flow_get(&flow_id).and_then(|f| f.vendor.clone()).unwrap_or_else(|| self.cfg.vendor_id.clone());
-        let resolved = vendor_policy::resolve_policy(db, &spec).map_err(|e| RunError::Other(format!("{} (flow {})", e, flow_id)))?;
+        let resolved = vendor_policy::resolve_policy(db, &spec)
+            .map_err(|e| RunError::Other(format!("{} (flow {})", e, flow_id)))?
+            .with_sandboxes(self.cfg.sandbox.clone());
         let prompt = resolve_flow_references_at_depth(db, db_path, raw_prompt, root_exec_id, self.cfg, self.depth)?;
         let prompt = interpolate_target(&prompt, self.cfg.target.as_ref())?;
         if self.cfg.verbose { println!("\n=== [{}] step {}: {} ===\n--- prompt ---\n{}\n", exec_id, step_number, step.id, prompt); }
         else { println!("\n=== [{}] step {}: {} ===", exec_id, step_number, step.id); }
-        let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: self.cfg.sandbox.clone() };
+        // The policy above carries the per-vendor sandboxes, so the step's own
+        // options leave the sandbox unset.
+        let opts = forge_agent::InvokeOptions { timeout: Duration::from_secs(self.cfg.timeout), cwd: self.cfg.cwd.clone(), sandbox: None };
         let request = forge_agent::policy::FailoverRequest {
             exec_id: exec_id.to_string(),
             step_id: step.id.clone(),
@@ -259,6 +265,15 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
         let reply = redact_secrets(&reply, &db.sandbox.env);
         if self.cfg.verbose { println!("--- reply ({:.1}s) ---\n{}", duration.as_secs_f64(), reply); }
         else { println!("reply ({:.1}s): {}", duration.as_secs_f64(), crate::first_line(&reply, 100)); }
+        // The advance reads only the JSON object of an `expect: json` reply, so
+        // say what else the vendor wrote rather than dropping it silently.
+        if matches!(step.expect, forge_core::FlowExpect::Json) {
+            if let Ok(parsed) = forge_flow::json_reply::parse_json_reply(&reply) {
+                if !parsed.surrounding.is_empty() {
+                    println!("[{}] step {}: text outside the JSON object, not used: {}", exec_id, step.id, crate::first_line(&parsed.surrounding, 100));
+                }
+            }
+        }
         Ok(forge_flow::StepReply {
             reply,
             spend: Spend { tokens, usd: cost_usd },
@@ -393,10 +408,14 @@ fn run_shared_at_depth(
             println!("\n=== [{}] step {}: {} ===", exec_id, steps, step_name);
         }
 
+        // The sandbox of the vendor that runs this step, which the flow's own
+        // `vendor:` field may have chosen rather than the command line.
+        let sandbox = vendor_policy::sandbox_of(cfg.sandbox.as_ref(), &vendor_id)
+            .map_err(|e| RunError::Other(format!("[{}] {}", exec_id, e)))?;
         let invoke_opts = forge_agent::InvokeOptions {
             timeout: Duration::from_secs(cfg.timeout),
             cwd: cfg.cwd.clone(),
-            sandbox: cfg.sandbox.clone(),
+            sandbox,
         };
         let run = forge_agent::invoke(&vendor, &prompt, &invoke_opts);
         // Even on a vendor error or a timeout: the container may still have

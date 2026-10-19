@@ -184,7 +184,7 @@ impl ContainerEnv {
         match guard() {
             Ok(()) => {}
             Err(reason) => {
-                eprintln!("skipping {test}: {reason}");
+                forge_test_skip::skipping!("{test}: {reason}");
                 return None;
             }
         }
@@ -198,7 +198,9 @@ impl ContainerEnv {
             }
         });
         if let Err(why) = pulled {
-            eprintln!("skipping {test}: cannot pull {STEP_IMAGE} into the inner dockerd: {why}");
+            forge_test_skip::skipping!(
+                "{test}: cannot pull {STEP_IMAGE} into the inner dockerd: {why}"
+            );
             return None;
         }
         Some(ContainerEnv { _private: () })
@@ -219,6 +221,8 @@ pub const SECTION_3_TABLE: &[(&str, &str, &str, u32)] = &[
     ("etc/flowd/push-key", "flowd", "flowd", 0o600),
     ("var/lib/flowd/cache", "flowd", "flowd-clients", 0o2770),
     ("var/lib/flowd/repos", "flowd", "flowd", 0o700),
+    ("var/lib/flowd/context", "flowd", "flowd", 0o700),
+    ("var/lib/flowd/durable", "flowd", "flowd", 0o700),
     ("var/lib/flowd/watchdog", "flowd", "flowd", 0o700),
     ("var/log/flowd", "flowd", "flowd", 0o750),
     ("var/log/flowd/ci", "flowd", "flowd-clients", 0o750),
@@ -740,7 +744,7 @@ impl Install {
         open_docker_socket_to_group();
         let output = run(Command::new("bash")
             .arg(repo_root().join("scripts/install-flowd.sh"))
-            .args(["--profile", "protected", "--prefix"])
+            .args(["--profile", "protected", "--reason", "itest", "--prefix"])
             .arg(&prefix)
             .arg("--binary")
             .arg(flowd_bin()));
@@ -786,12 +790,19 @@ impl Install {
         install
     }
 
+    /// `control_plane.control_rpc_deadline_secs` for the scenario daemon and
+    /// its clients alike. It bounds a wedged daemon, not a speed: on a loaded
+    /// 16-cpu host (load 17-22) a child-session create overran the 5 s default
+    /// (`flowd-cancel-rpc-times-out-under-load`), and nothing in the scenario
+    /// asserts how fast a control call answers.
+    pub const CONTROL_RPC_DEADLINE_SECS: u64 = 60;
+
     /// `config.yaml` for the scenario; rewritten whenever the profile list
     /// changes. Owned `flowd:flowd 0600` as §3 demands.
     pub fn write_config(&self, extra: &[&str]) {
         let p = &self.prefix;
         let mut text = format!(
-            "profile: protected\nsocket: {s}\ncache_root: {p}/var/lib/flowd/cache\nrun_root: {p}/run/flowd/runs\nlog_root: {p}/var/log/flowd\nrepos_root: {p}/var/lib/flowd/repos\ndurable_root: {d}\nreceipt_key: {p}/etc/flowd/receipt.key\ninstallation: {inst}\nendpoint: {ep}\ntls_cert: {cert}\ntls_key: {key}\nuid_authority: retired\nidle_timeout_secs: 0\ncapability_grants: []\npush:\n  remote: origin\n  key: {p}/etc/flowd/push-key\n  git_identity: \"flowd <flowd@itest>\"\nexecution_profiles:\n  - name: ci-dev-noquota\n    cpu_cores: 1.0\n    memory_bytes: 536870912\n    pids_max: 256\n    workspace_bytes: 0\n    attempt_deadline: 1800\n    output_retained_bytes: 1048576\n",
+            "profile: protected\nsocket: {s}\ncache_root: {p}/var/lib/flowd/cache\nrun_root: {p}/run/flowd/runs\nlog_root: {p}/var/log/flowd\nrepos_root: {p}/var/lib/flowd/repos\ncontext_root: {p}/var/lib/flowd/context\ndurable_root: {d}\nreceipt_key: {p}/etc/flowd/receipt.key\ninstallation: {inst}\nendpoint: {ep}\ntls_cert: {cert}\ntls_key: {key}\nuid_authority: retired\nidle_timeout_secs: 0\ncapability_grants: []\npush:\n  remote: origin\n  key: {p}/etc/flowd/push-key\n  git_identity: \"flowd <flowd@itest>\"\nexecution_profiles:\n  - name: ci-dev-noquota\n    cpu_cores: 1.0\n    memory_bytes: 536870912\n    pids_max: 256\n    workspace_bytes: 0\n    attempt_deadline: 1800\n    output_retained_bytes: 1048576\ncontrol_plane:\n  control_rpc_deadline_secs: {deadline}\n",
             s = self.socket().display(),
             p = p.display(),
             d = self.durable_root().display(),
@@ -799,6 +810,7 @@ impl Install {
             ep = self.endpoint(),
             cert = self.pki.server_cert.display(),
             key = self.pki.server_key.display(),
+            deadline = Self::CONTROL_RPC_DEADLINE_SECS,
         );
         for line in extra {
             text.push_str(line);
@@ -857,7 +869,8 @@ impl Install {
     pub fn bootstrap(&self, out: Option<&Path>, recover: bool) -> Output {
         let mut cmd = Command::new(self.installed_flowd());
         cmd.args(["bootstrap", "operator", "--config"])
-            .arg(self.config_path());
+            .arg(self.config_path())
+            .arg("--privileged");
         if let Some(out) = out {
             cmd.arg("--out").arg(out);
         }

@@ -30,7 +30,7 @@ fn sh(dir: &Path, script: &str) -> String {
 }
 
 fn forgectl(root: &Path, repo: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(root.join("store"))
         .args(args)

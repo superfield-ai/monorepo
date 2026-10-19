@@ -13,6 +13,10 @@
 //! `workctl` never has to pay a subprocess's cost to reach it — this is the
 //! test that pins that.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::{Database, Feature, FeatureKind, FeatureStatus, GateVerdict, LeaseOutcome};
 
 fn make_feature(id: &str) -> Feature {
@@ -49,12 +53,15 @@ fn make_feature(id: &str) -> Feature {
         ci_interrupted: false,
         ci_tests_collected: 0,
         ci_tests_executed: 0,
+        ci_tests_skipped: 0,
         ci_head_sha: None,
         ci_run_id: None,
         review_verdict: GateVerdict::None,
         review_head_sha: None,
         spec_quality: None,
         ci_output: None,
+        adopted_ci_evidence: None,
+        superseded_merge_commits: Vec::new(),
     }
 }
 

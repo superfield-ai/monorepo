@@ -7,18 +7,13 @@ It bundles:
 - **One shared set of native skills** under `skills/`: `status`, `next`, `add`, `spec`, `replan`, `capture`, `done`, `backup`, and `demo-loop`. Claude Code and Codex install this same plugin root and expose the skills using their own invocation syntax. OpenCode's command files are symlinks to these same `SKILL.md` files, so every host reads one committed workflow body.
 - **Antigravity plugin surface**: the root `plugin.json`, `agents/`, `rules/`, `hooks.json`, and shared `skills/` expose the same source to Antigravity 2.0, Antigravity CLI, and Antigravity IDE. Run `bash plugins/forgectl/antigravity-install.sh` for a workspace-local install or `agy plugin install plugins/forgectl` for a managed install.
 - **Two manifests in one package**: `.claude-plugin/plugin.json` and `.codex-plugin/plugin.json`. The Claude and Codex marketplace entries both resolve to `plugins/forgectl`; each installer reads its own manifest and copies the package into its own cache. Those vendor-owned cache snapshots remain separate, but the repository and authoring workflow contain no materialized vendor copies.
-- **Small vendor adapters only where the hosts differ**: Claude's `Stop` hook and OpenCode's `session.idle` plugin plus coordinator metadata. The OpenCode coordinator does not restate the loop protocol; the `demo-loop` skill owns it.
+- **Small vendor adapters only where the hosts differ**: Claude's `Stop` hook and OpenCode's `session.idle` plugin.
 - **An automatic trunk push**, built into `merge-feature` itself: right after a successful merge (with an `origin` remote configured), `forgectl merge-feature <id>` pushes the trunk branch to `origin`. This lives in the binary rather than a plugin hook, so it fires for every caller — Claude Code, a `workctl`-supervised loop, a bare shell — not just Bash commands Claude runs directly. `--no-push` keeps a merge fully local, and `forgectl backup` is the same push run by hand — one code path, so the manual and automatic pushes cannot disagree about what pushing the trunk means. It mirrors **trunk commits, and only those**: an unmerged feature branch, and the plan store itself (a sibling git repository with its own history, outside this one), are not covered by it.
 - **A trunk-hygiene hook** (`Stop`) that won't let a session end silently with work stranded in the trunk working tree. It runs `forgectl tree-status` and matches exit 1 exactly — the code that means "on trunk, in the main checkout, and dirty"; 0, 128 and anything else are all left alone — and, when trunk is dirty, asks Claude to `forgectl capture` it first — the case forgectl's own loop has no route for, since `merge-feature` merges a branch and never commits a working tree. It never fails the session: it declines via the Stop hook's JSON channel and always exits 0, so a misconfigured or unrecognised setup is a no-op rather than a wedged session. See `scripts/trunk-clean-check.sh`.
 
-## Two loop entry points: a demo and the production loop
+## One loop: `workctl run`
 
-There are now two genuinely different ways to run this repo's plan unattended, and they are not interchangeable:
-
-- **`demo-loop`** (`/forgectl:demo-loop` in Claude Code, `$forgectl:demo-loop` in Codex, and `/forgectl-demo-loop` in OpenCode) runs a continuous coordinator in the host session. It keeps up to the requested `max_jobs` features active, subject to host capacity and the plan's concurrency rules, collects workers individually, and refills free slots after every completion. It continues into newly unblocked features until canceled or an explicit user limit is reached. No OS scheduler is required between features. This remains a demo of forgectl primitives: the host owns its workers, and recovery after host-session loss requires reconciling actual workers and claims.
-- **workctl's continuous loop** (`workctl run`, landed by `workctl-continuous-loop`) — the actual production target. A single long-running process that **waits for future work**: on no ready work it logs and sleeps `--idle-timeout` rather than exiting, keeps a per-unit timeout and capped-backoff retry for infra hiccups, carries durable claim/execution correspondence across a supervisor restart, and runs until an explicit `--limit`/`--max-idle` bound or `workctl supervisor stop` (SIGTERM). See "The continuous loop: `workctl run`" in the root `architecture.md`.
-
-**The demo is retained alongside `workctl run`, not deleted by it.** `workctl-continuous-loop` has landed, but the demo is only retired once `workctl run` passes the required dogfooding on this repo (see the stopgap retirement criteria in the plan) — until then, the `demo-loop` skill is also how an unattended session on this repo actually runs, and nothing in it is load-bearing for workctl in the meantime. `tests/plugin_command_surface.rs` guards the forgectl/workctl commands both loops name against the real CLI surface, so a retired or renamed subcommand fails the workspace build rather than an agent session.
+`workctl run` is the only loop that drives this repo's plan unattended. It claims, implements, runs CI, and merges through flowd, and it does not depend on this plugin. The `demo-loop` skill is a single bounded turn that shows forgectl's primitives work end to end. It is not a loop, and no host surface in this plugin runs one.
 
 ## Installing in Claude Code
 
@@ -124,14 +119,11 @@ One thing that comes from the incident logs rather than that experiment, and is 
 Every command resolves `forgectl` the same way, first hit wins:
 
 1. `$FORGECTL_BIN`
-2. `<repo-root>/target/release/forgectl`
-3. `forgectl` on `PATH`
+2. `forgectl` on `PATH`
 
 **The plugin builds nothing.** Producing a binary is the operator's job; the plugin only finds one that already exists.
 
-Entry 2 is a probe, not an assumption. In a repo that doesn't build a binary the path simply doesn't exist and resolution falls through at no cost.
-
-`target/debug` is excluded at every position, deliberately: a build sitting in a tree someone is editing is not a build anyone decided was good enough, and resolution has no way to tell the difference. A release build is one somebody had to promote.
+Builds under `<repo-root>/target/` are excluded at every position, deliberately, `target/release` included: a build sitting in a tree someone is editing is not a release anyone installed, and resolution has no way to tell the difference. A newer forgectl reaches a session only by being installed on `PATH`.
 
 This plugin builds nothing and knows nothing about how the binary it finds was produced. Which build a repo should be running, and when it gets replaced, is that repo's business.
 

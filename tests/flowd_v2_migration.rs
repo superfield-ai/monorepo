@@ -236,7 +236,7 @@ fn test_cli_merge_uses_session_routing_via_grpc_instead_of_unix_socket() {
     )
     .unwrap();
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    let out = crate::support::forgectl()
         .current_dir(&repo)
         .env("XDG_CONFIG_HOME", repo.join("xdg"))
         .args(["--db", db_path.to_str().unwrap()])

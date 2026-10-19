@@ -268,6 +268,38 @@ pub fn reconcile_orphans_in_instance(
             .map_err(|e| format!("cannot create {}: {}", run_root.display(), e))?;
     }
 
+    // Volumes: only dangling ones carrying forge's own `forge.owned` label
+    // (`flowd-reconcile-owned-resources-only`). Docker's anonymous label is
+    // not ownership — other projects' volumes carry it too — so an unlabeled
+    // volume is never touched, and there is no prune. Off the reconcile thread: a node with a backlog
+    // (12,800 here, before this feature) would otherwise hold the daemon's
+    // first request for as long as `docker volume rm` takes.
+    std::thread::spawn(|| {
+        let volumes = forge_sandbox::sweep_dangling_owned_volumes();
+        if volumes.removed > 0 {
+            eprintln!(
+                "flowd: reconcile: removed {} dangling flowd-owned docker volume(s) ({} bytes)",
+                volumes.removed, volumes.bytes
+            );
+        }
+    });
+
+    // Disposable bind mounts are recorded under the managed CI storage root.
+    // Reconcile them after a killed client/daemon; records that cannot be
+    // removed remain in inventory for a later retry.
+    let pending = forge_core::cache::reclaim_storage(&forge_core::cache::managed_storage_root());
+    for record in pending {
+        eprintln!(
+            "flowd: reconcile: CI storage cleanup pending for {} (attempt {}): {}",
+            record.path.display(),
+            record.attempts,
+            record.last_error.as_deref().unwrap_or("unknown error")
+        );
+    }
+    // No sweep of the pre-record `$TMPDIR/forge-ci-volumes` location: a
+    // user-mode daemon never reads the temp tree (`flowd-xdg-default-paths`).
+    // Trees a build from before the records left there stay where they are.
+
     Ok(report)
 }
 
@@ -486,7 +518,7 @@ mod tests {
     #[test]
     fn a_labeled_orphan_container_is_removed_and_an_unlabeled_one_is_left_alone() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let _lock = lock_against_concurrent_real_flowd_starts();
@@ -567,7 +599,7 @@ mod tests {
 
         let cleanup = || {
             for id in [&foreign_id, &unlabeled_id] {
-                let _ = Command::new("docker").args(["rm", "-f", id]).output();
+                let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
             }
             std::fs::remove_dir_all(&dir).ok();
         };
@@ -639,7 +671,7 @@ mod tests {
     #[test]
     fn reconciling_a_private_instance_leaves_the_process_instances_containers_alone() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let run_label = format!("{RUN_LABEL_KEY}=bystander-{}", std::process::id());
@@ -655,7 +687,7 @@ mod tests {
         let bystander_survived = container_exists(&bystander);
         let mine_survived = container_exists(&mine);
         for id in [&bystander, &mine] {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
         }
         std::fs::remove_dir_all(&dir).ok();
 
@@ -756,7 +788,7 @@ mod tests {
     #[test]
     fn the_self_guard_skips_the_container_this_process_runs_in() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let _lock = lock_against_concurrent_real_flowd_starts();
@@ -777,7 +809,7 @@ mod tests {
         let own_survived = container_exists(&own);
         let sibling_survived = container_exists(&sibling);
         for id in [&own, &sibling] {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
         }
         std::fs::remove_dir_all(&dir).ok();
 

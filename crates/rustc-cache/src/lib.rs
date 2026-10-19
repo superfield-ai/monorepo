@@ -19,6 +19,8 @@
 
 pub mod args;
 pub mod depinfo;
+pub mod evict;
+pub mod host;
 pub mod key;
 pub mod run;
 pub mod stats;

@@ -7,6 +7,10 @@
 //! with the second request answering differently — no restart, no signal,
 //! nothing but the file changing underneath it.
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 use forge_core::bound::wire;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -52,13 +56,17 @@ fn build_scratch_install(name: &str) -> ScratchInstall {
         sweep_dead_scratch_dirs_1526000c();
         std::env::temp_dir()
     }
+    // Short on purpose: the socket path below has to fit `SUN_LEN` (107
+    // bytes). The old `flowd-gate-policy-reload-itest-<pid>-<nanos>-<name>`
+    // form came to 108 under a `~/tmp` TMPDIR with a six-digit pid, and the
+    // daemon refused to bind — a failure that came and went with the pid.
     .join(format!(
-        "flowd-gate-policy-reload-itest-{}-{}-{name}",
+        "fgpr-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_secs()
     ));
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -206,7 +214,9 @@ fn a_live_policy_yaml_edit_takes_effect_on_the_next_request_with_no_restart() {
     match send_gate(&install.socket_path, "set-ci", "f1") {
         wire::GateResponse::Refused { reason, .. } => {
             assert!(
-                reason.contains("no /etc/flowd/policy.yaml entry"),
+                // `flowd-refusal-names-real-policy-path`: the refusal names the
+                // policy file this daemon loaded, not the system default.
+                reason.contains(&format!("no {} entry", install.policy_path.display())),
                 "{reason}"
             );
         }

@@ -95,17 +95,26 @@
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
-    /// An arbitrary uid has no passwd entry, so HOME must be pointed somewhere
-    /// writable — and not at the worktree, which the agent commits from.
+    /// An arbitrary uid has no passwd entry, so HOME is a private tmpfs owned
+    /// by that uid, outside the worktree the agent commits from, and never the
+    /// shared `/tmp`.
     #[test]
-    fn a_writable_home_is_provided_outside_the_worktree() {
+    fn a_private_home_owned_by_the_caller_is_provided_outside_the_worktree() {
         let (repo, wt) = repo_with_worktree("workctl-sandbox-home-test");
         let argv = docker_wrapper(&docker_sandbox("agent:1"), &wt).unwrap();
         let at = argv
             .iter()
-            .position(|a| a == "HOME=/tmp")
-            .unwrap_or_else(|| panic!("no HOME set: {:?}", argv));
+            .position(|a| a == "HOME=/home/forge-login")
+            .unwrap_or_else(|| panic!("no private HOME set: {:?}", argv));
         assert_eq!(argv[at - 1], "-e");
+        assert!(!argv.iter().any(|a| a == "HOME=/tmp"), "{:?}", argv);
+        let (uid, gid) = owner_of(&wt.canonicalize().unwrap().display().to_string()).unwrap();
+        let home = format!("/home/forge-login:rw,mode=0700,uid={uid},gid={gid}");
+        assert!(
+            argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == home),
+            "no uid-owned private HOME {home}: {:?}",
+            argv
+        );
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
@@ -201,8 +210,7 @@
     /// otherwise be written to the database in plaintext.
     #[test]
     fn an_echoed_credential_is_redacted_before_it_is_stored() {
-        // SAFETY: single-threaded within this test; the value is not a real secret.
-        unsafe { std::env::set_var("WORKCTL_TEST_SECRET", "sk-not-a-real-secret-1234") };
+        // Set before main by `pre_main_env!` in `main.rs`; not a real secret.
         let names = vec!["WORKCTL_TEST_SECRET".to_string()];
 
         let reply = "auth ok using sk-not-a-real-secret-1234 for the call";
@@ -217,8 +225,6 @@
             "got: {}",
             out
         );
-
-        unsafe { std::env::remove_var("WORKCTL_TEST_SECRET") };
     }
 
     #[test]
@@ -234,10 +240,9 @@
     /// far more often than it would hide anything.
     #[test]
     fn redaction_skips_values_too_short_to_be_secrets() {
-        unsafe { std::env::set_var("WORKCTL_TEST_SHORT", "ab") };
+        // `WORKCTL_TEST_SHORT=ab`, set before main by `pre_main_env!`.
         let out = redact_secrets("a table about absolutes", &["WORKCTL_TEST_SHORT".into()]);
         assert_eq!(out, "a table about absolutes");
-        unsafe { std::env::remove_var("WORKCTL_TEST_SHORT") };
     }
 
     /// Only the image is required; the confinement knobs all have defaults.
@@ -321,6 +326,7 @@
             memory: "512m".into(),
             pids: "64".into(),
             nested_containers: true,
+            ..Default::default()
         };
         db.save(&db_path).unwrap();
 

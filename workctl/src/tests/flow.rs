@@ -442,6 +442,8 @@ steps:
                 error_field: None,
                 usage_tokens_field: Some("tokens".to_string()),
                 usage_cost_field: Some("cost_usd".to_string()),
+                harness: None,
+                login: None,
             },
         )
         .is_dirty();
@@ -1343,12 +1345,15 @@ steps:
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: forge_core::GateVerdict::None,
             review_head_sha: None,
             spec_quality: None,
             ci_output: None,
+            adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 
@@ -1795,6 +1800,44 @@ steps:
         assert!(!calls.contains("sync-all"), "failed agent work must not run CI: {calls}");
         let saved = Database::load(&db_path).unwrap();
         assert!(saved.features["auth"].claimed_by.is_none());
+    }
+
+    /// The 2026-10-19 adopt-merged-requires-branch-tip round: a complete
+    /// verdict object followed by more prose. The `expect: json` step must
+    /// take the object, advance, and let the round reach forge sync.
+    #[test]
+    fn a_json_reply_with_trailing_text_advances_the_step_and_runs_sync() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = TempStore::new("json-trailing-text-syncs");
+        let db_path = store.path();
+        let log = store.dir().join("forge-calls");
+        let forge = store.dir().join("fake-forgectl");
+        std::fs::write(&forge, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut db = Database::new();
+        db.add_feature(work_feature());
+        let flow = forge_flow::parse_flow_yaml("name: verdict\nsteps:\n  - id: report\n    prompt: report\n    expect: json\n    output: report\n").unwrap();
+        db.register_flow("verdict", &flow.name, None, "", flow.steps);
+        echo_vendor(
+            &mut db,
+            "chatty",
+            "{\"done\": true, \"unmet\": [], \"files\": [\"crates/flow/src/executor.rs\"]}\n\nI also re-checked the docs.",
+        );
+        let outcome = run_work(&mut db, &db_path, WorkArgs {
+            vendor: "chatty".into(), flow: "verdict".into(), feature: Some("auth".into()),
+            sync: true, forge: forge.display().to_string(), worktree: false,
+            allow_unsandboxed: true, max_steps: 1, timeout: 30, verbose: false, dry_run: false,
+        }, TEST_CALLER);
+        assert!(outcome.succeeded(), "a verdict object with trailing prose must not fail the round");
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert!(calls.contains("sync-all auth"), "a completed round must reach forge sync: {calls}");
+        let saved = Database::load(&db_path).unwrap();
+        let exec = saved.flow_executions.values().next().unwrap();
+        assert!(exec.state.done, "the one step must advance past the reply");
+        let report: serde_json::Value = serde_json::from_str(&exec.state.variables["report"]).unwrap();
+        assert_eq!(report["done"], serde_json::json!(true));
+        assert_eq!(report["unmet"], serde_json::json!([]));
     }
 
     #[test]

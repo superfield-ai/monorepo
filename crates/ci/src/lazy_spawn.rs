@@ -31,20 +31,15 @@
 //! a bare `connect`, still the same fixed refusal on failure.
 //!
 //! [`resolve_flowd_binary`](forge_core::bound::resolve_flowd_binary) (the
-//! pure three-tier decision, no I/O) and
+//! pure two-tier decision, no I/O) and
 //! [`claim_unix_socket`](forge_core::bound::claim_unix_socket) (the
 //! bind()-as-mutex primitive, socket syscalls only, no process spawn) both
 //! stay in `forge-core` — neither one is the kind of I/O the architectural
 //! boundary is about.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-/// flowd's own hardcoded default (`crates/flowd/src/main.rs`'s
-/// `DEFAULT_CONFIG_PATH`) — the last tier of
-/// [`resolve_flowd_config_path_from_env`].
-const DEFAULT_FLOWD_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
 
 /// What one [`ensure_flowd_reachable`] call did and why, so a caller (or a
 /// test) can tell the four ways a spawn attempt ends short of a reachable
@@ -81,7 +76,9 @@ pub struct SpawnInputs {
     /// `$FLOWD_ENDPOINT`.
     pub endpoint: Option<String>,
     /// The `--config` value handed to the spawned binary.
-    pub config_path: PathBuf,
+    /// The config to hand the spawned flowd, or the refusal naming why
+    /// none could be defaulted.
+    pub config_path: Result<PathBuf, String>,
     /// How long to poll the fresh daemon's socket.
     pub poll_timeout: Duration,
 }
@@ -89,12 +86,29 @@ pub struct SpawnInputs {
 impl SpawnInputs {
     /// Read the inputs from the process environment, as the CLI does.
     pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var_os(key))
+    }
+
+    /// The same resolution as [`SpawnInputs::from_env`], reading each
+    /// variable through `lookup` instead of the process environment
+    /// (`tests-never-mutate-process-env`: a test overlays the variables it
+    /// cares about rather than calling `std::env::set_var`, which is
+    /// undefined behaviour once the harness has started its threads).
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let text = |key: &str| lookup(key).and_then(|v| v.into_string().ok());
         SpawnInputs {
-            binary: resolve_flowd_binary_from_env(),
-            profile: std::env::var("FLOWD_PROFILE").ok(),
-            endpoint: std::env::var("FLOWD_ENDPOINT").ok(),
-            config_path: resolve_flowd_config_path_from_env(),
-            poll_timeout: spawn_poll_timeout_from_env(),
+            binary: resolve_flowd_binary_from(
+                lookup("FLOWD_BIN").as_deref(),
+                lookup("PATH").as_deref(),
+            ),
+            profile: text("FLOWD_PROFILE"),
+            endpoint: text("FLOWD_ENDPOINT"),
+            config_path: resolve_flowd_config_path(
+                lookup("FLOWD_CONFIG").as_deref(),
+                lookup("XDG_CONFIG_HOME").as_deref(),
+                lookup("HOME").as_deref(),
+            ),
+            poll_timeout: spawn_poll_timeout(text("FLOWD_SPAWN_TIMEOUT_SECS").as_deref()),
         }
     }
 }
@@ -146,10 +160,14 @@ pub fn ensure_flowd_reachable_with(socket_path: &Path, inputs: &SpawnInputs) -> 
     // removing every container of a flowd already serving there. So a spawn
     // is only ever for the socket that config names; asked about any other
     // socket (a test's scratch path, a typo), there is nothing to start.
-    if let Err(why) = socket_is_the_configured_daemons(socket_path, &inputs.config_path) {
+    let config_path = match &inputs.config_path {
+        Ok(path) => path,
+        Err(why) => return SpawnOutcome::PolicyRefused(why.clone()),
+    };
+    if let Err(why) = socket_is_the_configured_daemons(socket_path, config_path) {
         return SpawnOutcome::PolicyRefused(why);
     }
-    if let Err(e) = spawn_flowd_detached(binary, &inputs.config_path) {
+    if let Err(e) = spawn_flowd_detached(binary, config_path) {
         return SpawnOutcome::SpawnFailed(e.to_string());
     }
     if poll_until_reachable(socket_path, inputs.poll_timeout) {
@@ -212,7 +230,7 @@ fn is_writable_by_caller(path: &Path) -> bool {
 }
 
 fn is_reachable(socket_path: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+    forge_uds::connect(socket_path).is_ok()
 }
 
 fn poll_until_reachable(socket_path: &Path, timeout: Duration) -> bool {
@@ -233,11 +251,8 @@ fn poll_until_reachable(socket_path: &Path, timeout: Duration) -> bool {
 /// `daemon.md` §4's full fixed-refusal timeout). Configurable via
 /// `$FLOWD_SPAWN_TIMEOUT_SECS` — a few seconds is reasonable for a `--release`
 /// binary starting cold; unset defaults to 5.
-fn spawn_poll_timeout_from_env() -> Duration {
-    let secs = std::env::var("FLOWD_SPAWN_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(5);
+fn spawn_poll_timeout(value: Option<&str>) -> Duration {
+    let secs = value.and_then(|s| s.parse::<u64>().ok()).unwrap_or(5);
     Duration::from_secs(secs)
 }
 
@@ -334,35 +349,11 @@ fn spawn_flowd_detached(binary: &Path, config_path: &Path) -> std::io::Result<()
         .map(|_child| ())
 }
 
-fn resolve_flowd_binary_from_env() -> Option<PathBuf> {
-    let flowd_bin = std::env::var_os("FLOWD_BIN").map(PathBuf::from);
-    let root = git_repo_root();
-    let path_var = std::env::var_os("PATH");
-    forge_core::bound::resolve_flowd_binary(
-        flowd_bin.as_deref(),
-        root.as_deref(),
-        path_var.as_deref(),
-    )
-}
-
-/// `git rev-parse --show-toplevel` from the current directory — the same
-/// resolution `forgectl`'s own binary lookup uses for its position 2
-/// (`plugins/forgectl/skills/demo-loop/SKILL.md`, "Binary resolution"). Goes
-/// through [`forge_git::run_in`] rather than a bare `Command::new("git")`:
-/// `forge-git` is this codebase's one declared owner of git-spawning
-/// (`docs/architecture.md`'s dependency table), and this crate already uses
-/// it elsewhere for the same reason.
-fn git_repo_root() -> Option<PathBuf> {
-    let result = forge_git::run_in("git", &["rev-parse", "--show-toplevel"], None);
-    if !result.exit_ok {
-        return None;
-    }
-    let trimmed = result.stdout.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(trimmed))
-    }
+fn resolve_flowd_binary_from(
+    flowd_bin: Option<&OsStr>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
+    forge_core::bound::resolve_flowd_binary(flowd_bin.map(Path::new), path_var)
 }
 
 /// Which `config.yaml` to hand a freshly auto-spawned flowd via `--config`
@@ -376,67 +367,31 @@ fn git_repo_root() -> Option<PathBuf> {
 /// `Config`/`GlobalConfig`/`StepRequest`/`CiExec`/`WorkerRequest`, auto-spawn
 /// resolves its own `--config` value from the environment.
 ///
-/// Three tiers, not two. The original two — `$FLOWD_CONFIG`, else flowd's own
-/// hardcoded `/etc/flowd/config.yaml` — silently broke auto-spawn outright on
-/// every host whose flowd config is *not* at the system path, which is the
-/// entire dogfood posture this feature exists to serve
-/// (`lazy-spawn.md` §1: "a host that may be shared with other people who
-/// never asked for a new privileged-adjacent daemon to exist" — such a host
-/// has no `/etc/flowd` at all). The failure was invisible: the spawned flowd
-/// exits immediately with `refusing to start: /etc/flowd/config.yaml: No such
-/// file or directory`, `spawn()` itself still returns `Ok`, and
-/// `ensure_flowd_reachable` reports nothing by design — so the caller just saw
-/// the ordinary "flowd is not running" refusal and no evidence a spawn had
-/// even been attempted. The user-level path closes that gap, and is checked
-/// for existence rather than assumed so a host that *does* keep its config at
-/// the system path is unaffected.
-fn resolve_flowd_config_path_from_env() -> PathBuf {
-    resolve_flowd_config_path(
-        std::env::var_os("FLOWD_CONFIG").as_deref(),
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        &|path: &Path| path.exists(),
-    )
-}
-
-/// The pure decision behind [`resolve_flowd_config_path_from_env`], with the
-/// three environment reads and the filesystem probe passed in — mirroring
-/// [`forge_core::bound::resolve_flowd_binary`], which is pure for the same
-/// reason: process environment is global mutable state and untestable in a
-/// parallel suite.
+/// Two tiers. `$FLOWD_CONFIG` is the explicit choice and wins outright;
+/// otherwise the same-user config (`$XDG_CONFIG_HOME/flowd/config.yaml`,
+/// `flowd-xdg-default-paths`) — the very path a `flowd` started with no
+/// `--config` reads, so a spawned daemon and its client agree by
+/// construction. The system config is never a fallback: a protected install
+/// names it through `$FLOWD_CONFIG`. With no `HOME` or XDG directory at all
+/// there is no default, and the spawn is refused by name. The environment
+/// reads are passed in: process environment is global mutable state and
+/// untestable in a parallel suite.
 fn resolve_flowd_config_path(
     flowd_config: Option<&OsStr>,
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
-    exists: &dyn Fn(&Path) -> bool,
-) -> PathBuf {
+) -> Result<PathBuf, String> {
     if let Some(explicit) = flowd_config.filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
+        return Ok(PathBuf::from(explicit));
     }
-    if let Some(user) = user_flowd_config_path(xdg_config_home, home) {
-        if exists(&user) {
-            return user;
-        }
-    }
-    PathBuf::from(DEFAULT_FLOWD_CONFIG_PATH)
-}
-
-/// `$XDG_CONFIG_HOME/flowd/config.yaml`, falling back to
-/// `$HOME/.config/flowd/config.yaml` — the path a dogfooding operator
-/// actually passes to `flowd --config`, and the one whose `socket:` key names
-/// the socket the client is already waiting on.
-fn user_flowd_config_path(
-    xdg_config_home: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let base = xdg_config_home
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            home.filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })?;
-    Some(base.join("flowd").join("config.yaml"))
+    let env = forge_core::config::XdgEnv {
+        config_home: xdg_config_home,
+        home,
+        ..Default::default()
+    };
+    forge_core::config::FlowdLayout::user(&env)
+        .map(|layout| layout.config)
+        .ok_or_else(|| forge_core::config::NO_USER_LAYOUT_REFUSAL.to_string())
 }
 
 #[cfg(test)]
@@ -444,57 +399,37 @@ mod config_path_tests {
     use super::*;
     use std::ffi::OsStr;
 
-    fn never(_: &Path) -> bool {
-        false
-    }
-    fn always(_: &Path) -> bool {
-        true
-    }
-
     #[test]
     fn flowd_config_env_wins_outright() {
         let got = resolve_flowd_config_path(
             Some(OsStr::new("/somewhere/custom.yaml")),
             Some(OsStr::new("/home/u/.config")),
             Some(OsStr::new("/home/u")),
-            &always,
         );
-        assert_eq!(got, PathBuf::from("/somewhere/custom.yaml"));
+        assert_eq!(got, Ok(PathBuf::from("/somewhere/custom.yaml")));
     }
 
-    /// The regression this tier exists for: a dogfood host with its config
-    /// under `$HOME/.config` and no `/etc/flowd` at all used to get the
-    /// system path, spawn a flowd that exited instantly, and report only
-    /// "flowd is not running".
+    /// `flowd-xdg-default-paths`: the user config is the default whether or
+    /// not it exists yet, so a host with a system config does not silently
+    /// redirect a same-user client onto it.
     #[test]
-    fn an_existing_user_config_beats_the_system_path() {
-        let got = resolve_flowd_config_path(None, None, Some(OsStr::new("/home/u")), &always);
-        assert_eq!(got, PathBuf::from("/home/u/.config/flowd/config.yaml"));
+    fn the_user_config_is_the_default_without_probing() {
+        let got = resolve_flowd_config_path(None, None, Some(OsStr::new("/home/u")));
+        assert_eq!(got, Ok(PathBuf::from("/home/u/.config/flowd/config.yaml")));
     }
 
     #[test]
     fn xdg_config_home_is_preferred_over_home_dot_config() {
-        let got = resolve_flowd_config_path(
-            None,
-            Some(OsStr::new("/xdg")),
-            Some(OsStr::new("/home/u")),
-            &always,
-        );
-        assert_eq!(got, PathBuf::from("/xdg/flowd/config.yaml"));
-    }
-
-    /// A host that really does keep its config at the system path is
-    /// unaffected — the user tier is probed for existence, not assumed.
-    #[test]
-    fn a_missing_user_config_falls_through_to_the_system_path() {
-        let got = resolve_flowd_config_path(None, None, Some(OsStr::new("/home/u")), &never);
-        assert_eq!(got, PathBuf::from(DEFAULT_FLOWD_CONFIG_PATH));
+        let got =
+            resolve_flowd_config_path(None, Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u")));
+        assert_eq!(got, Ok(PathBuf::from("/xdg/flowd/config.yaml")));
     }
 
     #[test]
-    fn no_home_at_all_still_yields_the_system_path() {
-        let got = resolve_flowd_config_path(None, None, None, &always);
-        assert_eq!(got, PathBuf::from(DEFAULT_FLOWD_CONFIG_PATH));
+    fn no_home_at_all_refuses_by_name_and_never_picks_the_system_config() {
+        let why = resolve_flowd_config_path(None, None, None).unwrap_err();
+        assert!(why.contains("no HOME or XDG directories"), "{why}");
+        assert!(why.contains("--config"), "{why}");
     }
 }
 
@@ -576,7 +511,7 @@ mod socket_match_tests {
             binary: Some(binary.clone()),
             profile: None,
             endpoint: None,
-            config_path: config.clone(),
+            config_path: Ok(config.clone()),
             poll_timeout: std::time::Duration::from_millis(50),
         };
         let outcome = ensure_flowd_reachable_with(&dir.join("asked.sock"), &inputs);

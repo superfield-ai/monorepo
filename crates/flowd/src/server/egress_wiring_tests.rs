@@ -41,6 +41,7 @@ fn wiring(runner: Arc<dyn CommandRunner>) -> Arc<EgressWiring> {
 
 fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
     NetworkGrant {
+        project: String::new(),
         step: step.to_string(),
         proxy: None,
         allow: allow.iter().map(|s| s.to_string()).collect(),
@@ -50,7 +51,11 @@ fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
 
 fn node(grants: Vec<NetworkGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: Default::default(),
+        docker_api: Default::default(),
+        oci_registry: None,
         capability_grants: vec![CapabilityGrant {
+            project: String::new(),
             capability: ContainerCapability::Network,
             step: String::new(),
             expires_at: None,
@@ -90,7 +95,7 @@ fn request(step: &str, dry_run: bool) -> RunStepRequest {
         cache_root: None,
         run_id: format!("egress-wiring-{step}"),
         project: "ctl".to_string(),
-        sha: String::new(),
+        sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
         workflow_hash: String::new(),
         workflow_source: String::new(),
         group: String::new(),
@@ -179,7 +184,7 @@ fn a_policy_without_a_running_listener_is_refused_not_given_another() {
 #[test]
 fn a_failed_firewall_install_refuses_the_step_and_nothing_runs() {
     if !forge_sandbox::docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let dir = tempfile::tempdir().unwrap();

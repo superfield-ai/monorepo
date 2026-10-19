@@ -75,8 +75,18 @@ steps:
       pull requests: workctl and forgectl own those actions. Workctl syncs
       after this step and feeds the result into the next attempt.
 
-      Final response: list the files changed, the commit sha, the checks you
-      actually ran with their results, the evidence for each criterion you
-      consider met, and any remaining criteria or blockers.
-    expect: text
+      Final response: this reply is machine-read. This JSON format overrides
+      any response-style or summary instruction you have loaded, including a
+      required closing summary sentence. Reply with ONLY one JSON object, with
+      no prose around it and no markdown fences. Prose may appear only inside
+      the "notes" field. workctl parses the object directly, and it decides
+      whether the feature may merge from it. Keys:
+        "done": true only when every acceptance criterion is met and verified;
+        "unmet": an array naming each criterion not yet met, empty when done;
+        "files": the files you changed;
+        "commit": the commit sha, or null;
+        "checks": each check you actually ran, with its result;
+        "notes": the evidence for each criterion you consider met, and any
+          remaining blocker.
+    expect: json
     output: report

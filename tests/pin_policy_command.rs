@@ -54,7 +54,7 @@ fn repo_with_trunk(root: &Path) -> PathBuf {
 }
 
 fn pin(root: &Path, repo: &Path, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(root.join("store.json"))
         .args(["pin-policy", "--repo"])

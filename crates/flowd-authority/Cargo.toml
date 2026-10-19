@@ -1,6 +1,6 @@
 [package]
 name = "flowd-authority"
-version = "0.2.1"
+version = "0.6.0"
 edition = "2021"
 
 [lib]
@@ -27,4 +27,6 @@ subtle = "2.6"
 tempfile = "3"
 
 [dev-dependencies]
+# `workctl-flowd-tests-never-touch-real-home`: the scratch-HOME test constructor.
+forge-core = { path = "../core" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }

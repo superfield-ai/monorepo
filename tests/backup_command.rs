@@ -46,7 +46,7 @@ fn sh(dir: &Path, script: &str) {
 /// `current_dir` rather than a `chdir`: git reads the process's directory, and
 /// these tests must not move the harness's own.
 fn backup_in(repo: &Path, store: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_forgectl"))
+    crate::support::forgectl()
         .arg("--db")
         .arg(store)
         .arg("backup")

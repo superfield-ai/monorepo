@@ -13,6 +13,10 @@
 //! hardening flags, and push over real ssh (the image has no sshd; the
 //! protected destination is a bare repository owned by `flowd`).
 
+// `workctl-flowd-tests-never-touch-real-home`: scratch HOME and XDG dirs
+// before any test thread starts; see `forge_core::test_home`.
+forge_core::scratch_home_ctor!();
+
 mod protected_install_support;
 
 use forge_flowd_client::{
@@ -31,7 +35,21 @@ use sup::{gid_of, uid_of, Install};
 
 const STEP_BUILD: (&str, &str) = ("build", "echo building");
 const STEP_TEST: (&str, &str) = ("test", "sleep 300");
-const WORKFLOW_HASH: &str = "wf-itest-1";
+
+/// The per-request deadline of the scenario's short control-plane calls
+/// (server info, enrolment, child sessions). It bounds a wedged daemon,
+/// not a speed: TLS handshakes on a loaded 16-cpu host exceeded the old
+/// 10-20 s, and nothing in the scenario asserts how fast they answer.
+const RPC_BOUND: Duration = Duration::from_secs(120);
+/// The `.forgectl.yaml` the seed commits to trunk. `merge-feature` computes
+/// its workflow hash from this file at the expected trunk sha
+/// (`gate-hash-from-trunk-config`), so the run and the merge both carry the
+/// hash this text computes, never a literal the request could choose.
+const TRUNK_CONFIG: &str = "forge_protocol_version: 1\nci:\n  command: 'cargo test --workspace'\n";
+
+fn workflow_hash() -> String {
+    forge_core::config::ci_cost_workflow_hash_of(Some(TRUNK_CONFIG)).unwrap()
+}
 
 fn steps() -> Vec<(String, String)> {
     vec![
@@ -177,7 +195,7 @@ fn bootstrap_mints_once_prints_the_fingerprint_refuses_twice_and_recovers_as_roo
     assert!(!refused.status.success());
     let refused_text = sup::text(&refused);
     assert!(
-        refused_text.contains("only as root or as the flowd account")
+        refused_text.contains("bootstrap runs only as the flowd account")
             || refused_text.contains("Permission denied"),
         "{refused_text}"
     );
@@ -352,7 +370,7 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
     let installation = install.installation.clone();
 
     // A client trusting the CA connects; the server names the installation.
-    let op_client = client(&install, &installation, &operator, Duration::from_secs(20)).await;
+    let op_client = client(&install, &installation, &operator, RPC_BOUND).await;
     let info = op_client.get_server_info().await.expect("server info");
     assert_eq!(info.installation, installation);
     assert_eq!(info.profile, InstallProfile::Protected);
@@ -364,7 +382,7 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
         &installation,
         std::fs::read(&impostor.ca_cert).unwrap(),
         &operator,
-        Duration::from_secs(10),
+        RPC_BOUND,
     ))
     .await;
     let refused = match wrong_ca {
@@ -379,13 +397,7 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
     assert!(!refused.is_empty());
 
     // The wrong installation identity is refused by name.
-    let wrong_id = client(
-        &install,
-        "some-other-installation",
-        &operator,
-        Duration::from_secs(10),
-    )
-    .await;
+    let wrong_id = client(&install, "some-other-installation", &operator, RPC_BOUND).await;
     match wrong_id.get_server_info().await {
         Err(ClientError::Protocol(ProtocolError::WrongIdentity { expected, got })) => {
             assert_eq!(expected, "some-other-installation");
@@ -400,7 +412,7 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
         &installation,
         install.ca_pem(),
         &operator,
-        Duration::from_secs(20),
+        RPC_BOUND,
     ))
     .await
     .expect("admin client");
@@ -428,7 +440,7 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
         &install,
         &installation,
         controller_token.as_str(),
-        Duration::from_secs(20),
+        RPC_BOUND,
     )
     .await;
     let (_, _, worker_token) = controller
@@ -454,7 +466,7 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
         &installation,
         install.ca_pem(),
         worker_token.as_str(),
-        Duration::from_secs(10),
+        RPC_BOUND,
     ))
     .await
     .expect("admin channel");
@@ -567,14 +579,20 @@ async fn tls_trust_enrolment_execution_cancel_and_restart_recover_over_the_real_
         cancel.result,
         forge_flowd_protocol::CancellationResult::NotFound
     );
-    let _ = tokio::time::timeout(Duration::from_secs(120), sleeper)
+    // Event awaited: the sleeping step's `submit_step` returning once the
+    // cancel stopped its container. Returning before the step's own
+    // `sleep 300` ends is the property, so the bound stays below 300 s; at
+    // 240 s it is generous for a loaded 16-cpu host stopping one container.
+    let _ = tokio::time::timeout(Duration::from_secs(240), sleeper)
         .await
-        .expect("the sleeping step returned after cancel");
+        .expect("timed out after 240s waiting for the sleeping step to return after cancel");
     let label_for_wait = label.clone();
     tokio::task::spawn_blocking(move || {
-        sup::wait_until("the container to be gone", Duration::from_secs(60), || {
-            sup::containers_with_label(&label_for_wait).is_empty()
-        })
+        sup::wait_until(
+            "the cancelled step container to be gone",
+            Duration::from_secs(240),
+            || sup::containers_with_label(&label_for_wait).is_empty(),
+        )
     })
     .await
     .unwrap();
@@ -749,7 +767,7 @@ async fn a_conditional_push_lands_through_the_protected_gate_and_refuses_develop
                     "repo": repos.worker_repo.display().to_string(),
                     "head_sha": head,
                     "branch": branch,
-                    "workflow_hash": WORKFLOW_HASH,
+                    "workflow_hash": workflow_hash(),
                     "expected_trunk_sha": expected_trunk,
                     "receipt_json": receipt,
                 }),
@@ -923,13 +941,19 @@ async fn client(
     token: &str,
     timeout: Duration,
 ) -> GrpcFlowdClient {
-    GrpcFlowdClient::connect(&config(
-        &install.endpoint(),
-        installation,
-        install.ca_pem(),
-        token,
-        timeout,
-    ))
+    GrpcFlowdClient::connect_with_budgets(
+        &config(
+            &install.endpoint(),
+            installation,
+            install.ca_pem(),
+            token,
+            timeout,
+        ),
+        &forge_flowd_client::ControlPlaneBudgets {
+            control_rpc_deadline_secs: Install::CONTROL_RPC_DEADLINE_SECS,
+            ..Default::default()
+        },
+    )
     .await
     .expect("client connect")
 }
@@ -966,7 +990,7 @@ fn run_step_request(
         ),
         project: "ctl".into(),
         sha: head.into(),
-        workflow_hash: WORKFLOW_HASH.into(),
+        workflow_hash: workflow_hash(),
         workflow_source: String::new(),
         group: String::new(),
         dry_run: false,
@@ -995,7 +1019,8 @@ impl Repos {
         std::fs::create_dir_all(&seed).unwrap();
         sup::git(&seed, &["init", "-q", "-b", "main"]);
         sup::write_file(&seed.join("README.md"), "# ctl\n");
-        sup::git(&seed, &["add", "README.md"]);
+        sup::write_file(&seed.join(".forgectl.yaml"), TRUNK_CONFIG);
+        sup::git(&seed, &["add", "README.md", ".forgectl.yaml"]);
         sup::git(&seed, &["commit", "-q", "-m", "initial"]);
         sup::git(
             &seed,

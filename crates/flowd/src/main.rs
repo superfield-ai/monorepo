@@ -4,13 +4,24 @@
 //! spawn containers for `run_step`, reconcile orphaned state at startup
 //! (§8) before accepting any connection, and write the run ledger (§7.3).
 
+// `workctl-flowd-tests-never-touch-real-home`: unit tests run under a
+// scratch HOME and XDG dirs; see `forge_core::test_home`.
+#[cfg(test)]
+forge_core::scratch_home_ctor!();
+
 use forge_flowd::config::load_flowd_config;
 use forge_flowd::selfcheck::{real_paths, self_check};
 use forge_flowd::server::{self, ServerRoots};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const DEFAULT_CONFIG_PATH: &str = "/etc/flowd/config.yaml";
+/// With no `--config`, flowd reads the same-user config
+/// (`$XDG_CONFIG_HOME/flowd/config.yaml`, `flowd-xdg-default-paths`). The
+/// system config is reached only by naming it with `--config`. With no
+/// `HOME` or XDG directory there is no default, and flowd refuses by name.
+fn default_config_path() -> Result<PathBuf, String> {
+    forge_core::config::FlowdLayout::user_from_process_or_refuse().map(|l| l.config)
+}
 
 fn main() -> ExitCode {
     let startup_start = std::time::Instant::now();
@@ -40,8 +51,8 @@ fn main() -> ExitCode {
         return grants_command(&args[1..]);
     }
 
-    // `flowd bootstrap operator [--config <path>] [--out <file>] [--recover]`:
-    // the out-of-band administrative command that mints the first operator
+    // `flowd bootstrap operator [--config <path>] [--out <file>] [--recover]
+    // [--privileged]`: the out-of-band administrative command that mints the first operator
     // credential (`clean-vm-install-test`, `flowd-transports.md` §6.1–6.2).
     // Local disk only, root or the flowd account; never a network method.
     if args.first().map(|s| s.as_str()) == Some("bootstrap") {
@@ -74,16 +85,27 @@ fn main() -> ExitCode {
         println!();
         println!("Usage: flowd [--config <path>]");
         println!("       flowd grants list [--config <path>] [--json]");
-        println!("       flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
+        println!(
+            "       flowd bootstrap operator [--config <path>] [--out <file>] [--recover] [--privileged]"
+        );
         println!();
         println!("Options:");
-        println!("      --config <path>  Config file to load [default: {DEFAULT_CONFIG_PATH}]");
+        println!(
+            "      --config <path>  Config file to load [default: {}]",
+            default_config_path().map_or_else(|e| e, |p| p.display().to_string())
+        );
         println!("  -V, --version        Print version");
         println!("  -h, --help           Print help");
         return ExitCode::SUCCESS;
     }
 
-    let config_path = parse_config_path(args.into_iter());
+    let config_path = match parse_config_path(args.into_iter()) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("flowd: refusing to start: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // policy.yaml is config.yaml's sibling — see
     // `forge_flowd::selfcheck`'s doc comment on why this is derived rather
@@ -91,7 +113,7 @@ fn main() -> ExitCode {
     let policy_path = config_path
         .parent()
         .map(|dir| dir.join("policy.yaml"))
-        .unwrap_or_else(|| PathBuf::from("/etc/flowd/policy.yaml"));
+        .unwrap_or_else(|| config_path.with_file_name("policy.yaml"));
 
     // The self-check's path table needs cache_root/log_root, which live in
     // config.yaml — so config.yaml must parse before the table can even be
@@ -111,6 +133,55 @@ fn main() -> ExitCode {
     // spawned below carries and startup reconciliation filters on — pinned
     // before anything can spawn or reconcile (`forge_flowd::reconcile`).
     forge_flowd::reconcile::install_instance_id(&config.run_root);
+    // `ci-docker-test-lane`: a flowd that died mid-run left its docker_api
+    // objects and bound directories; this instance's are swept and returned
+    // before anything new can start (`docs/technical/ci-docker-proxy.md`).
+    if let Some(root) = &config.docker_api.binds_root {
+        if let Err(message) = forge_flowd::docker_api::binds::prepare_binds_root(root) {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if forge_sandbox::docker_available() {
+        for line in forge_flowd::docker_api::wiring::reconcile_at_startup(
+            &forge_flowd::docker_api::engine::Engine::from_env(),
+            forge_flowd::reconcile::instance_id(),
+            config.docker_api.binds_root.as_deref(),
+        ) {
+            eprintln!("flowd: docker proxy reconcile: {line}");
+        }
+    }
+
+    // `ci-node-oci-registry`: serve the node registry on loopback for docker
+    // and FastEnv, then stock it from its pins on the host. A listener that
+    // cannot bind refuses the start, since a configured registry nobody can
+    // reach would only fail later and less clearly. The fill runs on its own
+    // thread (`oci-fill-off-the-startup-path`): two monorepo pins once held
+    // the socket closed for 37.8 s. Until a pin is held the listener answers
+    // `404` for it and a run needing it is refused by name; a pin that cannot
+    // be fetched is reported and skipped.
+    if let Some(registry) = &config.oci_registry {
+        let store =
+            forge_oci::Store::new(&forge_flowd::oci_registry::store_root(&config.cache_root));
+        let served = match forge_flowd::oci_registry::start_host_listener(registry, store.clone()) {
+            Ok((_, served)) => served,
+            Err(message) => {
+                eprintln!("flowd: refusing to start: {message}");
+                return ExitCode::FAILURE;
+            }
+        };
+        eprintln!(
+            "flowd: oci registry: serving on {}, filling {} pin(s) in the background",
+            registry.listen,
+            registry.images.len()
+        );
+        // `oci-registry-sync-command`: a `registry_sync` request reaches this
+        // store and listener, so a pin added to the config later needs no restart.
+        forge_flowd::oci_registry::publish_host_registry(store.clone(), served.clone());
+        forge_flowd::oci_registry::fill_in_background(registry.clone(), store, served, |line| {
+            eprintln!("flowd: oci registry: {line}")
+        });
+    }
 
     // `/run/flowd/` is created fresh by systemd's `RuntimeDirectory=flowd`
     // on every start, owned by the unit's `Group=flowd` — not the
@@ -125,7 +196,7 @@ fn main() -> ExitCode {
         .run_root
         .parent()
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("/run/flowd"));
+        .unwrap_or_else(|| config.socket.with_file_name(""));
     forge_flowd::selfcheck::best_effort_chgrp(&run_dir, "flowd-clients");
 
     let entries = match real_paths(
@@ -190,10 +261,37 @@ fn main() -> ExitCode {
             capabilities.storage_quota,
             capabilities.detail
         );
+        // Policy projects are the only configured consumers of a named
+        // profile. Include their ids in a refusal so an operator can fix the
+        // affected registrations without mistaking it for a node-wide CI
+        // outage. A missing policy has no consumers to report here; the
+        // normal policy checks below still diagnose that condition.
+        let consumers_by_profile = forge_flowd::config::load_policy_config(&policy_path)
+            .ok()
+            .map(|policy| {
+                policy.projects.into_iter().fold(
+                    std::collections::HashMap::<String, Vec<String>>::new(),
+                    |mut by_profile, project| {
+                        by_profile
+                            .entry(project.execution_profile)
+                            .or_default()
+                            .push(project.project_id);
+                        by_profile
+                    },
+                )
+            })
+            .unwrap_or_default();
         for name in execution_profiles.names() {
-            if let Err(why) =
-                forge_flowd::profile_limits::admit(&execution_profiles, name, &capabilities)
-            {
+            let consumers = consumers_by_profile
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Err(why) = forge_flowd::profile_limits::admit_with_consumers(
+                &execution_profiles,
+                name,
+                &capabilities,
+                consumers,
+            ) {
                 eprintln!("flowd: {why}");
             }
         }
@@ -209,7 +307,10 @@ fn main() -> ExitCode {
     let durable_dir = config
         .durable_root
         .clone()
-        .unwrap_or_else(|| PathBuf::from("/var/lib/flowd/durable"));
+        .or_else(|| forge_flowd::config::default_layout().map(|l| l.durable_root))
+        // `load_flowd_config` already refused a config that left a root unset
+        // with no user layout to default it from.
+        .unwrap_or_default();
 
     if durable_dir.starts_with(&config.run_root) || config.run_root.starts_with(&durable_dir) {
         eprintln!(
@@ -217,6 +318,18 @@ fn main() -> ExitCode {
             durable_dir.display(),
             config.run_root.display()
         );
+        return ExitCode::FAILURE;
+    }
+
+    // `flowd-durable-store-open-failure-loud`: an unopenable durable root is
+    // a named refusal, checked here before the socket is bound. The store was
+    // once opened with `.ok()`, and a host whose default durable root did not
+    // exist ran with no durable store from install until 2026-10-15 without
+    // a word. There is no opt-out: sessions, idempotency, revocation and
+    // crash recovery all live in that store, so a flowd without it is not a
+    // degraded flowd but a different one nobody asked for.
+    if let Err(message) = probe_durable_root(&durable_dir, &config_path) {
+        eprintln!("flowd: refusing to start: {message}");
         return ExitCode::FAILURE;
     }
 
@@ -571,14 +684,20 @@ fn main() -> ExitCode {
                 }
             })
             .map(|c| server::NodeGrants {
+                config_path: grants_config_path.clone(),
                 capability_grants: c.capability_grants,
                 network_grants: c.network_grants,
                 egress_network: c.egress_network,
                 secret_grants: c.secret_grants,
+                docker_api: c.docker_api,
+                oci_registry: c.oci_registry,
             })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");
-                server::NodeGrants::default()
+                server::NodeGrants {
+                    config_path: grants_config_path.clone(),
+                    ..Default::default()
+                }
             })
     };
     let installation = config
@@ -625,13 +744,20 @@ fn main() -> ExitCode {
         }
     };
 
-    let durable = forge_flowd_proto_grpc::DurableStore::create_or_open(
+    let durable = match forge_flowd_proto_grpc::DurableStore::create_or_open(
         &durable_dir,
         &installation,
         forge_flowd_proto_grpc::DurableConfig::with_control_plane(config.control_plane.clone()),
-    )
-    .ok()
-    .map(std::sync::Arc::new);
+    ) {
+        Ok(store) => Some(std::sync::Arc::new(store)),
+        Err(e) => {
+            eprintln!(
+                "flowd: refusing to start: {}",
+                durable_root_failure(&durable_dir, &config_path, &e.to_string())
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     // `revoke-everywhere-wiring`: the authority flowd serves, over
     // `log_root/revocation-state.json` with the production effects. The run
     // path reads the same state file, so an applied order refuses the next
@@ -709,6 +835,7 @@ fn main() -> ExitCode {
             install_profile,
             receipt_key: Some(std::sync::Arc::clone(&gate_receipt_key)),
             policy_path: Some(gate_policy_path.clone()),
+            config_path: Some(config_path.clone()),
             trust,
         }
     };
@@ -910,30 +1037,41 @@ fn main() -> ExitCode {
     }
 }
 
-/// `flowd --config <path>`; defaults to `/etc/flowd/config.yaml`. No other
+/// `flowd --config <path>`; defaults to the same-user config
+/// (`$XDG_CONFIG_HOME/flowd/config.yaml`). No other
 /// flags — a socket-path override belongs to config.yaml, not the CLI
 /// (criterion 2's "configuration, not a constant" applies to flowd's own
 /// side too).
 /// `flowd bootstrap operator`: mint the installation's first operator
-/// credential, or replace a lost one (`--recover`, root only). Local disk,
+/// credential, or replace a lost one (`--recover --privileged`, root only). Local disk,
 /// never the network — see `crate::bootstrap`.
 fn bootstrap_command(args: &[String]) -> ExitCode {
     if args.first().map(|s| s.as_str()) != Some("operator") {
-        eprintln!("Usage: flowd bootstrap operator [--config <path>] [--out <file>] [--recover]");
+        eprintln!(
+            "Usage: flowd bootstrap operator [--config <path>] [--out <file>] [--recover] [--privileged]"
+        );
         return ExitCode::FAILURE;
     }
     let rest = &args[1..];
-    let config_path = parse_config_path(rest.iter().cloned());
+    let config_path = match parse_config_path(rest.iter().cloned()) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("flowd: bootstrap: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let out = rest
         .iter()
         .position(|a| a == "--out")
         .and_then(|i| rest.get(i + 1).cloned())
         .map(PathBuf::from);
     let recover = rest.iter().any(|a| a == "--recover");
+    let privileged = rest.iter().any(|a| a == "--privileged");
     let request = forge_flowd::bootstrap::BootstrapRequest {
         config_path,
         out,
         recover,
+        privileged,
     };
     match forge_flowd::bootstrap::run(&request, forge_flowd::bootstrap::Invoker::real()) {
         Ok(outcome) => {
@@ -960,7 +1098,13 @@ fn grants_command(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let rest = &args[1..];
-    let config_path = parse_config_path(rest.iter().cloned());
+    let config_path = match parse_config_path(rest.iter().cloned()) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("flowd: cannot read config: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let token = rest
         .iter()
         .position(|a| a == "--session-token")
@@ -1019,18 +1163,18 @@ fn wants_help(args: &[String]) -> bool {
     args.iter().any(|a| a == "--help" || a == "-h")
 }
 
-fn parse_config_path(args: impl Iterator<Item = String>) -> PathBuf {
+fn parse_config_path(args: impl Iterator<Item = String>) -> Result<PathBuf, String> {
     let mut args = args.peekable();
     while let Some(arg) = args.next() {
         if arg == "--config" {
             if let Some(path) = args.next() {
-                return PathBuf::from(path);
+                return Ok(PathBuf::from(path));
             }
         } else if let Some(path) = arg.strip_prefix("--config=") {
-            return PathBuf::from(path);
+            return Ok(PathBuf::from(path));
         }
     }
-    PathBuf::from(DEFAULT_CONFIG_PATH)
+    default_config_path()
 }
 
 /// Opt-in revocation listener: nothing is opened unless `revocation_listen`
@@ -1060,12 +1204,50 @@ fn start_revocation_listener(
     forge_core::revocation_net::Listener::spawn(listener, key, handler).map(Some)
 }
 
+/// The refusal for a durable root flowd cannot open: the path, the error,
+/// and the two ways to fix it. The config named is the one this daemon
+/// loaded (`flowd-messages-name-loaded-config`).
+fn durable_root_failure(dir: &std::path::Path, config: &std::path::Path, error: &str) -> String {
+    format!(
+        "durable store: cannot open durable_root {}: {error}. Create that directory \
+         (writable by flowd's uid), or set `durable_root:` in {} to one that is.",
+        dir.display(),
+        config.display()
+    )
+}
+
+/// Creates `dir` if absent and proves it is a writable directory, without
+/// opening the store itself (that runs crash recovery, which only the
+/// socket's owner may do).
+fn probe_durable_root(dir: &std::path::Path, config: &std::path::Path) -> Result<(), String> {
+    let fail = |e: std::io::Error| durable_root_failure(dir, config, &e.to_string());
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let probe = dir.join(format!(".flowd-probe-{}", std::process::id()));
+    std::fs::write(&probe, b"").map_err(fail)?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `flowd-messages-name-loaded-config`: a durable root refusal names the
+    /// config this daemon loaded, and never a fixed root `etc` path.
+    #[test]
+    fn a_durable_root_refusal_names_the_loaded_config() {
+        let loaded = std::path::Path::new("/home/u/.config/flowd/config.yaml");
+        let refusal = durable_root_failure(
+            std::path::Path::new("/home/u/.local/state/flowd/durable"),
+            loaded,
+            "Permission denied",
+        );
+        assert!(refusal.contains(&loaded.display().to_string()), "{refusal}");
+        assert!(!refusal.contains("/etc/flowd"), "{refusal}");
     }
 
     #[test]
@@ -1095,9 +1277,11 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_the_standard_config_path() {
-        let path = parse_config_path(std::iter::empty());
-        assert_eq!(path, PathBuf::from(DEFAULT_CONFIG_PATH));
+    fn defaults_to_the_same_user_config_path() {
+        let path = parse_config_path(std::iter::empty()).unwrap();
+        let user = forge_core::config::FlowdLayout::user_from_process().unwrap();
+        assert_eq!(path, user.config);
+        assert_ne!(path, forge_core::config::FlowdLayout::system().config);
     }
 
     #[test]
@@ -1108,7 +1292,8 @@ mod tests {
                 "/scratch/etc/flowd/config.yaml".to_string(),
             ]
             .into_iter(),
-        );
+        )
+        .unwrap();
         assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
     }
 
@@ -1116,7 +1301,8 @@ mod tests {
     fn accepts_equals_form_config_flag() {
         let path = parse_config_path(
             vec!["--config=/scratch/etc/flowd/config.yaml".to_string()].into_iter(),
-        );
+        )
+        .unwrap();
         assert_eq!(path, PathBuf::from("/scratch/etc/flowd/config.yaml"));
     }
 }

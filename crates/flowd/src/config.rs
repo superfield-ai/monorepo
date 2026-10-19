@@ -81,37 +81,47 @@ pub struct LegacyMigration {
     pub expires_at: u64,
 }
 
+/// The layout an unset root defaults to: the same-user XDG layout
+/// (`flowd-xdg-default-paths`, [`forge_core::config::FlowdLayout::user`]).
+/// `None` when there is no `HOME` or XDG directory at all; then an unset root
+/// deserializes empty and [`load_flowd_config`] refuses by name. The system
+/// tree is never a silent fallback: a config that declares
+/// `profile: protected` gets it from [`load_flowd_config`].
+pub fn default_layout() -> Option<forge_core::config::FlowdLayout> {
+    forge_core::config::FlowdLayout::user_from_process()
+}
+
+fn default_root(pick: fn(forge_core::config::FlowdLayout) -> PathBuf) -> PathBuf {
+    default_layout().map(pick).unwrap_or_default()
+}
+
 fn default_socket() -> PathBuf {
-    PathBuf::from("/run/flowd/flowd.sock")
+    default_root(|l| l.socket)
 }
 
 fn default_cache_root() -> PathBuf {
-    PathBuf::from("/var/lib/flowd/cache")
+    default_root(|l| l.cache_root)
 }
 
 fn default_run_root() -> PathBuf {
-    PathBuf::from("/run/flowd/runs")
+    default_root(|l| l.run_root)
 }
 
 fn default_log_root() -> PathBuf {
-    PathBuf::from("/var/log/flowd")
+    default_root(|l| l.log_root)
 }
 
-/// §3: "`/var/lib/flowd/repos/<project>/` — flowd's private clone for
-/// `merge-feature` ..., kept in sync by fetch." Configurable (not a bare
-/// constant), for the same reason every other root in this file is: a test
-/// must be able to point it at a scratch directory rather than the real
-/// `/var/lib/flowd` on this development host (this feature's own safety
-/// constraint — never touch real host state).
+/// §3: flowd's private clone for `merge-feature`, kept in sync by fetch.
+/// Configurable so a test points it at a scratch directory.
 pub fn default_repos_root() -> PathBuf {
-    PathBuf::from("/var/lib/flowd/repos")
+    default_root(|l| l.repos_root)
 }
 
 /// `ctx-flowd-service`: where the context service keeps each namespace's
 /// store (`<root>/namespaces/<ns>`) and the context-operation runtime
 /// (`<root>/operations`). Beside `repos`, configurable for the same reason.
 pub fn default_context_root() -> PathBuf {
-    PathBuf::from("/var/lib/flowd/context")
+    default_root(|l| l.context_root)
 }
 
 /// `docs/technical/lazy-spawn.md` §2: "a configurable idle window ...
@@ -192,6 +202,15 @@ pub struct FlowdConfig {
     /// checked beyond mere parsing.
     #[serde(default)]
     pub secret_grants: Vec<SecretGrant>,
+    /// `ci-docker-test-lane`: the image allowlist and egress projects for
+    /// `docker_api` runs (`docs/technical/ci-docker-proxy.md`).
+    #[serde(default)]
+    pub docker_api: crate::docker_api::DockerApiNodeConfig,
+    /// `ci-node-oci-registry`: the optional node registry. Absent (the
+    /// default) means none: nothing listens and no run gets one
+    /// (`docs/technical/ci-node-oci-registry.md`).
+    #[serde(default)]
+    pub oci_registry: Option<crate::oci_registry::OciRegistryNodeConfig>,
     /// `merge-feature`'s push credential and identity (§5.1, §7.1). `None`
     /// means this node cannot perform `merge-feature` at all — `crate::gate`
     /// refuses naming that, rather than guessing at a remote.
@@ -575,9 +594,25 @@ fn default_manifest_defaults() -> forge_flowd_protocol::ManifestDefaults {
 /// `daemon.md` §3's "a failed self-check prints one line naming the path".
 pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config: FlowdConfig = serde_saphyr::from_str(&text)
+    let mut config: FlowdConfig = serde_saphyr::from_str(&text)
         .map_err(|e| format!("{}: YAML parse error: {e}", path.display()))?;
+    apply_unset_root_defaults(&mut config, &text, default_layout().is_some())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::secrets::validate_grants(&config.secret_grants)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::capability::validate_grants(&config.capability_grants)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(registry) = &config.oci_registry {
+        registry
+            .validate()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    config
+        .docker_api
+        .resolve_registry_names(config.oci_registry.as_ref());
+    config
+        .docker_api
+        .validate()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     crate::profile_limits::ExecutionProfiles::from_config(&config.execution_profiles)
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -591,6 +626,69 @@ pub fn load_flowd_config(path: &Path) -> Result<FlowdConfig, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     validate_flowd_config(&config, path)?;
     Ok(config)
+}
+
+/// Which path keys a config file actually wrote, so a declared
+/// `profile: protected` can fill only the ones it left out.
+#[derive(Deserialize, Default)]
+struct WrittenRoots {
+    socket: Option<PathBuf>,
+    cache_root: Option<PathBuf>,
+    run_root: Option<PathBuf>,
+    log_root: Option<PathBuf>,
+    repos_root: Option<PathBuf>,
+    context_root: Option<PathBuf>,
+}
+
+/// `flowd-xdg-default-paths`: the system tree is used only by the protected
+/// profile. A config that declares `profile: protected` is that opt-in, and
+/// names why; every root it leaves unset resolves to
+/// [`forge_core::config::FlowdLayout::system`] instead of the same-user
+/// default. Any other config keeps the XDG defaults serde already filled in,
+/// and is refused by name when it leaves a root unset and there is no user
+/// layout to default it from.
+fn apply_unset_root_defaults(
+    config: &mut FlowdConfig,
+    text: &str,
+    user_layout_available: bool,
+) -> Result<(), String> {
+    let written: WrittenRoots = serde_saphyr::from_str(text).unwrap_or_default();
+    if config.profile != Some(forge_flowd_protocol::InstallProfile::Protected) {
+        let all_written = written.socket.is_some()
+            && written.cache_root.is_some()
+            && written.run_root.is_some()
+            && written.log_root.is_some()
+            && written.repos_root.is_some()
+            && written.context_root.is_some()
+            && config.durable_root.is_some();
+        if !all_written && !user_layout_available {
+            return Err(forge_core::config::NO_USER_LAYOUT_REFUSAL.to_string());
+        }
+        return Ok(());
+    }
+    let system = forge_core::config::FlowdLayout::system();
+    if written.socket.is_none() {
+        config.socket = system.socket;
+    }
+    if written.cache_root.is_none() {
+        config.cache_root = system.cache_root;
+    }
+    if written.run_root.is_none() {
+        config.run_root = system.run_root;
+    }
+    if written.log_root.is_none() {
+        config.log_root = system.log_root;
+    }
+    if written.repos_root.is_none() {
+        config.repos_root = system.repos_root;
+    }
+    if written.context_root.is_none() {
+        config.context_root = system.context_root;
+    }
+    if config.durable_root.is_none() {
+        config.durable_root = Some(system.durable_root);
+    }
+    Ok(())
 }
 
 /// Current unix time in seconds.
@@ -1064,13 +1162,82 @@ gate:
         dir
     }
 
+    /// `flowd-xdg-default-paths`: a config that names no path resolves every
+    /// root to the same-user layout, never the system tree.
+    #[test]
+    fn an_empty_config_defaults_every_root_to_the_same_user_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "{}\n").unwrap();
+        let config = load_flowd_config(&path).unwrap();
+        let Some(user) = forge_core::config::FlowdLayout::user_from_process() else {
+            panic!("the test environment has an absolute HOME");
+        };
+        assert_eq!(config.socket, user.socket);
+        assert_eq!(config.cache_root, user.cache_root);
+        assert_eq!(config.run_root, user.run_root);
+        assert_eq!(config.log_root, user.log_root);
+        assert_eq!(config.repos_root, user.repos_root);
+        assert_eq!(config.context_root, user.context_root);
+        assert_eq!(config.durable_root, None);
+        let system = forge_core::config::FlowdLayout::system();
+        assert_ne!(config.socket, system.socket);
+        assert_ne!(config.run_root, system.run_root);
+    }
+
+    /// With no `HOME` or XDG directory, a config that leaves any root unset
+    /// is refused by name — never quietly handed the system tree. A config
+    /// that writes every root, or declares `profile: protected`, still loads.
+    #[test]
+    fn no_user_layout_refuses_an_unset_root_by_name() {
+        let text = "socket: /srv/f.sock\n";
+        let mut config: FlowdConfig = serde_saphyr::from_str(text).unwrap();
+        let why = apply_unset_root_defaults(&mut config, text, false).unwrap_err();
+        assert!(why.contains("no HOME or XDG directories"), "{why}");
+        assert!(why.contains("--config"), "{why}");
+
+        let full = "socket: /s/f.sock\ncache_root: /s/c\nrun_root: /s/r/runs\nlog_root: /s/l\n\
+                    repos_root: /s/repos\ncontext_root: /s/ctx\ndurable_root: /s/d\n";
+        let mut config: FlowdConfig = serde_saphyr::from_str(full).unwrap();
+        assert_eq!(apply_unset_root_defaults(&mut config, full, false), Ok(()));
+
+        let protected = "profile: protected\n";
+        let mut config: FlowdConfig = serde_saphyr::from_str(protected).unwrap();
+        assert_eq!(
+            apply_unset_root_defaults(&mut config, protected, false),
+            Ok(())
+        );
+        assert_eq!(
+            config.socket,
+            forge_core::config::FlowdLayout::system().socket
+        );
+    }
+
+    /// The system tree is reached only by `profile: protected`, and only for
+    /// roots the config left unset.
+    #[test]
+    fn a_protected_config_fills_its_unset_roots_from_the_system_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "profile: protected\ncache_root: /srv/cache\n").unwrap();
+        let config = load_flowd_config(&path).unwrap();
+        let system = forge_core::config::FlowdLayout::system();
+        assert_eq!(config.socket, system.socket);
+        assert_eq!(config.run_root, system.run_root);
+        assert_eq!(config.log_root, system.log_root);
+        assert_eq!(config.repos_root, system.repos_root);
+        assert_eq!(config.context_root, system.context_root);
+        assert_eq!(config.durable_root, Some(system.durable_root));
+        assert_eq!(config.cache_root, PathBuf::from("/srv/cache"));
+    }
+
     #[test]
     fn the_context_keys_live_in_the_control_plane_block_and_the_root_has_a_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "{}\n").unwrap();
         let config = load_flowd_config(&path).unwrap();
-        assert_eq!(config.context_root, PathBuf::from("/var/lib/flowd/context"));
+        assert_eq!(config.context_root, default_layout().unwrap().context_root);
         assert_eq!(config.control_plane.context_max_namespaces, 16);
         std::fs::write(
             &path,

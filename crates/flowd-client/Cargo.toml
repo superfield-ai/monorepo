@@ -1,6 +1,6 @@
 [package]
 name = "forge-flowd-client"
-version = "0.2.1"
+version = "0.6.0"
 edition = "2021"
 
 [lib]
@@ -8,6 +8,8 @@ name = "forge_flowd_client"
 path = "src/lib.rs"
 
 [dependencies]
+# `uds-path-length-independent`: every Unix socket bind and connect.
+forge-uds = { path = "../uds" }
 forge-flowd-protocol = { path = "../flowd-protocol" }
 forge-flowd-proto-grpc = { path = "../flowd-proto-grpc" }
 tonic = { version = "0.12", features = ["tls"] }

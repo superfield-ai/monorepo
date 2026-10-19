@@ -1,0 +1,19 @@
+# Tests allowed to skip at run time in CI, with the reason (`ci-report-counts-skips`).
+# A test that calls forge_test_skip::skipping! in a CI run and is not listed
+# here fails the gate, by name, in ci/skips.sh. Never silently gone.
+# The name is the one the skip records: <crate>::<libtest test name>.
+# test<TAB>reason
+records::a_skipping_test	the fixture a_skip_in_a_real_test_run_lands_in_the_log_by_name runs; it always skips, on purpose
+# Declared 2026-10-19 from the first gated CI run; ci-skipped-tests-run-in-ci makes them run.
+forge_agent::tests::timed_out_docker_vendor_stops_its_container_before_returning	in the CI container: Docker timeout integration: forge-agent-opencode:latest is not installed
+forge_core::cache_budget::tests::a_failed_removal_keeps_the_marker_so_the_partition_stays_listed	in the CI container: root removes any file, so nothing here is unremovable
+forge_core::cache_budget::tests::the_budget_refusal_names_what_it_could_not_remove	in the CI container: root removes any file, so nothing here is unremovable
+forge_flowd::server::docker_api_tests::a_docker_api_job_reaches_docker_only_through_its_proxy	in the CI container: no docker, or no alpine:3 / docker:27-cli, on this host
+forge_flowd::server::docker_api_tests::a_job_with_no_egress_fetches_pinned_content_from_the_run_registry	in the CI container: no docker, or no alpine:3 / docker:27-cli, on this host
+forge_flowd::server::docker_api_tests::a_killed_docker_api_job_leaves_nothing_behind	in the CI container: no docker, or no alpine:3 / docker:27-cli, on this host
+forge_flowd::server::docker_api_tests::a_tampered_layer_never_reaches_the_job	in the CI container: no docker, or no alpine:3 / docker:27-cli, on this host
+forge_flowd::spawn::tests::git_works_against_a_linked_worktree_inside_the_step	in the CI container: rust:1.97 is not installed
+network_egress_self_provisioning::a_confined_container_reaches_only_its_own_proxy_and_dns	in the CI container: curlimages/curl:8.17.0 not present locally
+network_egress_self_provisioning::fresh_host_self_provisions_and_enforces_the_allowlist	in the CI container: curlimages/curl:8.17.0 not present locally
+network_egress_self_provisioning::kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works	in the CI container: curlimages/curl:8.17.0 not present locally
+workctl::tests::agent_container_recovery_refuses_live_owner_and_removes_dead_owner	in the CI container: Docker recovery integration: forge-agent-opencode:latest is not installed

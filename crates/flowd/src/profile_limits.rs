@@ -328,17 +328,17 @@ impl RuntimeCapabilities {
             }
             _ => false,
         };
+        let backing_detail = if backing_fs.trim().is_empty() {
+            "backing filesystem unavailable (Docker did not report Backing Filesystem)".to_string()
+        } else {
+            format!("backing filesystem {}", backing_fs.trim())
+        };
         RuntimeCapabilities {
             pids_limit,
             storage_quota,
             detail: format!(
-                "docker driver {driver}, cgroup v{}, backing fs {}",
+                "docker driver {driver}, cgroup v{}, {backing_detail}",
                 cgroup_version.trim(),
-                if backing_fs.trim().is_empty() {
-                    "?"
-                } else {
-                    backing_fs.trim()
-                }
             ),
         }
     }
@@ -414,6 +414,19 @@ pub fn admit(
     name: &str,
     capabilities: &RuntimeCapabilities,
 ) -> Result<ExecutionProfile, String> {
+    admit_with_consumers(profiles, name, capabilities, &[])
+}
+
+/// Admission with the configured project names that consume `name`.  The
+/// names make a startup diagnostic actionable without implying that every CI
+/// run on the node is refused: only requests that explicitly select this
+/// profile are affected.
+pub fn admit_with_consumers(
+    profiles: &ExecutionProfiles,
+    name: &str,
+    capabilities: &RuntimeCapabilities,
+    consumers: &[String],
+) -> Result<ExecutionProfile, String> {
     let Some(profile) = profiles.get(name) else {
         return Err(format!(
             "execution profile {name} is not configured (known: {}); there is no implicit \
@@ -429,12 +442,20 @@ pub fn admit(
         unenforceable.push(format!("workspace_bytes={}", profile.workspace_bytes));
     }
     if !unenforceable.is_empty() {
+        let consumers = if consumers.is_empty() {
+            String::new()
+        } else {
+            format!("; configured consumers: {}", consumers.join(", "))
+        };
         return Err(format!(
-            "execution profile {name} refused: this runtime cannot enforce its hard limit(s) \
-             {} ({}); configure a separately named weaker developer profile instead of \
-             running {name} under weaker limits",
+            "execution profile {name} is unavailable on this host: hard limit(s) {} \
+             cannot be enforced ({}){}. Only runs that explicitly name {name} are affected; \
+             runs that do not name this profile are unaffected. Configure a separately named \
+             weaker developer profile under `execution_profiles:` in config.yaml (and select \
+             it explicitly) instead of running {name} under weaker limits",
             unenforceable.join(", "),
-            capabilities.detail
+            capabilities.detail,
+            consumers
         ));
     }
     Ok(profile.clone())

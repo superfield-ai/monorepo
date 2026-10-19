@@ -243,6 +243,7 @@
             flow: flow.to_string(),
             forge: "true".to_string(),
             merge: false,
+            override_checklist: Vec::new(),
             worktree: false,
             allow_unsandboxed: true,
             max_steps,

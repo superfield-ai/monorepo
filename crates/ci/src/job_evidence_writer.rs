@@ -72,11 +72,14 @@ pub fn write_job_evidence_result(
             conclusion,
             tests_collected: 0,
             tests_executed: 0,
+            tests_skipped: 0,
             recorded_at: finished_at,
             receipt: None,
             selection: Vec::new(),
             profile: None,
             job_evidence: Some(evidence),
+            sandbox: None,
+            prefetch: None,
         },
     )?;
     Ok(true)

@@ -1,16 +1,76 @@
 use crate::*;
-use std::{env, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 fn default_worktree_path(feature_id: &str) -> Option<PathBuf> {
-    let home = env::var_os("HOME")?;
     let repo_root = forge_git::git_repo_root()?;
     let repo_name = std::path::Path::new(&repo_root).file_name()?;
-    let path = PathBuf::from(home)
-        .join("tmp/superfield-worktrees")
+    let path = forge_core::build_cleanup::default_worktrees_root()?
         .join(repo_name)
         .join(format!("wt-{}", feature_id));
     fs::create_dir_all(path.parent()?).ok()?;
     Some(path)
+}
+
+/// `forgectl-ci-cancel-command`: a stopped `run-ci` client says its run keeps
+/// going. flowd keeps the step running after its submitter dies
+/// (`ci-run-outlives-submitter`), so stopping the client is not cancelling
+/// the run. No signal handler here is ours: tokio's signal driver (its
+/// registry's handler only writes to a self-pipe) wakes a watcher thread,
+/// which prints the line on an ordinary thread and exits `128 + signal`.
+fn say_run_keeps_going_when_stopped(handle: &str) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+    else {
+        return;
+    };
+    let kinds = [
+        (SignalKind::interrupt(), 2),
+        (SignalKind::terminate(), 15),
+        (SignalKind::hangup(), 1),
+    ];
+    // Registered here, on the calling thread, before run-ci submits anything:
+    // a signal that lands from now on is caught, never the default action.
+    let streams: Vec<_> = {
+        let _guard = runtime.enter();
+        kinds
+            .iter()
+            .filter_map(|(kind, number)| signal(*kind).ok().map(|s| (s, *number)))
+            .collect()
+    };
+    let message = format!(
+        "run-ci: client stopped without cancelling; CI run {handle} keeps going in flowd \
+         and holds its slot until it ends. Cancel it with: forgectl ci cancel {handle}"
+    );
+    std::thread::spawn(move || {
+        let number = runtime.block_on(async move {
+            let waits = streams.into_iter().map(|(mut s, number)| {
+                Box::pin(async move {
+                    s.recv().await;
+                    number
+                })
+            });
+            futures_select_first(waits.collect()).await
+        });
+        eprintln!("{message}");
+        std::process::exit(128 + number);
+    });
+}
+
+/// The first of `futures` to finish.
+async fn futures_select_first<F: std::future::Future<Output = i32> + Unpin>(
+    mut futures: Vec<F>,
+) -> i32 {
+    std::future::poll_fn(move |cx| {
+        for f in futures.iter_mut() {
+            if let std::task::Poll::Ready(n) = std::pin::Pin::new(f).poll(cx) {
+                return std::task::Poll::Ready(n);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 pub(super) fn supports(command: &Commands) -> bool {
@@ -49,6 +109,11 @@ pub(super) fn execute(
         Commands::SyncBranch { id } => match forge_workflow::sync_branch(db, &id) {
             Ok(msg) => {
                 println!("{}", msg);
+                // `ci-run-outlives-submitter`: a verdict flowd recorded for
+                // this branch head after its submitter died is adopted here.
+                if let Some(note) = forge_workflow::adopt_ledger_verdict(db, &id).message {
+                    println!("{}", note);
+                }
                 CommandOutcome::changed()
             }
             Err(e) => {
@@ -57,16 +122,24 @@ pub(super) fn execute(
             }
         },
 
-        Commands::RunCi { id } => match forge_workflow::run_ci(db, &id) {
-            Ok(msg) => {
-                println!("{}", msg);
-                CommandOutcome::changed()
+        Commands::RunCi { id } => {
+            // `forgectl-ci-cancel-command`: the run id comes first, so a
+            // caller can cancel what it started, and a client stopped
+            // without cancelling says the run keeps going.
+            let handle = forge_ci::exec::run_handle();
+            println!("run-ci {id}: run id {handle} (cancel with: forgectl ci cancel {handle})");
+            say_run_keeps_going_when_stopped(&handle);
+            match forge_workflow::run_ci(db, &id) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    CommandOutcome::changed()
+                }
+                Err(e) => {
+                    println!("Error: {}", e);
+                    CommandOutcome::failed()
+                }
             }
-            Err(e) => {
-                println!("Error: {}", e);
-                CommandOutcome::failed()
-            }
-        },
+        }
 
         Commands::SyncReview { id } => match forge_workflow::sync_review(db, &id) {
             Ok(msg) => {
@@ -277,6 +350,11 @@ pub(super) fn execute(
                             && forge_git::git_worktree_remove(path)
                         {
                             println!("Removed worktree for {} ({})", fid, path);
+                            // A merge that kept this worktree dirty deferred
+                            // the branch delete; finish it now it is clean.
+                            if forge_git::git_branch_exists(branch) {
+                                let _ = forge_git::git_branch_delete_freeing_worktree(branch);
+                            }
                             cleaned += 1;
                         }
                     }
@@ -287,6 +365,7 @@ pub(super) fn execute(
             }
             forge_git::git_worktree_prune();
             println!("Cleaned {} worktrees", cleaned);
+            super::completion::sweep_worktree_targets();
             CommandOutcome::ok()
         }
 
