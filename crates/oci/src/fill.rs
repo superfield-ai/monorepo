@@ -135,6 +135,45 @@ pub fn fill(store: &Store, pin: &Upstream, platform: &str) -> Result<Filled, Str
     Ok(done)
 }
 
+/// Whether `store` holds everything [`fill`] would fetch for `digest` on
+/// `platform`: each manifest verified, and every blob they name present. A
+/// fill still running, or one that failed part way, leaves this `false`, so
+/// a caller can refuse a partial image rather than serve one.
+pub fn stocked(store: &Store, digest: &Digest, platform: &str) -> bool {
+    let mut manifests = vec![digest.clone()];
+    while let Some(d) = manifests.pop() {
+        let Ok(bytes) = store.read_verified(&d) else {
+            return false;
+        };
+        match Manifest::parse(&bytes) {
+            Ok(Manifest::Index { children, .. }) => {
+                let mine: Vec<Digest> = children
+                    .iter()
+                    .filter(|c| c.platform.as_deref() == Some(platform))
+                    .map(|c| c.digest.clone())
+                    .collect();
+                if mine.is_empty() {
+                    return false;
+                }
+                let attestations = children
+                    .iter()
+                    .filter(|c| c.attests.as_ref().is_some_and(|a| mine.contains(a)))
+                    .map(|c| c.digest.clone())
+                    .collect::<Vec<_>>();
+                manifests.extend(mine);
+                manifests.extend(attestations);
+            }
+            Ok(Manifest::Image { blobs, .. }) => {
+                if !blobs.iter().all(|b| store.has(b)) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn store_staging(store: &Store) -> Result<PathBuf, String> {
     let dir = store
         .path_of(&Digest::of(b""))
@@ -296,7 +335,7 @@ mod tests {
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || serve(listener, Arc::new(Registry { store, access })));
+        std::thread::spawn(move || serve(listener, Arc::new(Registry::new(store, access))));
         Upstreamed {
             upstream_root: root,
             base,
@@ -312,12 +351,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&local);
         let store = Store::new(&local);
         let pin = Upstream::parse(&format!("{}/library/postgres@{}", up.base, up.index)).unwrap();
+        assert!(!stocked(&store, &up.index, "linux/amd64"));
         let first = fill(&store, &pin, "linux/amd64").unwrap();
         assert_eq!(first.fetched, 4, "index, amd64 manifest, config, layer");
         assert!(store.has(&up.layer));
         assert!(!store.has(&Digest::of(b"arm layer, never fetched")));
+        assert!(stocked(&store, &up.index, "linux/amd64"));
+        assert!(
+            !stocked(&store, &up.index, "linux/arm64"),
+            "the arm64 layer was never fetched"
+        );
         let again = fill(&store, &pin, "linux/amd64").unwrap();
         assert_eq!(again.fetched, 0, "{again:?}");
+        // A fill that stopped after the manifests, before the layer.
+        std::fs::remove_file(store.path_of(&up.layer)).unwrap();
+        assert!(store.has(&up.index));
+        assert!(!stocked(&store, &up.index, "linux/amd64"));
         let _ = std::fs::remove_dir_all(&local);
         let _ = std::fs::remove_dir_all(&up.upstream_root);
     }
@@ -355,7 +404,7 @@ mod tests {
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        std::thread::spawn(move || serve(listener, Arc::new(Registry { store: up, access })));
+        std::thread::spawn(move || serve(listener, Arc::new(Registry::new(up, access))));
 
         let local = std::env::temp_dir().join(format!("forge-oci-fill-att-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&local);

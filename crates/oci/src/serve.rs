@@ -15,11 +15,27 @@ use crate::digest::Digest;
 use crate::store::{Store, StoreError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub struct Registry {
     pub store: Store,
-    pub access: Access,
+    /// Replaced whole as pins finish stocking (`oci-fill-off-the-startup-path`):
+    /// a listener bound before its fill serves `404` until then.
+    access: RwLock<Access>,
+}
+
+impl Registry {
+    pub fn new(store: Store, access: Access) -> Registry {
+        Registry {
+            store,
+            access: RwLock::new(access),
+        }
+    }
+
+    /// Serve `access` from the next request on.
+    pub fn set_access(&self, access: Access) {
+        *self.access.write().unwrap_or_else(|e| e.into_inner()) = access;
+    }
 }
 
 /// Serve on `listener` until the process ends. Each connection gets a
@@ -76,13 +92,14 @@ pub fn answer(registry: &Registry, method: &str, path: &str) -> Answer {
     let Some(digest) = Digest::parse(reference) else {
         return Answer::Status(404, "pull by digest");
     };
+    let access = registry.access.read().unwrap_or_else(|e| e.into_inner());
     let reachable_type = match kind {
-        "manifests" => registry.access.manifest(repo, &digest).map(str::to_string),
-        _ => registry
-            .access
+        "manifests" => access.manifest(repo, &digest).map(str::to_string),
+        _ => access
             .blob(repo, &digest)
             .then(|| "application/octet-stream".to_string()),
     };
+    drop(access);
     let Some(content_type) = reachable_type else {
         return Answer::Status(404, "not found");
     };
@@ -225,7 +242,7 @@ mod tests {
         );
         Fixture {
             root,
-            registry: Registry { store, access },
+            registry: Registry::new(store, access),
             index: xd,
             image: id,
             layer: ld,

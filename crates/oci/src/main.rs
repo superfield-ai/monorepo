@@ -42,7 +42,7 @@ fn main() {
     let listener = std::net::TcpListener::bind(&listen)
         .unwrap_or_else(|e| fail(&format!("cannot listen on {listen}: {e}")));
     eprintln!("forge-oci-serve: serving {} pin(s) on {listen}", pins.len());
-    serve(listener, Arc::new(Registry { store, access }));
+    serve(listener, Arc::new(Registry::new(store, access)));
 }
 
 fn fail(why: &str) -> ! {

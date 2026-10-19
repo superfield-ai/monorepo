@@ -104,12 +104,19 @@ oci_registry:
 
 - A value must be pinned by digest. A tag is refused at config load, by
   name, as `docker_api.images` already does.
-- flowd fills the store from the host, which has egress, when it loads the
+- flowd fills the store from the host, which has egress, after it loads the
   config: it fetches each manifest by its pinned digest. For an index it
   fetches the child manifest for the node's own platform (`linux/amd64`
   here) and, for each manifest, every blob it names. It verifies each
   against its digest before the file moves into the store. A fetch that fails leaves nothing in the store
   and is reported at startup and in `peer-status`.
+- The fill runs on a thread of its own, after the host listener is bound
+  and without holding flowd's socket closed (`oci-fill-off-the-startup-path`:
+  a first start with two monorepo pins once took 37.8 s). flowd's log gets
+  one `oci registry:` line per pin as its fill ends. Until a pin is held in
+  full, every endpoint answers `404` for it, and a run whose
+  `ci.oci_registry.images` names it is refused by name (`the node registry
+  has not stocked <name> yet`) rather than served a partial image.
 - Until `oci-registry-sync-command` lands, the fill runs only at flowd's
   start, so a new pin needs a restart.
 - The committed `.forgectl.yaml` may list the images a project needs

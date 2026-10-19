@@ -1145,9 +1145,11 @@ fn resolve_run_step_for(
     };
     // `ci-node-oci-registry`: images the project needs from the node
     // registry, refused by name before a proxy, network or container exists.
-    if let Err(reason) =
-        crate::oci_registry::check_project_images(grants.oci_registry.as_ref(), &sandbox.oci_images)
-    {
+    if let Err(reason) = crate::oci_registry::check_project_images(
+        grants.oci_registry.as_ref(),
+        &forge_oci::Store::new(&crate::oci_registry::store_root(&roots.cache_root)),
+        &sandbox.oci_images,
+    ) {
         let _ = std::fs::remove_dir_all(&run_dir);
         return RunStepResponse::Refused {
             reason: format!("step '{}' {reason}", request.step_id),
@@ -1170,9 +1172,10 @@ fn resolve_run_step_for(
                 egress_granted: granted.network(),
                 engine: crate::docker_api::engine::Engine::from_env(),
                 registry: grants.oci_registry.as_ref().map(|r| {
+                    let store = crate::oci_registry::store_root(&roots.cache_root);
                     crate::docker_api::wiring::RegistrySetup {
-                        store: crate::oci_registry::store_root(&roots.cache_root),
-                        pins: r.pins(),
+                        pins: r.stocked_pins(&forge_oci::Store::new(&store)),
+                        store,
                         server: r.server.clone(),
                     }
                 }),
