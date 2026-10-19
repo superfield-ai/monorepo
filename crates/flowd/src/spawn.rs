@@ -375,6 +375,38 @@ fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
     Some(total.unwrap_or(0).saturating_add(value?))
 }
 
+/// Where [`with_extra_env`] writes its `--env-file`s: `<run_root>/env`,
+/// pinned once by `main.rs` (`ctl-unprivileged-by-default`). The file holds
+/// resolved step values, so it lives in flowd's own private tree, never the
+/// shared temp folder, and startup reconciliation empties it with the rest of
+/// `run_root`.
+static ENV_FILE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Pin the env-file directory to `<run_root>/env`. Idempotent: a second call
+/// keeps the first value.
+pub fn install_env_file_dir(run_root: &Path) {
+    let _ = ENV_FILE_DIR.set(run_root.join("env"));
+}
+
+/// The env-file directory: the pinned one, else (a library caller that never
+/// pinned it) the same-user layout's `run_root/env`. With neither there is
+/// nowhere private to write, and the step is refused by name.
+fn env_file_dir() -> Result<std::path::PathBuf, String> {
+    let dir = match ENV_FILE_DIR.get() {
+        Some(dir) => dir.clone(),
+        None => forge_core::config::FlowdLayout::user_from_process_or_refuse()
+            .map(|layout| layout.run_root.join("env"))?,
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create env file directory {}: {e}", dir.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
 /// `sandbox.env` forwards the *host's* (flowd's own) value for a name at
 /// `docker run` time — the same mechanism `docker_argv` already documents.
 /// `request.env` are literal values the caller already resolved (`step.env`
@@ -391,7 +423,7 @@ fn with_extra_env(
     let mut with_env = sandbox.clone();
     let mut env_file = tempfile::Builder::new()
         .prefix("flowd-env-")
-        .tempfile()
+        .tempfile_in(env_file_dir()?)
         .map_err(|e| format!("cannot create env file: {}", e))?;
     for (key, value) in env {
         use std::io::Write;
@@ -582,6 +614,45 @@ pub fn remove_container(container_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ctl-unprivileged-by-default`: a step's env file holds resolved
+    /// values, so it is written in flowd's own private run tree, never the
+    /// shared temp folder. Found by the unprivileged strace smoke test.
+    #[test]
+    fn a_step_env_file_lives_under_run_root_never_the_temp_folder() {
+        let sandbox = forge_core::SandboxConfig {
+            image: "alpine:3".into(),
+            ..Default::default()
+        };
+        let env = vec![("TOKEN".to_string(), "v".to_string())];
+        let (with_env, file) = with_extra_env(&sandbox, &env).unwrap();
+        let file = file.expect("a non-empty env writes a file");
+        let run_root = forge_core::config::FlowdLayout::user_from_process()
+            .unwrap()
+            .run_root;
+        assert!(
+            file.path().starts_with(run_root.join("env")),
+            "{}",
+            file.path().display()
+        );
+        assert!(
+            !file
+                .path()
+                .starts_with(std::env::temp_dir().join("flowd-env-")),
+            "{}",
+            file.path().display()
+        );
+        let dir_mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(run_root.join("env"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(dir_mode & 0o777, 0o700);
+        let path = file.path().display().to_string();
+        assert!(with_env
+            .docker_args
+            .ends_with(&["--env-file".to_string(), path]));
+    }
 
     fn docker_available() -> bool {
         Command::new("docker")

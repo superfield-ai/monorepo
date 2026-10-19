@@ -64,6 +64,14 @@ flowd adopts the same shape:
   refusal — unchanged in wording, since "flowd could not be reached, even
   after trying to start it" is still exactly the operator-actionable
   refusal §4 specifies.
+- **A spawned daemon never dies silently** (`flowd-lazy-spawn-dies-silently`).
+  Its stdout and stderr are appended to `<socket>.spawn.log`, beside the
+  socket and its `.lock`, under one header line per spawn. The poll also
+  watches the child: a daemon that exits before its socket answers is
+  reported at once with its exit status and the tail of that log. The
+  client appends that note to the fixed refusal, and names the log after
+  a protocol error from a daemon it started. A lost exchange is an
+  interrupted run in `sync-all`, never a recorded CI failure.
 - **The daemon self-exits when idle.** `crates/flowd`'s serve loop tracks
   the timestamp of the last request it handled (or its own startup time,
   if none yet). A configurable idle window (`daemon.md` §5's

@@ -158,6 +158,12 @@ enum DispatchOutcome {
     /// Retrying this identically will not help without an operator: a
     /// missing capability grant, or the forge refusing a merge outright.
     Permanent(String),
+    /// `forgectl merge-feature` exited non-zero with its own refusal: a gate
+    /// the forge holds shut. Handled like `Permanent`, but parked as
+    /// `ParkReason::MergeRefused` whatever the refusal text happens to
+    /// contain, since that text quotes commit lists and other noise a text
+    /// classifier can misread.
+    MergeRefused(String),
     /// Selected optimistically, but a live claim from someone else showed up
     /// on reload — not this feature's fault, and not this run's to report;
     /// just skip it this cycle.
@@ -406,7 +412,49 @@ fn attempt_merge(cfg: &DispatchConfig, db_path: &Path, feature_id: &str) -> Resu
     match merge_feature(&cfg.forge, db_path, feature_id) {
         Ok(_) => Ok(()),
         Err(e) if e.starts_with("could not run ") => Err(DispatchOutcome::Transient(e)),
+        Err(e) if e.starts_with(&format!("exit {}:", forge_core::exit::EXIT_CAPABILITY)) => {
+            Err(DispatchOutcome::Permanent(e))
+        }
+        Err(e) if is_behind_trunk_refusal(&e) => Err(resync_behind_trunk(cfg, db_path, feature_id, &e)),
+        Err(e) if e.starts_with("exit ") => Err(DispatchOutcome::MergeRefused(e)),
         Err(e) => Err(DispatchOutcome::Permanent(e)),
+    }
+}
+
+/// Whether a `merge-feature` refusal says the branch, or its green verdict,
+/// does not contain trunk. That is the one refusal this harness can clear
+/// itself: merge trunk into the branch and re-sync.
+fn is_behind_trunk_refusal(refusal: &str) -> bool {
+    ["verdict-behind-trunk", "branch-behind", "does not contain trunk"]
+        .iter()
+        .any(|needle| refusal.contains(needle))
+}
+
+/// The trunk-merge-and-resync path for a behind-trunk merge refusal:
+/// `forge_sync` merges trunk into the branch (`workctl-merges-trunk-before-sync`)
+/// and has the forge observe it again, which reruns CI on the new head. The
+/// next cycle retries the merge. Not a park: nothing is wrong that waiting
+/// would fix, and nothing an operator has to do.
+fn resync_behind_trunk(cfg: &DispatchConfig, db_path: &Path, feature_id: &str, refusal: &str) -> DispatchOutcome {
+    println!("[run] {} is behind trunk; merging trunk and re-syncing before the next merge", feature_id);
+    let mut db = match Database::load(db_path) {
+        Ok(db) => db,
+        Err(e) => return DispatchOutcome::Transient(format!("could not load the plan to re-sync: {}", e)),
+    };
+    let before = progress_of(&db, feature_id);
+    if !forge_sync(&mut db, db_path, &cfg.forge, feature_id).succeeded() {
+        return DispatchOutcome::Transient(format!(
+            "{} could not be re-synced after a behind-trunk merge refusal",
+            feature_id
+        ));
+    }
+    if progress_of(&db, feature_id) != before {
+        DispatchOutcome::Progressed
+    } else {
+        DispatchOutcome::NoProgress(format!(
+            "merge refused behind trunk, and merging trunk and re-syncing changed nothing: {}",
+            refusal
+        ))
     }
 }
 
@@ -656,7 +704,10 @@ fn classify_refusal(reason: &str) -> ParkReason {
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
     // Vendor exhaustion first: its message names the vendor *policy*, which
     // must not read as a flowd policy denial.
-    if has(&["quota", "rate limit", "rate-limit", "429", "exhausted the vendor", "vendor exhausted"]) {
+    // `429` only as a word of its own: refusals quote commit lists, and a
+    // short sha such as `57429d3` must not read as an HTTP status.
+    let status_429 = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "429");
+    if status_429 || has(&["quota", "rate limit", "rate-limit", "exhausted the vendor", "vendor exhausted"]) {
         ParkReason::VendorExhausted
     } else if lower.contains(&capability_exit) || has(&["capabilit", "policy", "denied", "not granted", "no grant"]) {
         ParkReason::PolicyDenied
@@ -714,7 +765,7 @@ fn refusal_fingerprint(feature: Option<&Feature>, reason: ParkReason, detail: &s
             let rev = feature.map(spec_revision).unwrap_or_default();
             parking_store::fingerprint(&[id, reason.as_str(), &rev])
         }
-        ParkReason::Spin | ParkReason::Unknown => {
+        ParkReason::Spin | ParkReason::MergeRefused | ParkReason::Unknown => {
             let rev = feature.map(inputs_revision).unwrap_or_default();
             parking_store::fingerprint(&[id, reason.as_str(), &rev])
         }
@@ -838,10 +889,11 @@ fn parking_trigger(
     Some((record, trigger))
 }
 
-/// One eligible candidate: the primary pick from `select_next`, widened with
-/// `select_batch` when that primary is excluded by this run's own
-/// backoff/needs-operator bookkeeping — bookkeeping `select_next` itself
-/// knows nothing about, since it is local to this process.
+/// One eligible candidate: the first feature in the plan's pick order that
+/// this run's own parking, backoff and needs-operator bookkeeping admits.
+/// That bookkeeping is local to this process, so `select_next` cannot know
+/// about it. A parked feature that is not yet due is skipped, and the next
+/// ready feature runs in the same cycle instead of the loop idling.
 fn pick_candidate(
     db: &Database,
     caller: &str,
@@ -872,7 +924,7 @@ fn pick_candidate(
         // free) but stays out of *this loop's own* selection until its
         // cooldown elapses — the durable analogue of `retry_state` above,
         // and the reason it is checked the same way, as one more exclusion
-        // on top of what `select_next`/`select_batch` already offered.
+        // on top of what `ready_ordered` already offered.
         let record = execs.get(id).ok().flatten();
         let past_cooldown = record
             .as_ref()
@@ -887,17 +939,11 @@ fn pick_candidate(
             .is_some_and(|rt| rt.is_live_elsewhere());
         past_backoff && past_cooldown && !live_elsewhere
     };
-    if let Some(id) = db.select_next(Some(caller), now) {
-        if eligible(&id) {
-            return Some(id);
-        }
-    }
-    // A small width: this is only reached to route around this run's own
-    // exclusions, not to replicate `select_batch`'s speculative-parallelism
-    // job (that stays `loop --parallel`'s).
-    db.select_batch(Some(caller), now, 8)
-        .into_iter()
-        .find(|id| eligible(id))
+    // The whole pick order, not `select_batch`: its speculative slots drop
+    // blind and same-group candidates, so a second ready feature can be
+    // missing from it. `ready_ordered`'s head is `select_next`, so the first
+    // eligible entry is the same pick whenever the primary is eligible.
+    db.ready_ordered(Some(caller), now).into_iter().find(|id| eligible(id))
 }
 
 /// Drive `db_path`'s plan continuously: WAIT on no ready work instead of
@@ -1234,7 +1280,14 @@ fn run_continuous(
                     });
                 }
             }
-            TimeoutOutcome::Done(DispatchOutcome::Permanent(reason)) => {
+            TimeoutOutcome::Done(
+                refused @ (DispatchOutcome::Permanent(_) | DispatchOutcome::MergeRefused(_)),
+            ) => {
+                let (kind, reason) = match refused {
+                    DispatchOutcome::MergeRefused(reason) => (ParkReason::MergeRefused, reason),
+                    DispatchOutcome::Permanent(reason) => (classify_refusal(&reason), reason),
+                    _ => unreachable!("matched as a refusal above"),
+                };
                 retry_state.remove(&feature_id);
                 no_progress.remove(&feature_id);
                 on_event(&ContinuousEvent::NeedsOperator {
@@ -1242,14 +1295,7 @@ fn run_continuous(
                     reason: reason.clone(),
                 });
                 needs_operator.insert(feature_id.clone(), reason.clone());
-                park_feature(
-                    &park_ctx,
-                    &feature_id,
-                    classify_refusal(&reason),
-                    &reason,
-                    now_secs(),
-                    &mut on_event,
-                );
+                park_feature(&park_ctx, &feature_id, kind, &reason, now_secs(), &mut on_event);
                 abandon_execution(db_path, &execution_store, &feature_id, now_secs(), cfg.cooldown.as_secs());
             }
         }

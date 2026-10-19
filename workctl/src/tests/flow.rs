@@ -782,6 +782,7 @@ steps:
             max_steps: 10,
             cwd: None,
             target: None,
+            context: None,
         }
     }
 
@@ -1363,6 +1364,7 @@ steps:
         let ctx = PromptContext {
             feature: &f,
             blockers: Vec::new(),
+            trunk_conflict: Vec::new(),
         };
         let out = interpolate_feature(
             "Work on {{feature.id}} (risk {{feature.risk}}) on branch {{feature.branch}}.\n\
@@ -1391,6 +1393,7 @@ steps:
         let ctx = PromptContext {
             feature: &f,
             blockers: vec!["checks-not-green", "branch-behind"],
+            trunk_conflict: Vec::new(),
         };
 
         let out = interpolate_feature(
@@ -1414,6 +1417,7 @@ steps:
         let ctx = PromptContext {
             feature: &f,
             blockers: Vec::new(),
+            trunk_conflict: Vec::new(),
         };
         let out = interpolate_feature("{{feature.blockers}}", Some(&ctx)).unwrap();
         assert!(out.contains("ready to merge"), "got: {}", out);
@@ -1428,6 +1432,7 @@ steps:
         let ctx = PromptContext {
             feature: &f,
             blockers: Vec::new(),
+            trunk_conflict: Vec::new(),
         };
         let out = interpolate_feature("{{feature.ci_output}}", Some(&ctx)).unwrap();
         assert_eq!(out, "(CI has not run yet)");
@@ -1439,6 +1444,7 @@ steps:
         let ctx = PromptContext {
             feature: &f,
             blockers: Vec::new(),
+            trunk_conflict: Vec::new(),
         };
         let out = interpolate_feature("{{feature.criteria}}", Some(&ctx)).unwrap();
         assert_eq!(out, "- login works\n- logout works");
@@ -1469,6 +1475,7 @@ steps:
         let ctx = PromptContext {
             feature: &f,
             blockers: Vec::new(),
+            trunk_conflict: Vec::new(),
         };
         let err = interpolate_feature("{{feature.nonsense}}", Some(&ctx)).unwrap_err();
         assert!(err.contains("unknown placeholder"), "got: {}", err);
@@ -1485,6 +1492,7 @@ steps:
         let ctx = PromptContext {
             feature: &f,
             blockers: Vec::new(),
+            trunk_conflict: Vec::new(),
         };
         let out = interpolate_feature("{{feature.id}} then {{unclosed", Some(&ctx)).unwrap();
         assert_eq!(out, "auth then {{unclosed");

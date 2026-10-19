@@ -53,12 +53,15 @@ and confirmed that flowd is that boundary. One daemon, not two.
 
 ### What flowd is
 
-A per-node daemon, `crates/flowd` (binary `flowd`), running as its own
-system user (`flowd`), listening on a unix socket
-(`/run/flowd/flowd.sock`, mode `0660`, group `flowd-clients` — the operator
-adds the agent's uid to that group once, out of band). It identifies each
-caller by `SO_PEERCRED` (uid, gid, pid). Its configuration and secret
-sources live under `/etc/flowd/` (owned `flowd:flowd`, mode `0600`),
+A per-node daemon, `crates/flowd` (binary `flowd`), listening on a unix
+socket (its `socket`, `$XDG_RUNTIME_DIR/flowd/flowd.sock` by default,
+[`daemon.md`](daemon.md) §5.0). It identifies each caller by `SO_PEERCRED`
+(uid, gid, pid). Its configuration and secret sources live in its config
+directory (`~/.config/flowd/` by default), mode `0600`. The boundary this
+document argues for needs flowd to run as its own system user (`flowd`),
+which is the system install (`daemon.md` §9.0): there the socket is
+`0660`, group `flowd-clients` — the operator adds the agent's uid to that
+group once, out of band — and the config directory is `flowd:flowd`,
 unreadable by the agent's uid. It is the only member of the `docker` group
 that the CI/flow path uses; the agent's uid is removed from it.
 
@@ -76,7 +79,7 @@ connection):
 RunStep  { request: BoundRequest, sandbox: SandboxConfig, repo: PathBuf,
            worktree: PathBuf, step_id, project }
   -> Refused { reason, fix }          // names the missing grant and the
-                                       // exact /etc/flowd config to add
+                                       // exact config.yaml entry to add
   -> Ran     { exit_code, stdout, stderr, cost }   // stdout/stderr already
                                                     // scrubbed
 Gate     { command: set-ci|set-review|merge-feature|set-default-branch|import,
@@ -92,11 +95,11 @@ daemon-side), populates the per-run secret tmpfs, spawns `docker run`
 itself, scrubs the captured output of every resolved secret value, and
 returns it. The caller's process never holds a secret value and never
 touches the docker socket. For `Gate`, flowd checks operator policy in
-`/etc/flowd/policy.yaml` (which uids may request which gate commands, for
+`~/.config/flowd/policy.yaml` (which uids may request which gate commands, for
 which projects, with an optional expiry that mirrors the four-hour claim
 lease), performs the action under its own git identity and credentials, and
 appends one line — time, caller uid/pid, command, feature id, outcome — to
-`/var/log/flowd/gate-audit.jsonl`, which the agent's uid cannot write.
+`~/.local/state/flowd/log/gate-audit.jsonl`, which the agent's uid cannot write.
 
 What this **is not**: a fleet coordinator, a status API, or an observability
 endpoint. flowd is node-local and isomorphic across nodes exactly as every
@@ -175,11 +178,11 @@ features carry the full criteria; this is the delta from the module plan:
 2. **Switch `RunExecutor`** — sends `RunStep`; docker is no longer spawned
    from the caller's process for run steps. Blast radius as before: both
    forgectl and workctl's flow engine, one seam.
-3. **Secrets** — `SecretGrant` lives in `/etc/flowd`; tmpfs population and
+3. **Secrets** — `SecretGrant` lives in flowd's `config.yaml`; tmpfs population and
    output scrubbing happen inside flowd. Every leak vector the Secrets
    section argues from is unchanged; the plaintext simply never enters the
    caller's uid now.
-4. **Network egress** — `NetworkGrant` lives in `/etc/flowd`; flowd applies
+4. **Network egress** — `NetworkGrant` lives in flowd's `config.yaml`; flowd applies
    it when it builds the container. Otherwise as written.
 5. **`ci.workflow` executor** — unchanged; it goes through the same seam.
 6. **`flowd-gate-authority`** — new: the `Gate` request, the policy file,
@@ -188,12 +191,15 @@ features carry the full criteria; this is the delta from the module plan:
 
 ### Installation and operation
 
-Shipped with step 1 and refined through step 6: a `systemd` unit
+Shipped with step 1 and refined through step 6. The default is the
+same-user install ([`daemon.md`](daemon.md) §5.0): `config.yaml` and
+`policy.yaml` under `~/.config/flowd/` with modes enforced at startup
+(flowd refuses to start if either is group- or world-readable), logs under
+`~/.local/state/flowd/log/`, and a `systemctl --user` unit. The system
+install (`daemon.md` §9.0, `--system`) adds a `systemd` unit
 (`flowd.service`, `User=flowd`, `Group=flowd`,
-`SupplementaryGroups=docker`, `RuntimeDirectory=flowd`), the
-`flowd-clients` group, `/etc/flowd/{config,policy}.yaml` with modes
-enforced at startup (flowd refuses to start if either is group- or
-world-readable), `/var/log/flowd/` owned by `flowd`. Upgrade is a binary
+`SupplementaryGroups=docker`, `RuntimeDirectory=flowd`) and the
+`flowd-clients` group, with the same files owned by `flowd`. Upgrade is a binary
 swap and `systemctl restart flowd`; in-flight `RunStep` requests are
 allowed to finish (`KillMode=mixed`, generous `TimeoutStopSec`). Rollback
 is the previous binary. There is no migration of state — flowd holds no
@@ -552,7 +558,7 @@ for this proposal — they already accept any network name, not only
 when `network` is granted changes, from the literal `"bridge"` to an
 operator-configured egress network name. `docker_args` is likewise already
 capable of carrying a literal `NAME=VALUE` env push — `docker_argv` itself
-already does exactly this for `HOME=/tmp` (lines 471-474) when nothing else
+already does exactly this for the private login `HOME` when nothing else
 set it, bypassing `config.env`'s name-only, pulled-from-the-spawning-
 process's-own-environment channel described in
 [Current state](#current-state). `Bound` reuses that same literal-push idiom
@@ -769,7 +775,7 @@ secret_grants:
   - name: npm-token
     project: myrepo
     step: publish
-    source: { file: /etc/forgectl/secrets/npm-token }
+    source: { file: /home/alice/.config/flowd/secrets/npm-token }
 ```
 
 `resolve_bound`'s order, extending the existing `resolve()` order by one
@@ -908,7 +914,7 @@ a later one landing to be correct on its own.
    also requires a matching `NetworkGrant`, sets `cfg.network` to the
    operator-configured egress-only docker network instead of the literal
    `"bridge"`, and pushes `HTTP_PROXY`/`HTTPS_PROXY` into `docker_args` as
-   literal env — the same idiom `docker_argv` already uses for `HOME=/tmp`.
+   literal env — the same idiom `docker_argv` already uses for the private login `HOME`.
    Add `network_grants: Vec<NetworkGrant>` to `GlobalConfig`
    (`GLOBAL_SECTIONS`-only, same layer as `capability_grants`). Ships with
    an operator-facing runbook line of its own, distinct from step 3's
@@ -1045,7 +1051,7 @@ that is noted inline.
   will thrash silently around every node forever with nothing surfacing
   that fact to an operator short of reading logs on every node.
   **2026-09-08: still open.** flowd's run ledger (`daemon.md` §7.3,
-  `/var/log/flowd/runs.jsonl`) records completed runs for `merge-feature`'s
+  `~/.local/state/flowd/log/runs.jsonl`) records completed runs for `merge-feature`'s
   own gate check, and the gate audit log records gate requests — neither is
   a record of a *claimed-then-refused-for-lack-of-grant* run step, which is
   what this bullet is about. `worker.rs`'s claim-outcome contract (release,

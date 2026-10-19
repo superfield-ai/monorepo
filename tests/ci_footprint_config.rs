@@ -62,3 +62,32 @@ fn ci_runs_without_incremental_state_in_a_per_run_target_through_the_content_sto
         );
     }
 }
+
+#[test]
+fn ci_scratch_directory_is_an_ephemeral_partition_on_the_state_disk() {
+    // `ci-tmp-on-state-disk`: without this mount the container's temp dir sits
+    // on the runtime's root, which can be the system disk. It was removed once
+    // (dea8758) and must not go again silently.
+    let ci = ci_config();
+    let cache = ci["cache"].as_sequence().expect("ci.cache");
+    let scratch = cache
+        .iter()
+        .find(|m| m["name"].as_str() == Some("scratch"))
+        .expect("a scratch cache mount over the container temp dir");
+    assert_eq!(
+        scratch["ephemeral"].as_bool(),
+        Some(true),
+        "the scratch mount must be per-run"
+    );
+    let paths: Vec<&str> = scratch["paths"]
+        .as_sequence()
+        .expect("scratch.paths")
+        .iter()
+        .filter_map(|p| p.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        ["/tmp"],
+        "the scratch mount must cover the container temp dir"
+    );
+}

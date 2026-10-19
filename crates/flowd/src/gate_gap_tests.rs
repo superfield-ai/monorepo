@@ -61,13 +61,34 @@ fn policy() -> Vec<PolicyEntry> {
     }]
 }
 
-fn merge_args() -> serde_json::Value {
+/// The hash flowd computes for a trunk with no `.forgectl.yaml`.
+fn default_hash() -> String {
+    forge_core::config::ci_cost_workflow_hash_of(None).unwrap()
+}
+
+/// A scratch trunk at `dir`: one commit, no `.forgectl.yaml`.
+fn init_trunk(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.email", "t@t.t"]);
+    git(dir, &["config", "user.name", "t"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+}
+
+/// `merge-feature` arguments that agree with the trunk at `trunk`.
+fn merge_args(trunk: &Path) -> serde_json::Value {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(trunk)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
     serde_json::json!({
         "head_sha": "deadbeef",
         "branch": "feature/f1",
-        "workflow_hash": "trunkhash",
+        "workflow_hash": default_hash(),
         "workflow_source": "/repo/.forgectl.yaml",
-        "expected_trunk_sha": "cafef00d",
+        "expected_trunk_sha": String::from_utf8_lossy(&out.stdout).trim(),
         "trunk": "main",
     })
 }
@@ -132,6 +153,8 @@ fn an_old_run_step_request_without_workflow_source_still_parses() {
 #[test]
 fn an_old_ledger_line_without_workflow_source_says_the_source_was_not_recorded() {
     let log_root = scratch("old-ledger");
+    let trunk = log_root.join("trunk");
+    init_trunk(&trunk);
     std::fs::write(
         log_root.join("runs.jsonl"),
         "{\"ts\":\"1\",\"run_id\":\"r\",\"uid\":1000,\"project\":\"ctl\",\"sha\":\"deadbeef\",\
@@ -144,7 +167,7 @@ fn an_old_ledger_line_without_workflow_source_says_the_source_was_not_recorded()
         ..Default::default()
     };
     let reason = refusal(resolve_gate(
-        request(merge_args(), &log_root),
+        request(merge_args(&trunk), &trunk),
         &ctx,
         &log_root,
         1000,
@@ -165,6 +188,8 @@ fn an_old_ledger_line_without_workflow_source_says_the_source_was_not_recorded()
 #[test]
 fn a_written_ledger_line_names_its_config_file_in_the_refusal() {
     let log_root = scratch("new-ledger");
+    let trunk = log_root.join("trunk");
+    init_trunk(&trunk);
     let line = crate::server::run_ledger_line(
         &run_request("/wt/.forgectl.yaml"),
         1000,
@@ -179,7 +204,7 @@ fn a_written_ledger_line_names_its_config_file_in_the_refusal() {
         ..Default::default()
     };
     let reason = refusal(resolve_gate(
-        request(merge_args(), &log_root),
+        request(merge_args(&trunk), &trunk),
         &ctx,
         &log_root,
         1000,
@@ -240,11 +265,7 @@ fn stub_http(status: &'static str) -> (String, Arc<AtomicUsize>) {
 fn push_setup(name: &str, url: &str) -> (PathBuf, PathBuf, GateContext) {
     let log_root = scratch(name);
     let caller = log_root.join("caller");
-    std::fs::create_dir_all(&caller).unwrap();
-    git(&caller, &["init", "-q", "-b", "main"]);
-    git(&caller, &["config", "user.email", "t@t.t"]);
-    git(&caller, &["config", "user.name", "t"]);
-    git(&caller, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    init_trunk(&caller);
     git(&caller, &["remote", "add", "arbiter", url]);
     let mut line = crate::server::run_ledger_line(
         &run_request("/repo/.forgectl.yaml"),
@@ -254,7 +275,7 @@ fn push_setup(name: &str, url: &str) -> (PathBuf, PathBuf, GateContext) {
         false,
         Default::default(),
     );
-    line.workflow_hash = "trunkhash".to_string();
+    line.workflow_hash = default_hash();
     crate::ledger::append(&log_root, &line).unwrap();
     let ctx = GateContext {
         policy: policy(),
@@ -282,7 +303,14 @@ fn an_http_remote_that_rejects_authentication_lands_pending() {
         "the probe did not see an authentication failure ({probed:?}, {} hits)",
         hits.load(Ordering::SeqCst)
     );
-    let output = match resolve_gate(request(merge_args(), &caller), &ctx, &log_root, 1000, 1, 0) {
+    let output = match resolve_gate(
+        request(merge_args(&caller), &caller),
+        &ctx,
+        &log_root,
+        1000,
+        1,
+        0,
+    ) {
         GateResponse::Done { output } => output,
         other => panic!("expected Done, got {other:?}"),
     };
@@ -310,7 +338,14 @@ fn an_http_remote_that_rejects_authentication_lands_pending() {
 fn an_http_remote_failing_for_a_non_auth_reason_is_not_refused_as_a_credential() {
     let (url, hits) = stub_http("200 OK");
     let (log_root, caller, ctx) = push_setup("http-200", &url);
-    let response = resolve_gate(request(merge_args(), &caller), &ctx, &log_root, 1000, 1, 0);
+    let response = resolve_gate(
+        request(merge_args(&caller), &caller),
+        &ctx,
+        &log_root,
+        1000,
+        1,
+        0,
+    );
     assert!(
         hits.load(Ordering::SeqCst) > 0,
         "the remote was never probed"
@@ -342,7 +377,14 @@ fn a_file_or_path_remote_is_never_probed() {
     git(&bare_holder, &["init", "-q", "--bare", "arbiter.git"]);
     let (log_root, caller, ctx) =
         push_setup("file-remote-gate", &format!("file://{}", bare.display()));
-    let response = resolve_gate(request(merge_args(), &caller), &ctx, &log_root, 1000, 1, 0);
+    let response = resolve_gate(
+        request(merge_args(&caller), &caller),
+        &ctx,
+        &log_root,
+        1000,
+        1,
+        0,
+    );
     assert!(
         !format!("{response:?}").contains("push credential"),
         "{response:?}"

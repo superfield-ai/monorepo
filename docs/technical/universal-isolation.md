@@ -752,7 +752,10 @@ with no `sudo` involved.
 
 **Private HOME.** Every confined container gets a private HOME: a tmpfs
 mounted at `/home/forge-login`, with `mode=0700` and owned by the uid the
-process runs as (`forge_sandbox::docker_argv`, through `private_home::private_home_args`). A login
+process runs as (`forge_sandbox::docker_argv`, through `private_home::private_home_args`).
+The tmpfs carries `exec`: Docker mounts a tmpfs with explicit options as
+`noexec` otherwise, and a program the job runs from HOME then fails at execve
+with `Permission denied`. `nosuid` and `nodev` still apply. A login
 profile sets `HOME` to that same path and mounts its credential files under
 it. The sandbox never sets `HOME=/tmp`, which is shared with every other
 process in the container. An operator who names `HOME` keeps that choice.

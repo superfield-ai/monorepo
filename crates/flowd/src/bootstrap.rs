@@ -448,17 +448,33 @@ mod tests {
     /// The store's lifetime lock is released when its last handle drops,
     /// which a background task of a store opened moments ago can delay by
     /// a few milliseconds under load; wait for it rather than race it.
-    fn run_once_unlocked(request: &BootstrapRequest, invoker: Invoker) -> BootstrapOutcome {
+    ///
+    /// The other holder is a sibling test's fork: between `fork` and `exec`
+    /// the child shares every open file description of this process,
+    /// `store.lock` included, so the `flock` outlives our drop until the
+    /// child execs. `O_CLOEXEC` cannot close that window (std already opens
+    /// the lock with it, and it only acts at `exec`), so every test that
+    /// reopens a store it dropped goes through a bounded retry instead, as
+    /// `tests/flowd_v2_conformance.rs` `reopen_after_drop` does.
+    fn run_waiting_out_lock(
+        request: &BootstrapRequest,
+        invoker: Invoker,
+    ) -> Result<BootstrapOutcome, String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match run(request, invoker) {
-                Ok(outcome) => return outcome,
-                Err(why) if why.contains("locked") && std::time::Instant::now() < deadline => {
+                Err(why)
+                    if why.contains("store locked") && std::time::Instant::now() < deadline =>
+                {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(why) => panic!("{why}"),
+                other => return other,
             }
         }
+    }
+
+    fn run_once_unlocked(request: &BootstrapRequest, invoker: Invoker) -> BootstrapOutcome {
+        run_waiting_out_lock(request, invoker).unwrap_or_else(|why| panic!("{why}"))
     }
 
     fn as_root() -> Invoker {
@@ -469,18 +485,18 @@ mod tests {
         }
     }
 
-    /// Reopen the store a `run` just closed, waiting out the lifetime lock
-    /// its background task may still hold for a moment (see
-    /// `run_once_unlocked`).
-    fn open_store(root: &Path) -> forge_flowd_proto_grpc::SessionStore {
+    /// Reopen the durable store a `run` just closed, waiting out the
+    /// lifetime lock a sibling's fork may still hold (see
+    /// `run_waiting_out_lock`).
+    fn open_durable(root: &Path) -> forge_flowd_proto_grpc::DurableStore {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let store = loop {
+        loop {
             match forge_flowd_proto_grpc::DurableStore::open(
                 root,
                 "test-install",
                 forge_flowd_proto_grpc::DurableConfig::default(),
             ) {
-                Ok(store) => break store,
+                Ok(store) => return store,
                 Err(forge_flowd_proto_grpc::DurableError::StoreLocked { .. })
                     if std::time::Instant::now() < deadline =>
                 {
@@ -488,8 +504,63 @@ mod tests {
                 }
                 Err(why) => panic!("{why}"),
             }
+        }
+    }
+
+    fn open_store(root: &Path) -> forge_flowd_proto_grpc::SessionStore {
+        forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::new(open_durable(root)))
+    }
+
+    /// `bootstrap-test-store-lock-fork-race`: a lock held elsewhere when
+    /// the test reopens the store (as a sibling's fork holds it until exec)
+    /// is waited out by both reopen paths, not reported as `StoreLocked`.
+    #[test]
+    fn reopening_waits_out_a_lifetime_lock_held_by_another_description() {
+        let dir = scratch("fork-window");
+        let config = write_config(&dir, None);
+        let request = BootstrapRequest {
+            config_path: config,
+            out: None,
+            recover: false,
+            privileged: true,
         };
-        forge_flowd_proto_grpc::SessionStore::with_durable(std::sync::Arc::new(store))
+        let first = run(&request, as_root()).unwrap();
+        let lock_path = first
+            .durable_root
+            .join(forge_flowd_proto_grpc::durable::STORE_LOCK_FILE);
+        let hold = |lock_path: PathBuf| {
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            held.lock().unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(held);
+            })
+        };
+
+        let holder = hold(lock_path.clone());
+        assert!(matches!(
+            forge_flowd_proto_grpc::DurableStore::open(
+                &first.durable_root,
+                "test-install",
+                forge_flowd_proto_grpc::DurableConfig::default(),
+            ),
+            Err(forge_flowd_proto_grpc::DurableError::StoreLocked { .. })
+        ));
+        drop(open_durable(&first.durable_root));
+        holder.join().unwrap();
+
+        let holder = hold(lock_path);
+        let err = run_waiting_out_lock(&request, as_root()).unwrap_err();
+        assert!(
+            err.contains("an operator credential already exists"),
+            "{err}"
+        );
+        holder.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// AC1/AC2: root mints one operator with a 256-bit secret, stores only
@@ -540,7 +611,7 @@ mod tests {
             .expect("the printed credential is the operator's");
         drop(session);
 
-        let err = run(&request, as_root()).unwrap_err();
+        let err = run_waiting_out_lock(&request, as_root()).unwrap_err();
         assert!(
             err.contains("an operator credential already exists"),
             "{err}"
@@ -622,12 +693,7 @@ mod tests {
         let old_token = first.bearer_token.as_str().to_string();
         // The operator enrols a controller; recovery must take it down too.
         {
-            let store = forge_flowd_proto_grpc::DurableStore::open(
-                &first.durable_root,
-                "test-install",
-                forge_flowd_proto_grpc::DurableConfig::default(),
-            )
-            .unwrap();
+            let store = open_durable(&first.durable_root);
             store
                 .enroll_controller(
                     &old_token,

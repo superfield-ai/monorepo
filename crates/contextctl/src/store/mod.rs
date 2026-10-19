@@ -190,6 +190,9 @@ pub const REVISIONED_KINDS: &[&str] = &[
     "channels",
     "policies",
     "deliveries",
+    "proposals",
+    "feedback",
+    "interventions",
 ];
 
 /// A validated semantic object path: never user-supplied traversal.

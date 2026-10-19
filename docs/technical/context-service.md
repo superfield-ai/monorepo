@@ -111,7 +111,7 @@ with zero or too few samples, and not met.
 
 ## Where the store lives
 
-`context_root` in flowd's `config.yaml` (default `/var/lib/flowd/context`) holds
+`context_root` in flowd's `config.yaml` (default `~/.local/state/flowd/context`) holds
 `namespaces/<ns>` (each a `contextctl` namespace store with its exclusive
 writer lock) and `operations`. A root that cannot be opened turns the context
 service off and prints why; the execution service is unaffected.
@@ -124,5 +124,9 @@ service off and prints why; the execution service is unaffected.
   (`ctx-operation-publication`).
 - Pruning that honours pins, export and retention (`ctx-retention-export`).
 - Checkpoint completeness and runner restore (`ctx-continuation`).
+- Service RPCs for proposal submit/accept/reject/withdraw/supersede and for
+  outcome feedback and interventions. The governed-proposal contract exists as
+  the `contextctl` library (`ctx-governed-proposals`) and is proposed, not served,
+  here.
 - A flowd-client wrapper type: callers use the generated client with the
   bearer credential in metadata, as the tests do.
