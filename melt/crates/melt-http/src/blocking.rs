@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 /// Why a dispatched job produced no value.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +31,27 @@ impl std::error::Error for DispatchError {}
 
 type KeyLocks = Mutex<HashMap<String, Arc<AsyncMutex<()>>>>;
 
+/// One job's place on its key. It travels with the job onto the blocking pool, so the key stays held until the job
+/// returns, even when the caller has been dropped. Dropping it releases the key and forgets the key when idle.
+struct Turn {
+    keys: Arc<KeyLocks>,
+    key: String,
+    lock: Arc<AsyncMutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Release the key first, so the count below sees only the map and this turn.
+        self.guard.take();
+        let mut keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        // The map holds one reference and `self.lock` holds one. Any more is a waiter.
+        if Arc::strong_count(&self.lock) == 2 {
+            keys.remove(&self.key);
+        }
+    }
+}
+
 /// Cheap to clone. Clones share the limit and the key locks.
 #[derive(Clone)]
 pub struct Dispatch {
@@ -50,6 +71,7 @@ impl Dispatch {
 
     /// Run `job` on the blocking pool. Jobs on the same `key` never overlap and start in the order `run` was called.
     /// A job waiting for its key holds no permit, so a slow key cannot starve other keys.
+    /// The key stays held until the job ends, even if the caller is dropped first.
     pub async fn run<T, F>(&self, key: &str, job: F) -> Result<T, DispatchError>
     where
         T: Send + 'static,
@@ -62,14 +84,17 @@ impl Dispatch {
             .entry(key.to_string())
             .or_default()
             .clone();
-        let turn = lock.lock().await;
-        let outcome = self.run_bounded(job).await;
-        drop(turn);
-        self.forget_idle(key, lock);
-        outcome
+        let mut turn = Turn {
+            keys: self.keys.clone(),
+            key: key.to_string(),
+            lock,
+            guard: None,
+        };
+        turn.guard = Some(turn.lock.clone().lock_owned().await);
+        self.run_bounded(turn, job).await
     }
 
-    async fn run_bounded<T, F>(&self, job: F) -> Result<T, DispatchError>
+    async fn run_bounded<T, F>(&self, turn: Turn, job: F) -> Result<T, DispatchError>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
@@ -83,6 +108,7 @@ impl Dispatch {
         let joined = tokio::task::spawn_blocking(move || {
             let value = job();
             drop(permit);
+            drop(turn);
             value
         })
         .await;
@@ -93,15 +119,6 @@ impl Dispatch {
                 DispatchError::Cancelled
             }
         })
-    }
-
-    /// Drops a key's lock once nobody waits on it, so the map does not grow with every key ever seen.
-    fn forget_idle(&self, key: &str, ours: Arc<AsyncMutex<()>>) {
-        let mut keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
-        // The map holds one reference and `ours` holds one. Any more is a waiter.
-        if Arc::strong_count(&ours) == 2 {
-            keys.remove(key);
-        }
     }
 
     /// Keys with a lock right now: running or waiting. Zero when idle.

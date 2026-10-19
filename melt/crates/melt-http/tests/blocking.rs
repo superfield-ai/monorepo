@@ -114,3 +114,41 @@ async fn a_panic_is_an_error_and_the_key_stays_usable() {
     assert_eq!(bad, Err(DispatchError::Panicked));
     assert_eq!(d.run("k", || 7).await, Ok(7));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_caller_keeps_its_key_until_the_job_ends() {
+    let d = Dispatch::new(2);
+    let running = Arc::new(AtomicUsize::new(0));
+    let overlaps = Arc::new(AtomicUsize::new(0));
+    let (r1, d1) = (running.clone(), d.clone());
+    let first = tokio::spawn(async move {
+        d1.run("k", move || {
+            r1.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            r1.fetch_sub(1, Ordering::SeqCst);
+        })
+        .await
+    });
+    // The first job is on its blocking thread when its caller goes away.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    first.abort();
+    let (r2, o2) = (running.clone(), overlaps.clone());
+    d.run("k", move || {
+        if r2.fetch_add(1, Ordering::SeqCst) != 0 {
+            o2.fetch_add(1, Ordering::SeqCst);
+        }
+        r2.fetch_sub(1, Ordering::SeqCst);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        overlaps.load(Ordering::SeqCst),
+        0,
+        "a second job on the key started while the cancelled job still ran"
+    );
+    assert_eq!(
+        d.active_keys(),
+        0,
+        "the cancelled key is forgotten once idle"
+    );
+}
