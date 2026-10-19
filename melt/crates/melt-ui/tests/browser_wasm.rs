@@ -161,7 +161,7 @@ async fn load_in_chromium(router: Router, tag: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn chromium_loads_host_page_and_wasm_starts() {
-    let router = Assets::new("Cockpit", "wham", GLUE, WASM).router();
+    let router = Assets::new("Sample app", "wham", GLUE, WASM).router();
     let outcome = load_in_chromium(router, "ok").await;
     assert_eq!(outcome, "wasm-started-42");
 }
@@ -170,7 +170,7 @@ async fn chromium_loads_host_page_and_wasm_starts() {
 /// the test above honest: it passes only because the content type is right.
 #[tokio::test(flavor = "multi_thread")]
 async fn chromium_refuses_wasm_served_as_text_plain() {
-    let assets = Assets::new("Cockpit", "wham", GLUE, WASM);
+    let assets = Assets::new("Sample app", "wham", GLUE, WASM);
     // Routes match in order, so this one shadows the asset route for the wasm path.
     let router = Router::new().get(assets.wasm_path(), |_| async {
         let mut res = http::Response::new(full(bytes::Bytes::from_static(WASM)));

@@ -1,4 +1,4 @@
-//! Wire model proof: every node kind round-trips, and the PO-1042-1 cockpit screens use these nodes only.
+//! Wire model proof: every node kind round-trips, and the PO-1042-1 queue and detail screens use these nodes only.
 
 use melt_ui::{
     validate_primary_action, Column, Entry, Field, FieldKind, Filter, ListItem, Node,
@@ -207,7 +207,7 @@ fn every_node_kind_round_trips() {
 }
 
 #[test]
-fn queue_and_detail_carry_the_cockpit_facts() {
+fn queue_and_detail_carry_the_case_facts() {
     let json = WireMessage::new(queue()).to_json();
     assert!(json.contains("PO-1042-1") && json.contains("\"column\":\"owner\""));
     assert!(WireMessage::new(case_detail())
