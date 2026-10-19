@@ -86,7 +86,7 @@ pub fn command_parity_table() -> Vec<CommandParityEntry> {
             command: "exec",
             boundary: CommandBoundary::GuestRuntime,
             deprecated: false,
-            note: "GuestRuntime::run_exec — launches a crun container inside the project VM with network mode and resource limits",
+            note: "GuestRuntime::run_exec — runs the job through fastenv-ns under the host grant, with cgroup limits, or refuses by name",
         },
         CommandParityEntry {
             command: "diff",
@@ -362,16 +362,19 @@ mod tests {
 
         // exec
         let opts = fastenv::exec::ExecOptions {
-            crun_path: "/bin/true".to_owned(),
-            cpu: None,
-            memory: None,
             network: GuestNetworkMode::None,
-            secret_leases: Vec::new(),
+            ..fastenv::exec::ExecOptions::default()
         };
-        let exit_code = guest
-            .run_exec("parity-fork", &["/bin/true".to_owned()], root.path(), &opts)
-            .expect("run_exec must be reachable through GuestRuntime");
-        assert_eq!(exit_code, 0, "exec must succeed for the parity check");
+        // Reachable through GuestRuntime: the job runs, or exec refuses by
+        // name (a host without the grant). Any other error fails.
+        if let Err(e) =
+            guest.run_exec("parity-fork", &["/bin/true".to_owned()], root.path(), &opts)
+        {
+            assert!(
+                e.downcast_ref::<fastenv::grant::Refusal>().is_some(),
+                "run_exec must run or refuse by name, got: {e:#}"
+            );
+        }
 
         // diff
         guest

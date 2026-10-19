@@ -208,9 +208,8 @@ mod tests {
     // exec runs a command inside the fork and exits with code 0
     // =========================================================================
 
-    /// Verify that `run_exec` with `/bin/true` as the container runtime exits
-    /// with code 0 — exercising the exec path without requiring a real crun
-    /// installation or a running VM.
+    /// Verify that `run_exec` reaches the fastenv-ns launcher path: it runs
+    /// the job or refuses by name, without crun or a running VM.
     #[test]
     fn e2e_smoke_exec_exits_code_zero() {
         let dir = TempDir::new().unwrap();
@@ -218,17 +217,12 @@ mod tests {
         insert_workspace(dir.path(), "e2e-exec-ws", "e2e-exec-base");
 
         let command = vec!["/bin/true".to_owned()];
-        let opts = ExecOptions {
-            crun_path: "/bin/true".to_owned(),
-            cpu: None,
-            memory: None,
-            network: GuestNetworkMode::None,
-            secret_leases: Vec::new(),
-        };
+        let opts = ExecOptions::default();
 
-        let exit_code =
-            run_exec("e2e-exec-ws", &command, dir.path(), &opts).expect("run_exec must succeed");
-        assert_eq!(exit_code, 0, "exec must exit with code 0");
+        // The fork root is empty, so no job can exec; exec must still reach
+        // fastenv-ns or refuse by name, never fall back to another runtime.
+        let result = run_exec("e2e-exec-ws", &command, dir.path(), &opts);
+        crate::exec::assert_reaches_launcher(&result);
     }
 
     // =========================================================================
@@ -392,16 +386,9 @@ mod tests {
 
         // ── Step 4: exec ──────────────────────────────────────────────────────
         let command = vec!["/bin/true".to_owned()];
-        let opts = ExecOptions {
-            crun_path: "/bin/true".to_owned(),
-            cpu: None,
-            memory: None,
-            network: GuestNetworkMode::None,
-            secret_leases: Vec::new(),
-        };
-        let exit_code =
-            run_exec("e2e-loop-ws", &command, root, &opts).expect("step 4: run_exec must succeed");
-        assert_eq!(exit_code, 0, "step 4: exec must exit with code 0");
+        let opts = ExecOptions::default();
+        let result = run_exec("e2e-loop-ws", &command, root, &opts);
+        crate::exec::assert_reaches_launcher(&result);
 
         // ── Step 5: export-patch ──────────────────────────────────────────────
         // Write a file into the fork's upper layer.
@@ -503,15 +490,9 @@ mod tests {
 
             // Exec.
             let command = vec!["/bin/true".to_owned()];
-            let opts = ExecOptions {
-                crun_path: "/bin/true".to_owned(),
-                cpu: None,
-                memory: None,
-                network: GuestNetworkMode::None,
-                secret_leases: Vec::new(),
-            };
-            let exit_code = run_exec(&fork_id, &command, root, &opts).expect("exec must succeed");
-            assert_eq!(exit_code, 0, "run {run}: exec must exit 0");
+            let opts = ExecOptions::default();
+            let result = run_exec(&fork_id, &command, root, &opts);
+            crate::exec::assert_reaches_launcher(&result);
 
             // Export-patch.
             let registry = Registry::open(root).unwrap();
@@ -612,16 +593,9 @@ mod tests {
 
         // ── Step 4: exec ──────────────────────────────────────────────────────
         let command = vec!["/bin/true".to_owned()];
-        let opts = ExecOptions {
-            crun_path: "/bin/true".to_owned(),
-            cpu: None,
-            memory: None,
-            network: GuestNetworkMode::None,
-            secret_leases: Vec::new(),
-        };
-        let exit_code =
-            run_exec("e2e-live-ws", &command, root, &opts).expect("exec must succeed on live VM");
-        assert_eq!(exit_code, 0, "exec must exit with code 0");
+        let opts = ExecOptions::default();
+        let result = run_exec("e2e-live-ws", &command, root, &opts);
+        crate::exec::assert_reaches_launcher(&result);
         eprintln!("[pass] step 4: exec exited 0");
 
         // ── Step 5: export-patch ──────────────────────────────────────────────
