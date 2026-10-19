@@ -160,11 +160,13 @@ trusted to widen the proxy beyond what the node grants.
 - One listener per run, never shared. Path:
   `<run_root>/<run-id>/docker-api/docker-api.sock`, where `<run_root>` is
   under the `RuntimeDirectory` tmpfs already used for secrets (`daemon.md`
-  §6 step 4). The socket's directory is reachable only by the job uid and
-  flowd: when they are the same uid it is `0700`; otherwise it is `0750`
-  with a group holding only those two. The socket is `0600` or `0660` to
-  match. A test proves another local uid cannot connect. `SO_PEERCRED` is
-  still checked on every connection.
+  §6 step 4). The socket's directory is `0700` and flowd's; the socket is
+  `0600`. When flowd runs as root and the job as another uid (a separate-uid
+  install, or ctl's own CI handing the job to the workspace owner), flowd
+  gives the socket and the job's TMPDIR to the job uid before the job starts,
+  or refuses the run by name (`ci-skipped-tests-run-in-ci`). A test proves
+  another local uid cannot connect. `SO_PEERCRED` is still checked on every
+  connection.
 - The socket is bind-mounted alone, read-only, into the job at
   `/forge/docker-api.sock`. The filename never contains `docker.sock`, so
   `check_unprivileged_argv` and `ci_backend.rs` keep refusing any

@@ -44,6 +44,8 @@ fn alpine_digest() -> String {
 struct Fixture {
     base: std::path::PathBuf,
     run_id: String,
+    /// The uid the request comes from, and the workspace's owner.
+    uid: u32,
 }
 
 impl Drop for Fixture {
@@ -64,6 +66,16 @@ fn fixture(tag: &str) -> (Fixture, ServerRoots, NodeGrants, RunStepRequest) {
     let _ = std::fs::remove_dir_all(&base);
     let workdir = base.join("w");
     std::fs::create_dir_all(&workdir).unwrap();
+    // A job never runs as root, so ctl's own CI, which runs as root, hands
+    // the workspace to `nobody` and asks as that uid: flowd then serves a
+    // job of another uid, the way a separate-uid install does.
+    let uid = match unsafe { libc::getuid() } {
+        0 => {
+            std::os::unix::fs::chown(&workdir, Some(65534), Some(65534)).unwrap();
+            65534
+        }
+        me => me,
+    };
     let roots = ServerRoots {
         run_root: base.join("r"),
         cache_root: base.join("c"),
@@ -100,7 +112,7 @@ fn fixture(tag: &str) -> (Fixture, ServerRoots, NodeGrants, RunStepRequest) {
     request.run_id = run_id.clone();
     request.project = "ctl".to_string();
     request.workdir = workdir.display().to_string();
-    (Fixture { base, run_id }, roots, grants, request)
+    (Fixture { base, run_id, uid }, roots, grants, request)
 }
 
 fn objects_of(run_id: &str) -> usize {
@@ -134,7 +146,7 @@ fn a_docker_api_job_reaches_docker_only_through_its_proxy() {
         docker run --rm -v /workspace/.forge-tmp/x:/x alpine:3 true 2>&1 | grep -q binds_root && echo bind-refused; \
         docker ps -aq | wc -l"
         .to_string()];
-    let me = unsafe { libc::getuid() };
+    let me = f.uid;
     match resolve_run_step(request, &grants, &roots, me) {
         RunStepResponse::Ran {
             exit_code,
@@ -200,7 +212,7 @@ fn a_killed_docker_api_job_leaves_nothing_behind() {
             let _ = Command::new("docker").args(["kill", id]).output();
         }
     });
-    let me = unsafe { libc::getuid() };
+    let me = f.uid;
     let response = resolve_run_step(request, &grants, &roots, me);
     killer.join().unwrap();
     match response {
@@ -307,7 +319,7 @@ fn registry_run(tag: &str, tamper: bool) -> (Option<i32>, String, String) {
         ih = index.hex(),
         lh = layer.hex(),
     )];
-    let me = unsafe { libc::getuid() };
+    let me = f.uid;
     let out = match resolve_run_step(request, &grants, &roots, me) {
         RunStepResponse::Ran {
             exit_code,
@@ -427,7 +439,7 @@ fn a_docker_api_job_runs_an_image_only_the_node_registry_supplies() {
     grants.docker_api.images = [("alpine:3".to_string(), absent_alpine_pin())].into();
     request.commands =
         vec!["set -e; docker run --rm --network none alpine:3 echo supplied".to_string()];
-    let me = unsafe { libc::getuid() };
+    let me = f.uid;
     match resolve_run_step(request, &grants, &roots, me) {
         RunStepResponse::Ran {
             exit_code,
@@ -453,7 +465,7 @@ fn an_absent_docker_api_image_nothing_supplies_is_refused_by_name() {
     let (f, roots, mut grants, mut request) = fixture("unsupplied");
     grants.docker_api.images = [("alpine:3".to_string(), absent_alpine_pin())].into();
     request.commands = vec!["echo should-not-run".to_string()];
-    let me = unsafe { libc::getuid() };
+    let me = f.uid;
     match resolve_run_step(request, &grants, &roots, me) {
         RunStepResponse::Refused { reason, .. } => {
             assert!(reason.contains("docker_api.images alpine:3"), "{reason}");
