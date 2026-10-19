@@ -125,6 +125,39 @@ Evidence on this node, 2026-10-19 (docker 29.1.3, rootful daemon, uid
   with the proxy unavailable, or a network no proxy is bound to, the
   sandbox is refused.
 
+End to end on this node, 2026-10-19: a scratch repository with its own
+plan store and one feature (`greeting-file`: "a file named GREETING at the
+repo root contains the word hello"; CI `test -f GREETING && grep -q hello
+GREETING` on `alpine:3`). The installed workctl predates this feature, so
+the run used this branch's build of workctl against that scratch plan only,
+never this repository's plan:
+
+```sh
+workctl --db <scratch>.plan sandbox set --image forge-agent-claude
+workctl --db <scratch>.plan vendor register claude --binary claude \
+  --args=-p,--output-format,json,--dangerously-skip-permissions \
+  --prompt-via stdin --output json --json-field result
+FORGECTL_AGENT=egress-e2e workctl --db <scratch>.plan work \
+  --vendor claude --flow monorepo-development --feature greeting-file \
+  --sync --timeout 900 --max-steps 10
+```
+
+- `docker ps` during the run listed the agent container
+  (`forge-agent-claude`) on `forge-egress-b03fad69230e5016` and nothing else.
+- The agent reached `api.anthropic.com` through the proxy. The proxy
+  refused `mcp-proxy.anthropic.com` and `http-intake.logs.us5.datadoghq.com`
+  by name (`egress-proxy: deny: ... is not an egress host`), and the agent
+  ran on regardless.
+- The agent wrote `GREETING`, committed it in the container, and workctl
+  imported the commit (`sandbox import: feature/greeting-file -> 66937ea`).
+- The sync recorded `ci=PASS` and `review=pass` for `66937eae`, and the
+  agent's report was `{"done": true, "unmet": []}`.
+
+The vendor needs `--dangerously-skip-permissions` in its args, like the
+node's registered `claude` vendor. The bare `workctl vendor preset claude`
+lacks it, and a first run with that preset was refused every write by
+Claude Code's own permission prompt, not by the sandbox.
+
 ## Run bounded work
 
 One feature, one attempt, then let forgectl observe git and CI:
