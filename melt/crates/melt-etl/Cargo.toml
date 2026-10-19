@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 async-imap = { version = "0.11.3", default-features = false, features = ["runtime-tokio"] }
+csv = "1.4"
 melt-core = { version = "0.1.0", path = "../melt-core" }
 melt-cred = { version = "0.1.0", path = "../melt-cred" }
 melt-pg = { version = "0.1.0", path = "../melt-pg" }
