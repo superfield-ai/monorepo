@@ -278,7 +278,7 @@
         let forge = fake_forge(
             &store,
             "forge",
-            "echo 'no /etc/flowd/policy.yaml entry allows uid 1000 to run merge-feature in \
+            "echo 'no ~/.config/flowd/policy.yaml entry allows uid 1000 to run merge-feature in \
              project \"ctl\"' 1>&2; exit 3",
         );
 

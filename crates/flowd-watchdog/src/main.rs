@@ -1,7 +1,7 @@
 //! `flowd-watchdog` — see the crate doc and `docs/technical/daemon.md` §4.2.
 //!
 //! ```text
-//! flowd-watchdog [--config <json>] [--socket <path>] [--token <path>]
+//! flowd-watchdog [--system] [--config <json>] [--socket <path>] [--token <path>]
 //!                [--registry <path>] [--grace-secs N] [--confirm-secs N]
 //!                [--tick-millis N]
 //! ```
@@ -24,7 +24,9 @@ fn main() -> ExitCode {
         println!();
         println!("The authority-owned execution watchdog (docs/technical/daemon.md §4.2).");
         println!();
-        println!("Usage: flowd-watchdog [--config <json>] [--socket <path>] [--token <path>]");
+        println!(
+            "Usage: flowd-watchdog [--system] [--config <json>] [--socket <path>] [--token <path>]"
+        );
         println!("                      [--registry <path>] [--grace-secs N] [--confirm-secs N]");
         println!("                      [--tick-millis N]");
         return ExitCode::SUCCESS;
@@ -48,11 +50,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
         .position(|a| a == "--config")
         .and_then(|i| args.get(i + 1))
         .map(std::path::PathBuf::from);
+    // The same-user paths by default; the system install's only with
+    // `--system` (`ctl-unprivileged-by-default`).
     let base = match config_path {
         Some(path) => WatchdogConfig::load(&path)?,
+        None if args.iter().any(|a| a == "--system") => WatchdogConfig::system(),
         None => WatchdogConfig::default(),
     };
-    let config = base.apply_args(args)?;
+    let config = base.apply_args(args)?.require_paths()?;
 
     let registry = Registry::open(&config.registry)?;
     let token = flowd_watchdog::server::write_token(&config.token)?;

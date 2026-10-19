@@ -1045,7 +1045,7 @@ however it exits:
     the network. Neither network is ever dropped in favour of the other.
   - The proxy's host allowlist is the node's flowd config, not the
     project: the `network_grants` entry for the project's step in
-    `~/.config/flowd/config.yaml` (`/etc/flowd/config.yaml` on a protected
+    `~/.config/flowd/config.yaml` (the system config of `daemon.md` §9.0 on a protected
     install), its `allow:` list. For a job to fetch crates it must name
     `index.crates.io` and `static.crates.io`. This node grants both to
     `ci` for `monorepo` and for `ctl`.

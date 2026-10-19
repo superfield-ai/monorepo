@@ -48,10 +48,16 @@ uid* is asking, never *whether that uid is the operator or an agent acting
 as the operator* — both are the same uid in this repo's normal operating
 mode. Every claim below follows from that.
 
+The claims are the system install's (§9.0), where flowd runs as its own
+`flowd` account. A same-user flowd (§5.0, the default) runs as the agent's
+uid: it still confines every CI step, but none of the **Prevented** claims
+hold against that uid, and it reports the `developer` profile (§9.1) so its
+evidence never satisfies a protected merge policy.
+
 **Prevented** (the agent's uid cannot do these at all):
 
-- Read a secret's plaintext. Sources live under `/etc/flowd/`, mode `0600`,
-  owner `flowd`. Values reach a container through a directory the agent's
+- Read a secret's plaintext. Sources live in `secrets/` beside flowd's
+  `config.yaml`, mode `0600`, owner `flowd`. Values reach a container through a directory the agent's
   uid cannot traverse, and reach nothing else.
 - Reach the docker socket on the CI/flow path. flowd's uid is in the
   `docker` group; the agent's is removed from it. `docker inspect` of a
@@ -63,7 +69,7 @@ mode. Every claim below follows from that.
   this project's CI workflow — a `set-ci` verdict written into the local
   plan store by the agent does not move trunk.
 - Edit the gate audit log or the run ledger. Both are under
-  `/var/log/flowd/`, owner `flowd`, append-only from flowd's side.
+  flowd's `log_root`, owner `flowd`, append-only from flowd's side.
 
 **Made visible and deliberate, not prevented** (the agent's uid can still
 do these, but only through policy the operator wrote and with a record it
@@ -90,27 +96,34 @@ cannot alter):
 
 ## 3. Identity, files, permissions
 
-| Path | Owner:group | Mode | Purpose |
-|---|---|---|---|
-| `/usr/local/bin/flowd` | `root:root` | `0755` | The binary |
-| `/run/flowd/` | `flowd:flowd-clients` | `0750` | `RuntimeDirectory`; tmpfs |
-| `/run/flowd/flowd.sock` | `flowd:flowd-clients` | `0660` | The socket |
-| `/run/flowd/runs/<run-id>/` | `flowd:flowd` | `0700` | Per-run secret directory (§6.4) |
-| `/etc/flowd/config.yaml` | `flowd:flowd` | `0600` | Grants and node settings (§5.1) |
-| `/etc/flowd/policy.yaml` | `flowd:flowd` | `0600` | Gate policy (§5.2) |
-| `/etc/flowd/secrets/` | `flowd:flowd` | `0700` | File-sourced secrets, each `0600` |
-| `/etc/flowd/push-key` | `flowd:flowd` | `0600` | SSH key for arbiter/`origin` trunk pushes |
-| `/var/lib/flowd/cache/` | `flowd:flowd-clients` | `2770` | Build caches (`CacheMount`), setgid so container-written files stay group-readable |
-| `/var/lib/flowd/durable/` | `flowd:flowd` | `0700` | `durable_root`: the durable store (`operations/`, `idempotency/`, `sessions/`, atomic JSON files). Laid out by the installer; flowd refuses to start, naming the path, when it cannot open it |
-| `/var/lib/flowd/context/` | `flowd:flowd` | `0700` | `context_root`: context service namespace stores and operation runtime |
-| `/var/lib/flowd/repos/<project>/` | `flowd:flowd` | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
-| `/var/log/flowd/gate-audit.jsonl` | `flowd:flowd` | `0600` | One line per gate request (§7.2) |
-| `/var/log/flowd/runs.jsonl` | `flowd:flowd` | `0600` | The run ledger (§7.3) |
-| `/var/log/flowd/ci/<date>/<run-id>.jsonl` | `flowd:flowd-clients` | `0640` | Per-run scrubbed output log |
+flowd runs as the invoking user by default (§5.0), so every file below is
+that user's, under `HOME` and the XDG base directories. The protected
+install lays the same files out under the system tree, owned by a `flowd`
+account; that table is in §9.0 "System install", the only place it is
+described.
 
-Users and groups: system user `flowd` (no login shell, no home); group
-`flowd-clients` — the operator adds the uid(s) that may talk to flowd, once;
-`flowd` is a member of `docker`. The agent's uid is **not** in `docker`.
+| Path (same-user default) | Owner | Mode | Purpose |
+|---|---|---|---|
+| `~/.local/bin/flowd` | the invoking user | `0755` | The binary |
+| `$XDG_RUNTIME_DIR/flowd/` | the invoking user | `0700` | The socket's directory (`$XDG_STATE_HOME/flowd/run/` with no `XDG_RUNTIME_DIR`) |
+| `$XDG_RUNTIME_DIR/flowd/flowd.sock` | the invoking user | `0660` | The socket, reachable only through its `0700` directory |
+| `$XDG_RUNTIME_DIR/flowd/runs/<run-id>/` | the invoking user | `0700` | Per-run secret directory (§6.4) |
+| `~/.config/flowd/config.yaml` | the invoking user | `0600` | Grants and node settings (§5.1) |
+| `~/.config/flowd/policy.yaml` | the invoking user | `0600` | Gate policy (§5.2) |
+| `~/.config/flowd/secrets/` | the invoking user | `0700` | File-sourced secrets, each `0600` |
+| `~/.config/flowd/push-key` | the invoking user | `0600` | SSH key for arbiter/`origin` trunk pushes |
+| `~/.cache/flowd/` | the invoking user | `0700` | Build caches (`CacheMount`) |
+| `~/.local/state/flowd/durable/` | the invoking user | `0700` | `durable_root`: the durable store (`operations/`, `idempotency/`, `sessions/`, atomic JSON files). flowd refuses to start, naming the path, when it cannot open it |
+| `~/.local/state/flowd/context/` | the invoking user | `0700` | `context_root`: context service namespace stores and operation runtime |
+| `~/.local/state/flowd/repos/<project>/` | the invoking user | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
+| `~/.local/state/flowd/log/gate-audit.jsonl` | the invoking user | `0600` | One line per gate request (§7.2) |
+| `~/.local/state/flowd/log/runs.jsonl` | the invoking user | `0600` | The run ledger (§7.3) |
+| `~/.local/state/flowd/log/ci/<date>/<run-id>.jsonl` | the invoking user | under `log/` (`0750`) | Per-run scrubbed output log |
+
+The paths are defaults, not constants: each is a `config.yaml` key
+(`socket`, `run_root`, `cache_root`, `log_root`, `repos_root`,
+`context_root`, `durable_root`), and `policy.yaml`, `secrets/` and
+`push-key` sit beside whichever `config.yaml` flowd loaded.
 
 Startup self-check, refusing to start on any failure: every path in the
 table has the listed owner and mode or stricter; `config.yaml` and
@@ -126,7 +139,7 @@ retry — a misconfigured flowd is an operator's problem to see, not to have
 papered over by restarts.
 
 Caller identity: In legacy v1 mode, `SO_PEERCRED` on accepted Unix connections
-yields `(uid, gid, pid)` to match `/etc/flowd/policy.yaml`.
+yields `(uid, gid, pid)` to match `~/.config/flowd/policy.yaml`.
 Following v2 platform qualification, ambient UID authority is retired: all v2 operations
 require an opaque scoped session credential checked against the flowd session store.
 OS identity (UID, GID/SID, PID) enriches audit logs and may restrict transport admission,
@@ -144,7 +157,7 @@ Cutover from UID-derived authority (`retire-v1-uid-authority`):
 Nothing changes until the operator opts in. With neither key below set, a
 `legacy_uid` listener keeps matching `policy.yaml` on the caller's uid, and
 flowd prints a startup line saying UID authority is active with no expiry.
-`/etc/flowd/config.yaml` has two settings:
+`~/.config/flowd/config.yaml` has two settings:
 
 ```yaml
 legacy_migration:
@@ -270,7 +283,7 @@ Semantics the client must honour:
   the client*, before any request: exit `EXIT_REFUSED` (6) with
 
   ```
-  flowd is not running or not reachable at /run/flowd/flowd.sock (EACCES).
+  flowd is not running or not reachable at $XDG_RUNTIME_DIR/flowd/flowd.sock (EACCES).
     This command needs it: <command>.
     Check: systemctl status flowd; is uid 1000 in group flowd-clients?
   ```
@@ -315,9 +328,9 @@ Nothing inside flowd can bound an attempt when flowd itself is stuck or dead. `f
 
 | path | owner / mode | what |
 |---|---|---|
-| `/run/flowd/flowd-watchdog.sock` | `flowd:flowd 0660` | the protocol socket |
-| `/run/flowd/flowd-watchdog.token` | `flowd:flowd 0600` | the renewal credential, regenerated at every watchdog start; flowd re-reads it per `Renew`. `/run/flowd` is never mounted into a container, so **the workload cannot renew** |
-| `/var/lib/flowd/watchdog/registry.json` | `flowd:flowd 0700` dir | the registry: one entry per armed attempt, rewritten atomically (temp, fsync, rename, dir fsync) on every change |
+| `$XDG_RUNTIME_DIR/flowd/flowd-watchdog.sock` (beside flowd's socket) | flowd's uid, `0660` | the protocol socket |
+| `$XDG_RUNTIME_DIR/flowd/flowd-watchdog.token` | flowd's uid, `0600` | the renewal credential, regenerated at every watchdog start; flowd re-reads it per `Renew`. The socket's directory is never mounted into a container, so **the workload cannot renew** |
+| `<durable_root>/watchdog/registry.json` (the watchdog's `--registry`) | flowd's uid, `0700` dir | the registry: one entry per armed attempt, rewritten atomically (temp, fsync, rename, dir fsync) on every change |
 
 **Protocol**: one serde_json request per connection (client writes, half-closes; the watchdog answers and closes), tagged `"op"` / `"result"`:
 
@@ -358,23 +371,29 @@ flowd runs as the invoking user by default; root is an explicit opt-in. With no 
 
 With no `XDG_RUNTIME_DIR` (the spec names no default for it), the socket and run records fall back to `$XDG_STATE_HOME/flowd/run/`, so nothing leaves `HOME`. `forgectl`'s `flowd.socket` defaults to the same socket. Lazy-spawn passes `$FLOWD_CONFIG` when set, else the user `config.yaml`, whether or not it exists; it never falls back to the system config.
 
-**Installing it** (`flowd-same-user-install`): `scripts/install-flowd.sh` with no arguments is the same-user install. It needs no root and no prefix: flowd, forgectl and workctl go to `~/.local/bin`, the table above is created owned by the invoking user, and `scripts/flowd.service` goes to `$XDG_CONFIG_HOME/systemd/user/flowd.service` (running `%h/.local/bin/flowd`, no `--config`). It runs `systemctl --user daemon-reload` and never enables or starts the unit; `--dry-run` lists only paths under `HOME` and the XDG directories. `flowd bootstrap operator` runs as the user who owns the config. The protected profile (`--profile protected`, system unit `scripts/flowd-system.service`) is an explicit opt-in that refuses without `--reason "<why>"`.
+**Installing it** (`flowd-same-user-install`): `scripts/install-flowd.sh` with no arguments is the same-user install. It needs no root and no prefix: flowd, forgectl and workctl go to `~/.local/bin`, the table above is created owned by the invoking user, and `scripts/flowd.service` goes to `$XDG_CONFIG_HOME/systemd/user/flowd.service` (running `%h/.local/bin/flowd`, no `--config`). It runs `systemctl --user daemon-reload` and never enables or starts the unit; `--dry-run` lists only paths under `HOME` and the XDG directories. `flowd bootstrap operator` runs as the user who owns the config. The protected profile (`--system`, the same as `--profile protected`; system unit `scripts/flowd-system.service`) is an explicit opt-in that refuses without `--reason "<why>"`.
 
-The system tree shown in §5.1, §5.2 and §9 is the **protected** install profile's layout and is reached only explicitly: pass `--config` at the system `config.yaml` (and `FLOWD_CONFIG` for lazy-spawn clients). A config that declares `profile: protected` fills every root it leaves unset from the system tree instead of the user layout. A process with no absolute `HOME` and no XDG variables has no user tree. flowd, `flowd grants`, `flowd bootstrap` and lazy-spawn then refuse by name ("no HOME or XDG directories to put flowd's files under; pass --config <file> (or set FLOWD_CONFIG)"), as does loading any config that leaves a root unset. They never fall back to the system tree. The `forgectl` client socket stays unset rather than defaulting to the system socket.
+The system tree (§9.0 "System install", the only section that lists it) is the **protected** install profile's layout and is reached only explicitly: `scripts/install-flowd.sh --system --reason "<why>"` lays it down, and `flowd --system` (or `--config` at the system `config.yaml`, with `FLOWD_CONFIG` for lazy-spawn clients) loads it. `--system` and `--config` together are refused. A config that declares `profile: protected` fills every root it leaves unset from the system tree instead of the user layout. A process with no absolute `HOME` and no XDG variables has no user tree. flowd, `flowd grants`, `flowd bootstrap` and lazy-spawn then refuse by name ("no HOME or XDG directories to put flowd's files under; pass --config <file> (or set FLOWD_CONFIG)"), as does loading any config that leaves a root unset. They never fall back to the system tree. The `forgectl` client socket stays unset rather than defaulting to the system socket.
 
-### 5.1 `/etc/flowd/config.yaml`
+**The docker socket is the one carve-out.** A same-user run writes nothing outside `HOME` and the XDG directories, and reads only read-only system files (the dynamic linker cache, NSS files such as `passwd` and `group`, git's system config). It still connects to the docker daemon, which is a system service: flowd's docker client uses `DOCKER_HOST` when it is a `unix://` URL, else the daemon's standard socket `/var/run/docker.sock` (`crates/flowd/src/docker_api/engine.rs`), and every `docker` command flowd runs reads `DOCKER_HOST` the same way. flowd connects to that socket and never creates, chmods or binds it. Rootless docker needs no carve-out at all: set `DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock` in flowd's environment. No confined step ever gets the socket: `docker_argv` emits no `docker.sock` mount, and `forge_core::ci_backend` refuses an operator `-v .../docker.sock` argument by name.
+
+### 5.1 `config.yaml`
+
+`~/.config/flowd/config.yaml` by default (§5.0). Every root key below is
+optional: leave it out to get the §5.0 path. A value given here is used as
+written, with no `~` or `$VAR` expansion, so it is an absolute path.
 
 ```yaml
-socket: /run/flowd/flowd.sock        # default; listed so it is greppable
+# socket: <§5.0 default>             # e.g. $XDG_RUNTIME_DIR/flowd/flowd.sock
 egress_network: forgectl-egress      # flowd creates this itself (docker network
                                       # create --internal <name>) if it does not
                                       # already exist — see the self-provisioning
                                       # note below. Naming it here is still
                                       # required iff network_grants is non-empty;
                                       # provisioning it by hand is not.
-cache_root: /var/lib/flowd/cache
-run_root: /run/flowd/runs
-log_root: /var/log/flowd
+# cache_root: <§5.0 default>         # ~/.cache/flowd
+# run_root: <§5.0 default>           # $XDG_RUNTIME_DIR/flowd/runs
+# log_root: <§5.0 default>           # ~/.local/state/flowd/log
 
 # Boolean gate: may this step have this capability at all on this node.
 # Shape and matching identical to today's GlobalConfig.capability_grants
@@ -423,7 +442,7 @@ secret_grants:
   - name: registry-token
     project: ctl
     step: push-image
-    source: { file: /etc/flowd/secrets/registry-token }
+    source: { file: /home/alice/.config/flowd/secrets/registry-token }
   - name: npm-token
     project: ctl
     step: publish
@@ -431,7 +450,7 @@ secret_grants:
 
 push:
   remote: arbiter                       # or origin; the remote merge-feature pushes trunk to
-  key: /etc/flowd/push-key
+  key: /home/alice/.config/flowd/push-key
   git_identity: "flowd <flowd@node-e691333>"   # committer identity for the merge commit flowd
                                               # creates, see §7.1
 
@@ -471,7 +490,7 @@ control_plane:
   context_read_concurrency: 16
   context_maintenance_concurrency: 1
 # Where the context service keeps namespace stores and its operation runtime.
-context_root: /var/lib/flowd/context
+# context_root: <§5.0 default>       # ~/.local/state/flowd/context
 ```
 
 ## Unavailable execution profiles
@@ -578,7 +597,10 @@ created / chowned" row) — a loud, fail-closed break, never a silent
 plaintext leak, but one every operator upgrading a real (non-dogfood,
 separate-uid) install must actually do, not merely read about.
 
-### 5.2 `/etc/flowd/policy.yaml`
+### 5.2 `policy.yaml`
+
+`policy.yaml` sits beside the `config.yaml` flowd loaded:
+`~/.config/flowd/policy.yaml` by default.
 
 ```yaml
 gate:
@@ -636,7 +658,7 @@ via `RunExecutor::run_full_env_with_grants`):
    and `sandbox_for_step`, now inside flowd. Start from the caller's
    `sandbox`; `network` granted → `network = <egress_network>` plus literal
    `HTTP_PROXY=`/`HTTPS_PROXY=` pushed into `docker_args` (the idiom
-   `forge_sandbox::docker_argv` already uses for `HOME=/tmp`); `image`
+   `forge_sandbox::docker_argv` already uses for the private login `HOME`); `image`
    granted → replace `image`; `docker_arg` granted → append. Cache mounts
    from `step.cache` are rooted under `cache_root` exactly as
    `universal-isolation.md` §"Per-step build caches" specifies.
@@ -719,7 +741,7 @@ slot is free only after both.
 
    | command | flowd does | `args` |
    |---|---|---|
-   | `merge-feature` | Requires a run-ledger line: `project`, `sha == args.head_sha`, `workflow_hash == args.workflow_hash`, `exit_code == 0`. Missing → `refused` ("flowd has no passing run for 6926e54 under workflow hash …; run `forgectl sync-all <id>`"). Then, in a private clone under `/var/lib/flowd/repos/<project>` kept in sync by fetch: fetch `args.branch` from the caller's repo path, verify it fast-forwards or merges cleanly onto the remote trunk tip `args.expected_trunk_sha`, create the merge commit as `push.git_identity`, `git push --force-with-lease=<trunk>:<expected_trunk_sha>` to `push.remote` with `push.key`. Return the new trunk sha. The caller then fetches, fast-forwards its own trunk, deletes the branch and updates the plan store — all in the caller's own files, as today. | `head_sha`, `branch`, `workflow_hash`, `expected_trunk_sha` |
+   | `merge-feature` | Requires a run-ledger line: `project`, `sha == args.head_sha`, `workflow_hash == args.workflow_hash`, `exit_code == 0`. Missing → `refused` ("flowd has no passing run for 6926e54 under workflow hash …; run `forgectl sync-all <id>`"). Then, in a private clone under `~/.local/state/flowd/repos/<project>` kept in sync by fetch: fetch `args.branch` from the caller's repo path, verify it fast-forwards or merges cleanly onto the remote trunk tip `args.expected_trunk_sha`, create the merge commit as `push.git_identity`, `git push --force-with-lease=<trunk>:<expected_trunk_sha>` to `push.remote` with `push.key`. Return the new trunk sha. The caller then fetches, fast-forwards its own trunk, deletes the branch and updates the plan store — all in the caller's own files, as today. | `head_sha`, `branch`, `workflow_hash`, `expected_trunk_sha` |
    | `set-ci`, `set-review`, `set-default-branch`, `import` | Policy + audit only; returns `done`. The caller performs the local write. (These write the caller's own plan store; flowd's contribution is that the act is policy-gated, expiring, and recorded where the caller cannot edit — see §2.) | command-specific echo |
 
    The merge is performed from flowd's own clone, not the caller's
@@ -729,7 +751,7 @@ slot is free only after both.
 
 ### 7.2 Gate audit log
 
-`/var/log/flowd/gate-audit.jsonl`, one JSON object per request:
+`~/.local/state/flowd/log/gate-audit.jsonl`, one JSON object per request:
 
 ```json
 {"ts":"2026-09-03T19:14:58Z","uid":1000,"pid":48213,"command":"merge-feature",
@@ -744,7 +766,7 @@ implying more.
 
 ### 7.3 Run ledger
 
-`/var/log/flowd/runs.jsonl`, one line per completed `run_step`:
+`~/.local/state/flowd/log/runs.jsonl`, one line per completed `run_step`:
 
 ```json
 {"ts":"2026-09-03T19:12:15Z","run_id":"20260903T191215Z-abc","uid":1000,
@@ -770,7 +792,7 @@ fresh green run.
 Implemented under `flowd-v2-peer-receipts-protected-push` (completing `flowd-transports.md` §7.2, §7.3):
 
 1. **Receipt generation and signing (`signed-receipts`):**
-   - Dedicated Ed25519 receipt key, distinct from TLS, the node identity key (`forge_core::node`) and the push credential (`check_key_distinctness` refuses to start on a shared path or shared bytes). Path: `receipt_key` in `config.yaml`, else the install profile's key custody path — protected: `/etc/flowd/receipt.key` beside `config.yaml` (flowd account, `0600`); developer: `$XDG_CONFIG_HOME/flowd/receipt.key` (`~/.config/flowd/receipt.key`). Generated on first start as PKCS#8, `0600` in a `0700` directory; never rewritten. The key id is `rk-` + the first 16 hex of SHA-256 of the public key; startup logs key id, path and public key for the operator to copy into `trusted_executors`.
+   - Dedicated Ed25519 receipt key, distinct from TLS, the node identity key (`forge_core::node`) and the push credential (`check_key_distinctness` refuses to start on a shared path or shared bytes). Path: `receipt_key` in `config.yaml`, else the install profile's key custody path — protected: `~/.config/flowd/receipt.key` beside `config.yaml` (flowd account, `0600`); developer: `$XDG_CONFIG_HOME/flowd/receipt.key` (`~/.config/flowd/receipt.key`). Generated on first start as PKCS#8, `0600` in a `0700` directory; never rewritten. The key id is `rk-` + the first 16 hex of SHA-256 of the public key; startup logs key id, path and public key for the operator to copy into `trusted_executors`.
    - Issued only from `Succeeded` with cleanup confirmed (`ReceiptKey::sign_attempt`; `attempt_state::finalize`): no other state can produce a receipt.
    - Signs the domain-separated canonical payload: `flowd.execution-receipt.v2` + NUL + the RFC 8785 JCS bytes of the payload (`forge_flowd_protocol::receipt_canon`, canonicalizer `JCS_VERSION` pinned in the payload). Payload text from outside the process is parsed with duplicate-key and unknown-field rejection; every field is required (absent is an error, `expected_trunk_oid = ""` and `build = null` are the explicit "not bound" spellings). No secret values.
    - Binds: project, candidate object id and format, expected trunk tip (the destination's tip at candidate verification), execution and attempt ids, full manifest digest + format + schema, policy revision, ordered required step results, build provenance, platform, execution profile, install profile, issuer and receipt key id, timestamps, outcome and cleanup state. One receipt covers one whole attempt: step successes from different attempts cannot be assembled.
@@ -835,6 +857,44 @@ already listening and simply never observes an idle timeout worth exiting
 for. Where the two disagree about how the daemon starts and stops,
 `lazy-spawn.md` wins; everything else about installing and running the unit
 below is unchanged.
+
+The default install is the same-user one (§5.0): `scripts/install-flowd.sh`
+with no arguments, a `systemctl --user` unit, nothing outside `HOME`. What
+follows in §9.0 is the explicit opt-in only.
+
+### 9.0 System install (`--system`, `--profile protected`)
+
+Reached only by `scripts/install-flowd.sh --system --reason "<why>"` (the
+same as `--profile protected`) and by `flowd --system`, which loads the
+system `config.yaml` below instead of the same-user one. Nothing defaults to
+this tree, and no refusal or hint names it for a same-user run.
+
+| Path (system install) | Owner:group | Mode | Purpose |
+|---|---|---|---|
+| `/usr/local/bin/flowd` | `root:root` | `0755` | The binary |
+| `/run/flowd/` | `flowd:flowd-clients` | `0750` | `RuntimeDirectory`; tmpfs |
+| `/run/flowd/flowd.sock` | `flowd:flowd-clients` | `0660` | The socket |
+| `/run/flowd/runs/<run-id>/` | `flowd:flowd` | `0700` | Per-run secret directory (§6.4) |
+| `/etc/flowd/config.yaml` | `flowd:flowd` | `0600` | Grants and node settings (§5.1) |
+| `/etc/flowd/policy.yaml` | `flowd:flowd` | `0600` | Gate policy (§5.2) |
+| `/etc/flowd/secrets/` | `flowd:flowd` | `0700` | File-sourced secrets, each `0600` |
+| `/etc/flowd/push-key` | `flowd:flowd` | `0600` | SSH key for arbiter/`origin` trunk pushes |
+| `/var/lib/flowd/cache/` | `flowd:flowd-clients` | `2770` | Build caches (`CacheMount`), setgid so container-written files stay group-readable |
+| `/var/lib/flowd/durable/` | `flowd:flowd` | `0700` | `durable_root`: the durable store (`operations/`, `idempotency/`, `sessions/`, atomic JSON files). Laid out by the installer; flowd refuses to start, naming the path, when it cannot open it |
+| `/var/lib/flowd/context/` | `flowd:flowd` | `0700` | `context_root`: context service namespace stores and operation runtime |
+| `/var/lib/flowd/repos/<project>/` | `flowd:flowd` | `0700` | flowd's private clone for `merge-feature` (§7.1), kept in sync by fetch |
+| `/var/log/flowd/gate-audit.jsonl` | `flowd:flowd` | `0600` | One line per gate request (§7.2) |
+| `/var/log/flowd/runs.jsonl` | `flowd:flowd` | `0600` | The run ledger (§7.3) |
+| `/var/log/flowd/ci/<date>/<run-id>.jsonl` | `flowd:flowd-clients` | `0640` | Per-run scrubbed output log |
+
+Users and groups: system user `flowd` (no login shell, no home); group
+`flowd-clients` — the operator adds the uid(s) that may talk to flowd, once;
+`flowd` is a member of `docker`. The agent's uid is **not** in `docker`.
+
+The watchdog's files on a system install: `/run/flowd/flowd-watchdog.sock`
+(`flowd:flowd 0660`), `/run/flowd/flowd-watchdog.token` (`flowd:flowd
+0600`) and the registry `/var/lib/flowd/watchdog/registry.json` (`0700
+flowd:flowd` dir), as the system `flowd-watchdog.service` passes them.
 
 `flowd.service`:
 
@@ -901,18 +961,21 @@ verify the fingerprint, enrol controllers** (`clean-vm-install-test`):
    sessions are children of a controller and are refused the
    administrative route by action.
 
+### 9.0.1 Other profiles
+
 A developer-profile install (`--profile developer --prefix <dir>`) has no
 bootstrap step and behaves exactly as before: it reports `developer` by
 design and nothing in §9.4 applies to it.
 
 ### 9.1 Install profiles (`protected-install-profile`)
 
-Two named install profiles exist, and `scripts/install-flowd.sh --profile
-<name>` lays down one or the other:
+Three named install profiles exist, and `scripts/install-flowd.sh --profile
+<name>` lays down one of them:
 
 | Profile | Installer does | Who runs flowd |
 |---|---|---|
-| `protected` (default) | creates the `flowd` user and the `flowd`/`flowd-clients` groups; every §3 path with its owner and mode; key custody under `/etc/flowd` (`push-key`, `secrets/`, `0600`/`0700` `flowd:flowd`); installs `/etc/systemd/system/flowd.service`, the `flowd-watchdog` binary and `flowd-watchdog.service` (§4.2; wanted by `flowd.service`, enable it with `systemctl enable --now flowd-watchdog`), and `/var/lib/flowd/watchdog/` (`0700 flowd:flowd`). Root only. | the `flowd` account, under systemd |
+| `user` (default) | the §3 same-user layout under `HOME` and the XDG directories, owned by the invoking user; flowd, forgectl and workctl in `~/.local/bin`; a `systemctl --user` unit. No account, no root (§5.0). | the invoking user |
+| `protected` (`--system`) | the system install of §9.0: the `flowd` user and the `flowd`/`flowd-clients` groups; the §9.0 system table with its owners and modes, key custody included; the system `flowd.service`, the `flowd-watchdog` binary and `flowd-watchdog.service` (§4.2; wanted by `flowd.service`, enable it with `systemctl enable --now flowd-watchdog`), and the watchdog registry directory. Root only, and only with `--reason`. | the `flowd` account, under systemd |
 | `developer` | the same-user path of [`lazy-spawn.md`](lazy-spawn.md) §8: the §3 layout under a required `--prefix`, owned by the invoking user, no account, no unit, no root. | the invoking user, usually lazy-spawned |
 
 `--dry-run` prints the plan for either profile (`plan: <kind> <path>
@@ -929,8 +992,8 @@ check holds:
 |---|---|
 | `separate_uid` | the process runs as the resolved `flowd` account, which is not root |
 | `service_groups` | groups `flowd` and `flowd-clients` both resolve |
-| `socket_dir_custody` | `/run/flowd/` is `flowd:flowd-clients`, `0750` or stricter |
-| `socket_custody` | `/run/flowd/flowd.sock`, if present, is `flowd:flowd-clients`, `0660` or stricter |
+| `socket_dir_custody` | the socket's directory is `flowd:flowd-clients`, `0750` or stricter |
+| `socket_custody` | the socket, if present, is `flowd:flowd-clients`, `0660` or stricter |
 | `config_custody` | `config.yaml` is `flowd:flowd`, `0600` or stricter |
 | `policy_custody` | `policy.yaml` is `flowd:flowd`, `0600` or stricter |
 | `push_key_custody` | `push-key` is `flowd:flowd`, `0600` or stricter |
@@ -1114,7 +1177,7 @@ constraint that recovery needs root and revokes the old tree.
 - `RunExecutor::run_full_env_with_grants` loses its `capability_grants`
   parameter and sends `run_step` instead. `CiExec.capability_grants` goes
   with it. `GlobalConfig.capability_grants` and the `GLOBAL_SECTIONS` entry
-  for it are removed — grants live in `/etc/flowd/config.yaml` only, and
+  for it are removed — grants live in `~/.config/flowd/config.yaml` only, and
   `~/.config/forgectl/config.yaml` no longer has a place to put one (a
   leftover entry is a load-time error naming the new location).
 - `capability_families!`'s `Gate` arm keeps its five commands; the check for
@@ -1125,7 +1188,7 @@ constraint that recovery needs root and revokes the old tree.
 - `merge-feature` splits: readiness computation and the local bookkeeping
   stay; the merge commit and push become the `gate` request in §7.1.
 - Refusal text in `check_capability` for the gate family names
-  `/etc/flowd/policy.yaml` instead of `FORGECTL_CAPS=`.
+  `~/.config/flowd/policy.yaml` instead of `FORGECTL_CAPS=`.
 
 `workctl` (`flowd-gate-authority`):
 

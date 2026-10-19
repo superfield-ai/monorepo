@@ -347,6 +347,26 @@ fn protected_is_an_opt_in_that_requires_a_named_reason() {
     assert!(String::from_utf8_lossy(&allowed.stdout).starts_with("plan: profile protected\n"));
 }
 
+/// `ctl-unprivileged-by-default`: `--system` is the named way to ask for the
+/// system layout. It is `--profile protected`, reason and all.
+#[test]
+fn the_system_flag_is_the_protected_opt_in() {
+    let fixture = Fixture::new("system");
+    let refused = fixture.run_plain(&["--dry-run", "--system"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--system (--profile protected)"),
+        "{}",
+        text(&refused)
+    );
+
+    let allowed = fixture.run_plain(&["--dry-run", "--system", "--reason", "shared CI host"]);
+    assert!(allowed.status.success(), "{}", text(&allowed));
+    let plan = String::from_utf8_lossy(&allowed.stdout).to_string();
+    assert!(plan.starts_with("plan: profile protected\n"), "{plan}");
+    assert!(plan.contains(" /etc/flowd/config.yaml "), "{plan}");
+}
+
 #[test]
 fn the_user_install_takes_no_prefix() {
     let fixture = Fixture::new("prefix");
