@@ -8,7 +8,11 @@
 //!   build. The forgectl arm and the external fixture arm are gated
 //!   skeletons, and the external arm also needs `--allow-external-fixture`
 //!   and a `--fixture-path` clear of the working repository.
+//! - `run --coding-config` drives the `coding` arms through a real harness
+//!   (`eval_coding.rs`): native, plain handoff and contextctl, one command.
 //! - `report` turns a results file into `report.md` plus a `raw.jsonl` copy.
+//! - `qualify` judges a coding results file and a validation-matrix file
+//!   against a coding preregistration and writes the release decision.
 //! - `capture` turns what workctl already records (the execution store and the
 //!   parking store) into one raw record line. Read-only: it never writes to
 //!   either store.
@@ -17,10 +21,12 @@
 //! opened, so `eval` works with any `--db`. Running a real evaluation is an
 //! operator-run step outside this build.
 
+use crate::eval_coding::{CodingArmConfig, CodingArmExecutor};
 use crate::execution_store::{read_records, ExecutionRecord};
 use crate::parking_store::ParkedRecord;
 use clap::Subcommand;
 use forge_core::exit::CommandOutcome;
+use forge_eval::coding::CodingPreregistration;
 use forge_eval::{
     report, run_all, ExternalFixtureConfig, ExternalFixtureExecutor, FakeExecutor, KindRouter,
     Manifest, Outcome, RawRecord, RunObservation, RunOptions,
@@ -53,6 +59,22 @@ pub(crate) enum EvalCommands {
         /// Scratch checkout for the external fixture arm; never the working repository
         #[arg(long)]
         fixture_path: Option<PathBuf>,
+        /// The coding arm configuration (harness, check, preregistration)
+        #[arg(long)]
+        coding_config: Option<PathBuf>,
+    },
+    /// Judge coding results and the validation matrix; write qualification.md
+    Qualify {
+        /// The coding preregistration
+        #[arg(long)]
+        preregistration: PathBuf,
+        #[arg(long)]
+        results: PathBuf,
+        /// JSONL of validation-matrix case results; absent means none ran
+        #[arg(long)]
+        matrix: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Write report.md and a raw.jsonl copy from a results file
     Report {
@@ -161,6 +183,7 @@ pub(crate) fn execute_eval(db_path: &Path, command: &EvalCommands) -> CommandOut
             stop_after,
             allow_external_fixture,
             fixture_path,
+            coding_config,
         } => {
             let m = match load_manifest(manifest) {
                 Ok(m) => m,
@@ -184,9 +207,17 @@ pub(crate) fn execute_eval(db_path: &Path, command: &EvalCommands) -> CommandOut
             } else {
                 None
             };
+            let coding = match coding_config {
+                None => None,
+                Some(path) => match coding_executor(path, &m) {
+                    Ok(e) => Some(Box::new(e) as Box<dyn forge_eval::ArmExecutor>),
+                    Err(e) => return eval_refuse(e),
+                },
+            };
             let router = KindRouter {
                 fake: FakeExecutor::new(),
                 external,
+                coding,
             };
             match run_all(
                 &m,
@@ -231,6 +262,22 @@ pub(crate) fn execute_eval(db_path: &Path, command: &EvalCommands) -> CommandOut
                 Err(e) => eval_fail(e),
             }
         }
+        EvalCommands::Qualify {
+            preregistration,
+            results,
+            matrix,
+            out,
+        } => match qualify(preregistration, results, matrix.as_deref(), out) {
+            Ok(permitted) => {
+                println!(
+                    "wrote {} (readiness {})",
+                    out.join("qualification.md").display(),
+                    if permitted { "permitted" } else { "forbidden" }
+                );
+                CommandOutcome::ok()
+            }
+            Err(e) => eval_refuse(e),
+        },
         EvalCommands::Capture {
             feature,
             arm,
@@ -266,6 +313,55 @@ pub(crate) fn execute_eval(db_path: &Path, command: &EvalCommands) -> CommandOut
             CommandOutcome::ok()
         }
     }
+}
+
+fn load_preregistration(path: &Path) -> Result<CodingPreregistration, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    CodingPreregistration::parse(&text)
+}
+
+/// The coding executor for `run`. The manifest being run must be the one the
+/// preregistration fixed, so no run can be judged against other terms.
+pub(crate) fn coding_executor(
+    config: &Path,
+    manifest: &Manifest,
+) -> Result<CodingArmExecutor, String> {
+    let cfg = CodingArmConfig::load(config)?;
+    let prereg = load_preregistration(&cfg.preregistration)?;
+    let issues = prereg.validate();
+    if !issues.is_empty() {
+        return Err(format!("preregistration refused:\n{}", issues.join("\n")));
+    }
+    if &prereg.manifest != manifest {
+        return Err("the manifest is not the one the coding preregistration fixed".into());
+    }
+    Ok(CodingArmExecutor::new(cfg, &prereg))
+}
+
+/// Write `qualification.md` and return whether readiness is permitted.
+pub(crate) fn qualify(
+    preregistration: &Path,
+    results: &Path,
+    matrix: Option<&Path>,
+    out: &Path,
+) -> Result<bool, String> {
+    let prereg = load_preregistration(preregistration)?;
+    let records = forge_eval::runner::read_results(results, false).map_err(|e| e.to_string())?;
+    let matrix = match matrix {
+        Some(p) => forge_eval::coding::read_matrix(
+            &std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?,
+        )?,
+        None => Vec::new(),
+    };
+    let e = forge_eval::coding::evaluate(&prereg, &records, &matrix)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(
+        out.join("qualification.md"),
+        forge_eval::coding::render(&prereg, &e),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(e.readiness == forge_eval::support::Readiness::Permitted)
 }
 
 /// What a sidecar store says about a feature. `None` for the outer layer means

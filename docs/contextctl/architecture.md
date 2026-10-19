@@ -1647,3 +1647,83 @@ Honest limits:
 - No real support workload, model or human-reviewed trial has been run. The
   fixture shows the gate works. It is not a production-readiness result, and
   no readiness or improvement claim is made for support.
+
+**Shipped by `ctx-continuation-qualification`** (`crates/eval/src/coding.rs`,
+`workctl/src/eval_coding.rs`, `workctl eval run --coding-config` and
+`workctl eval qualify`; tests in `crates/eval/tests/coding.rs`,
+`crates/contextctl/tests/continuation_qualification.rs` and
+`workctl/src/tests/eval_coding.rs`). This is the qualification *tooling* and
+its first developer-profile matrix evidence. It is not a qualification
+result, and no readiness or improvement claim is made for coding.
+
+The gate (`forge_eval::coding`):
+- A `CodingPreregistration` embeds the corpus manifest the shared runner
+  executes. It names three arms of kind `coding`, one per role: `native`,
+  `handoff` and `contextctl`. The manifest refuses arms whose harness, model,
+  budget or hardware differ. The registration versions a chronological
+  held-out workload over those tasks, with packages, branch and a `small`
+  flag for tasks a handoff should handle. It declares the sample size (every
+  task times every run), margins, budget, claims and deployments. It also
+  lists the required validation-matrix cases, at least one per family:
+  storage, continuation, freshness, workflow, authority and semantics.
+- It refuses a registration without a protected separate-identity
+  deployment. It refuses a developer deployment whose label does not say
+  "developer", and any deployment that declares no limits.
+- `evaluate` reads the runner's results file and a matrix file. Records and
+  matrix results must carry the registration's digest and postdate it.
+- Every assigned item stays in the denominator. A missing, failed,
+  incomplete or unresolved item counts against its arm. A completed change
+  counts as correct only with a passing check by someone other than its
+  generator.
+- Continuity, retrieval and end-task margins are judged separately, on the
+  worst case the unknowns allow. The report prints the range.
+- Correctness and authority regressions are found per item against both
+  baselines. Repeated errors, cross-package and cross-branch regressions,
+  recovery seconds, human minutes, tokens and cost are reported per arm and
+  in total.
+- A capability is claimed for a deployment only when every required case of
+  its family passed there. A missing case is unavailable, never passed.
+- A failed or unknown margin, a missing item, an unchecked completion, a
+  changed harness or model, an exceeded or unreported budget, or a matrix
+  case that did not pass forbids the readiness claim. The release decision
+  names each reason.
+
+The real arm (`workctl/src/eval_coding.rs`):
+- One harness command runs on every arm, in a fresh clone of the task
+  snapshot. The `start` phase runs, then the workspace is destroyed.
+- Native and handoff recover with a fresh clone. The handoff note lives
+  outside the workspace and survives.
+- The contextctl arm checkpoints, retains the workspace through the coding
+  contract and records the interruption in the tail. It then restores the
+  workspace and hands the harness the checkpoint-plus-tail continuation.
+- Continuity is measured by the executor before the harness resumes: the
+  recovered workspace must hold the interrupted work.
+- After the `resume` phase, an independent check command decides
+  correctness. What the harness does not report (harness, model, tokens,
+  cost, repeated errors) stays unknown. An unreported harness or model is
+  a confounder.
+
+Matrix evidence shipped here, developer profile only, through the
+`contextctl-coding` client:
+- Storage: a torn journal tail after a crash is trimmed, and capture
+  continues at the next position.
+- Continuation: a destroyed workspace resumes with both frontiers, its tail
+  and the exact dirty work. A boundary past capture is refused. The client
+  log never prints a secret held in the dirty work.
+- Freshness: a dependency change turns learned advice into
+  `revalidate_first`.
+- Authority: evidence from a non-authoritative producer is refused.
+
+Honest limits, each of which keeps the readiness claim forbidden:
+- No protected separate-identity deployment has been qualified. Every
+  protected case is recorded as unavailable.
+- flowd and executor crashes, publication retries, cancellation races,
+  continuous intake under saturated maintenance, policy and source changes
+  through the service, and denied cross-scope reads between real principals
+  are covered by their owning features' tests. They are not run through
+  this matrix, so their families are not claimed here.
+- No negation or contradiction audit runs through the coding client. The
+  semantics family is unavailable.
+- No real harness, model or held-out workload has been run. The workctl
+  tests drive a shell-stub harness, which proves the executor and the
+  gate. They are not evidence of contextctl value.

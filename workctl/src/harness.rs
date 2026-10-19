@@ -28,6 +28,7 @@ mod flow_engine;
 use flow_engine::RunConfig;
 
 mod eval_cmd;
+mod eval_coding;
 mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;

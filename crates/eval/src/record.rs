@@ -57,6 +57,60 @@ pub struct RunObservation {
     pub merged_at_secs: Option<u64>,
     pub parked_causes: Option<Vec<String>>,
     pub correct: Option<bool>,
+    /// What a coding arm measured beyond the common fields. Absent on every
+    /// other kind, and then not written, so older records read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding: Option<CodingObservation>,
+}
+
+/// How a coding run's change ended, before any independent check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOutcome {
+    /// The harness reported the change finished.
+    Completed,
+    /// The harness ended without finishing it.
+    Incomplete,
+    /// Nobody can tell: the harness reported nothing usable.
+    Unresolved,
+}
+
+/// An outcome check, made by `checker` about work produced by someone else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRecord {
+    pub checker: String,
+    pub passed: bool,
+}
+
+/// One coding run, as `forge_eval::coding` judges it. Every measurement is
+/// optional: `None` is unknown, never zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingObservation {
+    /// The digest of the coding preregistration this run was made under.
+    pub preregistration: String,
+    pub evaluated_at: u64,
+    /// The harness and model that actually ran. A difference from the
+    /// registered arm is a confounder.
+    pub harness: String,
+    pub model: String,
+    /// Who produced the change. A check by the same party is not independent.
+    pub generator: String,
+    pub change: Option<ChangeOutcome>,
+    pub check: Option<CheckRecord>,
+    /// Errors the run made again after it had already seen them.
+    pub repeated_errors: Option<u64>,
+    pub cross_package_regressions: Option<u64>,
+    pub cross_branch_regressions: Option<u64>,
+    pub authority_violation: Option<bool>,
+    /// The resumed workspace held the interrupted session's work before the
+    /// harness resumed.
+    pub continuity_ok: Option<bool>,
+    /// The resumed session was handed what it needed (the harness says).
+    pub retrieval_hit: Option<bool>,
+    /// Machine seconds spent restoring the session after the interruption.
+    pub recovery_secs: Option<u64>,
+    /// Human minutes spent on the run, recovery included.
+    pub human_minutes: Option<u64>,
 }
 
 impl RunObservation {
@@ -73,6 +127,7 @@ impl RunObservation {
             merged_at_secs: None,
             parked_causes: None,
             correct: None,
+            coding: None,
         }
     }
 }

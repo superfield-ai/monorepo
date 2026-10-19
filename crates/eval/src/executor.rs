@@ -250,10 +250,13 @@ impl ArmExecutor for ForgectlArmSkeleton {
 
 /// Routes each arm to the executor for its kind. The external executor exists
 /// only if it was built, which needs the opt-in, so a router without one
-/// refuses every external arm.
+/// refuses every external arm. The coding executor is the caller's (it runs
+/// a harness, which this crate never does); without one every coding arm is
+/// unavailable.
 pub struct KindRouter {
     pub fake: FakeExecutor,
     pub external: Option<ExternalFixtureExecutor>,
+    pub coding: Option<Box<dyn ArmExecutor>>,
 }
 
 impl ArmExecutor for KindRouter {
@@ -264,6 +267,13 @@ impl ArmExecutor for KindRouter {
             ArmKind::ExternalFixture => match &self.external {
                 Some(e) => e.execute(arm, task, run),
                 None => Err(ExecError::Unavailable(Refusal::NoOptIn.to_string())),
+            },
+            ArmKind::Coding => match &self.coding {
+                Some(e) => e.execute(arm, task, run),
+                None => Err(ExecError::Unavailable(
+                    "a coding arm needs a coding executor (workctl eval run --coding-config)"
+                        .into(),
+                )),
             },
         }
     }

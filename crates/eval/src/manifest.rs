@@ -37,6 +37,27 @@ pub enum ArmKind {
     Forgectl,
     /// An external fixture arm such as GitHub. Needs an explicit opt-in.
     ExternalFixture,
+    /// The coding profile's real arm (`ctx-continuation-qualification`): one
+    /// harness run natively, with a plain maintained handoff, or with
+    /// contextctl, as the arm's `coding_role` says. Its executor is supplied
+    /// by the caller (workctl), since this crate spawns nothing.
+    Coding,
+}
+
+/// Which side of the coding comparison an arm of kind `coding` is. The
+/// harness, model and tools are the same in all three; only what carries the
+/// session across an interruption differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodingRole {
+    /// The harness and its native tools; nothing survives the interruption
+    /// but the commit the task started from.
+    Native,
+    /// The harness plus a plain handoff note it maintains outside the
+    /// workspace.
+    Handoff,
+    /// The harness plus contextctl capture, checkpoint and portable recovery.
+    Contextctl,
 }
 
 /// The spend limit of an arm. Integers only, so reports never print floats.
@@ -58,6 +79,13 @@ pub struct Arm {
     pub hardware_label: String,
     /// The tasks and snapshots this arm will run. Must equal the corpus.
     pub tasks: Vec<Task>,
+    /// The harness (agent CLI and its version) a `coding` arm runs. Every
+    /// coding arm of a manifest must name the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Required on a `coding` arm, refused on any other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_role: Option<CodingRole>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +154,17 @@ pub enum ManifestIssue {
         first: String,
         found: String,
     },
+    /// A coding arm without a role or harness, or a role on another kind.
+    CodingArm {
+        arm: String,
+        reason: String,
+    },
+    HarnessMismatch {
+        arm: String,
+        first_arm: String,
+        first: String,
+        found: String,
+    },
 }
 
 impl fmt::Display for ManifestIssue {
@@ -170,6 +209,11 @@ impl fmt::Display for ManifestIssue {
             HardwareMismatch { arm, first_arm, first, found } => write!(
                 f,
                 "hardware mismatch: arm {arm:?} is labelled {found:?} but arm {first_arm:?} is labelled {first:?}"
+            ),
+            CodingArm { arm, reason } => write!(f, "coding arm {arm:?}: {reason}"),
+            HarnessMismatch { arm, first_arm, first, found } => write!(
+                f,
+                "harness mismatch: arm {arm:?} runs {found:?} but arm {first_arm:?} runs {first:?}"
             ),
         }
     }
@@ -278,6 +322,46 @@ impl Manifest {
                         found: arm.hardware_label.clone(),
                     });
                 }
+            }
+        }
+        issues.extend(self.coding_issues());
+        issues
+    }
+
+    /// The coding rules: a `coding` arm names its role and harness, no other
+    /// kind carries a role, and every coding arm runs the same harness.
+    fn coding_issues(&self) -> Vec<ManifestIssue> {
+        let mut issues = Vec::new();
+        let mut first: Option<&Arm> = None;
+        for arm in &self.arms {
+            let coding = arm.kind == ArmKind::Coding;
+            let bad = |reason: &str| ManifestIssue::CodingArm {
+                arm: arm.id.clone(),
+                reason: reason.into(),
+            };
+            if coding && arm.coding_role.is_none() {
+                issues.push(bad("names no coding_role"));
+            }
+            if coding && arm.harness.as_deref().is_none_or(str::is_empty) {
+                issues.push(bad("names no harness"));
+            }
+            if !coding && arm.coding_role.is_some() {
+                issues.push(bad("carries a coding_role but is not of kind coding"));
+            }
+            if !coding {
+                continue;
+            }
+            match first {
+                None => first = Some(arm),
+                Some(f) if f.harness != arm.harness => {
+                    issues.push(ManifestIssue::HarnessMismatch {
+                        arm: arm.id.clone(),
+                        first_arm: f.id.clone(),
+                        first: f.harness.clone().unwrap_or_default(),
+                        found: arm.harness.clone().unwrap_or_default(),
+                    })
+                }
+                Some(_) => {}
             }
         }
         issues

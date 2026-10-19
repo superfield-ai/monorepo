@@ -101,5 +101,6 @@ mod tests {
     include!("tests/claim_execution_map.rs");
     include!("tests/status.rs");
     include!("tests/context_adapter.rs");
+    include!("tests/eval_coding.rs");
     include!("tests/trunk_merge.rs");
 }

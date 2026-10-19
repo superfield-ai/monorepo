@@ -219,6 +219,7 @@ fn the_external_arm_builds_only_with_the_flag_and_a_clear_fixture_and_is_still_a
     let router = KindRouter {
         fake: FakeExecutor::new(),
         external: Some(ext),
+        coding: None,
     };
     let mut m = common::manifest();
     m.arms[1].kind = forge_eval::ArmKind::ExternalFixture;
@@ -238,6 +239,7 @@ fn a_router_without_the_external_executor_refuses_external_arms() {
     let router = KindRouter {
         fake: FakeExecutor::new(),
         external: None,
+        coding: None,
     };
     let e = run_all(&m, &router, &path, &RunOptions::default()).unwrap_err();
     assert!(e.to_string().contains("opt-in"), "{e}");
