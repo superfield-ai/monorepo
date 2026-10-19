@@ -1305,6 +1305,47 @@ fn apply_login(
     profile: &forge_sandbox::AuthProfile,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<forge_core::SandboxConfig, String> {
+    #[cfg(not(test))]
+    let provision = &forge_sandbox::egress_proxy::provision;
+    #[cfg(test)]
+    let provision = &fake_egress;
+    apply_login_with(config, profile, env, provision)
+}
+
+/// Provisions an egress path for a host set: the real one starts a proxy on
+/// an internal docker network, a test hands in a fixed plan.
+type ProvisionEgress<'a> =
+    dyn Fn(&[String]) -> Result<forge_sandbox::egress_proxy::ProvisionedEgress, String> + 'a;
+
+/// The egress path a test run gets, so no test creates a docker network.
+#[cfg(test)]
+pub(crate) fn fake_egress(
+    hosts: &[String],
+) -> Result<forge_sandbox::egress_proxy::ProvisionedEgress, String> {
+    Ok(forge_sandbox::egress_proxy::ProvisionedEgress {
+        network: forge_sandbox::egress_proxy::egress_network_name(hosts),
+        plan: forge_sandbox::egress::EgressPlan {
+            policy_digest: forge_sandbox::egress_proxy::policy_digest(hosts),
+            proxy: "172.30.0.1:40000".parse().unwrap(),
+            dns: "172.30.0.1".parse().unwrap(),
+        },
+    })
+}
+
+/// Scope `config` to the vendor's login, and give a vendor that declares
+/// egress hosts its only way out (`workctl-agent-egress-proxy`).
+///
+/// A profile with egress hosts and no network chosen gets workctl's own
+/// path: an internal docker network bound to a proxy that tunnels to those
+/// hosts only, applied through [`forge_sandbox::apply_login_profile_confined`].
+/// An explicit `none` keeps no network. Any other network has no proxy
+/// bound to it, so the confined check refuses it by name.
+fn apply_login_with(
+    config: &forge_core::SandboxConfig,
+    profile: &forge_sandbox::AuthProfile,
+    env: &dyn Fn(&str) -> Option<String>,
+    provision: &ProvisionEgress<'_>,
+) -> Result<forge_core::SandboxConfig, String> {
     let home = env("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is not set, so the CLI login cannot be found".to_string())?;
@@ -1312,7 +1353,33 @@ fn apply_login(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    forge_sandbox::apply_login_profile(config, profile, &home, env, now)
+    let chosen = !config.network.is_empty()
+        || config.docker_args.iter().any(|a| {
+            let flag = a.split('=').next().unwrap_or(a);
+            flag == "--network" || flag == "--net"
+        });
+    if profile.egress_hosts.is_empty() || (chosen && effective_network(config) == "none") {
+        return forge_sandbox::apply_login_profile(config, profile, &home, env, now);
+    }
+    let mut scoped = config.clone();
+    let plan = if chosen {
+        None
+    } else {
+        // A missing login refuses before any network or proxy exists.
+        forge_sandbox::check_login(profile, &home, now)?;
+        let egress = provision(&profile.egress_hosts)?;
+        scoped.network = egress.network;
+        Some(egress.plan)
+    };
+    forge_sandbox::apply_login_profile_confined(
+        &scoped,
+        profile,
+        &home,
+        env,
+        now,
+        plan.as_ref(),
+        &profile.egress_hosts,
+    )
 }
 
 /// [`login_sandbox_config_with`] for a bare host HOME and nothing else set:
