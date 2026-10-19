@@ -116,14 +116,28 @@ const IDENTITY_DDL: &[&str] = &[
 /// and it holds INSERT and SELECT on the log only. The seed's runner is the admin, never the application. It is made
 /// a member of the owner role for the length of this seed, so it can create and alter the table, and it is removed
 /// again by `AUDIT_OWNERSHIP_DDL`.
+///
+/// Roles are cluster-wide, while the seed's advisory lock is per database. Two seeds of two databases on one
+/// cluster can both pass the existence check. The later `create role` then waits for the earlier seed to commit,
+/// and fails with `unique_violation` on `pg_authid_rolname_index`, or with `duplicate_object` if the role is
+/// already visible. Either means the role now exists, which is all this step needs. Each create catches only
+/// those two codes, and only around that one statement, so every other error still fails the seed.
 const AUDIT_ROLES_DDL: &[&str] = &[
     "do $$
     begin
         if not exists (select 1 from pg_roles where rolname = 'platform_audit_owner') then
-            create role platform_audit_owner nologin;
+            begin
+                create role platform_audit_owner nologin;
+            exception when duplicate_object or unique_violation then
+                null;
+            end;
         end if;
         if not exists (select 1 from pg_roles where rolname = 'platform_app') then
-            create role platform_app nologin;
+            begin
+                create role platform_app nologin;
+            exception when duplicate_object or unique_violation then
+                null;
+            end;
         end if;
     end $$",
     "grant platform_audit_owner to current_user",

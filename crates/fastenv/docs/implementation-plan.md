@@ -13,6 +13,15 @@
 > below are ticked only for items independently confirmed against the code;
 > unticked boxes are not a reliable signal that work is outstanding.
 
+> **Owner decisions, 14 October 2026.** [prd.md](prd.md) section 0 overrides
+> this plan. fastenv is ALWAYS rootless (RL-1 to RL-10 and N-1 to N-9 in prd.md
+> section 0.1). It is redesigned, not patched: the plan group `fastenv-design`
+> comes before any implementation, and docker is the CI focus meanwhile. Every
+> phase below that builds a privileged mechanism (Firecracker and KVM, `crun`,
+> host or guest overlayfs, eBPF, hard quota) is redesign-pending (prd.md
+> section 0.2). No item here may make core fastenv require one. The isolation
+> strength is open (architecture.md, OD-5).
+
 ## Goal
 
 Refactor fastenv into a two-layer system:
@@ -83,6 +92,10 @@ guest interfaces before deleting the old implicit ones.
 
 ## Phase 2 - Build the Host Control Plane
 
+> Redesign-pending. The Firecracker supervisor, host network attachment, and
+> host eBPF items need `/dev/kvm`, TAP devices, or `bpf(2)`. If kept, each is
+> an optional `fastenv-ext-*` tier, never core.
+
 Goal: provision and govern project microVMs without project code executing on
 the host.
 
@@ -96,6 +109,9 @@ the host.
 - [ ] Host eBPF policy loader for the Firecracker/jailer boundary.
 
 ## Phase 3 - Build the Guest Runtime
+
+> Redesign-pending. The `crun`, overlayfs, quota, and guest eBPF items rest on
+> the project VM of Phase 2. The redesign decides what replaces them.
 
 Goal: run agent work inside the project VM with cheap fan-out and strict
 in-VM isolation.
@@ -133,13 +149,22 @@ Goal: make the new architecture testable at the correct boundary layers.
       plumbing, and artifact serialization.
 - [ ] No root, no KVM, no Firecracker, no guest boot.
 
-### Privileged host harness
+### Rootless host harness
 
-- [ ] Overlayfs and mount tests on a privileged Linux runner.
-- [ ] Firecracker boot smoke tests on bare metal or equivalent KVM-enabled
-      hardware.
-- [ ] Host eBPF policy tests that verify the Firecracker/jailer boundary and
-      tap/network controls.
+Runs as an ordinary user on a stock Linux host: no root, no capability, no
+`/dev/kvm`, no `/dev/fuse`, no `sudo`, and zero admin setup.
+
+- [ ] Assert RL-1 to RL-10 from prd.md section 0.1 on a live fastenv process,
+      including a host where unprivileged user namespaces are refused.
+- [ ] A defeat run for each claim: a privileged call put back makes its test
+      fail.
+- [ ] Assert that selecting both docker and fastenv fails with the named
+      configuration error, and that the run record names the backend and the
+      tier.
+
+The old privileged harness (overlayfs mounts, Firecracker boot on KVM, host
+eBPF) tests mechanisms that are redesign-pending. If the redesign keeps one,
+its tests move to that optional `fastenv-ext-*` tier and never gate core.
 
 ### Guest harness
 
