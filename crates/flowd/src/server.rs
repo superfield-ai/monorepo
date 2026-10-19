@@ -1222,12 +1222,17 @@ fn resolve_run_step_for(
             return RunStepResponse::Refused { reason, fix: None };
         }
     };
-    let spawned = crate::spawn::run_step_commands(
+    let connect_networks = docker_api_run
+        .as_ref()
+        .map(|run| run.connect_networks().to_vec())
+        .unwrap_or_default();
+    let spawned = crate::spawn::run_step_commands_connected(
         &request,
         &sandbox,
         workdir,
         &label,
         crate::output::DEFAULT_MAX_OUTPUT_BYTES,
+        &connect_networks,
     );
     let docker_api_report = docker_api_run.map(|run| run.finish());
     let _ = std::fs::remove_dir_all(&run_dir);
