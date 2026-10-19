@@ -156,8 +156,8 @@ assert_match "project.rs disclaims implementing the /studio/issues surface" \
 # --- .agents/agent-ensure-feature.md (issue #763) ---------------------------
 
 # 13. The nexum embedder must NOT be verified by a manual local command. The
-#     embedder-coverage CI job (#760) executes its #[ignore]d tests via
-#     --include-ignored; agent-ensure-feature.md must point at that job, not
+#     forgectl CI gate (ci/nexum-db-tests.sh) executes its #[ignore]d tests via
+#     --include-ignored; agent-ensure-feature.md must point at that gate, not
 #     instruct a hand-run `cargo test -p nexum … --ignored`. This closes the
 #     gap (#763) that let the embedder merge unexecuted.
 # The manual form is `cargo test … -p nexum … -- --ignored`. The CI-backed
@@ -246,6 +246,28 @@ assert_absent "todo-app README stale banner removed" \
 # coverage (issue #906).
 assert_match "todo-app README names unauthenticated placeholder surface" \
   "unauthenticated \`GET /\` placeholder surface" "$TODO_APP_README"
+
+# --- crates/fastenv/docs: always rootless (fastenv-spec-always-rootless) ------
+
+# Owner decision 14 October 2026: fastenv is ALWAYS rootless, and docker and
+# fastenv are mutually exclusive CI isolation backends. The core doctor table
+# must list no privileged check as Required, and the PRD must keep the RL and N
+# claims, the backend rule, and the open isolation-strength decision.
+FASTENV_PRD="crates/fastenv/docs/prd.md"
+FASTENV_ARCH="crates/fastenv/docs/architecture.md"
+assert_absent "fastenv doctor lists no privileged check as Required" \
+  "^\| \`(kvm_device|cpu_[a-z_]+|firecracker_binary|crun_binary|dev_net_tun|overlayfs)\` +\| Required" \
+  "$FASTENV_ARCH"
+assert_match "fastenv PRD states the always-rootless invariant" \
+  "fastenv is ALWAYS rootless" "$FASTENV_PRD"
+assert_match "fastenv PRD keeps the last RL claim" "\*\*RL-10\*\*" "$FASTENV_PRD"
+assert_match "fastenv PRD keeps the last negative invariant" "\*\*N-9\*\*" "$FASTENV_PRD"
+assert_match "fastenv PRD states docker and fastenv are mutually exclusive" \
+  "mutually exclusive CI isolation backends" "$FASTENV_PRD"
+assert_match "fastenv architecture states docker and fastenv are mutually exclusive" \
+  "mutually exclusive CI isolation backends" "$FASTENV_ARCH"
+assert_match "fastenv isolation strength is open and owned by the redesign" \
+  "owns this decision" "$FASTENV_ARCH"
 
 # ----------------------------------------------------------------------------
 

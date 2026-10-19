@@ -301,7 +301,7 @@ real lowest-common-ancestor walk is a tracked follow-up (`src/projections.rs`
 port notes). Recompute is whole-tree; incrementalization is an open cost
 question, and keeping language servers warm per (feature, target) is the
 intended amortization (§6.4). Full treatment: `projections.md`, and
-`branch-semantics.md`, "The generalized merge queue".
+`branch-semantics.md`, "Landing without a merge queue".
 
 ### 4.3 Episodes
 
@@ -364,14 +364,24 @@ clean, semantically broken merge.
 every (feature, target) merge current and make dilemmas a polled signal
 (§4.2). Feature branches never rebase.
 
-**The generalized merge queue** [design target]. A classic merge queue is the
-degenerate case of Sharp's admission test: the check runs once (at land time),
-the granularity is the whole PR, the certificate is a CI bit, the order is
-FIFO. Sharp relaxes all four — continuous instead of once, symbol-granular
-instead of PR-granular, named structural certificates instead of a green bit,
-any linearization of the dependency poset instead of FIFO. A thin final CI
-gate survives, deliberately (§6.1). Deep-dive: `branch-semantics.md`, "The
-generalized merge queue".
+**Landing without a merge queue** [design target]. Sharp is not a merge
+queue. It has no scheduler, no global order and no lock on the tip. A merge
+queue does three jobs: it serializes the tip move, it revalidates each
+candidate against the current tip before landing, and it batches candidates
+to amortize CI. Sharp's design covers the first two for structural failures.
+The tip moves by ref CAS, and the loser's projection goes stale and
+recomputes on its own, so no global loop is needed. The projection and the
+refusal gate catch textual overlap, renames, signature changes and type
+errors continuously during authoring, so a candidate reaching the tip is
+already structurally merged and type-checked. What a queue adds beyond that
+is behavioral revalidation before landing. Sharp does not provide it and does
+not mandate where it runs (§6.1): a policy layer may keep a conventional
+pre-landing CI gate, which is a queue, or run behavioral tests after landing
+and before deploy, which is not. In the second case the queue has no work
+left, and that is the case Sharp aims to make common. Where the type system
+encodes little of the coupling, or a language has only the text fallback,
+the queue stays. Deep-dive: `branch-semantics.md`, "Landing without a merge
+queue".
 
 **Branch fission** [design target]. A branch is a set of operations with an
 internal dependency poset (`branch-semantics.md`, "Branches as sets"). Given
@@ -443,8 +453,9 @@ The §1 missed-conflict example is caught _because_ a return-type narrowing is
 a type-level dependency; a purely behavioral dependency would pass both the
 footprint check and the compile gate. Behavioral verification stays in CI:
 executed-in-CI assertions are the _complement_ of the independence
-certificate, never replaced by it. This is why the generalized merge queue
-keeps a thin final CI gate.
+certificate, never replaced by it. This is why behavioral verification
+remains a policy-layer gate, before landing or after it (§5, "Landing without
+a merge queue").
 
 ### 6.2 Cross-language and resource seams
 
@@ -538,9 +549,29 @@ tension, instead of a red CI bit), **no-rebase development** (projections
 instead of history rewriting), and **sub-PR granularity** (fission lands the
 independent prefix instead of blocking the whole PR).
 
-> **Sharp is a merge queue whose admission test runs continuously at symbol
-> granularity during development — so plans no longer encode conflict
+> **Sharp is not a merge queue. It is a store and a merge algebra whose
+> structural admission test runs continuously during development, so that in
+> many cases no merge queue is needed, and plans no longer encode conflict
 > avoidance, only intent.**
+
+Owner decision, 2026-10-13, on scale: Sharp's motivating observation is
+that agents spend much of their time thrashing against git and GitHub, in
+rebases, textual conflicts and PR mechanics built for people. Anthropic
+reports the same bottleneck at the largest scale and built Scion for it.
+Sharp targets the other end: the software factory of a small company with no
+full-time engineers (`comparison-to-anthropic-scion.md`).
+
+Owner decision, 2026-10-13: earlier drafts called Sharp "a merge queue whose
+admission test runs continuously". That framing is retired. A merge queue is
+one possible consumer of Sharp's certificate in the policy layer, not Sharp's
+kind. "Many cases" means the cases where the queue's value was structural
+revalidation and tip serialization, both of which Sharp provides, and where
+behavioral verification can run after landing. The cases that keep a queue
+are named in §5, "Landing without a merge queue". Anthropic's Scion reaches
+the same conclusion from the other side: it dropped the queue because the
+global lock could not keep up and moved behavioral testing after the merge
+(`comparison-to-anthropic-scion.md`). Sharp adds the structural gate Scion's
+write-up does not describe.
 
 The reframe that follows: Sharp is not a better merge tool. It is **the
 concurrency runtime for a development plan, with semantic independence as its
@@ -560,15 +591,24 @@ the projections, the episode record. What the rest of this document specifies
   "Resource-extended footprints", "Oracle discipline", "Validation: the
   base-rate experiment".
 - **[`branch-semantics.md`](./branch-semantics.md)** — branches, phases, and
-  the plan: "Branches as sets", "The landable prefix and fission", "The
-  generalized merge queue", "Dynamic phases", "The plan loop", "Policy
+  the plan: "Branches as sets", "The landable prefix and fission", "Landing
+  without a merge queue", "Dynamic phases", "The plan loop", "Policy
   order", "Failure modes".
+- **[`workspace-backend.md`](./workspace-backend.md)** — the organisation
+  workspace: the monorepo projection plus coordination by escalating
+  disclosure. Agents share a small summary of edits, interface changes and
+  dependencies, broadcast changesets only to agents they collide with, by
+  shared code or by a broken dependency, and lock only on a real conflict. Advisory,
+  ephemeral, with a git or Postgres backend behind one contract.
 - **[`projections.md`](./projections.md)** — the v1 projection mechanics.
 - **[`episodes.md`](./episodes.md)** — the episode data model and lifecycle.
 - **[`git-interop.md`](./git-interop.md)** — import/export mechanics and the
   byte-canonical object contract.
-- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the v1
-  storage schema, presented as one swappable substrate's implementation.
+- **[`git-backed-design.md`](./git-backed-design.md)** — the design of record
+  since 2026-10-14: a bare git repository is the only store, with changesets,
+  `merge-tree` projections, `update-ref` landing and episode refs.
+- **[`postgres-storage-plugin.md`](./postgres-storage-plugin.md)** — the
+  retired v1 Postgres schema, kept as history.
 - **[`v1-plan.md`](./v1-plan.md)**, **[`engineering-plan.md`](./engineering-plan.md)**,
   **[`test-plan.md`](./test-plan.md)** — scope, build order, and the
   differential test corpus for v1.

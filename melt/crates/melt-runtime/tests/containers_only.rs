@@ -50,6 +50,7 @@ fn no_source_points_at_a_host_postgres() {
         // These files hold refusal lists (keys a process must NOT be started with). They never connect.
         let allowed = rel.ends_with("melt-runtime/src/testpg.rs")
             || rel.ends_with("melt-runtime/tests/containers_only.rs")
+            || rel.ends_with("melt-runtime/tests/testpg_harness_marker.rs")
             || rel.ends_with("melt-core/src/config.rs")
             || rel.ends_with("melt-worker/src/config.rs");
         if allowed {

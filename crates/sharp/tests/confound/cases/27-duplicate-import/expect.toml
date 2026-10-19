@@ -1,0 +1,4 @@
+git = "wrong"
+sharp = "clean"
+check = 'cargo check -q && test "$(grep -c "^use std::collections::HashMap;" src/lib.rs)" -eq 1 && grep -q "fn counts" src/lib.rs && grep -q "fn first_index" src/lib.rs'
+taxonomy = "B13"
