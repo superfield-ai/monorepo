@@ -4,29 +4,28 @@
 //! id, a bad flag, and missing database settings).
 
 use melt_core::Redacted;
-use melt_data::init::{default_roles, run, InitPlan};
+use melt_data::init::{default_roles_for, run, InitPlan};
 use melt_pg::ConnectOptions;
-use melt_runtime::testpg::{start, TestPg, DATABASE, USER};
+use melt_runtime::testpg::{shared, Scope, DATABASE, USER};
 use melt_telemetry::collector::seed;
 use melt_telemetry::model::{LogRow, Row, SpanRow, TENANT_KEY};
 use melt_telemetry::query::READ_ROLE;
 use melt_telemetry::store::Store;
 use serde_json::{json, Value};
 use std::process::{Command, Output};
-use std::time::Duration;
 
 const TRACE_A: &str = "0123456789abcdef0123456789abcdef";
 const TRACE_B: &str = "fedcba98fedcba98fedcba98fedcba98";
-const DB: &str = "superfield_app";
 
-fn opts(pg: &TestPg, user: &str, pw: &str, db: &str) -> ConnectOptions {
+fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
     ConnectOptions {
         host: pg.host.into(),
         port: pg.port,
         user: user.into(),
         password: Redacted::new(pw.into()),
         database: db.into(),
-        timeout: Some(Duration::from_secs(30)),
+        timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -66,9 +65,9 @@ fn log(trace: &str, n: u64, time: i64, body: &str, service: &str, tenant: &str) 
 
 /// Roles from `melt-data`, the `episodes` schema seeded for `app_rw`, a login role with no grant on it, and two
 /// tenants' telemetry: trace A spans three tiers under `loop-dev`, trace B belongs to `loop-ci`.
-fn setup() -> TestPg {
-    let pg = start();
-    let roles = default_roles()
+fn setup() -> Scope {
+    let pg = shared().scope();
+    let roles = default_roles_for(&pg.suffix)
         .into_iter()
         .map(|r| (r, Redacted::new("pw".to_string())))
         .collect();
@@ -77,12 +76,18 @@ fn setup() -> TestPg {
         roles,
     })
     .unwrap();
-    seed(&opts(&pg, USER, &pg.password, DB), "app_rw").unwrap();
-    pg.psql("create role nogrant login password 'pw'").unwrap();
-    pg.psql(&format!("grant connect on database {DB} to nogrant"))
+    let db = pg.name("superfield_app");
+    seed(&opts(&pg, USER, &pg.password, &db), &pg.name("app_rw")).unwrap();
+    let nogrant = pg.name("nogrant");
+    pg.psql(&format!("create role {nogrant} login password 'pw'"))
+        .unwrap();
+    pg.psql(&format!("grant connect on database {db} to {nogrant}"))
         .unwrap();
 
-    let store = Store::new(melt_pg::Pool::new(opts(&pg, "app_rw", "pw", DB), 1));
+    let store = Store::new(melt_pg::Pool::new(
+        opts(&pg, &pg.name("app_rw"), "pw", &db),
+        1,
+    ));
     let (written, rejected) = store
         .write(&[
             span(TRACE_A, 3, Some(2), 300, "ci-runner", "loop-dev"),
@@ -98,7 +103,8 @@ fn setup() -> TestPg {
     pg
 }
 
-fn melt(pg: &TestPg, user: &str, scopes: &str, args: &[&str]) -> Output {
+/// `user` is a role stem, such as `app_rw`. It runs as the scope's role of that name, in the scope's database.
+fn melt(pg: &Scope, user: &str, scopes: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_melt"))
         .arg("telemetry")
         .args(args)
@@ -106,9 +112,9 @@ fn melt(pg: &TestPg, user: &str, scopes: &str, args: &[&str]) -> Output {
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("MELT_DB_HOST", pg.host)
         .env("MELT_DB_PORT", pg.port.to_string())
-        .env("MELT_DB_USER", user)
+        .env("MELT_DB_USER", pg.name(user))
         .env("MELT_DB_PASSWORD", "pw")
-        .env("MELT_DB_NAME", DB)
+        .env("MELT_DB_NAME", pg.name("superfield_app"))
         .env("MELT_OPERATOR_SCOPES", scopes)
         .output()
         .unwrap()
@@ -249,9 +255,9 @@ fn trace_returns_spans_and_logs_joined_by_trace_id_and_refuses_callers_without_t
         .env_clear()
         .env("MELT_DB_HOST", "127.0.0.1")
         .env("MELT_DB_PORT", "1")
-        .env("MELT_DB_USER", "app_rw")
+        .env("MELT_DB_USER", pg.name("app_rw"))
         .env("MELT_DB_PASSWORD", "pw")
-        .env("MELT_DB_NAME", DB)
+        .env("MELT_DB_NAME", pg.name("superfield_app"))
         .env("MELT_OPERATOR_SCOPES", &scopes)
         .output()
         .unwrap();

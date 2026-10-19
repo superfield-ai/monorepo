@@ -92,9 +92,10 @@ impl Drop for Daemon {
     }
 }
 
+/// The uid the daemon will see for this process. `/proc/self` is owned by the process's effective uid, so this holds
+/// for root and for an unprivileged user alike. A tempdir's owner is not the process uid under every CI profile.
 fn own_uid() -> u32 {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::metadata(dir.path()).unwrap().uid()
+    std::fs::metadata("/proc/self").unwrap().uid()
 }
 
 #[test]
@@ -146,6 +147,22 @@ fn peer_not_on_the_allow_list_is_refused() {
         client.create_key(),
         Err(CcsdError::Refused(Refusal::Unauthorized))
     ));
+}
+
+/// The daemon refuses a disallowed peer as soon as it accepts. A client that sends its first request later
+/// (a loaded host, a slow scheduler) must still read the typed refusal, never a broken pipe.
+#[test]
+fn late_request_from_a_refused_peer_still_gets_the_typed_refusal() {
+    let daemon = Daemon::start(own_uid().wrapping_add(1));
+    let mut client = daemon.client();
+    assert!(
+        client.wait_readable(TIMEOUT).unwrap(),
+        "the refusal was not readable"
+    );
+    match client.create_key() {
+        Err(CcsdError::Refused(Refusal::Unauthorized)) => {}
+        other => panic!("expected the typed Unauthorized refusal, got {other:?}"),
+    }
 }
 
 #[test]

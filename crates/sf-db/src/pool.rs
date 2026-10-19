@@ -151,12 +151,10 @@ mod tests {
 
     // --- Integration tests (require DATABASE_URL) ---
     //
-    // Both tests below run in the `rust-test-seam` CI job (issue #847): that
-    // job is DB-provisioned (pgvector + migrations via
-    // provision-test-substrate) and its FILTER names these two tests by
-    // fully-qualified path in the `sf-db` lib unit-test binary, so
-    // `--run-ignored all` executes them for real instead of skipping. Run
-    // locally the same way:
+    // Both tests below ran in the `rust-test-seam` GitHub Actions job (issue
+    // #847), which is retired. No forgectl CI gate runs sf-db's tests today
+    // (docs/engineering-strategy.md, "What CI does not cover"). Run them
+    // locally:
     //   DATABASE_URL=postgres://… cargo test -p sf-db -- --include-ignored integration
 
     /// Unit test: pool hands out working connections.

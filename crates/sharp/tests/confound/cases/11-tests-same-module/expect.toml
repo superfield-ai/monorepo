@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "clean"
+check = 'cargo test -q 2>/dev/null | grep -q "3 passed"'
+taxonomy = "A2"
