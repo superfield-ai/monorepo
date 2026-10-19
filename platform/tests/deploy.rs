@@ -374,6 +374,7 @@ impl Host {
             password: Redacted::new(self.pg.password.clone()),
             database: database.into(),
             timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+            statement_timeout: None,
         }
     }
 

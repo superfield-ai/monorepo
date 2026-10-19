@@ -21,6 +21,7 @@ fn conn(pg: &TestPg, db: &str) -> Connection {
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .expect("connect")
 }
@@ -363,6 +364,7 @@ fn connect_as(pg: &TestPg, role: &str, db: &str) -> Connection {
         password: Redacted::new(pg.password.clone()),
         database: db.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .expect("connect")
 }

@@ -19,6 +19,7 @@ fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
         password: Redacted::new(pw.into()),
         database: db.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -177,6 +178,7 @@ fn shutdown_stops_after_the_first_failed_batch() {
                 password: Redacted::new("pw".into()),
                 database: "superfield_app".into(),
                 timeout: Some(Duration::from_millis(100)),
+                statement_timeout: None,
             },
             1,
         )),

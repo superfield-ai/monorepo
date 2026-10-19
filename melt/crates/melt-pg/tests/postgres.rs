@@ -16,6 +16,7 @@ fn options(pg: &TestPg, password: &str) -> ConnectOptions {
         password: Redacted::new(password.into()),
         database: DATABASE.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
@@ -168,5 +169,27 @@ fn scram_applies_saslprep_to_the_password() {
             .err()
             .and_then(|e| e.sqlstate().map(String::from)),
         Some("28P01".into())
+    );
+}
+
+/// `statement_timeout` reaches the server in the startup message: the session shows it, and a statement over it ends
+/// with SQLSTATE 57014 on a connection that stays usable. `None` keeps the server's default.
+#[test]
+fn a_statement_timeout_is_set_at_startup_and_ends_a_slow_statement_by_name() {
+    let pg = pg();
+    let mut plain = Connection::connect(&options(&pg, &pg.password)).unwrap();
+    let default = plain.query("show statement_timeout", &[]).unwrap().rows[0][0].clone();
+    let mut o = options(&pg, &pg.password);
+    o.statement_timeout = Some(Duration::from_millis(1500));
+    let mut c = Connection::connect(&o).unwrap();
+    let shown = c.query("show statement_timeout", &[]).unwrap().rows[0][0].clone();
+    assert_eq!(shown.as_deref(), Some("1500ms"));
+    assert_ne!(default, shown);
+    let e = c.query("select pg_sleep(60)", &[]).unwrap_err();
+    assert_eq!(e.sqlstate(), Some("57014"), "{e:?}");
+    assert!(!c.is_broken());
+    assert_eq!(
+        c.query("select 1", &[]).unwrap().rows[0][0].as_deref(),
+        Some("1")
     );
 }

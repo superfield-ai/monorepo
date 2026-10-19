@@ -26,6 +26,7 @@ fn opts(pg: &Scope, user: &str, pw: &str, db: &str) -> ConnectOptions {
         password: Redacted::new(pw.into()),
         database: db.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     }
 }
 
