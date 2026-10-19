@@ -116,6 +116,15 @@ impl Pool {
         }
     }
 
+    /// `get` on the blocking thread pool, so an async task never parks a runtime worker while it waits for a slot.
+    /// It must be awaited inside a tokio runtime.
+    pub async fn get_async(&self, wait: Duration) -> Result<Pooled, PgError> {
+        let pool = self.clone();
+        tokio::task::spawn_blocking(move || pool.get(wait))
+            .await
+            .map_err(|e| PgError::Protocol(format!("pool checkout task failed: {e}")))?
+    }
+
     /// Connections currently open, idle or in use.
     pub fn open(&self) -> usize {
         self.0.state.lock().unwrap_or_else(|p| p.into_inner()).open
@@ -201,6 +210,7 @@ mod tests {
                 password: Redacted::new("x".into()),
                 database: db.into(),
                 timeout: None,
+                statement_timeout: None,
             },
             2,
         )

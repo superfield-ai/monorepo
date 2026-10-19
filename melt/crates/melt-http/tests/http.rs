@@ -193,6 +193,42 @@ async fn health_endpoints_bypass_auth_and_report_readiness() {
     srv.stop().await;
 }
 
+#[tokio::test]
+async fn deep_check_answers_200_when_the_check_passes_and_503_when_it_fails() {
+    let key = generate_signing_key().unwrap();
+    let issuer = Issuer::new(key, "k1");
+    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let db_up = Arc::new(AtomicUsize::new(1));
+    let flag = db_up.clone();
+    let srv = start(
+        Server::new(app())
+            .layer(bearer_auth(verifier, None))
+            .ready_when(|| true)
+            .deep_check(move || {
+                let up = flag.load(Ordering::SeqCst) == 1;
+                async move { up }
+            }),
+    )
+    .await;
+    // The passing check answers 200 with no credentials, like the other probes.
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 200);
+    db_up.store(0, Ordering::SeqCst);
+    // A failing check answers 503 and leaves liveness and readiness alone.
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 503);
+    assert_eq!(get(srv.addr, "/healthz", "").await.status, 200);
+    assert_eq!(get(srv.addr, "/readyz", "").await.status, 200);
+    db_up.store(1, Ordering::SeqCst);
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 200);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn deep_path_falls_through_to_the_router_when_no_check_is_registered() {
+    let srv = start(Server::new(app())).await;
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 404);
+    srv.stop().await;
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -438,6 +474,42 @@ async fn bounded_body_reader_answers_413_over_the_cap() {
 }
 
 #[tokio::test]
+async fn wrong_role_gets_403_and_the_handler_never_runs() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let router = Router::new()
+        .post("/policy", move |_| {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                text(StatusCode::OK, "changed")
+            }
+        })
+        .require("policy:edit")
+        .get("/open", |_| async { text(StatusCode::OK, "open") });
+    let srv = start(Server::new(router).layer(melt_http::cookie_roles("roles"))).await;
+    let post = |extra: &'static str| async move {
+        let s = TcpStream::connect(srv.addr).await.unwrap();
+        let req = format!(
+            "POST /policy HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: 0\r\n{extra}\r\n"
+        );
+        exchange(s, req.as_bytes()).await
+    };
+    assert_eq!(post("").await.status, 403);
+    assert_eq!(post("Cookie: roles=viewer,auditor\r\n").await.status, 403);
+    assert_eq!(post("Cookie: other=policy:edit\r\n").await.status, 403);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let ok = post("Cookie: x=1; roles=viewer,policy:edit\r\n").await;
+    assert_eq!(
+        (ok.status, ok.body.as_slice()),
+        (200, b"changed".as_slice())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(get(srv.addr, "/open", "").await.status, 200);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn multipart_upload_over_http_and_oversize_is_413() {
     let srv = start(Server::new(app())).await;
     let ct = "Content-Type: multipart/form-data; boundary=XyZ\r\n";
@@ -449,5 +521,48 @@ async fn multipart_upload_over_http_and_oversize_is_413() {
     big.extend(std::iter::repeat_n(b'x', 5000));
     assert_eq!(post(srv.addr, "/upload", ct, &big).await.status, 413);
     assert_eq!(post(srv.addr, "/upload", "", body).await.status, 400);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn set_cookie_is_hardened_and_round_trips_over_the_wire() {
+    use melt_http::{parse_cookies, SetCookie};
+    let router = Router::new()
+        .get("/switch/:role", |req| async move {
+            let mut res = text(StatusCode::OK, "switched");
+            SetCookie::new("roles", req.param("role").unwrap())
+                .unwrap()
+                .apply(&mut res);
+            res
+        })
+        .get("/whoami", |req| async move {
+            text(StatusCode::OK, &req.cookie("roles").unwrap_or_default())
+        });
+    let srv = start(Server::new(router)).await;
+    let r = get(srv.addr, "/switch/editor", "").await;
+    let sc = r.header("set-cookie").expect("set-cookie");
+    assert_eq!(
+        sc,
+        "roles=editor; Path=/; HttpOnly; Secure; SameSite=Strict"
+    );
+    let pair = sc.split(';').next().unwrap();
+    let r = get(srv.addr, "/whoami", &format!("Cookie: a=b; {pair}\r\n")).await;
+    assert_eq!(r.body, b"editor");
+
+    assert_eq!(
+        parse_cookies("a=1; b=\"two\"; junk; =x; c=3=4"),
+        vec![
+            ("a".into(), "1".into()),
+            ("b".into(), "two".into()),
+            ("c".into(), "3=4".into())
+        ]
+    );
+    assert!(SetCookie::new("r", "x; Domain=evil").is_none());
+    assert!(SetCookie::new("r", "a\r\nSet-Cookie: b=c").is_none());
+    assert!(SetCookie::new("a=b", "x").is_none());
+    assert!(SetCookie::clear("roles")
+        .unwrap()
+        .to_header_value()
+        .ends_with("Max-Age=0"));
     srv.stop().await;
 }

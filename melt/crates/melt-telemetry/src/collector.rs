@@ -109,6 +109,7 @@ pub fn db_options(config: &Config) -> Result<ConnectOptions, String> {
         password: Redacted::new(get("MELT_DB_PASSWORD")?.to_string()),
         database: get("MELT_DB_NAME")?.to_string(),
         timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
     })
 }
 

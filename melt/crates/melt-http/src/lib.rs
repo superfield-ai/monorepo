@@ -8,8 +8,10 @@
 //! streamed in both directions, so a handler can pass a request body straight through to a
 //! response, as git smart HTTP needs.
 
+mod blocking;
 mod body;
 mod client;
+mod cookie;
 mod middleware;
 mod multipart;
 mod router;
@@ -25,8 +27,10 @@ pub use bytes::Bytes;
 pub use http::{header, Method, StatusCode};
 pub use hyper::body::Incoming;
 
+pub use blocking::{Dispatch, DispatchError};
 pub use body::{read_limited, BodyLimitError};
 pub use client::{request, Client, ClientBuilder, ClientError, ClientResponse};
+pub use cookie::{cookie_roles, parse_cookies, SetCookie};
 pub use middleware::{bearer_auth, rate_limit, Span, SpanObserver};
 pub use multipart::{
     boundary_from_content_type, Event, Multipart, MultipartError, MultipartLimits, Parser, PartHead,
@@ -78,6 +82,9 @@ pub struct Ctx {
     pub peer: Option<SocketAddr>,
     /// Set by `bearer_auth` after the token verifies.
     pub claims: Option<melt_auth::token::Claims>,
+    /// Roles of the caller. Filled by `cookie_roles`, empty otherwise. Routes tagged with
+    /// `Router::require` need their permission here.
+    pub roles: Vec<String>,
     pub params: Vec<(String, String)>,
 }
 
