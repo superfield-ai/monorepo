@@ -766,6 +766,15 @@ pub(super) fn execute(
                 }
             }
 
+            // `ci-scheduled-and-tag-triggered-runs`: what flowd's scheduler
+            // fired for this project, with every failed or missed run named.
+            if let Some(lines) = crate::triggered_runs_section(db) {
+                println!();
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+
             println!();
             match &next {
                 Some(id) => {

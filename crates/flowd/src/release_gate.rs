@@ -162,6 +162,19 @@ pub(crate) fn resolve_release_tag(
                 "tagged {}/{tag} at {head_sha} (pushed={}, receipt key {})",
                 push.remote, receipt.payload.pushed, receipt.payload.key_id
             );
+            // `ci-scheduled-and-tag-triggered-runs`: a tag flowd just pushed
+            // starts the project's matching `on_tag` profiles on the next
+            // scheduler tick. A tag that already existed starts nothing.
+            if receipt.payload.pushed {
+                crate::triggers::queue_tag(
+                    log_root,
+                    &request.project,
+                    &caller_repo,
+                    uid,
+                    &tag,
+                    head_sha,
+                );
+            }
             if let Err(e) = crate::release::append_tag_receipt(log_root, &receipt) {
                 return fail(format!(
                     "{detail}, but the receipt could not be recorded: {e}"

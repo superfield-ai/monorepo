@@ -412,6 +412,67 @@ pub mod wire {
         pub newest_for_sha: Option<LedgerVerdictLine>,
     }
 
+    /// `ci-scheduled-and-tag-triggered-runs`: the request kind that names a
+    /// project's repository to flowd's trigger scheduler and asks for the
+    /// runs it fired for that project. flowd owns the clock: after this
+    /// request it watches `repo`'s `.forgectl.yaml` at `trunk` and runs every
+    /// `schedule:` profile on time, as the caller's uid.
+    pub const TRIGGERED_RUNS_KIND: &str = "triggered_runs";
+
+    /// `{"protocol": 1, "kind": "triggered_runs", "project", "repo", "trunk"}`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct TriggeredRunsRequest {
+        pub protocol: u32,
+        /// Always [`TRIGGERED_RUNS_KIND`].
+        pub kind: String,
+        pub project: String,
+        /// Absolute path of the repository whose trunk declares the profiles.
+        pub repo: String,
+        pub trunk: String,
+    }
+
+    /// One run flowd's scheduler fired, missed or could not start.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TriggeredRunLine {
+        pub ts: String,
+        pub project: String,
+        pub profile: String,
+        /// `schedule <spec>` or `tag <name>`.
+        pub trigger: String,
+        /// The scheduled minute (since the Unix epoch) this line is for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub due_minute: Option<u64>,
+        #[serde(default)]
+        pub sha: String,
+        #[serde(default)]
+        pub run_id: String,
+        /// `passed`, `failed`, `missed`, `refused` or `error`.
+        pub outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub exit_code: Option<i32>,
+        /// Where flowd keeps the run's scrubbed log, when one was written.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub log: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub detail: String,
+    }
+
+    impl TriggeredRunLine {
+        /// Whether this line needs a person: a run that failed, was missed,
+        /// or never started.
+        pub fn needs_attention(&self) -> bool {
+            self.outcome != "passed"
+        }
+    }
+
+    /// flowd's answer: every line it recorded for the project, oldest first.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TriggeredRunsResponse {
+        /// Always [`TRIGGERED_RUNS_KIND`].
+        pub kind: String,
+        pub runs: Vec<TriggeredRunLine>,
+    }
+
     /// `forgectl-ci-cancel-command`: the request kind that cancels one live
     /// v1 `run_step` run. A v1 run is not a v2 execution, so it has no
     /// `CancelOperation` id; flowd finds it by run id in its live-run
@@ -733,6 +794,10 @@ pub use binary::resolve_flowd_binary;
 #[path = "bound_ledger.rs"]
 mod ledger;
 pub use ledger::ledger_verdict;
+
+#[path = "bound_triggers.rs"]
+mod triggers;
+pub use triggers::triggered_runs;
 
 #[path = "bound_cancel.rs"]
 mod cancel;
