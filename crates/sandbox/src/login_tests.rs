@@ -60,7 +60,7 @@ fn the_login_home_is_a_tmpfs_owned_by_the_container_uid() {
     let wt = scratch("owned-wt");
     let argv = docker_argv(&cfg, &wt, &[]).unwrap();
     let (uid, gid) = crate::owner_of_path(&wt).unwrap();
-    let want = format!("{LOGIN_HOME}:rw,mode=0700,uid={uid},gid={gid}");
+    let want = format!("{LOGIN_HOME}:rw,exec,mode=0700,uid={uid},gid={gid}");
     assert!(
         argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == want),
         "no owned login HOME {want} in {argv:?}"
