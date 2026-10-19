@@ -6,9 +6,9 @@
 //! `libnss_wrapper.so` supplies one, the same code `testpg` uses. A row written before a redeploy is read after it.
 //! The defeat run swaps the persistent volume for a new, empty one, and the row is gone.
 //!
-//! The image comes from the user's melt image store when it holds it (the store `testpg` fills, under
-//! `MELT_TEST_RUNTIME_ROOT`, `$XDG_CACHE_HOME/melt`, or `~/.cache/melt`), else `melt deploy` pulls it from its
-//! registry. Never skips.
+//! The image is put in the user's melt image store by `melt_runtime::testpg::ensure_image` (from the node registry
+//! when `FORGE_OCI_REGISTRY` is set, else from its own registry), and the spec imports it with `layout:`, so
+//! `melt deploy` never pulls. A host that cannot get the image fails the test by name. Never skips.
 
 use std::fs;
 use std::net::TcpListener;
@@ -26,22 +26,6 @@ const DATA: &str = "/var/lib/postgresql/data";
 
 struct Dirs {
     dir: PathBuf,
-}
-
-/// The melt image store of this user, found the way `testpg` finds it.
-fn user_store() -> Option<PathBuf> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-    let base = match (
-        var("MELT_TEST_RUNTIME_ROOT"),
-        var("XDG_CACHE_HOME"),
-        var("HOME"),
-    ) {
-        (Some(r), _, _) => PathBuf::from(r),
-        (None, Some(x), _) => PathBuf::from(x).join("melt"),
-        (None, None, Some(h)) => PathBuf::from(h).join(".cache/melt"),
-        _ => return None,
-    };
-    Some(base.join("images"))
 }
 
 impl Dirs {
@@ -72,18 +56,12 @@ impl Dirs {
         )
     }
 
-    /// The `layout:` line: the user's image store when it holds the image, else none, and the image is pulled.
+    /// The `layout:` line: the store that holds the image, so `melt deploy` imports it and never pulls.
     fn layout(&self) -> String {
-        let hex = melt_runtime::testpg::IMAGE
-            .rsplit("sha256:")
-            .next()
-            .unwrap();
-        match user_store() {
-            Some(s) if s.join("blobs/sha256").join(hex).is_file() => {
-                format!("    layout: {}\n", s.display())
-            }
-            _ => String::new(),
-        }
+        let store = melt_runtime::testpg::ensure_image().unwrap_or_else(|e| {
+            panic!("the deploy test needs the pinned Postgres image in the melt image store, and could not get it: {e}")
+        });
+        format!("    layout: {}\n", store.display())
     }
 
     /// The spec. `volume` names the data volume. `extra` is added to the postgres arguments.
@@ -146,6 +124,7 @@ fn sql(port: u16, q: &str) -> Result<String, String> {
         password: Redacted::new(PASSWORD.to_string()),
         database: "postgres".into(),
         timeout: Some(Duration::from_secs(30)),
+        statement_timeout: None,
     })
     .map_err(|e| e.to_string())?;
     let rows = c.batch_execute(q).map_err(|e| e.to_string())?;

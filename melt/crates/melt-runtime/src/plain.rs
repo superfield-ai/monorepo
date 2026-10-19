@@ -101,6 +101,14 @@ fn open() -> std::result::Result<Shared, String> {
     })
 }
 
+/// Make sure `reference` is in the user's image store (pulled the way every test pull is, `testrt::pull`), and
+/// return the store's directory, an OCI layout that `melt deploy` can import from.
+pub(crate) fn pulled_store(reference: &str) -> std::result::Result<PathBuf, String> {
+    let sh = shared()?;
+    testrt::pull(&sh.store, reference)?;
+    Ok(sh.base.join("images"))
+}
+
 /// Services a dead process left behind that were removed when the cache was first used.
 pub(crate) fn swept() -> usize {
     shared().map(|s| s.swept).unwrap_or(0)
