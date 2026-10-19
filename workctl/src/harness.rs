@@ -31,6 +31,8 @@ mod eval_cmd;
 mod execution_store;
 mod merge_gate;
 use merge_gate::MergeHold;
+mod trunk_merge;
+use trunk_merge::{find_worktree, merge_trunk_before_sync, TrunkConflicts};
 use execution_store::{
     classify_with_liveness, ExecutionRecord, ExecutionStore, RecoveryState, RuntimeIdentity, StopReason,
 };
@@ -362,6 +364,14 @@ enum FlowCommands {
         /// Print each prompt and reply in full
         #[arg(long)]
         verbose: bool,
+        /// Pin each prompt step's context before it runs and capture what it
+        /// delivered and said, in this namespace store. Off unless given.
+        #[arg(long)]
+        context_store: Option<String>,
+        /// Capture this session log file after each prompt step, in the
+        /// `--context-store` namespace. Repeatable. Needs `--context-store`.
+        #[arg(long = "context-log", requires = "context_store")]
+        context_log: Vec<std::path::PathBuf>,
         #[command(flatten)]
         start: StartArgs,
     },
@@ -1003,6 +1013,7 @@ fn preview_config(vendor: &str) -> RunConfig {
         max_steps: 25,
         cwd: None,
         target: None,
+        context: None,
     }
 }
 
@@ -1370,6 +1381,8 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
             max_steps,
             timeout,
             verbose,
+            context_store,
+            context_log,
             start,
         } => run_flow_auto(
             db,
@@ -1380,6 +1393,7 @@ fn execute_flow(db: &mut Database, db_path: &Path, command: FlowCommands) -> Com
                 timeout,
                 verbose,
                 start: Some(start.into_options()),
+                context: context_store.map(|store_dir| ContextSettings { store_dir, session_logs: context_log }),
                 ..AutoOptions::new(&vendor)
             },
         ),
@@ -1471,6 +1485,13 @@ struct AutoOptions<'a> {
     /// `None` for feature-bound runs (`work`/`loop`) — those flags are only
     /// exposed on the plain `flow start`/`flow auto` CLI paths.
     start: Option<StartOptions>,
+    /// The context namespace each prompt step is pinned and captured in. `None`
+    /// is off, which is the default (`flow auto --context-store` sets it).
+    context: Option<ContextSettings>,
+    /// Set by a feature-bound run that stopped because an `expect: json` reply
+    /// held no JSON object even after the follow-up. The round is still
+    /// unclean, but the work it committed is real, so the caller can sync it.
+    unanswered_verdict: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl<'a> AutoOptions<'a> {
@@ -1484,6 +1505,8 @@ impl<'a> AutoOptions<'a> {
             feature: None,
             cwd: None,
             start: None,
+            context: None,
+            unanswered_verdict: None,
         }
     }
 }
@@ -1562,6 +1585,7 @@ fn run_flow_auto(
         max_steps: opts.max_steps,
         cwd: opts.cwd.clone(),
         target,
+        context: opts.context.clone(),
     };
     match flow_engine::run_flow_to_completion(db, db_path, &exec_id, &exec_id, &cfg) {
         Ok(()) => {
@@ -1623,6 +1647,7 @@ fn run_flow_auto_with_feature(
         max_steps,
         cwd: opts.cwd.clone(),
         target: None,
+        context: opts.context.clone(),
     };
 
     // The flow's own `vendor:` field decides the vendor for this execution's
@@ -1694,7 +1719,7 @@ fn run_flow_auto_with_feature(
         // Bind the forge's decision into the prompt before the agent sees it.
         // The context is rebuilt per step, so a repair step sees the blockers
         // and CI output as they stand now, not as they were when the run began.
-        let ctx = PromptContext::new(db, feature);
+        let ctx = PromptContext::new(db, db_path, feature);
         let prompt = match interpolate_feature(&prompt, Some(&ctx)) {
             Ok(p) => p,
             Err(e) => {
@@ -1716,13 +1741,13 @@ fn run_flow_auto_with_feature(
             .get(exec_id)
             .map(|e| e.state.executed.len() as u32 + 1)
             .unwrap_or(steps);
-        let required = db
+        let step = db
             .flow_executions
             .get(exec_id)
             .and_then(|e| db.flow_get(&e.flow_id))
-            .and_then(|f| f.steps.iter().find(|s| s.id == step_name))
-            .map(vendor_policy::required_capabilities)
-            .unwrap_or_default();
+            .and_then(|f| f.steps.iter().find(|s| s.id == step_name));
+        let required = step.map(vendor_policy::required_capabilities).unwrap_or_default();
+        let expect_json = step.is_some_and(|s| matches!(s.expect, forge_core::FlowExpect::Json));
         let request = forge_agent::policy::FailoverRequest {
             exec_id: exec_id.to_string(),
             step_id: step_name.clone(),
@@ -1730,7 +1755,9 @@ fn run_flow_auto_with_feature(
             prompt,
             required_capabilities: required,
         };
-        let (reply, duration) = match vendor_policy::invoke_step(db_path, &resolved, &invoke_opts, &request) {
+        let call = vendor_policy::invoke_step(db_path, &resolved, &invoke_opts, &request);
+        let call = vendor_policy::json_verdict_reask(&resolved, &invoke_opts, expect_json, call);
+        let (reply, duration) = match call {
             vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id: by, .. } => {
                 if recovered {
                     println!("reply recovered from the invocation record ({}), not re-asked", by);
@@ -1770,6 +1797,11 @@ fn run_flow_auto_with_feature(
                 println!("Could not advance: {}", e);
                 println!("The vendor's reply may not match what the step expects (e.g. non-JSON");
                 println!("for an `expect: json` step). Inspect it with --verbose.");
+                if expect_json && forge_flow::json_reply::holds_no_json_object(&reply) {
+                    if let Some(flag) = opts.unanswered_verdict {
+                        flag.set(true);
+                    }
+                }
                 // The spend this step cost is recorded whether or not it
                 // advanced, so the save still matters — and if it did not
                 // land, the store's own code outranks the advance failure,

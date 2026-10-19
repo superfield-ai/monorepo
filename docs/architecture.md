@@ -1182,6 +1182,21 @@ This closes the loop: build the current step's prompt (with `@skill:` references
 - `--max-steps` is a runaway guard; hitting it stops the run and prints the resume command.
 - A vendor failure, a timeout, or a reply the step cannot use (e.g. prose for an `expect: json` step) stops the run and reports why. The failed step is **not** recorded as executed.
 
+#### Opt-in context for `flow auto` (shipped)
+
+```
+workctl flow auto <flow-id|execution-id> --vendor <id> --context-store <dir> [--context-log <file>]...
+```
+
+- Off by default. Without `--context-store` no store is created and the run is unchanged.
+- `--context-store <dir>` names the contextctl namespace store. Each prompt step is pinned before the agent runs, its continuation from earlier captures is handed in front of the prompt (redacted), and after the reply the step captures the delivered receipt, the reply, any `--context-log` files and one tool outcome, all under the vendor that answered.
+- `--context-log <file>` is repeatable and needs `--context-store`. A missing or unreadable log is recorded as unreadable, never skipped.
+- A pin or continuation that cannot be taken refuses the step before the agent runs. A capture that fails stops the run with the step's reply not checkpointed, so a retry is handed the same context.
+- The checkpoint advances only after a durable capture. Switching `--vendor` on resume hands the retry the same continuation.
+- Coverage limits (truncated events, unreadable logs, sequence gaps) print as `context limit:` lines and are never folded into the reply.
+- Not shipped: `workctl work`, `loop` and continuous runs do not take these flags; the prompt does not receive the pinned advice text; there is no service transport, so disconnect and service backpressure are covered only at the library level. No production qualification or coding outcome is claimed. Those belong to `ctx-continuation-qualification`.
+- Design and evidence: [contextctl architecture §11.1](contextctl/architecture.md).
+
 ## The forge/harness bridge: `workctl work`
 
 `flow auto` drives an agent, and the forge decides what to work on — `work` joins them.

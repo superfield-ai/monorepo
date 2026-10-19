@@ -224,6 +224,7 @@
                 usage_cost_field: Some("total_cost_usd".to_string()),
                 harness: None,
                 login: None,
+                resume_flag: None,
                 created_at: 1_700_000_000,
                 updated_at: 1_700_000_050,
             },
