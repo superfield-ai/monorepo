@@ -102,7 +102,7 @@ If the goal is unattended, end-to-end automation — a loop that selects work, d
 Adopting this combined mode is a different integration shape than either standalone mode, and it comes with prep work they don't need:
 
 - **A skill is a registered flow, not a file.** There's no separate skill type or directory — `@skill:<id>` in a step's prompt runs the flow registered under `<id>` to completion and splices in its output (see [Flow control](#flow-control) and [Skills are flows](#skills-are-flows) below). Bringing existing Claude Code skills into a workctl loop means porting their content into a registered flow (a single-step one, typically) and porting the surrounding procedure into flow YAML with `expect`/`branches`/`goto`, since it's workctl — not the agent — that owns routing between steps once the loop is unattended.
-- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). Neither standalone mode above needs this, since a human-supervised session isn't being run unattended.
+- **Isolation is containers, not the host.** `workctl work`/`loop` refuse to run unsandboxed unless told to with `--no-sandbox`, and the unattended `workctl run` refuses that flag outright; the default path requires a Docker image containing the agent CLI (see [Sandboxing](#sandboxing) below). Neither standalone mode above needs this, since a human-supervised session isn't being run unattended.
 
 #### Coupling, precisely
 
@@ -1335,6 +1335,8 @@ Two of these were previously unsatisfiable, so **no feature could ever merge**:
 ## Sandboxing
 
 Agents are given a shell and told to edit a repository, so they run inside a container. **Running unconfined requires an explicit `--no-sandbox`**; with no image configured, `work` and `loop` refuse to start.
+
+The unattended loop, `workctl run`, refuses `--no-sandbox` by name before it selects, claims or starts anything (`unattended-run-refuses-no-sandbox`). It also refuses a sandbox whose `docker_args` hand the agent the docker socket, forward `DOCKER_HOST`, or bind-mount flowd's config, runtime, state or cache directories, this node's key, or the plan store. Only a debug build honours `WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX`, which workctl's own tests set for their stand-in vendors.
 
 ```
 workctl sandbox set --image my-agent                       # image containing the agent CLI

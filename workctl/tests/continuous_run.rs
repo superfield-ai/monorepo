@@ -348,3 +348,61 @@ fn sweep_dead_scratch_dirs_1823eb05() {
         }
     }
 }
+
+/// `unattended-run-refuses-no-sandbox`: `workctl run` is the loop nobody
+/// watches, so `--no-sandbox` is refused by name before the loop writes its
+/// PID file, selects, claims or starts anything.
+#[test]
+fn unattended_run_refuses_no_sandbox_by_name() {
+    let fx = Fixture::new("refuses-no-sandbox");
+    fx.register_vendor_and_flow();
+
+    let mut cmd = Command::new(workctl());
+    cmd.arg("--db")
+        .arg(&fx.db)
+        .arg("run")
+        .args(["--vendor", "echo", "--flow", "noop", "--forge"])
+        .arg(forgectl())
+        .args(["--no-sandbox", "--idle-timeout", "1", "--max-idle", "1"])
+        .env_remove("WORKCTL_DEBUG_UNATTENDED_NO_SANDBOX")
+        .current_dir(&fx.repo);
+    let out = cmd.output().expect("workctl run must be runnable");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert!(
+        !out.status.success(),
+        "an unattended run with --no-sandbox must be refused;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("workctl run refuses --no-sandbox"),
+        "the refusal must name the flag:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("no ready work") && !fx.pid_file().exists(),
+        "the loop must never have started:\n{stdout}"
+    );
+}
+
+/// The same unattended run with an agent sandbox configured starts: it
+/// passes the guard, reaches the idle loop and exits on `--max-idle`.
+#[test]
+fn the_same_run_sandboxed_starts() {
+    let fx = Fixture::new("sandboxed-starts");
+    fx.register_vendor_and_flow();
+    fx.workctl_setup(&["sandbox", "set", "--image", "agent:1"]);
+
+    let child = spawn_run(&fx, &["--max-idle", "1"]);
+    let out = wait_for_exit(child, Duration::from_secs(20));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert!(
+        out.status.success(),
+        "a sandboxed unattended run must start;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("no ready work"),
+        "the sandboxed run must have reached its loop:\n{stdout}"
+    );
+}
