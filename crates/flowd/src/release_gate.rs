@@ -203,9 +203,10 @@ fn release_evidence_check(
     let Some(rp) = ctx.registered_projects.get(&request.project) else {
         return if protected {
             Err(format!(
-                "protected gate: project {} is not registered in policy.yaml, so no trusted \
+                "protected gate: project {} is not registered in {}, so no trusted \
                  receipt key set exists to verify evidence for {head_sha}",
-                request.project
+                request.project,
+                ctx.loaded_policy_path().display()
             ))
         } else {
             Ok(())
@@ -264,4 +265,36 @@ fn release_evidence_check(
     )
     .map(|_| ())
     .map_err(|e| format!("execution receipt verification failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// `flowd-messages-name-loaded-config`: a protected node that does not
+    /// know the project names the policy file this daemon loaded, not a
+    /// hardcoded system path.
+    #[test]
+    fn an_unregistered_project_on_a_protected_node_names_the_loaded_policy() {
+        let loaded = PathBuf::from("/home/u/.config/flowd/policy.yaml");
+        let ctx = GateContext {
+            install_profile: forge_flowd_protocol::InstallProfile::Protected,
+            policy_path: Some(loaded.clone()),
+            ..GateContext::default()
+        };
+        let request = GateRequest {
+            protocol: 1,
+            kind: "gate".to_string(),
+            command: "merge-feature".to_string(),
+            project: "ctl".to_string(),
+            feature_id: "f1".to_string(),
+            repo: "/home/u/repo".to_string(),
+            args: serde_json::json!({}),
+            session_token: None,
+        };
+        let reason = release_evidence_check(&request, &ctx, "abc123", 0).unwrap_err();
+        assert!(reason.contains(&loaded.display().to_string()), "{reason}");
+        assert!(!reason.contains("/etc/flowd"), "{reason}");
+    }
 }

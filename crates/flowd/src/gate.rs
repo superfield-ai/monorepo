@@ -410,9 +410,10 @@ fn resolve_merge_feature(
         None;
     if protected_gate && reg_project.is_none() {
         let reason = format!(
-            "protected gate: project {} is not registered in policy.yaml, so no trusted receipt \
+            "protected gate: project {} is not registered in {}, so no trusted receipt \
              key set exists to verify evidence for {head_sha}",
-            request.project
+            request.project,
+            ctx.loaded_policy_path().display()
         );
         audit(
             log_root,
