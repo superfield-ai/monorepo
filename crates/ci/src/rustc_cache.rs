@@ -12,8 +12,9 @@
 //!   directory at [`CONTAINER_EVENTS_DIR`];
 //! - sets `RUSTC_WRAPPER`, `FORGE_RUSTC_CACHE_DIR` and
 //!   `FORGE_RUSTC_CACHE_EVENTS`;
-//! - adds the shared store ([`STORE_MOUNT_NAME`] at [`STORE_PATH`]) as a
-//!   cache mount unless the project already declares one;
+//! - bind mounts the user's own host store (`$XDG_CACHE_HOME/forge-rustc-cache`,
+//!   the one `forgectl cache enable` points host builds at) at [`STORE_PATH`],
+//!   so a CI build and a host build read and write the same entries;
 //! - after the run, reads the events file into a [`Report`] for the run log.
 //!
 //! Everything travels as ordinary `docker_args` and `cache` entries, so the
@@ -30,7 +31,6 @@ pub const CONTAINER_WRAPPER: &str = "/opt/forge-rustc-cache/bin/forge-rustc-cach
 pub const CONTAINER_EVENTS_DIR: &str = "/opt/forge-rustc-cache/run";
 pub const EVENTS_FILE: &str = "events.log";
 pub const STORE_PATH: &str = "/var/cache/forge-rustc";
-pub const STORE_MOUNT_NAME: &str = "rustc-store";
 
 /// The installed wrapper: its host path and what its `--version` said.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,14 +145,47 @@ pub fn elf_is_static(b: &[u8]) -> Option<bool> {
     Some(true)
 }
 
-/// Wire `wrapper` into `sandbox` and `cache`, with this run's events in a
-/// fresh directory under `events_root`. Returns that directory.
+/// The user's host store, the one `forgectl cache enable` points host builds
+/// at: `$XDG_CACHE_HOME/forge-rustc-cache`, or `$HOME/.cache/forge-rustc-cache`.
+pub fn host_store() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .ok_or("ci.rustc_cache needs an absolute HOME to find the compile store")?;
+    Ok(forge_rustc_cache::host::default_store(
+        &home,
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+    ))
+}
+
+/// Wire `wrapper` into `sandbox`, bind mount the host `store` at
+/// [`STORE_PATH`], and give this run its events in a fresh directory under
+/// `events_root`. Returns that directory.
+///
+/// The store is the caller's own (see [`host_store`]), created here if it
+/// does not exist yet. The CI container runs as the owner of the checkout
+/// (`--user` from `docker_argv`), so the unprivileged job reads and writes
+/// it, and no other user's store is mounted. A project that declares a cache
+/// at [`STORE_PATH`] is refused by name, since docker cannot mount two things
+/// at one path.
 pub fn provision(
     wrapper: &Wrapper,
+    store: &Path,
     events_root: &Path,
     sandbox: &mut SandboxConfig,
-    cache: &mut Vec<CacheMount>,
+    cache: &mut [CacheMount],
 ) -> Result<PathBuf, String> {
+    if cache
+        .iter()
+        .any(|m| m.paths.iter().any(|p| p == STORE_PATH))
+    {
+        return Err(format!(
+            "ci.cache declares a mount at {STORE_PATH}, which ci.rustc_cache uses for the \
+             host compile store; remove that cache entry from .forgectl.yaml"
+        ));
+    }
+    std::fs::create_dir_all(store)
+        .map_err(|e| format!("cannot create {}: {e}", store.display()))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -168,6 +201,8 @@ pub fn provision(
     args.push(format!("{}:{CONTAINER_WRAPPER}:ro", wrapper.path.display()));
     args.push("-v".into());
     args.push(format!("{}:{CONTAINER_EVENTS_DIR}", events_dir.display()));
+    args.push("-v".into());
+    args.push(format!("{}:{STORE_PATH}", store.display()));
     for (k, v) in [
         ("RUSTC_WRAPPER", CONTAINER_WRAPPER.to_string()),
         ("FORGE_RUSTC_CACHE_DIR", STORE_PATH.to_string()),
@@ -178,18 +213,6 @@ pub fn provision(
     ] {
         args.push("-e".into());
         args.push(format!("{k}={v}"));
-    }
-    let declared = cache
-        .iter()
-        .any(|m| m.name == STORE_MOUNT_NAME || m.paths.iter().any(|p| p == STORE_PATH));
-    if !declared {
-        cache.push(CacheMount {
-            name: STORE_MOUNT_NAME.to_string(),
-            key: String::new(),
-            paths: vec![STORE_PATH.to_string()],
-            ephemeral: false,
-            read_only: false,
-        });
     }
     Ok(events_dir)
 }

@@ -75,11 +75,12 @@ fn wrapper() -> Wrapper {
 }
 
 #[test]
-fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_adds_the_store() {
+fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_binds_the_host_store() {
     let root = scratch("provision");
+    let store = root.join("home-cache/forge-rustc-cache");
     let mut sandbox = SandboxConfig::default();
     let mut cache = Vec::new();
-    let events = provision(&wrapper(), &root, &mut sandbox, &mut cache).unwrap();
+    let events = provision(&wrapper(), &store, &root, &mut sandbox, &mut cache).unwrap();
     let a = sandbox.docker_args.join(" ");
     assert!(
         a.contains(&format!(
@@ -91,6 +92,15 @@ fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_adds_the_store() {
         a.contains(&format!("-v {}:{CONTAINER_EVENTS_DIR}", events.display())),
         "{a}"
     );
+    // The user's host store, bound where the container's wrapper looks.
+    assert!(
+        a.contains(&format!("-v {}:{STORE_PATH}", store.display())),
+        "{a}"
+    );
+    assert!(
+        store.is_dir(),
+        "the store is created before docker needs it"
+    );
     assert!(
         a.contains(&format!("-e RUSTC_WRAPPER={CONTAINER_WRAPPER}")),
         "{a}"
@@ -100,11 +110,15 @@ fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_adds_the_store() {
         "{a}"
     );
     assert!(a.contains("-e FORGE_RUSTC_CACHE_EVENTS="), "{a}");
-    assert_eq!(cache.len(), 1);
-    assert_eq!(cache[0].name, STORE_MOUNT_NAME);
-    assert_eq!(cache[0].paths, vec![STORE_PATH.to_string()]);
-    assert!(!cache[0].ephemeral);
-    // A project that already declares the store keeps its own entry.
+    // No forgectl-state cache mount: the store is the host's, not CI's own.
+    assert!(cache.is_empty(), "{cache:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_project_cache_at_the_store_path_is_refused_by_name() {
+    let root = scratch("provision-clash");
+    let store = root.join("store");
     let mut cache = vec![CacheMount {
         name: "mine".into(),
         key: String::new(),
@@ -112,8 +126,10 @@ fn provisioning_mounts_the_wrapper_read_only_sets_the_env_and_adds_the_store() {
         ephemeral: false,
         read_only: false,
     }];
-    provision(&wrapper(), &root, &mut SandboxConfig::default(), &mut cache).unwrap();
-    assert_eq!(cache.len(), 1);
+    let mut sandbox = SandboxConfig::default();
+    let err = provision(&wrapper(), &store, &root, &mut sandbox, &mut cache).unwrap_err();
+    assert!(err.contains(STORE_PATH), "{err}");
+    assert!(sandbox.docker_args.is_empty(), "a refusal mounts nothing");
     let _ = std::fs::remove_dir_all(&root);
 }
 

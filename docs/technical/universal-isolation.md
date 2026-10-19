@@ -788,8 +788,10 @@ build scripts, incremental builds and anything it cannot enumerate the
 inputs of pass straight through, with the reason counted. Any internal
 failure is a passthrough, never a wrong answer.
 
-The store is a CI cache mount (`rustc-store`, `/var/cache/forge-rustc`) shared
-across checkouts and runs; it is the only compile output worth keeping, since
+The store is the user's host store (`$XDG_CACHE_HOME/forge-rustc-cache`, the
+one `forgectl cache enable` points host builds at), bind mounted at
+`/var/cache/forge-rustc` and shared with host builds and every checkout; it is
+the only compile output worth keeping, since
 the rest of a target directory (incremental state, test executables) is
 cheaper to regenerate than to store. `forge-rustc-cache stats` prints entries,
 bytes, hits, misses and passthrough reasons for a run (`FORGE_RUSTC_CACHE_EVENTS`
@@ -809,7 +811,8 @@ to the forgectl executable (or, for a forgectl in `target/release`, in
 bind mount it read-only at `/opt/forge-rustc-cache/bin/forge-rustc-cache`, set
 `RUSTC_WRAPPER`, `FORGE_RUSTC_CACHE_DIR` and `FORGE_RUSTC_CACHE_EVENTS` (a
 per-run events directory mounted at `/opt/forge-rustc-cache/run`), and add the
-`rustc-store` cache mount unless the project declares one. A missing or
+host compile store bind mounted there (a project cache declared at that path is
+refused by name). A missing or
 dynamically linked wrapper refuses the run by name before a slot, a log or a
 container exists. After the run the `rustc_cache` record in the run log names
 the wrapper's version and build sha and the run's hits and misses. The wrapper

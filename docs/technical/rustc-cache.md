@@ -89,6 +89,11 @@ registry directory as cwd, so two worktrees at the same `Cargo.lock` share
 every dependency; workspace members key on their own checkout, so a hit
 never crosses checkouts with different inputs.
 
+CI runs mount this same host store (`ci.rustc_cache` bind mounts it at
+`/var/cache/forge-rustc`), so a CI build and a host build share one store and
+one budget. The CI container runs as the checkout's owner, so the store's
+ownership is the access control: no other user's store is mounted.
+
 Per-worktree target dirs stay, holding only what is cheap to regenerate:
 the restored libraries (hardlinks when uncompressed on one mount,
 decompressed copies otherwise), binaries, test harnesses and build-script

@@ -596,6 +596,7 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
     let rustc_events = match &rustc_wrapper {
         Some(w) => Some(forge_ci::rustc_cache::provision(
             w,
+            &forge_ci::rustc_cache::host_store()?,
             &node_root.join("rustc-cache-events"),
             &mut sandbox,
             &mut cache,
