@@ -1196,7 +1196,7 @@ mod tests {
     /// Uses a real local image; skipped where it is not installed.
     #[test]
     fn cancelled_docker_vendor_stops_its_container_before_returning() {
-        let image = "rust:latest";
+        let image = "alpine:3";
         let available = Command::new("docker")
             .args(["image", "inspect", image])
             .stdout(Stdio::null())
@@ -1221,7 +1221,7 @@ mod tests {
             "sh",
             &[
                 "-c",
-                "while :; do date +%s%N > /out/marker; sleep 0.05; done",
+                "i=0; while :; do i=$((i+1)); echo $i > /out/marker; sleep 0.05; done",
             ],
             PromptDelivery::Arg,
             VendorOutput::Text,

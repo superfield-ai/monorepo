@@ -1345,7 +1345,7 @@ steps:
     /// held and the feature parked, with the container left in place.
     #[test]
     fn a_dead_worker_whose_container_cannot_be_stopped_keeps_its_claim_parked() {
-        let image = "rust:latest";
+        let image = "alpine:3";
         let available = std::process::Command::new("docker")
             .args(["image", "inspect", image])
             .stdout(std::process::Stdio::null())
@@ -1405,7 +1405,7 @@ steps:
     /// gone by the time anything else could be dispatched.
     #[test]
     fn an_orphaned_container_is_stopped_before_a_dead_workers_claim_is_released() {
-        let image = "rust:latest";
+        let image = "alpine:3";
         let available = std::process::Command::new("docker")
             .args(["image", "inspect", image])
             .stdout(std::process::Stdio::null())
