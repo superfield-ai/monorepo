@@ -373,13 +373,17 @@ pub fn edit_tree(
 // ── Commits ─────────────────────────────────────────────────────────────────
 
 fn signature_from_env() -> gix::actor::Signature {
+    signature_at(gix::date::Time::now_local_or_utc())
+}
+
+fn signature_at(time: gix::date::Time) -> gix::actor::Signature {
     let name = std::env::var("SHARP_AUTHOR_NAME").unwrap_or_else(|_| "sharp".to_string());
     let email =
         std::env::var("SHARP_AUTHOR_EMAIL").unwrap_or_else(|_| "sharp@localhost".to_string());
     gix::actor::Signature {
         name: BString::from(name),
         email: BString::from(email),
-        time: gix::date::Time::now_local_or_utc(),
+        time,
     }
 }
 
@@ -392,7 +396,29 @@ pub fn write_commit(
     parents: &[ObjectId],
     message: &str,
 ) -> Result<ObjectId, SharpError> {
-    let sig = signature_from_env();
+    write_commit_with(repo, tree, parents, message, signature_from_env())
+}
+
+/// [`write_commit`] stamped at `seconds` since the Unix epoch, UTC, instead
+/// of now. The same inputs give the same commit id.
+pub fn write_commit_at(
+    repo: &Repo,
+    tree: ObjectId,
+    parents: &[ObjectId],
+    message: &str,
+    seconds: i64,
+) -> Result<ObjectId, SharpError> {
+    let sig = signature_at(gix::date::Time::new(seconds, 0));
+    write_commit_with(repo, tree, parents, message, sig)
+}
+
+fn write_commit_with(
+    repo: &Repo,
+    tree: ObjectId,
+    parents: &[ObjectId],
+    message: &str,
+    sig: gix::actor::Signature,
+) -> Result<ObjectId, SharpError> {
     let commit = gix::objs::Commit {
         tree: tree.0,
         parents: parents.iter().map(|p| p.0).collect(),
