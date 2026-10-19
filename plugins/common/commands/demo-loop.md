@@ -5,9 +5,9 @@ argument-hint: []
 
 # The forgectl demo (/forgectl:demo-loop)
 
-**This is a demo, not a loop.** It exists so a user can see forgectl's primitives (claim, worktree, sync, merge) work end to end against a `forgectl`-managed repo without also standing up `workctl` — every command below is a bare `forgectl` primitive, nothing else. It runs **one bounded turn** and stops. The actual, industrial continuous loop this repo runs unattended is `workctl run` (see `docs/architecture.md`'s "The continuous loop: `workctl run`"): durable claim/execution correspondence across a supervisor restart, exactly-once dispatch, and a real supervisor process that waits for future work and runs until SIGTERM. Reach for `/forgectl:demo-loop` to see forgectl's primitives work end to end on a small repo or in a walkthrough; reach for `workctl run` for anything meant to keep running unattended.
+**This is a demo, not a loop.** It exists so a user can see forgectl's primitives (claim, worktree, sync, merge) work end to end against a `forgectl`-managed repo without also standing up `workctl` — every command below is a bare `forgectl` primitive, nothing else. It runs **one bounded turn** and stops. The continuous loop this repo runs unattended is `workctl run` (see `docs/architecture.md`'s "The continuous loop: `workctl run`"). Reach for `/forgectl:demo-loop` to see forgectl's primitives work end to end on a small repo or in a walkthrough; reach for `workctl run` for anything meant to keep running unattended.
 
-This repo used to run its own unattended work through a per-host descendant of this same command, re-invoked by an OS scheduler (`plugin-loop-stopgap`) — that stopgap is retired (`stopgap-retirement`) now that `workctl run` actually drives this repo's plan through `flowd` unattended. This command survives only as the manual, single-turn demo described above; it is not wired to any scheduler and is not meant to be.
+This command survives only as the manual, single-turn demo described above. Unattended work on this repo's plan runs through `workctl run` alone.
 
 This repo plans and tracks work with `forgectl` instead of GitHub Issues, Projects, or PRs. GitHub is only used as a **backup mirror of the trunk branch** (`forgectl show-default-branch` — `main` unless configured otherwise) — there is no PR review step, and features are merged locally.
 
@@ -54,13 +54,13 @@ Run this once, straight through, to see forgectl's primitives work end to end:
 
 1. **Pick work**: `forgectl show-plan` prints the whole picture in one shot — the next feature, everything ready now, the full group tree — and is the best first command in an unfamiliar repo. Then `forgectl show-ready` to see what's unblocked.
 
-2. **Claim it and work a worktree**: `FORGECTL_AGENT=<your-name> forgectl claim <id>` records the claim, and `forgectl ensure-worktree <id>` creates `../wt-<id>` on the feature's branch. Do the work there.
+2. **Claim it and work a worktree**: `FORGECTL_AGENT=<your-name> forgectl claim <id>` records the claim, and `forgectl ensure-worktree <id>` creates `../wt-<id>` on the feature's branch. Do the work there. To hand a claim back without finishing, run `forgectl release-claim <id>`: the lease runs 4 hours from `claimed_at`, but it is not the only way out. `release-claim` compares agent ids, so a claim taken without a name needs `--force`, and `merge-feature` releases the claim on the way through. Hand a claim back rather than leaving a feature locked to a session that has stopped working on it.
 
-3. **Record semantic checkpoints**: after committing, run `forgectl sync-branch <id>`; once the work is done, run `forgectl sync-all <id>` from the main checkout followed by `forgectl check-merge-ready <id>`. Chat messages alone never advance a feature — statuses are derived from git/CI/review reality, not narrated.
+3. **Record semantic checkpoints**: after committing, run `forgectl sync-branch <id>`; once the work is done, run `forgectl sync-all <id>` from the main checkout followed by `forgectl check-merge-ready <id>`. Chat messages alone never advance a feature — statuses are derived from git/CI/review reality, not narrated. The only status nudge left is `forgectl set-status <id> wontfix`. `wontfix` is a verdict, not a delete: it says a decision was taken about real work, and the record stays. For a record that should never have existed, such as a mistyped id or a throwaway from exercising the CLI, use `forgectl remove-feature <id>` (needs `replan`).
 
 4. **Merge**: `forgectl merge-feature <id>` from the main checkout. A refusal here means the node's flowd has no `/etc/flowd/policy.yaml` entry granting this caller `merge-feature` (see "Gate authority" below) — print the refusal's own stanza and hand it to the operator rather than attempting to grant it yourself by any means.
 
-That's the whole cycle this command demonstrates. For running it continuously and unattended — reconciling, dispatching a touchpoint-safe wave, retrying transient failures, and merging as gates certify, forever, restart-safe — use `workctl run` instead; see `docs/architecture.md`'s "The continuous loop: `workctl run`" section for its state machine, bounds (`--limit`/`--max-idle`), and merge gating (`--merge`).
+That's the whole cycle this command demonstrates. For running it continuously and unattended, use `workctl run` instead; see `docs/architecture.md`'s "The continuous loop: `workctl run`" section for its state machine, bounds (`--limit`/`--max-idle`), and merge gating (`--merge`).
 
 ### Work that isn't a feature yet
 

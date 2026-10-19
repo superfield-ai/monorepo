@@ -27,15 +27,10 @@ Two surfaces, and how this adapter wires each:
    symlinks it — the file bakes in its repo root, see below) into
    `~/.config/opencode/plugins/` for global sessions.
 
-opencode previously also carried a coordinator *agent* definition
-(`plugins/opencode/forgectl-demo-loop.md`) that drove an unattended,
-scheduler-re-invoked loop against forgectl primitives — the opencode entry
-point for the interim `plugin-loop-stopgap`. That stopgap is retired
-(`stopgap-retirement`): this repo's unattended, continuous work now runs
-through `workctl run` (see "The continuous loop: `workctl run`" in the root
-`docs/architecture.md`), and opencode carries no loop-driving surface of its
-own — `/forgectl-demo-loop`'s one-shot demo of forgectl's primitives is a
-Claude/Codex-only command (`plugins/common/commands/demo-loop.md`) now.
+opencode carries no loop-driving surface. Its only demo command is the
+Claude/Codex-only `plugins/common/commands/demo-loop.md`, and unattended work
+runs through `workctl run` (see "The continuous loop: `workctl run`" in the
+root `docs/architecture.md`).
 
 ## Install
 
@@ -57,25 +52,12 @@ longer reachable from the repo tree. A symlink would resolve its target's
 neighbors — the repo tree — which is exactly the relocation the baked-in path
 exists to survive.
 
-## The demo command
+## No demo command and no loop
 
-`/forgectl-demo-loop` is a committed symlink in `.opencode/commands/` to the
-canonical copy at `plugins/common/commands/demo-loop.md` (the same file the
-sync script materializes into the Claude and Codex vendor bundles, so every
-host runs the same one-shot walkthrough of forgectl's primitives). opencode
-reads command files directly, so the symlink is live:
-
-```sh
-opencode run --command forgectl-demo-loop
-```
-
-It runs **one bounded turn** — pick work, claim it, work a worktree, sync,
-merge — and stops; nothing re-invokes it, and it is not meant to be wrapped in
-a scheduler. For unattended, continuous work on this repo's own plan, run
-`workctl run` instead (see "The continuous loop: `workctl run`" in the root
-`docs/architecture.md`) — it waits for future work, runs until an explicit
-bound or SIGTERM, and carries a real supervisor with durable claim/execution
-correspondence. The `session.idle` hook plugin above guards the same
-invariants the Claude Stop hook does regardless of which of the two ran: no
-session ends with work stranded in the trunk working tree or committed in a
-feature worktree no live claim covers.
+opencode carries no `/forgectl-demo-loop` command: the Claude/Codex demo
+(`plugins/common/commands/demo-loop.md`) is not mirrored here. Unattended,
+continuous work on this repo's own plan runs through `workctl run` (see "The
+continuous loop: `workctl run`" in the root `docs/architecture.md`). The
+`session.idle` hook plugin above guards the same invariants the Claude Stop
+hook does: no session ends with work stranded in the trunk working tree or
+committed in a feature worktree no live claim covers.

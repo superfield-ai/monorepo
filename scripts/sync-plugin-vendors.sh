@@ -20,15 +20,8 @@
 # scripts/trunk-clean-check.sh is invoked by its plugins/common/ path
 # directly from forgectl-trunk-check.ts. Editing plugins/common/commands/ or
 # plugins/common/scripts/ therefore needs no action here for opencode to pick
-# it up. The one piece that is NOT auto-current: plugins/opencode/forgectl-demo-loop.md,
-# opencode's coordinator *agent* definition (its analogue of a command file
-# that also carries the loop's operating contract, since opencode has no
-# single mechanism that is both). It is a hand-authored restatement of the
-# protocol in plugins/common/commands/demo-loop.md for opencode's agent-file
-# shape, not a copy of it — so a change to demo-loop.md's protocol (steps added,
-# reordered, or their meaning changed) must be reflected in
-# plugins/opencode/forgectl-demo-loop.md by hand, in the same change, or the two
-# hosts' loops silently diverge. See plugins/common/README.md and
+# it up. opencode carries no hand-written loop agent: the stopgap that had one
+# is retired (stopgap-retirement). See plugins/common/README.md and
 # plugins/opencode/README.md for the full account of what opencode does and
 # does not need materialized.
 #
