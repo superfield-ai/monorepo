@@ -1146,6 +1146,32 @@ restore under a purge overlay, and export rules (`ctx-retention-export`);
 projections are found through the certificate they carry, so a published
 projection that records none cannot be proven to derive from a source.
 
+Partly shipped by `ctx-retention-export` (2026-10-19): backup, restore and purge
+overlays as [`contextctl::backup`](../../crates/contextctl/src/backup.rs). `export`
+copies one namespace while the commit guard is held and writes a manifest: the
+lineage digest, the committed range, the last record digest, every visible head
+(policy and template revisions among them), the schema and policy format
+versions, the retained artifact digests, and a SHA-256 and length for each file.
+The manifest can be sealed with an operator key. The purge salt is never copied,
+so restore takes it from escrow and checks it against the lineage digest.
+`restore` copies each file into a private staging namespace while checking its
+digest, refusing unlisted files, unsupported formats, size-limit violations and
+journal or object mismatches. It then reopens the copy through the store's own
+recovery, checks the heads and their revisions, applies the destination's current
+purge overlay (which must be at or past the backup's last commit), erases what
+the overlay withdraws, and renames the copy into place. Without an overlay the copy
+lands under `recovery/`, where no reader opens it. The restoring principal must
+appear in the destination's `administrators` file. Principals recorded in the
+backup's journal confer no rights.
+
+Not shipped by that feature: the independent source, projection, delivery and
+execution retention policies with pins and retry epochs, the report of physical
+deletion, backup expiry and unavailable retained evidence, an upgrade path between
+schema formats (only format 1 exists, so no older fixture is upgraded), and a
+flowd operation or CLI that drives backup and restore. The manifest identifies the
+namespace by its lineage digest; the cutover generation of §12.1 is not yet
+modelled.
+
 Shipped by `ctx-channel-deliveries` (2026-10-11): the channel surface of §6 as
 [`contextctl::channel`](../../crates/contextctl/src/channel.rs),
 [`retrieval`](../../crates/contextctl/src/retrieval.rs) and

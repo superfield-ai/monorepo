@@ -692,6 +692,36 @@ impl NamespaceStore {
         self.state.lock().unwrap().last_commit_seq
     }
 
+    /// Digest of the last committed record: the journal's chain head.
+    pub fn last_record_digest(&self) -> Option<String> {
+        self.state.lock().unwrap().last_digest.clone()
+    }
+
+    /// Every purge marker committed so far, sorted. Markers are salted hashes,
+    /// so the list names nothing it withdrew.
+    pub fn purge_markers(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .purge_markers
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Digest of the purge salt: the namespace's lineage. Copies of one
+    /// namespace share it; the salt itself is never exported.
+    pub fn lineage_digest(&self) -> String {
+        crate::sha256_hex(&self.purge_salt)
+    }
+
+    /// Run `f` on the namespace directory with commits held off, so a copy made
+    /// inside it sees one committed position in every file.
+    pub fn quiesce<T>(&self, f: impl FnOnce(&Path) -> T) -> T {
+        let _serial = self.commit_guard.lock().unwrap();
+        f(&self.root)
+    }
+
     /// What each commit after `after` changed, oldest first, up to the head.
     /// `HistoryExpired` when the journal no longer holds commit `after + 1`:
     /// the caller must take a fresh snapshot. Positions are the logical commit
