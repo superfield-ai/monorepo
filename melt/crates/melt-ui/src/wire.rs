@@ -54,12 +54,43 @@ pub enum Tone {
     Error,
 }
 
+/// Visual weight of a status chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusTone {
+    Neutral,
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// The input a form field asks for. A field without a `kind` is `text`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum FieldKind {
+    #[default]
+    Text,
+    /// One choice from `options`. A non-empty `value` must be one of them.
+    Select { options: Vec<String> },
+    /// A calendar date. The value is `YYYY-MM-DD` text or empty.
+    Date,
+}
+
+impl FieldKind {
+    fn is_text(&self) -> bool {
+        matches!(self, FieldKind::Text)
+    }
+}
+
 /// A form field. Values are text on the wire; the server parses them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Field {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "FieldKind::is_text")]
+    pub kind: FieldKind,
     #[serde(default)]
     pub required: bool,
     #[serde(default)]
@@ -130,6 +161,48 @@ pub enum Node {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         primary: bool,
     },
+    /// Tab labels with the index of the selected tab. Selecting a tab sends a new tree.
+    Tabs {
+        id: String,
+        tabs: Vec<String>,
+        selected: usize,
+    },
+    /// A short status chip.
+    Status {
+        tone: StatusTone,
+        text: String,
+    },
+}
+
+impl Node {
+    /// Checks the rules serde cannot: a tabs node has a selected tab, a select has options.
+    fn check_shape(&self) -> Result<(), String> {
+        match self {
+            Node::Screen { children, .. } | Node::Section { children, .. } => {
+                children.iter().try_for_each(Node::check_shape)
+            }
+            Node::Tabs { id, tabs, selected } if *selected >= tabs.len() => Err(format!(
+                "tabs {id}: selected {selected} is outside {} tabs",
+                tabs.len()
+            )),
+            Node::Form { fields, .. } => fields.iter().try_for_each(|f| match &f.kind {
+                FieldKind::Select { options }
+                    if options.is_empty()
+                        || !(f.value.is_empty() || options.contains(&f.value)) =>
+                {
+                    Err(format!(
+                        "select {}: no options or value not an option",
+                        f.id
+                    ))
+                }
+                FieldKind::Date if !(f.value.is_empty() || is_date(&f.value)) => {
+                    Err(format!("date {}: value is not YYYY-MM-DD", f.id))
+                }
+                _ => Ok(()),
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Why a screen failed the one-primary-action rule (UX-D-002, UX-C-014).
@@ -180,6 +253,19 @@ pub fn validate_primary_action(root: &Node) -> Result<(), PrimaryActionError> {
     }
 }
 
+/// True for `YYYY-MM-DD` digits. The server checks the calendar.
+fn is_date(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        })
+}
+
 /// A tree plus the version a reader checks before it draws anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +313,7 @@ impl WireMessage {
         if msg.version != WIRE_VERSION {
             return Err(WireError::UnsupportedVersion(msg.version));
         }
+        msg.root.check_shape().map_err(WireError::Malformed)?;
         Ok(msg)
     }
 }
