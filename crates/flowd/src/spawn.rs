@@ -487,12 +487,21 @@ pub fn network_exists(name: &str) -> bool {
 /// won the unix-socket bind race), the existence check runs once more before
 /// reporting an error: the network existing either way is all this function
 /// promises, not that this call in particular is the one that created it.
+///
+/// The network is created with an explicit `--subnet`
+/// (`ci-skipped-tests-run-in-ci`): `crate::egress_wiring` pins each
+/// confined container's address with `--ip`, and a docker daemon before 29
+/// refuses `--ip` on a network whose subnet docker chose itself ("user
+/// specified IP address is supported only when connecting to networks with
+/// user configured subnets"). The subnet is the one docker's own allocator
+/// hands a throwaway probe network, so it never collides with one in use.
 pub fn ensure_network(name: &str) -> Result<(), String> {
     if network_exists(name) {
         return Ok(());
     }
+    let subnet = free_subnet(name)?;
     let output = Command::new("docker")
-        .args(["network", "create", "--internal", name])
+        .args(["network", "create", "--internal", "--subnet", &subnet, name])
         .output()
         .map_err(|e| format!("cannot run docker network create: {e}"))?;
     if output.status.success() {
@@ -507,6 +516,31 @@ pub fn ensure_network(name: &str) -> Result<(), String> {
         "docker network create --internal {name} failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     ))
+}
+
+/// A subnet docker's allocator considers free right now: the one it gives a
+/// probe network, which is removed again before this returns.
+fn free_subnet(name: &str) -> Result<String, String> {
+    let probe = format!("{name}-subnet-probe-{}", std::process::id());
+    let output = Command::new("docker")
+        .args(["network", "create", "--internal", &probe])
+        .output()
+        .map_err(|e| format!("cannot run docker network create: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "docker network create --internal {probe} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let subnet = network_subnet(&probe);
+    let _ = Command::new("docker")
+        .args(["network", "rm", &probe])
+        .output();
+    let subnet = subnet?;
+    if subnet.is_empty() {
+        return Err(format!("docker gave probe network {probe} no IPv4 subnet"));
+    }
+    Ok(subnet)
 }
 
 /// The IPv4 gateway address docker assigned `name`'s bridge — the address a
@@ -705,6 +739,36 @@ mod tests {
         let _ = Command::new("docker")
             .args(["network", "rm", &name])
             .output();
+    }
+
+    /// `ensure_network` pins its subnet, so a container may take an address
+    /// flowd picked (`--ip`, `crate::egress_wiring`). Docker 28 refuses
+    /// that on a network whose subnet docker chose itself.
+    #[test]
+    fn ensure_network_lets_a_container_pin_its_address() {
+        if !docker_available() {
+            forge_test_skip::skipping!("no docker on this host");
+            return;
+        }
+        let name = scratch_network_name("ensure-pinnable");
+        ensure_network(&name).expect("ensure_network");
+        let subnet = network_subnet(&name).expect("network_subnet");
+        let (base, len) = crate::egress_wiring::parse_subnet(&subnet).expect("parse_subnet");
+        let top = std::net::Ipv4Addr::from(u32::from(base) + (1u32 << (32 - len)) - 2);
+        let run = Command::new("docker")
+            .args(["run", "--rm", "--network", &name])
+            .arg(format!("--ip={top}"))
+            .args(["alpine:3", "true"])
+            .output()
+            .expect("docker run");
+        let _ = Command::new("docker")
+            .args(["network", "rm", &name])
+            .output();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 
     /// `network_gateway` reads a real gateway IP back from a real (scratch,
