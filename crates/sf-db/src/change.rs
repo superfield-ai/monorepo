@@ -839,8 +839,7 @@ mod validation {
     /// `public.workspaces(id)` (migration 0004), so these tests need a real
     /// tenant row. Seeding one per test — rather than reading a
     /// `WORKSPACE_ID` env var — keeps them self-provisioning, so they execute
-    /// in any job that supplies only `DATABASE_URL` (the `rust-test-seam` job
-    /// does exactly that). Mirrors the nexum/sharp/sf-serve DB-test idiom.
+    /// in any job that supplies only `DATABASE_URL`. Mirrors the nexum/sharp/sf-serve DB-test idiom.
     async fn seed_workspace(pool: &sqlx::PgPool) -> Uuid {
         sqlx::query_scalar(
             "INSERT INTO public.workspaces (slug, display_name) VALUES ($1, $2) RETURNING id",
