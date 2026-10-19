@@ -88,9 +88,9 @@ fn forgectl(dir: &Path, store: &Path, args: &[&str]) -> Output {
         // start a flowd of its own. Neither variable may leak in from whoever
         // ran the suite — `$FLOWD_BIN` would let it resolve one, and
         // `$FLOWD_CONFIG` would point it at a real config. With both cleared,
-        // resolution finds nothing (the child's cwd is a scratch repo with no
-        // `target/release/flowd`, and `flowd` is not on `PATH`), so no test
-        // here ever spawns a daemon on the host.
+        // resolution finds nothing unless an installed `flowd` is on `PATH`
+        // (a repo `target/` build is never a candidate), and lazy spawn
+        // refuses a socket its config does not name.
         .env_remove("FLOWD_BIN")
         .env_remove("FLOWD_CONFIG")
         .env("FORGECTL_STATE_DIR", state_dir(store))

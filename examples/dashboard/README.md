@@ -304,9 +304,9 @@ human (failed, or stale), no colour for a branch never run.
 | `POLL_MS` | `5000` | how often to re-read the plan |
 | `FORGECTL_BIN` | — | override the binary |
 
-Binary resolution follows the order in `AGENTS.md`: `$FORGECTL_BIN`, then
-`target/release/forgectl`, then `forgectl` on `PATH`. Never `target/debug` — a
-half-built debug binary would take the dashboard down with the workflow.
+Binary resolution follows `AGENTS.md`: `$FORGECTL_BIN`, then `forgectl` on
+`PATH`. Never a build under `target/` — a half-built binary would take the
+dashboard down with the workflow.
 
 ## Notes
 

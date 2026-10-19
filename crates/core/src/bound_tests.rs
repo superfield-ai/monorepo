@@ -588,104 +588,104 @@ fn touch_nonexecutable(path: &Path) -> PathBuf {
 // -- binary resolution: pure, no ambient env, no ENV_LOCK needed --
 
 #[test]
-fn flowd_bin_override_wins_even_when_a_release_build_also_exists() {
+fn flowd_bin_override_wins_over_path() {
     let dir = ScratchDir::new("flowd-bin-wins");
-    let repo_root = dir.join("repo");
-    std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
-    let release = touch_executable(&repo_root.join("target/release/flowd"));
     let explicit = touch_executable(&dir.join("my-flowd"));
-
-    let resolved = resolve_flowd_binary(Some(&explicit), Some(&repo_root), None);
-    assert_eq!(resolved, Some(explicit));
-    assert_ne!(resolved, Some(release));
-}
-
-#[test]
-fn unset_flowd_bin_prefers_release_build_over_path() {
-    let dir = ScratchDir::new("release-over-path");
-    let repo_root = dir.join("repo");
-    std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
-    let release = touch_executable(&repo_root.join("target/release/flowd"));
-
-    let path_dir = dir.join("path-bin");
-    std::fs::create_dir_all(&path_dir).unwrap();
-    touch_executable(&path_dir.join("flowd"));
-    let path_var = std::ffi::OsString::from(path_dir.as_os_str());
-
-    let resolved = resolve_flowd_binary(None, Some(&repo_root), Some(&path_var));
-    assert_eq!(resolved, Some(release));
-}
-
-#[test]
-fn path_is_used_when_no_override_and_no_release_build_exist() {
-    let dir = ScratchDir::new("path-fallback");
-    let repo_root = dir.join("repo-with-no-target-dir");
-    std::fs::create_dir_all(&repo_root).unwrap();
-
     let path_dir = dir.join("path-bin");
     std::fs::create_dir_all(&path_dir).unwrap();
     let on_path = touch_executable(&path_dir.join("flowd"));
     let path_var = std::ffi::OsString::from(path_dir.as_os_str());
 
-    let resolved = resolve_flowd_binary(None, Some(&repo_root), Some(&path_var));
-    assert_eq!(resolved, Some(on_path));
+    let resolved = resolve_flowd_binary(Some(&explicit), Some(&path_var));
+    assert_eq!(resolved, Some(explicit));
+    assert_ne!(resolved, Some(on_path));
+}
+
+#[test]
+fn unset_flowd_bin_uses_path() {
+    let dir = ScratchDir::new("path-fallback");
+    let path_dir = dir.join("path-bin");
+    std::fs::create_dir_all(&path_dir).unwrap();
+    let on_path = touch_executable(&path_dir.join("flowd"));
+    let path_var = std::ffi::OsString::from(path_dir.as_os_str());
+
+    assert_eq!(resolve_flowd_binary(None, Some(&path_var)), Some(on_path));
 }
 
 #[test]
 fn an_explicit_flowd_bin_that_is_unusable_disables_every_fallback() {
     let dir = ScratchDir::new("flowd-bin-explicit-missing");
-    let repo_root = dir.join("repo");
-    std::fs::create_dir_all(repo_root.join("target/release")).unwrap();
-    let release = touch_executable(&repo_root.join("target/release/flowd"));
+    let path_dir = dir.join("path-bin");
+    std::fs::create_dir_all(&path_dir).unwrap();
+    let on_path = touch_executable(&path_dir.join("flowd"));
     let missing = dir.join("nowhere").join("flowd");
-    let path_var = std::env::join_paths([release.parent().unwrap()]).unwrap();
+    let path_var = std::ffi::OsString::from(path_dir.as_os_str());
     assert_eq!(
-        resolve_flowd_binary(Some(&missing), Some(&repo_root), Some(&path_var)),
+        resolve_flowd_binary(Some(&missing), Some(&path_var)),
         None,
         "a set FLOWD_BIN that does not exist must not fall through to {}",
-        release.display()
+        on_path.display()
     );
 }
 
+/// `path-binaries-only-code`: on 2026-10-18 a daemon was auto-spawned from
+/// a repo-root `target/release/flowd` nobody had installed. Neither cargo
+/// build is a candidate at any position, whichever way it is reached.
 #[test]
-fn target_debug_is_excluded_at_every_position() {
-    let dir = ScratchDir::new("debug-excluded");
-
-    // Position 1: an explicit $FLOWD_BIN pointed at a debug build.
+fn cargo_builds_are_excluded_at_every_position() {
+    let dir = ScratchDir::new("cargo-builds-excluded");
     let repo_root = dir.join("repo");
-    std::fs::create_dir_all(repo_root.join("target/debug")).unwrap();
-    let debug_bin = touch_executable(&repo_root.join("target/debug/flowd"));
-    assert_eq!(resolve_flowd_binary(Some(&debug_bin), None, None), None);
+    for profile in ["debug", "release"] {
+        let build_dir = repo_root.join("target").join(profile);
+        std::fs::create_dir_all(&build_dir).unwrap();
+        let built = touch_executable(&build_dir.join("flowd"));
 
-    // Position 2: <repo-root>/target/release/flowd absent, only a debug
-    // build under the same repo root — never falls back to it.
-    assert_eq!(resolve_flowd_binary(None, Some(&repo_root), None), None);
+        // An explicit $FLOWD_BIN pointed at the build.
+        assert_eq!(resolve_flowd_binary(Some(&built), None), None, "{profile}");
 
-    // Position 3: $PATH resolves only into a target/debug directory.
-    let path_var = std::ffi::OsString::from(repo_root.join("target/debug").as_os_str());
-    assert_eq!(resolve_flowd_binary(None, None, Some(&path_var)), None);
+        // $PATH resolving only into the build directory.
+        let path_var = std::ffi::OsString::from(build_dir.as_os_str());
+        assert_eq!(
+            resolve_flowd_binary(None, Some(&path_var)),
+            None,
+            "{profile}"
+        );
+    }
+}
+
+/// The repo-root release build is no longer a tier: with it present and an
+/// installed flowd on `PATH`, the installed one is chosen.
+#[test]
+fn an_installed_flowd_wins_over_a_repo_release_build() {
+    let dir = ScratchDir::new("installed-over-release");
+    let release_dir = dir.join("repo").join("target").join("release");
+    std::fs::create_dir_all(&release_dir).unwrap();
+    let release = touch_executable(&release_dir.join("flowd"));
+    let installed_dir = dir.join("local-bin");
+    std::fs::create_dir_all(&installed_dir).unwrap();
+    let installed = touch_executable(&installed_dir.join("flowd"));
+    let path_var = std::env::join_paths([&release_dir, &installed_dir]).unwrap();
+
+    let resolved = resolve_flowd_binary(None, Some(&path_var));
+    assert_eq!(resolved, Some(installed));
+    assert_ne!(resolved, Some(release));
 }
 
 #[test]
 fn a_nonexecutable_file_at_flowd_bin_is_not_used() {
     let dir = ScratchDir::new("nonexec");
     let not_exec = touch_nonexecutable(&dir.join("flowd"));
-    assert_eq!(resolve_flowd_binary(Some(&not_exec), None, None), None);
+    assert_eq!(resolve_flowd_binary(Some(&not_exec), None), None);
 }
 
 #[test]
 fn no_binary_anywhere_resolves_to_none() {
     let dir = ScratchDir::new("nothing-anywhere");
-    let repo_root = dir.join("repo-with-nothing-built");
-    std::fs::create_dir_all(&repo_root).unwrap();
     let empty_path_dir = dir.join("empty-path");
     std::fs::create_dir_all(&empty_path_dir).unwrap();
     let path_var = std::ffi::OsString::from(empty_path_dir.as_os_str());
 
-    assert_eq!(
-        resolve_flowd_binary(None, Some(&repo_root), Some(&path_var)),
-        None
-    );
+    assert_eq!(resolve_flowd_binary(None, Some(&path_var)), None);
 }
 
 // -- claim_unix_socket: the bind()-as-mutex primitive (§4) --

@@ -17,10 +17,9 @@ if [ "$(id -u)" = 0 ]; then
   exit 1
 fi
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-bin="${FORGECTL_BIN:-$repo_root/target/release/forgectl}"
-if [ ! -x "$bin" ]; then
-  bin="$(command -v forgectl || true)"
-fi
+# The installed forgectl, never a build under target/ (AGENTS.md, "Which
+# binary drives the work").
+bin="${FORGECTL_BIN:-$(command -v forgectl || true)}"
 if [ -z "$bin" ]; then
   echo "build-cleanup: no forgectl binary (set FORGECTL_BIN or run cargo release-all)" >&2
   exit 1
