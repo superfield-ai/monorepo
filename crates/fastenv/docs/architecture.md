@@ -359,8 +359,12 @@ Results are written to `docs/benchmarks/container-runtime-comparison.json`.
 
 `fastenv doctor` checks whether the host satisfies every prerequisite before
 any `run`, `start`, or `build` command is attempted. It is the first command a
-new operator should run. No required check needs a privilege, a device, or an
-admin step (prd.md section 0.1, RL-7 and N-2).
+new operator should run. The user needs no admin step, but the host needs one:
+the fastenv host grant (OD-5, prd.md section 0.1, RL-7). `doctor` runs the
+same grant probe as `fastenv probe` and reports it; on a host without the
+grant `doctor` prints the missing-grant refusal
+([redesign-architecture.md](redesign-architecture.md) section 3). No required
+check needs a user privilege or a device (prd.md N-2).
 
 ### Purpose
 
@@ -373,10 +377,11 @@ a non-zero exit code when any required check fails.
 
 Required checks, the rootless core:
 
-| Key              | Required / Advisory | What is verified                                                                 |
-| ---------------- | ------------------- | -------------------------------------------------------------------------------- |
-| `kernel_version` | Required            | Kernel version ≥ 5.10                                                            |
-| `free_memory`    | Advisory            | Available memory ≥ configurable floor (default 512 MiB); emits `warn` not `fail` |
+| Key              | Required / Advisory | What is verified                                                                                                                                                            |
+| ---------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kernel_version` | Required            | Kernel version ≥ 5.10                                                                                                                                                       |
+| `host_grant`     | Required            | The fastenv host grant is present: `fastenv-ns` runs the grant probe (userns, `uid_map`, mount, Landlock, seccomp). A missing grant fails with the section 3 refusal (OD-5) |
+| `free_memory`    | Advisory            | Available memory ≥ configurable floor (default 512 MiB); emits `warn` not `fail`                                                                                            |
 
 Pre-redesign checks. Each one checks a privileged mechanism that is
 redesign-pending (prd.md section 0.2). If the redesign keeps the mechanism, its
@@ -415,7 +420,8 @@ Human-readable output (default) prints one line per check:
 
 Pass `--json` for machine-readable output (a `checks` array with `key`,
 `status`, and `message` fields). Exit code is 0 when all required checks pass;
-1 when one or more required checks fail.
+1 when one or more required checks fail, except a missing host grant, which
+exits 3 to match `fastenv probe` ([redesign-architecture.md](redesign-architecture.md) section 3).
 
 ### Implementation
 

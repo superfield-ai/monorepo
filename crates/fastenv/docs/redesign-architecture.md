@@ -33,7 +33,10 @@ this repository, in `~/superfield`, in `~/tmp`, or in the session
 directories. The spike hit the same gap. Host facts here come from the table
 in [rootless-design.md](rootless-design.md) ("Host facts"), which lists the
 command for each fact, and from the commands in the table below, run on
-19 October 2026.
+19 October 2026. H-1 to H-5 are one-line commands re-runnable with no grant;
+the review `fastenv-redesign-review` re-ran them on 19 October 2026 and they
+reproduced. Defeat run 1 (section 7) captures H-2 as a committed artifact at
+implementation, the way evidence 1 to 4 already back H-7 to H-9.
 
 ## 1. What fastenv is for
 
@@ -121,12 +124,34 @@ fastenv itself never performs the grant. It never runs `sudo` and never
 writes under `/etc` ([prd.md](prd.md) N-1, N-9). The grant is written down
 for the operator and checked by fastenv.
 
-| ID  | Claim about the grant                                                                                                 | Tag                                                                                                                                         |
-| --- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| G-1 | A per-path AppArmor profile with `userns` lifts the restriction of H-1 for that binary only.                          | inferred: Ubuntu 24.04 AppArmor `userns` mediation, as used by the distro profiles for browsers. Not run here: no grant exists on this host |
-| G-2 | With the grant, `fastenv-ns` can write a one-id `uid_map` and `gid_map` (after `setgroups deny`) without `newuidmap`. | inferred: user_namespaces(7) allows a process to map its own uid. Not run here                                                              |
-| G-3 | With the grant, overlayfs mounts inside the user namespace, so a fork needs no copy (H-9 does not apply).             | inferred: kernel 5.11 and later allow overlayfs in a user namespace. Not run here                                                           |
-| G-4 | Because the path is root-owned, a user cannot swap another binary into it to borrow the grant.                        | inferred: AppArmor attaches by path. A defeat run must show a copy of `fastenv-ns` at another path gets H-2                                 |
+The grant lifts H-1 for a process, not just for a file. Because `fastenv-ns`
+is not setuid, the kernel does not set `AT_SECURE` for it, so the invoking
+user's environment and loader hooks apply. A user who may run `fastenv-ns`
+may inject code into the granted process by `LD_PRELOAD`, `LD_AUDIT`, or
+`LD_LIBRARY_PATH`, or attach to it with `PTRACE_ATTACH` (the host sets
+`yama/ptrace_scope` 1, so a user may trace a descendant of their own shell).
+Either path runs attacker code inside the process while it holds user
+namespace capabilities, before the job's seccomp and `no_new_privs` are set.
+So the launcher is hardened, not only the file:
+
+- `fastenv-ns` is a static binary with no dynamic loader, so `LD_PRELOAD`,
+  `LD_AUDIT`, and `LD_LIBRARY_PATH` have nothing to act on. The spike proved a
+  static build works for the confined exec ([rootless-design.md](rootless-design.md) "How to run").
+- The AppArmor profile denies `ptrace (readby, tracedby)` for the path, and
+  setup sets `PR_SET_DUMPABLE` 0 before it writes `uid_map`, so no same-uid
+  process can attach while capabilities are held.
+- Setup drops capabilities and sets `no_new_privs` before the job's `execve`
+  ([prd.md](prd.md) RL-2). The job is an ordinary unprivileged `execve` with
+  empty capability sets, so a job payload inherits no grant.
+
+| ID  | Claim about the grant                                                                                                                                                                                                                                               | Tag                                                                                                                                                                                              |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| G-1 | A per-path AppArmor profile with `userns` lifts the restriction of H-1 for that binary only.                                                                                                                                                                        | inferred: Ubuntu 24.04 AppArmor `userns` mediation, as used by the distro profiles for browsers. Not run here: no grant exists on this host                                                      |
+| G-2 | With the grant, `fastenv-ns` can write a one-id `uid_map` and `gid_map` (after `setgroups deny`) without `newuidmap`.                                                                                                                                               | inferred: user_namespaces(7) allows a process to map its own uid. Not run here                                                                                                                   |
+| G-3 | With the grant, overlayfs mounts inside the user namespace, so a fork needs no copy (H-9 does not apply).                                                                                                                                                           | inferred: kernel 5.11 and later allow overlayfs in a user namespace. overlayfs-in-userns is historically CVE-heavy surface, held by setup only. Not run here                                     |
+| G-4 | A user cannot borrow the grant by name: the path is root-owned, `fs.protected_hardlinks` is 1 (verified on this host), AppArmor matches the exact pathname so a hardlink or copy elsewhere does not inherit the profile, and a bind mount over the path needs root. | inferred for the AppArmor path match: a defeat run must show a copy of `fastenv-ns` at another path gets H-2. verified for `fs.protected_hardlinks` 1: `cat /proc/sys/fs/protected_hardlinks`    |
+| G-5 | A static `fastenv-ns` admits no loader injection (`LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`), since it has no dynamic loader.                                                                                                                                     | inferred: `AT_SECURE` is not set for a non-setuid binary, so the design relies on the static build, not `AT_SECURE`. A defeat run must show `LD_PRELOAD` into `fastenv-ns` runs no injected code |
+| G-6 | No same-uid process can `ptrace` the granted process while it holds capabilities.                                                                                                                                                                                   | inferred: needs the AppArmor `ptrace` deny plus `PR_SET_DUMPABLE` 0. A defeat run must show `PTRACE_ATTACH` to `fastenv-ns` during setup fails                                                   |
 
 ### What fastenv does on a host without the grant
 
@@ -135,8 +160,12 @@ weaker mode, never falls back to the confinement-only primitives of option
 (a), and never falls back to docker or to the host ([prd.md](prd.md) N-6).
 
 The probe, `fastenv probe`, starts `fastenv-ns` in a child that creates a
-user namespace, writes its `uid_map`, and makes a mount namespace. Any
-failure is a refusal. The exact text:
+user namespace, writes its `uid_map`, and makes a mount namespace. It also
+installs the Landlock ruleset (I-6) and the seccomp filter (I-5) that a job
+would get, so a host where either cannot be installed fails the probe instead
+of running a job with a layer missing. Any layer that a job's contract claims
+and that cannot be installed is a refusal by name, never a weaker run
+([prd.md](prd.md) N-6). Any failure is a refusal. The exact text:
 
 ```text
 fastenv: refused: the fastenv host grant is missing on this host
@@ -164,32 +193,36 @@ dropped and `no_new_privs` set ([prd.md](prd.md) RL-1, RL-2). Setup holds
 capabilities only inside its own user namespace, and only until the job's
 `execve`.
 
-| ID  | Layer                                                                                                                               | Tag                                                                                                             |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| I-1 | Mount namespace with `pivot_root` into the fork. The job sees no host path except the workspace and declared cache mounts.          | inferred: needs the grant. Defeat run: read a host file outside the mounts                                      |
-| I-2 | PID namespace. The job sees and signals only its own processes.                                                                     | inferred: creation verified (H-6). Isolation not tested                                                         |
-| I-3 | Network namespace with loopback only, unless the backend grants egress. No route to the host or the node registry.                  | inferred: needs the grant (H-4). Defeat run: connect to `127.0.0.1:5005` fails                                  |
-| I-4 | IPC and UTS namespaces.                                                                                                             | inferred                                                                                                        |
-| I-5 | seccomp filter denies `mount`, `unshare`, `setns`, `bpf`, and any `CLONE_NEW*` in the job, so the job cannot nest a user namespace. | verified for the filter itself: [rootless-design.md](rootless-design.md) evidence 3. Inferred inside namespaces |
-| I-6 | Landlock limits files to the fork root, workspace, caches, and `/tmp`, as a second layer.                                           | verified for the ruleset: [rootless-design.md](rootless-design.md) evidence 3                                   |
-| I-7 | cgroup limits on memory (with `memory.swap.max` 0), pids, and cpu, under the delegated subtree.                                     | verified: [rootless-design.md](rootless-design.md) evidence 4                                                   |
+| ID  | Layer                                                                                                                                                                                                                                                                                                                                                                 | Tag                                                                                                                                                                                                                                                                                                                                                                                      |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| I-1 | Mount namespace with `pivot_root` into the fork. The job sees no host path except the workspace and declared cache mounts.                                                                                                                                                                                                                                            | inferred: needs the grant. Defeat run: read a host file outside the mounts                                                                                                                                                                                                                                                                                                               |
+| I-2 | PID namespace. The job sees and signals only its own processes.                                                                                                                                                                                                                                                                                                       | inferred: creation verified (H-6). Isolation not tested                                                                                                                                                                                                                                                                                                                                  |
+| I-3 | Network namespace with loopback only, unless the backend grants egress. No route to the host or the node registry.                                                                                                                                                                                                                                                    | inferred: needs the grant (H-4). Defeat run: connect to `127.0.0.1:5005` fails                                                                                                                                                                                                                                                                                                           |
+| I-4 | IPC and UTS namespaces.                                                                                                                                                                                                                                                                                                                                               | inferred                                                                                                                                                                                                                                                                                                                                                                                 |
+| I-5 | seccomp filter denies `mount`, `unshare`, `setns`, `bpf`, and any `CLONE_NEW*` in the job, so the job cannot nest a user namespace. The filter is a denylist, so it also denies `io_uring_setup`/`io_uring_enter`/`io_uring_register` (host has `io_uring_disabled` 0, verified), `keyctl`, `userfaultfd`, `pidfd_getfd`, and `process_vm_readv`/`process_vm_writev`. | verified only for `clone`/`unshare` with `CLONE_NEWUSER`: [rootless-design.md](rootless-design.md) evidence 3 proves the filter there because the host allows those two unconfined. The `mount`/`unshare(CLONE_NEWNS)`/`pivot_root` blocks are NOT yet proven, because the host denied them even unconfined; on a grant host they must be re-run (section 7). Inferred inside namespaces |
+| I-6 | Landlock limits files to the fork root, workspace, caches, and `/tmp`, as a second layer.                                                                                                                                                                                                                                                                             | verified for the ruleset: [rootless-design.md](rootless-design.md) evidence 3                                                                                                                                                                                                                                                                                                            |
+| I-7 | cgroup limits on memory (with `memory.swap.max` 0), pids, and cpu, under the delegated subtree.                                                                                                                                                                                                                                                                       | verified: [rootless-design.md](rootless-design.md) evidence 4                                                                                                                                                                                                                                                                                                                            |
 
 What fastenv does not claim, with or without the grant:
 
 - It shares the host kernel. A kernel bug in a syscall the job may use is an
   escape. fastenv is not a VM boundary.
 - The grant widens kernel surface for `fastenv-ns` during setup: user
-  namespace code paths that hold capabilities. The job itself cannot reach
-  them (I-5).
+  namespace code paths that hold capabilities, and overlayfs-in-user-namespace
+  (G-3), which is historically CVE-heavy. The job itself cannot reach them if
+  I-5 holds, which is pending defeat runs 5 and 5a (section 7), not settled.
 - Landlock, seccomp, and the cgroup are hygiene inside the namespaces. They
   are never an isolation tier on their own. This matches ctl's rule in
   `ctl/docs/technical/ci-sandbox-backends.md` ("The rule").
 
 ### Amendments to the rootless invariant
 
-OD-5 changes three claims of [prd.md](prd.md) section 0.1. The amended text
+OD-5 changes four claims of [prd.md](prd.md) section 0.1. The amended text
 lives in prd.md. In short:
 
+- RL-2: `fastenv-ns` is the one exception to the empty-capabilities rule. It
+  holds capabilities inside its own user namespace only, until the job's
+  `execve`. Every other fastenv process still has empty capability sets.
 - RL-6: fastenv depends on unprivileged user namespaces, granted to
   `fastenv-ns` by the host grant. It still depends on no setuid helper, no
   subordinate id range, and no `docker` group.
@@ -197,8 +230,9 @@ lives in prd.md. In short:
   grant, and nothing else.
 - N-6: there is no weaker tier at all. A missing grant is a refusal.
 
-RL-1 to RL-5 and RL-8 to RL-10 stand. RL-3 already allows `unshare` and
-`mount` against fastenv's own namespaces, never a host namespace.
+RL-1, RL-3, RL-4, RL-5, and RL-8 to RL-10 stand. RL-3 already allows
+`unshare` and `mount` against fastenv's own namespaces, never a host
+namespace.
 
 ## 4. The backend interface shared with docker
 
@@ -221,8 +255,14 @@ monorepo declares `sandbox: [docker]` today (`.forgectl.yaml:44`).
 
 ### What "both is an error" means
 
-Three cases select both backends. Each is refused with a message that names
-both backends and the setting.
+Three cases are refused before a run, each at the point named below. Only the
+second and third pick more than one backend, and their message names both
+backends and the setting ([prd.md](prd.md) OD-2). The first is a plain config
+inconsistency: `require` naming an unlisted backend, or a duplicate in
+`sandbox`. ctl refuses it with a one-backend message, `ci.require is
+'<name>', which ci.sandbox does not list.`
+(`ctl/docs/technical/ci-sandbox-backends.md`, "Refusal messages"), not a
+both-backends message.
 
 | Case                                                                                                                                  | Where it is refused                                  | Tag                                                                           |
 | ------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------------------------- |
@@ -265,10 +305,18 @@ argv"), stated without docker.
 
 How ctl reaches fastenv: it runs the `fastenv` binary as a child process,
 the way it runs the docker CLI. ctl links no fastenv crate. The probe is
-`fastenv probe` (section 3). ctl's design names a "fastenv service socket"
-probe and a host service holding `CAP_SYS_ADMIN`. OD-5 replaces that with the
-host grant, so the adapter is a ctl feature to file when fastenv
-implementation starts. This design needs no ctl change.
+`fastenv probe` (section 3). ctl's committed design
+(`ctl/docs/technical/ci-sandbox-backends.md`, "The fastenv tier" and the
+fastenv-missing refusal) still names a "fastenv service socket" probe and a
+host service holding `CAP_SYS_ADMIN` for an overlay mount. OD-5 deletes both.
+Those two committed documents now contradict each other on the probe contract
+and the privilege model, so ctl's design IS stale and must change: a ctl
+feature must retire the socket probe and the `CAP_SYS_ADMIN` refusal text and
+replace them with the `fastenv probe` child-process contract and the host
+grant. That ctl feature is a prerequisite for the first fastenv
+implementation feature, not optional. This monorepo document needs no ctl
+change to be correct, but fastenv cannot run under ctl until the ctl feature
+lands.
 
 ## 5. Image source
 
@@ -276,16 +324,28 @@ fastenv pulls OCI images by digest from the node registry that flowd hosts
 on its loopback listener, `127.0.0.1:5005` by default (owner decision
 18 October 2026, `ctl/docs/technical/ci-node-oci-registry.md`). The
 registry is pull-only and digest-only, and keeps upstream repository paths.
-fastenv learns the endpoint from `$FORGE_OCI_REGISTRY`, the variable melt's
-launcher already reads. It never reads flowd's config file.
+
+The endpoint is the host loopback listener. `$FORGE_OCI_REGISTRY` is not the
+source here: ctl sets that variable inside a no-egress CI job's own network,
+to `http://forge-registry:5000`, and only melt's test runtime reads it
+(`melt/crates/melt-runtime/src/testrt.rs`). fastenv is a host-side process,
+not a job in that network, so it would never see it. fastenv instead uses
+the loopback default `127.0.0.1:5005` (`oci_registry.listen` in ctl). It does
+not parse flowd's config file; delivering a non-default listen address to a
+host client is an implementation-time coordination with ctl, named as a gap
+below. A ctl feature owns that seam.
 
 The pull runs on the host side, before any namespace exists. The job's
-network namespace cannot reach the listener (I-3). fastenv verifies every
-byte against its digest and stores content under `$XDG_CACHE_HOME/fastenv`
-([prd.md](prd.md) RL-8).
+network namespace cannot reach the listener once I-3 is proven (defeat run 4,
+section 7); until then I-3 is inferred, not a settled boundary. fastenv
+verifies every byte against its digest and stores content under
+`$XDG_CACHE_HOME/fastenv` ([prd.md](prd.md) RL-8). Because the store is owned
+by the same user that runs untrusted job payloads, fastenv re-verifies the
+digest, or seals the content read-only, at fork time, so a same-uid overwrite
+between pull and fork cannot poison a later job (defeat run 8, section 7).
 
 When the registry is off (flowd's node config has no `oci_registry:`
-section, or `$FORGE_OCI_REGISTRY` is unset):
+section, or the host listener does not answer):
 
 - A digest already in fastenv's local store is used. The store is
   content-addressed, so a stored digest is the same bytes.
@@ -295,9 +355,9 @@ section, or `$FORGE_OCI_REGISTRY` is unset):
 
 ```text
 fastenv: refused: image library/postgres@sha256:<digest> is not in the
-local store, and no node registry is configured (FORGE_OCI_REGISTRY is
-unset; flowd hosts a registry only when its node config has an
-oci_registry: section).
+local store, and no node registry is configured (the host listener at
+127.0.0.1:5005 did not answer; flowd hosts a registry only when its node
+config has an oci_registry: section).
 ```
 
 Tag: inferred. No fastenv pull code exists. The registry itself is verified
@@ -317,7 +377,7 @@ aid, not a security boundary".
 | --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | M-1 | fastenv links no melt crate. `scripts/product-deps.toml` gives fastenv no allowed link.                                                                                                                              | verified: the `[allow]` table of `scripts/product-deps.toml` has no `fastenv` entry    |
 | M-2 | The two share protocol, not code: OCI by digest from the same node registry through `$FORGE_OCI_REGISTRY`.                                                                                                           | verified for melt: ctl registry doc, "Settled with the monorepo". Inferred for fastenv |
-| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, because I-5 denies a nested user namespace. melt records that tier.                                                 | inferred                                                                               |
+| M-3 | melt run inside a fastenv job (for example Postgres for DB tests) gets melt's unprivileged tier, if I-5 denies a nested user namespace on a grant host. melt records that tier.                                      | inferred: I-5 is pending defeat run 5 (section 7), not settled                         |
 | M-4 | The strategy lists "melt-runtime and fastenv both launch containers" as one hard part built twice (`docs/engineering-strategy.md`). This design does not merge them. It keeps the overlap to image fetch and unpack. | verified: the strategy line. The merge is not decided here                             |
 
 ### flowd's sandbox: not a shared primitive
@@ -342,9 +402,28 @@ grant. The first implementation feature in `fastenv-design` owns these
 defeat runs:
 
 1. The probe refuses on this host today, with the exact text and exit 3.
-2. A copy of `fastenv-ns` at another path gets EPERM on `uid_map` (G-4).
+2. A copy or hardlink of `fastenv-ns` at another path gets EPERM on `uid_map`
+   (G-4).
+   2a. `LD_PRELOAD`, `LD_AUDIT`, and `LD_LIBRARY_PATH` into `fastenv-ns` run no
+   injected code (G-5); `PTRACE_ATTACH` to `fastenv-ns` during setup fails
+   (G-6).
 3. A job cannot read a host file outside its mounts (I-1).
-4. A job cannot connect to `127.0.0.1:5005` (I-3).
-5. A job cannot `unshare(CLONE_NEWUSER)` (I-5 inside namespaces).
+4. A job cannot connect to `127.0.0.1:5005` with the registry off, and cannot
+   with egress on either (I-3). The egress mechanism is undefined here and
+   must be specified by the fastenv network feature before this run; a fresh
+   network namespace must isolate the host loopback and abstract sockets.
+5. A job cannot `unshare(CLONE_NEWUSER)` or `clone(CLONE_NEWUSER)` (I-5).
+   5a. On a grant host, a job cannot `mount`, `unshare(CLONE_NEWNS)`, or
+   `pivot_root`, and the filter denies `io_uring_setup`, `keyctl`,
+   `userfaultfd`, and `pidfd_getfd` (I-5 denylist, SEC-3). These were not
+   proven by the spike, because the host denied the mount family even
+   unconfined.
 6. A job request with backend `docker` is refused (section 4).
 7. With the registry off, an unstored digest is refused (section 5).
+8. A same-uid overwrite of a stored digest between pull and fork cannot
+   poison a later job: fastenv re-verifies or seals the content at fork time
+   (section 5, SEC-5).
+9. A host where Landlock ABI is 0, or where the seccomp filter cannot be
+   installed, fails `fastenv probe` rather than running a weaker job
+   (section 3, SEC-6).
+10. A job cannot see or signal a host process (I-2, PID namespace).
