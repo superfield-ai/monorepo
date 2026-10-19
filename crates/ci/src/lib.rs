@@ -9,6 +9,7 @@ use forge_core::{CacheMount, GateVerdict, SandboxConfig};
 
 pub mod capacity;
 pub(crate) mod ci_sandbox;
+pub mod cpu_cap;
 pub mod daemon_version;
 pub mod exec;
 pub mod job_driver;

@@ -24,7 +24,7 @@
 //! for another — and that is the only reader there is.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// A slot held for as long as this value lives.
@@ -47,6 +47,12 @@ impl Slot {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Replace this slot's recorded reservation. The slot stays held, so the
+    /// figure is what other runs read until this run ends.
+    pub fn reserve(&mut self, estimate: &crate::capacity::JobEstimate) -> std::io::Result<()> {
+        write_holder(self, Some(estimate))
     }
 }
 
@@ -171,7 +177,10 @@ fn write_holder(
     slot: &mut Slot,
     reservation: Option<&crate::capacity::JobEstimate>,
 ) -> std::io::Result<()> {
+    // Rewind as well as truncate: a second write (`Slot::reserve`) would
+    // otherwise land after the old length, behind a run of NUL bytes.
     slot.file.set_len(0)?;
+    slot.file.seek(std::io::SeekFrom::Start(0))?;
     if let Some(r) = reservation {
         let v = serde_json::json!({
             "pid": std::process::id(),
