@@ -1031,6 +1031,13 @@ different hash is refused, naming both hashes. A trunk flowd cannot read is
 refused too, so a branch that edits `ci.command` cannot pass with its own
 green run.
 
+The gate checks order is fixed. First, when `push:` is configured, flowd reads
+the destination's live `refs/heads/<trunk>` through the push remote. A value
+other than `args.expected_trunk_sha` is refused as a moved trunk, with the
+retest marker and "nothing was pushed", before any hash is computed. Only then
+does flowd compute the hash, so a trunk sha the caller's repo does not hold is
+never read for config.
+
 **Receipt finding (`gate-hash-from-trunk-config`).** The execution receipt's
 manifest does not bind `ci.command`. Its steps come from the registered gate
 workflow. The one exception is `policy_adoption.adopt_source_workflow` on a

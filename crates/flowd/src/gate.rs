@@ -375,6 +375,44 @@ fn resolve_merge_feature(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
 
+    let reg_project = ctx.registered_projects.get(&request.project);
+    let trunk_from_req = request
+        .args
+        .get("trunk")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+
+    let trunk = reg_project
+        .map(|p| p.protected_destination.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trunk_from_req);
+
+    // A moved trunk is read before the hash, so it gets the retest refusal
+    // whether or not flowd holds the expected trunk sha: the destination's own
+    // value is the authority here (`gate-hash-from-trunk-config`, criterion 2).
+    if let Some(push) = ctx.push.as_ref().filter(|_| !expected_trunk_sha.is_empty()) {
+        if let Some(live) = crate::gate_trunk::live_trunk_oid(&request.repo, push, trunk) {
+            if live != expected_trunk_sha {
+                let reason = format!(
+                    "trunk on {}/{trunk} moved to {live} since {expected_trunk_sha}, the sha \
+                     {head_sha} was tested against; candidate rebuild and {} (nothing was pushed)",
+                    push.remote,
+                    forge_git::RETEST_REQUIRED_MARKER
+                );
+                audit(
+                    log_root,
+                    uid,
+                    pid,
+                    request,
+                    "refused",
+                    &reason,
+                    Some(policy_entry),
+                );
+                return GateResponse::Refused { reason, fix: None };
+            }
+        }
+    }
+
     // The hash the gate runs under is trunk's, never the request's: a branch
     // that edits `ci.command` can send its own hash and its own green run, so
     // the request's hash is only compared against trunk's (`gate-hash-from-trunk-config`).
@@ -451,7 +489,6 @@ fn resolve_merge_feature(
         }
         Some(push) => check_push_credential(request, ctx, push).err(),
     };
-    let reg_project = ctx.registered_projects.get(&request.project);
 
     // A protected gate (this node qualified as protected) always requires a
     // verified receipt from a protected issuer; a developer gate requires
@@ -613,17 +650,6 @@ fn resolve_merge_feature(
             }));
         }
     }
-
-    let trunk_from_req = request
-        .args
-        .get("trunk")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-
-    let trunk = reg_project
-        .map(|p| p.protected_destination.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(trunk_from_req);
 
     let caller_repo_string = reg_project
         .map(|p| p.repository.clone())
