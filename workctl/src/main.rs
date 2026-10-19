@@ -89,6 +89,7 @@ mod tests {
     include!("tests/flow.rs");
     include!("tests/loop_and_sandbox.rs");
     include!("tests/credential_manager.rs");
+    include!("tests/vendor_logins.rs");
     include!("tests/import_and_config.rs");
     include!("tests/outcomes.rs");
     include!("tests/forge_binary.rs");

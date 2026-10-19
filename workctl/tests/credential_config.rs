@@ -320,7 +320,7 @@ fn a_vendor_without_a_login_profile_is_unaffected() {
         &[
             "vendor",
             "register",
-            "codex",
+            "opencode",
             "--binary",
             "false",
             "--prompt-via",
@@ -336,7 +336,7 @@ fn a_vendor_without_a_login_profile_is_unaffected() {
             "--no-worktree",
             "--no-sandbox",
             "--vendor",
-            "codex",
+            "opencode",
             "--flow",
             "one",
             "--feature",

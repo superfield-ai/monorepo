@@ -64,6 +64,63 @@ mounted as before.
   message, the `ccsd` kind gains its client here, in ctl, speaking the socket
   protocol and linking no CCSD crate.
 
+## Login profiles per vendor
+
+A login is chosen per vendor, not per workctl process. Each `credentials:`
+entry is a named profile, and a registered vendor picks one with `login:`:
+
+```yaml
+credentials:
+  claude-sd:
+    kind: file
+    path: ~/.claude-sd/.credentials.json
+  claude-lg:
+    kind: file
+    path: ~/.claude-lg/.credentials.json
+```
+
+```sh
+workctl vendor register claude-sd --binary claude --harness claude --login claude-sd
+workctl vendor register claude-lg --binary claude --harness claude --login claude-lg
+```
+
+- **harness** is the agent CLI a vendor runs (`claude`, `codex`). It keys the
+  login profile: the profile names the credential file the CLI reads, the
+  variables that would bypass the login, and the egress hosts. Both `claude-sd`
+  and `claude-lg` are vendors of the `claude` harness with two logins.
+- **login** names the `credentials:` entry. With no `login:`, the entry is the
+  harness's own name, so `credentials.claude` serves plain `claude`. A vendor
+  never borrows another vendor's entry.
+- A `login:` that names no entry is refused by name before any container
+  exists. The refusal names the entry to add or the `login:` to remove.
+- Precedence for a vendor with no entry: `$CLAUDE_CONFIG_DIR` (claude) or
+  `$CODEX_HOME` (codex) comes next, then `~/.claude` or `~/.codex`. A named
+  entry always wins over those variables.
+
+Every login mounts into the same private login HOME, read-only, and the CLI
+is told the same fixed directory inside it:
+
+| Harness | Host file | Mounted at | Set in the container |
+|---|---|---|---|
+| `claude` | the entry's file, e.g. `~/.claude-sd/.credentials.json` | `/home/forge-login/.claude/.credentials.json` | `CLAUDE_CONFIG_DIR=/home/forge-login/.claude` |
+| `codex` | the entry's file, e.g. `~/.codex/auth.json` | `/home/forge-login/.codex/auth.json` | `CODEX_HOME=/home/forge-login/.codex` |
+
+Two concurrent jobs on one node, one per profile, each mount only their own
+host file. Both see the same fixed config directory, so neither can read the
+other's login. `codex` refuses `OPENAI_API_KEY` alongside a login, and `claude`
+refuses `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`.
+
+A dry run prints the host file each job would mount, and the entry that
+chose it: `workctl work --dry-run --vendor claude-sd ...` prints a
+`login:` line naming the file and `credentials.claude-sd`.
+
+**Token refresh caveat.** The login file is mounted read-only on a tmpfs
+HOME. When the CLI refreshes its OAuth token inside the container, the new
+token stays in that tmpfs and is not written back to the host file. The host
+login keeps its old token until the operator signs in on the host again, so
+re-run `claude` or `codex login` on the host when a job reports an expired
+login.
+
 ## Alternatives rejected
 
 - **Environment variables carrying the login.** They reach every child the

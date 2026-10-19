@@ -56,6 +56,23 @@ touchpoints, handoff, blockers, CI status and CI output. A placeholder the
 binary does not know fails the dry run by name instead of rendering as
 literal braces.
 
+## Choose the vendor and its login per job
+
+`--vendor` picks a registered vendor, and that vendor's harness and `login:`
+pick the login the sandboxed CLI runs on (see
+`docs/technical/credential-sources.md`, "Login profiles per vendor"). Two
+claude vendors on one node run two accounts side by side:
+
+```sh
+workctl work --dry-run --vendor claude-sd --flow monorepo-development --feature <id>
+workctl work --dry-run --vendor claude-lg --flow monorepo-development --feature <id>
+```
+
+Each dry run prints the host file its job would mount. A missing login is
+refused before any container exists. The sandbox is built for the vendor that
+`--vendor` names. A failover to another vendor inside the flow does not yet
+rebuild the sandbox, so that vendor runs on the sandbox of the first one.
+
 ## Run bounded work
 
 One feature, one attempt, then let forgectl observe git and CI:

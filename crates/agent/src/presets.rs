@@ -153,13 +153,16 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
-/// The login profile a vendor declares, if any (`sandboxed-cli-login`).
+/// The login profile an agent CLI (harness) declares, if any
+/// (`sandboxed-cli-login`). Keyed on the harness, not the vendor id: a vendor
+/// registered as `claude-sd` runs the `claude` harness and so gets this
+/// profile, with its own login chosen by [`crate::credentials`].
 ///
-/// The owner decided workctl uses the Claude Code CLI login and never API
-/// tokens, so `claude` declares the one credential file its CLI reads, the
+/// The owner decided workctl uses the vendor CLI login and never API tokens,
+/// so each harness declares the one credential file its CLI reads, the
 /// variables that would bypass the login, and the hosts it talks to.
-pub fn auth_profile(vendor_id: &str) -> Option<forge_sandbox::AuthProfile> {
-    match vendor_id {
+pub fn auth_profile(harness: &str) -> Option<forge_sandbox::AuthProfile> {
+    match harness {
         "claude" => Some(forge_sandbox::AuthProfile {
             vendor: "claude".into(),
             credential_paths: vec![".claude/.credentials.json".into()],
@@ -173,6 +176,27 @@ pub fn auth_profile(vendor_id: &str) -> Option<forge_sandbox::AuthProfile> {
             login_hint: "Run `claude` on the host, sign in with /login, then retry.".into(),
             // Resolved per host by `crate::credentials::auth_profile_for`:
             // the config file, `$CLAUDE_CONFIG_DIR`, then `~/.claude`.
+            host_credential_files: Vec::new(),
+            // The fixed config dir inside the login HOME, set by the
+            // credential resolution so the CLI reads the mounted file.
+            container_env: Vec::new(),
+            source_note: String::new(),
+        }),
+        // Codex keeps its ChatGPT login in `$CODEX_HOME/auth.json`. The file
+        // is mounted read-only under the login HOME, and `CODEX_HOME` points
+        // the CLI at that directory. Its token expiry is not read here, so an
+        // expired login is reported by the CLI itself.
+        "codex" => Some(forge_sandbox::AuthProfile {
+            vendor: "codex".into(),
+            credential_paths: vec![".codex/auth.json".into()],
+            api_key_env: vec!["OPENAI_API_KEY".into()],
+            egress_hosts: vec![
+                "api.openai.com".into(),
+                "auth.openai.com".into(),
+                "chatgpt.com".into(),
+            ],
+            expiry_json_path: Vec::new(),
+            login_hint: "Run `codex login` on the host, then retry.".into(),
             host_credential_files: Vec::new(),
             container_env: Vec::new(),
             source_note: String::new(),

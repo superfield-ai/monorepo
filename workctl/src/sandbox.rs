@@ -1256,10 +1256,11 @@ fn sandbox_for_config(
 #[cfg(test)]
 fn login_sandbox_config_with(
     config: &forge_core::SandboxConfig,
-    vendor_id: &str,
+    harness: &str,
+    login: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<forge_core::SandboxConfig, String> {
-    let Some(profile) = forge_agent::credentials::auth_profile_for(vendor_id, env)? else {
+    let Some(profile) = forge_agent::credentials::auth_profile_for(harness, login, env)? else {
         return Ok(config.clone());
     };
     apply_login(config, &profile, env)
@@ -1283,14 +1284,15 @@ fn login_dir_for(workdir: &Path) -> Result<PathBuf, String> {
 /// removes the fetched file and its directory.
 fn login_sandbox_config_for_run(
     config: &forge_core::SandboxConfig,
-    vendor_id: &str,
+    harness: &str,
+    login: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
     workdir: &Path,
 ) -> Result<(forge_core::SandboxConfig, Option<forge_agent::credentials::FetchedLogin>), String> {
     let credentials = forge_agent::credentials::load_default(env)?;
     let run_dir = login_dir_for(workdir)?;
     let Some(prepared) =
-        forge_agent::credentials::prepare_login(vendor_id, &credentials, env, Some(&run_dir))?
+        forge_agent::credentials::prepare_login(harness, login, &credentials, env, Some(&run_dir))?
     else {
         return Ok((config.clone(), None));
     };
@@ -1318,12 +1320,12 @@ fn apply_login(
 #[cfg(test)]
 fn login_sandbox_config_in(
     config: &forge_core::SandboxConfig,
-    vendor_id: &str,
+    harness: &str,
     home: &Path,
 ) -> Result<forge_core::SandboxConfig, String> {
     let home = home.display().to_string();
     let xdg = Path::new(&home).join(".config-unused").display().to_string();
-    login_sandbox_config_with(config, vendor_id, &move |name| match name {
+    login_sandbox_config_with(config, harness, None, &move |name| match name {
         "HOME" => Some(home.clone()),
         // Keep the real operator's ~/.config/workctl/config.yaml out of a test.
         "XDG_CONFIG_HOME" => Some(xdg.clone()),
@@ -1331,12 +1333,23 @@ fn login_sandbox_config_in(
     })
 }
 
+/// The harness a vendor runs and the `credentials:` entry it logs in with
+/// (`workctl-vendor-login-profiles`). A registered vendor says both; an
+/// unregistered id is its own harness with no named login.
+pub(crate) fn login_identity(db: &Database, vendor_id: &str) -> (String, Option<String>) {
+    match db.vendors.get(vendor_id) {
+        Some(vendor) => (vendor.harness().to_string(), vendor.login.clone()),
+        None => (vendor_id.to_string(), None),
+    }
+}
+
 /// [`sandbox_for`] for a named vendor: applies the vendor's login profile
-/// first. An unconfined run still gets the login check, so a missing login
-/// fails before work starts either way — and a login held by a credential
-/// manager is refused there outright, since only a confined run has a mount
-/// to receive it. The second half of the result is the lease on a fetched
-/// login; the caller keeps it alive for the whole run and no longer.
+/// first, chosen by the vendor's harness and its named login. An unconfined
+/// run still gets the login check, so a missing login fails before work
+/// starts either way — and a login held by a credential manager is refused
+/// there outright, since only a confined run has a mount to receive it. The
+/// second half of the result is the lease on a fetched login; the caller
+/// keeps it alive for the whole run and no longer.
 fn sandbox_for_vendor(
     db: &Database,
     vendor_id: &str,
@@ -1344,14 +1357,16 @@ fn sandbox_for_vendor(
     allow_unsandboxed: bool,
 ) -> Result<(Option<Vec<String>>, Option<forge_agent::credentials::FetchedLogin>), String> {
     let env = &forge_agent::credentials::process_env;
-    if forge_agent::presets::auth_profile(vendor_id).is_none() {
+    let (harness, login) = login_identity(db, vendor_id);
+    let login = login.as_deref();
+    if forge_agent::presets::auth_profile(&harness).is_none() {
         return sandbox_for(db, workdir, allow_unsandboxed).map(|s| (s, None));
     }
     if !db.sandbox.is_configured() {
         if allow_unsandboxed {
             // Refuses a manager source by name: no confined mount to put it in.
-            let profile = forge_agent::credentials::auth_profile_for(vendor_id, env)?
-                .expect("a vendor with a preset profile resolves one");
+            let profile = forge_agent::credentials::auth_profile_for(&harness, login, env)?
+                .expect("a harness with a preset profile resolves one");
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1365,7 +1380,8 @@ fn sandbox_for_vendor(
         // Says why a sandbox needs a directory, exactly as before.
         return sandbox_for(db, None, allow_unsandboxed).map(|s| (s, None));
     };
-    let (config, lease) = login_sandbox_config_for_run(&db.sandbox, vendor_id, env, workdir)?;
+    let (config, lease) =
+        login_sandbox_config_for_run(&db.sandbox, &harness, login, env, workdir)?;
     let argv = sandbox_for_config(&config, Some(workdir), allow_unsandboxed)?;
     Ok((argv, lease))
 }

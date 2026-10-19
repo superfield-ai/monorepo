@@ -1208,6 +1208,8 @@ steps:
             error_field: None,
             usage_tokens_field: None,
             usage_cost_field: None,
+            harness: None,
+            login: None,
             created_at: 0,
             updated_at: 0,
         }

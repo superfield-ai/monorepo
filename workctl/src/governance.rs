@@ -927,8 +927,12 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         // the field parses as a login, then leaves nothing on the host.
         let env = &forge_agent::credentials::process_env;
         let dry_dir = std::env::temp_dir().join(format!("workctl-dry-run-login-{}", std::process::id()));
-        let prepared = forge_agent::credentials::load_default(env)
-            .and_then(|cfg| forge_agent::credentials::prepare_login(&args.vendor, &cfg, env, Some(&dry_dir)));
+        // The harness and named login come from the vendor's registration, so
+        // `--vendor claude-sd` previews the claude-sd file, not the default.
+        let (harness, login) = login_identity(db, &args.vendor);
+        let prepared = forge_agent::credentials::load_default(env).and_then(|cfg| {
+            forge_agent::credentials::prepare_login(&harness, login.as_deref(), &cfg, env, Some(&dry_dir))
+        });
         match prepared {
             Ok(Some(prepared)) => {
                 let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();

@@ -1850,6 +1850,8 @@ impl Database {
                 error_field,
                 usage_tokens_field: None,
                 usage_cost_field: None,
+                harness: None,
+                login: None,
                 created_at: now,
                 updated_at: now,
             },
@@ -1875,6 +1877,26 @@ impl Database {
         vendor.usage_cost_field = cost_field;
         vendor.updated_at = now_secs();
         Ok(format!("vendor {} usage fields updated", id))
+    }
+
+    /// Set which agent CLI a vendor runs and which `credentials:` entry it
+    /// logs in with (`workctl-vendor-login-profiles`). `None` clears either,
+    /// so the vendor runs the harness it is named after on the harness's own
+    /// login.
+    pub fn vendor_set_login(
+        &mut self,
+        id: &str,
+        harness: Option<String>,
+        login: Option<String>,
+    ) -> Result<String, String> {
+        let vendor = self
+            .vendors
+            .get_mut(id)
+            .ok_or_else(|| format!("vendor {} not found", id))?;
+        vendor.harness = harness;
+        vendor.login = login;
+        vendor.updated_at = now_secs();
+        Ok(format!("vendor {} login updated", id))
     }
 
     pub fn vendor_get(&self, id: &str) -> Option<&RegisteredVendor> {

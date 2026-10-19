@@ -526,6 +526,14 @@ enum VendorCommands {
         /// feeds a flow's --budget-usd
         #[arg(long)]
         usage_cost_field: Option<String>,
+        /// The agent CLI this vendor runs, when it is not the id: `claude`
+        /// for a vendor registered as `claude-sd`. Chooses the login profile.
+        #[arg(long)]
+        harness: Option<String>,
+        /// The `credentials:` entry this vendor logs in with, when it is not
+        /// the harness's own entry (`claude-sd` for `credentials.claude-sd`).
+        #[arg(long)]
+        login: Option<String>,
     },
     /// Register a vendor from a built-in preset
     Preset {
@@ -797,6 +805,8 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
             error_field,
             usage_tokens_field,
             usage_cost_field,
+            harness,
+            login,
         } => {
             let delivery = match prompt_via {
                 PromptVia::Arg => PromptDelivery::Arg,
@@ -814,6 +824,11 @@ fn execute_vendor(db: &mut Database, command: VendorCommands) -> CommandOutcome 
                             db.vendor_set_usage_fields(&id, usage_tokens_field, usage_cost_field)
                         {
                             println!("Warning: failed to set usage fields for {}: {}", id, e);
+                        }
+                    }
+                    if harness.is_some() || login.is_some() {
+                        if let Err(e) = db.vendor_set_login(&id, harness, login) {
+                            println!("Warning: failed to set login for {}: {}", id, e);
                         }
                     }
                     CommandOutcome::changed()
