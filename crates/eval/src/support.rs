@@ -851,8 +851,14 @@ fn total(t: &Total) -> String {
 /// assigned case, margins with their range, claims, regressions, failures
 /// and the readiness verdict.
 pub fn render(prereg: &Preregistration, e: &Evaluation) -> String {
+    render_titled("Support evaluation", prereg, e)
+}
+
+/// [`render`] under another profile's title. Each assigned item is still
+/// called a case.
+pub fn render_titled(title: &str, prereg: &Preregistration, e: &Evaluation) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# Support evaluation: {}", prereg.name);
+    let _ = writeln!(out, "# {title}: {}", prereg.name);
     let _ = writeln!(out);
     let _ = writeln!(
         out,

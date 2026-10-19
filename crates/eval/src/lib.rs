@@ -17,6 +17,7 @@
 //! model client, no workspace crate that owns either. Nothing here spawns a
 //! process.
 
+pub mod company;
 pub mod executor;
 pub mod manifest;
 pub mod metrics;

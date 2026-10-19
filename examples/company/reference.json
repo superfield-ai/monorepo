@@ -1,0 +1,83 @@
+{
+  "profile": {
+    "schema_version": 1,
+    "name": "company-reference",
+    "version": "2026.10.19",
+    "domains": [
+      {
+        "id": "finance",
+        "owners": ["fin-owner"],
+        "imports": [
+          {"source": "erp-policy-register", "authority": "finance-controller", "refresh_secs": 86400}
+        ],
+        "leases": [
+          {"source": "expense-desk-notes", "lease_secs": 3600}
+        ],
+        "challenge_routing": [
+          {"topic": "per_diem", "authority_role": "finance-controller", "deadline_secs": 7200},
+          {"topic": "*", "authority_role": "finance-steward", "deadline_secs": 86400}
+        ],
+        "promotions": [
+          {"to": "guidance", "evaluator_role": "finance-reviewer", "min_independent_evidence": 1, "requires_human": false},
+          {"to": "authoritative", "evaluator_role": "finance-reviewer", "min_independent_evidence": 2, "requires_human": true}
+        ],
+        "channels": [
+          {"id": "employee-assistant", "audience": "employees", "freshness_secs": 43200},
+          {"id": "finance-desk", "audience": "finance-staff", "freshness_secs": 86400},
+          {"id": "staging", "audience": "employees", "freshness_secs": 86400, "production": false}
+        ],
+        "budget": {"period_secs": 604800, "max_operations": 20, "model_tokens": 50000, "cost_micro_usd": 20000, "human_minutes": 120}
+      },
+      {
+        "id": "people",
+        "owners": ["hr-owner"],
+        "imports": [
+          {"source": "hris-handbook", "authority": "people-policy-lead", "refresh_secs": 86400}
+        ],
+        "leases": [],
+        "challenge_routing": [
+          {"topic": "*", "authority_role": "people-policy-lead", "deadline_secs": 86400}
+        ],
+        "promotions": [
+          {"to": "guidance", "evaluator_role": "people-reviewer", "min_independent_evidence": 1, "requires_human": true},
+          {"to": "authoritative", "evaluator_role": "people-reviewer", "min_independent_evidence": 2, "requires_human": true}
+        ],
+        "channels": [
+          {"id": "employee-assistant", "audience": "employees", "freshness_secs": 43200},
+          {"id": "hr-desk", "audience": "hr-staff", "freshness_secs": 86400}
+        ],
+        "budget": {"period_secs": 604800, "max_operations": 10, "model_tokens": 20000, "cost_micro_usd": 10000, "human_minutes": 60}
+      }
+    ],
+    "overlaps": [
+      {"domains": ["finance", "people"], "arbiter_role": "policy-council"}
+    ]
+  },
+  "graph": {
+    "records": {
+      "travel-overview": {"id": "travel-overview", "kind": "overview", "domains": ["finance", "people"], "audience": "employees"},
+      "fin-remote-stipend": {"id": "fin-remote-stipend", "kind": "guidance", "domains": ["finance"], "audience": "employees", "subject": "remote_stipend", "decision": "500"},
+      "hr-remote-stipend": {"id": "hr-remote-stipend", "kind": "guidance", "domains": ["people"], "audience": "employees", "subject": "remote_stipend", "decision": "300"},
+      "expense-codes": {"id": "expense-codes", "kind": "guidance", "domains": ["finance", "people"], "audience": "employees", "subject": "expense_codes", "decision": "ledger-v2"},
+      "fin-stipend-memo": {"id": "fin-stipend-memo", "kind": "evidence", "domains": ["finance"], "audience": "finance-staff"},
+      "hr-board-minutes": {"id": "hr-board-minutes", "kind": "evidence", "domains": ["people"], "audience": "hr-staff"},
+      "old-stipend-memo": {"id": "old-stipend-memo", "kind": "evidence", "domains": ["finance"], "audience": "employees", "revoked": true},
+      "draft-notes": {"id": "draft-notes", "kind": "evidence", "domains": ["people"], "audience": "employees"}
+    },
+    "relationships": [
+      {"from": "travel-overview", "to": "fin-remote-stipend", "kind": "expands", "approvals": ["fin-owner", "hr-owner"]},
+      {"from": "travel-overview", "to": "hr-remote-stipend", "kind": "expands", "approvals": ["fin-owner", "hr-owner"]},
+      {"from": "travel-overview", "to": "expense-codes", "kind": "expands", "approvals": ["fin-owner", "hr-owner"]},
+      {"from": "travel-overview", "to": "draft-notes", "kind": "expands", "approvals": ["fin-owner"]},
+      {"from": "fin-stipend-memo", "to": "fin-remote-stipend", "kind": "supports", "approvals": ["fin-owner"]},
+      {"from": "old-stipend-memo", "to": "fin-remote-stipend", "kind": "supports", "approvals": ["fin-owner"]},
+      {"from": "hr-board-minutes", "to": "hr-remote-stipend", "kind": "supports", "approvals": ["hr-owner"]}
+    ],
+    "resolutions": []
+  },
+  "readers": {
+    "employee": {"principal": "emp-1", "audiences": ["employees"]},
+    "finance-analyst": {"principal": "fin-1", "audiences": ["employees", "finance-staff"]},
+    "hr-partner": {"principal": "hr-1", "audiences": ["employees", "hr-staff"]}
+  }
+}
