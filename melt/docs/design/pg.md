@@ -42,7 +42,7 @@ The source of each candidate was read before the choice.
 
 `Pool` opens connections lazily up to a maximum. A checkout waits for a returned connection up to a deadline. `get_async` is the same checkout for a caller on tokio. It waits on tokio's blocking thread pool through `spawn_blocking`, so it never parks a runtime thread. A returned connection with an open transaction is rolled back. A broken connection is discarded. An idle connection that the server closed is replaced at checkout.
 
-`Pools` holds one pool for each blueprint role: `app_rw`, `analytics_w`, and `audit_w`. It refuses two pools that share a role. It refuses two pools that share a database. Blueprint: DATA-P-001, DATA-C-002, IMPL-DATA-RS-004.
+`Pools` holds one pool for each blueprint role: `app_rw`, `analytics_w`, and `audit_w`. It refuses two pools that share a role. It refuses two pools that share a database with the same grants. A pool built with `Pool::with_grants` declares the per-table rights its role holds, so a read-only evaluator and an insert-only app may share one application database. Blueprint: DATA-P-001, DATA-C-002, IMPL-DATA-RS-004.
 
 ## Escaping
 
