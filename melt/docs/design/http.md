@@ -40,6 +40,25 @@ How each limit works:
 
 Eviction, not refusal, is the policy at the cap. Refusing new connections would let a flood of stalled clients lock real clients out until the deadlines fire. Eviction drops the clients that have waited longest, and those are the stalled ones. A real client finishes its handshake in milliseconds. So it is evicted only when a full cap of newer connections arrives during its own handshake. The cap also bounds the descriptors and memory that unknown peers can hold. A flood cannot use up the descriptors that working connections need.
 
+## Refusals and the linger
+
+A handler may refuse a request without reading its body, such as a 413 for a body over its limit. Hyper then writes the response and shuts down the write half. If the server dropped the socket at once, the unread data in its receive buffer would make TCP send a reset. The client, still writing, would get a broken pipe and never read the answer.
+
+So after hyper finishes a connection, the server keeps the io and lingers: it reads and discards what the client sends until the client closes, `linger` bytes are discarded, or the linger timeout passes. Then it drops the socket. A connection that ends in an error, such as a header timeout, is dropped at once with no linger. The io is shared between hyper and the connection task, so the linger runs on the same TCP socket or the same TLS session.
+
+| Limit | Builder method | Default | What it bounds |
+| --- | --- | --- | --- |
+| Linger bytes | `linger(bytes, timeout)` | 16 MiB | Bytes discarded after the last response. |
+| Linger timeout | `linger(bytes, timeout)` | 5 seconds | Time spent discarding. Zero for either turns the linger off. |
+
+Why these defaults: 16 MiB covers the large uploads that melt apps refuse, and 5 seconds is the most one hostile connection holds a task and a descriptor after its answer. Both bounds apply, so a fast sender hits the byte bound and a slow one hits the deadline. A client that closes after reading the answer ends the linger at once, so normal requests are not delayed.
+
+The HTTP/1.1 connection also sets hyper's `half_close(true)`. Without it, hyper reads a client's write-side shutdown after an upload as a closed connection and cancels the handler before it answers. The linger fixes the reset on a client that is still writing. `half_close` fixes the lost answer on a client that finished and half-closed. Each has its own test.
+
+HTTP/2 needs no connection-level linger for a refusal. Hyper answers the stream and resets it with no error, and the connection stays open for other streams. This was reasoned from hyper's behavior and has not been tested. The linger still runs when an HTTP/2 connection ends, and it ends at once on a client that has closed.
+
+Tests in `tests/refusal.rs`: 100 sends of a slow 16 MiB body each get the typed 413, a client that never stops sending is cut off at the byte bound, a client that trickles is cut off at the deadline, normal requests close without delay, and 60 uploads that half-close each get the 413. Defeat runs, 14 October 2026: with the linger removed, the 100-send test fails with 100 broken pipes. With `half_close(true)` removed, the half-close test fails on its first upload. Three TLS tests run the same paths over rustls: 20 uploads that send close_notify each get the 413, a client that keeps sending past the refusal reads the 413 and is cut off at the bound, and ten slow 16 MiB sends get the 413. With the linger removed, the slow TLS test fails with Broken pipe. With `half_close` removed, the TLS half-close test fails on its first upload. HTTP/2 is not covered by a test.
+
 ## Cookies and route permissions
 
 `SetCookie` builds `Set-Cookie` values that are always `Path=/; HttpOnly; Secure; SameSite=Strict`. It refuses a name or value that could split a header or add an attribute. `parse_cookies` and `Request::cookie` read the `Cookie` header. The `cookie_roles` middleware fills `ctx.roles` from a comma-separated cookie. That cookie is not signed, so it simulates role switching for demos and is not authentication.
