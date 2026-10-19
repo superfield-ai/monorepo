@@ -95,9 +95,9 @@ The binary lands at `target/release/superfield`.
 
 How the checksum is published:
 
-- A `v*` tag runs `.github/workflows/release.yml`. It builds `superfield-linux-amd64`. Only amd64 is built today.
-- The workflow runs `scripts/release-checksums.sh` on the binaries. That script writes `SHA256SUMS` in the format `sha256sum` writes.
-- The workflow uploads `SHA256SUMS` to the release beside the binary.
+- `bash scripts/release-build.sh dist` builds `superfield-linux-amd64` from the tagged commit. Only amd64 is built today.
+- It runs `scripts/release-checksums.sh` on the binaries. That script writes `SHA256SUMS` in the format `sha256sum` writes. It then checks the staged files with `sha256sum -c`.
+- A person with push rights uploads `SHA256SUMS` and the binary to the GitHub release of the tag. No CI job publishes a release. GitHub Actions are retired, and forgectl CI is the only CI.
 
 How `install.sh` checks it:
 
@@ -167,7 +167,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Before using `forgectl` or `workctl`, build the pinned ctl release with `bash scripts/ctl-pin.sh`. Then source the environment script. It points `FORGECTL_BIN` and `PATH` at the pinned build. It fails with a message when a binary is missing, dirty, or stale.
+Before using `forgectl` or `workctl`, put ctl's `forgectl`, `workctl`, and `flowd` binaries on `PATH`. This repository does not build or install them. Then source the environment script. It checks the binaries and points `FORGECTL_BIN` at the one on `PATH`.
 
 ```bash
 source scripts/dev-env.sh

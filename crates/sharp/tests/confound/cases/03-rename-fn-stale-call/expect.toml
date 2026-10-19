@@ -1,0 +1,4 @@
+git = "wrong"
+sharp = "clean"
+check = 'cargo check -q && grep -q "order_total(items)" src/report.rs && ! grep -q "[^_]total(items)" src/report.rs'
+taxonomy = "B1"

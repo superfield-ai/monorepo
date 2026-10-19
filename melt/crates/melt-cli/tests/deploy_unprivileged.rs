@@ -1,0 +1,102 @@
+//! `melt deploy` on the unprivileged tier, as a real process: no root, no namespaces, and the same warning every
+//! time. CI runs it as an ordinary user. As root it runs with `MELT_RUNTIME_TIER=unprivileged`, which is the same tier.
+//! Never skips.
+
+#[path = "../../melt-runtime/tests/support/mod.rs"]
+mod support;
+
+use std::fs;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+
+use support::*;
+
+struct Dirs {
+    dir: PathBuf,
+}
+
+impl Dirs {
+    fn new(tag: &str) -> Dirs {
+        let home = std::env::var_os("HOME").expect("HOME");
+        let dir = PathBuf::from(home)
+            .join("tmp")
+            .join(format!("melt-deploy-unpriv-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache")).unwrap();
+        Dirs { dir }
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_melt"))
+            .arg("deploy")
+            .args(args)
+            .arg(self.dir.join("deploy.yaml"))
+            .env("XDG_CACHE_HOME", self.dir.join("cache"))
+            .env("MELT_RUNTIME_TIER", "unprivileged")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        self.run(&["stop"]);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn deploy_works_on_the_unprivileged_tier_warns_and_records_the_tier() {
+    let d = Dirs::new("a");
+    let port = TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let layout = d.dir.join("layout");
+    let digest = write_image(&layout, &hello_image("v1")).digest;
+    let spec = format!(
+        "release: r1\nruntime:\n  root: {root}\n  cgroup: /sys/fs/cgroup/melt\nservices:\n  - name: web\n    image: hello@{digest}\n    layout: {layout}\n    env: {{PORT: '{port}'}}\n    ports: [0]\n    health: {{kind: http, port: {port}, path: /healthz, deadline_secs: 20}}\n",
+        root = d.dir.join("runtime").display(),
+        layout = layout.display()
+    );
+    fs::write(d.dir.join("deploy.yaml"), spec).unwrap();
+
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("launcher tier: unprivileged"), "{out}");
+    assert!(out.contains("isolation is weak"), "{out}");
+    assert!(out.contains("not a security boundary"), "{out}");
+    assert!(out.contains("release r1 is running"), "{out}");
+
+    // The run record and the service state both name the tier.
+    let log = fs::read_to_string(d.dir.join("runtime/deploy/deployments.jsonl")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(line["tier"], "unprivileged", "{log}");
+    assert_eq!(line["outcome"], "deployed");
+    let state = fs::read_to_string(d.dir.join("runtime/services/web.json")).unwrap();
+    assert!(state.contains("\"tier\": \"unprivileged\""), "{state}");
+
+    // A second process adopts the service, and status shows the tier and the warning again.
+    let (code, out, err) = d.run(&["status"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("launcher tier: unprivileged"), "{out}");
+    assert!(out.contains("isolation is weak"), "{out}");
+    let line = out.lines().find(|l| l.starts_with("web ")).unwrap();
+    assert!(
+        line.contains("healthy") && line.contains("tier=unprivileged"),
+        "{out}"
+    );
+
+    // Running the same release again changes nothing, and still warns.
+    let (code, out, err) = d.run(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("nothing to change"), "{out}");
+    assert!(out.contains("isolation is weak"), "{out}");
+}

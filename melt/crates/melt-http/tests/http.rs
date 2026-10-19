@@ -157,6 +157,42 @@ async fn health_endpoints_bypass_auth_and_report_readiness() {
     srv.stop().await;
 }
 
+#[tokio::test]
+async fn deep_check_answers_200_when_the_check_passes_and_503_when_it_fails() {
+    let key = generate_signing_key().unwrap();
+    let issuer = Issuer::new(key, "k1");
+    let verifier = Arc::new(Verifier::new(vec![("k1".into(), issuer.verifying_key())]));
+    let db_up = Arc::new(AtomicUsize::new(1));
+    let flag = db_up.clone();
+    let srv = start(
+        Server::new(app())
+            .layer(bearer_auth(verifier, None))
+            .ready_when(|| true)
+            .deep_check(move || {
+                let up = flag.load(Ordering::SeqCst) == 1;
+                async move { up }
+            }),
+    )
+    .await;
+    // The passing check answers 200 with no credentials, like the other probes.
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 200);
+    db_up.store(0, Ordering::SeqCst);
+    // A failing check answers 503 and leaves liveness and readiness alone.
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 503);
+    assert_eq!(get(srv.addr, "/healthz", "").await.status, 200);
+    assert_eq!(get(srv.addr, "/readyz", "").await.status, 200);
+    db_up.store(1, Ordering::SeqCst);
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 200);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn deep_path_falls_through_to_the_router_when_no_check_is_registered() {
+    let srv = start(Server::new(app())).await;
+    assert_eq!(get(srv.addr, "/healthz/deep", "").await.status, 404);
+    srv.stop().await;
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

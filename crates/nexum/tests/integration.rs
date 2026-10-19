@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 /// CI require-marker. When set (to any non-empty value), a missing
 /// `DATABASE_URL` is a LOUD failure (panic / non-zero exit) instead of a silent
-/// skip. The required embedder job (`.github/workflows/embedder-coverage.yml`)
+/// skip. `ci/nexum-db-tests.sh`, run by `scripts/ci-gates.sh ci`,
 /// exports `NEXUM_REQUIRE_DB=1`, so a future regression that drops
 /// `DATABASE_URL` can never masquerade as green-by-skip.
 const REQUIRE_DB_MARKER: &str = "NEXUM_REQUIRE_DB";
