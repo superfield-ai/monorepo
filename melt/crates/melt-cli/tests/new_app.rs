@@ -89,9 +89,15 @@ fn workspace_inheritance_the_app_lacks_fails_the_build() {
     std::fs::write(&core, broken).unwrap();
 
     let build = cargo(&app, &["build", "--locked"]);
+    let stderr = String::from_utf8_lossy(&build.stderr);
     assert!(
         !build.status.success(),
         "a workspace-inherited dependency built"
+    );
+    // A network or index failure also exits non-zero, so the cause must be the inheritance error itself.
+    assert!(
+        stderr.contains("inheriting `serde` from workspace root manifest"),
+        "build failed for another reason:\n{stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
