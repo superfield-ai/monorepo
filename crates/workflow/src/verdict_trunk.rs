@@ -32,6 +32,15 @@ impl TrunkGap {
     }
 }
 
+/// The blocker name `check-merge-ready` prints for this condition.
+pub const VERDICT_BEHIND_TRUNK: &str = "verdict-behind-trunk";
+
+/// `Some(VERDICT_BEHIND_TRUNK)` when the green verdict does not count for the
+/// current trunk tip: a gap, or a verdict git cannot compare with trunk.
+pub fn verdict_blocker(db: &Database, feature_id: &str) -> Option<&'static str> {
+    (!matches!(trunk_gap(db, feature_id), Ok(None))).then_some(VERDICT_BEHIND_TRUNK)
+}
+
 /// `Ok(None)` when the feature's green verdict contains the current trunk tip
 /// or there is no green verdict to judge. `Err` when git cannot read the
 /// verdict or trunk, which a caller must treat as not verified.

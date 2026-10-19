@@ -11,7 +11,7 @@ pub use scope::{
     expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
 };
 mod verdict_trunk;
-pub use verdict_trunk::{trunk_gap, TrunkGap};
+pub use verdict_trunk::{trunk_gap, verdict_blocker, TrunkGap, VERDICT_BEHIND_TRUNK};
 
 /// How much CI output to keep on a feature. Enough for a failure to be
 /// diagnosable, bounded because it is persisted and pasted into prompts.

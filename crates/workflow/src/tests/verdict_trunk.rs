@@ -53,6 +53,7 @@ fn a_green_verdict_that_contains_trunk_is_not_gapped() {
     let x1 = head_of(&repo, "feature/x");
     let db = green_verdict_db(&repo, &x1);
     assert_eq!(trunk_gap(&db, "x"), Ok(None));
+    assert_eq!(verdict_blocker(&db, "x"), None);
 }
 
 #[test]
@@ -87,6 +88,7 @@ fn a_second_green_branch_is_gapped_by_the_first_branchs_merge_commit() {
     assert!(refusal.contains(&merge_y[..7]), "{refusal}");
     assert!(refusal.contains("git rebase main"), "{refusal}");
     assert!(refusal.contains("forgectl sync-all x"), "{refusal}");
+    assert_eq!(verdict_blocker(&db, "x"), Some(VERDICT_BEHIND_TRUNK));
 }
 
 #[test]
@@ -123,6 +125,7 @@ fn a_verdict_the_repo_does_not_hold_is_an_error_not_a_pass() {
     let repo = verdict_repo("forge-workflow-verdict-unknown");
     let db = green_verdict_db(&repo, "0123456789012345678901234567890123456789");
     assert!(trunk_gap(&db, "x").is_err());
+    assert_eq!(verdict_blocker(&db, "x"), Some(VERDICT_BEHIND_TRUNK));
 }
 
 #[test]

@@ -930,8 +930,8 @@ pub(super) fn execute(
             // `merge-feature-checks-merged-tree`: the same condition
             // `merge-feature` refuses on, named as a blocker. A verdict git
             // cannot compare with trunk is not counted as covering it.
-            if !matches!(forge_workflow::trunk_gap(db, &id), Ok(None)) {
-                reasons.push("verdict-behind-trunk");
+            if let Some(blocker) = forge_workflow::verdict_blocker(db, &id) {
+                reasons.push(blocker);
             }
             if let Some(feature) = db.features.get(&id) {
                 println!(
