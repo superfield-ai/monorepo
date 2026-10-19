@@ -1081,7 +1081,8 @@ for capture, reads and maintenance. The deployment states what its install
 profile does and does not guarantee, and a latency target is advertised met only
 after it has been measured. The engine crates depend on neither flowd nor
 workctl, and the assembler commands are unchanged. Not shipped here: the
-retention consumer that honours artifact pins (`ctx-retention-export`),
+retention consumer that honours artifact pins (since shipped as
+`contextctl_retention::retention` by `ctx-retention-export`),
 acceptance under the publication transaction (`ctx-operation-publication`),
 checkpoint restore (`ctx-continuation`), and a typed client wrapper.
 
@@ -1204,6 +1205,58 @@ commits, which still hold the paths and digests of what they published, backup
 restore under a purge overlay, and export rules (`ctx-retention-export`);
 projections are found through the certificate they carry, so a published
 projection that records none cannot be proven to derive from a source.
+
+Partly shipped by `ctx-retention-export` (2026-10-19): backup, restore and purge
+overlays as [`contextctl_retention::backup`](../../crates/contextctl-retention/src/backup.rs). `export`
+copies one namespace while the commit guard is held and writes a manifest: the
+lineage digest, the committed range, the last record digest, every visible head
+(policy and template revisions among them), the schema and policy format
+versions, the retained artifact digests, and a SHA-256 and length for each file.
+The manifest can be sealed with an operator key. The purge salt is never copied,
+so restore takes it from escrow and checks it against the lineage digest.
+`restore` copies each file into a private staging namespace while checking its
+digest, refusing unlisted files, unsupported formats, size-limit violations and
+journal or object mismatches. It then reopens the copy through the store's own
+recovery, checks the heads and their revisions, applies the destination's current
+purge overlay (which must be at or past the backup's last commit), erases what
+the overlay withdraws, and renames the copy into place. Without an overlay the copy
+lands under `recovery/`, where no reader opens it. The restoring principal must
+appear in the destination's `administrators` file. Principals recorded in the
+backup's journal confer no rights.
+
+The same feature (2026-10-19, second round) adds the retention side as
+[`contextctl_retention::retention`](../../crates/contextctl-retention/src/retention.rs). Source
+(`sources`, `records`, `relationships`), projection and delivery revisions and
+execution retry epochs each take their own policy: keep the newest N superseded
+revisions (or epochs) and anything younger than M commits, expiring only what is
+past every bound set. Configuration kinds never age. A current head, a revision a
+live read pin still sees, a revision the caller pins, and an epoch a pending
+outbox intent or the caller pins are kept and reported with the reason. A
+revision whose publishing commit has left the journal has no known age and is
+kept. Expiry commits the revisions' path markers, as a purge does, so they are
+unreadable at once and a restore under the current overlay cannot bring them
+back; erasure then removes the bytes, and a run stopped in between is finished
+by the next. The report names what expired, what was kept, what was physically
+erased, what withdrawn bytes remain, and every retained object whose bytes are
+missing or damaged. `expire_backups` deletes a namespace's own backups older
+than a commit bound and says how many withdrawn files each surviving backup still
+holds. Copies already handed to a consumer are outside its reach. Store recovery
+now remembers every epoch a commit used, pinned or retired, so a reopened or
+restored namespace neither refuses a pending retry as an unknown epoch nor issues
+that epoch again. The manifest records the namespace's cutover generation
+(`namespace.jsonl`, first generation when absent); a restore checks it against
+the copied namespace file and activates the next generation.
+
+Both modules live in the `contextctl-retention` crate rather than
+`contextctl`, so `forge-flowd`, which links `contextctl`, does not link them
+into its dependants' test executables (`tests/debug_info_budget.rs`).
+
+Not shipped by that feature: an upgrade path between schema formats. Only
+format 1 exists, so a backup or namespace file naming another format is refused
+in staging and no older fixture is upgraded; the generation field is the one
+addition, read as generation 1 when absent, and changes no published revision or
+digest. There is also no flowd operation or CLI that drives backup, restore or
+retention yet.
 
 Shipped by `ctx-channel-deliveries` (2026-10-11): the channel surface of §6 as
 [`contextctl::channel`](../../crates/contextctl/src/channel.rs),

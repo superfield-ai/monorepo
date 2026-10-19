@@ -1260,10 +1260,12 @@ mod tests {
     }
 
     /// A killed Docker client must not leave a container editing its bind
-    /// mount. This uses a real local image and checks the marker after return.
+    /// mount. This uses a real local image and checks the marker after return:
+    /// alpine:3, which CI supplies (ci/images.tsv), since the fixture needs
+    /// only `sh`.
     #[test]
     fn timed_out_docker_vendor_stops_its_container_before_returning() {
-        let image = "forge-agent-opencode:latest";
+        let image = "alpine:3";
         let available = Command::new("docker")
             .args(["image", "inspect", image])
             .stdout(Stdio::null())
