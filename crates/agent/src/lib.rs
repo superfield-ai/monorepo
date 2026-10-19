@@ -305,9 +305,23 @@ pub fn invoke(
     }
     // A vendor with a login profile runs on the CLI login, never an API key:
     // the variables that would bypass it are removed from the child.
-    if let Some(profile) = presets::auth_profile(&vendor.id) {
+    if let Some(profile) = presets::auth_profile(vendor.harness()) {
         for name in &profile.api_key_env {
             command.env_remove(name);
+        }
+    }
+    // An unsandboxed run with a named login points the CLI at that login's
+    // directory, so it does not inherit the operator's own config directory.
+    // A sandboxed run gets the same effect from the mounted login instead.
+    if let (None, Some(login)) = (&opts.sandbox, vendor.login.as_deref()) {
+        let config = credentials::load_default(&credentials::process_env)?;
+        if let Some((name, dir)) = credentials::unsandboxed_login_env(
+            vendor.harness(),
+            login,
+            &config,
+            &credentials::process_env,
+        )? {
+            command.env(name, dir);
         }
     }
     command
@@ -656,6 +670,8 @@ mod tests {
             error_field: None,
             usage_tokens_field: None,
             usage_cost_field: None,
+            harness: None,
+            login: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -726,6 +742,29 @@ mod tests {
         assert!(without.reply.contains("sk-should-not-leak"));
     }
 
+    /// A second vendor of the same harness is scrubbed too: the login is
+    /// keyed on the harness, so `claude-sd` never runs with an API key.
+    #[test]
+    fn a_vendor_on_a_login_harness_never_sees_an_api_key_by_its_own_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("forge-agent-harness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("fake-claude-sd");
+        std::fs::write(&bin, "#!/bin/sh\necho \"key=[$ANTHROPIC_API_KEY]\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut v = vendor(
+            bin.to_str().unwrap(),
+            &[],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+        );
+        v.id = "claude-sd".to_string();
+        v.harness = Some("claude".to_string());
+        let run = invoke(&v, "", &InvokeOptions::default()).unwrap();
+        assert_eq!(run.reply, "key=[]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The race this retry exists for, made deterministic: the script is
     /// still open for writing when `invoke` execs it, exactly as when another
     /// test thread forks mid-write. The writer lets go after 100 ms.
@@ -770,7 +809,10 @@ mod tests {
             .all(|c| c.contains('.') && !c.ends_with('/')));
         assert!(p.api_key_env.contains(&"ANTHROPIC_API_KEY".to_string()));
         assert!(p.egress_hosts.contains(&"api.anthropic.com".to_string()));
-        assert!(presets::auth_profile("codex").is_none());
+        assert!(presets::auth_profile("opencode").is_none());
+        let codex = presets::auth_profile("codex").unwrap();
+        assert!(codex.api_key_env.contains(&"OPENAI_API_KEY".to_string()));
+        assert!(codex.egress_hosts.contains(&"api.openai.com".to_string()));
     }
 
     #[test]

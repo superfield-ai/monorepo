@@ -222,6 +222,8 @@
                 error_field: Some("is_error".to_string()),
                 usage_tokens_field: Some("total_tokens".to_string()),
                 usage_cost_field: Some("total_cost_usd".to_string()),
+                harness: None,
+                login: None,
                 created_at: 1_700_000_000,
                 updated_at: 1_700_000_050,
             },
