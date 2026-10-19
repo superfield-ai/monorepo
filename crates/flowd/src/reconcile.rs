@@ -296,12 +296,9 @@ pub fn reconcile_orphans_in_instance(
             record.last_error.as_deref().unwrap_or("unknown error")
         );
     }
-    // One bounded compatibility sweep for the old untracked temp location.
-    // It only removes directories carrying a dead `.forge-run` marker.
-    let legacy = std::env::temp_dir().join("forge-ci-volumes");
-    for failure in forge_core::cache::reclaim_legacy_run_dirs(&legacy) {
-        eprintln!("flowd: reconcile: legacy CI storage cleanup pending: {failure}");
-    }
+    // No sweep of the pre-record `$TMPDIR/forge-ci-volumes` location: a
+    // user-mode daemon never reads the temp tree (`flowd-xdg-default-paths`).
+    // Trees a build from before the records left there stay where they are.
 
     Ok(report)
 }

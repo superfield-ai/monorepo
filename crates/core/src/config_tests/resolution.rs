@@ -700,10 +700,11 @@
             .unwrap_err();
         assert!(err.contains("capability_grants"), "{}", err);
         assert!(
-            err.contains("/etc/flowd/config.yaml"),
+            err.contains("flowd's own config.yaml"),
             "must name flowd's own config, not forgectl's: {}",
             err
         );
+        assert!(!err.contains("/etc/"), "a user-mode run names no root path: {}", err);
     }
 
     /// Same leftover key, the other layer: a project file that still has it
@@ -716,7 +717,8 @@
         let err = ProjectConfig::parse("capability_grants:\n  - capability: network\n    step: ''\n")
             .unwrap_err();
         assert!(err.contains("capability_grants"), "{}", err);
-        assert!(err.contains("/etc/flowd/config.yaml"), "{}", err);
+        assert!(err.contains("flowd's own config.yaml"), "{}", err);
+        assert!(!err.contains("/etc/"), "{}", err);
     }
 
     /// Three mistakes should cost one round trip, not three.

@@ -366,7 +366,7 @@ pub fn resolve_at(
             }
             return Err(format!(
                 "step '{step_id}' declares capability '{capability}', which is not granted on \
-                 this node.\n  Grant it in /etc/flowd/config.yaml:\n    capability_grants:\n      \
+                 this node.\n  Grant it in flowd's config.yaml:\n    capability_grants:\n      \
                  - capability: {capability}\n        step: {step_id}\n  (drop the 'step' line, or \
                  leave it empty, to grant '{capability}' to every step rather than only \
                  '{step_id}')"
@@ -421,8 +421,13 @@ mod tests {
         assert!(err.contains("network"), "{}", err);
         assert!(err.contains("capability_grants"), "{}", err);
         assert!(
-            err.contains("/etc/flowd/config.yaml"),
+            err.contains("flowd's config.yaml"),
             "the fix must name flowd's own config file: {}",
+            err
+        );
+        assert!(
+            !err.contains("/etc/"),
+            "a user-mode run names no root path: {}",
             err
         );
         assert!(

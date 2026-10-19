@@ -703,9 +703,10 @@ pub struct Config {
     /// Where this node's flowd listens (`docs/technical/daemon.md` §4) —
     /// global-only, by construction: [`apply_project`] never touches this
     /// field, so a project layer cannot redirect a run step's confinement
-    /// decision to a socket of its own choosing. Defaults to
-    /// `/run/flowd/flowd.sock`, the daemon.md-documented path, when no layer
-    /// sets one. See [`GlobalConfig::flowd`].
+    /// decision to a socket of its own choosing. Defaults to the same-user
+    /// layout's socket ([`FlowdLayout::user`]: under `$XDG_RUNTIME_DIR`, or
+    /// under `$XDG_STATE_HOME` when there is none), never a system path, when
+    /// no layer sets one. See [`GlobalConfig::flowd`].
     pub flowd_socket: Resolved<PathBuf>,
     pub flowd_endpoint: Resolved<String>,
     pub flowd_installation: Resolved<String>,

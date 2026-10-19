@@ -262,7 +262,7 @@ impl KeyCheck<'_> {
         if path.is_empty() && key == "capability_grants" {
             return format!(
                 "{} sets 'capability_grants', which is no longer a forgectl config key. \
-                 Capability grants live in /etc/flowd/config.yaml's own 'capability_grants' \
+                 Capability grants live in flowd's own config.yaml 'capability_grants' \
                  section now (docs/technical/daemon.md \u{a7}5.1) \u{2014} flowd's config, not \
                  forgectl's. Move it there and remove it from {}.",
                 self.file, self.file
