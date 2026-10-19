@@ -465,10 +465,9 @@ mod integration {
     /// 4. A read-only Viewer session is rejected with `403 Forbidden` by the
     ///    `require_write` gate on the update route.
     ///
-    /// LOUD by construction: this test is `#[ignore]`d (DB-gated) and executes
-    /// in the `rust-test-seam` CI job, which provisions `DATABASE_URL` +
-    /// migrations and runs it under `--run-ignored all`. If `DATABASE_URL` is
-    /// absent there, `make_test_router` yields `None` and this test PANICS —
+    /// LOUD by construction: this test is `#[ignore]`d (DB-gated). Run it
+    /// with `DATABASE_URL` set and `--include-ignored`. If `DATABASE_URL` is
+    /// absent then, `make_test_router` yields `None` and this test PANICS —
     /// never a silent skip / false green.
     #[tokio::test]
     #[ignore = "integration: requires DATABASE_URL with the nexum project-graph schema migrated"]
