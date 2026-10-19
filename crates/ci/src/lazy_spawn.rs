@@ -58,10 +58,74 @@ pub enum SpawnOutcome {
     /// caller-writable binary in a protected mode). Carries the policy's own
     /// wording.
     PolicyRefused(String),
-    /// `spawn()` itself failed. Carries the OS error text.
+    /// `spawn()` itself failed, or the spawn log could not be opened.
+    /// Carries the OS error text.
     SpawnFailed(String),
-    /// The spawn worked but the socket did not answer within `waited`.
-    PollTimedOut { waited: Duration },
+    /// `flowd-lazy-spawn-dies-silently`: the spawned flowd exited before its
+    /// socket answered. `log` is where its stdout and stderr went
+    /// ([`spawn_log_path`]); `tail` is the end of that log.
+    Exited {
+        status: String,
+        log: PathBuf,
+        tail: String,
+    },
+    /// The spawn worked but the socket did not answer within `waited`. The
+    /// daemon may still be starting; its output is in `log`.
+    PollTimedOut { waited: Duration, log: PathBuf },
+}
+
+impl SpawnOutcome {
+    /// What the caller's refusal should add about this spawn attempt, or
+    /// `None` when nothing was attempted that the fixed wording leaves out.
+    /// `flowd-lazy-spawn-dies-silently`: a spawned flowd that died used to
+    /// leave nothing behind, and the refusal named no reason.
+    pub fn refusal_note(&self) -> Option<String> {
+        match self {
+            SpawnOutcome::AlreadyReachable | SpawnOutcome::Spawned | SpawnOutcome::NoBinary => None,
+            SpawnOutcome::PolicyRefused(why) => Some(format!("flowd was not auto-started: {why}")),
+            SpawnOutcome::SpawnFailed(why) => {
+                Some(format!("flowd could not be auto-started: {why}"))
+            }
+            SpawnOutcome::Exited { status, log, tail } => Some(format!(
+                "the flowd this command auto-started exited ({status}) before its socket \
+                 answered; its output is in {}:\n{tail}",
+                log.display()
+            )),
+            SpawnOutcome::PollTimedOut { waited, log } => Some(format!(
+                "the flowd this command auto-started did not answer within {}s; its output is \
+                 in {}",
+                waited.as_secs(),
+                log.display()
+            )),
+        }
+    }
+}
+
+/// Append [`SpawnOutcome::refusal_note`] to a refusal `message`. When the
+/// spawn itself went well but the exchange still failed (a daemon that came
+/// up and then died), the note names the spawn log for `socket_path`.
+pub fn with_spawn_note(message: String, outcome: &SpawnOutcome, socket_path: &Path) -> String {
+    let note = match outcome {
+        SpawnOutcome::Spawned => Some(format!(
+            "the flowd serving this request was auto-started by this command; its output is in \
+             {}",
+            spawn_log_path(socket_path).display()
+        )),
+        other => other.refusal_note(),
+    };
+    match note {
+        Some(note) => format!("{message}\n  {note}"),
+        None => message,
+    }
+}
+
+/// Where an auto-spawned flowd's stdout and stderr go: `<socket>.spawn.log`,
+/// beside the socket and its `.lock` file. Appended to, one header line per
+/// spawn, so the reason a daemon died outlives the next attempt.
+pub fn spawn_log_path(socket_path: &Path) -> PathBuf {
+    let mut name = socket_path.as_os_str().to_os_string();
+    name.push(".spawn.log");
+    PathBuf::from(name)
 }
 
 /// Every input [`ensure_flowd_reachable`] reads from the process environment,
@@ -167,15 +231,39 @@ pub fn ensure_flowd_reachable_with(socket_path: &Path, inputs: &SpawnInputs) -> 
     if let Err(why) = socket_is_the_configured_daemons(socket_path, config_path) {
         return SpawnOutcome::PolicyRefused(why);
     }
-    if let Err(e) = spawn_flowd_detached(binary, config_path) {
-        return SpawnOutcome::SpawnFailed(e.to_string());
-    }
-    if poll_until_reachable(socket_path, inputs.poll_timeout) {
-        SpawnOutcome::Spawned
-    } else {
-        SpawnOutcome::PollTimedOut {
+    let log = spawn_log_path(socket_path);
+    let mut child = match spawn_flowd_detached(binary, config_path, &log) {
+        Ok(child) => child,
+        Err(e) => return SpawnOutcome::SpawnFailed(e),
+    };
+    match poll_until_reachable(socket_path, inputs.poll_timeout, &mut child) {
+        Poll::Reachable => SpawnOutcome::Spawned,
+        Poll::Exited(status) => SpawnOutcome::Exited {
+            status: status.to_string(),
+            tail: log_tail(&log),
+            log,
+        },
+        Poll::TimedOut => SpawnOutcome::PollTimedOut {
             waited: inputs.poll_timeout,
+            log,
+        },
+    }
+}
+
+/// The last lines of the spawn log, for the refusal. Bounded so a daemon
+/// that printed a lot before dying does not flood the caller.
+fn log_tail(log: &Path) -> String {
+    const LINES: usize = 20;
+    match std::fs::read_to_string(log) {
+        Ok(text) => {
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(LINES)..]
+                .iter()
+                .map(|l| format!("    {l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
         }
+        Err(e) => format!("    (the log could not be read: {e})"),
     }
 }
 
@@ -233,14 +321,35 @@ fn is_reachable(socket_path: &Path) -> bool {
     forge_uds::connect(socket_path).is_ok()
 }
 
-fn poll_until_reachable(socket_path: &Path, timeout: Duration) -> bool {
+enum Poll {
+    Reachable,
+    Exited(std::process::ExitStatus),
+    TimedOut,
+}
+
+/// Poll the socket, watching the spawned `child` too: a daemon that exits
+/// before answering is reported at once with its status, never waited out
+/// as a timeout. Reaping it here also leaves no `<defunct>` child behind.
+fn poll_until_reachable(
+    socket_path: &Path,
+    timeout: Duration,
+    child: &mut std::process::Child,
+) -> Poll {
     let deadline = Instant::now() + timeout;
     loop {
         if is_reachable(socket_path) {
-            return true;
+            return Poll::Reachable;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // A loser of the bind race exits 0 once another flowd listens:
+            // check the socket once more before calling it a death.
+            if is_reachable(socket_path) {
+                return Poll::Reachable;
+            }
+            return Poll::Exited(status);
         }
         if Instant::now() >= deadline {
-            return false;
+            return Poll::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -331,22 +440,59 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Spawn `binary --config config_path` detached: no inherited stdio, and in
-/// its own process group so it outlives the caller's own lifetime and is not
-/// signalled by whatever the caller's controlling terminal/job sends to the
-/// caller's process group (e.g. a Ctrl-C during the CLI command that
-/// triggered the spawn must not also kill the daemon it just started).
-fn spawn_flowd_detached(binary: &Path, config_path: &Path) -> std::io::Result<()> {
+/// Spawn `binary --config config_path` detached: stdin from `/dev/null`,
+/// stdout and stderr appended to `log`, and in its own process group so it
+/// outlives the caller's own lifetime and is not signalled by whatever the
+/// caller's controlling terminal/job sends to the caller's process group
+/// (e.g. a Ctrl-C during the CLI command that triggered the spawn must not
+/// also kill the daemon it just started).
+///
+/// `flowd-lazy-spawn-dies-silently`: stdout and stderr went to `/dev/null`,
+/// so every `flowd: refusing to start: ...` a spawned daemon printed was
+/// lost, and a daemon that died at startup left no trace. A log that cannot
+/// be opened refuses the spawn by name rather than starting a daemon whose
+/// death would again be silent.
+fn spawn_flowd_detached(
+    binary: &Path,
+    config_path: &Path,
+    log: &Path,
+) -> Result<std::process::Child, String> {
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let open = || {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+    };
+    let mut out =
+        open().map_err(|e| format!("its spawn log {} cannot be opened ({e})", log.display()))?;
+    let err = out
+        .try_clone()
+        .map_err(|e| format!("its spawn log {} cannot be opened ({e})", log.display()))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "--- lazy spawn at unix {now} by pid {}: {} --config {} ---",
+        std::process::id(),
+        binary.display(),
+        config_path.display()
+    );
     std::process::Command::new(binary)
         .arg("--config")
         .arg(config_path)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err)
         .process_group(0)
         .spawn()
-        .map(|_child| ())
+        .map_err(|e| format!("{} could not be spawned ({e})", binary.display()))
 }
 
 fn resolve_flowd_binary_from(
@@ -485,6 +631,84 @@ mod socket_match_tests {
                 .unwrap_err();
         assert!(why.contains("cannot be read"), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `flowd-lazy-spawn-dies-silently`: a spawned flowd that refuses to
+    /// start is reported as `Exited`, with its own stderr kept in the spawn
+    /// log, and the refusal a caller builds names that log and the reason.
+    #[test]
+    fn a_spawned_flowd_that_dies_at_startup_leaves_its_reason_in_a_named_log() {
+        let dir = scratch("dies");
+        let socket = dir.join("flowd.sock");
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, format!("socket: {}\n", socket.display())).unwrap();
+        let binary = dir.join("flowd");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho 'flowd: refusing to start: the test said no' >&2\nexit 1\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let inputs = SpawnInputs {
+            binary: Some(binary),
+            profile: None,
+            endpoint: None,
+            config_path: Ok(config),
+            // Long: the exit must be noticed at once, not waited out.
+            poll_timeout: std::time::Duration::from_secs(30),
+        };
+        let started = std::time::Instant::now();
+        let outcome = ensure_flowd_reachable_with(&socket, &inputs);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "a dead daemon was waited out as a timeout"
+        );
+        let SpawnOutcome::Exited { status, log, tail } = &outcome else {
+            panic!("expected Exited, got {outcome:?}");
+        };
+        assert_eq!(log, &spawn_log_path(&socket));
+        assert!(status.contains('1'), "{status}");
+        assert!(tail.contains("the test said no"), "{tail}");
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(
+            text.contains("refusing to start: the test said no"),
+            "{text}"
+        );
+
+        let refusal = with_spawn_note(
+            "flowd is not running or not reachable at x".to_string(),
+            &outcome,
+            &socket,
+        );
+        assert!(
+            refusal.starts_with("flowd is not running or not reachable at x"),
+            "{refusal}"
+        );
+        assert!(refusal.contains(&log.display().to_string()), "{refusal}");
+        assert!(refusal.contains("the test said no"), "{refusal}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon that came up and then dropped the exchange: the refusal still
+    /// names the spawn log, since that is where its last words went.
+    #[test]
+    fn a_refusal_after_a_successful_spawn_names_the_spawn_log() {
+        let socket = Path::new("sockdir/flowd.sock");
+        let note = with_spawn_note(
+            "flowd protocol error: failed to fill whole buffer".to_string(),
+            &SpawnOutcome::Spawned,
+            socket,
+        );
+        assert!(note.contains("sockdir/flowd.sock.spawn.log"), "{note}");
+        let untouched = with_spawn_note(
+            "flowd protocol error".to_string(),
+            &SpawnOutcome::AlreadyReachable,
+            socket,
+        );
+        assert_eq!(untouched, "flowd protocol error");
     }
 
     /// The whole refusal through the public entry point: a usable binary, a
