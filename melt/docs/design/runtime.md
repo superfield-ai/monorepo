@@ -172,6 +172,19 @@ The lock is a POSIX lock, not a `flock`, because a `flock` belongs to the open f
 
 An adopted PID 1 was reparented to the nearest subreaper or to init when the old runtime died, so its exit status goes to that process. The runtime still sees the exit through the pidfd, and reports `Exit::Unobserved`. Health, replacement, rollback, and stop work as for a container the runtime launched.
 
+## Bridge network
+
+`Network::Bridge` puts a container on a private bridge, with `ServiceSpec::peers` naming the services it may reach. The code is `crates/melt-runtime/src/net.rs`, and the test is `tests/bridge.rs` (root tier).
+
+- One Linux bridge per runtime root, named from a hash of the containers directory. It has no IPv4 address and no IPv6, so the host has no route into the subnet. Each root's subnet is `10.a.b.0/24`, from the same hash. The bridge has no gateway, and a container has no route out.
+- Each bridged container gets a veth pair. The host end joins the bridge. The peer moves into the container's network namespace before the child is released, and it becomes `eth0` with a deterministic MAC and the next free host address. The lease (name, address, peers) is `containers/<id>/net.json`.
+- Two containers are linked when either one names the other in `peers`. A linked pair is allowed both ways, because a connection needs both directions. Name resolution is the same rule: each container's `upper/etc/hosts` lists its own name and each linked peer's name.
+- The policy is an nftables bridge-family chain for that bridge only. It accepts ARP, accepts each linked ordered pair by MAC, and drops every other frame that enters that bridge. Other bridges keep their own policy.
+- The policy and every hosts file are rewritten after a bridged container starts and after a container is cleaned up.
+- A `peers` list on any network other than `Network::Bridge` is refused, and the unprivileged tier refuses the bridge, because it needs root.
+- Host programs do the kernel work: `ip`, `nsenter`, and `nft`. Each is the kernel's own tool, and no netlink library is linked (`docs/decisions.md`, 2026-10-19).
+- Not built: a DNS server. Name resolution is the hosts file alone, so two live containers with one name resolve to the first one listed, and an IPv6 address is not given. Egress to the internet and access from the host are refused by design.
+
 ## Health
 
 The contract is one probe per service:
@@ -227,7 +240,7 @@ Each has a line in `docs/deps.md`.
 - AppArmor or SELinux labels.
 - A per-service seccomp profile. Every container gets the default.
 - Exec probes.
-- veth networking and per-container network policy. They are still pending. `melt deploy` runs the services that talk to each other on the host network (`docs/design/deploy.md`). Published loopback ports are built (above), without a veth.
+- `melt deploy` does not yet use the bridge. Its services that talk to each other still run on the host network (`docs/design/deploy.md`), until its spec can name `network: bridge` and its peers. The bridge itself is built ("Bridge network", below). Published loopback ports are built (above), without a veth.
 - Rootless mode. The unprivileged tier is built (`unpriv.rs`, `landlock.rs`).
 
 ## Unprivileged tier

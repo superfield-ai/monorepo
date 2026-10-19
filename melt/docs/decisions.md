@@ -4,6 +4,14 @@ This is the only place Melt's direction changes. `README.md` and `docs/plan.md` 
 
 Every other entry records one non-obvious engineering choice inside that direction: date, choice, alternatives, reason.
 
+## 2026-10-19: the bridge network drives `ip`, `nsenter`, and `nft`, and imports no netlink library
+
+Status: engineering choice inside the owner's direction (the melt-runtime launcher, `docs/design/runtime.md`). Feature `melt-runtime-private-network`. It changes no direction.
+Choice: a bridged container's veth, bridge, and policy are set up by the host's `ip`, `nsenter`, and `nft` programs, called with fixed arguments. Melt keeps one lease file per container and no other state.
+Alternatives: `rtnetlink` or `netlink-packet-route` (already in the lock file as transitive crates), which would give typed netlink messages in the launcher's own process; a shell script; a new bridge device per container.
+Reason: step 3 of the buy-versus-build procedure decides the build, because isolation is one of the hard parts. Step 5 would import a netlink codec, but its async runtime and its message layers would add a second model of the network to the launcher. The kernel tools are the substrate, and they are on every host that the launcher already needs. The cost is three host programs on the `PATH`, and a failure names the program and its stderr.
+Tests: `crates/melt-runtime/tests/bridge.rs`, `an_app_reaches_postgres_by_name_and_the_host_cannot`, as root (`sudo -E cargo test -p melt-runtime --test bridge`). Defeat run: with the database on `Network::Host`, the test fails at its bridge-address check. The unit tests in `net.rs` cover the policy text, the address allocation, and the hosts file.
+
 ## 2026-10-13: melt-ui validates Chord specs against runtimeVersion 1 and serves role-scoped surfaces
 Choice: `melt-ui` validates Chord domain specs against `runtimeVersion` 1 using vendored, hash-pinned copies of `chord/schema.json` and `chord/capabilities.json` checked against `chord/runtime-v1.pin.json`. It derives a frozen `Authority` from the baseline spec, serves role-scoped surfaces where ungranted affordances are excluded, and enforces authority so unprivileged actions fail with the normative Chord reason string (`role '<role>' lacks capability '<cap>'`).
 Alternatives: link `studio/chord-server-rs` as a path dependency (rejected: `scripts/product-deps.toml` allows no link from `melt` to `studio` or `chord`, and the strategy section 3 forbids unlisted cross-product crate links); parse the wire contract dynamically from the network (rejected: self-contained execution and hermetic CI); allow clients to evaluate action expressions locally (rejected: the authoritative server is the sole action boundary, constraint C6).

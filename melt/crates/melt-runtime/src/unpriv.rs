@@ -371,6 +371,9 @@ pub(crate) fn refusals(spec: &ServiceSpec) -> Vec<String> {
     if !spec.weak_isolation_ok && spec.network == Network::Private {
         out.push("a private network (no network namespace without root)".into());
     }
+    if spec.network == Network::Bridge {
+        out.push("a bridge network (veth and a bridge need root)".into());
+    }
     out
 }
 
