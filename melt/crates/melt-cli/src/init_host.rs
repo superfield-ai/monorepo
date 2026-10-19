@@ -377,6 +377,33 @@ mod tests {
         mnemonic::generate().unwrap().0
     }
 
+    /// The first phrase word that `text` holds as a whole token. Tokens split on whitespace and on ':', so a word
+    /// inside a path or a sentence is not a token. A secret is one long token and never equals a phrase word.
+    fn written_word<'a>(phrase: &'a str, text: &str) -> Option<&'a str> {
+        let tokens: Vec<&str> = text
+            .split(|c: char| c.is_whitespace() || c == ':')
+            .collect();
+        phrase.split(' ').find(|w| tokens.contains(w))
+    }
+
+    #[test]
+    fn a_phrase_word_counts_as_written_only_as_a_whole_token() {
+        let phrase = "master abandon abandon";
+        assert_eq!(written_word(phrase, "a master b"), Some("master"));
+        assert_eq!(written_word(phrase, "1:abandon"), Some("abandon"));
+        assert_eq!(
+            written_word(phrase, "1:masterhex"),
+            None,
+            "a word inside a secret is not a leak"
+        );
+        assert_eq!(
+            written_word(phrase, "/x/kms/master.keys"),
+            None,
+            "a word inside fixed text is not a leak"
+        );
+        assert_eq!(written_word(phrase, "1:deadbeef"), None);
+    }
+
     #[test]
     fn derivation_is_deterministic_and_separates_purposes_roles_and_epochs() {
         let e = [7u8; 32];
@@ -478,14 +505,15 @@ mod tests {
                 all.push('\n');
             }
         }
+        if let Some(word) = written_word(&p, &all) {
+            panic!("phrase word {word} was written");
+        }
         all.push_str(&format!("{report:?}"));
         assert!(
             !all.contains(&pg.password),
             "the admin password was written"
         );
-        for word in p.split(' ').filter(|w| w.len() >= 6) {
-            assert!(!all.contains(word), "phrase word {word} was written");
-        }
+        assert!(!all.contains(p.as_str()), "the phrase was written");
         let _ = fs::remove_dir_all(&out);
     }
 

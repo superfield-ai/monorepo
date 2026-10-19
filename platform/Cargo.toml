@@ -40,7 +40,9 @@ melt-queue = { path = "../melt/crates/melt-queue" }
 melt-quic = { path = "../melt/crates/melt-quic" }
 p256 = { version = "0.14.0", features = ["ecdsa"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-serde = { version = "1", features = ["derive"] }
+# The TLS client settings that trust one private authority (`trust.rs`), for `sf` and the acceptance tests.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde ={ version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.0"
 subtle = "2.6.1"

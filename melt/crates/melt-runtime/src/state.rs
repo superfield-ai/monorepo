@@ -93,6 +93,8 @@ pub(crate) struct SpecRecord {
     pub tcp_ports: Vec<u16>,
     #[serde(default)]
     pub weak_isolation_ok: bool,
+    #[serde(default)]
+    pub peers: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,6 +156,7 @@ impl From<&ServiceSpec> for SpecRecord {
                 .collect(),
             tcp_ports: s.tcp_ports.clone(),
             weak_isolation_ok: s.weak_isolation_ok,
+            peers: s.peers.clone(),
         }
     }
 }
@@ -222,6 +225,7 @@ impl SpecRecord {
                 .collect(),
             tcp_ports: self.tcp_ports.clone(),
             weak_isolation_ok: self.weak_isolation_ok,
+            peers: self.peers.clone(),
         })
     }
 }
