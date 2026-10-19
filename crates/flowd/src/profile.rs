@@ -106,9 +106,9 @@ pub struct ProcessIdentity {
 pub struct ProtectedLayout {
     pub config_path: PathBuf,
     pub policy_path: PathBuf,
-    /// `/run/flowd/` — the socket's directory.
+    /// The socket's directory, `run_root`'s parent.
     pub run_dir: PathBuf,
-    /// `/run/flowd/flowd.sock`. May not exist yet at startup (flowd binds it
+    /// The socket. May not exist yet at startup (flowd binds it
     /// after this check); when it does exist, its custody is verified.
     pub socket: PathBuf,
     pub push_key: PathBuf,
@@ -117,16 +117,10 @@ pub struct ProtectedLayout {
 impl ProtectedLayout {
     /// Derive the layout the same way `crate::selfcheck::real_paths` does:
     /// `policy.yaml` and `push-key` are `config.yaml`'s siblings, and
-    /// `/run/flowd/` is `run_root`'s parent.
+    /// the socket's directory is `run_root`'s parent.
     pub fn from_config(config_path: &Path, run_root: &Path, socket: &Path) -> Self {
-        let etc_dir = config_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/etc/flowd"));
-        let run_dir = run_root
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("/run/flowd"));
+        let etc_dir = crate::selfcheck::sibling_dir(config_path);
+        let run_dir = crate::selfcheck::sibling_dir(run_root);
         ProtectedLayout {
             config_path: config_path.to_path_buf(),
             policy_path: etc_dir.join("policy.yaml"),

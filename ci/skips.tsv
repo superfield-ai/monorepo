@@ -17,3 +17,5 @@ network_egress_self_provisioning::a_confined_container_reaches_only_its_own_prox
 network_egress_self_provisioning::fresh_host_self_provisions_and_enforces_the_allowlist	in the CI container: curlimages/curl:8.17.0 not present locally
 network_egress_self_provisioning::kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works	in the CI container: curlimages/curl:8.17.0 not present locally
 workctl::tests::agent_container_recovery_refuses_live_owner_and_removes_dead_owner	in the CI container: Docker recovery integration: forge-agent-opencode:latest is not installed
+binary::unprivileged_strace::a_user_mode_loop_opens_nothing_under_a_root_folder	in the CI container: no strace, and no alpine:3 in the inner docker; the host gate (cargo test --workspace) runs it
+binary::unprivileged_strace::the_checker_catches_a_root_tmp_create_and_passes_system_reads	in the CI container: no strace for the live half; the checker half runs before the skip

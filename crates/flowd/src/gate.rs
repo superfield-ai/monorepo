@@ -53,7 +53,7 @@ pub struct GateContext {
 impl GateContext {
     /// The policy file this daemon loaded, for refusals to name
     /// (`flowd-refusal-names-real-policy-path`). Absent only in contexts
-    /// built without one, where the system install's path is the default.
+    /// built without one, which name the file without assuming a layout.
     pub fn loaded_policy_path(&self) -> &Path {
         self.policy_path
             .as_deref()

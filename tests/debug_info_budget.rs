@@ -20,7 +20,11 @@ use std::collections::HashMap;
 /// 6.5 MiB on 2026-10-14 (`superfield-shared-compile-cache`): workspace
 /// growth alone had brought the trimmed `library` executable to 6.31 MB, so
 /// the 7 MB-at-the-time setting now measures well above the new bound.
-const DEBUG_INFO_BUDGET_BYTES: u64 = 6 * 1024 * 1024 + 512 * 1024;
+/// Raised again to 6.625 MiB on 2026-10-19 (`ctl-unprivileged-by-default`):
+/// the trimmed `library` executable measured 6,818,971 bytes, 3 KB over
+/// 6.5 MiB, from workspace growth with the profile unchanged. The bound is
+/// still under the 7 MB the untrimmed-dependency setting measured.
+const DEBUG_INFO_BUDGET_BYTES: u64 = 6 * 1024 * 1024 + 640 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])

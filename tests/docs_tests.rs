@@ -22,6 +22,8 @@ mod flowd_v2_conformance;
 mod group_path_ownership;
 #[path = "no_root_doc.rs"]
 mod no_root_doc;
+#[path = "no_root_paths_doc.rs"]
+mod no_root_paths_doc;
 #[path = "remove_feature_command.rs"]
 mod remove_feature_command;
 #[path = "select_batch_touchpoints.rs"]
