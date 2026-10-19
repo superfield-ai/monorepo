@@ -838,10 +838,11 @@ fn parking_trigger(
     Some((record, trigger))
 }
 
-/// One eligible candidate: the primary pick from `select_next`, widened with
-/// `select_batch` when that primary is excluded by this run's own
-/// backoff/needs-operator bookkeeping — bookkeeping `select_next` itself
-/// knows nothing about, since it is local to this process.
+/// One eligible candidate: the first feature in the plan's pick order that
+/// this run's own parking, backoff and needs-operator bookkeeping admits.
+/// That bookkeeping is local to this process, so `select_next` cannot know
+/// about it. A parked feature that is not yet due is skipped, and the next
+/// ready feature runs in the same cycle instead of the loop idling.
 fn pick_candidate(
     db: &Database,
     caller: &str,
@@ -872,7 +873,7 @@ fn pick_candidate(
         // free) but stays out of *this loop's own* selection until its
         // cooldown elapses — the durable analogue of `retry_state` above,
         // and the reason it is checked the same way, as one more exclusion
-        // on top of what `select_next`/`select_batch` already offered.
+        // on top of what `ready_ordered` already offered.
         let record = execs.get(id).ok().flatten();
         let past_cooldown = record
             .as_ref()
@@ -887,17 +888,11 @@ fn pick_candidate(
             .is_some_and(|rt| rt.is_live_elsewhere());
         past_backoff && past_cooldown && !live_elsewhere
     };
-    if let Some(id) = db.select_next(Some(caller), now) {
-        if eligible(&id) {
-            return Some(id);
-        }
-    }
-    // A small width: this is only reached to route around this run's own
-    // exclusions, not to replicate `select_batch`'s speculative-parallelism
-    // job (that stays `loop --parallel`'s).
-    db.select_batch(Some(caller), now, 8)
-        .into_iter()
-        .find(|id| eligible(id))
+    // The whole pick order, not `select_batch`: its speculative slots drop
+    // blind and same-group candidates, so a second ready feature can be
+    // missing from it. `ready_ordered`'s head is `select_next`, so the first
+    // eligible entry is the same pick whenever the primary is eligible.
+    db.ready_ordered(Some(caller), now).into_iter().find(|id| eligible(id))
 }
 
 /// Drive `db_path`'s plan continuously: WAIT on no ready work instead of
