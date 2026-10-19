@@ -174,6 +174,7 @@ if [[ "$PROFILE" == "user" ]]; then
         "dir 0700 ${U_CONFIG}"
         "file 0600 ${U_CONFIG}/config.yaml"
         "file 0600 ${U_CONFIG}/policy.yaml"
+        "file 0600 ${U_CONFIG}/push-key"
         "dir 0700 ${U_CONFIG}/secrets"
         "dir 0700 ${U_RUN}"
         "dir 0700 ${U_RUN}/runs"

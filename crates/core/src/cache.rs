@@ -376,24 +376,6 @@ pub fn reclaim_storage(root: &Path) -> Vec<StorageRecord> {
     pending
 }
 
-/// Recover pre-record disposable trees from the former
-/// `$TMPDIR/forge-ci-volumes` location.  Only directories carrying the old
-/// run marker and owned by a dead process qualify; unmarked temp data is
-/// intentionally left untouched.
-pub fn reclaim_legacy_run_dirs(root: &Path) -> Vec<String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut failures = Vec::new();
-    for dir in orphaned_run_dirs(&run_dirs(root, now)) {
-        if let Err(error) = remove_run_dir(dir) {
-            failures.push(format!("{}: {error}", dir.path.display()));
-        }
-    }
-    failures
-}
-
 fn process_start_ticks(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name is parenthesised and may contain spaces; fields

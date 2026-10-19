@@ -218,7 +218,7 @@ pub fn qualify(
         failure: custody(
             host,
             &layout.run_dir,
-            "/run/flowd/",
+            &format!("{}/", layout.run_dir.display()),
             owner,
             clients_gid,
             0o750,
@@ -230,7 +230,7 @@ pub fn qualify(
         failure: custody(
             host,
             &layout.socket,
-            "/run/flowd/flowd.sock",
+            &layout.socket.display().to_string(),
             owner,
             clients_gid,
             0o660,
@@ -242,7 +242,7 @@ pub fn qualify(
         failure: custody(
             host,
             &layout.config_path,
-            "/etc/flowd/config.yaml",
+            &layout.config_path.display().to_string(),
             owner,
             flowd_gid,
             0o600,
@@ -254,7 +254,7 @@ pub fn qualify(
         failure: custody(
             host,
             &layout.policy_path,
-            "/etc/flowd/policy.yaml",
+            &layout.policy_path.display().to_string(),
             owner,
             flowd_gid,
             0o600,
@@ -266,7 +266,7 @@ pub fn qualify(
         failure: custody(
             host,
             &layout.push_key,
-            "/etc/flowd/push-key",
+            &layout.push_key.display().to_string(),
             owner,
             flowd_gid,
             0o600,
@@ -341,27 +341,33 @@ fn worker_isolation(
     let mut problems = Vec::new();
     if let Some(stat) = host.stat(&layout.run_dir) {
         if stat.mode & 0o007 != 0 {
-            problems.push("/run/flowd/ is world-accessible".to_string());
+            problems.push(format!("{}/ is world-accessible", layout.run_dir.display()));
         }
     }
     if let Some(stat) = host.stat(&layout.socket) {
         if stat.mode & 0o007 != 0 {
-            problems.push("/run/flowd/flowd.sock is world-accessible".to_string());
+            problems.push(format!("{} is world-accessible", layout.socket.display()));
         }
     }
     match host.stat(&layout.push_key) {
         Some(stat) => {
             if stat.mode & 0o077 != 0 {
-                problems.push("/etc/flowd/push-key is readable beyond its owner".to_string());
+                problems.push(format!(
+                    "{} is readable beyond its owner",
+                    layout.push_key.display()
+                ));
             }
             if clients_gid.is_some_and(|gid| stat.gid == gid) {
-                problems.push("/etc/flowd/push-key belongs to the worker group".to_string());
+                problems.push(format!(
+                    "{} belongs to the worker group",
+                    layout.push_key.display()
+                ));
             }
             if stat.is_symlink {
-                problems.push("/etc/flowd/push-key is a symlink".to_string());
+                problems.push(format!("{} is a symlink", layout.push_key.display()));
             }
         }
-        None => problems.push("/etc/flowd/push-key is missing".to_string()),
+        None => problems.push(format!("{} is missing", layout.push_key.display())),
     }
     if problems.is_empty() {
         None
@@ -666,6 +672,25 @@ mod tests {
             "socket_dir_custody: /run/flowd/ is owned by uid 1000, expected the `flowd` \
              account (uid 4242)"
         ));
+    }
+
+    /// A same-user install that does not qualify for protected names the
+    /// files it checked, which are under its own tree, and no system path
+    /// (`flowd-xdg-default-paths`).
+    #[test]
+    fn a_user_layout_failure_names_the_user_paths_never_the_system_ones() {
+        let (identity, _, host) = protected_fixture();
+        let layout = ProtectedLayout::from_config(
+            Path::new("/home/u/.config/flowd/config.yaml"),
+            Path::new("/home/u/.local/state/flowd/run/runs"),
+            Path::new("/home/u/.local/state/flowd/run/flowd.sock"),
+        );
+        let q = qualify(&identity, &layout, &host);
+        assert_eq!(q.profile, InstallProfile::Developer);
+        let line = q.diagnostic_line();
+        assert!(line.contains("/home/u/.config/flowd/push-key"), "{line}");
+        assert!(!line.contains("/etc/flowd"), "{line}");
+        assert!(!line.contains("/run/flowd"), "{line}");
     }
 
     #[test]

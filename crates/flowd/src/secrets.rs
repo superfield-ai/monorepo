@@ -224,9 +224,9 @@ pub fn resolve_at(
         else {
             return Err(SecretResolveError::Refused(format!(
                 "step '{step_id}' declares secret '{name}', which is not granted on this node \
-                 for project '{project}'.\n  Grant it in /etc/flowd/config.yaml:\n    \
+                 for project '{project}'.\n  Grant it in flowd's config.yaml:\n    \
                  secret_grants:\n      - name: {name}\n        project: {project}\n        step: \
-                 {step_id}\n        source: {{file: /etc/flowd/secrets/{name}}}\n  (drop the \
+                 {step_id}\n        source: {{file: <path to the secret's file>}}\n  (drop the \
                  'step' line, or leave it empty, to grant '{name}' to every step in project \
                  '{project}'; project: \"*\" grants it fleet-wide, written explicitly)"
             )));
@@ -527,7 +527,9 @@ mod tests {
                 assert!(msg.contains("push-image"), "{msg}");
                 assert!(msg.contains("ctl"), "{msg}");
                 assert!(msg.contains("secret_grants"), "{msg}");
-                assert!(msg.contains("/etc/flowd/config.yaml"), "{msg}");
+                assert!(msg.contains("flowd's config.yaml"), "{msg}");
+                // A user-mode run is told where to look, never a root path.
+                assert!(!msg.contains("/etc/"), "{msg}");
             }
             other => panic!("expected Refused, got {other:?}"),
         }
