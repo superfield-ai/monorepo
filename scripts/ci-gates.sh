@@ -99,6 +99,10 @@ check bash tests/ccsd-design-findings-selftest.sh
 check bash scripts/check-melt-doc-authority.sh
 check bash tests/melt-doc-authority-selftest.sh
 
+step "ci entrypoint"
+# The CI image's entrypoint refuses uid 0 by name and starts no Docker daemon. CI never runs as root.
+check bash ci/docker-entrypoint-selftest.sh
+
 step "installer checksum"
 # install.sh against a fake release on 127.0.0.1: a good binary installs, a
 # tampered one is refused, and a defeat run without the check installs it.
