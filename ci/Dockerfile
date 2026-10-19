@@ -10,21 +10,21 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/lib/x86_64-linux-gnu/libnss_wrapper.so /usr/local/lib/libnss_wrapper.so
 
-# Under `nested_containers` the step runs as root over a source tree the host
-# user owns. Git refuses such a tree as "dubious ownership", and both the doc
-# gates and Platform's release tests run git on it. Git honours safe.directory
-# only from system or global config, and a local file:// clone drops GIT_CONFIG_*
-# variables, so it is set here. The image only ever holds a throwaway CI run.
+# The step runs as the host user's uid, but the source tree it mounts may be
+# owned by another uid, such as a checkout another account made. Git refuses
+# such a tree as "dubious ownership", and both the doc gates and Platform's
+# release tests run git on it. Git honours safe.directory only from system or
+# global config, and a local file:// clone drops GIT_CONFIG_* variables, so it
+# is set here. The image only ever holds a throwaway CI run.
 RUN git config --system --add safe.directory '*'
 
-# Docker in Docker, decided by the owner on 9 October 2026. The integration
-# tests start Postgres in containers (melt-runtime's testpg), so CI needs a
-# container engine. forgectl grants `nested_containers` (see .forgectl.yaml)
-# and never hands over the host's docker.sock, so this image carries its own
-# dockerd. iptables is dockerd's bridge-networking dependency.
-# ci/docker-entrypoint.sh starts that daemon.
+# The Docker client only. The job runs as an unprivileged uid and reaches
+# forgectl's per-run, policy-checked docker API proxy through DOCKER_HOST
+# (capability docker_api in .forgectl.yaml). The image carries no Docker
+# daemon: a daemon of its own would need root in a privileged container, and
+# the CI command never runs as root (ci/docker-entrypoint.sh refuses uid 0).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends docker.io docker-cli iptables \
+    && apt-get install -y --no-install-recommends docker-cli \
     && rm -rf /var/lib/apt/lists/*
 
 # Platform's browser tests drive a real headless Chromium over CDP and never
@@ -92,11 +92,8 @@ RUN CARGO_HOME=/opt/cargo-audit/home cargo install --locked --root /usr/local \
     && test "$(git -C /opt/rustsec-advisory-db rev-parse HEAD)" = "$(cat /opt/cargo-audit/advisory-db.rev)" \
     && chmod -R a+rX /opt/rustsec-advisory-db
 
-# The inner dockerd's storage. A volume sits on the host's filesystem, not on
-# this container's overlay root, so the inner daemon can use overlay2. Each
-# run gets a fresh anonymous volume, removed with the container.
-VOLUME /var/lib/forge-dind
-
+# The entrypoint refuses to run the CI command as uid 0, and gives the job's
+# uid a passwd entry.
 COPY ci/docker-entrypoint.sh /usr/local/bin/ci-entrypoint
 RUN chmod 0755 /usr/local/bin/ci-entrypoint
 ENTRYPOINT ["/usr/local/bin/ci-entrypoint"]
