@@ -116,6 +116,29 @@ pub struct Proxy {
     accept: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Hand `path` to the job's uid when flowd runs as root and the job as
+/// another uid (a separate-uid install, or ctl's own CI handing the job to
+/// the workspace owner). A bind mount relaxes no permission check, so a
+/// `0600` path root owns is one the job can never open. Not best effort as
+/// root: a job that cannot reach its socket or TMPDIR is refused here, by
+/// name, rather than started. Any other flowd cannot change an owner
+/// (`CAP_CHOWN`), and the socket's peer check refuses every uid but the job's.
+pub(crate) fn give_to_job(path: &Path, job_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid cannot fail.
+    if unsafe { libc::geteuid() } != 0
+        || std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() == job_uid)
+    {
+        return Ok(());
+    }
+    std::os::unix::fs::lchown(path, Some(job_uid), None).map_err(|e| {
+        format!(
+            "docker proxy refuses to start: cannot give {} to the job's uid {job_uid}: {e}",
+            path.display()
+        )
+    })
+}
+
 fn parse_api(v: &str) -> Option<(u32, u32)> {
     let (a, b) = v.split_once('.')?;
     Some((a.parse().ok()?, b.parse().ok()?))
@@ -142,6 +165,7 @@ impl Proxy {
             .map_err(|e| format!("cannot bind {}: {e}", socket.display()))?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| e.to_string())?;
+        give_to_job(&socket, cfg.job_uid)?;
         let tmpdir_root = cfg.scope.bind_root.clone();
         let binder = match &cfg.binds_dir {
             None => None,

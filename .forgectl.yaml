@@ -20,7 +20,11 @@ ci:
   # `ci-report-counts-skips`: every test that skips at run time appends its
   # name and reason to FORGE_TEST_SKIP_LOG (forge_test_skip::skipping!), and
   # ci/write-test-report.sh lists them and fails on one not in ci/skips.tsv.
-  command: 'cargo fetch --locked && export FORGE_TEST_SKIP_LOG=/workspace/target/forge-test-skips.tsv && rm -f "$FORGE_TEST_SKIP_LOG" && cargo test --workspace --locked --jobs 4 && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo audit && ci/write-test-report.sh'
+  # `ci-skipped-tests-run-in-ci`: ci/stock-images.sh gives the run's inner
+  # dockerd the images ci/images.tsv names, from the store ci/Dockerfile baked.
+  # `--no-fail-fast`: one red test executable no longer hides whether every
+  # later one ran, so a red run names every failing test at once.
+  command: 'cargo fetch --locked && ci/stock-images.sh && export FORGE_TEST_SKIP_LOG=/workspace/target/forge-test-skips.tsv && rm -f "$FORGE_TEST_SKIP_LOG" && cargo test --workspace --locked --jobs 4 --no-fail-fast && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo audit && ci/write-test-report.sh'
   # `ci-docs-only-profile`: a change touching only docs/** runs this instead
   # of `command`: the formatter check plus every test that reads docs/ — for
   # forgectl the `docs` test executable (tests/docs_tests.rs,
