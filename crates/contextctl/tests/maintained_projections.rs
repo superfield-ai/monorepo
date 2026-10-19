@@ -3,8 +3,10 @@
 //! treat failed retrieval as an empty successful input
 //! (`docs/contextctl/architecture.md` §§5, 9.2, 13).
 
+use contextctl::freshness::{pin, Freshness};
 use contextctl::maintained::{
-    refresh, Delta, Harvest, MaintainedState, Missing, NotMaintained, Outcome, Prerequisites,
+    harvest, refresh, refresh_at, serve, Delta, Harvest, MaintainedState, Missing, NotMaintained,
+    Outcome, Prerequisites, Selector,
 };
 use contextctl::schema::{Identifier, NamespaceId, ProjectionLifecycle, SectionKind};
 use contextctl::store::NamespaceStore;
@@ -514,5 +516,136 @@ fn refreshing_the_head_leaves_the_pinned_revision_addressable_and_unchanged() {
         pinned.projection,
         "the pinned revision is not overwritten by a maintained refresh"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn publish_source(store: &NamespaceStore, id: &str, rev: &str, body: &str) {
+    use contextctl::store::{CommitRequest, ObjectPath};
+    let mut tx = store.begin().unwrap();
+    store
+        .stage_object(
+            &mut tx,
+            ObjectPath::revision("sources", id, rev).unwrap(),
+            body.as_bytes(),
+        )
+        .unwrap();
+    store
+        .commit(
+            tx,
+            CommitRequest {
+                principal: "test".into(),
+                request_digest: contextctl::sha256_hex(format!("{id}/{rev}").as_bytes()),
+                ..CommitRequest::default()
+            },
+        )
+        .unwrap();
+}
+
+fn sources_selector(max_members: u32) -> Vec<Selector> {
+    vec![Selector {
+        id: "recent-sources".into(),
+        revision: "v1".into(),
+        kind: "sources".into(),
+        scope_prefix: "src-".into(),
+        max_members,
+    }]
+}
+
+#[test]
+fn harvest_reads_membership_from_the_store_and_reports_purged_inputs_as_retracted() {
+    use contextctl::purge::{commit_barrier, plan, Ledger, PurgeSubject};
+    let (dir, store) = store("harvest");
+    publish_source(&store, "src-1", "r1", "alpha");
+    publish_source(&store, "src-2", "r1", "beta");
+    publish_source(&store, "other", "r1", "not selected");
+    let snap = pin(&store, None).unwrap();
+    let Harvest::Examined {
+        live,
+        retracted,
+        window,
+        examined,
+    } = harvest(&snap, &sources_selector(10), &BTreeMap::new())
+    else {
+        panic!("examined")
+    };
+    assert!(examined);
+    assert_eq!(window, snap.current_at());
+    assert_eq!(
+        live.keys().cloned().collect::<Vec<_>>(),
+        ["sources/src-1", "sources/src-2"]
+    );
+    assert!(retracted.is_empty());
+
+    let ledger = Ledger::open(store.root()).unwrap();
+    let p = plan(
+        &store,
+        &PurgeSubject {
+            source_id: "src-2".into(),
+            artifact_digests: vec![],
+        },
+    )
+    .unwrap();
+    commit_barrier(&store, &ledger, &p, "b-1", "purger").unwrap();
+    let Harvest::Examined {
+        live: after,
+        retracted,
+        ..
+    } = harvest(&pin(&store, None).unwrap(), &sources_selector(10), &live)
+    else {
+        panic!("examined")
+    };
+    assert_eq!(after.keys().cloned().collect::<Vec<_>>(), ["sources/src-1"]);
+    assert_eq!(retracted, editors(&["sources/src-2"]));
+
+    // Over its bound the selector cannot be evaluated: a failure, not empty.
+    assert!(matches!(
+        harvest(&pin(&store, None).unwrap(), &sources_selector(0), &after),
+        Harvest::Failed { .. }
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_served_head_is_current_only_while_its_certificate_holds() {
+    let (dir, store) = store("serve");
+    publish_source(&store, "src-1", "r1", "alpha");
+    let state = maintained_head();
+    let snap = pin(&store, None).unwrap();
+    assert!(
+        matches!(serve(&snap, &state, 0).freshness, Freshness::Unavailable(_)),
+        "a head with no certificate proves nothing"
+    );
+    let outcome = refresh_at(
+        &enabled(),
+        &template(),
+        &state,
+        Ok(&snap),
+        &sources_selector(10),
+        &ctx(),
+        &|d, s| summary_patch(&s.projection, d, "generator"),
+    )
+    .unwrap();
+    let Outcome::Advanced { state: next, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(serve(&snap, &next, 0).freshness, Freshness::Current);
+    publish_source(&store, "src-9", "r1", "new member");
+    assert!(matches!(
+        serve(&pin(&store, None).unwrap(), &next, 0).freshness,
+        Freshness::Stale(_)
+    ));
+
+    // A failed retrieval leaves the certificate, so the head stays stale.
+    let failed = refresh_at(
+        &enabled(),
+        &template(),
+        &next,
+        Err("index unavailable".into()),
+        &sources_selector(10),
+        &ctx(),
+        &|d, s| summary_patch(&s.projection, d, "generator"),
+    )
+    .unwrap();
+    assert!(matches!(failed, Outcome::FailedRefresh { .. }));
     let _ = std::fs::remove_dir_all(&dir);
 }

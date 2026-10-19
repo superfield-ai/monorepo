@@ -17,9 +17,21 @@
 //! Maintained heads are only refreshed with an [`Enabled`] token, which
 //! [`Prerequisites::enable`] grants once dependency checking, immediate
 //! withdrawal and a real consumer are all present.
+//!
+//! [`harvest`] is the store-backed retrieval: selector membership at one pinned
+//! snapshot, with purged members reported as retracted. [`refresh_at`] runs a
+//! refresh against it and re-certifies the head's selector dependencies only
+//! when the window was examined, and [`serve`] reads a head with its freshness
+//! decided by [`validate`] alone, so an invalidated ancestor is never reported
+//! current however far behind the dispatcher is.
 
+use crate::freshness::{
+    membership_digest, validate, DependencyCertificate, Freshness, ReadSnapshot,
+    Reason as FreshnessReason, SelectorDependency,
+};
 use crate::schema::ProjectionLifecycle;
-use crate::template::{apply, Context, Patch, ProjectionState, Rejection, TemplateDef};
+use crate::store::ObjectPath;
+use crate::template::{apply, Context, Patch, Projection, ProjectionState, Rejection, TemplateDef};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Evidence that the §13 prerequisites hold for this deployment.
@@ -260,5 +272,177 @@ pub fn refresh(
             })
         }
         Err(rejection) => Ok(Outcome::Rejected { changes, rejection }),
+    }
+}
+
+/// A selector a maintained head draws its inputs from: every head
+/// `<kind>/<scope_prefix>*`, evaluated under `max_members`. Input ids are the
+/// head keys, so members of several selectors never collide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selector {
+    pub id: String,
+    pub revision: String,
+    pub kind: String,
+    pub scope_prefix: String,
+    pub max_members: u32,
+}
+
+impl Selector {
+    fn dependency(&self, membership_digest: String) -> SelectorDependency {
+        SelectorDependency {
+            selector_id: self.id.clone(),
+            selector_revision: self.revision.clone(),
+            kind: self.kind.clone(),
+            scope_prefix: self.scope_prefix.clone(),
+            membership_digest,
+            max_members: self.max_members,
+        }
+    }
+}
+
+/// Retrieve the membership of `selectors` at `snapshot`. A member whose
+/// current revision is purged, or a previous input whose content was
+/// withdrawn, is retracted. A selector over its bound or a member whose
+/// revision is not retained fails the retrieval: neither is an empty set.
+pub fn harvest(
+    snapshot: &ReadSnapshot,
+    selectors: &[Selector],
+    previous: &BTreeMap<String, String>,
+) -> Harvest {
+    let store = snapshot.store();
+    let mut live = BTreeMap::new();
+    let mut retracted = BTreeSet::new();
+    for sel in selectors {
+        if membership_digest(store, &sel.kind, &sel.scope_prefix, sel.max_members).is_none() {
+            return Harvest::Failed {
+                reason: format!(
+                    "selector {} has more than {} members",
+                    sel.id, sel.max_members
+                ),
+            };
+        }
+        let kind_prefix = format!("{}/", sel.kind);
+        let head_prefix = format!("{kind_prefix}{}", sel.scope_prefix);
+        for (key, revision) in store.heads() {
+            if !key.starts_with(&head_prefix) {
+                continue;
+            }
+            let id = &key[kind_prefix.len()..];
+            let Ok(path) = ObjectPath::revision(&sel.kind, id, revision) else {
+                return Harvest::Failed {
+                    reason: format!("{key} names an invalid revision {revision}"),
+                };
+            };
+            let relative = path.relative();
+            if store.is_purged(&relative) {
+                retracted.insert(key.clone());
+                continue;
+            }
+            match store.retained_digest(&relative) {
+                Some(digest) => {
+                    live.insert(key.clone(), digest.to_string());
+                }
+                None => {
+                    return Harvest::Failed {
+                        reason: format!("{relative} is not retained"),
+                    }
+                }
+            }
+        }
+    }
+    for (id, digest) in previous {
+        if !live.contains_key(id) && store.is_digest_withdrawn(digest) {
+            retracted.insert(id.clone());
+        }
+    }
+    Harvest::Examined {
+        window: snapshot.current_at(),
+        examined: true,
+        live,
+        retracted,
+    }
+}
+
+/// Record the selectors' membership at `snapshot` in the head's certificate,
+/// keeping every other dependency and every ancestor as they were.
+pub fn certify(state: &mut MaintainedState, selectors: &[Selector], snapshot: &ReadSnapshot) {
+    let projection = &mut state.projection;
+    let cert = projection
+        .certificate
+        .get_or_insert_with(|| DependencyCertificate {
+            subject: projection.projection.id.clone(),
+            ..DependencyCertificate::default()
+        });
+    for sel in selectors {
+        let Some(digest) = membership_digest(
+            snapshot.store(),
+            &sel.kind,
+            &sel.scope_prefix,
+            sel.max_members,
+        ) else {
+            continue;
+        };
+        let dep = sel.dependency(digest);
+        match cert.selectors.iter_mut().find(|d| d.selector_id == sel.id) {
+            Some(existing) => *existing = dep,
+            None => cert.selectors.push(dep),
+        }
+    }
+}
+
+/// Retrieve at `snapshot` (or report the retrieval failure) and refresh. The
+/// head is re-certified only when the prescribed window was examined and the
+/// outcome is an accepted patch or a no-op, so a rejected or failed refresh
+/// leaves the old certificate to say the head is behind.
+pub fn refresh_at(
+    enabled: &Enabled,
+    template: &TemplateDef,
+    state: &MaintainedState,
+    snapshot: Result<&ReadSnapshot, String>,
+    selectors: &[Selector],
+    ctx: &Context,
+    propose: &dyn Fn(&Delta, &MaintainedState) -> Patch,
+) -> Result<Outcome, NotMaintained> {
+    let harvested = match &snapshot {
+        Ok(snap) => harvest(snap, selectors, &state.inputs),
+        Err(reason) => Harvest::Failed {
+            reason: reason.clone(),
+        },
+    };
+    let mut outcome = refresh(enabled, template, state, &harvested, ctx, propose)?;
+    if let Ok(snap) = snapshot {
+        match &mut outcome {
+            Outcome::NoOp(next) if next.covered_through >= snap.current_at() => {
+                certify(next, selectors, snap)
+            }
+            Outcome::Advanced { state: next, .. } => certify(next, selectors, snap),
+            _ => {}
+        }
+    }
+    Ok(outcome)
+}
+
+/// A maintained head as a reader sees it: its exact content and whether its
+/// certificate holds at the read snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Served {
+    pub projection: Projection,
+    pub freshness: Freshness,
+    pub covered_through: u64,
+}
+
+/// Read a maintained head. Freshness comes from its certificate at `snapshot`
+/// and nothing else: a head without a certificate is unavailable, never current.
+pub fn serve(snapshot: &ReadSnapshot, state: &MaintainedState, now: u64) -> Served {
+    let freshness = match &state.projection.certificate {
+        Some(cert) => validate(snapshot, cert, now),
+        None => Freshness::Unavailable(vec![FreshnessReason::NoEvidence {
+            subject: state.projection.projection.id.clone(),
+        }]),
+    };
+    Served {
+        projection: state.projection.projection.clone(),
+        freshness,
+        covered_through: state.covered_through,
     }
 }

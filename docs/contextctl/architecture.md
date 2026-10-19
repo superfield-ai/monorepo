@@ -602,11 +602,21 @@ prerequisite and grants an `Enabled` token only when dependency checking, immedi
 withdrawal and a real consumer are all present), membership diffing against the head's
 cumulative input digests, patch application through `template::apply` with the changed
 inputs as `incorporates`, the failed-retrieval, no-op and rejected-patch rules above, and
-pinned revisions left unwritten. Covered by `tests/maintained_projections.rs`. Proposed,
-not yet shipped: flowd wiring that sets the prerequisite evidence from live checks, a
-flowd dispatcher that refreshes maintained heads, continuous capture through the
-independent coding adapter, and the paused-dispatcher ancestor invalidation test.
-Until those land, `template::refresh_maintained` remains the disabled entry point.
+pinned revisions left unwritten. `harvest` retrieves selector membership from one pinned
+store snapshot, reports purged members as retracted, and fails (never returns empty) when a
+selector exceeds its bound or a member's revision is not retained. `refresh_at` re-certifies
+the head's selector dependencies only after an examined window, and `serve` decides
+freshness from the certificate alone, so a head without one is unavailable. In flowd,
+`context_maintained::Dispatcher` exists only when `prerequisites` holds (a named consumer
+other than workctl), refreshes heads on `tick`, applies curator patches through the same
+atomic apply, refreshes nothing while paused, and validates every `read` itself, so an
+ancestor invalidated while it is paused reads stale with its content intact. Covered by
+`crates/contextctl/tests/maintained_projections.rs` and
+`crates/flowd/tests/context_maintained.rs`, which drive capture through the independent
+coding adapter. Proposed, not yet shipped: a flowd timer or change-feed trigger that calls
+`tick`, persistence of maintained heads across a flowd restart, and a socket surface for
+consumers. `template::refresh_maintained` remains a refusal for callers that hold no
+`Enabled` token.
 
 Budget enforcement covers rendered text, required metadata, tool wrappers and any
 included evidence, using a declared tokenizer. Byte-based estimates remain labeled
