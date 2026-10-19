@@ -1,7 +1,7 @@
 use forge_core::config::{DEFAULT_FLOWD_ENDPOINT, DEFAULT_FLOWD_INSTALLATION};
 use forge_flowd::config::{validate_flowd_config, FlowdConfig, LegacyListenerMode};
 use forge_flowd::proto_grpc::{
-    DurableConfig, DurableStore, MAX_CONCURRENT_BUILDS, MAX_CONCURRENT_CONTROL,
+    DurableConfig, DurableError, DurableStore, MAX_CONCURRENT_BUILDS, MAX_CONCURRENT_CONTROL,
     MAX_CONCURRENT_WATCHERS,
 };
 use forge_flowd_client::{
@@ -362,6 +362,24 @@ fn test_platform_support_matrix_evidence() {
     assert!(wsl.guarantee.contains("not claimed as native Windows"));
 }
 
+/// Reopen a store whose last handle this test just dropped. A test elsewhere
+/// in this binary that spawns a process forks while the lock file is open;
+/// the child holds a copy of the descriptor, and with it the `flock`, until
+/// its `exec` closes it. So the first reopen can see `StoreLocked` for a
+/// moment under load. Retry for that window only; a lock still held after it
+/// is a real failure.
+fn reopen_after_drop(scratch: &Path, config: DurableConfig) -> DurableStore {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match DurableStore::open(scratch, "test-installation", config.clone()) {
+            Err(DurableError::StoreLocked { .. }) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
 // 6. Durable store crash recovery & atomic checkpointing risk mitigation:
 // Verifies startup temp-file sweep, atomic write behavior, and transition of active operations to Reconciling.
 #[test]
@@ -385,7 +403,7 @@ fn test_durable_store_crash_recovery_and_atomic_checkpointing() {
 
     // Reopen store — startup sweep removes stray_tmp
     drop(store);
-    let store2 = DurableStore::open(&scratch, "test-installation", config).unwrap();
+    let store2 = reopen_after_drop(&scratch, config);
     assert!(
         !stray_tmp.exists(),
         "startup sweep must remove dangling *.tmp.* files"
