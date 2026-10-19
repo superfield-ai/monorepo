@@ -244,6 +244,9 @@ enum Commands {
         override_checklist: Vec<String>,
         #[arg(long)]
         no_worktree: bool,
+        /// Refused: an unattended run never starts an agent unconfined.
+        /// Use `workctl sandbox set --image <image>`, or `work --no-sandbox`
+        /// for a supervised session.
         #[arg(long)]
         no_sandbox: bool,
         /// Consecutive no-progress attempts (including per-unit timeouts)
@@ -742,6 +745,10 @@ fn execute_command(db: &mut Database, db_path: &Path, command: Commands) -> Comm
             cooldown,
             dry_run,
         } => {
+            if let Err(e) = refuse_unattended_unconfined(db, db_path, no_sandbox) {
+                eprintln!("Error: {}", e);
+                return CommandOutcome::refused();
+            }
             let cfg = ContinuousConfig {
                 vendor,
                 flow,

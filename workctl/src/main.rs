@@ -9,6 +9,7 @@ include!("forge_binary.rs");
 include!("governance.rs");
 include!("continuous.rs");
 include!("context_adapter.rs");
+include!("unattended.rs");
 fn main() {
     // Stderr, for the same reason forgectl does it: callers parse stdout.
     forge_core::print_version_banner("workctl", env!("CARGO_PKG_VERSION"));
@@ -102,4 +103,5 @@ mod tests {
     include!("tests/status.rs");
     include!("tests/context_adapter.rs");
     include!("tests/trunk_merge.rs");
+    include!("tests/unattended.rs");
 }
