@@ -49,7 +49,7 @@
 //! files, the same division `capability`/`network` already follow.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where a granted secret's plaintext actually lives — `/etc/flowd/config.yaml`'s
 /// `secret_grants[].source` (`docs/technical/daemon.md` §5.1). The untagged
@@ -176,12 +176,14 @@ impl std::fmt::Display for SecretResolveError {
 /// already use (criterion 3: "flowd enforces every requested capability and
 /// every requested secret as one combined all-or-nothing set") — a request
 /// naming two secrets where only one is granted never returns the one that
-/// matched; the whole set refuses.
+/// matched; the whole set refuses. A refusal names `config`, the file this
+/// daemon loaded, never a fixed root path (`flowd-messages-name-loaded-config`).
 pub fn resolve(
     step_id: &str,
     project: &str,
     requested: &[String],
     grants: &[SecretGrant],
+    config: &Path,
 ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
     resolve_at(
         step_id,
@@ -189,6 +191,7 @@ pub fn resolve(
         requested,
         grants,
         crate::control_plane::unix_now(),
+        config,
     )
 }
 
@@ -215,6 +218,7 @@ pub fn resolve_at(
     requested: &[String],
     grants: &[SecretGrant],
     now: u64,
+    config: &Path,
 ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
     let mut resolved = Vec::new();
     for name in requested {
@@ -224,11 +228,12 @@ pub fn resolve_at(
         else {
             return Err(SecretResolveError::Refused(format!(
                 "step '{step_id}' declares secret '{name}', which is not granted on this node \
-                 for project '{project}'.\n  Grant it in flowd's config.yaml:\n    \
+                 for project '{project}'.\n  Grant it in {}:\n    \
                  secret_grants:\n      - name: {name}\n        project: {project}\n        step: \
                  {step_id}\n        source: {{file: <path to the secret's file>}}\n  (drop the \
                  'step' line, or leave it empty, to grant '{name}' to every step in project \
-                 '{project}'; project: \"*\" grants it fleet-wide, written explicitly)"
+                 '{project}'; project: \"*\" grants it fleet-wide, written explicitly)",
+                config.display()
             )));
         };
         let value = read_secret_value(&grant.source).map_err(|e| {
@@ -389,6 +394,29 @@ fn sweep_dead_scratch_dirs_14c0f7e3() {
 mod tests {
     use super::*;
 
+    /// The config a test daemon is said to have loaded: a user-layout path,
+    /// so a refusal naming it proves the message is not the system file.
+    const LOADED: &str = "/home/u/.config/flowd/config.yaml";
+
+    fn resolve(
+        step_id: &str,
+        project: &str,
+        requested: &[String],
+        grants: &[SecretGrant],
+    ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
+        super::resolve(step_id, project, requested, grants, Path::new(LOADED))
+    }
+
+    fn resolve_at(
+        step_id: &str,
+        project: &str,
+        requested: &[String],
+        grants: &[SecretGrant],
+        now: u64,
+    ) -> Result<Vec<ResolvedSecret>, SecretResolveError> {
+        super::resolve_at(step_id, project, requested, grants, now, Path::new(LOADED))
+    }
+
     // `tests-never-mutate-process-env`: the env-sourced secrets these tests
     // resolve, set before any test thread starts rather than by the tests.
     forge_core::pre_main_env!(
@@ -527,7 +555,7 @@ mod tests {
                 assert!(msg.contains("push-image"), "{msg}");
                 assert!(msg.contains("ctl"), "{msg}");
                 assert!(msg.contains("secret_grants"), "{msg}");
-                assert!(msg.contains("flowd's config.yaml"), "{msg}");
+                assert!(msg.contains(LOADED), "{msg}");
                 // A user-mode run is told where to look, never a root path.
                 assert!(!msg.contains("/etc/"), "{msg}");
             }

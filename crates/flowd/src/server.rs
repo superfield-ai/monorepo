@@ -841,6 +841,7 @@ fn resolve_run_step_for(
             &request.project,
             &request.secrets,
             &grants.secret_grants,
+            &grants.config_path,
         ) {
             Ok(resolved) => resolved,
             Err(SecretResolveError::Refused(reason)) => {

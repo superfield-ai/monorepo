@@ -914,7 +914,7 @@ fn an_ungranted_secret_is_refused_naming_the_config_key() {
         RunStepResponse::Refused { reason, .. } => {
             assert!(reason.contains("registry-token"), "{reason}");
             assert!(reason.contains("secret_grants"), "{reason}");
-            assert!(reason.contains("flowd's config.yaml"), "{reason}");
+            assert!(reason.contains(LOADED_CONFIG), "{reason}");
             assert!(!reason.contains("/etc/"), "{reason}");
         }
         other => panic!("expected Refused, got {other:?}"),
