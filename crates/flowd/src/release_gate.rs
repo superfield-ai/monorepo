@@ -94,11 +94,13 @@ pub(crate) fn resolve_release_tag(
         ));
     }
     let Some(push) = ctx.push.as_ref() else {
-        return fail(
-            "this node has no push: configured in /etc/flowd/config.yaml — release-tag cannot \
-             push a tag anywhere"
-                .to_string(),
+        let config = ctx.config_path.as_ref().map_or_else(
+            || "the config flowd loaded".to_string(),
+            |p| p.display().to_string(),
         );
+        return fail(format!(
+            "this node has no push: configured in {config} — release-tag cannot push a tag anywhere"
+        ));
     };
     let Some(key) = ctx.receipt_key.as_ref() else {
         return refuse(

@@ -51,6 +51,7 @@ fn grant(step: &str, allow: &[&str]) -> NetworkGrant {
 
 fn node(grants: Vec<NetworkGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: Default::default(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants: vec![CapabilityGrant {

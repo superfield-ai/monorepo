@@ -28,6 +28,9 @@ pub struct GateContext {
         std::collections::HashMap<String, forge_flowd_protocol::RegisteredProject>,
     pub durable: Option<std::sync::Arc<forge_flowd_proto_grpc::DurableStore>>,
     pub policy_path: Option<PathBuf>,
+    /// The config file this daemon loaded, named by a refusal that tells the
+    /// operator where to add a `push:` section (`flowd-messages-name-loaded-config`).
+    pub config_path: Option<PathBuf>,
     pub legacy_listener_mode: Option<crate::config::LegacyListenerMode>,
     pub session_store: Option<forge_flowd_proto_grpc::SessionStore>,
     /// The configured execution profiles (`execution-profiles-limits`):

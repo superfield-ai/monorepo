@@ -679,6 +679,7 @@ fn main() -> ExitCode {
                 }
             })
             .map(|c| server::NodeGrants {
+                config_path: grants_config_path.clone(),
                 capability_grants: c.capability_grants,
                 network_grants: c.network_grants,
                 egress_network: c.egress_network,
@@ -688,7 +689,10 @@ fn main() -> ExitCode {
             })
             .unwrap_or_else(|e| {
                 eprintln!("flowd: config.yaml unreadable mid-run, treating as no grants: {e}");
-                server::NodeGrants::default()
+                server::NodeGrants {
+                    config_path: grants_config_path.clone(),
+                    ..Default::default()
+                }
             })
     };
     let installation = config
@@ -826,6 +830,7 @@ fn main() -> ExitCode {
             install_profile,
             receipt_key: Some(std::sync::Arc::clone(&gate_receipt_key)),
             policy_path: Some(gate_policy_path.clone()),
+            config_path: Some(config_path.clone()),
             trust,
         }
     };

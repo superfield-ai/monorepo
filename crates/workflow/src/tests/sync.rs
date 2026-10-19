@@ -67,6 +67,7 @@
         let socket_path_for_serve = socket_path.clone();
         let network_grants = network_grants_mirroring(&grants);
         let node_grants = forge_flowd::server::NodeGrants {
+            config_path: Default::default(),
             docker_api: Default::default(),
             oci_registry: None,
             capability_grants: grants,

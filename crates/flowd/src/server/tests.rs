@@ -79,6 +79,10 @@ fn lock_against_concurrent_reconcile_sweeps() -> std::fs::File {
 /// cannot race or prematurely delete anything a test in *this* process
 /// is still using, only debris left by a process that has since exited
 /// (a crashed test binary, or an earlier `cargo test` invocation).
+/// The config file a test daemon is said to have loaded: a user layout, so
+/// a refusal naming it proves the message follows the loaded file.
+pub(super) const LOADED_CONFIG: &str = "/home/u/.config/flowd/config.yaml";
+
 pub(super) fn scratch_roots(name: &str) -> ServerRoots {
     sweep_dead_scratch_dirs();
     let dir = {
@@ -136,6 +140,7 @@ fn sweep_dead_scratch_dirs() {
 /// some future change reads it even when unused.
 pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants,
@@ -149,6 +154,7 @@ pub(super) fn node_grants(capability_grants: Vec<CapabilityGrant>) -> NodeGrants
 /// `flowd-secrets`.
 fn node_grants_with_secrets(secret_grants: Vec<SecretGrant>) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants: vec![],
@@ -167,6 +173,7 @@ fn node_grants_with_network(
     egress_network: &str,
 ) -> NodeGrants {
     NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants,
@@ -213,7 +220,14 @@ fn a_granted_network_capability_with_a_matching_network_grant_sets_the_egress_ne
         step: String::new(),
         expires_at: None,
     }];
-    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
+    let granted = capability::resolve_for_project(
+        "fetch",
+        "",
+        &["network".to_string()],
+        &grants,
+        std::path::Path::new(LOADED_CONFIG),
+    )
+    .unwrap();
     let network_grant = NetworkGrant {
         project: String::new(),
         step: String::new(),
@@ -259,7 +273,14 @@ fn a_granted_network_capability_with_no_network_grant_sets_the_egress_network_bu
         step: String::new(),
         expires_at: None,
     }];
-    let granted = capability::resolve("fetch", &["network".to_string()], &grants).unwrap();
+    let granted = capability::resolve_for_project(
+        "fetch",
+        "",
+        &["network".to_string()],
+        &grants,
+        std::path::Path::new(LOADED_CONFIG),
+    )
+    .unwrap();
     let cfg = apply_granted_capabilities(
         SandboxConfig {
             image: "ci:1".to_string(),
@@ -282,7 +303,14 @@ fn a_granted_image_capability_replaces_the_sandbox_image() {
         step: "push-image".to_string(),
         expires_at: None,
     }];
-    let granted = capability::resolve("push-image", &["image".to_string()], &grants).unwrap();
+    let granted = capability::resolve_for_project(
+        "push-image",
+        "",
+        &["image".to_string()],
+        &grants,
+        std::path::Path::new(LOADED_CONFIG),
+    )
+    .unwrap();
     let cfg = apply_granted_capabilities(
         SandboxConfig {
             image: "ci:1".to_string(),
@@ -304,7 +332,14 @@ fn a_granted_docker_arg_capability_is_appended() {
         step: String::new(),
         expires_at: None,
     }];
-    let granted = capability::resolve("build", &["docker_arg".to_string()], &grants).unwrap();
+    let granted = capability::resolve_for_project(
+        "build",
+        "",
+        &["docker_arg".to_string()],
+        &grants,
+        std::path::Path::new(LOADED_CONFIG),
+    )
+    .unwrap();
     let cfg = apply_granted_capabilities(
         SandboxConfig {
             image: "ci:1".to_string(),
@@ -333,8 +368,14 @@ fn a_granted_nested_containers_capability_sets_the_sandbox_flag() {
         step: String::new(),
         expires_at: None,
     }];
-    let granted =
-        capability::resolve("build", &["nested_containers".to_string()], &grants).unwrap();
+    let granted = capability::resolve_for_project(
+        "build",
+        "",
+        &["nested_containers".to_string()],
+        &grants,
+        std::path::Path::new(LOADED_CONFIG),
+    )
+    .unwrap();
     let cfg = apply_granted_capabilities(
         SandboxConfig {
             image: "ci:1".to_string(),
@@ -586,8 +627,8 @@ fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming
             assert!(reason.contains("fetch"), "{reason}");
             assert!(reason.contains("network_grants"), "{reason}");
             assert!(
-                reason.contains("/etc/flowd/config.yaml"),
-                "the fix must name flowd's own config file: {reason}"
+                reason.contains(LOADED_CONFIG),
+                "the fix must name the config file flowd loaded: {reason}"
             );
         }
         other => panic!("expected Refused, got {other:?}"),
@@ -938,6 +979,7 @@ fn a_granted_capability_with_an_ungranted_secret_refuses_the_whole_request() {
         ..Default::default()
     }];
     let grants = NodeGrants {
+        config_path: LOADED_CONFIG.into(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants,
