@@ -135,10 +135,33 @@ pub fn outcome_was_interrupted(
         None => true,
         Some(code) => code >= 128,
     };
-    let executor_lost = stderr.contains("flowd protocol error")
+    by_signal || executor_was_lost(stderr)
+}
+
+/// Did flowd drop the exchange? The client's own wording for a connection
+/// that was established and then closed without a response.
+pub fn executor_was_lost(stderr: &str) -> bool {
+    stderr.contains("flowd protocol error")
         || stderr.contains("did not send a response")
-        || stderr.contains("failed to fill whole buffer");
-    by_signal || executor_lost
+        || stderr.contains("failed to fill whole buffer")
+}
+
+/// [`outcome_was_interrupted`] for a step's [`exec::RunOutput`]. A step
+/// refused before it started (an ungranted capability, no confining
+/// container) has no exit status and no wall time either, and that refusal
+/// is a verdict, not a lost outcome: only a lost executor interrupts it
+/// (`flowd-lazy-spawn-dies-silently`).
+fn run_was_interrupted(output: &exec::RunOutput, tests_collected: u32) -> bool {
+    let never_started = output.exit_code.is_none() && output.cost.wall_time_ms.is_none();
+    if never_started {
+        return !output.success && tests_collected == 0 && executor_was_lost(&output.stderr);
+    }
+    outcome_was_interrupted(
+        output.success,
+        output.exit_code,
+        &output.stderr,
+        tests_collected,
+    )
 }
 
 pub fn run_ci_script(command: &str, sandbox: Option<&SandboxConfig>) -> CiResult {
@@ -202,12 +225,7 @@ pub fn run_ci_script_in_with_grants(
     let evidence = read_ci_report(&report_path).unwrap_or_default();
     let _ = std::fs::remove_file(&report_path);
 
-    let interrupted = outcome_was_interrupted(
-        output.success,
-        output.exit_code,
-        &output.stderr,
-        evidence.collected,
-    );
+    let interrupted = run_was_interrupted(&output, evidence.collected);
     CiResult {
         green: output.success,
         stdout: output.stdout,
@@ -383,6 +401,43 @@ mod tests {
         // An ordinary failure, and success, are never interrupted.
         assert!(!outcome_was_interrupted(false, Some(1), "", 0));
         assert!(!outcome_was_interrupted(true, Some(0), "", 0));
+    }
+
+    /// `flowd-lazy-spawn-dies-silently`: a step that never started is a
+    /// refusal, so a verdict, unless flowd dropped the exchange.
+    #[test]
+    fn a_refused_step_is_a_failure_and_a_dropped_exchange_is_interrupted() {
+        let never_started = |stderr: &str| exec::RunOutput {
+            success: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            duration_secs: 0,
+            cost: exec::RunCost::default(),
+            failed_command: None,
+        };
+        assert!(!run_was_interrupted(
+            &never_started("step 'ci' declares capability 'network', which is not granted"),
+            0
+        ));
+        assert!(run_was_interrupted(
+            &never_started(
+                "flowd protocol error: flowd did not send a response on the established \
+                 connection (failed to fill whole buffer)"
+            ),
+            0
+        ));
+        let killed = exec::RunOutput {
+            cost: exec::RunCost {
+                wall_time_ms: Some(10),
+                ..exec::RunCost::default()
+            },
+            ..never_started("")
+        };
+        assert!(
+            run_was_interrupted(&killed, 0),
+            "a started run with no status was killed"
+        );
     }
     use super::*;
 

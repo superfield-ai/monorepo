@@ -53,6 +53,10 @@ pub enum ParkReason {
     /// The vendor ran out of quota/rate budget. Bounded backoff, longer than
     /// `Busy`'s.
     VendorExhausted,
+    /// `forgectl merge-feature` exited non-zero and said why: a gate the
+    /// forge holds shut, not a vendor or policy problem. Waits for changed
+    /// inputs (a re-sync, a new head) or an operator.
+    MergeRefused,
     /// A refusal this harness could not classify. Treated like `Spin`: a
     /// changed fingerprint or a slow probe.
     Unknown,
@@ -67,6 +71,7 @@ impl ParkReason {
             ParkReason::InvalidSpec => "invalid-spec",
             ParkReason::Spin => "spin",
             ParkReason::VendorExhausted => "vendor-exhausted",
+            ParkReason::MergeRefused => "merge-refused",
             ParkReason::Unknown => "unknown",
         }
     }
@@ -88,7 +93,7 @@ impl ParkReason {
             },
             ParkReason::PolicyDenied => RetryPolicy::AwaitPolicyRevision { probe_secs: probe },
             ParkReason::InvalidSpec => RetryPolicy::AwaitSpecRevision { probe_secs: probe },
-            ParkReason::Spin | ParkReason::Unknown => RetryPolicy::AwaitInputsOrOperator { probe_secs: probe },
+            ParkReason::Spin | ParkReason::MergeRefused | ParkReason::Unknown => RetryPolicy::AwaitInputsOrOperator { probe_secs: probe },
         }
     }
 }

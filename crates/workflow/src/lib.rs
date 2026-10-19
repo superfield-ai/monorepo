@@ -678,6 +678,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
                 ci.stderr.push_str(&failure.stderr);
                 ci.stderr.push_str(&format!("{}\n", failure.message));
                 ci.green = false;
+                // A prefetch whose executor connection was lost decided
+                // nothing either (`flowd-lazy-spawn-dies-silently`).
+                ci.interrupted = forge_ci::executor_was_lost(&ci.stderr);
                 job_ready = false;
             }
         }
@@ -697,14 +700,9 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         if scoped {
             ci.stdout.push_str(&format!("== {} ==\n", command));
         }
-        ci.stdout.push_str(&one.stdout);
-        ci.stderr.push_str(&one.stderr);
-        ci.tests_collected += one.tests_collected;
-        ci.tests_executed += one.tests_executed;
-        ci.skipped.extend(one.skipped);
-        ci.cost = one.cost;
-        ci.green = one.green;
-        if !one.green {
+        let green = one.green;
+        absorb_command_result(&mut ci, one);
+        if !green {
             break;
         }
     }
@@ -899,7 +897,13 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         None => String::new(),
     };
 
-    let status_label = if ci.green { "PASS" } else { "FAIL" };
+    let status_label = if ci.green {
+        "PASS"
+    } else if ci.interrupted {
+        "INTERRUPTED"
+    } else {
+        "FAIL"
+    };
     let where_label = match &worktree {
         Some(dir) => format!(" in={}", dir),
         None => String::new(),
@@ -925,6 +929,26 @@ pub fn run_ci(db: &mut Database, feature_id: &str) -> Result<String, String> {
         truncate(&ci.stdout, 200),
         truncate(&ci.stderr, 200),
     ))
+}
+
+/// Fold one `ci.command`'s result into the run's. The outcome — green,
+/// exit status, and whether it was lost rather than decided — is the last
+/// command's, since the loop stops at the first that is not green.
+///
+/// `flowd-lazy-spawn-dies-silently`: `interrupted` was dropped here, so a
+/// flowd that died mid-exchange (`flowd protocol error: ... failed to fill
+/// whole buffer`), which `forge_ci` already classifies as a lost executor,
+/// reached the plan as a red run and a failing review.
+fn absorb_command_result(ci: &mut forge_ci::CiResult, one: forge_ci::CiResult) {
+    ci.stdout.push_str(&one.stdout);
+    ci.stderr.push_str(&one.stderr);
+    ci.tests_collected += one.tests_collected;
+    ci.tests_executed += one.tests_executed;
+    ci.skipped.extend(one.skipped);
+    ci.cost = one.cost;
+    ci.green = one.green;
+    ci.exit_code = one.exit_code;
+    ci.interrupted = one.interrupted;
 }
 
 /// Whether this process has already applied the log policy.
@@ -989,15 +1013,23 @@ pub fn sync_review(db: &mut Database, feature_id: &str) -> Result<String, String
     // `review=pass` beside a ledger line that said it failed. A red CI result
     // recorded against the reviewed sha is a failing review, named with the
     // run that recorded it.
-    let ci_red_here = !f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str());
+    let ci_here = !f.ci_checks_green && f.ci_head_sha.as_deref() == Some(sha.as_str());
+    // `flowd-lazy-spawn-dies-silently`: an interrupted run (a lost executor,
+    // a killed container) decided nothing about this commit. It is no
+    // verdict, never a failing review, and never a passing one either.
+    let ci_lost_here = ci_here && f.ci_interrupted;
+    let ci_red_here = ci_here && !f.ci_interrupted;
     let verdict = if ci_red_here {
         forge_core::GateVerdict::Fail
+    } else if ci_lost_here {
+        forge_core::GateVerdict::None
     } else {
         forge_ci::run_review(f.ci_tests_executed, f.ci_tests_collected, f.status)
     };
-    let run_label = match (&f.ci_run_id, ci_red_here) {
-        (Some(run), true) => format!(" ci=FAIL run={}", run),
-        (None, true) => " ci=FAIL".to_string(),
+    let label = if ci_lost_here { "INTERRUPTED" } else { "FAIL" };
+    let run_label = match (&f.ci_run_id, ci_here) {
+        (Some(run), true) => format!(" ci={} run={}", label, run),
+        (None, true) => format!(" ci={}", label),
         _ => String::new(),
     };
 

@@ -29,14 +29,17 @@ pub mod compaction;
 pub mod continuation;
 mod digest;
 pub mod freshness;
+pub mod maintained;
 mod manifest;
 mod policy;
+pub mod propagation;
 pub mod purge;
 mod request;
 pub mod retrieval;
 pub mod schema;
 mod source;
 pub mod store;
+pub mod support;
 pub mod template;
 pub mod workctl;
 

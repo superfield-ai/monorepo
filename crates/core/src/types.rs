@@ -1316,6 +1316,11 @@ pub struct RegisteredVendor {
     /// not the harness's own entry (`claude-sd` for `credentials.claude-sd`).
     #[serde(default)]
     pub login: Option<String>,
+    /// The flag that resumes a session by id (`--resume <id>`), when the
+    /// harness's own default is not wanted. `None` uses the harness default,
+    /// which only `claude` has.
+    #[serde(default)]
+    pub resume_flag: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }

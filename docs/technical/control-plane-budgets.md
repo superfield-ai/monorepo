@@ -8,7 +8,7 @@ and evidence that the targets are reachable; they are not guarantees.
 
 ## 1. The `control_plane:` block
 
-`/etc/flowd/config.yaml` (`docs/technical/daemon.md` §5.1). The struct is
+`~/.config/flowd/config.yaml` (`docs/technical/daemon.md` §5.1). The struct is
 `flowd_authority::budgets::ControlPlaneBudgets`, re-exported as
 `forge_flowd::control_plane::ControlPlaneBudgets`. Omitting the block gives
 the defaults below; `load_flowd_config` refuses an unknown key, a zero, a
@@ -79,7 +79,7 @@ Harness: `crates/flowd/src/control_plane.rs`, `mod bench`,
 `measure_control_plane_p95` (`#[ignore]`). Run:
 
 ```text
-CONTROL_PLANE_BENCH_OUT=/tmp/control-plane-bench.md \
+CONTROL_PLANE_BENCH_OUT=$HOME/tmp/control-plane-bench.md \
   cargo test -p forge-flowd control_plane::bench -- --ignored --nocapture
 ```
 
