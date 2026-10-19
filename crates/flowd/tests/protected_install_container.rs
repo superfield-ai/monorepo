@@ -41,7 +41,15 @@ const STEP_TEST: (&str, &str) = ("test", "sleep 300");
 /// not a speed: TLS handshakes on a loaded 16-cpu host exceeded the old
 /// 10-20 s, and nothing in the scenario asserts how fast they answer.
 const RPC_BOUND: Duration = Duration::from_secs(120);
-const WORKFLOW_HASH: &str = "wf-itest-1";
+/// The `.forgectl.yaml` the seed commits to trunk. `merge-feature` computes
+/// its workflow hash from this file at the expected trunk sha
+/// (`gate-hash-from-trunk-config`), so the run and the merge both carry the
+/// hash this text computes, never a literal the request could choose.
+const TRUNK_CONFIG: &str = "forge_protocol_version: 1\nci:\n  command: 'cargo test --workspace'\n";
+
+fn workflow_hash() -> String {
+    forge_core::config::ci_cost_workflow_hash_of(Some(TRUNK_CONFIG)).unwrap()
+}
 
 fn steps() -> Vec<(String, String)> {
     vec![
@@ -759,7 +767,7 @@ async fn a_conditional_push_lands_through_the_protected_gate_and_refuses_develop
                     "repo": repos.worker_repo.display().to_string(),
                     "head_sha": head,
                     "branch": branch,
-                    "workflow_hash": WORKFLOW_HASH,
+                    "workflow_hash": workflow_hash(),
                     "expected_trunk_sha": expected_trunk,
                     "receipt_json": receipt,
                 }),
@@ -982,7 +990,7 @@ fn run_step_request(
         ),
         project: "ctl".into(),
         sha: head.into(),
-        workflow_hash: WORKFLOW_HASH.into(),
+        workflow_hash: workflow_hash(),
         workflow_source: String::new(),
         group: String::new(),
         dry_run: false,
@@ -1011,7 +1019,8 @@ impl Repos {
         std::fs::create_dir_all(&seed).unwrap();
         sup::git(&seed, &["init", "-q", "-b", "main"]);
         sup::write_file(&seed.join("README.md"), "# ctl\n");
-        sup::git(&seed, &["add", "README.md"]);
+        sup::write_file(&seed.join(".forgectl.yaml"), TRUNK_CONFIG);
+        sup::git(&seed, &["add", "README.md", ".forgectl.yaml"]);
         sup::git(&seed, &["commit", "-q", "-m", "initial"]);
         sup::git(
             &seed,
