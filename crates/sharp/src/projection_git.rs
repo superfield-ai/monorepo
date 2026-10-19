@@ -14,7 +14,8 @@
 //!    the classification, and a term id that is the SHA-256 of the three ids.
 //!    A memo under `refs/notes/sharp/resolutions` for that term id is applied
 //!    without asking;
-//! 5. the projection commit (parent: the branch tip) is written and the
+//! 5. the projection commit (parent: the branch tip; target tip and base in
+//!    the message; time: the later tip's) is written and the
 //!    projection ref moved by compare-and-swap; the conflict note is written on
 //!    the commit under `refs/notes/sharp/conflict`;
 //! 6. `{status, commit, tree, target, branch, base, terms}` is printed.
@@ -259,8 +260,9 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
         .ok_or_else(|| SharpError::RefNotFound(branch_ref.clone()))?;
     let target_tip = gitlib::ref_target(repo, &target_ref)?
         .ok_or_else(|| SharpError::RefNotFound(target_ref.clone()))?;
-    let ours_tree = gitlib::read_commit(repo, branch_tip)?.tree;
-    let theirs_tree = gitlib::read_commit(repo, target_tip)?.tree;
+    let ours = gitlib::read_commit(repo, branch_tip)?;
+    let theirs = gitlib::read_commit(repo, target_tip)?;
+    let (ours_tree, theirs_tree) = (ours.tree, theirs.tree);
 
     // 1. merge base
     let base = gitlib::merge_base(repo, branch_tip, target_tip)?;
@@ -324,7 +326,11 @@ pub fn compute(repo: &Repo, branch: &str, target: &str) -> Result<Projection, Sh
         short_ref(&target_ref),
         base.map(|b| b.to_hex()).unwrap_or_else(|| "-".into())
     );
-    let commit = gitlib::write_commit(repo, tree, &[branch_tip], &message)?;
+    // The commit is stamped with the later tip's time, not the clock, so its
+    // id is a function of the tips, the base and the tree: a recompute of the
+    // same inputs lands on the same commit, and a moved tip gives a new one.
+    let stamp = ours.time.max(theirs.time);
+    let commit = gitlib::write_commit_at(repo, tree, &[branch_tip], &message, stamp)?;
     let refname = projection_ref(&target_ref, &branch_ref);
     let mut before = gitlib::ref_target(repo, &refname)?;
     let mut last = None;
