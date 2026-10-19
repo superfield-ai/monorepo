@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::private_home::container_identity;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn config(image: &str) -> SandboxConfig {
     SandboxConfig {
@@ -32,7 +32,7 @@ fn a_plain_container_gets_a_private_uid_owned_home_and_never_home_tmp() {
     let argv = docker_argv(&config("agent:1"), &dir, &[]).unwrap();
     assert!(!argv.iter().any(|a| a == "HOME=/tmp"), "{:?}", argv);
     assert!(argv.contains(&format!("HOME={LOGIN_HOME}")), "{:?}", argv);
-    let want = format!("{LOGIN_HOME}:rw,mode=0700,uid={uid},gid={gid}");
+    let want = format!("{LOGIN_HOME}:rw,exec,mode=0700,uid={uid},gid={gid}");
     let pair = argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == want);
     assert!(pair, "no private HOME tmpfs {want} in {:?}", argv);
     let _ = std::fs::remove_dir_all(&dir);
@@ -47,7 +47,7 @@ fn a_retained_container_gets_the_same_private_home() {
     assert!(!argv.iter().any(|a| a == "HOME=/tmp"), "{:?}", argv);
     assert!(
         argv.iter()
-            .any(|a| a.starts_with(&format!("{LOGIN_HOME}:rw,mode=0700,uid="))),
+            .any(|a| a.starts_with(&format!("{LOGIN_HOME}:rw,exec,mode=0700,uid="))),
         "{:?}",
         argv
     );
@@ -88,6 +88,58 @@ fn container_identity_prefers_an_explicit_numeric_user_and_refuses_neither() {
         container_identity(&named, Ok((7, 8))).unwrap(),
         (7, 8),
         "a name falls back to the owner"
+    );
+}
+
+/// `docker-api-lane-blocks-unprivileged-exec`: a confined job runs a program
+/// it wrote itself, as an unprivileged uid, from its private HOME and from
+/// the workspace. Docker mounts a tmpfs with explicit options as `noexec`
+/// unless `exec` is named, so the HOME run fails at execve with EACCES
+/// without it. Skipped where docker is unavailable.
+#[test]
+fn a_confined_job_execs_a_user_owned_program_from_home_and_the_workspace() {
+    let docker = std::process::Command::new("docker")
+        .args(["version", "--format", "{{.Server.Version}}"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !docker {
+        eprintln!("skipping: docker is not available");
+        return;
+    }
+    let dir = owned_scratch("exec");
+    if owner_of_path(&dir).unwrap().0 == 0 {
+        std::os::unix::fs::chown(&dir, Some(65534), Some(65534)).unwrap();
+    }
+    let cfg = config("busybox:1.36");
+    let mount = format!("{}:/workspace", dir.display());
+    let argv = docker_argv_with_lifecycle_in(
+        &cfg,
+        &dir,
+        Path::new("/workspace"),
+        std::slice::from_ref(&mount),
+        None,
+    )
+    .unwrap();
+    let script = format!(
+        "mkdir -p /workspace/.forge-tmp && for p in {LOGIN_HOME}/probe \
+         /workspace/.forge-tmp/probe; do printf '#!/bin/sh\\necho exec-ok\\n' > $p \
+         && chmod 755 $p && $p; done"
+    );
+    let (program, args) = apply_sandbox(&argv, "sh", &["-c".to_string(), script]).unwrap();
+    let out = std::process::Command::new(&program)
+        .args(&args)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .matches("exec-ok")
+            .count(),
+        2,
+        "the job did not exec both programs: {stderr}"
     );
 }
 
