@@ -1974,7 +1974,6 @@ pub enum NodeCommands {
 // environment can grant itself `replan`. The point is that doing so is an
 // explicit, greppable act rather than an accident. $FORGECTL_AGENT, if set, is
 // carried into the refusal message so the log says who was refused.
-
 include!("fragments/capabilities.rs");
 include!("fragments/gate.rs");
 /// Run one command without terminating the caller's process.
@@ -1996,5 +1995,6 @@ include!("fragments/workflow_lint.rs");
 include!("fragments/workflow_convert.rs");
 include!("fragments/view_support.rs");
 include!("fragments/release_support.rs");
+include!("fragments/triggered_runs.rs");
 include!("fragments/release_gate.rs");
 include!("fragments/runtime.rs");

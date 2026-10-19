@@ -6,7 +6,7 @@ pub use registry_sync::sync_registry;
 mod ledger_adopt;
 pub use ci_cancel::cancel_ci_run;
 mod scope;
-pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, Adoption};
+pub use ledger_adopt::{adopt_ledger_verdict, adopt_ledger_verdict_from, ledger_project, Adoption};
 pub use scope::{
     expected_selection, recorded_ci_profile, recorded_ci_sandbox_label, verify_recorded_selection,
 };

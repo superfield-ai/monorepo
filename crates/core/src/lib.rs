@@ -10,6 +10,7 @@ pub mod ci_backend;
 pub mod ci_prefetch;
 pub mod ci_profile;
 pub mod ci_queue;
+pub mod ci_trigger;
 pub mod claim_ack;
 pub mod claim_owner;
 // The one condition evaluator now lives in `forge-flow-model`; this shim keeps
