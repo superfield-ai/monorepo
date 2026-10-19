@@ -406,14 +406,16 @@ mod tests {
 
     #[test]
     fn credential_connect_to_checks_policy() {
-        let policy = CcsdPolicy::for_app_database("alpha", "127.0.0.1", 5432, "app_alpha");
+        // A port label only: the policy check refuses before any network call.
+        const TEST_PORT: u16 = 49152;
+        let policy = CcsdPolicy::for_app_database("alpha", "127.0.0.1", TEST_PORT, "app_alpha");
         let cred = AppCredential {
             app_id: "alpha".into(),
             database: "app_alpha".into(),
             role: "app_alpha_rw".into(),
             password: Redacted::new("pw".into()),
             host: "127.0.0.1".into(),
-            port: 5432,
+            port: TEST_PORT,
             policy,
         };
         // Connecting to other database violates policy before even hitting the network

@@ -2,7 +2,7 @@
 //!
 //! A credential issued under CCSD policy is bound to:
 //! 1. A principal: who holds the credential (e.g. `app:<app_id>`).
-//! 2. A resource scope: what resource the credential may access (e.g. `postgres://<host>:<port>/<db>`).
+//! 2. A resource scope: what resource the credential may access (e.g. `<host>:<port>/<db>`).
 //! 3. Permitted actions: what actions are authorized (e.g. `connect`, `select`, `insert`, `update`, `delete`).
 //! 4. A secret tier and delivery mode: Tier 1 brokered/managed credential.
 //!
@@ -36,7 +36,7 @@ pub enum DeliveryMode {
 pub struct CcsdPolicy {
     /// Identity of the principal, e.g. "app:my-app".
     pub principal: String,
-    /// Logical resource descriptor, e.g. "postgres://127.0.0.1:5432/app_my_app".
+    /// Logical resource descriptor, e.g. "127.0.0.1:<port>/app_my_app". A label, not a connection string.
     pub resource: String,
     /// Name of the scoped database or sub-resource.
     pub allowed_database: String,
@@ -100,7 +100,7 @@ impl CcsdPolicy {
     pub fn for_app_database(app_id: &str, host: &str, port: u16, database: &str) -> Self {
         Self {
             principal: format!("app:{app_id}"),
-            resource: format!("postgres://{host}:{port}/{database}"),
+            resource: format!("{host}:{port}/{database}"),
             allowed_database: database.to_string(),
             allowed_actions: vec![
                 "connect".into(),
@@ -147,9 +147,12 @@ pub fn random_password() -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// A port label only. These tests never connect, so any port serves.
+    const TEST_PORT: u16 = 49152;
+
     #[test]
     fn policy_permits_matching_database_and_allowed_actions() {
-        let policy = CcsdPolicy::for_app_database("my-app", "127.0.0.1", 5432, "app_my_app");
+        let policy = CcsdPolicy::for_app_database("my-app", "127.0.0.1", TEST_PORT, "app_my_app");
         assert!(policy.check("app_my_app", "connect").is_ok());
         assert!(policy.check("app_my_app", "select").is_ok());
         assert!(policy.check("app_my_app", "insert").is_ok());
@@ -159,7 +162,7 @@ mod tests {
 
     #[test]
     fn policy_refuses_different_database() {
-        let policy = CcsdPolicy::for_app_database("app-a", "127.0.0.1", 5432, "app_a");
+        let policy = CcsdPolicy::for_app_database("app-a", "127.0.0.1", TEST_PORT, "app_a");
         let err = policy.check("app_b", "connect").unwrap_err();
         assert!(matches!(
             err,
@@ -172,7 +175,7 @@ mod tests {
 
     #[test]
     fn policy_refuses_unauthorized_action() {
-        let policy = CcsdPolicy::for_app_database("app-a", "127.0.0.1", 5432, "app_a");
+        let policy = CcsdPolicy::for_app_database("app-a", "127.0.0.1", TEST_PORT, "app_a");
         let err = policy.check("app_a", "drop_table").unwrap_err();
         assert!(
             matches!(err, PolicyViolation::ActionNotPermitted { action } if action == "drop_table")
