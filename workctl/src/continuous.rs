@@ -751,6 +751,31 @@ fn park_feature(
     park_feature_with_policy(ctx, feature_id, reason, detail, now, policy, on_event)
 }
 
+/// Park `feature_id` because its runtime may still be writing. The claim is
+/// kept on purpose: releasing it would let another dispatch start beside the
+/// writer. Every caller that cannot confirm a stop goes through here, so the
+/// refusal reads the same whether it came from this process or a restart.
+fn park_unconfirmed(
+    ctx: &ParkCtx,
+    feature_id: &str,
+    detail: &str,
+    now: u64,
+    on_event: &mut impl FnMut(&ContinuousEvent),
+) -> u64 {
+    park_feature(
+        ctx,
+        feature_id,
+        ParkReason::Unknown,
+        &format!("runtime termination unconfirmed, claim held: {}", detail),
+        now,
+        on_event,
+    )
+}
+
+/// How often a feature parked for an unconfirmed runtime is probed again,
+/// used on the startup path where no `ContinuousConfig` is in scope.
+const STARTUP_UNCONFIRMED_PROBE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `park_feature` with the retry policy chosen by the caller — for a
 /// `VendorExhausted` park, whose retry time is the breaker's own
 /// next-eligible time rather than a reason-shaped backoff.
@@ -1001,14 +1026,7 @@ fn run_continuous(
                 // The worker ended but its vendor may still be writing. Park
                 // the feature for recovery and keep its claim: releasing it
                 // would let another dispatch start while the writer runs.
-                park_feature(
-                    &park_ctx,
-                    &id,
-                    ParkReason::Unknown,
-                    &format!("runtime termination unconfirmed, claim held: {}", detail),
-                    now_secs(),
-                    &mut on_event,
-                );
+                park_unconfirmed(&park_ctx, &id, &detail, now_secs(), &mut on_event);
                 unconfirmed_dispatches.insert(id, call);
                 continue;
             }
@@ -1256,14 +1274,7 @@ fn run_continuous(
                     base_secs: cfg.idle_timeout.as_secs().max(1),
                     probe_secs: cfg.park_probe.as_secs().max(1),
                 };
-                park_feature(
-                    &park_ctx,
-                    &id,
-                    ParkReason::Unknown,
-                    &format!("runtime termination unconfirmed, claim held: {}", detail),
-                    now_secs(),
-                    &mut on_event,
-                );
+                park_unconfirmed(&park_ctx, &id, &detail, now_secs(), &mut on_event);
                 unconfirmed_dispatches.insert(id, call);
             }
         }
@@ -1450,8 +1461,10 @@ fn abandon_execution(db_path: &Path, execs: &ExecutionStore, feature_id: &str, n
 /// long as it lives. A dead one is marked for recovery (`mark_worker_dead`)
 /// and the forge-side claim it was holding is released at once, so the next
 /// dispatch — by this caller or any other — resumes its execution instead of
-/// waiting out a lease nobody is using. This runs before the loop's first
-/// selection, by construction.
+/// waiting out a lease nobody is using. Before that claim is released, a
+/// sandboxed dead worker's named container is stopped; if that cannot be
+/// confirmed the feature is parked with its claim held. This runs before the
+/// loop's first selection, by construction.
 fn reconcile_executions_on_startup(
     db: &mut Database,
     db_path: &Path,
@@ -1489,6 +1502,23 @@ fn reconcile_executions_on_startup(
             RecoveryState::Adopted => continue,
             RecoveryState::Dead => {
                 let _ = execs.mark_worker_dead(&record.feature_id, now);
+                // The worker's pid is gone, but a sandboxed container it
+                // started can outlive it. Stop that container before the
+                // claim is released, so no dispatch starts beside a writer.
+                if let Some(worktree) = record.worktree.as_deref().filter(|_| !db.sandbox.image.is_empty()) {
+                    if let Err(detail) = reconcile_worktree_container(Path::new(worktree)) {
+                        let parking = ParkingStore::at(db_path);
+                        let park_ctx = ParkCtx {
+                            db: &*db,
+                            execs,
+                            parking: &parking,
+                            base_secs: STARTUP_UNCONFIRMED_PROBE.as_secs(),
+                            probe_secs: STARTUP_UNCONFIRMED_PROBE.as_secs(),
+                        };
+                        park_unconfirmed(&park_ctx, &record.feature_id, &detail, now, on_event);
+                        continue;
+                    }
+                }
                 let held_by_dead = matches!(&claim, forge_core::ClaimState::Held { by, .. } if *by == record.owner);
                 if held_by_dead {
                     if let Some(f) = db.get_feature_mut(&record.feature_id) {

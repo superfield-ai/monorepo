@@ -1190,6 +1190,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A stop request against a live Docker vendor kills its client, removes
+    /// the container, and returns only after both. The container keeps
+    /// writing its bind mount until then, so the marker must stop growing.
+    /// Uses a real local image; skipped where it is not installed.
+    #[test]
+    fn cancelled_docker_vendor_stops_its_container_before_returning() {
+        let image = "rust:latest";
+        let available = Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !available {
+            forge_test_skip::skipping!("Docker cancel integration: {image} is not installed");
+            return;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "forge-agent-cancel-docker-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let name = format!("forge-agent-cancel-docker-{}-{stamp}", std::process::id());
+        let mut v = vendor(
+            "sh",
+            &[
+                "-c",
+                "while :; do date +%s%N > /out/marker; sleep 0.05; done",
+            ],
+            PromptDelivery::Arg,
+            VendorOutput::Text,
+        );
+        v.id = "cancel-fixture".to_string();
+        let opts = InvokeOptions {
+            timeout: Duration::from_secs(120),
+            sandbox: Some(vec![
+                "docker".into(),
+                "run".into(),
+                "--rm".into(),
+                "-i".into(),
+                "--name".into(),
+                name.clone(),
+                "-v".into(),
+                format!("{}:/out", dir.display()),
+                image.into(),
+                "{cmd}".into(),
+            ]),
+            ..InvokeOptions::default()
+        };
+        let cancel = std::sync::Arc::new(RuntimeCancel::default());
+        let requester = std::sync::Arc::clone(&cancel);
+        let started = Instant::now();
+        let result = with_runtime_cancel(std::sync::Arc::clone(&cancel), || {
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    requester.request();
+                });
+                invoke(&v, "", &opts)
+            })
+        });
+        assert!(result.unwrap_err().contains("was cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert_eq!(cancel.unconfirmed(), None);
+        let inspect = Command::new("docker")
+            .args(["container", "inspect", &name])
+            .output()
+            .unwrap();
+        assert!(
+            !inspect.status.success(),
+            "container {name} survived the cancel"
+        );
+        let marker = dir.join("marker");
+        let before = std::fs::read(&marker).expect("fixture wrote marker before cancel");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            before,
+            "container kept writing after return"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Output larger than a pipe buffer must not deadlock the poll loop.
     #[test]
     fn large_output_does_not_deadlock() {

@@ -1308,3 +1308,150 @@ steps:
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert!(call.cancel.is_requested());
     }
+
+    /// An unconfirmed runtime stop parks the feature durably with its claim
+    /// held. The stop error is on the parking record, and the feature is not
+    /// eligible to resume at once, so no retry or CI sync follows the refusal.
+    #[test]
+    fn an_unconfirmed_runtime_is_parked_durably_and_keeps_its_claim() {
+        let store = TempStore::new("cont-unconfirmed-park");
+        let db_path = store.path();
+        let now = now_secs();
+        let mut db = Database::new();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let parking = ParkingStore::at(&db_path);
+        let ctx = ParkCtx { db: &db, execs: &execs, parking: &parking, base_secs: 60, probe_secs: 60 };
+        let mut events: Vec<ContinuousEvent> = Vec::new();
+        park_unconfirmed(&ctx, "auth", "docker rm failed: injected", now, &mut |e| events.push(e.clone()));
+
+        let parked = parking.get("auth").unwrap().expect("the refusal is durable");
+        assert_eq!(parked.reason, ParkReason::Unknown);
+        assert!(parked.evidence.as_deref().unwrap_or_default().contains("docker rm failed: injected"));
+        assert!(events.iter().any(|e| matches!(e, ContinuousEvent::Parked { id, .. } if id == "auth")));
+        let (_, trigger) = parking_trigger(&db, &parking, "auth", now).expect("parked");
+        assert!(trigger.is_none(), "a parked refusal must not resume at once");
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(), Some(TEST_CALLER));
+    }
+
+    /// Restart against a stale runtime: the dead worker's container still
+    /// answers to a live owner, so it cannot be stopped. The claim must stay
+    /// held and the feature parked, with the container left in place.
+    #[test]
+    fn a_dead_worker_whose_container_cannot_be_stopped_keeps_its_claim_parked() {
+        let image = "rust:latest";
+        let available = std::process::Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !available {
+            forge_test_skip::skipping!("Docker startup reconcile: {image} is not installed");
+            return;
+        }
+        let (store, db_path) = bootstrapped_store("cont-restart-live-owner");
+        let worktree = std::env::temp_dir().join(format!("workctl-restart-live-{}", std::process::id()));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let name = agent_container_name(&worktree);
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let pid = std::process::id();
+        let started = process_start_time(pid).unwrap();
+        let run = std::process::Command::new("docker")
+            .args(["run", "-d", "--name", &name, "--label", &format!("workctl.owner_pid={pid}"),
+                   "--label", &format!("workctl.owner_start={started}"), image, "sleep", "30"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+
+        let now = now_secs();
+        let mut db = Database::load(&db_path).unwrap();
+        db.sandbox.image = "agent:1".to_string();
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let mut rec = record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now);
+        rec.worktree = Some(worktree.display().to_string());
+        execs.record_started(rec).unwrap();
+
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |_| {});
+
+        let parked = ParkingStore::at(&db_path).get("auth").unwrap().expect("parked, not released");
+        assert_eq!(parked.reason, ParkReason::Unknown);
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by.as_deref(), Some(TEST_CALLER));
+        let still_there = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+        assert!(still_there.status.success(), "a live owner's container must not be removed");
+
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let _ = std::fs::remove_dir_all(&worktree);
+        drop(store);
+    }
+
+    /// Restart against a stale runtime with an orphaned container: cleanup
+    /// runs before the dead worker's claim is released, so the container is
+    /// gone by the time anything else could be dispatched.
+    #[test]
+    fn an_orphaned_container_is_stopped_before_a_dead_workers_claim_is_released() {
+        let image = "rust:latest";
+        let available = std::process::Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !available {
+            forge_test_skip::skipping!("Docker startup reconcile: {image} is not installed");
+            return;
+        }
+        let (store, db_path) = bootstrapped_store("cont-restart-orphan");
+        let worktree = std::env::temp_dir().join(format!("workctl-restart-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&worktree).unwrap();
+        let name = agent_container_name(&worktree);
+        let _ = std::process::Command::new("docker").args(["container", "rm", "--force", &name]).output();
+        let run = std::process::Command::new("docker")
+            .args(["run", "-d", "--name", &name, "--label", "workctl.owner_pid=4294967295",
+                   "--label", "workctl.owner_start=dead", image, "sleep", "30"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+
+        let now = now_secs();
+        let mut db = Database::load(&db_path).unwrap();
+        db.sandbox.image = "agent:1".to_string();
+        let exec_id = db.flow_start("test-flow").unwrap();
+        db.add_feature(Feature {
+            claimed_by: Some(TEST_CALLER.to_string()),
+            claim_override: None,
+            claimed_at: Some(now),
+            ..ready_to_work_feature()
+        });
+        db.save(&db_path).unwrap();
+        let execs = ExecutionStore::at(&db_path);
+        let (dead_pid, dead_started) = dead_fake_worker();
+        let mut rec = record_for_incarnation("auth", &exec_id, dead_pid, dead_started, now);
+        rec.worktree = Some(worktree.display().to_string());
+        execs.record_started(rec).unwrap();
+
+        reconcile_executions_on_startup(&mut db, &db_path, TEST_CALLER, &execs, now, 300, &mut |_| {});
+
+        let gone = std::process::Command::new("docker").args(["container", "inspect", &name]).output().unwrap();
+        assert!(!gone.status.success(), "orphan {name} survived reconciliation");
+        assert_eq!(Database::load(&db_path).unwrap().features["auth"].claimed_by, None);
+        assert!(ParkingStore::at(&db_path).get("auth").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&worktree);
+        drop(store);
+    }
