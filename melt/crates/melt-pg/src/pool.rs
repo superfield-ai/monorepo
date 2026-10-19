@@ -117,7 +117,7 @@ impl Pool {
     }
 
     /// `get` on the blocking thread pool, so an async task never parks a runtime worker while it waits for a slot.
-    #[cfg(feature = "async")]
+    /// It must be awaited inside a tokio runtime.
     pub async fn get_async(&self, wait: Duration) -> Result<Pooled, PgError> {
         let pool = self.clone();
         tokio::task::spawn_blocking(move || pool.get(wait))

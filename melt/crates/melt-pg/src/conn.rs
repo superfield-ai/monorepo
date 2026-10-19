@@ -126,9 +126,15 @@ pub struct Notification {
     pub payload: String,
 }
 
-/// The connection inside [`Connection::transaction`]. It cannot begin, commit or roll back by itself.
+/// The connection inside [`Connection::transaction`]. The guard owns BEGIN, COMMIT and ROLLBACK. A closure that ends the
+/// transaction itself makes the call an error.
+///
+/// It is also the rollback guard. Dropping it without a commit rolls the transaction back. That covers an `Err` from
+/// the closure and a panic that unwinds through it.
 pub struct Transaction<'a> {
     conn: &'a mut Connection,
+    /// Set once COMMIT has been sent, so `Drop` leaves the outcome alone.
+    finished: bool,
 }
 
 impl Transaction<'_> {
@@ -138,6 +144,40 @@ impl Transaction<'_> {
 
     pub fn batch_execute(&mut self, sql: &str) -> Result<Rows, PgError> {
         self.conn.batch_execute(sql)
+    }
+
+    /// COMMIT, judged by the ReadyForQuery status rather than the command tag. A transaction the server already
+    /// failed (status `E`) is never sent COMMIT: it is rolled back on drop and the call is an error. One the closure
+    /// ended itself (status `I`) is an error too, because its atomicity is no longer this guard's to promise.
+    fn commit(mut self) -> Result<(), PgError> {
+        match self.conn.tx_status {
+            b'T' => {}
+            b'E' => {
+                return Err(PgError::Protocol(
+                    "a statement in the transaction failed, so it was rolled back".into(),
+                ))
+            }
+            _ => {
+                self.finished = true;
+                return Err(PgError::Protocol(
+                    "the transaction was ended inside the closure".into(),
+                ));
+            }
+        }
+        self.finished = true;
+        let sent = self.conn.batch_execute("COMMIT");
+        if sent.is_err() && self.conn.tx_status != b'I' {
+            self.conn.rollback_quietly();
+        }
+        sent.map(|_| ())
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.conn.rollback_quietly();
+        }
     }
 }
 
@@ -459,42 +499,35 @@ impl Connection {
         Ok(result)
     }
 
-    /// Run `f` inside one transaction. `Ok` commits. `Err` rolls back and returns the error. A panic rolls back and
-    /// then resumes the panic. A failed COMMIT, including one the server turns into a rollback, is an error.
+    /// Run `f` inside one transaction. `Ok` commits. `Err` rolls back and returns the error. A panic rolls back as it
+    /// unwinds through the guard, and the panic carries on. A failed COMMIT is an error, and so is a closure that
+    /// returns `Ok` after a statement failed.
     pub fn transaction<T, E: From<PgError>>(
         &mut self,
         f: impl FnOnce(&mut Transaction<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.batch_execute("BEGIN")?;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f(&mut Transaction { conn: &mut *self })
-        }));
-        match outcome {
-            Ok(Ok(value)) => {
-                let done = self.batch_execute("COMMIT")?;
-                if done.tag != "COMMIT" {
-                    self.rollback_quietly();
-                    return Err(PgError::Protocol(format!(
-                        "the transaction ended with {} instead of COMMIT",
-                        done.tag
-                    ))
-                    .into());
-                }
-                Ok(value)
-            }
-            Ok(Err(e)) => {
-                self.rollback_quietly();
-                Err(e)
-            }
-            Err(panic) => {
-                self.rollback_quietly();
-                std::panic::resume_unwind(panic)
-            }
+        if self.tx_status != b'I' {
+            return Err(PgError::Protocol(
+                "a transaction is already open on this connection".into(),
+            )
+            .into());
         }
+        self.batch_execute("BEGIN")?;
+        let mut tx = Transaction {
+            conn: &mut *self,
+            finished: false,
+        };
+        let value = f(&mut tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// ROLLBACK that cannot mask the real error. A connection that cannot roll back is marked broken so the pool drops it.
+    /// It never panics, because the transaction guard calls it while a panic unwinds.
     fn rollback_quietly(&mut self) {
+        if self.broken {
+            return;
+        }
         if self.tx_status != b'I' && self.batch_execute("ROLLBACK").is_err() {
             self.broken = true;
         }
