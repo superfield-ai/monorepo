@@ -19,6 +19,7 @@ pub enum SortDir {
 
 /// The column a table is sorted by.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sort {
     pub column: String,
     pub dir: SortDir,
@@ -26,6 +27,7 @@ pub struct Sort {
 
 /// One active filter: a column and the exact value it shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Filter {
     pub column: String,
     pub value: String,
@@ -33,6 +35,7 @@ pub struct Filter {
 
 /// A table column. `filterable` columns offer a filter control.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Column {
     pub id: String,
     pub label: String,
@@ -53,6 +56,7 @@ pub enum Tone {
 
 /// A form field. Values are text on the wire; the server parses them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub id: String,
     pub label: String,
@@ -64,6 +68,7 @@ pub struct Field {
 
 /// A label and value pair in a detail block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub label: String,
     pub value: String,
@@ -71,7 +76,7 @@ pub struct Entry {
 
 /// Every renderable node kind. The `kind` field names the variant on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
     Screen {
         title: String,
@@ -126,6 +131,7 @@ pub enum Node {
 
 /// A tree plus the version a reader checks before it draws anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WireMessage {
     pub version: u32,
     pub root: Node,

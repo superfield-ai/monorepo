@@ -188,3 +188,12 @@ fn readers_refuse_other_versions_and_unknown_kinds() {
         Err(WireError::Malformed(_))
     ));
 }
+
+#[test]
+fn readers_refuse_unknown_fields() {
+    let extra_field = "{\"version\":1,\"root\":{\"kind\":\"banner\",\"tone\":\"info\",\"text\":\"hi\",\"extra\":true}}";
+    assert!(matches!(
+        WireMessage::from_json(extra_field),
+        Err(WireError::Malformed(_))
+    ));
+}
