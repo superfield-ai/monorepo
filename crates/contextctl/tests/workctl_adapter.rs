@@ -586,3 +586,86 @@ fn an_oversized_reply_is_kept_as_a_marked_prefix_and_never_refused() {
     );
     assert_eq!(body["truncated_from"], reply.len());
 }
+
+#[test]
+fn a_continuation_hands_the_checkpoint_facts_then_the_tail_in_capture_order() {
+    let s = session("continuation");
+    let store = open_store(&s.cfg).unwrap();
+    let scope = resolve_scope(&s.work).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+    observe_all(&mut stream, "vendor-a", "plan", &["one", "two", "three"]);
+    checkpoint(&store, &stream, &s.cfg).unwrap();
+    observe_all(&mut stream, "vendor-b", "implement", &["four", "five"]);
+
+    let cont = continuation(&store, &stream, &s.cfg, &s.work, CONTINUATION_BUDGET)
+        .unwrap()
+        .expect("something was captured");
+    assert_eq!((cont.prefix, cont.boundary), (3, 5));
+    assert!(cont.limits.is_empty(), "{:?}", cont.limits);
+    let handoff = cont.handoff.expect("a checkpoint composed the handoff");
+    assert_eq!(handoff.tail_positions, vec![4, 5]);
+    assert_eq!(
+        handoff,
+        hand_off(&store, &stream, &s.cfg, &scope, 5).unwrap()
+    );
+    // Only the tail is delivered in order, under the vendor that said it.
+    let four = cont.text.find("[vendor-b #4]").expect("tail event four");
+    let five = cont.text.find("[vendor-b #5]").expect("tail event five");
+    assert!(
+        cont.text[four..].contains("\"observation\":\"four\""),
+        "{}",
+        cont.text
+    );
+    assert!(four < five, "{}", cont.text);
+    assert!(
+        !cont.text.contains("[vendor-a"),
+        "checkpointed events are summarised, not replayed"
+    );
+}
+
+#[test]
+fn without_a_checkpoint_the_whole_capture_is_handed_and_no_handoff_is_claimed() {
+    let s = session("continuation-raw");
+    let store = open_store(&s.cfg).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+    assert!(
+        continuation(&store, &stream, &s.cfg, &s.work, CONTINUATION_BUDGET)
+            .unwrap()
+            .is_none()
+    );
+    observe_all(&mut stream, "vendor-a", "plan", &["one", "two"]);
+
+    let cont = continuation(&store, &stream, &s.cfg, &s.work, CONTINUATION_BUDGET)
+        .unwrap()
+        .unwrap();
+    assert_eq!((cont.prefix, cont.boundary), (0, 2));
+    assert!(cont.handoff.is_none());
+    assert!(cont.text.contains("[vendor-a #1]") && cont.text.contains("\"observation\":\"one\""));
+    assert!(cont.text.contains("[vendor-a #2]") && cont.text.contains("\"observation\":\"two\""));
+}
+
+#[test]
+fn a_continuation_over_its_budget_is_cut_at_an_event_and_the_cut_is_stated() {
+    let s = session("continuation-budget");
+    let store = open_store(&s.cfg).unwrap();
+    let mut stream = open_stream(&store, &s.cfg).unwrap();
+    observe_all(&mut stream, "vendor-a", "plan", &["one", "two", "three"]);
+
+    let whole = continuation(&store, &stream, &s.cfg, &s.work, CONTINUATION_BUDGET)
+        .unwrap()
+        .unwrap();
+    let first = whole.text.lines().next().unwrap().to_string();
+    // Room for the first event and not the second: the second is cut whole.
+    let budget = first.len() + 1;
+    let cont = continuation(&store, &stream, &s.cfg, &s.work, budget)
+        .unwrap()
+        .unwrap();
+    assert!(cont.text.len() <= budget, "{}", cont.text);
+    assert_eq!(cont.text, first, "whole events only, never a fragment");
+    assert_eq!(cont.limits.len(), 1, "{:?}", cont.limits);
+    assert!(
+        cont.limits[0].contains("capture position 2"),
+        "{:?}",
+        cont.limits
+    );
+}

@@ -204,3 +204,95 @@
         assert!(events.iter().all(|e| e.id.producer.as_str() == "fake"));
     }
 
+    /// A two-step flow with a fake echo vendor. The steps are separate
+    /// executions of the prompt path, so each one hands the next its continuation.
+    fn two_step_flow(db: &mut Database) {
+        let yaml = "name: two\nsteps:\n  - id: first\n    prompt: \"one\"\n    expect: text\n    output: a\n    default: second\n  - id: second\n    prompt: \"two\"\n    expect: text\n    output: b\n";
+        let flow = forge_flow::parse_flow_yaml(yaml).unwrap();
+        db.register_flow("two", &flow.name, flow.vendor, yaml, flow.steps);
+    }
+
+    #[test]
+    fn a_continuation_is_handed_once_and_the_next_one_carries_only_the_newer_tail() {
+        let store = TempStore::new("ctx-continue");
+        let work = store.dir().join("work");
+        committed_repo(&work);
+        let settings = ContextSettings {
+            store_dir: store.dir().join("ctx").to_string_lossy().into_owned(),
+            session_logs: Vec::new(),
+        };
+        // Nothing captured yet: there is nothing to hand on.
+        assert!(continue_before_step(&settings, &work).unwrap().is_none());
+
+        let pinned = pin_before_step(&settings, &work, "one").unwrap();
+        capture_after_step(&settings, &work, "fake", "one", &pinned, "alpha-marker", "reply").unwrap();
+        let first = continue_before_step(&settings, &work).unwrap().unwrap();
+        assert_eq!(first.prefix, 0, "no checkpoint existed, so the whole capture is handed");
+        assert!(first.handoff.is_none());
+        assert!(first.text.contains("alpha-marker"), "{}", first.text);
+
+        // The checkpoint now covers what was handed, so only the next step's
+        // capture is the tail of the following hand-off.
+        let pinned = pin_before_step(&settings, &work, "two").unwrap();
+        capture_after_step(&settings, &work, "other", "two", &pinned, "beta-marker", "reply").unwrap();
+        let second = continue_before_step(&settings, &work).unwrap().unwrap();
+        assert_eq!(second.prefix, first.boundary);
+        let handoff = second.handoff.expect("the checkpoint composed the handoff");
+        assert!(handoff.tail_positions.iter().all(|p| *p > first.boundary), "{handoff:?}");
+        assert!(second.text.contains("beta-marker"), "{}", second.text);
+        assert!(second.text.contains("[other #"), "the vendor that answered is named");
+
+        // Nothing new since: the next hand-off has an empty tail, not a replay.
+        let third = continue_before_step(&settings, &work).unwrap().unwrap();
+        assert_eq!(third.prefix, second.boundary);
+        assert!(third.handoff.unwrap().tail_positions.is_empty());
+    }
+
+    #[test]
+    fn a_two_step_flow_advances_the_checkpoint_through_the_prior_step_before_the_next_runs() {
+        let store = TempStore::new("ctx-two-step");
+        let db_path = store.path();
+        let work = store.dir().join("work");
+        committed_repo(&work);
+        let ctx_dir = store.dir().join("ctx");
+
+        let mut db = Database::new();
+        two_step_flow(&mut db);
+        // A vendor that appends each prompt it is sent to a file, then replies.
+        let prompts = store.dir().join("prompts.txt");
+        db.vendor_register(
+            "fake",
+            "sh",
+            vec![
+                "-c".to_string(),
+                format!("cat >> '{}'; printf '\\n@@END@@\\n' >> '{}'; printf 'the sky is blue'", prompts.display(), prompts.display()),
+            ],
+            PromptDelivery::Stdin,
+            VendorOutput::Text,
+            None,
+        )
+        .unwrap();
+        let exec_id = db.flow_start("two").unwrap();
+        flow_engine::run_flow_to_completion(&mut db, &db_path, &exec_id, &exec_id, &context_config(&work, &ctx_dir))
+            .expect("both steps run with a continuation handed to the second");
+        assert!(db.flow_executions[&exec_id].state.done, "the flow completed");
+
+        // Step one captured 3 events. Step two's pre-agent checkpoint covers them,
+        // so the checkpoint sits at 3 and step two's own 3 events are the tail
+        // for whatever runs next.
+        let (ctx_store, cfg) = open_context(&work, &ctx_dir);
+        let stream = contextctl::coding::session::open_stream(&ctx_store, &cfg).unwrap();
+        assert_eq!(stream.coverage().accepted, 6);
+        let checkpoint = contextctl::compaction::load_checkpoint(&ctx_store, &cfg.stream)
+            .unwrap()
+            .expect("a checkpoint was taken before the second step");
+        assert_eq!(checkpoint.prefix, 3);
+
+        // The first step was handed only its own prompt. The second was handed
+        // the first step's captured reply in front of its own prompt.
+        let sent = std::fs::read_to_string(&prompts).unwrap();
+        let sections: Vec<&str> = sent.split("@@END@@").collect();
+        assert!(sections[0].contains("one") && !sections[0].contains("sky is blue"), "{sent}");
+        assert!(sections[1].contains(r#""observation":"the sky is blue""#), "{sent}");
+        assert!(sections[1].trim_end().ends_with("two"), "{sent}");
+    }

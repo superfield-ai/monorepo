@@ -30,6 +30,26 @@ impl ContextSettings {
     }
 }
 
+/// Open the namespace store, waiting briefly when another handle still holds
+/// its writer lock. A handle opened by a concurrent thread's child process can
+/// keep the lock's descriptor open for a moment after its owner has dropped
+/// it. Waiting is bounded, and a writer that really holds the lock still fails.
+fn open_namespace(
+    cfg: &contextctl::coding::CodingConfig,
+) -> Result<contextctl::store::NamespaceStore, String> {
+    const ATTEMPTS: u32 = 200;
+    let mut attempt = 0;
+    loop {
+        match contextctl::coding::session::open_store(cfg) {
+            Err(e) if e.contains("held by another writer") && attempt + 1 < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Resolve and pin the workspace and the advice before the step runs. A pin
 /// that cannot be taken is an error, so the step never runs on context it was
 /// not shown.
@@ -39,8 +59,35 @@ pub fn pin_before_step(
     step_id: &str,
 ) -> Result<contextctl::workctl::Pinned, String> {
     let cfg = settings.config(root)?;
-    let store = contextctl::coding::session::open_store(&cfg)?;
+    let store = open_namespace(&cfg)?;
     contextctl::workctl::pin_step(&store, &cfg, step_id, crate::now_secs())
+}
+
+/// Hand the next step the continuation of this session, then advance the
+/// checkpoint through exactly what was handed. The next hand-off therefore
+/// carries only what was captured after this one. Called before the agent
+/// runs, so a refused continuation refuses the step rather than hiding context.
+///
+/// Returns `None` when nothing has been captured yet.
+pub fn continue_before_step(
+    settings: &ContextSettings,
+    root: &std::path::Path,
+) -> Result<Option<contextctl::workctl::Continuation>, String> {
+    let cfg = settings.config(root)?;
+    let store = open_namespace(&cfg)?;
+    let stream = contextctl::coding::session::open_stream(&store, &cfg)?;
+    let Some(continuation) = contextctl::workctl::continuation(
+        &store,
+        &stream,
+        &cfg,
+        root,
+        contextctl::workctl::CONTINUATION_BUDGET,
+    )?
+    else {
+        return Ok(None);
+    };
+    contextctl::coding::session::checkpoint(&store, &stream, &cfg)?;
+    Ok(Some(continuation))
 }
 
 /// Capture what the step was given, what it said, the declared session logs
@@ -60,7 +107,7 @@ pub fn capture_after_step(
     outcome: &str,
 ) -> Result<Vec<String>, String> {
     let cfg = settings.config(root)?;
-    let store = contextctl::coding::session::open_store(&cfg)?;
+    let store = open_namespace(&cfg)?;
     contextctl::workctl::verify_receipt(&store, pinned)?;
     let mut stream = contextctl::coding::session::open_stream(&store, &cfg)?;
     contextctl::workctl::capture_observation(

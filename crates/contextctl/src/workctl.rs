@@ -443,3 +443,106 @@ pub fn observations_by_vendor(stream: &CaptureStream<'_>) -> BTreeMap<String, us
     }
     out
 }
+
+/// Largest continuation text a step is handed, in bytes. Past it the tail is
+/// cut at an event boundary and the cut is stated as a limit.
+pub const CONTINUATION_BUDGET: usize = 64 << 10;
+
+/// What a step is handed from the capture before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Continuation {
+    /// The checkpoint's prefix the text starts after. `0` when no checkpoint
+    /// existed, in which case the text carries the whole capture.
+    pub prefix: u64,
+    /// The capture position the text runs through.
+    pub boundary: u64,
+    /// The checkpoint's facts, then the tail's events in capture order, one line each.
+    pub text: String,
+    /// Stated limits: a cut tail or a payload that was lost.
+    pub limits: Vec<String>,
+    /// The verified handoff, when a checkpoint existed to compose it from.
+    pub handoff: Option<Handoff>,
+}
+
+/// Compose what the next step is handed: the latest checkpoint's facts and the
+/// events after it, through the stream's accepted position. Returns `None`
+/// when nothing has been captured.
+///
+/// With a checkpoint the composition goes through [`hand_off`] and is refused
+/// if it is not exact. Without one, the whole capture is handed as its events,
+/// and `handoff` is `None` so no receipt claims more than that.
+pub fn continuation(
+    store: &NamespaceStore,
+    stream: &CaptureStream<'_>,
+    cfg: &CodingConfig,
+    root: &Path,
+    budget: usize,
+) -> Result<Option<Continuation>, String> {
+    let boundary = stream.coverage().accepted;
+    if boundary == 0 {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    let mut limits = Vec::new();
+    let (prefix, handoff) =
+        match load_checkpoint(store, &cfg.stream).map_err(|e| format!("{e:?}"))? {
+            Some(cp) => {
+                let scope = resolve_scope(root)?;
+                let handoff = hand_off(store, stream, cfg, &scope, boundary)?;
+                for fact in &cp.facts {
+                    if !push_line(&mut text, &format!("fact: {}", fact.text), budget) {
+                        limits.push(format!(
+                            "facts cut at the {budget}-byte continuation budget"
+                        ));
+                        break;
+                    }
+                }
+                (cp.prefix, Some(handoff))
+            }
+            None => (0, None),
+        };
+    for event in stream.read_events(prefix + 1, boundary) {
+        let Some(payload) = event.payload else {
+            limits.push(format!(
+                "event at capture position {} of {} is lost, so it is not handed on",
+                event.positions.capture_pos,
+                event.id.producer.as_str()
+            ));
+            continue;
+        };
+        let line = format!(
+            "[{} #{}] {}",
+            event.id.producer.as_str(),
+            event.positions.capture_pos,
+            String::from_utf8_lossy(&payload).trim_end()
+        );
+        if !push_line(&mut text, &line, budget) {
+            limits.push(format!(
+                "tail cut before capture position {}: the {budget}-byte continuation budget is full",
+                event.positions.capture_pos
+            ));
+            break;
+        }
+    }
+    Ok(Some(Continuation {
+        prefix,
+        boundary,
+        text,
+        limits,
+        handoff,
+    }))
+}
+
+/// Append one line when it fits the budget. Returns `false` and leaves the
+/// text unchanged when it does not.
+fn push_line(text: &mut String, line: &str, budget: usize) -> bool {
+    let needed = line.len() + usize::from(!text.is_empty());
+    if text.len() + needed > budget {
+        return false;
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(line);
+    true
+}
