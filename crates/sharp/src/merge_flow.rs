@@ -25,16 +25,15 @@
 //! compile.
 //!
 //! This refusal is enforced by tests that **execute in CI**, not merely
-//! asserted here. The `sharp-merge-guarantee` job in
-//! `.github/workflows/rust.yml` (a required branch-protection context,
-//! issue #834) provisions rust-analyzer + cargo and runs the compile-gate
-//! refusal proofs — `non_compiling_merge_is_blocked`,
+//! asserted here. `scripts/ci-gates.sh ci`, the forgectl CI command, runs
+//! `cargo test -p sharp` in the CI image, which carries rust-analyzer and
+//! cargo. That run includes the compile-gate refusal proofs —
+//! `non_compiling_merge_is_blocked`,
 //! `semantic_merge_refuses_non_compiling_output`,
 //! `self_hosting_gate_compile_gate_refuses_bad_merge` in
 //! `crates/sharp/tests/integration.rs` — plus the whole
-//! `crates/sharp/tests/scenarios.rs` semantic corpus under
-//! `--run-ignored all --no-tests=fail`, asserting a non-zero executed count. A
-//! green Rust check therefore means the refusal path actually ran.
+//! `crates/sharp/tests/scenarios.rs` semantic corpus. forgectl refuses a CI
+//! run whose report executed no test, so a green run means tests ran.
 //!
 //! # Usage
 //!

@@ -196,6 +196,7 @@ fn backend(s: &Settings, kms: Arc<melt_cred::kms::Kms>) -> Result<Backend, Strin
                 password: Redacted::new(db.password.expose().clone()),
                 database: db.name.clone(),
                 timeout: Some(Duration::from_secs(30)),
+                statement_timeout: None,
             };
             let pool = match &db.ca {
                 Some(path) => {
@@ -721,6 +722,7 @@ mod tests {
             password: Redacted::new(pw.into()),
             database: db.into(),
             timeout: Some(Duration::from_secs(30)),
+            statement_timeout: None,
         };
         let roles = default_roles()
             .into_iter()

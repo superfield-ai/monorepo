@@ -278,7 +278,7 @@ Rejected alternatives:
 
 Nexum makes no network call to embed. It does not download weights at runtime. `hf-hub` is not a dependency.
 
-**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators run it once per host. CI runs it through the `governed-embed-weights` action. The download happens at install time, never at runtime.
+**Where the weights come from.** The weights are three files: `config.json`, `tokenizer.json`, and `model.safetensors`. They come from `sentence-transformers/all-MiniLM-L6-v2` at the revision in `models/embedding.lock`. `scripts/fetch-embed-weights.sh <dir>` installs them. This script is the only install path. Operators run it once per host. CI runs it through `ci/nexum-db-tests.sh`. The download happens at install time, never at runtime.
 
 **How nexum finds them.** The `NEXUM_MODEL_DIR` environment variable names the directory. `Embedder::new()` reads the three files from it. An unset variable is an error. A missing file is an error. There is no fallback to the network.
 

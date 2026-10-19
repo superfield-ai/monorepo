@@ -93,7 +93,8 @@ async fn main() -> BoxResult<()> {
 
 /// The pre-rollout step. It applies the schema seed and exits. It never runs at API startup.
 fn run_seed() -> BoxResult<()> {
-    let opts = registry::options_from_env().ok_or("PLATFORM_DB_* settings are required")?;
+    let opts = registry::options_from_env_with(registry::Timeouts::SEED)
+        .ok_or("PLATFORM_DB_* settings are required")?;
     let mut conn = melt_pg::Connection::connect(&opts).map_err(|e| format!("connect: {e:?}"))?;
     seed::apply(&mut conn).map_err(|e| format!("seed failed: {e}"))?;
     println!("platform schema seeded at version {}", seed::SCHEMA_VERSION);

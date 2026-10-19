@@ -12,7 +12,7 @@
 #               owning link, an unknown status, and a new High finding with no
 #               row each fail and name the finding in the output.
 #
-# Wired into scripts/ci-gates.sh and .github/workflows/doc-conformance.yml.
+# Wired into scripts/ci-gates.sh.
 
 set -euo pipefail
 

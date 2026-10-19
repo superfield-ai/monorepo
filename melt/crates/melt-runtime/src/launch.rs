@@ -1336,6 +1336,7 @@ impl Container {
                 password: melt_core::Redacted::new(password),
                 database,
                 timeout: Some(timeout),
+                statement_timeout: None,
             };
             melt_pg::Connection::connect(&options)
                 .map(|_| ())

@@ -164,14 +164,14 @@ DATABASE_URL=postgres://… cargo test -p sharp -- --ignored --test-threads=1 \
 ```
 
 The nexum embedder is **not** verified by hand. Its DB-gated `#[ignore]`
-coverage runs in CI as the required job
-**`nexum embedder coverage (pgvector + governed weights)`**
-(`.github/workflows/embedder-coverage.yml`), which executes
-`cargo test -p nexum --test integration -- --include-ignored --test-threads=1`
-plus the `embed.rs` governed-dimension tests
-(`cargo test -p nexum --lib embed::tests:: -- --include-ignored --test-threads=1`).
-Trust that job — do not re-introduce a manual local embedder verify (a bare
-`--ignored` nexum run); the CI job runs the ignored tests for you.
+coverage runs in forgectl CI: `scripts/ci-gates.sh ci` runs
+`ci/nexum-db-tests.sh`, which executes `cargo test -p nexum -- --include-ignored`
+against a pgvector database with the governed weights. That covers what the
+retired GitHub Actions job (nexum embedder coverage) ran with
+`cargo test -p nexum --test integration -- --include-ignored` and the `embed.rs`
+governed-dimension tests. Trust that gate — do not re-introduce a manual local
+embedder verify (a bare `--ignored` nexum run); CI runs the ignored tests for
+you.
 
 ---
 
@@ -337,9 +337,9 @@ endpoint/model and `OPENCODE_ZEN_API_KEY`. `crates/sf-eval` is the Tier-2 live
 runner: pure turn counting from a `gardening_cursor` sequence, project-graph +
 compiling-candidate graders, and `result.json` emission with `turns_to_acceptable`
 
-- per-rung pass/fail. `.github/workflows/eval-todo-app.yml` (heavy class:
-  schedule + dispatch, no PR gate) runs the todo-app scenario against Big Pickle
-  via Zen and uploads `result.json`.
+- per-rung pass/fail. The GitHub Actions workflow that ran the todo-app
+  scenario against Big Pickle is retired (`monorepo-remove-gh-actions`). Run it
+  by hand (`evals/README.md`, "Running an eval by hand").
 
 Files:
 
@@ -348,7 +348,6 @@ Files:
   `LoopConfig.llm_provider`, provider-aware `from_env` defaults.
 - `crates/sf-serve/src/agent.rs` — `StudioProvider` mirror (no dep cycle).
 - `crates/sf-eval/{runner,graders,result}.rs` + `src/main.rs` (`sf-eval run`).
-- `.github/workflows/eval-todo-app.yml`.
 - `docs/runtime-agent-selection.md` — model is `opencode/big-pickle`, NOT
   the retired `opencode/minimax-m2.5-free`.
 
@@ -358,8 +357,6 @@ Verify:
 cargo test -p sf-loop -- openai_compatible_request_uses_bearer_auth_and_parses_choices provider_defaults_to_anthropic
 cargo test -p sf-eval -- live_runner_emits_result_json_with_turns
 cargo clippy -p sf-loop -p sf-serve -p sf-eval --all-targets -- -D warnings
-test -f .github/workflows/eval-todo-app.yml
-~/.agents/scripts/auto/ci-taxonomy-lint.sh .github/workflows/eval-todo-app.yml
 ```
 
 ## Per-object hash-algorithm `algo` column on `sharp.objects` (issue #725)
