@@ -123,6 +123,7 @@ fn only_the_paired_browser_with_a_proven_key_opens_the_billing_page() {
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap();
     db.batch_execute(&format!(
@@ -353,6 +354,7 @@ fn every_agent_in_a_tenant_opens_the_tenants_one_billing_page() {
         password: Redacted::new(pg.password.clone()),
         database: DB.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
     .unwrap();
     let tenant = db

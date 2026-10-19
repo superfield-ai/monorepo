@@ -23,6 +23,7 @@ fn conn_as(
         password: Redacted::new(password.to_string()),
         database: database.into(),
         timeout: Some(melt_runtime::testpg::CLIENT_TIMEOUT),
+        statement_timeout: None,
     })
 }
 
