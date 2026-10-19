@@ -106,6 +106,12 @@ fn a_confined_job_runs_as_the_workspace_owner_never_as_root() {
         return;
     }
     let dir = owned_scratch("identity");
+    // As root the scratch dir is root-owned, and a root-owned workspace maps
+    // the job to uid 0 by design. Hand it to `nobody` so the test checks the
+    // never-root rule rather than the workspace owner's uid.
+    if owner_of_path(&dir).unwrap().0 == 0 {
+        std::os::unix::fs::chown(&dir, Some(65534), Some(65534)).unwrap();
+    }
     let (owner, _) = owner_of_path(&dir).unwrap();
     let cfg = SandboxConfig {
         image: "busybox:1.36".into(),
