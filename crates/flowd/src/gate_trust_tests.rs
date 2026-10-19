@@ -133,6 +133,33 @@ fn trust(retired_at: u64, policy: bool) -> TrustConfig {
 fn merge_refusal(name: &str, created_at: u64, trust: TrustConfig) -> Option<String> {
     let log_root = scratch(name);
     let head = "1111111111111111111111111111111111111111";
+    // The trunk the gate reads its CI hash from: one commit, no `.forgectl.yaml`.
+    let trunk = log_root.join("trunk");
+    std::fs::create_dir_all(&trunk).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&trunk)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t.t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "trunk",
+    ]);
+    let trunk_sha = git(&["rev-parse", "HEAD"]);
+    let default_hash = forge_core::config::ci_cost_workflow_hash_of(None).unwrap();
     crate::ledger::append(
         &log_root,
         &crate::ledger::RunLedgerLine {
@@ -141,7 +168,7 @@ fn merge_refusal(name: &str, created_at: u64, trust: TrustConfig) -> Option<Stri
             uid: 1000,
             project: "ctl".to_string(),
             sha: head.to_string(),
-            workflow_hash: "hash1".to_string(),
+            workflow_hash: default_hash.clone(),
             step_id: "ci".to_string(),
             exit_code: Some(0),
             duration_ms: 1,
@@ -177,12 +204,12 @@ fn merge_refusal(name: &str, created_at: u64, trust: TrustConfig) -> Option<Stri
         command: "merge-feature".to_string(),
         project: "ctl".to_string(),
         feature_id: "f1".to_string(),
-        repo: "/nonexistent/caller".to_string(),
+        repo: trunk.display().to_string(),
         args: serde_json::json!({
             "head_sha": head,
             "branch": "feature/f1",
-            "workflow_hash": "hash1",
-            "expected_trunk_sha": "",
+            "workflow_hash": default_hash,
+            "expected_trunk_sha": trunk_sha,
             "trunk": "main",
             "receipt": serde_json::to_value(&rcpt).unwrap(),
         }),
