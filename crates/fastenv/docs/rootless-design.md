@@ -1,9 +1,8 @@
 # fastenv rootless design: evidence
 
-Status: spike evidence only. This document does not choose an isolation
-option. The choice (a confinement tier, a namespace tier, or an admin grant)
-belongs to `fastenv-redesign-architecture` and is recorded in
-[prd.md](prd.md) section 0 when the owner decides it. The results below prove
+Status: spike evidence only. The isolation choice is decided: option (c),
+the fastenv host grant (OD-5, 19 October 2026, [prd.md](prd.md) section 0).
+[redesign-architecture.md](redesign-architecture.md) builds on this evidence. The results below prove
 which primitives work on this host. They do not prove a security boundary.
 Per [prd.md](prd.md) N-7, no boundary claim is made here.
 

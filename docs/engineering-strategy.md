@@ -476,7 +476,7 @@ Owner: `ctl` and `fastenv`.
 
 1. `flowd` v2 served for real: signed receipts, protected conditional push, separate uid install. Platform's own CI moves onto it first.
 2. FastEnv resumes from the monorepo crate, which is now the only copy. Settle OD-1 to OD-4, replace the placeholder eBPF program, and expose `fork`, `exec`, `diff`, `du` behind a service seam Platform can call.
-   Owner decision 14 October 2026: FastEnv is always rootless. Docker and FastEnv are mutually exclusive CI isolation backends. A project uses exactly one, naming both is a config error, and the run record names the one used. Docker is the CI focus now. FastEnv is redesigned, not patched, so the `fastenv-design` group comes before any implementation. The isolation-strength choice is still open and belongs to `fastenv-redesign-architecture`.
+   Owner decision 14 October 2026: FastEnv is always rootless. Docker and FastEnv are mutually exclusive CI isolation backends. A project uses exactly one, naming both is a config error, and the run record names the one used. Docker is the CI focus now. FastEnv is redesigned, not patched, so the `fastenv-design` group comes before any implementation. Owner decision 19 October 2026 (OD-5): the isolation strength is an admin grant given once by an operator per host, the fastenv host grant. Confinement alone was rejected. It is the fastenv backend's one admin dependency, as the docker daemon is docker's, under blueprint ARCH-P-006. A host without the grant is refused by name. `crates/fastenv/docs/prd.md` section 0 records it.
 3. Platform service requests with stable IDs, SHA pinning, and idempotent retries.
 
 Exit: a green result bound to SHA and workflow digest. An isolated task that completes, expires, and cannot reach another project.
