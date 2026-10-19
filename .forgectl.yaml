@@ -43,6 +43,13 @@ ci:
   # API proxy as an unprivileged uid. No root-equivalent nested_containers grant.
   sandbox: [docker]
   capabilities: ['network', 'docker_api']
+  # `ci-local-oci-registry`: the node registry images testpg and testmail pull through FORGE_OCI_REGISTRY, by the
+  # names this node's flowd config gives them under oci_registry.images (ctl's docs/technical/ci-node-oci-registry.md).
+  # A node that lacks one refuses the run by name. The pins live in melt-runtime src/testpg.rs and src/testmail.rs.
+  oci_registry:
+    images:
+      - 'postgres:16'
+      - 'greenmail/standalone:2.1.3'
   cache:
     - name: cargo-registry
       paths:
