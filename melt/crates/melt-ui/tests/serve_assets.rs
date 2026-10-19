@@ -11,7 +11,7 @@ const WASM: &[u8] = b"\0asm\x01\0\0\0";
 const GLUE: &[u8] = b"export default async function init(url) { await WebAssembly.instantiateStreaming(fetch(url)); }";
 
 async fn start() -> (String, oneshot::Sender<()>, Assets) {
-    let assets = || Assets::new("Cockpit <test>", "wham", GLUE, WASM);
+    let assets = || Assets::new("Sample app <test>", "wham", GLUE, WASM);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -39,7 +39,7 @@ async fn host_page_and_assets_have_correct_types_and_cache_headers() {
     let html = String::from_utf8(res.bytes(1 << 20).await.unwrap().to_vec()).unwrap();
     assert!(html.contains(assets.glue_path()), "{html}");
     assert!(html.contains(assets.wasm_path()), "{html}");
-    assert!(html.contains("Cockpit &lt;test&gt;"));
+    assert!(html.contains("Sample app &lt;test&gt;"));
 
     let immutable = "public, max-age=31536000, immutable";
     for (path, ctype, body) in [

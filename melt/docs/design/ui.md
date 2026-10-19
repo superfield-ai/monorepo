@@ -41,7 +41,7 @@ A view has exactly one primary action. `validate_primary_action` in `melt-ui` re
 
 ## Version rule
 
-Row and list item ids are a breaking change, so the wire version is 2. Rows were arrays of strings and items were strings. A version 1 reader cannot read the object shape, and a version 2 reader refuses the string shape. The cockpit demo consumes version 1 at melt-ui 885ac76 and must move to `Row` and `ListItem`.
+Row and list item ids are a breaking change, so the wire version is 2. Rows were arrays of strings and items were strings. A version 1 reader cannot read the object shape, and a version 2 reader refuses the string shape. A consumer built against melt-ui 885ac76 reads version 1 and must move to `Row` and `ListItem`.
 
 The wire version stays unchanged for changes a version 1 reader of this crate's history can still read. Adding the `tabs` and `status` kinds and the field `kind` is additive. Adding `primary` on `action_button` is also additive. Every earlier message stays valid because `kind` defaults to `text` and `primary` defaults to false. A reader that predates these kinds refuses them as unknown, which is the rule above. A change to the meaning of an existing field, or removing one, bumps the version.
 
