@@ -1,6 +1,6 @@
 [package]
 name = "forge-eval"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 
 # Matched-corpus evaluation tooling: a typed corpus manifest, a resumable
