@@ -59,6 +59,44 @@ pub(crate) fn live_trunk_oid(repo: &str, push: &PushConfig, trunk: &str) -> Opti
     forge_git::parse_ls_remote(&listed, &dest_ref)
 }
 
+/// The refusal `merge-feature` gives when trunk moved off `expected_trunk_sha`
+/// before the gate ran, or `None` when trunk still holds it or cannot be read.
+/// This runs before any hash is computed, so a trunk sha the caller's repo
+/// does not hold is never read for config (`gate-hash-from-trunk-config`).
+pub(crate) fn moved_trunk_reason(
+    repo: &str,
+    push: &PushConfig,
+    trunk: &str,
+    expected_trunk_sha: &str,
+    head_sha: &str,
+) -> Option<String> {
+    let live = live_trunk_oid(repo, push, trunk)?;
+    (live != expected_trunk_sha).then(|| {
+        format!(
+            "trunk on {}/{trunk} moved to {live} since {expected_trunk_sha}, the sha \
+             {head_sha} was tested against; candidate rebuild and {} (nothing was pushed)",
+            push.remote,
+            forge_git::RETEST_REQUIRED_MARKER
+        )
+    })
+}
+
+/// The refusal for a request whose hash is not the one trunk's config computes.
+/// It names both hashes, so the caller can see which config each one came from.
+pub(crate) fn hash_mismatch_reason(
+    requested_hash: &str,
+    workflow_hash: &str,
+    trunk_source: &str,
+    feature_id: &str,
+) -> String {
+    format!(
+        "merge-feature sent workflow hash {requested_hash}, but {trunk_source} computes \
+         {workflow_hash}. The branch's CI config differs from trunk's, so a run recorded \
+         under {requested_hash} cannot gate this merge. Commit the CI config to trunk and \
+         run `forgectl sync-all {feature_id}` from the checkout that will merge."
+    )
+}
+
 /// The CI workflow hash `merge-feature` must match: the one the
 /// `.forgectl.yaml` at `trunk_sha` computes, read from the caller's `repo`
 /// (`gate-hash-from-trunk-config`). A hash the request supplies is only an
