@@ -291,9 +291,12 @@ committed file keep naming an image that can move.
 A project that declares neither key and still asks for privilege
 (`nested_containers` in any capability list, or a privileged
 `ci.docker_args` value) gets a warning on stderr at every config load. The
-warning names ARCH-P-006 and says the refusal becomes unconditional when
-feature `ci-docker-test-lane` lands. No date is set, so none is named.
-ctl's own `.forgectl.yaml` warns until that feature moves it.
+warning names ARCH-P-006 and states the rule as it stands: the refusal
+applies only to a project that declares `ci.sandbox` or `ci.require`. It
+names no feature or date as a future trigger, because such a name goes
+stale the day that feature merges (`ci-sandbox-warning-trigger-current`).
+ctl's own `.forgectl.yaml` warns until it declares `ci.sandbox` and drops
+`nested_containers`.
 
 ## Decisions
 
@@ -306,7 +309,9 @@ Decided on 2026-10-14:
 3. A read-only root plus a writable scratch tmpfs is the default.
 4. "Pinned toolchain per run" became "CI image pinned by digest", built as
    a refusal (above).
-5. The refusal is opt-in until `ci-docker-test-lane`, and loud meanwhile.
+5. The refusal is opt-in, and loud meanwhile. `ci-docker-test-lane` merged
+   without making it unconditional, so it stays opt-in until a feature
+   declares ctl's own CI.
 
 ## Prefetch, then a network-less job
 

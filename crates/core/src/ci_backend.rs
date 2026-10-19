@@ -178,12 +178,12 @@ pub fn validate_ci(
     Ok(())
 }
 
-/// The feature that makes the privilege refusal unconditional.
-pub const UNCONDITIONAL_FEATURE: &str = "ci-docker-test-lane";
-
 /// The load-time warning for a project that asks for privilege without
-/// declaring `ci.sandbox`/`ci.require`: the refusal is opt-in for now, so
-/// the request still runs, loudly. `None` when nothing privileged is asked.
+/// declaring `ci.sandbox`/`ci.require`: the refusal applies only to a
+/// declared project, so the request still runs, loudly. It states that rule
+/// as it stands and names no future trigger, since a named feature outlives
+/// its merge (`ci-sandbox-warning-trigger-current`). `None` when nothing
+/// privileged is asked.
 pub fn undeclared_privilege_warning<'a>(
     file: &str,
     capability_lists: impl IntoIterator<Item = &'a [String]>,
@@ -195,9 +195,9 @@ pub fn undeclared_privilege_warning<'a>(
         .or_else(|| refuse_privileged_args(docker_args).err())?;
     Some(format!(
         "warning: {file} asks for CI privilege without declaring ci.sandbox, which blueprint \
-         ARCH-P-006 forbids: {why} It still runs today because the refusal is opt-in. It \
-         becomes unconditional when feature {UNCONDITIONAL_FEATURE} lands. Declare \
-         `ci.sandbox: [docker]` and drop the privilege to clear this warning."
+         ARCH-P-006 forbids: {why} It still runs because this refusal applies only to a \
+         project that declares ci.sandbox or ci.require. Declare `ci.sandbox: [docker]` and \
+         drop the privilege to clear this warning."
     ))
 }
 
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn the_undeclared_warning_names_the_rule_and_the_feature_not_a_date() {
+    fn the_undeclared_warning_states_the_current_rule_not_a_trigger() {
         let w = undeclared_privilege_warning(
             ".forgectl.yaml",
             [s(&["network", "nested_containers"]).as_slice()],
@@ -375,7 +375,12 @@ mod tests {
         )
         .expect("nested_containers warns");
         assert!(w.contains("ARCH-P-006"), "{w}");
-        assert!(w.contains("feature ci-docker-test-lane"), "{w}");
+        assert!(
+            w.contains("applies only to a project that declares ci.sandbox or ci.require"),
+            "{w}"
+        );
+        assert!(!w.contains("feature "), "no future trigger is named: {w}");
+        assert!(!w.contains("lands"), "no future trigger is named: {w}");
         assert!(!w.contains("202"), "no date is set, so none is named: {w}");
         assert!(undeclared_privilege_warning(
             "f",
