@@ -1406,6 +1406,8 @@ mod egress_wiring_tests;
 #[cfg(test)]
 mod empty_sha_tests;
 #[cfg(test)]
+mod granted_capability_tests;
+#[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]
 mod oci_registry_tests;
