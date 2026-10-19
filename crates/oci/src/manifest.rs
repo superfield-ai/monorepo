@@ -33,6 +33,10 @@ pub struct Child {
     pub digest: Digest,
     /// `os/architecture[/variant]`, when the index says.
     pub platform: Option<String>,
+    /// For a docker attestation manifest, the platform manifest it describes
+    /// (`vnd.docker.reference.digest`). docker's containerd image store
+    /// fetches it along with that manifest.
+    pub attests: Option<Digest>,
 }
 
 impl Manifest {
@@ -62,9 +66,19 @@ impl Manifest {
                         }
                         s
                     });
+                    let annotation = |k: &str| {
+                        item.get("annotations")
+                            .and_then(|a| a.get(k))
+                            .and_then(|x| x.as_str())
+                    };
+                    let attests = (annotation("vnd.docker.reference.type")
+                        == Some("attestation-manifest"))
+                    .then(|| annotation("vnd.docker.reference.digest").and_then(Digest::parse))
+                    .flatten();
                     Ok(Child {
                         digest: digest_at(item)?,
                         platform,
+                        attests,
                     })
                 })
                 .collect::<Result<_, String>>()?;
@@ -122,6 +136,28 @@ pub(crate) mod fixtures {
         let manifests: Vec<_> = children
             .iter()
             .map(|(d, os, arch)| serde_json::json!({"mediaType": OCI_MANIFEST, "digest": d.as_str(), "size": 1, "platform": {"os": os, "architecture": arch}}))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": manifests,
+        }))
+        .unwrap()
+    }
+
+    /// An index naming one platform child and one docker attestation
+    /// manifest per `(digest, os, arch, attestation)`.
+    pub fn index_with_attestations(children: &[(&Digest, &str, &str, &Digest)]) -> Vec<u8> {
+        let manifests: Vec<_> = children
+            .iter()
+            .flat_map(|(d, os, arch, att)| {
+                [
+                    serde_json::json!({"mediaType": OCI_MANIFEST, "digest": d.as_str(), "size": 1, "platform": {"os": os, "architecture": arch}}),
+                    serde_json::json!({"mediaType": OCI_MANIFEST, "digest": att.as_str(), "size": 1,
+                        "platform": {"os": "unknown", "architecture": "unknown"},
+                        "annotations": {"vnd.docker.reference.digest": d.as_str(), "vnd.docker.reference.type": "attestation-manifest"}}),
+                ]
+            })
             .collect();
         serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,

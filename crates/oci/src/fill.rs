@@ -94,9 +94,10 @@ pub fn fill(store: &Store, pin: &Upstream, platform: &str) -> Result<Filled, Str
         };
         match Manifest::parse(&bytes)? {
             Manifest::Index { children, .. } => {
-                let mine: Vec<_> = children
-                    .into_iter()
+                let mine: Vec<Digest> = children
+                    .iter()
                     .filter(|c| c.platform.as_deref() == Some(platform))
+                    .map(|c| c.digest.clone())
                     .collect();
                 if mine.is_empty() {
                     return Err(format!(
@@ -104,7 +105,16 @@ pub fn fill(store: &Store, pin: &Upstream, platform: &str) -> Result<Filled, Str
                         pin.repository
                     ));
                 }
-                manifests.extend(mine.into_iter().map(|c| c.digest));
+                // docker's containerd image store pulls a platform
+                // manifest's attestation with it, and fails the pull on a
+                // 404: stock the attestations of the chosen manifests only.
+                let attestations = children
+                    .iter()
+                    .filter(|c| c.attests.as_ref().is_some_and(|a| mine.contains(a)))
+                    .map(|c| c.digest.clone())
+                    .collect::<Vec<_>>();
+                manifests.extend(mine);
+                manifests.extend(attestations);
             }
             Manifest::Image { blobs, .. } => {
                 for b in blobs {
@@ -310,6 +320,57 @@ mod tests {
         assert_eq!(again.fetched, 0, "{again:?}");
         let _ = std::fs::remove_dir_all(&local);
         let _ = std::fs::remove_dir_all(&up.upstream_root);
+    }
+
+    /// `oci-fill-attestation-manifests`: docker's containerd store pulls the
+    /// attestation of the platform manifest it picks, so the fill stocks that
+    /// attestation and its blobs, and no other platform's.
+    #[test]
+    fn a_platform_manifest_brings_its_own_attestation_and_no_other() {
+        let root = std::env::temp_dir().join(format!("forge-oci-up-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let up = Store::new(&root);
+        let put = |bytes: &[u8]| {
+            let d = Digest::of(bytes);
+            up.put_verified(&d, bytes).unwrap();
+            d
+        };
+        let config = put(b"config");
+        let amd = put(&fixtures::image(&config, &[&put(b"amd layer")]));
+        let arm = put(&fixtures::image(&config, &[&put(b"arm layer")]));
+        let amd_statement = put(b"amd in-toto statement");
+        let amd_att = put(&fixtures::image(&config, &[&amd_statement]));
+        let arm_statement = put(b"arm in-toto statement");
+        let arm_att = put(&fixtures::image(&config, &[&arm_statement]));
+        let index = put(&fixtures::index_with_attestations(&[
+            (&amd, "linux", "amd64", &amd_att),
+            (&arm, "linux", "arm64", &arm_att),
+        ]));
+        let access = Access::compute(
+            &up,
+            &[Pin {
+                repository: "library/postgres".into(),
+                digest: index.clone(),
+            }],
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || serve(listener, Arc::new(Registry { store: up, access })));
+
+        let local = std::env::temp_dir().join(format!("forge-oci-fill-att-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&local);
+        let store = Store::new(&local);
+        let pin = Upstream::parse(&format!("{base}/library/postgres@{index}")).unwrap();
+        fill(&store, &pin, "linux/amd64").unwrap();
+        assert!(store.has(&amd_att), "the amd64 attestation is stocked");
+        assert!(store.has(&amd_statement), "with its blobs");
+        assert!(
+            !store.has(&arm_att),
+            "another platform's attestation is not"
+        );
+        assert!(!store.has(&arm_statement));
+        let _ = std::fs::remove_dir_all(&local);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Defeat run: an upstream serving the wrong bytes for a digest stocks
