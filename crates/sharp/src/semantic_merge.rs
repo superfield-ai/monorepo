@@ -7,9 +7,12 @@
 //! the other edits it) and resolve it correctly rather than producing a
 //! textual conflict or — worse — a silently broken merge.
 //!
-//! After producing the candidate merged text, `cargo check` is run against the
-//! workspace.  Any merge whose output fails to compile is refused before it
-//! reaches storage.
+//! After producing the candidate merged text, `cargo check` is run in a
+//! scratch directory that holds the project tree plus the merged files, and
+//! the directory is deleted whether the check passes or fails
+//! (`docs/git-backed-design.md` §7). Nothing is written under
+//! `MergeOptions::workspace_root`. Any merge whose output fails to compile is
+//! refused before it reaches storage.
 //!
 //! # Algorithm
 //!
@@ -23,14 +26,27 @@
 //!    theirs) on the result.  If the rename-aware pass already resolved a
 //!    conflict, the textual merge will be clean for that symbol.
 //!
-//! 3. **Verification gate** — run `cargo check` on the workspace that
-//!    contains the merged files.  A non-zero exit means the merge is refused
-//!    with a [`SharpError::MergeRefused`] carrying the diagnostics.
+//! 3. **Verification gate** — run `cargo check` in a scratch directory that
+//!    holds the project tree with the merged files written over it.  A
+//!    non-zero exit means the merge is refused with a
+//!    [`SharpError::MergeRefused`] carrying the diagnostics.
+//!
+//! # The scratch directory
+//!
+//! `MergeOptions::workspace_root` names the project, never a place to write.
+//! When it lies inside a non-bare git repository with a born `HEAD`, the
+//! scratch is that `HEAD` tree extracted through [`crate::gitlib::checkout_tree`],
+//! and the project root inside it is `workspace_root`'s path relative to the
+//! work tree. Otherwise (a plain directory, such as a test fixture) the
+//! scratch is a copy of `workspace_root` without `.git` and `target`. The
+//! cargo build cache is `<git-dir>/sharp/gate-target`, the same cache
+//! `sharp land` uses, or `<workspace_root>/target` for a plain directory.
 //!
 //! §architecture.md — Sharp subsystem (Tier-1 Rust semantic merge)
 
-use crate::cargo_check::run_cargo_check;
+use crate::cargo_check::run_cargo_check_with_target;
 use crate::error::SharpError;
+use crate::gitlib;
 use crate::rust_analyzer_client::{RenameLocation, RustAnalyzerClient, RustAnalyzerClientOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -73,7 +89,8 @@ pub struct MergeResult {
 /// Options for [`semantic_merge_rust`].
 #[derive(Debug, Clone)]
 pub struct MergeOptions {
-    /// Absolute path to the Cargo workspace root.
+    /// Absolute path to the Cargo workspace root. It names the project whose
+    /// tree seeds the scratch directory; the merge never writes under it.
     pub workspace_root: PathBuf,
     /// Override path to `rust-analyzer`.  If `None`, the standard search
     /// (PATH → rustup) is used.
@@ -157,19 +174,24 @@ pub async fn semantic_merge_rust(
         }
     }
 
-    // Step 1: Rename detection via rust-analyzer.
-    let mut detected_renames: Vec<DetectedRename> = Vec::new();
-    let mut ra_client = start_ra_client(opts).await?;
+    // Step 0: the scratch directory (§7). It holds the project tree; the
+    // merged files are written over it and the gate runs in it. It is deleted
+    // on every exit from this function.
+    let scratch = Scratch::seed(&opts.workspace_root)?;
+    let root = scratch.root();
 
-    // rust-analyzer loaded the project rooted at `workspace_root`, so all LSP
-    // calls must use absolute on-disk paths. File paths here are relative to the
-    // tree root; resolve them against `workspace_root` (the merge later writes
-    // its output to the same `workspace_root.join(path)` locations). Returned
-    // reference locations are normalised back to relative paths so they match
-    // the relative keys used during merge.
-    let to_abs = |rel: &Path| opts.workspace_root.join(rel);
+    // Step 1: Rename detection via rust-analyzer, loaded on the scratch tree.
+    let mut detected_renames: Vec<DetectedRename> = Vec::new();
+    let mut ra_client = start_ra_client(opts, &root).await?;
+
+    // rust-analyzer loaded the project rooted at the scratch, so all LSP calls
+    // must use absolute on-disk paths. File paths here are relative to the
+    // tree root; resolve them against the scratch root. Returned reference
+    // locations are normalised back to relative paths so they match the
+    // relative keys used during merge.
+    let to_abs = |rel: &Path| root.join(rel);
     let to_rel = |abs: &Path| -> PathBuf {
-        abs.strip_prefix(&opts.workspace_root)
+        abs.strip_prefix(&root)
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| abs.to_path_buf())
     };
@@ -289,21 +311,32 @@ pub async fn semantic_merge_rust(
         merged_files.push(FileVersion { path, content });
     }
 
-    // Step 3: Write merged files to the workspace and run cargo check.
-    // We write to the workspace_root in-place so cargo check sees the result.
+    // Step 3: Write merged files into the scratch and run cargo check there.
+    // An absolute path is taken relative to `workspace_root` when it lies
+    // under it, so a caller naming on-disk files still gates in the scratch.
     for file in &merged_files {
-        let dest = if file.path.is_absolute() {
-            file.path.clone()
-        } else {
-            opts.workspace_root.join(&file.path)
-        };
+        let rel = file
+            .path
+            .strip_prefix(&opts.workspace_root)
+            .unwrap_or(&file.path);
+        if rel.is_absolute() {
+            return Err(SharpError::Usage(format!(
+                "merged file {} is outside the workspace {}",
+                file.path.display(),
+                opts.workspace_root.display()
+            )));
+        }
+        let dest = root.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&dest, &file.content)?;
     }
 
-    let check = run_cargo_check(&opts.workspace_root).await?;
+    // The merged files can include the manifest, which replaces the isolated one.
+    scratch.isolate()?;
+    let check = run_cargo_check_with_target(&root, Some(&scratch.target)).await?;
+    drop(scratch);
     if !check.success {
         return Err(SharpError::MergeRefused {
             diagnostics: check.format_errors(),
@@ -316,12 +349,160 @@ pub async fn semantic_merge_rust(
     })
 }
 
+// ── The scratch directory (§7) ────────────────────────────────────────────────
+
+/// A scratch directory holding the project tree, deleted on drop.
+struct Scratch {
+    dir: tempfile::TempDir,
+    /// The project root inside `dir`: `dir` itself for a plain directory, or
+    /// the workspace's path relative to the work tree for a repository.
+    rel: PathBuf,
+    /// The persistent cargo build cache the gate uses.
+    target: PathBuf,
+}
+
+impl Scratch {
+    /// Seed a scratch from `workspace_root`: the repository's `HEAD` tree
+    /// through the library when there is one, else a copy of the directory.
+    fn seed(workspace_root: &Path) -> Result<Self, SharpError> {
+        let workspace_root = std::path::absolute(workspace_root)?;
+        if let Some((repo, rel)) = repository_of(&workspace_root) {
+            if let Ok(tree) = gitlib::resolve_tree(&repo, "HEAD") {
+                let dir = tempfile::Builder::new().prefix("sharp-merge-").tempdir()?;
+                let target = std::path::absolute(repo.sharp_dir().join("gate-target"))?;
+                if let Err(e) = gitlib::checkout_tree(&repo, tree, dir.path()) {
+                    remove_scratch(dir);
+                    return Err(e);
+                }
+                let scratch = Self { dir, rel, target };
+                // A directory under the work tree that `HEAD` does not hold (an untracked project, or a scratch
+                // under a `TMPDIR` inside the repository) has no manifest in that tree. Copy it instead.
+                if scratch.root().join("Cargo.toml").is_file() {
+                    scratch.isolate()?;
+                    return Ok(scratch);
+                }
+                drop(scratch);
+                return Self::seed_copy(&workspace_root);
+            }
+        }
+        Self::seed_copy(&workspace_root)
+    }
+
+    /// Seed a scratch as a copy of the plain directory `workspace_root`.
+    fn seed_copy(workspace_root: &Path) -> Result<Self, SharpError> {
+        let dir = tempfile::Builder::new().prefix("sharp-merge-").tempdir()?;
+        if let Err(e) = copy_project(workspace_root, dir.path()) {
+            remove_scratch(dir);
+            return Err(e.into());
+        }
+        let scratch = Self {
+            dir,
+            rel: PathBuf::new(),
+            target: workspace_root.join("target"),
+        };
+        scratch.isolate()?;
+        Ok(scratch)
+    }
+
+    /// Give the project in the scratch its own empty `[workspace]` table when no manifest from the project up to
+    /// the scratch root declares one. The scratch lives under `TMPDIR`, which can sit inside another cargo
+    /// workspace (flowd's job `TMPDIR` is `<workspace>/.forge-tmp`). Without the table, cargo and rust-analyzer
+    /// find that outer workspace and refuse the crate ("current package believes it's in a workspace when it's
+    /// not"). The edit stays in the scratch. Nothing is written back to `workspace_root`.
+    fn isolate(&self) -> Result<(), SharpError> {
+        let root = self.root();
+        let manifest = root.join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            return Ok(());
+        };
+        if !declares(&text, "package") {
+            return Ok(());
+        }
+        let mut dir = Some(root.as_path());
+        while let Some(d) = dir {
+            if let Ok(t) = std::fs::read_to_string(d.join("Cargo.toml")) {
+                if declares(&t, "workspace") {
+                    return Ok(());
+                }
+            }
+            if d == self.dir.path() {
+                break;
+            }
+            dir = d.parent();
+        }
+        let mut text = text;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("\n[workspace]\n");
+        std::fs::write(&manifest, text)?;
+        Ok(())
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().join(&self.rel)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        crate::land::make_writable(self.dir.path());
+    }
+}
+
+/// Whether the manifest `text` has a `[table]` header or a `[table.sub]` header.
+fn declares(text: &str, table: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim();
+        l == format!("[{table}]") || l.starts_with(&format!("[{table}."))
+    })
+}
+
+/// Delete a scratch whose seeding failed, making a half-written tree
+/// writable first so nothing is left behind.
+fn remove_scratch(dir: tempfile::TempDir) {
+    crate::land::make_writable(dir.path());
+    let _ = dir.close();
+}
+
+/// The non-bare repository whose work tree contains `workspace_root`, with
+/// the workspace's path relative to that work tree.
+fn repository_of(workspace_root: &Path) -> Option<(gitlib::Repo, PathBuf)> {
+    let repo = gitlib::discover(workspace_root).ok()?;
+    let work = std::path::absolute(gitlib::work_dir(&repo)?).ok()?;
+    let rel = workspace_root.strip_prefix(&work).ok()?.to_path_buf();
+    Some((repo, rel))
+}
+
+/// Copy a plain project directory into `dest`, skipping `.git` and `target`.
+fn copy_project(src: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        let to = dest.join(&name);
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_project(&entry.path(), &to)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-async fn start_ra_client(opts: &MergeOptions) -> Result<RustAnalyzerClient, SharpError> {
+async fn start_ra_client(
+    opts: &MergeOptions,
+    root: &Path,
+) -> Result<RustAnalyzerClient, SharpError> {
     let mut client = RustAnalyzerClient::new(RustAnalyzerClientOptions {
         rust_analyzer_path: opts.rust_analyzer_path.clone(),
-        workspace_root: opts.workspace_root.clone(),
+        workspace_root: root.to_path_buf(),
         timeout_ms: opts.ra_timeout_ms,
     })?;
     client.start().await?;

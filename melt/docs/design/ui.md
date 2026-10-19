@@ -29,6 +29,8 @@ Each node names its kind in the `kind` field. Containers hold `children`.
 | `tabs` | `id`, `tabs` (labels), `selected` (index) |
 | `status` | `tone` (`neutral`, `info`, `success`, `warning`, `error`), `text` |
 
+A view has exactly one primary action. `validate_primary_action` in `melt-ui` refuses a tree with none or with more than one `action_button` whose `primary` is true. The server runs it before it sends a screen. Reading a message does not run it, since a fragment may carry no primary action. Adding `primary` keeps wire version 1, because an absent `primary` reads as false and every earlier message stays valid.
+
 A field `kind` is an object with a `type`: `{"type":"text"}`, `{"type":"select","options":[...]}` or `{"type":"date"}`. An absent `kind` means `text`, and a text kind is not written. A date value is `YYYY-MM-DD` or empty. A select value is empty or one of its options. A reader refuses an unknown field type, a select with no options or a value outside them, and a tabs node whose `selected` is not a tab.
 
 Every table row and every list item carries a stable `id`. The id names the row or item whatever the sort, filter, or display order, so a client opens a case by id. A reader refuses a row or item without an id, with an empty id, or with an id repeated inside its table or list. The old shapes (`rows` as arrays of strings, `items` as strings) are refused.

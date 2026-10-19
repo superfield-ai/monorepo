@@ -3,7 +3,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use ui_core::text::TextBuffer;
 use ui_core::theme::Theme;
-use ui_core::ui::Ui;
+use ui_core::ui::{sort_order, SortDirection, SortKey, TableColumn, TableModel, TableState, Ui};
 
 fn bench_build_form(c: &mut Criterion) {
     let mut group = c.benchmark_group("ui_build_form");
@@ -75,10 +75,53 @@ fn bench_hash_id_standalone(c: &mut Criterion) {
     });
 }
 
+fn queue_table() -> TableModel {
+    TableModel {
+        columns: vec![
+            TableColumn::new("group", "Priority group", true),
+            TableColumn::new("age", "Age", true),
+            TableColumn::new("transaction", "Transaction", true),
+        ],
+        rows: (0..1000usize)
+            .map(|i| {
+                vec![
+                    format!("{}", 1 + (i * 7) % 4),
+                    format!("{} days (overdue_age_days)", (i * 13) % 40),
+                    format!("PO-{}-{}", 1000 + (i * 31) % 400, 1 + i % 3),
+                ]
+            })
+            .collect(),
+    }
+}
+
+fn bench_table_1000(c: &mut Criterion) {
+    let model = queue_table();
+    let keys = vec![
+        SortKey::new("group", SortDirection::Ascending),
+        SortKey::new("age", SortDirection::Descending),
+        SortKey::new("transaction", SortDirection::Ascending),
+    ];
+    c.bench_function("table_sort_1000_rows_3_keys", |b| {
+        b.iter(|| sort_order(&model, &keys));
+    });
+    c.bench_function("table_frame_1000_rows", |b| {
+        let mut state = TableState::new();
+        state.sort = keys.clone();
+        state.reorder(&model);
+        let mut ui = Ui::new(800.0, 600.0, Theme::default_light());
+        b.iter(|| {
+            ui.begin_frame(Vec::new(), 800.0, 600.0, 1.0, 0.0);
+            ui.table("queue", &model, &mut state, 400.0);
+            ui.end_frame()
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_build_form,
     bench_id_stack,
-    bench_hash_id_standalone
+    bench_hash_id_standalone,
+    bench_table_1000
 );
 criterion_main!(benches);

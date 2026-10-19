@@ -232,6 +232,15 @@ fn readers_refuse_other_versions_and_unknown_kinds() {
     ));
 }
 
+#[test]
+fn readers_refuse_unknown_fields() {
+    let extra_field = "{\"version\":2,\"root\":{\"kind\":\"banner\",\"tone\":\"info\",\"text\":\"hi\",\"extra\":true}}";
+    assert!(matches!(
+        WireMessage::from_json(extra_field),
+        Err(WireError::Malformed(_))
+    ));
+}
+
 fn refused(root: &str) {
     let text = format!("{{\"version\":2,\"root\":{root}}}");
     assert!(
@@ -252,6 +261,12 @@ fn malformed_new_shapes_are_refused() {
         "{\"id\":\"a\",\"label\":\"A\",\"kind\":{\"type\":\"select\",\"options\":[]}}",
     ));
     refused(&form("{\"id\":\"a\",\"label\":\"A\",\"value\":\"x\",\"kind\":{\"type\":\"select\",\"options\":[\"y\"]}}"));
+    refused(&form(
+        "{\"id\":\"a\",\"label\":\"A\",\"value\":\"13/10/2026\",\"kind\":{\"type\":\"date\"}}",
+    ));
+    refused(&form(
+        "{\"id\":\"a\",\"label\":\"A\",\"kind\":{\"type\":\"select\",\"options\":[\"y\"],\"extra\":1}}",
+    ));
     refused("{\"kind\":\"tabs\",\"id\":\"t\",\"tabs\":[\"a\"],\"selected\":1}");
     refused("{\"kind\":\"status\",\"tone\":\"loud\",\"text\":\"x\"}");
 }

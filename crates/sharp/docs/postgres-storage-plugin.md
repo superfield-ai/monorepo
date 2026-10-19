@@ -1,5 +1,7 @@
 # The PostgreSQL Storage Plugin
 
+> **Superseded, owner decision 2026-10-14.** Sharp no longer stores code in Postgres. The design of record is [`git-backed-design.md`](./git-backed-design.md), and the schema below is retired history. Postgres appears in Sharp now only as the preferred backend of the organisation workspace, with its own small schema in [`workspace-backend.md`](./workspace-backend.md) §5.
+
 > **Scope — one swappable substrate's implementation, not the product spec.**
 > This document describes the concrete schema Sharp's **v1 PostgreSQL storage
 > plugin** uses to realize the data model specified in [`whitepaper.md`](./whitepaper.md)

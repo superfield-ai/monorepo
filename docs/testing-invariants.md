@@ -40,16 +40,14 @@ that makes "no tests collected" red:
 - Python: `pytest --strict-markers` and fail on `collected 0 items`
 - Go: `go test ./...` over packages that actually contain `_test.go`
 
-> **Current state (TS):** the vitest jobs
-> (`.github/workflows/test-unit.yml`, `test-integration.yml`) do **not** pass
-> `--passWithNoTests=false` explicitly; they rely on vitest's default, which
-> already fails a run that collects zero test files. The flag above documents
-> the intended guarantee, not a currently-passed argument.
+> **Current state (TS):** no CI gate runs a vitest suite. The flag above
+> documents the intended guarantee.
 
-The coverage-delta gate (`scripts/check-coverage-delta.sh`) enforces this for
-each **Rust crate**: touching a `crates/<dir>` path requires >0 of that crate's
-tests to run. It maps only `crates/*` paths to Cargo packages; TS `packages/*`,
-docs, and workflow changes are not gated by this script.
+forgectl enforces this for a whole CI run: `.forgectl.yaml` sets
+`ci.require_test_evidence`, so a run whose report executed no test fails. No
+gate checks it per crate. The per-crate coverage-delta gate ran only in the
+retired GitHub Actions workflow `rust.yml` and was removed with it
+(`monorepo-remove-gh-actions`).
 
 ## 3. Runtime behaviour needs an executed-in-CI assertion
 
@@ -64,7 +62,7 @@ If a repo has Rust (or Go, or any compiled/tested language), a
 **test-executing** job for that language must run in CI — not just a
 build/compile job. "Compiles but never runs tests" is a coverage hole.
 `coverage-truth.toml` and `scripts/check-coverage-truth.sh` enforce this seam by
-mapping each unit to the workflow that executes its tests. GitHub branch
+mapping each unit to the forgectl CI gate that executes its tests. GitHub branch
 protection is not part of the contract, because GitHub is a backup mirror.
 
 ## The decisive question

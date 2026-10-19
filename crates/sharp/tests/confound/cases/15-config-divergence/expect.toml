@@ -1,0 +1,4 @@
+git = "conflict"
+sharp = "dilemma"
+check = 'test "$(grep -c "^max_retries = [0-9]*$" config/app.toml)" -eq 1 && ! grep -q "^<<<<<<<" config/app.toml'
+taxonomy = "C5"
