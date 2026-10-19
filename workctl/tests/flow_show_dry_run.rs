@@ -62,6 +62,7 @@ impl ScratchFlowd {
             profile: Default::default(),
         };
         let node_grants = forge_flowd::server::NodeGrants {
+            config_path: Default::default(),
             docker_api: Default::default(),
             oci_registry: None,
             capability_grants: vec![forge_flowd::capability::CapabilityGrant {

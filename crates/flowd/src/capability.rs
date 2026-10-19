@@ -33,6 +33,7 @@
 //! and newly meaningful for the two data-carrying variants.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::path::Path;
 
 /// A capability a step may request beyond the default confined sandbox.
 ///
@@ -284,59 +285,70 @@ impl Granted {
 /// All-or-nothing, the same rule the pre-`flowd-bound-scaffold` in-process
 /// resolver used: a
 /// step that asked for two capabilities and had only one granted gets
-/// neither. The `Err` names exactly what was missing and how to grant it —
-/// `/etc/flowd/config.yaml`, never `~/.config/forgectl/config.yaml` (that
-/// file no longer has a place to put a capability grant once
+/// neither. The `Err` names exactly what was missing and how to grant it:
+/// the `config` this daemon loaded (`flowd-messages-name-loaded-config`),
+/// never a fixed root path, and never `~/.config/forgectl/config.yaml`
+/// (that file no longer has a place to put a capability grant once
 /// `flowd-switch-run-executor` lands; see `daemon.md` §10) and never an
 /// environment variable.
-pub fn resolve(
-    step_id: &str,
-    requested: &[String],
-    grants: &[CapabilityGrant],
-) -> Result<Granted, String> {
-    resolve_for_project(step_id, "", requested, grants)
-}
-
-/// [`resolve`] for a run of `project`: a grant naming a project applies
-/// only to that project's runs.
 pub fn resolve_for_project(
     step_id: &str,
     project: &str,
     requested: &[String],
     grants: &[CapabilityGrant],
+    config: &Path,
 ) -> Result<Granted, String> {
-    resolve_at(
+    resolve_at_in(
         step_id,
         project,
         requested,
         grants,
         crate::control_plane::unix_now(),
+        config,
     )
 }
 
 /// Refuse a `docker_api` grant that names no project: it would reach every
-/// project's step of that name.
+/// project's step of that name. The caller's load error already names the
+/// config file, so the stanza only shows the grant's shape.
 pub fn validate_grants(grants: &[CapabilityGrant]) -> Result<(), String> {
     for g in grants {
         if g.capability == ContainerCapability::DockerApi && g.project.is_empty() {
             return Err(format!(
                 "capability_grants: a docker_api grant (step '{}') names no project. Step ids \
-                 repeat across projects, so it would reach every project's step of that name; \
-                 add `project: <name>`",
-                g.step
+                 repeat across projects, so it would reach every project's step of that name.\n  \
+                 Add the project key to that grant:\n{}",
+                g.step,
+                grant_stanza(&g.capability, &g.step, "<project>")
             ));
         }
     }
     Ok(())
 }
 
-/// [`resolve`] with an injected clock (unix seconds), so expiry is testable.
-pub fn resolve_at(
+/// The `capability_grants:` stanza an operator pastes into the loaded
+/// config. A project-scoped grant carries its `project:` key, which a
+/// `docker_api` grant must have (`validate_grants`).
+fn grant_stanza(capability: &ContainerCapability, step: &str, project: &str) -> String {
+    let project_line = if project.is_empty() {
+        String::new()
+    } else {
+        format!("        project: {project}\n")
+    };
+    format!(
+        "    capability_grants:\n      - capability: {capability}\n        step: {step}\n{project_line}"
+    )
+}
+
+/// [`resolve_for_project`] with an injected clock (unix seconds), so expiry
+/// is testable, and every refusal naming `config`.
+fn resolve_at_in(
     step_id: &str,
     project: &str,
     requested: &[String],
     grants: &[CapabilityGrant],
     now: u64,
+    config: &Path,
 ) -> Result<Granted, String> {
     let mut capabilities = Vec::new();
     for name in requested {
@@ -366,10 +378,10 @@ pub fn resolve_at(
             }
             return Err(format!(
                 "step '{step_id}' declares capability '{capability}', which is not granted on \
-                 this node.\n  Grant it in flowd's config.yaml:\n    capability_grants:\n      \
-                 - capability: {capability}\n        step: {step_id}\n  (drop the 'step' line, or \
-                 leave it empty, to grant '{capability}' to every step rather than only \
-                 '{step_id}')"
+                 this node.\n  Grant it in {}:\n{}  (drop the 'step' line, or leave it empty, \
+                 to grant '{capability}' to every step rather than only '{step_id}')",
+                config.display(),
+                grant_stanza(&capability, step_id, project)
             ));
         };
         capabilities.push(grant.capability.clone());
@@ -397,6 +409,28 @@ pub fn resolve_at(
 mod tests {
     use super::*;
 
+    /// The config a test daemon is said to have loaded: a user-layout path,
+    /// so a refusal naming it proves the message is not the system file.
+    const LOADED: &str = "/home/u/.config/flowd/config.yaml";
+
+    fn resolve(
+        step_id: &str,
+        requested: &[String],
+        grants: &[CapabilityGrant],
+    ) -> Result<Granted, String> {
+        resolve_for_project(step_id, "", requested, grants, Path::new(LOADED))
+    }
+
+    fn resolve_at(
+        step_id: &str,
+        project: &str,
+        requested: &[String],
+        grants: &[CapabilityGrant],
+        now: u64,
+    ) -> Result<Granted, String> {
+        resolve_at_in(step_id, project, requested, grants, now, Path::new(LOADED))
+    }
+
     // --- Ported verbatim from the pre-`flowd-bound-scaffold` in-process
     // resolver (criterion 4): every existing test, run here in-process, no
     // socket. ---
@@ -421,8 +455,8 @@ mod tests {
         assert!(err.contains("network"), "{}", err);
         assert!(err.contains("capability_grants"), "{}", err);
         assert!(
-            err.contains("flowd's config.yaml"),
-            "the fix must name flowd's own config file: {}",
+            err.contains(LOADED),
+            "the fix must name the config file flowd loaded: {}",
             err
         );
         assert!(

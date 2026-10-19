@@ -363,6 +363,25 @@ fn is_flowd_account(euid: u32, resolved_flowd_uid: Option<u32>) -> bool {
     resolved_flowd_uid == Some(euid)
 }
 
+/// Relabel every row whose file is not under a system root with its own path,
+/// so a refusal never names `/etc/flowd` or `/run/flowd` for a file the layout
+/// put elsewhere (`flowd-messages-name-loaded-config`). Rows labelled by a
+/// name rather than a path, such as `the flowd binary`, keep it.
+fn name_user_layout_rows(entries: &mut [ExpectedPath]) {
+    const SYSTEM_ROOTS: [&str; 4] = [
+        "/etc/flowd",
+        "/run/flowd",
+        "/var/lib/flowd",
+        "/var/log/flowd",
+    ];
+    for entry in entries {
+        let under_system_root = SYSTEM_ROOTS.iter().any(|root| entry.path.starts_with(root));
+        if entry.label.starts_with('/') && !under_system_root {
+            entry.label = entry.path.display().to_string();
+        }
+    }
+}
+
 /// Build the real §3 table (the paths this feature checks; see the module
 /// doc comment for what is deferred) for a flowd installed with `--config
 /// config_path`. `policy_path` is derived as `config_path`'s sibling
@@ -486,13 +505,11 @@ pub fn real_paths(
         },
     ]);
 
-    // A user-mode refusal names the path it checked, never a system row
-    // label the user layout does not use (`flowd-xdg-default-paths`).
-    if !matches!(identity, Identity::Production { .. }) {
-        for entry in &mut entries {
-            entry.label = entry.path.display().to_string();
-        }
-    }
+    // A refusal names the path it checked, never a system row label the
+    // layout does not use (`flowd-xdg-default-paths`). A production row keeps
+    // its system label only when its file really sits under a system root
+    // (`flowd-messages-name-loaded-config`).
+    name_user_layout_rows(&mut entries);
 
     // `flowd-secrets` criterion 11: every `SecretSource::File` must exist,
     // mode `0600`, owned `flowd:flowd` — folded into the same table/
@@ -600,6 +617,41 @@ fn sweep_dead_scratch_dirs_3bb68fc2() {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// `flowd-messages-name-loaded-config`: a row whose file the layout put
+    /// outside the system roots is labelled by that file, while a row that
+    /// really is a system file keeps its system label and a named row keeps
+    /// its name.
+    #[test]
+    fn a_row_off_the_system_roots_is_labelled_by_its_own_path() {
+        let row = |path: &str, label: &str| ExpectedPath {
+            path: PathBuf::from(path),
+            expected_uid: 0,
+            expected_gid: 0,
+            max_mode: 0o600,
+            label: label.to_string(),
+        };
+        let mut rows = vec![
+            row(
+                "/home/u/.config/flowd/config.yaml",
+                "/etc/flowd/config.yaml",
+            ),
+            row("/etc/flowd/policy.yaml", "/etc/flowd/policy.yaml"),
+            row("/home/u/.local/state/flowd/runs", "/run/flowd/"),
+            row("/usr/local/bin/flowd", "the flowd binary"),
+        ];
+        name_user_layout_rows(&mut rows);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "/home/u/.config/flowd/config.yaml",
+                "/etc/flowd/policy.yaml",
+                "/home/u/.local/state/flowd/runs",
+                "the flowd binary",
+            ]
+        );
+    }
 
     struct Scratch {
         dir: PathBuf,

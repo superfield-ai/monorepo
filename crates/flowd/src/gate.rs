@@ -28,6 +28,9 @@ pub struct GateContext {
         std::collections::HashMap<String, forge_flowd_protocol::RegisteredProject>,
     pub durable: Option<std::sync::Arc<forge_flowd_proto_grpc::DurableStore>>,
     pub policy_path: Option<PathBuf>,
+    /// The config file this daemon loaded, named by a refusal that tells the
+    /// operator where to add a `push:` section (`flowd-messages-name-loaded-config`).
+    pub config_path: Option<PathBuf>,
     pub legacy_listener_mode: Option<crate::config::LegacyListenerMode>,
     pub session_store: Option<forge_flowd_proto_grpc::SessionStore>,
     /// The configured execution profiles (`execution-profiles-limits`):
@@ -407,9 +410,10 @@ fn resolve_merge_feature(
         None;
     if protected_gate && reg_project.is_none() {
         let reason = format!(
-            "protected gate: project {} is not registered in policy.yaml, so no trusted receipt \
+            "protected gate: project {} is not registered in {}, so no trusted receipt \
              key set exists to verify evidence for {head_sha}",
-            request.project
+            request.project,
+            ctx.loaded_policy_path().display()
         );
         audit(
             log_root,

@@ -215,7 +215,7 @@ answered with `Error{kind: "protocol", ...}` and nothing else is read.
 
 // ---- responses ----
 { "kind": "refused", "reason": "step 'push-image' requests secret 'registry-token' and no grant matches",
-  "fix": "add to /etc/flowd/config.yaml:\n  secret_grants:\n    - name: registry-token\n      project: ctl\n      step: push-image\n      source: {file: /etc/flowd/secrets/registry-token}" }
+  "fix": "add to ~/.config/flowd/config.yaml:\n  secret_grants:\n    - name: registry-token\n      project: ctl\n      step: push-image\n      source: {file: <path to the secret's file>}" }
 
 { "kind": "ran", "exit_code": 0, "stdout": "...", "stderr": "...",   // already scrubbed
   "duration_ms": 41200, "container_bytes": 1048576, "run_id": "..." }

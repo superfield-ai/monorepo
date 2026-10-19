@@ -73,6 +73,7 @@ fn fixture(tag: &str) -> (Fixture, ServerRoots, NodeGrants, RunStepRequest) {
         profile: Default::default(),
     };
     let grants = NodeGrants {
+        config_path: Default::default(),
         capability_grants: vec![CapabilityGrant {
             project: "ctl".to_string(),
             capability: ContainerCapability::DockerApi,

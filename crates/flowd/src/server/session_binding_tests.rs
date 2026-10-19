@@ -17,6 +17,7 @@ fn fx() -> Fx {
     std::fs::write(&secret, "fake").unwrap();
     std::fs::create_dir_all(dir.path().join("log")).unwrap();
     let grants = NodeGrants {
+        config_path: Default::default(),
         docker_api: Default::default(),
         oci_registry: None,
         capability_grants: vec![],

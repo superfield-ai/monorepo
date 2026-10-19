@@ -161,6 +161,10 @@ pub struct ServerRoots {
 /// the whole grant surface, not only `capability_grants`).
 #[derive(Debug, Clone, Default)]
 pub struct NodeGrants {
+    /// The config file this daemon loaded (`--config`, or its default
+    /// layout). A refusal that tells the operator where to add a grant
+    /// names this path, never a fixed root path (`flowd-messages-name-loaded-config`).
+    pub config_path: std::path::PathBuf,
     pub capability_grants: Vec<CapabilityGrant>,
     pub network_grants: Vec<NetworkGrant>,
     pub egress_network: String,
@@ -748,6 +752,7 @@ fn resolve_run_step_for(
         &request.project,
         &request.capabilities,
         &grants.capability_grants,
+        &grants.config_path,
     ) {
         Ok(granted) => granted,
         Err(reason) => {
@@ -769,6 +774,7 @@ fn resolve_run_step_for(
             &request.step_id,
             &request.project,
             &grants.network_grants,
+            &grants.config_path,
         ) {
             Ok(grant) => Some(grant),
             Err(reason) => return RunStepResponse::Refused { reason, fix: None },
@@ -850,6 +856,7 @@ fn resolve_run_step_for(
             &request.project,
             &request.secrets,
             &grants.secret_grants,
+            &grants.config_path,
         ) {
             Ok(resolved) => resolved,
             Err(SecretResolveError::Refused(reason)) => {
@@ -1425,6 +1432,8 @@ mod docker_api_tests;
 mod egress_wiring_tests;
 #[cfg(test)]
 mod empty_sha_tests;
+#[cfg(test)]
+mod granted_capability_tests;
 #[cfg(test)]
 mod grants_inventory_tests;
 #[cfg(test)]
