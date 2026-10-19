@@ -22,11 +22,18 @@ forge. Milestone 5 measures it.
 
 ## Milestones
 
-The milestones run in this order. A later milestone may start early on a second
-worker when its files do not overlap, but it never lands ahead of an earlier
-milestone's exit test.
+The milestones run in this order. Each one opens with its goal: what is true
+when it is done, and which part of the overall goal that secures. A later
+milestone may start early on a second worker when its files do not overlap,
+but it never lands ahead of an earlier milestone's exit test.
 
 ### 1. Consumer CI runs green
+
+Goal: any repository that uses ctl can rely on `forgectl run-ci` as its only
+gate. A green run means the project's own tests passed in flowd's sandbox,
+with the network, images and crates the project was granted and nothing more.
+This is the "every merge is backed by a green containerised gate that flowd
+ran" clause of the goal, made true for consumers and not only for this repo.
 
 Why first: the monorepo cannot pass `forgectl run-ci`. It merges by hand
 through a manual gate, and every `Cargo.lock` change needs a cargo cache primed
@@ -55,6 +62,12 @@ cache primed by hand, and the monorepo drops its manual gate.
 
 ### 2. Gates that cannot lie
 
+Goal: a green verdict means exactly what it says. It covers the tree trunk
+will have after the merge, it names every test that did not run, and every
+boundary the docs claim has a test that fails when the boundary is removed.
+This is what lets the goal say "no human in the loop": the gate is the
+approval, so the gate must be trustworthy.
+
 Why: a green gate is the only thing that authorises a merge. A gate that stays
 green when its guard is deleted, or that covers a tree trunk will not have,
 authorises the wrong thing.
@@ -74,6 +87,11 @@ turns at least one test red.
 
 ### 3. Unprivileged by default
 
+Goal: an operator installs and runs ctl as an ordinary user, with no root,
+no system paths and no shared credentials, and each agent signs in to its
+vendor with its own login. This is the "an operator installs flowd on one
+Linux node" clause of the goal, for the node an operator actually has.
+
 Why: the goal is an operator's install, not a root-owned system layout. Code
 that assumes root, or a path under `/etc` or `/var`, fails on a developer node
 and blocks per-agent vendor logins.
@@ -92,6 +110,11 @@ ctl and runs one feature from claim to merge.
 
 ### 4. Unattended dogfood
 
+Goal: this repository is developed the way the goal describes. `workctl run`
+claims, implements, gates and merges its features with no one watching, and
+the stopgap loops are gone. This is the whole goal demonstrated once, on the
+project that builds it, before it is claimed for anyone else.
+
 Why: `workctl run` has never been recorded driving a feature of this
 repository from claim to merge through flowd with no human input. Until it is,
 the goal is a claim about other people's repositories that this one does not
@@ -107,6 +130,11 @@ no human input, and the plugin loop surfaces are removed.
 
 ### 5. The thesis measured
 
+Goal: a number, with spread, for how much less agents spin on project
+management and git through ctl than through a hosted forge, on the same
+tasks, models and budgets. This turns the reason ctl exists from a claim into
+evidence, and it says whether the first four milestones were worth it.
+
 Why: the thesis is the reason ctl exists, and it has no measured result.
 
 Already built: the matched-corpus harness (`matched-corpus-evaluation`,
@@ -120,6 +148,12 @@ in [`plan/phase2-ctl-plan.md`](plan/phase2-ctl-plan.md), Phases 0 and 2.
 Exit test: a committed report compares both arms on every metric, with spread.
 
 ### 6. contextctl continuation
+
+Goal: work that outlives one agent session continues from durable, governed
+context instead of starting over. A later session picks up where an earlier
+one stopped, with what it knew, and nothing stale or unauthorised leaks in.
+This extends the goal from features that fit in one run to work that spans
+many.
 
 Why: contextctl is the durable context layer the loop needs for work that
 outlives one session. Its primitives are built. The first durable continuation
