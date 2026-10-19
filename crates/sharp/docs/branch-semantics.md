@@ -15,8 +15,11 @@ never blurred:
 - **[v1].** The substrate is refs to commits (`sharp.refs`); the set-of-operations
   view is _derivable_ (diff base against tip) and any dependency relation is inferred at
   **path granularity**, not symbol granularity — v1 approximates the operation model at the
-  resolution of files. The landing gate is real and CI-enforced: `merge_flow.rs` refuses a
-  merge whose materialized tree fails `cargo check` (`SharpError::MergeRefused`).
+  resolution of files. The landing operation is `sharp land` (`land.rs`): it runs the gate
+  on the projected tree, `cargo check` by default, and refuses a failing tree
+  (`SharpError::MergeRefused`). It moves the target by compare-and-swap
+  (`gitlib::update_ref_cas`) and retries a lost swap on a fresh trunk. The compare-and-swap
+  is tested under concurrency in [`tests/ref_cas.rs`](../tests/ref_cas.rs).
   Continuous speculative merge exists in the lazy, poll-only, text-only form documented in
   [`projections.md`](./projections.md) (`projections.rs`): staleness is trigger-driven,
   recompute is read-driven, conflicts surface as a queryable `dilemma` status.
@@ -110,8 +113,9 @@ certificate"), _unknown_ footprints are treated as dependent: the gate errs towa
 serializing, never toward silently admitting.
 
 _Status._ v1 approximates all of this at path granularity: the set view is derived by
-diffing, union is emulated by squash-export, the gate is the `cargo check` refusal in
-`merge_flow.rs`, and projections (`projections.rs`) compute text-level three-way merges
+diffing, union is a two-parent merge commit of the projected tree, the gate is the
+`cargo check` refusal in `land.rs` (`merge_flow.rs` is the older Postgres-backed gate, built
+only with the `postgres` feature), and projections (`projections.rs`) compute text-level three-way merges
 with target-as-base rather than a true common ancestor. The roles table and the gate
 discipline are real today; the symbol-granular poset is not.
 
