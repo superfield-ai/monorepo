@@ -19,6 +19,7 @@ serde_json = "1"
 forge-flowd = { path = "../flowd" }
 
 [dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
 forge-flowd-protocol = { path = "../flowd-protocol" }
 # Hashing the prefetch fixture (`flowd-ci-prefetch-step`).
 sha2 = "0.10"

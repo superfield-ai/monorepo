@@ -1092,8 +1092,8 @@ however it exits:
 ### Tests that do not run in the lane
 
 `ci/not-run-in-ci.tsv` names them, with reasons. `ci/not-run-in-ci.sh`
-prints them to the run log, and `ci/write-test-report.sh` adds them as
-`not_run` to the CI report. Both happen only when the job runs in the lane
+prints them to the run log, and `ci/write-test-report.sh` adds them to
+`skipped` in the CI report. Both happen only when the job runs in the lane
 (`FORGE_DOCKER_API_CHILD` set), because outside it those tests run.
 
 | Tests | Count | Reason |
@@ -1102,6 +1102,24 @@ prints them to the run log, and `ci/write-test-report.sh` adds them as
 | protected-install tests | 4 | they need root: "needs the root opt-in profile, not run in CI" |
 | the `docker build` test | 1 | `docker build` is refused; an open gap |
 | the job-network reach tests | 3 | the proxy serves no `network connect`; an open gap |
+
+### Tests that skip at run time
+
+A test that returns early because a prerequisite is missing (`no docker on
+this host`) calls `forge_test_skip::skipping!` (`crates/test-skip`,
+`ci-report-counts-skips`). libtest discards a passing test's stderr, so a
+print alone left no trace; the macro also appends `<test><TAB><reason>` to
+the file `FORGE_TEST_SKIP_LOG` names, which `.forgectl.yaml` sets for every
+CI command.
+
+- `ci/skips.sh` prints each one to the run log as `skipped: <test>
+  (<reason>)`. `ci/write-test-report.sh` adds each to `skipped` in the CI
+  report and leaves it out of `executed`.
+- A skip not declared by name, with a reason, in `ci/skips.tsv` fails the
+  run, naming the test. A whole class of tests cannot stop running quietly.
+- `show-feature` and `check-merge-ready` print the recorded `skipped` count.
+- The name is `<crate>::<libtest test name>`, the crate as cargo names it
+  (`forge_flowd`, or an integration test's file stem).
 
 The fifth test in `protected_install_container.rs`,
 `the_container_scenario_refuses_to_run_outside_a_container`, needs no root

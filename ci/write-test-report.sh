@@ -47,8 +47,21 @@ fi
 # named, with their reasons, in the log and in the report. Empty elsewhere.
 here=$(dirname "$0")
 "$here/not-run-in-ci.sh"
-skipped=$("$here/not-run-in-ci.sh" --json)
-# Every skipped test comes from the committed TSV. Keeping the full entries
-# lets the gate name the test and reason, while the client counts them for
-# show-feature/check-merge-ready.
+not_run=$("$here/not-run-in-ci.sh" --json)
+# `ci-report-counts-skips`: the tests that skipped at run time, each by name
+# with its reason. They passed without running, so executed does not count
+# them. The report is written first, then the gate: a skip not declared in
+# ci/skips.tsv fails the run here, by name.
+ran_skipped=$("$here/skips.sh" --json)
+ran_skips=$(printf '%s' "$ran_skipped" | grep -o '"test":' | wc -l)
+executed=$((executed - ran_skips))
+if [ "$executed" -lt 0 ]; then
+    executed=0
+fi
+a=${not_run#[}
+a=${a%]}
+b=${ran_skipped#[}
+b=${b%]}
+skipped="[$a${a:+${b:+,}}$b]"
 printf '{"collected":%s,"executed":%s,"skipped":%s}\n' "$collected" "$executed" "$skipped" >"$FORGECTL_CI_REPORT"
+"$here/skips.sh"

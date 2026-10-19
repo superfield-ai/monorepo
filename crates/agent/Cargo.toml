@@ -24,4 +24,5 @@ rustls-pemfile = "2"
 webpki-roots = "0.26"
 
 [dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
 forge-core = { path = "../core" }

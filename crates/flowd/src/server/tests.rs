@@ -315,7 +315,7 @@ fn a_null_sandbox_with_nothing_requested_is_refused_as_nothing_for_flowd_to_run(
 #[test]
 fn a_granted_request_actually_spawns_a_container_and_returns_its_output() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let mut request = base_request(
@@ -499,7 +499,7 @@ fn a_granted_network_capability_with_no_matching_network_grant_is_refused_naming
 fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refuses_without_a_network_grant(
 ) {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let capability_grants = vec![CapabilityGrant {
@@ -596,7 +596,7 @@ fn regression_a_bare_network_capability_grant_that_used_to_reach_bridge_now_refu
 #[test]
 fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egress_network() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
 
@@ -672,7 +672,7 @@ fn a_granted_network_capability_actually_reaches_a_proxy_on_the_configured_egres
 #[test]
 fn the_run_directory_does_not_survive_a_normal_run() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("rundir-lifecycle");
@@ -927,7 +927,7 @@ fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
 #[test]
 fn a_granted_secret_is_delivered_by_file_never_by_env_and_output_is_scrubbed() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let mut attempts_left = 3;
@@ -1109,7 +1109,7 @@ fn try_secret_delivery_and_scrub() -> Result<(), String> {
 #[test]
 fn the_secrets_directory_does_not_survive_a_normal_run() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("secret-dir-lifecycle");
@@ -1393,7 +1393,7 @@ fn a_dry_run_request_with_a_granted_secret_creates_no_secrets_directory() {
 #[test]
 fn a_dry_run_request_writes_no_run_ledger_line() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let roots = scratch_roots("dry-run-ledger");

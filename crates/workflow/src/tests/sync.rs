@@ -109,7 +109,7 @@
         if forge_sandbox::docker_available() {
             return false;
         }
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         true
     }
 

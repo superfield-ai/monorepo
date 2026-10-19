@@ -22,7 +22,7 @@ fn ready() -> bool {
     };
     let ok = forge_sandbox::docker_available() && has("alpine:3") && has(JOB_IMAGE);
     if !ok {
-        eprintln!("skipping: no docker, or no alpine:3 / {JOB_IMAGE}, on this host");
+        forge_test_skip::skipping!("no docker, or no alpine:3 / {JOB_IMAGE}, on this host");
     }
     ok
 }

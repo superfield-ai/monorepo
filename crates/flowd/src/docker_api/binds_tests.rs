@@ -261,7 +261,7 @@ fn the_ancestry_check_refuses_a_group_writable_directory() {
 fn a_source_on_another_filesystem_is_refused_never_copied() {
     let shm = Path::new("/dev/shm");
     if !shm.is_dir() {
-        eprintln!("skipping: no /dev/shm on this host");
+        forge_test_skip::skipping!("no /dev/shm on this host");
         return;
     }
     let f = fixture("xdev");
@@ -345,7 +345,7 @@ fn docker_ready() -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false);
     if !ok {
-        eprintln!("skipping: no docker, or no alpine:3, on this host");
+        forge_test_skip::skipping!("no docker, or no alpine:3, on this host");
     }
     ok
 }
