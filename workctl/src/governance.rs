@@ -1071,6 +1071,10 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
         }
     };
 
+    // Set when the round stopped only because its verdict held no JSON object.
+    // That round is unclean, but the agent already committed its work, so it
+    // is still synced: CI has to run on that work to say whether it is good.
+    let unanswered = std::cell::Cell::new(false);
     let completed = run_flow_auto(
         db,
         db_path,
@@ -1082,10 +1086,11 @@ fn run_work(db: &mut Database, db_path: &Path, args: WorkArgs, caller: &str) -> 
             verbose: args.verbose,
             feature: Some(&feature),
             cwd: worktree.clone(),
+            unanswered_verdict: Some(&unanswered),
             ..AutoOptions::new(&args.vendor)
         },
     );
-    if args.sync && completed.succeeded() {
+    if args.sync && (completed.succeeded() || unanswered.get()) {
         let synced = forge_sync(db, db_path, &args.forge, &feature.id);
         if let Err(e) = execs.release(&feature.id) {
             eprintln!("Could not release execution reservation for {}: {e}", feature.id);

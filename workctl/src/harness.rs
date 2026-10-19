@@ -1486,6 +1486,10 @@ struct AutoOptions<'a> {
     /// The context namespace each prompt step is pinned and captured in. `None`
     /// is off, which is the default (`flow auto --context-store` sets it).
     context: Option<ContextSettings>,
+    /// Set by a feature-bound run that stopped because an `expect: json` reply
+    /// held no JSON object even after the follow-up. The round is still
+    /// unclean, but the work it committed is real, so the caller can sync it.
+    unanswered_verdict: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl<'a> AutoOptions<'a> {
@@ -1500,6 +1504,7 @@ impl<'a> AutoOptions<'a> {
             cwd: None,
             start: None,
             context: None,
+            unanswered_verdict: None,
         }
     }
 }
@@ -1790,6 +1795,11 @@ fn run_flow_auto_with_feature(
                 println!("Could not advance: {}", e);
                 println!("The vendor's reply may not match what the step expects (e.g. non-JSON");
                 println!("for an `expect: json` step). Inspect it with --verbose.");
+                if expect_json && forge_flow::json_reply::holds_no_json_object(&reply) {
+                    if let Some(flag) = opts.unanswered_verdict {
+                        flag.set(true);
+                    }
+                }
                 // The spend this step cost is recorded whether or not it
                 // advanced, so the save still matters — and if it did not
                 // land, the store's own code outranks the advance failure,

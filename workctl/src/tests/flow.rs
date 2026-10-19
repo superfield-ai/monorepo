@@ -1904,10 +1904,11 @@ steps:
         assert_eq!(report["done"], serde_json::json!(true));
     }
 
-    /// When the follow-up is prose too, the round stays unclean. The step does
-    /// not advance and CI does not run, as before the follow-up existed.
+    /// When the follow-up is prose too, the round stays unclean: the step does
+    /// not advance and the round fails. The work the agent committed is still
+    /// synced, so CI runs on it.
     #[test]
-    fn a_follow_up_that_is_still_prose_leaves_the_round_unclean() {
+    fn a_follow_up_that_is_still_prose_leaves_the_round_unclean_and_syncs_the_work() {
         use std::os::unix::fs::PermissionsExt;
         let store = TempStore::new("json-reask-still-prose");
         let db_path = store.path();
@@ -1931,7 +1932,7 @@ steps:
         let turn_log = std::fs::read_to_string(&turns).unwrap();
         assert_eq!(turn_log.lines().count(), 2, "the follow-up is asked exactly once: {turn_log}");
         let forge_calls = std::fs::read_to_string(&log).unwrap_or_default();
-        assert!(!forge_calls.contains("sync-all"), "an unclean round must not run CI: {forge_calls}");
+        assert!(forge_calls.contains("sync-all auth"), "the committed work must still be synced: {forge_calls}");
         let saved = Database::load(&db_path).unwrap();
         let exec = saved.flow_executions.values().next().unwrap();
         assert!(!exec.state.done, "the step must not advance on prose");
