@@ -74,6 +74,7 @@ serde-saphyr = "1"
 shlex = "1"
 
 [dev-dependencies]
+forge-test-skip = { path = "crates/test-skip" }
 # `forgectl ci-exec`/`ci-worker`/`run-ci`/`sync-all` now send confined run
 # steps to flowd (`flowd-switch-run-executor`) instead of resolving grants
 # in-process — this binary crate's own integration tests (`tests/*.rs`, which

@@ -82,6 +82,7 @@ fn record(
         conclusion: forge_core::StepConclusion::Success,
         tests_collected: 1,
         tests_executed: 1,
+        tests_skipped: 0,
         recorded_at: 1,
         receipt: None,
         selection: Vec::new(),

@@ -329,11 +329,11 @@ fn lock_against_concurrent_reconcile_orphans_tests() -> std::fs::File {
 #[test]
 fn fresh_host_self_provisions_and_enforces_the_allowlist() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:8.17.0 not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -430,15 +430,15 @@ fn fresh_host_self_provisions_and_enforces_the_allowlist() {
 #[test]
 fn a_confined_container_reaches_only_its_own_proxy_and_dns() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:8.17.0 not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     if !root_available() {
-        eprintln!("skipping: installing the egress firewall rules needs root");
+        forge_test_skip::skipping!("installing the egress firewall rules needs root");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -507,11 +507,11 @@ fn a_confined_container_reaches_only_its_own_proxy_and_dns() {
 #[test]
 fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     if !curl_image_available() {
-        eprintln!("skipping: curlimages/curl:8.17.0 not present locally");
+        forge_test_skip::skipping!("curlimages/curl:8.17.0 not present locally");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();
@@ -604,7 +604,7 @@ fn kill_9_then_restart_reconciles_cleanly_and_a_subsequent_grant_still_works() {
 #[test]
 fn a_second_flowd_racing_the_first_never_attempts_its_own_proxy() {
     if !docker_available() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let _lock = lock_against_concurrent_reconcile_orphans_tests();

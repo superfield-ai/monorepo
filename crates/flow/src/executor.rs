@@ -93,9 +93,9 @@ impl FlowExecutor {
             .ok_or_else(|| format!("step not found: {}", step_id))?;
 
         let parsed: Option<serde_json::Value> = match step.expect {
-            crate::types::FlowExpect::Json => Some(
-                serde_json::from_str(&response).map_err(|e| format!("JSON parse error: {}", e))?,
-            ),
+            crate::types::FlowExpect::Json => {
+                Some(forge_flow_model::json_reply::parse_json_reply(&response)?.value)
+            }
             crate::types::FlowExpect::Text => None,
         };
 

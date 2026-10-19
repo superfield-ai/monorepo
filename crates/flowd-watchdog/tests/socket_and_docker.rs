@@ -95,7 +95,7 @@ fn docker_ok() -> bool {
 #[test]
 fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
     if !docker_ok() {
-        eprintln!("skipping: no docker on this host");
+        forge_test_skip::skipping!("no docker on this host");
         return;
     }
     let dir = short_dir();
@@ -118,8 +118,8 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
         .output()
         .unwrap();
     if !run.status.success() {
-        eprintln!(
-            "skipping: cannot start alpine:3: {}",
+        forge_test_skip::skipping!(
+            "cannot start alpine:3: {}",
             String::from_utf8_lossy(&run.stderr)
         );
         return;
@@ -151,8 +151,8 @@ fn real_docker_sleep_container_is_stopped_and_removed_without_flowd() {
         let _ = Command::new("docker")
             .args(["rm", "-f", &container_id])
             .output();
-        eprintln!(
-            "skipping: docker is contended (one inspect took {:?}); the watchdog's timing \
+        forge_test_skip::skipping!(
+            "docker is contended (one inspect took {:?}); the watchdog's timing \
              cannot be judged against a daemon this slow",
             docker_call
         );

@@ -11,6 +11,7 @@ pub mod types;
 // `forge-flow-model`; these re-exports keep `forge_flow::expr` and the crate's
 // own `crate::expr` / `crate::versioned` paths resolving.
 pub use forge_flow_model::expr;
+pub use forge_flow_model::json_reply;
 pub(crate) use forge_flow_model::versioned;
 
 pub use conditions::{check_condition, evaluate_condition};

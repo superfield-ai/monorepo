@@ -39,6 +39,8 @@ mod ci_log_commands;
 mod ci_not_run_report;
 #[path = "ci_restore_ownership.rs"]
 mod ci_restore_ownership;
+#[path = "ci_skip_report.rs"]
+mod ci_skip_report;
 #[path = "ci_worker_pull_loop.rs"]
 mod ci_worker_pull_loop;
 #[path = "claim_lease.rs"]

@@ -184,7 +184,7 @@ impl ContainerEnv {
         match guard() {
             Ok(()) => {}
             Err(reason) => {
-                eprintln!("skipping {test}: {reason}");
+                forge_test_skip::skipping!("{test}: {reason}");
                 return None;
             }
         }
@@ -198,7 +198,9 @@ impl ContainerEnv {
             }
         });
         if let Err(why) = pulled {
-            eprintln!("skipping {test}: cannot pull {STEP_IMAGE} into the inner dockerd: {why}");
+            forge_test_skip::skipping!(
+                "{test}: cannot pull {STEP_IMAGE} into the inner dockerd: {why}"
+            );
             return None;
         }
         Some(ContainerEnv { _private: () })

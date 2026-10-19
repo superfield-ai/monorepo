@@ -11,6 +11,14 @@ pub use forge_flow_model::types::{
     HaltReason, StepConclusion, StepKind, StepOutcome, StepStatus,
 };
 
+/// A test the CI runner deliberately did not execute, with the declared
+/// prerequisite that made it unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiSkip {
+    pub test: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Feature {
     pub id: String,
@@ -142,6 +150,9 @@ pub struct Feature {
     pub ci_interrupted: bool,
     pub ci_tests_collected: u32,
     pub ci_tests_executed: u32,
+    /// Number of tests omitted by the CI lane.
+    #[serde(default)]
+    pub ci_tests_skipped: u32,
     #[serde(default)]
     pub ci_head_sha: Option<String>,
     /// The id of the CI log run this verdict came out of, once one has been
@@ -184,6 +195,12 @@ pub struct Feature {
     /// `ci_*` facts, cannot clear it.
     #[serde(default)]
     pub adopted_ci_evidence: Option<AdoptedCiEvidence>,
+    /// Merge commits `adopt-merged --replace` swapped out, oldest first. An
+    /// operator correction keeps the sha it replaced here, so the record shows
+    /// what the feature once read as merged at. `#[serde(default)]` so an
+    /// export taken before this key existed still imports.
+    #[serde(default)]
+    pub superseded_merge_commits: Vec<String>,
 }
 
 /// Advisory CI evidence for a feature merged outside forgectl.
@@ -326,6 +343,7 @@ impl Feature {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
@@ -333,6 +351,7 @@ impl Feature {
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         }
     }
 

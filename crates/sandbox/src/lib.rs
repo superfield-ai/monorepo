@@ -1614,7 +1614,7 @@ mod tests {
     #[test]
     fn a_dockerfile_spec_is_built_and_the_built_image_is_what_runs() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         let dir = {
@@ -1776,7 +1776,7 @@ mod tests {
     #[test]
     fn docker_availability_reflects_whether_docker_is_actually_on_path() {
         if !docker_available() {
-            eprintln!("skipping: no docker on this host");
+            forge_test_skip::skipping!("no docker on this host");
             return;
         }
         assert!(refuse_without_docker().is_ok());

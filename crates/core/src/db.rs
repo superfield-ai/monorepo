@@ -1201,6 +1201,7 @@ impl Database {
             ci_interrupted: false,
             ci_tests_collected: 0,
             ci_tests_executed: 0,
+            ci_tests_skipped: 0,
             ci_head_sha: None,
             ci_run_id: None,
             review_verdict: GateVerdict::None,
@@ -1208,6 +1209,7 @@ impl Database {
             spec_quality: None,
             ci_output: None,
             adopted_ci_evidence: None,
+            superseded_merge_commits: Vec::new(),
         };
         self.add_feature(feature);
         Ok(format!(
@@ -1659,9 +1661,9 @@ impl Database {
             .ok_or_else(|| format!("step {} not found", exec.state.current_step))?;
 
         let parsed: Option<serde_json::Value> = match step.expect {
-            crate::types::FlowExpect::Json => Some(
-                serde_json::from_str(response).map_err(|e| format!("JSON parse error: {}", e))?,
-            ),
+            crate::types::FlowExpect::Json => {
+                Some(forge_flow_model::json_reply::parse_json_reply(response)?.value)
+            }
             crate::types::FlowExpect::Text => None,
         };
 

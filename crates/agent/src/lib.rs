@@ -935,7 +935,7 @@ mod tests {
             .status()
             .is_ok_and(|status| status.success());
         if !available {
-            eprintln!("skipping Docker timeout integration: {image} is not installed");
+            forge_test_skip::skipping!("Docker timeout integration: {image} is not installed");
             return;
         }
         let stamp = std::time::SystemTime::now()

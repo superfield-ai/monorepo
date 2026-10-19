@@ -64,6 +64,7 @@ tokio-stream = "0.1"
 tempfile = "3"
 
 [dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
 tempfile = "3"
 # `tests/context_executor_confined.rs` names step conclusions from the pure flow model.
 forge-flow-model = { path = "../flow-model" }

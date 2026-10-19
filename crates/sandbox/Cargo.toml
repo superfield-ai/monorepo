@@ -14,5 +14,6 @@ forge-core = { path = "../core" }
 serde_json = "1"
 
 [dev-dependencies]
+forge-test-skip = { path = "../test-skip" }
 # For openat2 in the bind-source experiment tests (`ci-docker-test-lane`).
 libc = "0.2"
