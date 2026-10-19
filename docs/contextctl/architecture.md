@@ -484,6 +484,34 @@ rate limiting postpones that frontier, never erases it. Repeated failure parks
 visible work with an owner and reason. Source capture, interactive reads and bulk
 gardening have separate resource reservations to avoid maintenance starving reads.
 
+**Implementation status (`ctx-bounded-maintenance`).** Shipped in
+`contextctl::propagation`: a serializable `Ledger` that admits refresh and
+investigation operations from committed changes and rule revisions under an operation
+ID derived from namespace, kind, target and cause, so a replayed trigger is a
+duplicate. Triggers for one target coalesce into one pending entry carrying the
+highest required frontier and the union of inputs. A full queue refuses a new target
+as `Busy` and records nothing. Causation depth, calls and cost per causation root, and
+retries are mandatory limits; work over one parks with its owner, reason and frontier,
+and a trigger for parked work folds into it. `resume` restarts parked work under a new
+causation root. Only a changed result admits follow-ups, so a content no-op stops a
+cycle. No-ops, failed retrieval, failures and contradictions are recorded events; a
+retrieval failure never advances the completed frontier. `gaps` reports every target
+behind its required frontier as queued, in flight or parked. `recover` (run by
+`from_json`) returns in-flight work to the queue and fences its old tokens. In flowd,
+`context_maintenance::Maintenance` admits a refresh for each maintained head whose
+selector covers a head a commit moved (every head on a purge commit, or after the
+journal expired), and advances its commit cursor only past commits whose triggers were
+all admitted. It runs at most `per_tick` operations per `tick`, nothing while paused,
+and refreshes a head's registered dependents only when that head advanced. `read`
+goes straight to the dispatcher's validated read. `save` and `restore` carry the
+ledger and cursor across a restart. Covered by
+`crates/contextctl/tests/bounded_maintenance.rs`,
+`crates/flowd/tests/context_maintenance.rs` and
+`crates/contextctl-governance/tests/bounded_promotion.rs`. Proposed, not yet shipped:
+a flowd timer or change-feed that calls `observe` and `tick`, persistence of maintained
+heads and the dependency map across a restart (the caller registers them again), and
+the host-side bridge that submits proposal requests to `contextctl-governance`.
+
 ## 8. Capture, continuation and long sessions
 
 ### 8.1 Exact capture coverage
@@ -653,6 +681,15 @@ An evidence cluster records originating events, known derivative copies, consume
 deliveries and unknown ancestry. Twenty copied reports cannot automatically become
 twenty independent confirmations. Claimed facts, accepted conclusions and normative
 policy obligations retain different schemas and acceptance rules.
+
+**Implementation status (`ctx-bounded-maintenance`).** Bounded maintenance never
+promotes knowledge. An investigation's contradiction becomes a
+`propagation::ProposalRequest` whose ID is derived from the record, base revision,
+claim and evidence, so repeated investigation adds operations to one request and
+records the repeat with `repeated: true`. It adds no weight. The ledger has no path
+that writes a record. `crates/contextctl-governance/tests/bounded_promotion.rs` drives
+five investigations into one pending proposal, shows an automatic route cannot accept
+it, and shows the record moves only on an independent human acceptance.
 
 ## 11. Application and outcome-feedback profiles
 
