@@ -1318,9 +1318,14 @@ Honest limits:
   the continuation versus code-quality evaluation against a native baseline
   belongs to `ctx-continuation-qualification`.
 
-**Shipped by `ctx-governed-proposals`** (`crates/contextctl/src/proposals.rs`,
+**Shipped by `ctx-governed-proposals`** (`crates/contextctl-governance/src/proposals.rs`,
 `cluster.rs`, `feedback.rs`, `tests/governed_proposals.rs`). This is a library
 contract over the namespace store; it is not yet a service RPC or a CLI command.
+The crate is separate from `contextctl` so that `forge-flowd` and forgectl do
+not link it, which keeps forgectl's library test executable within its
+debug-info budget. Nothing in the workspace depends on it yet, so the flowd
+touchpoint of this feature (expose the transitions to the service) is proposed,
+not shipped. Criterion coverage is tested only through the library API.
 - *Transitions.* `submit`, `accept`, `reject`, `withdraw` and `supersede` each
   write a new immutable revision of the proposal under a guarded head
   (`proposals/<id>`). A proposal carries target and expected base revisions,

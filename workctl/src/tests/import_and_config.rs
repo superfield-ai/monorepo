@@ -109,7 +109,7 @@
         assert_eq!(argv[at - 1], "-e");
         assert!(!argv.iter().any(|a| a == "HOME=/tmp"), "{:?}", argv);
         let (uid, gid) = owner_of(&wt.canonicalize().unwrap().display().to_string()).unwrap();
-        let home = format!("/home/forge-login:rw,mode=0700,uid={uid},gid={gid}");
+        let home = format!("/home/forge-login:rw,exec,mode=0700,uid={uid},gid={gid}");
         assert!(
             argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == home),
             "no uid-owned private HOME {home}: {:?}",

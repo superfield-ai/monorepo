@@ -2,9 +2,6 @@
 //! commit-time rechecks, evidence clusters, and the outcome-feedback lineage
 //! from delivery to independent evaluation (architecture §§3.1, 6, 10, 11.4).
 
-use contextctl::cluster::*;
-use contextctl::feedback::*;
-use contextctl::proposals::*;
 use contextctl::retrieval::{publish_revision, Caller, RevisionDoc};
 use contextctl::schema::authority::{
     ApprovalBinding, DeclassificationGrant, Principal, PrincipalKind,
@@ -17,6 +14,9 @@ use contextctl::schema::{
 };
 use contextctl::sha256_hex;
 use contextctl::store::{CommitRequest, NamespaceStore, ObjectPath};
+use contextctl_governance::cluster::*;
+use contextctl_governance::feedback::*;
+use contextctl_governance::proposals::*;
 use serde_json::json;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};

@@ -22,13 +22,13 @@
 //! candidate generators, and no model confidence authorizes a high-authority
 //! promotion ([`promotion_gate`]).
 
-use crate::channel::{load_receipt, ChannelError};
 use crate::proposals::{load_proposal, ProposalDoc};
-use crate::retrieval::Caller;
-use crate::schema::authority::{Principal, PrincipalKind};
-use crate::schema::{Digest, ProposalId, ProposalStatus, SchemaVersion};
-use crate::sha256_hex;
-use crate::store::{CommitRequest, NamespaceStore, ObjectPath, StoreError};
+use contextctl::channel::{load_receipt, ChannelError};
+use contextctl::retrieval::Caller;
+use contextctl::schema::authority::{Principal, PrincipalKind};
+use contextctl::schema::{Digest, ProposalId, ProposalStatus, SchemaVersion};
+use contextctl::sha256_hex;
+use contextctl::store::{CommitRequest, NamespaceStore, ObjectPath, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 

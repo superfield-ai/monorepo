@@ -28,19 +28,19 @@
 
 use crate::cluster::EvidenceCluster;
 use crate::feedback::{promotion_gate, AuthorityLevel, FeedbackRecord, InterventionDoc};
-use crate::retrieval::RevisionDoc;
-use crate::schema::authority::{
+use contextctl::retrieval::RevisionDoc;
+use contextctl::schema::authority::{
     check_output_disclosure, compile, decide, disclosure_envelope, verify_approval,
     ApprovalBinding, Attributes, AuthorityError, CompiledPolicy, DeclassificationGrant, Operation,
     PredicateLimits, Principal, PrincipalKind,
 };
-use crate::schema::{
+use contextctl::schema::{
     Applicability, AuthorityClass, Containment, Derivation, Digest, Disclosure, Identifier,
     NamespaceId, PayloadRef, PolicyEnvelope, PolicyId, ProposalEnvelope, ProposalId,
     ProposalStatus, Provenance, RecordId, RevisionEnvelope, RevisionId, SchemaVersion, Scoped,
 };
-use crate::sha256_hex;
-use crate::store::{CommitRequest, NamespaceStore, ObjectPath, StoreError};
+use contextctl::sha256_hex;
+use contextctl::store::{CommitRequest, NamespaceStore, ObjectPath, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -561,7 +561,7 @@ fn write(store: &NamespaceStore, w: Write<'_>) -> Result<u64, ProposalError> {
     let mut expected = w.also_expected;
     expected.insert(path.head_key(), w.from);
     let mut tx = store.begin()?;
-    let stage = |tx: &mut crate::store::Transaction, p: ObjectPath, b: &[u8]| {
+    let stage = |tx: &mut contextctl::store::Transaction, p: ObjectPath, b: &[u8]| {
         store.stage_object(tx, p, b).map(|_| ())
     };
     let mut result = stage(&mut tx, path, &body);
