@@ -1317,3 +1317,33 @@ Honest limits:
 - The checkpoint reducer joins text. There is no model-backed reducer, and
   the continuation versus code-quality evaluation against a native baseline
   belongs to `ctx-continuation-qualification`.
+
+**Shipped by `ctx-workctl-adapter` (library half only)**
+(`crates/contextctl/src/workctl.rs`, `tests/workctl_adapter.rs`). The module
+is the contract a workctl step calls. It does not yet run inside workctl's flow
+engine, and workctl does not depend on contextctl.
+- `pin_step` resolves the workspace and the advice channel for a step, and
+  retains the exact receipt. `verify_receipt` refuses a receipt whose retained
+  bytes differ from the pin the step holds.
+- `capture_observation` records a step's observation under its vendor as the
+  producer. Each vendor keeps its own producer sequence, so switching vendors
+  does not create a gap. `capture_limits` states the coverage limits: capture
+  class, sequence gaps, truncated events and lost payloads.
+- `hand_off` composes the continuation from the latest checkpoint and the tail
+  after it. It never advances the checkpoint itself. It refuses, by name, when
+  there is no checkpoint, when a required artifact or the workspace is
+  unavailable, or when accounting is not exact.
+- `adopt` takes a refreshed pin only at `StepStart`. At `MidStep` a changed pin
+  is refused, so a running step never sees new context.
+Honest limits:
+- Nothing calls this module from workctl. The step hook, its dependency edge
+  and the multistep interrupt-and-switch run through real vendors are not
+  shipped.
+- Disconnect is exercised as a reopen of the local namespace store. There is
+  no service connection, so no transport disconnect or service backpressure.
+- The required-policy path is not exercised: the handoff passes no required
+  policies. Unavailability is exercised through the checkpoint and the boundary.
+- `capture_observation` reads the stream to find the vendor's last sequence,
+  so each capture costs a scan of the accepted events.
+- The adapter does not assert production qualification or a coding outcome.
+  That belongs to `ctx-continuation-qualification`.
