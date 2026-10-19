@@ -152,7 +152,7 @@ A projection is the merge of a branch over a target, kept as a commit, recompute
 2. Runs the library's tree merge. The result is a tree plus a list of conflicted paths.
 3. For each conflicted path only, fetches the base, ours and theirs blobs and runs the Tier-1 ladder from `tier1.rs`: file-rename redirection, symbol-rename propagation through rust-analyzer or the tsserver bridge, AST whitespace equivalence, concat additions, modify/delete escalation. A resolved path's blob replaces the conflicted entry through the tree editor.
 4. For each path still unresolved, computes a term (§6.1) and applies a memoized resolution if one exists.
-5. Writes a commit of the final tree with the branch tip as parent, moves `refs/sharp/projections/<target>/<branch>` to it, and writes the status note: `clean`, or `dilemma` with the terms.
+5. Writes a commit of the final tree with the branch tip as parent, the target tip and merge base in its message, and the later tip's time as its time, so the same inputs give the same commit id and a moved tip gives a new one. Moves `refs/sharp/projections/<target>/<branch>` to it, and writes the status note: `clean`, or `dilemma` with the terms.
 6. Prints the status, the commit, the tree, and the terms.
 
 A projection is a cache. Losing it costs one recompute. Staleness needs no trigger: Sharp owns every ref move, so the verb that moves a ref also deletes the projections that depend on it. `merge-tree` is cheap enough that nothing runs in the background. `sharp watch` is an optional convenience that recomputes on every ref move, not a service the design depends on.

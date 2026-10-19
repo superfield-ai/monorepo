@@ -1,0 +1,72 @@
+# UI model and wire format
+
+`melt-ui` builds a tree of typed nodes on the server for each request. It sends the tree as one JSON message. A renderer draws it. The first renderers are server-side HTML and wham.
+
+## Message
+
+```json
+{ "version": 2, "root": { "kind": "screen", "title": "...", "children": [] } }
+```
+
+A reader refuses a `version` other than the one it knows. It refuses an unknown `kind` and an unknown shape. Nothing is ignored.
+
+## Node kinds
+
+Each node names its kind in the `kind` field. Containers hold `children`.
+
+| kind | fields |
+| --- | --- |
+| `screen` | `title`, `children` |
+| `section` | `title`, `children` |
+| `table` | `id`, `columns` (`id`, `label`, `sortable`, `filterable`), `rows` (`id`, `cells`), optional `sort` (`column`, `dir`), `filters` (`column`, `value`) |
+| `list` | `items` (`id`, `text`) |
+| `timeline_entry` | `id`, `at`, `actor`, `title`, optional `detail` |
+| `key_value` | `entries` (`label`, `value`) |
+| `banner` | `tone` (`info`, `warning`, `error`), `text` |
+| `form` | `id`, `fields` (`id`, `label`, `kind`, `required`, `value`), `submit_label` |
+| `file_input` | `id`, `label`, optional `accept` (media types) |
+| `action_button` | `id`, `label`, optional `primary` (boolean, default false) |
+| `tabs` | `id`, `tabs` (labels), `selected` (index) |
+| `status` | `tone` (`neutral`, `info`, `success`, `warning`, `error`), `text` |
+
+A view has exactly one primary action. `validate_primary_action` in `melt-ui` refuses a tree with none or with more than one `action_button` whose `primary` is true. The server runs it before it sends a screen. Reading a message does not run it, since a fragment may carry no primary action. Adding `primary` keeps wire version 1, because an absent `primary` reads as false and every earlier message stays valid.
+
+A field `kind` is an object with a `type`: `{"type":"text"}`, `{"type":"select","options":[...]}` or `{"type":"date"}`. An absent `kind` means `text`, and a text kind is not written. A date value is `YYYY-MM-DD` or empty. A select value is empty or one of its options. A reader refuses an unknown field type, a select with no options or a value outside them, and a tabs node whose `selected` is not a tab.
+
+Every table row and every list item carries a stable `id`. The id names the row or item whatever the sort, filter, or display order, so a client opens a case by id. A reader refuses a row or item without an id, with an empty id, or with an id repeated inside its table or list. The old shapes (`rows` as arrays of strings, `items` as strings) are refused.
+
+Every `timeline_entry` carries a stable `id` too. A timeline is the `timeline_entry` siblings of one parent `screen` or `section`. Ids must be non-empty and unique among those siblings. The same id under a different parent is allowed. A reader refuses a missing, empty, or repeated id. This stays within wire version 2 because version 2 has not shipped.
+
+A view has exactly one primary action. `validate_primary_action` in `melt-ui` refuses a tree with none or with more than one `action_button` whose `primary` is true. The server runs it before it sends a screen. Reading a message does not run it, since a fragment may carry no primary action.
+
+## Version rule
+
+Row and list item ids are a breaking change, so the wire version is 2. Rows were arrays of strings and items were strings. A version 1 reader cannot read the object shape, and a version 2 reader refuses the string shape. The cockpit demo consumes version 1 at melt-ui 885ac76 and must move to `Row` and `ListItem`.
+
+The wire version stays unchanged for changes a version 1 reader of this crate's history can still read. Adding the `tabs` and `status` kinds and the field `kind` is additive. Adding `primary` on `action_button` is also additive. Every earlier message stays valid because `kind` defaults to `text` and `primary` defaults to false. A reader that predates these kinds refuses them as unknown, which is the rule above. A change to the meaning of an existing field, or removing one, bumps the version.
+
+## Renderer contract
+
+A renderer draws the tree and keeps no state the server does not hold. It reports only the `id` of an action, a form with its field values, or a file input with its file. Sort and filter changes go back to the server, which sends a new tree.
+
+Code: `melt/crates/melt-ui/src/wire.rs`. Proof: `melt/crates/melt-ui/tests/wire_model.rs`.
+
+## Serving the host page and wasm
+
+`melt_ui::Assets` lives behind the `serve` Cargo feature, which is on by default and pulls in `melt-http`. A wasm app that only needs the wire types depends on `melt-ui` with `default-features = false`, so `melt-http` never enters its build. Nothing else in the workspace depends on `melt-ui` yet, so default-on keeps host builds and tests unchanged.
+
+Proof: `melt/scripts/check-ui-wasm-probe.sh` builds `melt/crates/melt-ui/wasm-probe` for `wasm32-unknown-unknown` with default features off, and fails if `cargo tree` shows `melt-http`. The probe is its own Cargo workspace, so no other crate can turn `serve` on through feature unification. Its `--defeat` mode turns `serve` on and must fail. Defeat run, 19 October 2026: making `melt-http` an unconditional dependency of `melt-ui` fails the check. The script needs the wasm32 target, which the CI image lacks, so no gate runs it yet.
+
+`melt_ui::Assets` mounts two routes on a `melt-http` router. No other server and no scripting language is involved.
+
+| Route | Content type | Cache-Control |
+| --- | --- | --- |
+| `GET /` | `text/html; charset=utf-8` | `no-cache` |
+| `GET /assets/<stem>.<digest>.js` | `text/javascript; charset=utf-8` | `public, max-age=31536000, immutable` |
+| `GET /assets/<stem>_bg.<digest>.wasm` | `application/wasm` | `public, max-age=31536000, immutable` |
+
+The digest is the first 16 hex characters of the file's SHA-256, so a new build gets a new URL. The host page names the current digests and is never cached. Every asset also sends `X-Content-Type-Options: nosniff`.
+
+Proof: `melt/crates/melt-ui/tests/serve_assets.rs`, on real loopback sockets. Defeat run, 13 October 2026: serving the wasm as `text/plain` fails the content-type assertion.
+
+Browser proof: `melt/crates/melt-ui/tests/browser_wasm.rs`. A real headless Chromium loads `GET /` from a `melt-http` server on loopback. The glue starts a hand-encoded wasm module with `WebAssembly.instantiateStreaming`, which accepts only `application/wasm`. The page then reports the outcome to a test route on the same server. The test finds Chromium through `CDP_CHROME_BIN`, which the CI image sets, or a Playwright build. It fails when it finds none and never skips. A second test serves the wasm as `text/plain` and asserts the browser refuses it. Defeat run, 19 October 2026: setting the asset's wasm content type to `text/plain` fails the browser test with `wasm-failed-TypeError`. This test launches the Chromium binary the CI image already carries for Platform. It is not the `anomaly::probe` Chromium journey, which is still pending.

@@ -2,6 +2,7 @@
 //! Blueprint: DATA-P-001, DATA-C-002, IMPL-DATA-RS-004.
 
 use crate::conn::{ConnectOptions, Connection, PgError};
+use crate::grants::Grants;
 use crate::tls::TlsConfig;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
@@ -18,6 +19,8 @@ struct Shared {
     options: ConnectOptions,
     tls: Option<TlsConfig>,
     max: usize,
+    /// The rights the role holds, as the caller declares them. `Pools` compares them.
+    grants: Grants,
     state: Mutex<State>,
     freed: Condvar,
 }
@@ -33,20 +36,26 @@ pub struct Pooled {
 impl Pool {
     /// Connections open lazily. `max` must be at least 1.
     pub fn new(options: ConnectOptions, max: usize) -> Pool {
-        Self::build(options, None, max)
+        Self::build(options, None, max, Grants::new())
+    }
+
+    /// A pool that declares the rights its role holds on each table. Two pools may share a database when these differ.
+    pub fn with_grants(options: ConnectOptions, max: usize, grants: Grants) -> Pool {
+        Self::build(options, None, max, grants)
     }
 
     /// A pool whose every connection uses TLS, verified against `tls`.
     pub fn with_tls(options: ConnectOptions, tls: TlsConfig, max: usize) -> Pool {
-        Self::build(options, Some(tls), max)
+        Self::build(options, Some(tls), max, Grants::new())
     }
 
-    fn build(options: ConnectOptions, tls: Option<TlsConfig>, max: usize) -> Pool {
+    fn build(options: ConnectOptions, tls: Option<TlsConfig>, max: usize, grants: Grants) -> Pool {
         assert!(max >= 1, "pool needs room for at least one connection");
         Pool(Arc::new(Shared {
             options,
             tls,
             max,
+            grants,
             state: Mutex::new(State {
                 idle: VecDeque::new(),
                 open: 0,
@@ -57,6 +66,10 @@ impl Pool {
 
     pub fn user(&self) -> &str {
         &self.0.options.user
+    }
+
+    pub fn grants(&self) -> &Grants {
+        &self.0.grants
     }
 
     pub fn database(&self) -> &str {
@@ -162,11 +175,12 @@ impl Drop for Pooled {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PoolSetError {
-    /// Two pools share a role or a database. The blueprint forbids that.
+    /// Two pools share a role, or share a database with the same grants. The blueprint forbids both.
     NotSeparated(&'static str),
 }
 
-/// One pool per blueprint role: `app_rw`, `analytics_w`, `audit_w`, each on its own database.
+/// One pool per blueprint role: `app_rw`, `analytics_w`, `audit_w`. A database may hold several of them when their
+/// grants differ, such as an evaluator that reads and an app that writes.
 pub struct Pools {
     pub app: Pool,
     pub analytics: Pool,
@@ -181,9 +195,9 @@ impl Pools {
                 if a.user() == b.user() {
                     return Err(PoolSetError::NotSeparated("two pools use the same role"));
                 }
-                if a.database() == b.database() {
+                if a.database() == b.database() && a.grants() == b.grants() {
                     return Err(PoolSetError::NotSeparated(
-                        "two pools use the same database",
+                        "two pools use the same database with the same grants",
                     ));
                 }
             }
@@ -199,6 +213,7 @@ impl Pools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grants::Rights;
     use melt_core::Redacted;
 
     fn pool(user: &str, db: &str) -> Pool {
@@ -241,9 +256,57 @@ mod tests {
             )
             .err(),
             Some(PoolSetError::NotSeparated(
-                "two pools use the same database"
+                "two pools use the same database with the same grants"
             ))
         );
+    }
+
+    fn granted(user: &str, db: &str, table: &str, rights: Rights) -> Pool {
+        let grants = Grants::from([(table.to_string(), rights)]);
+        Pool::with_grants(
+            ConnectOptions {
+                host: "127.0.0.1".into(),
+                port: 1,
+                user: user.into(),
+                password: Redacted::new("x".into()),
+                database: db.into(),
+                timeout: None,
+                statement_timeout: None,
+            },
+            2,
+            grants,
+        )
+    }
+
+    #[test]
+    fn several_roles_may_share_a_database_when_their_grants_differ() {
+        let shared = |a: &str, b: &str| {
+            Pools::new(
+                granted("app_rw", "app", "orders", Rights::ReadWrite),
+                granted(a, "app", "snapshot", Rights::ReadOnly),
+                granted(b, "audit", "events", Rights::InsertOnly),
+            )
+        };
+        assert!(shared("evaluator", "other").is_ok());
+        // The same database and the same grants are still two copies of one role.
+        let same = Pools::new(
+            granted("app_rw", "app", "orders", Rights::ReadWrite),
+            granted("evaluator", "app", "orders", Rights::ReadWrite),
+            pool("audit_w", "audit"),
+        );
+        assert_eq!(
+            same.err(),
+            Some(PoolSetError::NotSeparated(
+                "two pools use the same database with the same grants"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_pool_reports_the_grants_it_was_built_with() {
+        let p = granted("app_rw", "app", "history", Rights::InsertOnly);
+        assert_eq!(p.grants().get("history"), Some(&Rights::InsertOnly));
+        assert!(pool("app_rw", "app").grants().is_empty());
     }
 
     #[test]

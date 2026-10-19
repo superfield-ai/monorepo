@@ -8,9 +8,11 @@
 
 mod conn;
 pub mod escape;
+mod grants;
 mod pool;
 mod tls;
 
 pub use conn::{ConnectOptions, Connection, Notification, PgError, Rows, Transaction};
+pub use grants::{Grants, Rights};
 pub use pool::{Pool, PoolSetError, Pooled, Pools};
 pub use tls::{TlsConfig, TlsError};
