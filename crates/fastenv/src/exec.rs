@@ -13,7 +13,9 @@
 //     filter a job gets, then the grant check. A failure is a refusal before
 //     anything is created. There is no weaker mode and no fallback to crun,
 //     docker, or the host.
-//  3. Resolve the fork's root from the registry.
+//  3. Resolve the fork's root from the registry, and its overlay layers for
+//     an overlay-userns fork (`fork::overlay_of`). fastenv-ns mounts them at
+//     the root inside its own namespaces; nothing is mounted on the host.
 //  4. Make the run cgroup under the delegated subtree when the job asks for a
 //     limit (`run_cgroup`).
 //  5. Run the job through fastenv-ns at the grant path, with an environment
@@ -39,6 +41,7 @@ use chrono::Utc;
 use clap::ValueEnum;
 use serde::Serialize;
 
+use crate::fork;
 use crate::grant::{self, Refusal};
 use crate::host_control_plane::SecretLease;
 use crate::ns::{self, errno_name, Bind, RunSpec, Step};
@@ -266,7 +269,7 @@ pub fn run_exec(fork_id: &str, command: &[String], root: &Path, opts: &ExecOptio
         }
         other => anyhow::anyhow!("exec: registry error: {}", other),
     })?;
-    let merged_path = fork_entry.merged_path.ok_or_else(|| {
+    let merged_path = fork_entry.merged_path.clone().ok_or_else(|| {
         anyhow::anyhow!(
             "exec: fork '{}' has no root (merged_path is absent); run `fastenv fork` first",
             fork_id
@@ -280,7 +283,11 @@ pub fn run_exec(fork_id: &str, command: &[String], root: &Path, opts: &ExecOptio
         );
     }
 
-    let spec = run_spec(&merged_path, command, opts);
+    let overlay = fork::overlay_of(&registry, &fork_entry)?;
+    let spec = RunSpec {
+        overlay,
+        ..run_spec(&merged_path, command, opts)
+    };
     let env = job_env(&active_leases(&opts.secret_leases, Utc::now()));
 
     // ── 4. Run cgroup, only when a limit is asked for ────────────────────────
@@ -341,6 +348,7 @@ fn run_spec(merged_path: &Path, command: &[String], opts: &ExecOptions) -> RunSp
     binds.extend(opts.binds.iter().cloned());
     RunSpec {
         root: merged_path.to_path_buf(),
+        overlay: None,
         binds,
         cgroup: None,
         cwd,

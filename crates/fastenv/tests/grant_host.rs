@@ -102,6 +102,7 @@ impl Job {
     fn spec(&self, command: &[&str]) -> RunSpec {
         RunSpec {
             root: self.root.clone(),
+            overlay: None,
             binds: self.binds.clone(),
             cgroup: None,
             cwd: "/workspace".into(),
@@ -531,4 +532,119 @@ fn grant_host_no_orphan_survives_a_killed_parent() {
         "orphans survived: {:?}",
         pids_with(&marker)
     );
+}
+
+/// fastenv-rootless-fork: a fork made by `fork_base` with no mount and no
+/// capability runs through fastenv-ns, which mounts its overlay inside the
+/// user namespace (G-3) and pivots into it (I-1). The job reads the base and
+/// cache layers, cannot write the fork root or any path outside its workspace
+/// and /tmp (read-only root plus Landlock), and discard leaves nothing behind.
+#[test]
+fn grant_host_an_overlay_fork_runs_rootless_and_discards_clean() {
+    if !grant_host("grant_host_an_overlay_fork_runs_rootless_and_discards_clean") {
+        return;
+    }
+    use fastenv::registry::{BaseEntry, Registry};
+
+    let job = Job::new();
+    let data = tempfile::tempdir().unwrap();
+    // The base layer is the job root: the merged-usr links, plus every mount
+    // point the launcher needs, so nothing is created in the fork's upper.
+    let lower = job.root.clone();
+    for b in &job.binds {
+        std::fs::create_dir_all(lower.join(b.target.strip_prefix("/").unwrap())).unwrap();
+    }
+    for d in ["proc", "dev", "tmp"] {
+        std::fs::create_dir_all(lower.join(d)).unwrap();
+    }
+    std::fs::write(lower.join("base.txt"), "from-base").unwrap();
+    let cache = data.path().join("cache-npm");
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(cache.join("cache.txt"), "from-cache").unwrap();
+    let registry = Registry::open(data.path()).unwrap();
+    registry
+        .insert_base(
+            "b",
+            BaseEntry {
+                lower_path: lower.clone(),
+                meta_path: data.path().join("meta.json"),
+                created_at: "2026-10-19T00:00:00Z".to_owned(),
+                cache_lower_paths: vec![cache],
+            },
+        )
+        .unwrap();
+
+    fastenv::fork::fork_base("b", "f", data.path(), None).unwrap();
+    let entry = registry.get_fork("f").unwrap();
+    let overlay = fastenv::fork::overlay_of(&registry, &entry)
+        .unwrap()
+        .expect("fork_base makes an overlay-userns fork");
+    let spec = RunSpec {
+        root: entry.merged_path.clone().unwrap(),
+        overlay: Some(overlay),
+        binds: job.binds.clone(),
+        cgroup: None,
+        cwd: "/workspace".into(),
+        command: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat /base.txt; echo; cat /cache.txt; echo; \
+             touch /newfile 2>/dev/null && echo root-writable || echo root-refused; \
+             touch /usr/newfile 2>/dev/null && echo usr-writable || echo usr-refused; \
+             echo out > /workspace/out && echo ws-ok; \
+             echo t > /tmp/t && echo tmp-ok"
+                .into(),
+        ],
+    };
+    let out = Command::new(GRANT_PATH)
+        .args(spec.to_args())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/tmp")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for want in [
+        "from-base",
+        "from-cache",
+        "root-refused",
+        "usr-refused",
+        "ws-ok",
+        "tmp-ok",
+    ] {
+        assert!(stdout.contains(want), "missing {want}:\n{stdout}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(job.workspace.join("out")).unwrap(),
+        "out\n"
+    );
+    assert!(
+        !lower.join("newfile").exists(),
+        "the base layer is untouched"
+    );
+    assert!(
+        std::fs::read_dir(&entry.upper_path)
+            .unwrap()
+            .next()
+            .is_none(),
+        "the job wrote nothing to the fork's upper dir"
+    );
+    let merged = entry.merged_path.clone().unwrap();
+    assert!(
+        std::fs::read_dir(&merged).unwrap().next().is_none(),
+        "the overlay was never visible on the host"
+    );
+
+    fastenv::discard::discard_fork("f", data.path()).unwrap();
+    assert!(
+        !data.path().join("forks/f").exists(),
+        "discard leaves nothing"
+    );
+    assert!(registry.get_fork("f").is_err());
 }

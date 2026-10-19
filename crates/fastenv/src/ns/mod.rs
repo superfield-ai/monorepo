@@ -15,8 +15,9 @@
 //   3. unshare(CLONE_NEWUSER). Open uid_map, setgroups, gid_map, then set
 //      PR_SET_DUMPABLE 0, then map the invoking uid and gid one to one.
 //   4. unshare mount, PID, network, IPC, and UTS namespaces.
-//   5. fork. The child is PID 1 of the new PID namespace. It binds the fork
-//      root and the declared mounts, mounts /proc, a minimal /dev, and a tmpfs
+//   5. fork. The child is PID 1 of the new PID namespace. It mounts the
+//      fork's overlayfs at the fork root (or binds a plain root), binds the
+//      declared mounts, mounts /proc, a minimal /dev, and a tmpfs
 //      /tmp, pivots into the root, remounts it read-only, sets the hostname,
 //      and brings loopback up.
 //   6. PID 1 forks the job. The job sets no_new_privs, drops every
@@ -115,6 +116,7 @@ pub enum Step {
     Seccomp,
     Execve,
     ProbeChild,
+    OverlayMount,
 }
 
 const ALL_STEPS: &[Step] = &[
@@ -150,6 +152,7 @@ const ALL_STEPS: &[Step] = &[
     Step::Seccomp,
     Step::Execve,
     Step::ProbeChild,
+    Step::OverlayMount,
 ];
 
 impl Step {
@@ -187,6 +190,7 @@ impl Step {
             Step::Seccomp => "seccomp filter",
             Step::Execve => "job execve",
             Step::ProbeChild => "probe child",
+            Step::OverlayMount => "overlay mount",
         }
     }
 
@@ -481,11 +485,48 @@ pub struct Bind {
     pub read_only: bool,
 }
 
+/// A fork's overlayfs layers. fastenv-ns mounts them at the job root inside
+/// its own mount namespace (redesign-architecture.md G-3), never on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlay {
+    /// Read-only layers, topmost first: the base, then its cache layers.
+    pub lowers: Vec<PathBuf>,
+    pub upper: PathBuf,
+    pub work: PathBuf,
+}
+
+impl Overlay {
+    /// The overlayfs mount data. `userxattr` keeps overlay metadata in the
+    /// `user.overlay.*` namespace, the only one an unprivileged mount may set.
+    pub fn mount_data(&self) -> String {
+        let lowers: Vec<String> = self
+            .lowers
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        format!(
+            "lowerdir={},upperdir={},workdir={},userxattr",
+            lowers.join(":"),
+            self.upper.display(),
+            self.work.display()
+        )
+    }
+}
+
+/// True when `p` is absolute, UTF-8, and holds none of the characters that
+/// separate or escape overlayfs mount options (`,` `:` `\\`), so the mount
+/// data cannot be steered to another layer.
+pub fn overlay_path_ok(p: &Path) -> bool {
+    p.is_absolute() && p.to_str().is_some_and(|s| !s.contains([',', ':', '\\']))
+}
+
 /// What `fastenv-ns run` sets up. The job's environment is fastenv-ns's own,
 /// which fastenv builds exactly (nothing is inherited).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSpec {
     pub root: PathBuf,
+    /// When set, the root is this overlay, mounted at `root`.
+    pub overlay: Option<Overlay>,
     pub binds: Vec<Bind>,
     pub cgroup: Option<PathBuf>,
     pub cwd: PathBuf,
@@ -497,6 +538,16 @@ impl RunSpec {
     pub fn to_args(&self) -> Vec<std::ffi::OsString> {
         let mut a: Vec<std::ffi::OsString> = vec!["run".into(), "--root".into()];
         a.push(self.root.clone().into());
+        if let Some(o) = &self.overlay {
+            for l in &o.lowers {
+                a.push("--overlay-lower".into());
+                a.push(l.clone().into());
+            }
+            a.push("--overlay-upper".into());
+            a.push(o.upper.clone().into());
+            a.push("--overlay-work".into());
+            a.push(o.work.clone().into());
+        }
         for b in &self.binds {
             a.push("--bind".into());
             a.push(b.source.clone().into());
@@ -517,6 +568,9 @@ impl RunSpec {
     /// Parse the argv after `run`. Every path must be absolute.
     pub fn parse(args: &[std::ffi::OsString]) -> Result<RunSpec, String> {
         let mut root = None;
+        let mut lowers = Vec::new();
+        let mut upper = None;
+        let mut work = None;
         let mut binds = Vec::new();
         let mut cgroup = None;
         let mut cwd = PathBuf::from("/");
@@ -533,6 +587,18 @@ impl RunSpec {
             match args[i].to_str() {
                 Some("--root") => {
                     root = Some(abs(args.get(i + 1), "--root")?);
+                    i += 2;
+                }
+                Some("--overlay-lower") => {
+                    lowers.push(abs(args.get(i + 1), "--overlay-lower")?);
+                    i += 2;
+                }
+                Some("--overlay-upper") => {
+                    upper = Some(abs(args.get(i + 1), "--overlay-upper")?);
+                    i += 2;
+                }
+                Some("--overlay-work") => {
+                    work = Some(abs(args.get(i + 1), "--overlay-work")?);
                     i += 2;
                 }
                 Some("--bind") => {
@@ -572,8 +638,32 @@ impl RunSpec {
         if command.is_empty() {
             return Err("no command after --".to_owned());
         }
+        let overlay = match (lowers.is_empty(), upper, work) {
+            (true, None, None) => None,
+            (false, Some(upper), Some(work)) => Some(Overlay {
+                lowers,
+                upper,
+                work,
+            }),
+            _ => {
+                return Err(
+                    "an overlay needs --overlay-lower, --overlay-upper and --overlay-work"
+                        .to_owned(),
+                )
+            }
+        };
+        if let Some(o) = &overlay {
+            let all = o.lowers.iter().chain([&o.upper, &o.work]);
+            if let Some(bad) = all.into_iter().find(|p| !overlay_path_ok(p)) {
+                return Err(format!(
+                    "overlay path {} holds a ',', ':' or '\\', or is not UTF-8",
+                    bad.display()
+                ));
+            }
+        }
         Ok(RunSpec {
             root: root.ok_or("--root is required")?,
+            overlay,
             binds,
             cgroup,
             cwd,
@@ -750,7 +840,23 @@ const DEV_NODES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"]
 fn build_root(spec: &RunSpec) -> Result<(), Failure> {
     make_mount_private()?;
     let root = cstr(&spec.root);
-    bind(&root, &root, false, Step::BindMount)?;
+    match &spec.overlay {
+        // The overlay mount is itself a mount point, which pivot_root needs.
+        // Writes land in the fork's upper dir on the host.
+        Some(o) => {
+            let data =
+                CString::new(o.mount_data()).map_err(|_| (Step::OverlayMount, libc::EINVAL))?;
+            mount(
+                Some(c"overlay"),
+                &root,
+                Some(c"overlay"),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                Some(&data),
+                Step::OverlayMount,
+            )?;
+        }
+        None => bind(&root, &root, false, Step::BindMount)?,
+    }
 
     for b in &spec.binds {
         let file = std::fs::metadata(&b.source)
@@ -1098,7 +1204,7 @@ pub fn launcher_main(args: &[std::ffi::OsString], is_static: bool) -> i32 {
             }
         },
         _ => {
-            eprintln!("usage: fastenv-ns probe | fastenv-ns run --root DIR [--bind SRC DST ro|rw]... [--cgroup DIR] [--cwd DIR] -- CMD...");
+            eprintln!("usage: fastenv-ns probe | fastenv-ns run --root DIR [--overlay-lower DIR... --overlay-upper DIR --overlay-work DIR] [--bind SRC DST ro|rw]... [--cgroup DIR] [--cwd DIR] -- CMD...");
             2
         }
     }
@@ -1150,6 +1256,11 @@ mod tests {
     fn run_spec_round_trips_through_its_argv() {
         let spec = RunSpec {
             root: "/r".into(),
+            overlay: Some(Overlay {
+                lowers: vec!["/d/bases/b/lower".into(), "/d/bases/b/cache/npm".into()],
+                upper: "/d/forks/f/upper".into(),
+                work: "/d/forks/f/work".into(),
+            }),
             binds: vec![
                 Bind {
                     source: "/home/u/ws".into(),
@@ -1185,6 +1296,66 @@ mod tests {
         );
     }
 
+    /// A partial overlay, or an overlay path that could split or escape the
+    /// mount data, is refused before any namespace exists.
+    #[test]
+    fn run_spec_refuses_a_partial_overlay_and_separators_in_its_paths() {
+        let a = |v: &[&str]| {
+            v.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        let full = |lower: &str, upper: &str| {
+            a(&[
+                "--root",
+                "/r",
+                "--overlay-lower",
+                lower,
+                "--overlay-upper",
+                upper,
+                "--overlay-work",
+                "/w",
+                "--",
+                "true",
+            ])
+        };
+        assert!(RunSpec::parse(&full("/l", "/u")).unwrap().overlay.is_some());
+        let partial = a(&["--root", "/r", "--overlay-upper", "/u", "--", "true"]);
+        assert!(RunSpec::parse(&partial)
+            .unwrap_err()
+            .contains("--overlay-lower"));
+        let no_lower = a(&[
+            "--root",
+            "/r",
+            "--overlay-upper",
+            "/u",
+            "--overlay-work",
+            "/w",
+            "--",
+            "true",
+        ]);
+        assert!(RunSpec::parse(&no_lower).is_err());
+        for bad in ["/l,upperdir=/host", "/a:/host", "/l\\,x"] {
+            let err = RunSpec::parse(&full(bad, "/u")).unwrap_err();
+            assert!(err.contains("overlay path"), "{bad}: {err}");
+            let err = RunSpec::parse(&full("/l", bad)).unwrap_err();
+            assert!(err.contains("overlay path"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn overlay_mount_data_lists_lowers_topmost_first_with_userxattr() {
+        let o = Overlay {
+            lowers: vec!["/b/lower".into(), "/b/cache/npm".into()],
+            upper: "/f/upper".into(),
+            work: "/f/work".into(),
+        };
+        assert_eq!(
+            o.mount_data(),
+            "lowerdir=/b/lower:/b/cache/npm,upperdir=/f/upper,workdir=/f/work,userxattr"
+        );
+    }
+
     #[test]
     fn probe_and_status_lines_parse() {
         assert_eq!(parse_probe_line("ok\n"), Some(Ok(())));
@@ -1215,6 +1386,7 @@ mod tests {
     fn a_dynamic_build_refuses_to_set_up() {
         let spec = RunSpec {
             root: "/".into(),
+            overlay: None,
             binds: vec![],
             cgroup: None,
             cwd: "/".into(),

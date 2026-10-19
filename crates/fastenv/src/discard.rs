@@ -1,22 +1,28 @@
 // discard.rs — `fastenv discard <fork-id>` implementation.
 //
 // Canonical docs:
-//   - crates/fastenv/docs/architecture.md
-//   - docs/implementation-plan.md
+//   - crates/fastenv/docs/redesign-architecture.md (G-3)
+//   - crates/fastenv/docs/prd.md section 0.1 (N-3)
+//
+// A fork's overlay lives only inside fastenv-ns's mount namespace, which dies
+// with the job, so discard has nothing to unmount. It never unmounts on the
+// host (N-3).
 //
 // Pipeline
 // --------
 //  1. Validate fork_key exists in registry (NotFound → non-zero exit).
-//  2. If merged_path is present and listed in /proc/mounts, umount2(MNT_DETACH).
-//  3. std::fs::remove_dir_all on forks/<fork-key>/upper/ and forks/<fork-key>/work/.
+//  2. If merged_path is still a host mount (left by a pre-redesign fastenv),
+//     refuse by name and remove nothing: only an operator can unmount it.
+//  3. Make the overlay work dir traversable (the kernel creates work/work
+//     mode 000), then remove_dir_all on upper/ and work/.
 //  4. registry.remove_fork.
 //  5. Structured JSON log line: fork_id, outcome=discarded.
 
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use rustix::mount::{unmount, UnmountFlags};
+use anyhow::{bail, Context, Result};
 
 use crate::registry::{Registry, RegistryError};
 
@@ -30,6 +36,13 @@ pub enum DiscardError {
     /// The named fork does not exist in the registry.
     #[error("fork not found: {0}")]
     NotFound(String),
+    /// The fork's merged path is a mount in the host mount namespace.
+    #[error(
+        "fork '{0}' still has a host mount at '{1}', made by a fastenv before the \
+         redesign. fastenv never unmounts in the host mount namespace (prd.md N-3): \
+         an operator must unmount it, then run discard again"
+    )]
+    HostMount(String, PathBuf),
 }
 
 // ---------------------------------------------------------------------------
@@ -41,9 +54,9 @@ pub enum DiscardError {
 /// * `fork_key` — identifier of the fork to discard.
 /// * `root`     — fastenv data root (e.g. `/var/lib/fastenv`).
 ///
-/// On success the fork's upper/ and work/ directories are removed, the
-/// overlayfs (including merged/) is unmounted, and the registry entry is
-/// deleted.  Exits non-zero on unknown fork-id via anyhow error propagation.
+/// On success the fork's upper/, work/ and merged/ directories are removed
+/// and the registry entry is deleted. Exits non-zero on unknown fork-id via
+/// anyhow error propagation. Makes no mount or umount call.
 pub fn discard_fork(fork_key: &str, root: &Path) -> Result<()> {
     let registry = Registry::open(root)?;
 
@@ -55,18 +68,13 @@ pub fn discard_fork(fork_key: &str, root: &Path) -> Result<()> {
         other => anyhow::anyhow!("{}", other),
     })?;
 
-    // ── 2. Unmount merged/ if present and currently mounted ──────────────────
+    // ── 2. Refuse a host mount; never unmount it ─────────────────────────────
     if let Some(ref merged_path) = entry.merged_path {
         if is_mounted(merged_path)? {
-            unmount(merged_path, UnmountFlags::DETACH).map_err(|e| {
-                anyhow::anyhow!(
-                    "umount of merged path '{}' failed for fork '{}': {} (errno {})",
-                    merged_path.display(),
-                    fork_key,
-                    e,
-                    e.raw_os_error()
-                )
-            })?;
+            bail!(
+                "{}",
+                DiscardError::HostMount(fork_key.to_owned(), merged_path.clone())
+            );
         }
     }
 
@@ -86,6 +94,13 @@ pub fn discard_fork(fork_key: &str, root: &Path) -> Result<()> {
 
     let work_path = &entry.work_path;
     if work_path.exists() {
+        make_traversable(work_path).with_context(|| {
+            format!(
+                "cannot open work dir '{}' for fork '{}'",
+                work_path.display(),
+                fork_key
+            )
+        })?;
         fs::remove_dir_all(work_path).with_context(|| {
             format!(
                 "cannot remove work dir '{}' for fork '{}'",
@@ -131,6 +146,25 @@ pub fn discard_fork(fork_key: &str, root: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Give the owner rwx on every directory under `dir` (symlinks are not
+/// followed). overlayfs creates `work/work` mode 000, which `remove_dir_all`
+/// cannot list. The user owns it: the overlay was mounted under their own
+/// uid, mapped one to one.
+fn make_traversable(dir: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for child in fs::read_dir(dir)? {
+        make_traversable(&child?.path())?;
+    }
+    Ok(())
+}
 
 /// Return true if `path` appears as a mount target in `/proc/mounts`.
 fn is_mounted(path: &Path) -> Result<bool> {
@@ -314,6 +348,65 @@ mod tests {
         assert!(
             forks.is_empty(),
             "list_forks must return empty after discarding the only fork"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Rootless discard: overlay work dir, host mount refusal
+    // -----------------------------------------------------------------------
+
+    /// overlayfs leaves `work/work` mode 000 after an in-namespace mount.
+    /// discard still removes it, as the invoking user.
+    #[test]
+    fn discard_removes_a_mode_000_overlay_work_dir() {
+        let root = TempDir::new().unwrap();
+        let registry = Registry::open(root.path()).unwrap();
+        let fork_dir = root.path().join("forks").join("ov");
+        let upper = fork_dir.join("upper");
+        let work = fork_dir.join("work");
+        let index = work.join("index").join("deep");
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&index).unwrap();
+        fs::create_dir_all(work.join("work")).unwrap();
+        fs::write(index.join("f"), b"x").unwrap();
+        for d in [work.join("work"), work.join("index")] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        registry
+            .insert_fork("ov", make_fork_entry("b", upper.clone(), work.clone()))
+            .unwrap();
+
+        discard_fork("ov", root.path()).unwrap();
+
+        assert!(!work.exists(), "work/ must be removed");
+        assert!(!fork_dir.exists(), "the fork dir must be removed");
+        assert!(registry.get_fork("ov").is_err());
+    }
+
+    /// A fork whose merged path is a host mount is refused by name, and
+    /// discard removes nothing and unmounts nothing.
+    #[test]
+    fn discard_refuses_a_fork_whose_merged_path_is_a_host_mount() {
+        let root = TempDir::new().unwrap();
+        let registry = Registry::open(root.path()).unwrap();
+        let fork_dir = root.path().join("forks").join("legacy");
+        let upper = fork_dir.join("upper");
+        let work = fork_dir.join("work");
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let mut entry = make_fork_entry("b", upper.clone(), work.clone());
+        // /proc is a mount point in every test environment.
+        entry.merged_path = Some(std::path::PathBuf::from("/proc"));
+        registry.insert_fork("legacy", entry).unwrap();
+
+        let err = discard_fork("legacy", root.path()).unwrap_err().to_string();
+        assert!(err.contains("still has a host mount"), "{err}");
+        assert!(err.contains("N-3"), "{err}");
+        assert!(upper.exists() && work.exists(), "nothing is removed");
+        assert!(registry.get_fork("legacy").is_ok(), "the entry stays");
+        assert!(
+            std::path::Path::new("/proc/self").exists(),
+            "/proc stays mounted"
         );
     }
 }
