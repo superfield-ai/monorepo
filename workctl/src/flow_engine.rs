@@ -287,8 +287,10 @@ impl forge_flow::StepRunner for WorkctlPromptExecutor<'_> {
             prompt,
             required_capabilities: vendor_policy::required_capabilities(step),
         };
-        let (reply, cost_usd, tokens, duration, vendor_id, recovered) = match vendor_policy::invoke_step(db_path, &resolved, &opts, &request) {
-            vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration } => {
+        let call = vendor_policy::invoke_step(db_path, &resolved, &opts, &request);
+        let call = vendor_policy::json_verdict_reask(&resolved, &opts, matches!(step.expect, forge_core::FlowExpect::Json), call);
+        let (reply, cost_usd, tokens, duration, vendor_id, recovered) = match call {
+            vendor_policy::StepCall::Reply { reply, cost_usd, tokens, vendor_id, recovered, duration, .. } => {
                 if recovered { println!("[{}] reply recovered from the invocation record ({}), not re-asked", exec_id, vendor_id); }
                 (reply, cost_usd, tokens, duration, vendor_id, recovered)
             }

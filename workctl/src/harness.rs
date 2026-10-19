@@ -1734,13 +1734,13 @@ fn run_flow_auto_with_feature(
             .get(exec_id)
             .map(|e| e.state.executed.len() as u32 + 1)
             .unwrap_or(steps);
-        let required = db
+        let step = db
             .flow_executions
             .get(exec_id)
             .and_then(|e| db.flow_get(&e.flow_id))
-            .and_then(|f| f.steps.iter().find(|s| s.id == step_name))
-            .map(vendor_policy::required_capabilities)
-            .unwrap_or_default();
+            .and_then(|f| f.steps.iter().find(|s| s.id == step_name));
+        let required = step.map(vendor_policy::required_capabilities).unwrap_or_default();
+        let expect_json = step.is_some_and(|s| matches!(s.expect, forge_core::FlowExpect::Json));
         let request = forge_agent::policy::FailoverRequest {
             exec_id: exec_id.to_string(),
             step_id: step_name.clone(),
@@ -1748,7 +1748,9 @@ fn run_flow_auto_with_feature(
             prompt,
             required_capabilities: required,
         };
-        let (reply, duration) = match vendor_policy::invoke_step(db_path, &resolved, &invoke_opts, &request) {
+        let call = vendor_policy::invoke_step(db_path, &resolved, &invoke_opts, &request);
+        let call = vendor_policy::json_verdict_reask(&resolved, &invoke_opts, expect_json, call);
+        let (reply, duration) = match call {
             vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id: by, .. } => {
                 if recovered {
                     println!("reply recovered from the invocation record ({}), not re-asked", by);

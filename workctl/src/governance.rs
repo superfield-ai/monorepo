@@ -377,6 +377,20 @@ fn run_batch(
                 failures += 1;
                 continue;
             }
+            // Serial, after the import above, for the same reason the import is:
+            // a follow-up turn in a sandbox imports its own work into the shared repository.
+            let expect_json = db
+                .flow_executions
+                .get(&exec_id)
+                .and_then(|e| db.flow_get(&e.flow_id).and_then(|f| f.steps.iter().find(|s| s.id == e.state.current_step)))
+                .is_some_and(|s| matches!(s.expect, forge_core::FlowExpect::Json));
+            let item_resolved = resolved.clone().with_sandboxes(items[idx].sandbox.clone());
+            let item_opts = forge_agent::InvokeOptions {
+                timeout: Duration::from_secs(args.timeout),
+                cwd: items[idx].cwd.clone(),
+                sandbox: None,
+            };
+            let result = vendor_policy::json_verdict_reask(&item_resolved, &item_opts, expect_json, result);
             let (reply, duration) = match result {
                 vendor_policy::StepCall::Reply { reply, duration, recovered, vendor_id, .. } => {
                     if recovered {

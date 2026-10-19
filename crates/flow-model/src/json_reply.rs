@@ -65,6 +65,15 @@ pub fn parse_json_reply(reply: &str) -> Result<JsonReply, String> {
     Ok(JsonReply { value, surrounding })
 }
 
+/// Whether a reply holds no JSON object at all, so that asking the agent
+/// again for one is the only way to get a verdict out of it.
+///
+/// A reply with a bad object, or two differing ones, is not this case: asking
+/// again would not make an ambiguous reply unambiguous.
+pub fn holds_no_json_object(reply: &str) -> bool {
+    parse_json_reply(reply).is_err() && object_spans(reply).is_empty()
+}
+
 /// The byte spans of every top-level `{...}` in `reply` that parses as an object.
 ///
 /// Scanning resumes after each balanced span, so an object nested inside
@@ -131,6 +140,15 @@ mod tests {
         parse_json_reply(reply)
             .unwrap_or_else(|e| panic!("expected a value, got: {e}"))
             .value
+    }
+
+    #[test]
+    fn a_reply_with_no_object_asks_for_one_and_an_ambiguous_reply_does_not() {
+        assert!(holds_no_json_object(
+            "The contextctl increment is already committed."
+        ));
+        assert!(!holds_no_json_object("{\"done\": true}"));
+        assert!(!holds_no_json_object("{\"a\": 1} then {\"a\": 2}"));
     }
 
     #[test]
