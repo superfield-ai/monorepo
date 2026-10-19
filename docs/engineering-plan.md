@@ -14,7 +14,11 @@ back to a trunk with those features merged in dependency order. Every merge is
 backed by a green containerised gate that flowd ran and recorded. A feature the
 loop cannot finish is parked with a named reason, never held for approval.
 Nothing an agent process can set, read or send over a socket gives it the power
-to merge, push or reach a secret.
+to merge, push or reach a secret. That last sentence holds on the protected
+install profile only ([`technical/daemon.md`](technical/daemon.md#2-boundary-claims-stated-precisely)
+§2, §9.1): a same-user install runs flowd as the agent's own uid, so its
+config, keys and ledger are the agent's files, and a run it records is
+developer evidence.
 
 The thesis behind the goal: agents driving development through ctl spin less on
 project management and git than the same agents driving it through a hosted
@@ -67,8 +71,12 @@ protected install and its clean-VM test (`clean-vm-install-test`,
 `protected-install-profile`).
 
 Exit test: on a clean node, as a user with no root, the monorepo's
-`forgectl run-ci` goes green with no cache primed by hand, and the monorepo
-drops its manual gate.
+`forgectl run-ci` goes green with no cache primed by hand. In that run a job
+with a network grant reaches its allowed hosts and cannot reach a listener on
+the host. When the run ends flowd reports no slot, holder file, container or
+network still held. The next monorepo merge goes through
+`forgectl merge-feature` on that recorded run, and the manual gate is
+removed.
 
 ### 2. Autonomous workctl and forgectl
 
@@ -86,11 +94,16 @@ approval, so the gate and the loop must be trustworthy.
 | `workctl-outer-timeout-runtime-cancellation` | an outer timeout kills the unit it started before the claim is touched |
 | `workctl-vendor-login-profiles` | a job chooses which vendor login its sandboxed agent uses (waits on `no-root-assumptions`) |
 | *needs a feature* | a defeat-run test for every "Prevented" line in [`technical/daemon.md` §2](technical/daemon.md#2-boundary-claims-stated-precisely) and every row of the confinement table in [`architecture.md`](architecture.md#what-is-confined-and-what-is-not) |
-| *needs a feature* | the recorded unattended `workctl run` on this repository, then removing the plugin loop surfaces that stand in for it (`plugin-loop-stopgap` and `stopgap-retirement` are both `wontfix`) |
+| *needs a feature* | an unattended `workctl run` refuses `--no-sandbox`; the agent container never sees flowd's config, keys, ledger or the docker socket |
+| `stopgap-retirement` (`wontfix`; reopen it) | the recorded unattended, sandboxed `workctl run` on this repository, then removing the plugin loop surfaces that stand in for it (`plugin-loop-stopgap` stays `wontfix`) |
 
-Exit test: one recorded `workctl run` merges a feature of this repository with
-no human input, and deleting any guard named in `daemon.md` §2 or the
-confinement table turns at least one test red.
+Exit test: one recorded `workctl run`, with its agent sandboxed, merges a
+feature of this repository with no human input. The defeat-run feature above
+has turned the "Prevented" lines of `daemon.md` §2 and the rows of the
+confinement table into a table with one test id per guard, and deleting any
+guard in it turns that test red. Not every guard is a test: a clause that
+holds only on the protected profile is listed as such, with the profile check
+that refuses it elsewhere.
 
 ### 3. contextctl fully functional
 
@@ -111,7 +124,14 @@ its §17 traces each requirement to the feature that delivers it.
 | `ctx-company-profile`, `ctx-support-profile` | the company knowledge and customer support profiles |
 | `ctx-continuation-qualification` | the first durable continuation, qualified end to end |
 
-Exit test: `ctx-continuation-qualification` passes on the installed binaries.
+Exit test, in two parts. First, `ctx-continuation-qualification` passes on
+the installed binaries with its coding arm run through `ctx-workctl-adapter`,
+and its report states a release decision rather than only a measurement. That
+proves coding continuation and nothing more: its handoff records (audit of
+2026-10-08) that maintained projections are not its prerequisite. Second,
+`ctx-company-profile` and `ctx-support-profile` are merged with their
+preregistered margins met, which is where §17 of the prd puts the
+authority, applicability and leak checks (R4, R7, O1, O2, O4–O6).
 
 ### 4. Monorepo agent sessions dogfood the tools
 
@@ -126,7 +146,7 @@ ranked into milestone 1, 2 or 3 by what it breaks.
 
 Exit test: for one week of monorepo work, every merge goes through
 `forgectl merge-feature` on a green flowd run, the sessions run under
-`workctl`, and they resume through contextctl.
+`workctl` with their agents sandboxed, and they resume through contextctl.
 
 ## After the milestones
 
