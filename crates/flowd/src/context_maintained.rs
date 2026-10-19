@@ -149,37 +149,62 @@ impl Dispatcher {
         if self.paused {
             return Vec::new();
         }
+        let ids: Vec<String> = self.heads.keys().cloned().collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                let status = self.refresh(store, acknowledged, &id, propose)?;
+                Some((id, status))
+            })
+            .collect()
+    }
+
+    /// Refresh one head, paused or not: the caller decides when work runs.
+    /// `None` when no such head is registered.
+    pub fn refresh(
+        &mut self,
+        store: &NamespaceStore,
+        acknowledged: Option<u64>,
+        id: &str,
+        propose: Proposer<'_>,
+    ) -> Option<RefreshStatus> {
         let snapshot = pin(store, acknowledged).map_err(|e| e.to_string());
-        let mut out = Vec::new();
-        for (id, head) in &mut self.heads {
-            let outcome = refresh_at(
-                &self.enabled,
-                &head.template,
-                &head.state,
-                snapshot.as_ref().map_err(Clone::clone),
-                &head.selectors,
-                &head.ctx,
-                &|d: &Delta, s: &MaintainedState| propose(id, d, s),
-            );
-            // `register` admits only maintained heads.
-            let Ok(outcome) = outcome else { continue };
-            head.last = match outcome {
-                Outcome::FailedRefresh { reason } => RefreshStatus::Failed { reason },
-                Outcome::NoOp(next) => {
-                    head.state = next;
-                    RefreshStatus::NoOp {
-                        covered_through: head.state.covered_through,
-                    }
+        let head = self.heads.get_mut(id)?;
+        let outcome = refresh_at(
+            &self.enabled,
+            &head.template,
+            &head.state,
+            snapshot.as_ref().map_err(Clone::clone),
+            &head.selectors,
+            &head.ctx,
+            &|d: &Delta, s: &MaintainedState| propose(id, d, s),
+        );
+        // `register` admits only maintained heads.
+        let outcome = outcome.ok()?;
+        head.last = match outcome {
+            Outcome::FailedRefresh { reason } => RefreshStatus::Failed { reason },
+            Outcome::NoOp(next) => {
+                head.state = next;
+                RefreshStatus::NoOp {
+                    covered_through: head.state.covered_through,
                 }
-                Outcome::Advanced { state, changes } => {
-                    head.state = state;
-                    RefreshStatus::Advanced { changes }
-                }
-                Outcome::Rejected { rejection, .. } => RefreshStatus::Rejected { rejection },
-            };
-            out.push((id.clone(), head.last.clone()));
-        }
-        out
+            }
+            Outcome::Advanced { state, changes } => {
+                head.state = state;
+                RefreshStatus::Advanced { changes }
+            }
+            Outcome::Rejected { rejection, .. } => RefreshStatus::Rejected { rejection },
+        };
+        Some(head.last.clone())
+    }
+
+    /// The selectors a head draws from.
+    pub fn selectors(&self, id: &str) -> Option<&[Selector]> {
+        self.heads.get(id).map(|h| h.selectors.as_slice())
+    }
+
+    /// Every registered head id.
+    pub fn heads(&self) -> impl Iterator<Item = &str> {
+        self.heads.keys().map(String::as_str)
     }
 
     /// Read a head at the store's current position. Freshness is validated
